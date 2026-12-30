@@ -19,6 +19,7 @@ pub use process::{
 };
 pub mod session;
 pub use options::RejectedOption;
+pub use session::{DirHandle, FileHandle};
 mod ssh;
 /// Which program the driver tried to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,22 +48,22 @@ pub use client::transfer::{
 pub use client::{FileEvidence, RemoteFile};
 pub use driver::blocking::Sftp;
 pub use error::{
-    Capability, Change, Error, Expired, Failure, InternalFault, InvalidConfig, IoCause, Limit,
-    LocalFault, LocalOp, Mismatch, Op, PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting,
-    SettingFault, StopFailure, StopOp, Timeout, Violation,
+    Capability, Change, Error, ErrorKind, ErrorMetadata, Expired, Failure, InternalFault,
+    InvalidConfig, IoCause, Limit, LocalFault, LocalOp, Mismatch, Op, PathFault, PipeFailure,
+    PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
 pub use login::{LoginEvidence, LoginGap, LoginMarks};
 pub use model::{
-    AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Handle, Limits,
-    ListingBytes, Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, RequestId,
-    StatVfs, Submitted, Times, UnixSeconds, WriteLength,
+    AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Limits, ListingBytes,
+    Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, RequestId, StatVfs, Submitted,
+    Times, UnixSeconds, WriteLength,
 };
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
     AnswerSource, Auth, HostKeyPolicy, ISOLATED_ENVIRONMENT, Secret, SshCommand, SshConfig,
-    SshConfigFile, ValidatedSshConfig,
+    SshConfigFile, User, ValidatedSshConfig,
 };
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.

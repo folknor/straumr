@@ -15,7 +15,9 @@ fn only_the_process_started_here_says_how_the_login_went() {
                 &program,
                 &format!("#!/bin/sh\necho \"{line}\" >&2\nexit 255\n"),
             );
-            let config = straumr_sftp::SshConfig::new("h.invalid").program(&program);
+            let config = straumr_sftp::SshConfig::new("h.invalid")
+                .unwrap()
+                .program(&program);
             let error = Sftp::connect_with(&config, quick()).await.unwrap_err();
             match error {
                 Error::Authentication(failure) if refused => {

@@ -11,7 +11,7 @@ use super::*;
 #[derive(Debug)]
 #[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
-    pub(crate) handle: Handle,
+    pub(crate) handle: FileHandle,
     pub(crate) dropped_files: std::sync::Weak<DroppedFiles>,
     permit: Option<std::sync::Weak<()>>,
     pub(crate) path: RemotePath,
@@ -23,14 +23,7 @@ impl Drop for RemoteFile {
         if let Some(permit) = self.permit.take()
             && let Some(queue) = self.dropped_files.upgrade()
         {
-            queue.lock().push((
-                DroppedFile {
-                    handle: self.handle.clone(),
-                    path: self.path.clone(),
-                    duty: CloseDuty::for_file(self.options),
-                },
-                permit,
-            ));
+            queue.lock().push((DroppedFile::from_file(self), permit));
         }
     }
 }
@@ -67,7 +60,7 @@ impl<T: Transport> Client<T> {
             self.open_existing(path, options, attrs).await?;
             self.changes.transfer()?
         } else {
-            match self.call(calls::open(path, options, attrs)).await? {
+            match self.call(calls::open_read(path, attrs)).await? {
                 (_, Ok(handle)) => handle,
                 (op, Err(status)) => return Err(refused(op, status, path)),
             }
@@ -103,7 +96,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_file(&self, file: &RemoteFile) -> Result<()> {
-        file.handle.check(self.id(), None)
+        file.handle.check(self.id())
     }
 
     pub(crate) async fn file_attrs(&mut self, file: &RemoteFile) -> Res<Attrs> {
@@ -147,8 +140,7 @@ impl<T: Transport> Client<T> {
         let id = id?;
         // Others can be queued behind it by now, of files dropped meanwhile.
         let session = &mut self.connection.session;
-        self.changes
-            .send_one(id, |handle| session.request(calls::close(handle).erase()))?;
+        self.changes.send_one(id, session)?;
         self.accepted(id).await
     }
 
@@ -168,7 +160,7 @@ impl<T: Transport> Client<T> {
                 // returned byte could fit. Check even the reply that fills buf.
                 let wanted = u32::try_from(buf.len() - filled)
                     .unwrap_or(u32::MAX)
-                    .min(self.read_chunk().get());
+                    .min(self.transfer.read_bytes.get());
                 let range = ReadRange::new(
                     next,
                     crate::ReadLength::new(wanted),
@@ -217,25 +209,18 @@ impl<T: Transport> Client<T> {
         offset.advance(crate::ByteCount::new(data.len() as u64))?;
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.
-        let mut entry = None;
         if data.is_empty() {
             return Ok(());
         }
+        let mut write =
+            crate::change::Writing::new(file, offset, crate::ByteCount::new(data.len() as u64));
         for chunk in data.chunks(self.write_chunk(&file.handle)?.get()) {
-            let confirmed = match entry {
-                None => crate::Confirmed::new(0),
-                Some(id) => self.changes.confirmed(id)?,
-            };
-            let result = self
-                .write_part(
-                    file,
-                    offset,
-                    crate::ByteCount::new(data.len() as u64),
-                    confirmed,
-                    chunk,
-                    &mut entry,
-                )
-                .await;
+            let confirmed = write.confirmed(&self.changes)?;
+            let result: Res<()> = async {
+                let id = write.submit(&mut self.changes, self.connection.active().await?, chunk)?;
+                self.accepted(id).await
+            }
+            .await;
             match result {
                 Ok(()) => {}
                 Err(fault) if confirmed.get() == 0 || fault.unconfirmed() => {
@@ -247,36 +232,5 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(())
-    }
-
-    async fn write_part(
-        &mut self,
-        file: &RemoteFile,
-        offset: crate::Offset,
-        length: crate::ByteCount,
-        confirmed: crate::Confirmed,
-        chunk: &[u8],
-        entry: &mut Option<crate::ChangeId>,
-    ) -> Res<()> {
-        let id = if let Some(id) = *entry {
-            let request = calls::write(
-                &file.handle,
-                offset.advance(crate::ByteCount::new(confirmed.get()))?,
-                chunk,
-            );
-            self.changes.write_on(
-                id,
-                crate::Submitted::new(confirmed.get() + chunk.len() as u64),
-                self.connection.active().await?,
-                request,
-            )?;
-            id
-        } else {
-            *entry.insert(
-                self.ask(Prepared::write(file, offset, length, chunk), None)
-                    .await?,
-            )
-        };
-        self.accepted(id).await
     }
 }

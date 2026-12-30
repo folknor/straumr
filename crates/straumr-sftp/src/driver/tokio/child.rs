@@ -342,6 +342,7 @@ mod tests {
             matches!(
                 result,
                 Poll::Ready(Err(Error::Pipes {
+                    session: Some(_),
                     stage: crate::PipeStage::Register(crate::Stream::Stdin),
                     ..
                 }))

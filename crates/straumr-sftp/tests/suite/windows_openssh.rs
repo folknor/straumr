@@ -7,9 +7,11 @@ fn connect(proxy: &str, dir: &Scratch) -> Error {
     let known = dir.path("known");
     std::fs::write(&known, []).unwrap();
     let config = SshConfig::new("sftp.test.invalid")
+        .unwrap()
         .program(require_path("ssh"))
         .known_hosts(known)
-        .option("ProxyCommand", proxy);
+        .option("ProxyCommand", proxy)
+        .unwrap();
     Sftp::connect_with(&config, quick()).unwrap_err()
 }
 

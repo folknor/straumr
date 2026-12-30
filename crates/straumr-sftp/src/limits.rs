@@ -41,9 +41,6 @@ pub(crate) const MOST_KEPT: usize = 1024;
 // A v3 peer must accept 34000-byte packets. Leave room for request
 // fields and the handle even when the configured chunk grows.
 pub(crate) const UNSTATED_LIMIT: u32 = 32 * 1024;
-/// Room for everything in a write request besides its data.
-pub(crate) const OVERHEAD: u32 = 1024;
-
 /// How many requests may await a reply.
 pub const MAX_OUTSTANDING: usize = 1024;
 
@@ -74,15 +71,15 @@ pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 
 // A full default window of framed writes fits in the blocking send buffer.
 const _: () = assert!(
-    DEFAULT_WINDOW as u64 * (proto::frame_len(DEFAULT_CHUNK as usize) as u64 + OVERHEAD as u64)
-        <= SEND_BUFFER as u64
+    DEFAULT_WINDOW as u64 * (DEFAULT_CHUNK as u64 + WRITE_FRAMING as u64) <= SEND_BUFFER as u64
 );
 pub(crate) const MAX_WINDOW: usize = MAX_OUTSTANDING / 2;
-pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - OVERHEAD;
-// CLOSE already includes the length, type, request id and counted handle.
-// WRITE adds the offset and the byte count.
-const WRITE_FRAMING: usize = proto::MAX_CLOSE_FRAME + size_of::<u64>() + size_of::<u32>();
-const _: () = assert!(OVERHEAD as usize >= WRITE_FRAMING);
+const WRITE_FRAMING: usize = proto::frame_len(proto::write_header(MAX_HANDLE));
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the maximum header fits in a v3 packet, asserted below"
+)]
+pub(crate) const MAX_CHUNK: u32 = MAX_PACKET_BYTES - proto::write_header(MAX_HANDLE) as u32;
 const _: () = assert!(WRITE_FRAMING + UNSTATED_LIMIT as usize <= 34_000);
 const _: () = assert!(MAX_PACKET <= u32::MAX as usize);
 
@@ -135,7 +132,7 @@ fn settings_session() {
     let mut out = Vec::new();
     let data = vec![0; MAX_CHUNK as usize];
     proto::Request::Write {
-        handle: &crate::Handle::raw(vec![0; MAX_HANDLE]),
+        handle: &proto::RawHandle::raw(vec![0; MAX_HANDLE]),
         offset: crate::Offset::default(),
         data: &data,
     }

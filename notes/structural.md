@@ -4395,44 +4395,6 @@ Suggested: `LoginStep` and `RouteAttempt`, `Answer` and `Budget`, `PasswordTurn`
 - `drive.rs::advance` zeroes a 4 KiB buffer on each poll, also when it only writes. SOCKS and CONNECT replies are small.
 - `Search::begin` clones the whole `ProxyConnector` for each attempt: 16 fields, two TLS policies among them. One `Arc<Config>` would do.
 
-## STR-294 - `Handle` is three types in one
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`model::Handle(Vec<u8>, Option<(SessionId, HandleKind)>)` is at once the raw bytes of a decoded
-reply (`Handle::raw`, no binding), a bound file handle and a bound directory handle. The
-differences are checked at run time in `Handle::check`, called from a `match` in `Session::queue`.
-
-- That `match` ends in `_ => {}`. A new request that carries a handle is sent unchecked until
-  someone remembers this place.
-- `Expect::Handle` does not say which kind. `Session::accept` recovers it by matching
-  `pending.operation` against `Op::Open` and `Op::OpenDir`, with an unreachable third arm that
-  reports `Mismatch::Kind`, a server fault, for what would be our own mistake.
-- `Error::HandleKind` is public and exists only because the kind is a value.
-- Deriving `PartialEq` compares the binding, so equal wire bytes from two sources are unequal.
-
-Proposal: `RawHandle` in `proto` (what `Reply::Handle` holds), and `FileHandle` and `DirHandle`
-in `session`, each with a private `SessionId`, mintable only by `Session::accept`. `calls::open`
-returns `Call<FileHandle>` and `calls::open_dir` returns `Call<DirHandle>`. `read`, `write` and
-`fsync` take the first, `read_dir` the second, and `close` and `fstat` a sealed trait. The wire
-codec works on raw bytes. `Error::HandleKind` goes. `Error::ForeignHandle` stays, as one check
-at one place. It also removes `model`'s dependency on `session`.
-
-## STR-295 - `Purpose` hides three meanings under `Internal`
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`change::Purpose::Internal` is used for:
-
-- requests on the temporary file of an atomic upload (`Client::ask`, when `self.atomic` is some),
-- an open for writing that creates nothing (`open_existing`),
-- the close of a file that was only read (`begin_close`).
-
-The common reading is "do not list it", which is the consequence and not the fact. The first case
-is also inferred from ambient state: `ask` looks at `self.atomic.is_none()` rather than being told
-on whose behalf it works. Say what the entry is (`TemporaryFile`, `OpenedExisting`, `ReadOnlyClose`,
-and so on) and let `is_listed` derive the consequence. See CON-166 for the sites this would collapse.
-
 ## STR-300 - Carry the SFTP change ID across the diagnostics boundary
 
 Within straumr-sftp, receipts, settlement and atomic uploads now use
@@ -4442,62 +4404,6 @@ Within straumr-sftp, receipts, settlement and atomic uploads now use
 the event as well, define the shared ID in straumr-diagnostics alongside
 `SessionId` and use it from both crates. The diagnostics crate is outside
 the SFTP change's scope.
-
-## STR-303 - A session ID inside an I/O cause
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`IoCause(Arc<io::Error>, Option<SessionId>)`. The second field is not about the cause. It is there
-because `Error::Spawn`, `Pipes` and `WorkerSpawn` have no session field, and `Error::in_session`
-fills it afterwards. `Error::details` reads it back for these three variants only. `in_session` also
-returns every other variant unchanged, without a word. `InvalidConfig` has the same late-filled
-field. One `Setup { session, kind }` variant, or an outer error struct with an optional session,
-would hold it once.
-
-## STR-304 - Local failures of SFTP travel through `io::Error` and are fished out again
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Source` and `Sink` return `io::Error`. So `local::Step` (operation and cause) is boxed into an
-`io::Error` by `local::at`, passes through `Client::local` as `Error::Local`, and is recovered by
-`downcast_ref` in `Error::with_local_path`. `LocalFault` (not regular, prefix too short, adapter
-count) takes the same road and never comes out: a caller who wants to branch on "the local file is
-shorter than the checkpoint" has to call `source.get_ref()` and downcast.
-
-Both traits are private. Let them return a typed `LocalFailure { operation, fault }`, convert plain
-adapters at the edge, and expose the fault as a field of `Error::Local` and `LocalFile`.
-
-## STR-305 - Outcomes of SFTP that a machine gets only as prose
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `Error::metadata()` is made for logs: a bounded category without private text. It returns
-  `impl Display`, and the category is one of 34 string literals. Return a struct with a public
-  `ErrorKind`, a session and a status. `client::end_reason`, `Opening::ready` and the `io::ErrorKind`
-  conversion would match on that kind too.
-- `RejectedOption::required_version()` returns `"8.5"` or `"8.7"`.
-- `Limit::RequestTooLong` is returned for a path that is too long, for a handle that leaves no room
-  for data, and for a publication rename that would not fit.
-- `Limit::Outstanding`, `Cleanup`, `ReplyBytes`, `OpenFiles` and `DirectoryDepth` do not carry
-  their limit, while `MaxSize`, `MaxEntries` and `ListingBytes` do.
-
-## STR-306 - SSH settings are validated late and then lose their type
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`SshConfig` keeps `host: String`, `user: Option<String>`, `port: Option<u16>` and
-`options: Vec<(String, String)>`, and validates in `template()`. There `Host`, `User`, `Options`
-and `Inherited` are good borrowed proof types, but they die with the call.
-
-- An option name has no type. Case-insensitive equality is repeated in `Options::first`, the
-  `fixed` check, the `leaks` check and `RejectedOption::hint`, and `IdentityFile` is an exception by
-  string comparison inside the `set` closure. `OptionName` with its own `Eq` would hold the rule,
-  and a table could say which names are fixed, accumulate, or leak a secret.
-- Environment names have the same problem. `Variables::get` compares ignoring ASCII case on
-  Windows, and `SshConfig::variables` upper-cases for the same purpose.
-- `Auth::Password` needs a user, but the type does not hold one, so `authentication` checks for it
-  twice.
-- `port(0)` is accepted and refused later. `NonZeroU16` would refuse it at the call.
 
 ## STR-309 - Process supervision belongs below this crate
 

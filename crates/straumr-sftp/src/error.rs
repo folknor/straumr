@@ -59,11 +59,11 @@ impl fmt::Display for LocalOp {
 /// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
-pub struct IoCause(Arc<io::Error>, Option<straumr_diagnostics::SessionId>);
+pub struct IoCause(Arc<io::Error>);
 
 impl From<io::Error> for IoCause {
     fn from(error: io::Error) -> Self {
-        Self(Arc::new(error), None)
+        Self(Arc::new(error))
     }
 }
 
@@ -97,9 +97,11 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
 }
 
 pub use crate::proto::{Mismatch, Violation};
-/// Local file and adapter contract failures carried inside an I/O error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Local file or adapter failure.
+#[derive(Debug, Clone)]
 pub enum LocalFault {
+    /// The original OS or adapter error.
+    Io(IoCause),
     /// A terminal pipe event was followed by WouldBlock.
     TerminalReadiness,
     /// The opened object is not a regular file.
@@ -119,9 +121,48 @@ pub enum LocalFault {
         claimed: crate::model::Claimed,
     },
 }
+impl LocalFault {
+    /// Original I/O cause, for a failure of the system or supplied adapter.
+    pub fn as_io(&self) -> Option<&io::Error> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+    pub(crate) fn transport(error: io::Error) -> Self {
+        straumr_time::over(error).into()
+    }
+
+    /// Classification for conversion to standard I/O errors.
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Io(e) => e.kind(),
+            Self::NotRegular => io::ErrorKind::InvalidInput,
+            Self::ShortPrefix { .. } => io::ErrorKind::InvalidData,
+            Self::Count { .. } | Self::TerminalReadiness => io::ErrorKind::Other,
+        }
+    }
+    fn cause(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Self::Io(e) => &**e,
+            _ => self,
+        }
+    }
+}
+impl From<io::Error> for LocalFault {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.into())
+    }
+}
+impl From<io::ErrorKind> for LocalFault {
+    fn from(e: io::ErrorKind) -> Self {
+        Self::Io(e.into())
+    }
+}
 impl fmt::Display for LocalFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Io(e) => fmt::Display::fmt(&**e, f),
             Self::TerminalReadiness => f.write_str("the pipe failed without saying why"),
             Self::NotRegular => f.write_str("expected a regular local file"),
             Self::ShortPrefix { required, actual } => write!(
@@ -188,17 +229,31 @@ pub enum Limit {
     /// The file or directory listing cannot fit in local memory.
     Collection(RemotePath),
     /// Decoded replies waiting for collection.
-    ReplyBytes,
+    ReplyBytes(usize),
     /// Open handles, including those waiting for cleanup.
-    OpenFiles,
-    /// Recursive directory creation exceeded the component or path traffic budget.
-    DirectoryDepth,
+    OpenFiles(usize),
+    /// Component budget for recursive directory creation.
+    DirectoryDepth(usize),
+    /// Byte budget of missing ancestors.
+    DirectoryBytes(usize),
     /// Ordinary request slots.
-    Outstanding,
+    Outstanding(usize),
     /// Abandoned handle close reserve.
-    Cleanup,
+    Cleanup(usize),
     /// Encoded request or field size.
-    RequestTooLong,
+    RequestTooLong {
+        /// Request being encoded.
+        operation: Op,
+        /// Maximum body size, in bytes.
+        limit: usize,
+    },
+    /// The header and handle leave no room for a single data byte.
+    NoWriteRoom {
+        /// Size of the server handle.
+        handle_bytes: usize,
+        /// Maximum body size.
+        limit: usize,
+    },
     /// File offset exceeds 64 bits.
     Offset,
 }
@@ -214,12 +269,22 @@ impl fmt::Display for Limit {
                 write!(f, "listing of {path} exceeds {limit} bytes")
             }
             Self::Collection(path) => write!(f, "cannot collect the reply for {path}"),
-            Self::ReplyBytes => f.write_str("decoded replies exceed the session byte budget"),
-            Self::OpenFiles => f.write_str("too many open files"),
-            Self::DirectoryDepth => f.write_str("too many directory ancestors or path bytes"),
-            Self::Outstanding => f.write_str("too many outstanding requests"),
-            Self::Cleanup => f.write_str("too many handles to clean up"),
-            Self::RequestTooLong => f.write_str("the request is too long"),
+            Self::ReplyBytes(_) => f.write_str("decoded replies exceed the session byte budget"),
+            Self::OpenFiles(_) => f.write_str("too many open files"),
+            Self::DirectoryDepth(n) => write!(f, "more than {n} directory ancestors"),
+            Self::DirectoryBytes(n) => write!(f, "directory ancestors exceed {n} bytes"),
+            Self::Outstanding(_) => f.write_str("too many outstanding requests"),
+            Self::Cleanup(_) => f.write_str("too many handles to clean up"),
+            Self::RequestTooLong { operation, limit } => {
+                write!(f, "the {operation} request exceeds {limit} bytes")
+            }
+            Self::NoWriteRoom {
+                handle_bytes,
+                limit,
+            } => write!(
+                f,
+                "no write fits a {handle_bytes}-byte handle in {limit} bytes"
+            ),
             Self::Offset => f.write_str("a file offset beyond 64 bits"),
         }
     }
@@ -390,8 +455,6 @@ impl fmt::Display for SettingFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RequiredBy {
-    /// Logging in with a password, which needs a user name.
-    Password,
     /// A secret together with a configuration file, whose commands would see
     /// what the built-in askpass passes on.
     ConfigFile,
@@ -413,7 +476,6 @@ pub enum RequiredBy {
 impl fmt::Display for RequiredBy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Password => f.write_str("a password needs"),
             Self::ConfigFile => f.write_str("a secret with a configuration file needs"),
             Self::NoBuiltInAskpass => f.write_str("a secret needs on this system"),
             Self::EqualsSign(Setting::PrivateKey) => {
@@ -561,7 +623,7 @@ pub struct PipeFailure {
     /// What the system, or a caller's own reader or writer, said. A timeout of the connection
     /// itself has ended that, and is a `ConnectionAborted` with the original as its source: it is
     /// no limit of the session. [`straumr_time::ended_by`] finds it.
-    pub source: IoCause,
+    pub source: LocalFault,
 }
 
 impl fmt::Debug for PipeFailure {
@@ -603,28 +665,36 @@ impl PipeFailure {
 
     /// For whoever holds a lock, and calls [`PipeFailure::report`] after that.
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
+        Self::from_fault(
+            operation,
+            if operation.is_transport() {
+                LocalFault::transport(error)
+            } else {
+                error.into()
+            },
+        )
+    }
+    pub(crate) fn from_fault(operation: PipeOp, source: LocalFault) -> Self {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let order = NEXT.fetch_add(1, Ordering::Relaxed);
-        let error = if operation.is_transport() {
-            straumr_time::over(error)
-        } else {
-            error
-        };
         Self {
             order,
             operation,
-            source: error.into(),
+            source,
         }
     }
-
     pub(crate) fn report(&self, session: straumr_diagnostics::SessionId) {
         // The event has no source to look for the original in.
-        let said = straumr_time::ended_by(&self.source).unwrap_or(&self.source);
+        let kind = self
+            .source
+            .as_io()
+            .and_then(straumr_time::ended_by)
+            .map_or_else(|| self.source.kind(), io::Error::kind);
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
             session,
             op: self.operation,
-            kind: said.kind(),
+            kind,
         });
     }
 }
@@ -642,6 +712,11 @@ fn metadata_omits_ssh_output() {
     }));
     let error = Error::Authentication(failure);
     assert!(error.to_string().contains("user@host"));
+    let meta = error.metadata();
+    assert_eq!(meta.kind, ErrorKind::Authentication);
+    assert_eq!(meta.session, Some(id));
+    assert_eq!(meta.status, None);
+    assert!(!format!("{meta:?}").contains("user@host"));
     assert_eq!(
         error.metadata().to_string(),
         format!("Authentication session=Some({id}) status=None")
@@ -687,12 +762,16 @@ impl Failure {
     /// Use a trusted sink. This text may contain server-controlled bytes.
     /// An error may follow a partial write. The sink controls blocking and has
     /// no connection to the child or its descendants.
-    pub fn write_diagnostics(&self, mut sink: impl io::Write) -> io::Result<()> {
+    pub fn write_diagnostics(
+        &self,
+        mut sink: impl io::Write,
+    ) -> std::result::Result<(), LocalFault> {
         let bytes = self.message().as_bytes();
         let mut rest = &bytes[..bytes.len().min(crate::limits::STDERR_TAIL)];
         while !rest.is_empty() {
             match sink
                 .write(rest)
+                .map_err(LocalFault::from)
                 .and_then(|n| crate::transport::checked_write(n, rest.len()))
             {
                 Ok(count) => rest = &rest[count..],
@@ -779,9 +858,10 @@ impl Failure {
     }
 
     fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        let io = self.io().map(|failure| &failure.source);
-        let source = io.or(self.cleanup().map(|failure| &failure.source))?;
-        Some(&**source)
+        if let Some(failure) = self.io() {
+            return Some(failure.source.cause());
+        }
+        Some(&*self.cleanup()?.source)
     }
 }
 
@@ -904,8 +984,6 @@ pub enum Error {
     InvalidPath(PathFault),
     /// The handle belongs to another session.
     ForeignHandle,
-    /// A file operation was requested for a directory handle or conversely.
-    HandleKind,
     /// The checkpoint was begun for another remote path, or with another
     /// [`UploadOptions::overwrite`](crate::UploadOptions::overwrite), or lacks
     /// confirmation of creation for a nonzero exclusive resume.
@@ -923,6 +1001,8 @@ pub enum Error {
     /// Starting the configured process failed. Which
     /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
+        /// Attempt that failed, when launched for a session.
+        session: Option<straumr_diagnostics::SessionId>,
         /// Whether the crate chose the default SSH program.
         program_choice: crate::ProgramChoice,
         /// What the system said.
@@ -931,6 +1011,8 @@ pub enum Error {
     /// Setting up driver pipes failed. If the child had started, the driver
     /// requested that it be killed.
     Pipes {
+        /// Attempt that failed, when launched for a session.
+        session: Option<straumr_diagnostics::SessionId>,
         /// Setup step and stream involved.
         stage: crate::PipeStage,
         /// What the system said.
@@ -947,6 +1029,8 @@ pub enum Error {
     },
     /// A named SFTP driver thread could not be started.
     WorkerSpawn {
+        /// Attempt that failed, when launched for a session.
+        session: Option<straumr_diagnostics::SessionId>,
         /// Role of the driver thread.
         role: straumr_diagnostics::ThreadRole,
         /// The thread creation error.
@@ -1080,7 +1164,7 @@ pub enum Error {
         /// What was done with it.
         operation: LocalOp,
         /// Its own error.
-        source: IoCause,
+        source: LocalFault,
     },
     /// I/O on a named local file failed.
     LocalFile {
@@ -1088,8 +1172,8 @@ pub enum Error {
         path: std::path::PathBuf,
         /// What was done with it.
         operation: LocalOp,
-        /// The underlying I/O error.
-        source: IoCause,
+        /// The local cause.
+        source: LocalFault,
     },
     /// Nobody can tell whether an atomic upload was published. The target may have
     /// the new contents. `Sftp::interrupted_upload` says what is known of the
@@ -1189,20 +1273,11 @@ impl Error {
 
     pub(crate) fn with_local_path(self, path: &std::path::Path) -> Self {
         match self {
-            Self::Local { operation, source } => {
-                let (operation, source) = match source
-                    .get_ref()
-                    .and_then(|cause| cause.downcast_ref::<crate::local::Step>())
-                {
-                    Some(step) => (step.operation, step.source.clone()),
-                    None => (operation, source),
-                };
-                Self::LocalFile {
-                    path: path.to_owned(),
-                    operation,
-                    source,
-                }
-            }
+            Self::Local { operation, source } => Self::LocalFile {
+                path: path.to_owned(),
+                operation,
+                source,
+            },
             error => error,
         }
     }
@@ -1219,58 +1294,18 @@ impl Error {
 
     /// Bounded log metadata without paths, server messages, SSH output or foreign errors.
     /// Use [`crate::WithCauses`] only where those details may be disclosed.
-    pub fn metadata(&self) -> impl std::fmt::Display + '_ {
-        let category = match self {
-            Self::InvalidConfig(..) => "InvalidConfig",
-            Self::InvalidPath(..) => "InvalidPath",
-            Self::HandleKind => "HandleKind",
-            Self::ForeignHandle => "ForeignHandle",
-            Self::CheckpointMismatch => "CheckpointMismatch",
-            Self::NotReady => "NotReady",
-            Self::Internal(..) => "Internal",
-            Self::RandomUnavailable(..) => "RandomUnavailable",
-            Self::TemporaryNameCollision => "TemporaryNameCollision",
-            Self::Spawn { .. } => "Spawn",
-            Self::Pipes { .. } => "Pipes",
-            Self::WorkerCapacity { .. } => "WorkerCapacity",
-            Self::WorkerSpawn { .. } => "WorkerSpawn",
-            Self::Connect(..) => "Connect",
-            Self::HostKey(..) => "HostKey",
-            Self::Authentication(..) => "Authentication",
-            Self::TimedOut { .. } => "TimedOut",
-            Self::Closed(..) => "Closed",
-            Self::Disconnected => "Disconnected",
-            Self::Protocol { .. } => "Protocol",
-            Self::UnsafeName(..) => "UnsafeName",
-            Self::Status { .. } => "Status",
-            Self::Unconfirmed { .. } => "Unconfirmed",
-            Self::DirectoryCheck { .. } => "DirectoryCheck",
-            Self::PartialRead { .. } => "PartialRead",
-            Self::PartialWrite { .. } => "PartialWrite",
-            Self::Unsettled { .. } => "Unsettled",
-            Self::NotADirectory { .. } => "NotADirectory",
-            Self::Unsupported(..) => "Unsupported",
-            Self::LimitExceeded(..) => "LimitExceeded",
-            Self::Changed(..) => "Changed",
-            Self::SizeMismatch { .. } => "SizeMismatch",
-            Self::Local { .. } => "Local",
-            Self::LocalFile { .. } => "LocalFile",
-            Self::CommitUnknown { .. } => "CommitUnknown",
-        };
-        std::fmt::from_fn(move |f| {
-            write!(
-                f,
-                "{category} session={:?} status={:?}",
-                self.session(),
-                self.status()
-            )?;
-            if let Self::Unsettled { dropped, .. } = self {
-                write!(f, " {dropped:?}")?;
-            }
-            Ok(())
-        })
+    pub fn metadata(&self) -> ErrorMetadata {
+        ErrorMetadata {
+            kind: self.kind(),
+            session: self.session(),
+            status: self.status(),
+            dropped: if let Self::Unsettled { dropped, .. } = self {
+                Some(dropped.counts())
+            } else {
+                None
+            },
+        }
     }
-
     /// The number of the session that this error ended or kept from opening, as the diagnostic
     /// events about it have it. `None` for one that is about a single call or its arguments,
     /// that came before transport setup (including SSH settings resolution), or that only repeats that
@@ -1298,9 +1333,15 @@ impl Error {
                 (*session, None)
             }
             Self::InvalidConfig(e) => (None, e.source()),
-            Self::WorkerSpawn { source, .. }
-            | Self::Spawn { source, .. }
-            | Self::Pipes { source, .. } => (source.1, Some(&**source)),
+            Self::WorkerSpawn {
+                session, source, ..
+            }
+            | Self::Spawn {
+                session, source, ..
+            }
+            | Self::Pipes {
+                session, source, ..
+            } => (*session, Some(&**source)),
             Self::DirectoryCheck { source, .. }
             | Self::CommitUnknown { source, .. }
             | Self::Unconfirmed { source, .. }
@@ -1310,11 +1351,12 @@ impl Error {
                 source: Some(source),
                 ..
             } => (source.session(), Some(source.as_ref())),
-            Self::Local { source, .. } | Self::LocalFile { source, .. } => (None, Some(&**source)),
+            Self::Local { source, .. } | Self::LocalFile { source, .. } => {
+                (None, Some(source.cause()))
+            }
             Self::RandomUnavailable(error) => (None, Some(error)),
             Self::Unsettled { source: None, .. }
             | Self::InvalidPath(..)
-            | Self::HandleKind
             | Self::ForeignHandle
             | Self::CheckpointMismatch
             | Self::NotReady
@@ -1334,13 +1376,42 @@ impl Error {
     /// Say whose this is, if that was not known where it was made.
     pub(crate) fn in_session(mut self, id: straumr_diagnostics::SessionId) -> Self {
         match &mut self {
-            Self::Protocol { session, .. } | Self::WorkerCapacity { session, .. } => {
+            Self::Protocol { session, .. }
+            | Self::WorkerCapacity { session, .. }
+            | Self::WorkerSpawn { session, .. }
+            | Self::Spawn { session, .. }
+            | Self::Pipes { session, .. } => {
                 session.get_or_insert(id);
             }
-            Self::WorkerSpawn { source, .. }
-            | Self::Spawn { source, .. }
-            | Self::Pipes { source, .. } => source.1 = Some(id),
-            _ => {}
+            Self::InvalidConfig(..)
+            | Self::InvalidPath(..)
+            | Self::ForeignHandle
+            | Self::CheckpointMismatch
+            | Self::NotReady
+            | Self::Internal(..)
+            | Self::RandomUnavailable(..)
+            | Self::TemporaryNameCollision
+            | Self::Connect(..)
+            | Self::HostKey(..)
+            | Self::Authentication(..)
+            | Self::TimedOut { .. }
+            | Self::Closed(..)
+            | Self::Disconnected
+            | Self::UnsafeName(..)
+            | Self::Status { .. }
+            | Self::Unconfirmed { .. }
+            | Self::DirectoryCheck { .. }
+            | Self::PartialRead { .. }
+            | Self::PartialWrite { .. }
+            | Self::Unsettled { .. }
+            | Self::NotADirectory { .. }
+            | Self::Unsupported(..)
+            | Self::LimitExceeded(..)
+            | Self::Changed(..)
+            | Self::SizeMismatch { .. }
+            | Self::Local { .. }
+            | Self::LocalFile { .. }
+            | Self::CommitUnknown { .. } => {}
         }
         self
     }
@@ -1378,7 +1449,6 @@ impl fmt::Display for Error {
                 write!(f, "all {limit} {pool} places in use")
             }
             Error::WorkerSpawn { role, .. } => write!(f, "cannot start the {} thread", role.name()),
-            Error::HandleKind => f.write_str("wrong file or directory handle kind"),
             Error::ForeignHandle => f.write_str("the handle was not opened by this session"),
             Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
@@ -1525,16 +1595,16 @@ impl From<Error> for io::Error {
         let kind = match &error {
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
-            | Error::HandleKind
             | Error::ForeignHandle
             | Error::CheckpointMismatch
             | Error::NotReady => io::ErrorKind::InvalidInput,
             Error::WorkerCapacity { .. } => io::ErrorKind::QuotaExceeded,
             Error::WorkerSpawn { source, .. }
             | Error::Spawn { source, .. }
-            | Error::Pipes { source, .. }
-            | Error::Local { source, .. }
-            | Error::LocalFile { source, .. } => straumr_time::lasting(source.kind()),
+            | Error::Pipes { source, .. } => straumr_time::lasting(source.kind()),
+            Error::Local { source, .. } | Error::LocalFile { source, .. } => {
+                straumr_time::lasting(source.kind())
+            }
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
             Error::Closed(_) => io::ErrorKind::ConnectionAborted,
@@ -1645,6 +1715,85 @@ impl Fault {
 
 /// What the client's own functions give.
 pub(crate) type Res<T> = std::result::Result<T, Fault>;
+
+macro_rules! categories {
+    ($($variant:ident),* $(,)?) => {
+        /// Classification without private details.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum ErrorKind {
+            $(#[doc=concat!("See [`Error::",stringify!($variant),"`].")] $variant,)*
+        }
+        impl Error {
+            /// Category of the outer error.
+            pub fn kind(&self) -> ErrorKind {
+                match self { $(Self::$variant { .. } => ErrorKind::$variant,)* }
+            }
+        }
+    };
+}
+
+categories! {
+    InvalidConfig,
+    InvalidPath,
+    ForeignHandle,
+    CheckpointMismatch,
+    NotReady,
+    Internal,
+    RandomUnavailable,
+    TemporaryNameCollision,
+    Spawn,
+    Pipes,
+    WorkerCapacity,
+    WorkerSpawn,
+    Connect,
+    HostKey,
+    Authentication,
+    TimedOut,
+    Closed,
+    Disconnected,
+    Protocol,
+    UnsafeName,
+    Status,
+    Unconfirmed,
+    DirectoryCheck,
+    PartialRead,
+    PartialWrite,
+    Unsettled,
+    NotADirectory,
+    Unsupported,
+    LimitExceeded,
+    Changed,
+    SizeMismatch,
+    Local,
+    LocalFile,
+    CommitUnknown,
+}
+
+/// Bounded fields safe for diagnostic output.
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorMetadata {
+    /// Outer error.
+    pub kind: ErrorKind,
+    /// Attempt that failed.
+    pub session: Option<straumr_diagnostics::SessionId>,
+    /// Server refusal.
+    pub status: Option<StatusCode>,
+    dropped: Option<crate::change::DroppedCounts>,
+}
+impl fmt::Display for ErrorMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} session={:?} status={:?}",
+            self.kind, self.session, self.status
+        )?;
+        if let Some(dropped) = self.dropped {
+            write!(f, " {dropped:?}")?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests;

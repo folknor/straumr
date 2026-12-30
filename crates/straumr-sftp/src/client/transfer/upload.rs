@@ -1,6 +1,7 @@
 //! Write window and in-order checkpoint accounting.
 use super::super::*;
 use super::StartUpload;
+use crate::change::{UploadStep, UploadTarget};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
@@ -36,7 +37,20 @@ pub(in crate::client) struct Writes<'a> {
     seen: crate::ReplyCount,
 }
 
+/// Only this module can submit a write against a live upload window.
+pub(crate) struct CheckpointWrite(());
 impl Writes<'_> {
+    fn submit(&mut self, session: &mut Session, handle: &FileHandle, data: &[u8]) -> Result<()> {
+        let end = self
+            .next
+            .advance(crate::ByteCount::new(data.len() as u64))?;
+        let ticket =
+            session.checkpoint(CheckpointWrite(()), calls::write(handle, self.next, data))?;
+        self.pending.push_back(PendingWrite { ticket, end });
+        self.next = end;
+        Ok(())
+    }
+
     fn can_queue(&self) -> bool {
         !self.ended && matches!(self.stop, Stop::Running) && self.pending.len() < self.window.get()
     }
@@ -134,8 +148,14 @@ impl<T: Transport> Client<T> {
             }
         }
         let handle = self.changes.last_handle()?;
-        self.send_file(path, &handle, source, options, &mut checkpoint.offset)
-            .await?;
+        self.send_file(
+            UploadTarget::Direct(path),
+            &handle,
+            source,
+            options,
+            &mut checkpoint.offset,
+        )
+        .await?;
         Ok(checkpoint.offset.prefix())
     }
 
@@ -143,7 +163,7 @@ impl<T: Transport> Client<T> {
     async fn cut_back(
         &mut self,
         path: &RemotePath,
-        handle: &Handle,
+        handle: &FileHandle,
         offset: crate::Offset,
     ) -> Res<()> {
         let unsupported = Error::Unsupported(Capability::OpenFileSize);
@@ -155,30 +175,38 @@ impl<T: Transport> Client<T> {
         if size < offset.prefix() {
             return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
         }
-        self.set_handle_attrs(path, handle, AttrPatch::with_size(offset.prefix()))
-            .await
+        self.change(Prepared::fset_stat(
+            path,
+            handle,
+            &AttrPatch::with_size(offset.prefix()),
+        ))
+        .await
     }
 
-    async fn set_handle_attrs(
+    async fn upload_step(
         &mut self,
-        path: &RemotePath,
-        handle: &Handle,
-        attrs: AttrPatch,
+        target: UploadTarget<'_>,
+        handle: &FileHandle,
+        step: UploadStep<'_>,
     ) -> Res<()> {
-        self.change(Prepared::fset_stat(path, handle, &attrs)).await
+        let id = self
+            .changes
+            .upload_step(self.connection.active().await?, target, handle, step)?;
+        self.accepted(id).await
     }
 
     /// Write the source to an open file and close it.
     pub(in crate::client) async fn send_file<S: Source>(
         &mut self,
-        path: &RemotePath,
-        handle: &Handle,
+        target: UploadTarget<'_>,
+        handle: &FileHandle,
         source: &mut S,
         options: &UploadOptions,
         acknowledged: &mut crate::Offset,
     ) -> Res<()> {
+        let path = target.path();
         let mut writes = Writes {
-            window: self.transfer_window(),
+            window: self.transfer.requests,
             pending: VecDeque::new(),
             next: *acknowledged,
             ended: false,
@@ -210,23 +238,21 @@ impl<T: Transport> Client<T> {
         // Only now, since the final mode can allow others to read the file, and
         // forbid its owner to open it again. Before the flush, which covers it.
         if let Some(attrs) = options.mode.final_attrs() {
-            self.set_handle_attrs(path, handle, attrs).await?;
+            self.upload_step(target, handle, UploadStep::Attributes(&attrs))
+                .await?;
         }
         if options.durability == crate::Durability::Fsync {
-            self.change(Prepared::fsync(path, handle)).await?;
+            self.upload_step(target, handle, UploadStep::Sync).await?;
         }
         // Some servers report a full disk or quota only here.
-        let id = self
-            .changes
-            .close_transient(self.connection.active().await?, path, handle)?;
-        self.accepted(id).await
+        self.upload_step(target, handle, UploadStep::Close).await
     }
 
     /// Send all of the source and wait for the answers, or up to a refusal and
     /// the answers to what was sent before it.
     async fn send_data<S: Source>(
         &mut self,
-        handle: &Handle,
+        handle: &FileHandle,
         source: &mut S,
         writes: &mut Writes<'_>,
     ) -> Res<()> {
@@ -239,11 +265,7 @@ impl<T: Transport> Client<T> {
                 };
                 writes.ended = filled < buf.len();
                 if filled != 0 {
-                    let end = writes.next.advance(crate::ByteCount::new(filled as u64))?;
-                    let request = calls::write(handle, writes.next, &buf[..filled]);
-                    let id = self.admit(request).await?;
-                    writes.pending.push_back(PendingWrite { ticket: id, end });
-                    writes.next = end;
+                    writes.submit(self.connection.active().await?, handle, &buf[..filled])?;
                 }
             } else if writes.stop.final_failure() || writes.pending.is_empty() {
                 return Ok(());
@@ -277,11 +299,8 @@ impl<T: Transport> Client<T> {
             let Some(count) = read.await? else {
                 return Ok(None);
             };
-            let count =
-                crate::transport::checked_read(count, room).map_err(|source| Error::Local {
-                    operation,
-                    source: source.into(),
-                })?;
+            let count = crate::transport::checked_read(count, room)
+                .map_err(|source| Error::Local { operation, source })?;
             if count == 0 {
                 break;
             }

@@ -39,43 +39,28 @@ pub(crate) fn open_regular(
         .then_some((file, crate::ByteCount::new(meta.len()))))
 }
 
-/// Preserve the opening step across the stream adapter, which only carries I/O errors.
+/// Operation and cause travel together through the local adapters.
 #[derive(Debug)]
 pub(crate) struct Step {
     pub(crate) operation: crate::LocalOp,
-    pub(crate) source: crate::IoCause,
+    pub(crate) source: crate::LocalFault,
 }
-
-impl std::fmt::Display for Step {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.operation.fmt(f)
+pub(crate) type LocalResult<T> = Result<T, Step>;
+impl Step {
+    pub(crate) fn kind(&self) -> io::ErrorKind {
+        self.source.kind()
     }
-}
-
-impl std::error::Error for Step
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.source)
-    }
-}
-
-fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> io::Error {
-    move |error| {
-        if error
-            .get_ref()
-            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Step>)
-        {
-            return error;
+    pub(crate) fn error(self) -> crate::Error {
+        crate::Error::Local {
+            operation: self.operation,
+            source: self.source,
         }
-        io::Error::new(
-            error.kind(),
-            Step {
-                operation,
-                source: error.into(),
-            },
-        )
+    }
+}
+pub(crate) fn at(operation: crate::LocalOp) -> impl FnOnce(io::Error) -> Step {
+    move |error| Step {
+        operation,
+        source: error.into(),
     }
 }
 
@@ -84,18 +69,22 @@ fn open_at(
     path: &Path,
     options: &mut OpenOptions,
     offset: crate::Offset,
-) -> io::Result<(File, crate::ByteCount)> {
-    let (mut file, length) = open_regular(path, options)?.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, crate::LocalFault::NotRegular)
-    })?;
+    operation: crate::LocalOp,
+) -> LocalResult<(File, crate::ByteCount)> {
+    let (mut file, length) = open_regular(path, options)
+        .map_err(at(operation))?
+        .ok_or(Step {
+            operation,
+            source: crate::LocalFault::NotRegular,
+        })?;
     if length < offset.prefix() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            crate::LocalFault::ShortPrefix {
+        return Err(Step {
+            operation,
+            source: crate::LocalFault::ShortPrefix {
                 required: offset,
                 actual: length,
             },
-        ));
+        });
     }
     if offset.get() != 0 {
         file.seek(SeekFrom::Start(offset.get()))
@@ -104,11 +93,17 @@ fn open_at(
     Ok((file, length))
 }
 
-fn open_source(path: &Path, offset: crate::Offset) -> io::Result<File> {
-    open_at(path, OpenOptions::new().read(true), offset).map(|(file, _)| file)
+fn open_source(path: &Path, offset: crate::Offset) -> LocalResult<File> {
+    open_at(
+        path,
+        OpenOptions::new().read(true),
+        offset,
+        crate::LocalOp::OpenSource,
+    )
+    .map(|(file, _)| file)
 }
 
-fn open_target(path: &Path, offset: crate::Offset) -> io::Result<File> {
+fn open_target(path: &Path, offset: crate::Offset) -> LocalResult<File> {
     open_target_with(path, offset, File::set_len)
 }
 
@@ -116,10 +111,14 @@ fn open_target_with(
     path: &Path,
     offset: crate::Offset,
     resize: impl FnOnce(&File, u64) -> io::Result<()>,
-) -> io::Result<File> {
+) -> LocalResult<File> {
     let options = &mut OpenOptions::new();
-    let (file, length) = open_at(path, options.write(true).create(offset.get() == 0), offset)
-        .map_err(at(crate::LocalOp::OpenTarget))?;
+    let (file, length) = open_at(
+        path,
+        options.write(true).create(offset.get() == 0),
+        offset,
+        crate::LocalOp::OpenTarget,
+    )?;
     // Only where there is something to cut off. ext4 as it is usually mounted writes a file out
     // as it is closed if it was cut to nothing, also one that had just been made.
     if length > offset.prefix() {
@@ -260,10 +259,11 @@ mod blocking {
     use std::io::{self, Write};
     use std::path::Path;
 
-    use super::Place;
+    use super::{LocalResult, Place, at};
+    use crate::LocalOp;
 
-    pub(crate) fn open_upload(path: &Path, offset: crate::Offset) -> io::Result<File> {
-        let place = Place::new(path)?;
+    pub(crate) fn open_upload(path: &Path, offset: crate::Offset) -> LocalResult<File> {
+        let place = Place::new(path).map_err(at(LocalOp::OpenSource))?;
         place.let_pass_blocking();
         super::open_source(&place.path, offset)
     }
@@ -279,25 +279,31 @@ mod blocking {
             Ok(Self::Closed(Place::new(path)?, offset))
         }
 
-        fn file(&mut self) -> io::Result<&mut File> {
+        pub(super) fn file(&mut self) -> LocalResult<&mut File> {
             if let Self::Closed(place, offset) = self {
                 place.let_pass_blocking();
                 *self = Self::Open(super::open_target(&place.path, *offset)?);
             }
             match self {
                 Self::Open(file) => Ok(file),
-                Self::Closed(..) => Err(io::ErrorKind::NotFound.into()),
+                Self::Closed(..) => Err(at(LocalOp::OpenTarget)(io::ErrorKind::NotFound.into())),
             }
         }
     }
 
-    impl Write for BlockingFile {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.file()?.write(buf)
+    impl crate::transport::Sink for BlockingFile {
+        fn poll_write(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<LocalResult<usize>> {
+            std::task::Poll::Ready(self.file()?.write(buf).map_err(at(LocalOp::WriteSink)))
         }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.file()?.flush()
+        fn poll_flush(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<LocalResult<()>> {
+            std::task::Poll::Ready(self.file()?.flush().map_err(at(LocalOp::FlushSink)))
         }
     }
 }
@@ -505,7 +511,7 @@ mod tests {
                         .unwrap();
                 } else {
                     let mut file = BlockingFile::new(&to, crate::Offset::default()).unwrap();
-                    file.write_all(b"new").unwrap();
+                    file.file().unwrap().write_all(b"new").unwrap();
                 }
             });
             waiting

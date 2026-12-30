@@ -269,7 +269,7 @@ impl Drop for Worker {
             match self {
                 Self::Collector(state) => {
                     if state.lock().reading() {
-                        record(state, &[], Err(lost()));
+                        record(state, &[], Err(lost().into()));
                     }
                 }
                 #[cfg(feature = "tokio")]
@@ -333,9 +333,9 @@ pub(crate) enum CollectionStep {
 pub(crate) fn record(
     state: &KnownLock<ProcessFailure>,
     buf: &[u8],
-    result: io::Result<usize>,
+    result: Result<usize, crate::LocalFault>,
 ) -> CollectionStep {
-    let result = result.map_err(|error| PipeFailure::untold(PipeOp::ReadStderr, error));
+    let result = result.map_err(|error| PipeFailure::from_fault(PipeOp::ReadStderr, error));
     let failure = result.as_ref().err().cloned();
     let mut state = state.lock();
     if state.phase != Phase::Running {
@@ -446,7 +446,9 @@ pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> Disposition {
     let mut state = state.lock();
     state.phase = Phase::Retired;
     match &state.observation {
-        Termination::Failed(failure) if is_gone(&failure.source) => Disposition::Relinquish,
+        Termination::Failed(failure) if failure.source.as_io().is_some_and(is_gone) => {
+            Disposition::Relinquish
+        }
         _ => Disposition::Reap,
     }
 }
@@ -664,8 +666,8 @@ pub(crate) struct StderrPoll(Backoff);
 
 #[cfg(any(windows, all(feature = "tokio", test)))]
 impl StderrPoll {
-    pub(crate) fn delay(&mut self, read: &io::Result<usize>) -> Option<Duration> {
-        match read.as_ref().err().map(io::Error::kind) {
+    pub(crate) fn delay(&mut self, kind: Option<io::ErrorKind>) -> Option<Duration> {
+        match kind {
             Some(io::ErrorKind::WouldBlock) => Some(self.0.next()),
             Some(io::ErrorKind::Interrupted) => None,
             _ => {
@@ -687,6 +689,7 @@ fn reaper_failure(reason: ReaperRefused) -> crate::Error {
     match reason {
         ReaperRefused::Full(full) => crate::Error::worker_capacity(role, full),
         ReaperRefused::Thread(source) => crate::Error::WorkerSpawn {
+            session: None,
             role,
             source: source.into(),
         },
@@ -735,6 +738,7 @@ pub(crate) fn spawn_error(
     program_choice: crate::ProgramChoice,
 ) -> crate::Error {
     crate::Error::Spawn {
+        session: None,
         program_choice,
         source: source.into(),
     }
@@ -771,6 +775,7 @@ pub enum PipeStage {
 impl PipeStage {
     pub(crate) fn error(self, source: std::io::Error) -> crate::Error {
         crate::Error::Pipes {
+            session: None,
             stage: self,
             source: source.into(),
         }

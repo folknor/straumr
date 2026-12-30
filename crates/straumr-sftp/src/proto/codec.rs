@@ -11,11 +11,29 @@ use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
 use crate::error::{Error, Result, Violation, protocol};
 use crate::limits::SPARE_DATA;
 pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
-use crate::model::{
-    AttrPatch, Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times,
-};
+use crate::model::{AttrPatch, Attrs, FileType, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 use crate::{ForeignText, Limit, PathPair, RemotePath, SymlinkTarget};
 use std::fmt;
+
+/// Opaque bytes decoded from a HANDLE reply. No session authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RawHandle(Vec<u8>);
+impl RawHandle {
+    pub(crate) fn raw(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+    /// Exact bytes supplied by the server.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl fmt::Debug for RawHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RawHandle")
+            .field(&Hidden(self.0.len()))
+            .finish()
+    }
+}
 
 /// The bytes of a message's length prefix.
 pub(crate) const PREFIX: usize = std::mem::size_of::<u32>();
@@ -25,8 +43,11 @@ pub(crate) const fn frame_len(body: usize) -> usize {
 }
 
 // Message type, request ID and length-prefixed handle.
-pub(crate) const MAX_CLOSE_FRAME: usize =
-    frame_len(1 + std::mem::size_of::<u32>() + frame_len(MAX_HANDLE));
+const HEADER: usize = 1 + size_of::<u32>();
+pub(crate) const MAX_CLOSE_FRAME: usize = frame_len(HEADER + frame_len(MAX_HANDLE));
+pub(crate) const fn write_header(handle_len: usize) -> usize {
+    HEADER + frame_len(handle_len) + size_of::<u64>() + PREFIX
+}
 
 mod metadata;
 mod wire;
@@ -45,15 +66,15 @@ pub enum Request<'a> {
         attrs: &'a AttrPatch,
     },
     Close {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
     },
     Read {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
         offset: crate::Offset,
         len: crate::ReadLength,
     },
     Write {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
         offset: crate::Offset,
         data: &'a [u8],
     },
@@ -61,21 +82,21 @@ pub enum Request<'a> {
         path: &'a RemotePath,
     },
     Fstat {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
     },
     SetStat {
         path: &'a RemotePath,
         attrs: &'a AttrPatch,
     },
     FsetStat {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
         attrs: &'a AttrPatch,
     },
     OpenDir {
         path: &'a RemotePath,
     },
     ReadDir {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
     },
     Remove {
         path: &'a RemotePath,
@@ -106,7 +127,7 @@ pub enum Request<'a> {
     PosixRename(PathPair<'a>),
     /// [`Extension::FSYNC`].
     Fsync {
-        handle: &'a Handle,
+        handle: &'a RawHandle,
     },
     /// [`Extension::STATVFS`].
     StatVfs {
@@ -234,6 +255,8 @@ impl Request<'_> {
         let mut body = RequestBody {
             out,
             remaining: limit.min(MAX_PACKET),
+            operation: self.operation(),
+            limit: limit.min(MAX_PACKET),
         };
         if let Err(error) = self.encode_body(id, &mut body) {
             out.truncate(start);
@@ -248,7 +271,7 @@ impl Request<'_> {
 
     // Type, id, handle string, offset and data length.
     pub(crate) fn write_room(limit: usize, handle_len: usize) -> usize {
-        limit.saturating_sub(1 + 4 + frame_len(handle_len) + 8 + 4)
+        limit.saturating_sub(write_header(handle_len))
     }
 
     fn encode_body(&self, id: crate::RequestId, out: &mut RequestBody<'_>) -> Result<()> {
@@ -365,7 +388,7 @@ impl std::fmt::Debug for Name {
 #[non_exhaustive]
 pub enum Reply {
     Status(Status),
-    Handle(Handle),
+    Handle(RawHandle),
     Data(Vec<u8>),
     Name(Vec<Name>),
     Attrs(Attrs),
@@ -481,7 +504,7 @@ impl Message {
                 if handle.len() > MAX_HANDLE {
                     return Err(protocol(Violation::HandleTooLong));
                 }
-                Reply::Handle(Handle::raw(handle.to_vec()))
+                Reply::Handle(RawHandle::raw(handle.to_vec()))
             }
             Tag::Data => {
                 let bytes = r.bytes()?;

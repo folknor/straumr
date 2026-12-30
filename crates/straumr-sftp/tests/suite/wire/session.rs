@@ -7,14 +7,20 @@ fn ready() -> Session {
     session
 }
 
-fn opened(session: &mut Session, dir: bool, bytes: &[u8]) -> Handle {
+fn opened(session: &mut Session, bytes: &[u8]) -> straumr_sftp::FileHandle {
     let p = common::remote("p");
-    let ticket = if dir {
-        session.request(calls::open_dir(&p))
-    } else {
-        session.request(calls::open(&p, OpenOptions::read(), &AttrPatch::default()))
-    }
-    .unwrap();
+    let ticket = session
+        .request(calls::open_read(&p, &AttrPatch::default()))
+        .unwrap();
+    let request = session.take_output();
+    let id = u32::from_be_bytes(request[5..9].try_into().unwrap());
+    session.receive(&handle(id, bytes)).unwrap();
+    session.take_reply(ticket).unwrap().unwrap().unwrap()
+}
+
+fn directory(session: &mut Session, bytes: &[u8]) -> straumr_sftp::DirHandle {
+    let p = common::remote("p");
+    let ticket = session.request(calls::open_dir(&p)).unwrap();
     let request = session.take_output();
     let id = u32::from_be_bytes(request[5..9].try_into().unwrap());
     session.receive(&handle(id, bytes)).unwrap();
@@ -22,11 +28,11 @@ fn opened(session: &mut Session, dir: bool, bytes: &[u8]) -> Handle {
 }
 
 #[test]
-fn raw_foreign_and_wrong_kind_handles_are_not_queued() {
+fn foreign_handles_are_not_queued() {
     let mut a = ready();
     let mut b = ready();
-    let file = opened(&mut a, false, b"h");
-    let dir = opened(&mut a, true, b"h");
+    let file = opened(&mut a, b"h");
+    let dir = directory(&mut a, b"h");
     assert!(matches!(
         b.request(calls::close(&file)),
         Err(Error::ForeignHandle)
@@ -36,24 +42,20 @@ fn raw_foreign_and_wrong_kind_handles_are_not_queued() {
         Err(Error::ForeignHandle)
     ));
     assert!(matches!(
-        a.request(calls::read(
-            &decoded(b"h"),
+        b.request(calls::read_dir(&dir)),
+        Err(Error::ForeignHandle)
+    ));
+    assert!(matches!(
+        b.request(calls::read(
+            &file,
             straumr_sftp::Offset::new(0),
             straumr_sftp::ReadLength::new(1)
         )),
         Err(Error::ForeignHandle)
     ));
     assert!(matches!(
-        a.request(calls::read(
-            &dir,
-            straumr_sftp::Offset::new(0),
-            straumr_sftp::ReadLength::new(1)
-        )),
-        Err(Error::HandleKind)
-    ));
-    assert!(matches!(
-        a.request(calls::read_dir(&file)),
-        Err(Error::HandleKind)
+        b.request(calls::fstat(&dir)),
+        Err(Error::ForeignHandle)
     ));
     assert!(a.output().is_empty() && b.output().is_empty());
 }
@@ -107,7 +109,7 @@ fn debug_shows_no_file_contents() {
         );
     }
     let mut session = ready();
-    let file = opened(&mut session, false, b"h");
+    let file = opened(&mut session, b"h");
     let write = calls::write(&file, straumr_sftp::Offset::new(0), secret);
     let mut shown = format!("{write:?}");
     session.request(write).unwrap();
@@ -158,10 +160,10 @@ fn a_foreign_ticket_cannot_consume_a_reply() {
 
 #[test]
 fn every_typed_call_takes_its_wire_reply() {
-    fn check<R>(
+    fn check<R, E>(
         seen: &mut Headers,
         session: &mut Session,
-        call: Call<'_, R>,
+        call: Call<'_, R, E>,
         response: &[u8],
     ) -> R {
         let ticket = session.request(call).unwrap();
@@ -188,18 +190,29 @@ fn every_typed_call_takes_its_wire_reply() {
     let q = common::remote("b");
     let pair = PathPair { from: &p, to: &q };
     let target = SymlinkTarget::new("t").unwrap();
-    let file = opened(&mut session, false, b"h");
-    let directory = opened(&mut session, true, b"h");
+    let file = opened(&mut session, b"h");
+    let directory = directory(&mut session, b"h");
     let a = AttrPatch::default();
-    for call in [
-        calls::open(&p, OpenOptions::read(), &a),
-        calls::open_dir(&p),
-    ] {
-        assert_eq!(
-            check(&mut seen, &mut session, call, &handle(0, b"h")).as_bytes(),
-            file.as_bytes()
-        );
-    }
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::open(&p, OpenOptions::read(), &a),
+            &handle(0, b"h")
+        )
+        .as_bytes(),
+        file.as_bytes()
+    );
+    assert_eq!(
+        check(
+            &mut seen,
+            &mut session,
+            calls::open_dir(&p),
+            &handle(0, b"h")
+        )
+        .as_bytes(),
+        file.as_bytes()
+    );
     for call in [calls::stat(&p), calls::lstat(&p), calls::fstat(&file)] {
         assert_eq!(
             check(&mut seen, &mut session, call, &attrs(0, 7, 1))
@@ -208,9 +221,14 @@ fn every_typed_call_takes_its_wire_reply() {
             Some(7)
         );
     }
+    check(
+        &mut seen,
+        &mut session,
+        calls::write(&file, straumr_sftp::Offset::new(0), b"a"),
+        &status(0, 0),
+    );
     for call in [
         calls::close(&file),
-        calls::write(&file, straumr_sftp::Offset::new(0), b"a"),
         calls::set_stat(&p, &a),
         calls::fset_stat(&file, &a),
         calls::remove(&p),
@@ -323,31 +341,33 @@ fn unfit_replies_end_the_session() {
         (Op::Stat, [attrs(1, 1, 1), attrs(1, 1, 1)].concat()),
     ] {
         let mut session = ready();
-        let file = opened(&mut session, false, b"h");
-        let request = match operation {
-            Op::Read => calls::read(
-                &file,
-                straumr_sftp::Offset::new(0),
-                straumr_sftp::ReadLength::new(4),
-            )
-            .erase(),
-            Op::Close => calls::close(&file).erase(),
-            Op::Stat => calls::stat(&path).erase(),
-            Op::OpenDir => calls::open_dir(&path).erase(),
+        let file = opened(&mut session, b"h");
+        let request = |session: &mut Session| match operation {
+            Op::Read => session.request(
+                calls::read(
+                    &file,
+                    straumr_sftp::Offset::new(0),
+                    straumr_sftp::ReadLength::new(4),
+                )
+                .erase(),
+            ),
+            Op::Close => session.request(calls::close(&file).erase()),
+            Op::Stat => session.request(calls::stat(&path).erase()),
+            Op::OpenDir => session.request(calls::open_dir(&path).erase()),
             _ => unreachable!(),
         };
-        session.request(request).unwrap();
+        request(&mut session).unwrap();
         session.take_output();
         let error = session.receive(&reply).unwrap_err();
         assert!(
             matches!(error, Error::Protocol { .. }),
-            "{request:?}: {error}"
+            "{operation:?}: {error}"
         );
         assert!(!error.to_string().contains("not yet sent"));
         assert!(!session.is_usable());
-        assert!(matches!(session.request(request), Err(Error::Disconnected)));
+        assert!(matches!(request(&mut session), Err(Error::Disconnected)));
         assert!(matches!(
-            session.close_abandoned(&decoded(b"h")),
+            session.close_abandoned(&file),
             Err(Error::Disconnected)
         ));
         assert!(session.output().is_empty());
@@ -457,7 +477,7 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
     }
     assert!(matches!(
         session.request(calls::open_dir(&common::remote("p"))),
-        Err(Error::LimitExceeded(Limit::Outstanding))
+        Err(Error::LimitExceeded(Limit::Outstanding(_)))
     ));
     session.take_output();
     session.abandon_all().unwrap();
@@ -510,8 +530,8 @@ proptest! {
     ) {
         let start = || {
             let mut session = ready();
-            let dir=opened(&mut session,true,b"h");
-            let file=opened(&mut session,false,b"i");
+            let dir=directory(&mut session, b"h");
+            let file=opened(&mut session, b"i");
             for _ in 0..3 {
                 session.request(calls::open_dir(&RemotePath::new(b"p").unwrap())).unwrap();
             }
@@ -660,7 +680,7 @@ fn uncollected_replies_count_as_outstanding() {
 fn the_longest_handle_fits_an_abandoned_close() {
     let mut session = ready();
     let bytes = [0xff; 256];
-    let handle = opened(&mut session, false, &bytes);
+    let handle = opened(&mut session, &bytes);
     session.close_abandoned(&handle).unwrap();
     assert_eq!(
         session.take_output(),
@@ -673,7 +693,7 @@ fn cleanup_respects_slots_held_by_uncollected_handles() {
     use straumr_sftp::session::MAX_OUTSTANDING;
     let mut session = ready();
     let path = common::remote("dir");
-    let handle_to_close = opened(&mut session, false, b"h");
+    let handle_to_close = opened(&mut session, b"h");
     for _ in 0..MAX_OUTSTANDING {
         session.request(calls::open_dir(&path)).unwrap();
     }
@@ -684,7 +704,7 @@ fn cleanup_respects_slots_held_by_uncollected_handles() {
     }
     assert!(matches!(
         session.close_abandoned(&handle_to_close),
-        Err(Error::LimitExceeded(Limit::Cleanup))
+        Err(Error::LimitExceeded(Limit::Cleanup(_)))
     ));
     session.abandon_all().unwrap();
     assert_eq!(session.outstanding().get(), 2 * MAX_OUTSTANDING);

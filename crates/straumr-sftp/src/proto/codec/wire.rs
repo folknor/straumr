@@ -50,19 +50,24 @@ pub(super) fn put_u32(out: &mut Vec<u8>, value: u32) {
 pub(super) struct RequestBody<'a> {
     pub(super) out: &'a mut Vec<u8>,
     pub(super) remaining: usize,
+    pub(super) operation: crate::Op,
+    pub(super) limit: usize,
 }
 
 impl RequestBody<'_> {
     fn reserve_bytes(&mut self, len: usize) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(len)
-            .ok_or(Error::LimitExceeded(Limit::RequestTooLong))?;
+        self.remaining =
+            self.remaining
+                .checked_sub(len)
+                .ok_or(Error::LimitExceeded(Limit::RequestTooLong {
+                    operation: self.operation,
+                    limit: self.limit,
+                }))?;
         Ok(())
     }
 
     pub(super) fn head(&mut self, kind: u8, id: crate::RequestId) -> Result<()> {
-        self.reserve_bytes(5)?;
+        self.reserve_bytes(HEADER)?;
         self.out.push(kind);
         put_u32(self.out, id.get());
         Ok(())
@@ -81,7 +86,12 @@ impl RequestBody<'_> {
     }
 
     pub(super) fn length(&mut self, len: usize) -> Result<()> {
-        self.u32(u32::try_from(len).map_err(|_| Error::LimitExceeded(Limit::RequestTooLong))?)
+        self.u32(u32::try_from(len).map_err(|_| {
+            Error::LimitExceeded(Limit::RequestTooLong {
+                operation: self.operation,
+                limit: self.limit,
+            })
+        })?)
     }
 
     pub(super) fn bytes(&mut self, bytes: &[u8]) -> Result<()> {

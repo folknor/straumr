@@ -79,8 +79,9 @@ fn local_files_resume_and_preserve_unopened_destination() {
             .upload_file(&source, &remote, &UploadOptions::default(), &mut upload)
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::LocalFile { source, .. }
-            if source.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(error, Error::LocalFile { source:straumr_sftp::LocalFault::ShortPrefix{required,actual}, .. } if required.get()>actual.get())
+        );
         assert_eq!(upload, before);
         fs::write(&target, b"abc stale bytes").unwrap();
         let mut download = DownloadCheckpoint::default();

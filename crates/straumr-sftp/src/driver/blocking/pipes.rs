@@ -31,17 +31,17 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
         &mut self,
         wanted: rustix::event::PollFlags,
         mut call: impl FnMut(&mut T) -> io::Result<R>,
-    ) -> io::Result<Option<R>> {
+    ) -> PipeResult<Option<R>> {
         use rustix::event::{PollFd, PollFlags, poll};
         let mut broken = false;
         loop {
             match call(&mut self.pipe) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return result.map(Some),
+                result => return result.map(Some).map_err(Into::into),
             }
             // It would wake poll again at once: end instead of spinning.
             if broken {
-                return Err(io::Error::other(crate::LocalFault::TerminalReadiness));
+                return Err(crate::LocalFault::TerminalReadiness);
             }
             let mut fds = [
                 PollFd::new(&self.pipe, wanted),
@@ -50,7 +50,7 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
             match poll(&mut fds, None) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(io::Error::from(error).into()),
             }
             if !fds[1].revents().is_empty() {
                 return Ok(None);
@@ -65,25 +65,25 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
 }
 
 #[cfg(unix)]
-impl<T: Read + std::os::fd::AsFd> Read for ChildPipe<T> {
+impl<T: Read + std::os::fd::AsFd> PipeRead for ChildPipe<T> {
     /// Nothing, as at the end of the pipe, once the session has stopped.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize> {
         let count = self.call(rustix::event::PollFlags::IN, |pipe| pipe.read(buf))?;
         Ok(count.unwrap_or(0))
     }
 }
 
 #[cfg(unix)]
-impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
+impl<T: Write + std::os::fd::AsFd> PipeWrite for ChildPipe<T> {
     /// Interrupted once the session has stopped. The writer looks at that before
     /// it tries again.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write_pipe(&mut self, buf: &[u8]) -> PipeResult<usize> {
         let count = self.call(rustix::event::PollFlags::OUT, |pipe| pipe.write(buf))?;
         count.ok_or_else(|| io::ErrorKind::Interrupted.into())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.pipe.flush()
+    fn flush_pipe(&mut self) -> PipeResult<()> {
+        self.pipe.flush().map_err(crate::LocalFault::transport)
     }
 }
 

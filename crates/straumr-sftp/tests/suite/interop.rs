@@ -548,8 +548,9 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
             &mut checkpoint,
         )
         .unwrap_err();
-    assert!(matches!(error, Error::LocalFile { source, .. }
-        if source.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        matches!(error, Error::LocalFile { source:straumr_sftp::LocalFault::ShortPrefix{required,actual}, .. } if required.get()>actual.get())
+    );
     assert_eq!(checkpoint, before);
     assert_eq!(fs::metadata(dir.path("up")).unwrap().len(), 120_000);
     sftp.upload_with(

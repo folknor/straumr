@@ -11,7 +11,7 @@ use std::time::Instant;
 use straumr_time::Deadline;
 
 use crate::error::Failure;
-use crate::session::{ReceiveError, Session};
+use crate::session::{Managed as Session, ReceiveError};
 
 pub(crate) fn deadline_poll(deadline: Deadline, now: Instant) -> Poll<()> {
     if deadline.passed(now) {
@@ -148,21 +148,20 @@ pub(crate) trait Transport {
     fn abort(&mut self);
 }
 
+use crate::LocalOp;
+use crate::local::{LocalResult, Step, at};
 /// Where the bytes of an upload come from.
 pub(crate) trait Source {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<LocalResult<usize>>;
 }
 
 /// Where the bytes of a download go.
 pub(crate) trait Sink {
-    fn write_error(_: &crate::RemotePath, source: io::Error) -> crate::Error {
-        crate::Error::Local {
-            operation: crate::LocalOp::WriteSink,
-            source: source.into(),
-        }
+    fn write_error(_: &crate::RemotePath, step: Step) -> crate::Error {
+        step.error()
     }
-    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<LocalResult<usize>>;
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<LocalResult<()>>;
 }
 
 /// The allocation limit is independent of the remote file offset limit.
@@ -187,14 +186,17 @@ pub(crate) fn reserve<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()
 }
 
 impl Sink for Collection {
-    fn write_error(path: &crate::RemotePath, _: io::Error) -> crate::Error {
+    fn write_error(path: &crate::RemotePath, _: Step) -> crate::Error {
         crate::Error::LimitExceeded(crate::Limit::Collection(path.clone()))
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.append(data, isize::MAX as usize))
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<LocalResult<usize>> {
+        Poll::Ready(
+            self.append(data, isize::MAX as usize)
+                .map_err(at(LocalOp::WriteSink)),
+        )
     }
 
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<LocalResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -212,7 +214,10 @@ fn collection_failures_preserve_the_existing_prefix() {
         io::ErrorKind::OutOfMemory
     );
     let path = crate::RemotePath::new("/file").unwrap();
-    let error = Collection::write_error(&path, sink.append(b"x", 3).unwrap_err());
+    let error = Collection::write_error(
+        &path,
+        at(LocalOp::WriteSink)(sink.append(b"x", 3).unwrap_err()),
+    );
     assert!(matches!(error, crate::Error::LimitExceeded(crate::Limit::Collection(p)) if p == path));
     assert_eq!(sink.0, b"one");
 }
@@ -221,43 +226,37 @@ fn collection_failures_preserve_the_existing_prefix() {
 pub(crate) struct Blocking<T>(pub(crate) T);
 
 impl<T: Read> Source for Blocking<T> {
-    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.0.read(buf))
+    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<LocalResult<usize>> {
+        Poll::Ready(self.0.read(buf).map_err(at(LocalOp::ReadSource)))
     }
 }
 
 impl<T: Write> Sink for Blocking<T> {
-    fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.0.write(buf))
+    fn poll_write(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<LocalResult<usize>> {
+        Poll::Ready(self.0.write(buf).map_err(at(LocalOp::WriteSink)))
     }
 
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.0.flush())
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<LocalResult<()>> {
+        Poll::Ready(self.0.flush().map_err(at(LocalOp::FlushSink)))
     }
 }
 
 /// Both drivers offer nonempty slices. Only a valid count is progress.
-pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
+pub(crate) fn checked_write(count: usize, offered: usize) -> Result<usize, crate::LocalFault> {
     if count == 0 {
         return Err(io::ErrorKind::WriteZero.into());
     }
-    if count > offered {
-        return Err(io::Error::other(crate::LocalFault::Count {
-            offered: crate::model::Offered::new(offered),
-            claimed: crate::model::Claimed::new(count),
-        }));
-    }
-    Ok(count)
+    checked_read(count, offered)
 }
 
 /// A count beyond the buffer says nothing about what is in it, which can be left
 /// over from earlier reads.
-pub(crate) fn checked_read(count: usize, room: usize) -> io::Result<usize> {
+pub(crate) fn checked_read(count: usize, room: usize) -> Result<usize, crate::LocalFault> {
     if count > room {
-        return Err(io::Error::other(crate::LocalFault::Count {
+        return Err(crate::LocalFault::Count {
             offered: crate::model::Offered::new(room),
             claimed: crate::model::Claimed::new(count),
-        }));
+        });
     }
     Ok(count)
 }

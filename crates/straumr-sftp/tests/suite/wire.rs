@@ -45,11 +45,11 @@ use proptest::prelude::*;
 use straumr_sftp::proto::{Decoder, Extension, MAX_PACKET, Message, Reply, Request, init};
 use straumr_sftp::session::{Answer, Call, Session, calls};
 use straumr_sftp::{
-    AttrPatch, Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Handle, Limit,
-    Limits, Mode, OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
+    AttrPatch, Attrs, Capability, Error, ExtensionRecord, Extensions, FileType, Limit, Limits,
+    Mode, OpenOptions, Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
 };
 
-fn decoded(bytes: &[u8]) -> Handle {
+fn decoded(bytes: &[u8]) -> straumr_sftp::proto::RawHandle {
     let Message::Reply {
         reply: Reply::Handle(value),
         ..
@@ -377,7 +377,10 @@ fn write_accepts_a_full_packet_and_rejects_one_extra_byte() {
     }
     .encode(straumr_sftp::RequestId::new(2), &mut out)
     .unwrap_err();
-    assert!(matches!(error, Error::LimitExceeded(Limit::RequestTooLong)));
+    assert!(matches!(
+        error,
+        Error::LimitExceeded(Limit::RequestTooLong { .. })
+    ));
     assert_eq!(out, before);
 }
 
@@ -388,7 +391,10 @@ fn a_request_that_is_too_long_leaves_no_trace() {
     let error = Request::Stat { path: &path }
         .encode(straumr_sftp::RequestId::new(1), &mut out)
         .unwrap_err();
-    assert!(matches!(error, Error::LimitExceeded(Limit::RequestTooLong)));
+    assert!(matches!(
+        error,
+        Error::LimitExceeded(Limit::RequestTooLong { .. })
+    ));
     assert_eq!(out, b"before");
     for path in [b"".as_slice(), b"a\0b"] {
         let error = RemotePath::new(path).unwrap_err();

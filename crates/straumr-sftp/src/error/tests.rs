@@ -21,25 +21,28 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
     let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
     let errors = [
         Error::Spawn {
+            session: None,
             program_choice: crate::ProgramChoice::Configured,
             source: cause(),
         },
         Error::Pipes {
+            session: None,
             stage: crate::PipeStage::Wake,
             source: cause(),
         },
         Error::WorkerSpawn {
+            session: None,
             role: straumr_diagnostics::ThreadRole::Read,
             source: cause(),
         },
         Error::Local {
             operation: LocalOp::ReadSource,
-            source: cause(),
+            source: LocalFault::Io(cause()),
         },
         Error::LocalFile {
             path: "/local\nfile".into(),
             operation: LocalOp::OpenSource,
-            source: cause(),
+            source: LocalFault::Io(cause()),
         },
         Error::Closed(Failure {
             transport: Some(Box::new(PipeFailure::untold(
@@ -82,7 +85,7 @@ fn a_local_fault_inside_an_io_error_is_shown() {
     };
     let error = Error::Local {
         operation: LocalOp::ReadSource,
-        source: io::Error::other(fault).into(),
+        source: fault.clone(),
     };
     assert!(format!("{error:?}").contains(&format!("{fault:?}")));
 }
@@ -101,7 +104,7 @@ fn a_timeout_of_the_connection_is_its_end() {
     ] {
         let failure = PipeFailure::untold(operation, TimedOut.into());
         assert_eq!(failure.source.kind(), kind, "{operation:?}");
-        let original = straumr_time::ended_by(&failure.source);
+        let original = straumr_time::ended_by(failure.source.as_io().unwrap());
         assert_eq!(original.is_some(), kind == ConnectionAborted);
     }
 }
@@ -132,6 +135,7 @@ fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
         (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
     ] {
         let error = Error::Spawn {
+            session: None,
             program_choice: crate::ProgramChoice::Configured,
             source: local.into(),
         };

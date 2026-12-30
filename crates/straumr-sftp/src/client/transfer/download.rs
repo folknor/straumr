@@ -69,17 +69,12 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut super::DownloadState,
     ) -> Res<crate::ByteCount> {
         let attrs = AttrPatch::default();
-        let request = calls::open(path, OpenOptions::read(), &attrs);
+        let request = calls::open_read(path, &attrs);
         let handle = match self.call(request).await? {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
-        self.changes.remember(DroppedFile {
-            handle: handle.clone(),
-            path: path.clone(),
-            duty: CloseDuty::Discard,
-        });
-
+        self.changes.remember_download(handle.clone(), path.clone());
         let resumed = checkpoint.offset.get() > 0 && options.changes == crate::ChangePolicy::Verify;
         let known = checkpoint.snapshot;
         let attrs = if resumed && known != Snapshot::default() {
@@ -111,12 +106,12 @@ impl<T: Transport> Client<T> {
             next: Some(checkpoint.offset),
             end,
             window: if end.is_some() {
-                self.transfer_window().get()
+                self.transfer.requests.get()
             } else {
                 crate::limits::FIRST_READS
             },
-            maximum_window: self.transfer_window(),
-            chunk: self.read_chunk(),
+            maximum_window: self.transfer.requests,
+            chunk: self.transfer.read_bytes,
         };
         loop {
             // What was asked for and has arrived is delivered even if the
@@ -197,7 +192,7 @@ impl<T: Transport> Client<T> {
     async fn compare(
         &mut self,
         path: &RemotePath,
-        handle: &Handle,
+        handle: &FileHandle,
         known: Snapshot,
         checkpoint: &mut super::DownloadState,
         change: Change,

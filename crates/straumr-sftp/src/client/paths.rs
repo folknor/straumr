@@ -81,8 +81,17 @@ impl<T: Transport> Client<T> {
             if dir.is_root() && &dir != path {
                 break;
             }
-            if missing.len() >= crate::limits::MISSING_DIRS || dir.as_bytes().len() > traffic {
-                return Err(Error::LimitExceeded(Limit::DirectoryDepth).into());
+            if missing.len() >= crate::limits::MISSING_DIRS {
+                return Err(Error::LimitExceeded(Limit::DirectoryDepth(
+                    crate::limits::MISSING_DIRS,
+                ))
+                .into());
+            }
+            if dir.as_bytes().len() > traffic {
+                return Err(Error::LimitExceeded(Limit::DirectoryBytes(
+                    crate::limits::MISSING_DIR_BYTES,
+                ))
+                .into());
             }
             traffic -= dir.as_bytes().len();
             match self.directory(&dir).await? {
@@ -175,16 +184,12 @@ impl<T: Transport> Client<T> {
         self.finish(Ok(())).await
     }
 
-    async fn open_directory(&mut self, path: &RemotePath) -> Res<Handle> {
+    async fn open_directory(&mut self, path: &RemotePath) -> Res<crate::DirHandle> {
         let handle = match self.call(calls::open_dir(path)).await? {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
-        self.changes.remember(DroppedFile {
-            handle: handle.clone(),
-            path: path.clone(),
-            duty: CloseDuty::Discard,
-        });
+        self.changes.directories.push(handle.clone());
         Ok(handle)
     }
 

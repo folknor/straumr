@@ -23,7 +23,8 @@ pub(super) async fn collect(
         let read = stderr.read(&mut buf).await;
         let interrupted = matches!(&read, Err(error) if error.kind() == io::ErrorKind::Interrupted);
         if !interrupted
-            && crate::process::record(&tail, &buf, read) == crate::process::CollectionStep::Stop
+            && crate::process::record(&tail, &buf, read.map_err(Into::into))
+                == crate::process::CollectionStep::Stop
         {
             return;
         }
@@ -82,7 +83,10 @@ mod polled {
                     this.pause = None;
                 }
                 let result = this.reader.read(buf.initialize_unfilled());
-                if let Some(delay) = this.backoff.delay(&result) {
+                if let Some(delay) = this
+                    .backoff
+                    .delay(result.as_ref().err().map(io::Error::kind))
+                {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "Windows pipe readiness follows runtime time independently of session limits."

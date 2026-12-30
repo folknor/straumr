@@ -13,10 +13,10 @@ pub enum RejectedOption {
 
 impl RejectedOption {
     /// Minimum OpenSSH release required by this client for the named option.
-    pub fn required_version(self) -> &'static str {
+    pub fn required_version(self) -> (u8, u8) {
         match self {
-            Self::PermitRemoteOpen | Self::LogVerbose => "8.5",
-            Self::StdinNull => "8.7",
+            Self::PermitRemoteOpen | Self::LogVerbose => (8, 5),
+            Self::StdinNull => (8, 7),
         }
     }
 }
@@ -36,6 +36,10 @@ impl RejectedOption {
     pub(crate) fn hint(name: &str, config: crate::login::ConfigSource) -> Option<Self> {
         [Self::PermitRemoteOpen, Self::StdinNull, Self::LogVerbose]
             .into_iter()
-            .find(|option| option.applies(config) && option.name().eq_ignore_ascii_case(name))
+            .find(|option| option.applies(config) && same(option.name(), name))
     }
+}
+
+pub(crate) fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }

@@ -332,7 +332,7 @@ fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
         assert_eq!(sftp.transfer_limits().read_bytes.get(), 32768);
         assert!(matches!(
             sftp.stat(RemotePath::new(vec![1; packet]).unwrap()),
-            Err(Error::LimitExceeded(Limit::RequestTooLong))
+            Err(Error::LimitExceeded(Limit::RequestTooLong { .. }))
         ));
         let file = sftp
             .open(
@@ -345,7 +345,7 @@ fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
         if room == 0 {
             assert!(matches!(
                 result,
-                Err(Error::LimitExceeded(Limit::RequestTooLong))
+                Err(Error::LimitExceeded(Limit::NoWriteRoom { .. }))
             ));
         } else {
             result.unwrap();

@@ -15,17 +15,21 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 mod atomic;
+use crate::FileHandle;
 use crate::InterruptedUpload;
 use crate::client::Prepared;
-use crate::error::{Op, Result};
+use crate::error::Result;
 use crate::limits::MOST_KEPT;
-use crate::model::{AttrPatch, Handle, Mode, OpenOptions};
+use crate::model::{AttrPatch, Mode, OpenOptions};
 use crate::proto::{Status, StatusCode};
-use crate::session::Session;
+use crate::session::Managed as Session;
 use crate::session::{Answer, Ticket};
 use crate::text::ForeignText;
 use crate::{RemotePath, SymlinkTarget};
 use atomic::Upload;
+
+/// Only this ledger may admit changes on a managed session.
+pub(crate) struct Ledger(());
 
 /// Where a positional write places its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,23 +166,34 @@ pub enum Mutation {
     },
 }
 
-impl Mutation {
-    /// The request it was made with.
-    pub fn operation(&self) -> Op {
+enum Operand<'a> {
+    Path(&'a RemotePath),
+    Target(&'a SymlinkTarget),
+}
+impl fmt::Display for Operand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Open { .. } => Op::Open,
-            Self::Write { .. } => Op::Write,
-            Self::SetAttrs { .. } => Op::SetStat,
-            Self::SetFileAttrs { .. } => Op::FsetStat,
-            Self::SyncFile { .. } => Op::Fsync,
-            Self::CloseFile { .. } => Op::Close,
-            Self::RemoveFile { .. } => Op::Remove,
-            Self::RemoveDir { .. } => Op::Rmdir,
-            Self::CreateDir { .. } => Op::Mkdir,
-            Self::Rename { .. } => Op::Rename,
-            Self::PosixRename { .. } => Op::PosixRename,
-            Self::HardLink { .. } => Op::HardLink,
-            Self::Symlink { .. } => Op::Symlink,
+            Self::Path(path) => path.fmt(f),
+            Self::Target(target) => target.fmt(f),
+        }
+    }
+}
+impl Mutation {
+    fn second(&self) -> Option<Operand<'_>> {
+        match self {
+            Self::Rename { to, .. } | Self::PosixRename { to, .. } | Self::HardLink { to, .. } => {
+                Some(Operand::Path(to))
+            }
+            Self::Symlink { target, .. } => Some(Operand::Target(target)),
+            Self::Open { .. }
+            | Self::Write { .. }
+            | Self::SetAttrs { .. }
+            | Self::SetFileAttrs { .. }
+            | Self::SyncFile { .. }
+            | Self::CloseFile { .. }
+            | Self::RemoveFile { .. }
+            | Self::RemoveDir { .. }
+            | Self::CreateDir { .. } => None,
         }
     }
 
@@ -206,11 +221,10 @@ impl Mutation {
 impl fmt::Display for Mutation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.operation(), self.path())?;
+        if let Some(second) = self.second() {
+            return write!(f, " to {second}");
+        }
         match self {
-            Self::Rename { to, .. } | Self::PosixRename { to, .. } | Self::HardLink { to, .. } => {
-                write!(f, " to {to}")
-            }
-            Self::Symlink { target, .. } => write!(f, " to {target}"),
             Self::Write { progress, .. } => write!(
                 f,
                 " ({} of {} bytes confirmed)",
@@ -296,11 +310,31 @@ pub struct DroppedChanges {
     pub forgotten: crate::Forgotten,
 }
 
-impl std::fmt::Debug for DroppedChanges {
+#[derive(Clone, Copy)]
+pub(crate) struct DroppedCounts {
+    changes: usize,
+    uploads: usize,
+    forgotten: crate::Forgotten,
+}
+impl DroppedChanges {
+    pub(crate) fn counts(&self) -> DroppedCounts {
+        DroppedCounts {
+            changes: self.changes.len(),
+            uploads: self.uploads.len(),
+            forgotten: self.forgotten,
+        }
+    }
+}
+impl fmt::Debug for DroppedChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.counts().fmt(f)
+    }
+}
+impl fmt::Debug for DroppedCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DroppedChanges")
-            .field("changes_omitted", &self.changes.len())
-            .field("uploads_omitted", &self.uploads.len())
+            .field("changes_omitted", &self.changes)
+            .field("uploads_omitted", &self.uploads)
             .field("forgotten", &self.forgotten)
             .finish()
     }
@@ -349,34 +383,26 @@ impl From<Status> for Fate {
 /// A refusal or an unanswered open cannot disprove another attempt's success.
 pub(crate) type CreationCell = Arc<OnceLock<()>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CloseDuty {
-    Discard,
-    Report,
-}
-impl CloseDuty {
-    pub(crate) fn for_file(options: crate::OpenOptions) -> Self {
-        if options.writes() {
-            Self::Report
-        } else {
-            Self::Discard
-        }
-    }
+enum CloseOrigin {
+    Explicit,
+    Dropped,
 }
 
-#[derive(Clone, Copy)]
-enum CloseQueue {
-    Available,
-    Ended,
-}
-
-/// A file that was dropped without `close_file`.
+/// A file whose close is now the ledger's responsibility.
 #[derive(Debug)]
 pub(crate) struct DroppedFile {
-    pub(crate) handle: Handle,
-    pub(crate) path: RemotePath,
-    /// Whether it was open for writing.
-    pub(crate) duty: CloseDuty,
+    handle: FileHandle,
+    path: RemotePath,
+    options: OpenOptions,
+}
+impl DroppedFile {
+    pub(crate) fn from_file(file: &crate::RemoteFile) -> Self {
+        Self {
+            handle: file.handle.clone(),
+            path: file.path.clone(),
+            options: file.options,
+        }
+    }
 }
 
 /// Where the files of a session go when they are dropped, on any thread.
@@ -387,20 +413,21 @@ pub(crate) type DroppedFiles = crate::locks::DroppedLock<Vec<(DroppedFile, std::
 #[derive(Debug)]
 enum Purpose {
     Report,
-    Internal,
+    OpenedExisting,
+    ReadOnlyClose,
+    TemporaryFile,
     Atomic,
     Creation(CreationCell),
     /// The drop of a file. If it was open for writing its close is told of,
     /// until the server has accepted it.
-    DroppedFile {
-        duty: CloseDuty,
-    },
+    DroppedFile,
+    Cleanup,
 }
 
 #[derive(Debug)]
 enum State {
     /// A close that waits for its turn.
-    Queued(Handle),
+    Queued(FileHandle),
     Waiting(Ticket<Answer>),
     Final(Fate),
 }
@@ -446,16 +473,18 @@ impl Entry {
     /// Whether `take_dropped_changes` tells of it, once its call is gone.
     fn is_listed(&self) -> bool {
         match self.purpose {
-            Purpose::Internal | Purpose::Atomic => false,
+            Purpose::OpenedExisting
+            | Purpose::ReadOnlyClose
+            | Purpose::TemporaryFile
+            | Purpose::Cleanup
+            | Purpose::Atomic => false,
             Purpose::Report | Purpose::Creation(_) => true,
-            Purpose::DroppedFile { duty } => {
-                duty == CloseDuty::Report && !matches!(self.state, State::Final(Fate::Done))
-            }
+            Purpose::DroppedFile => !matches!(self.state, State::Final(Fate::Done)),
         }
     }
 
     fn is_of_dropped_file(&self) -> bool {
-        matches!(self.purpose, Purpose::DroppedFile { .. })
+        matches!(self.purpose, Purpose::DroppedFile | Purpose::Cleanup)
     }
 
     fn history(&self) -> Option<Charge> {
@@ -468,11 +497,11 @@ impl Entry {
             | Mutation::SetFileAttrs { attrs, .. } => {
                 size_of::<AttrPatch>() + attrs.extended_bytes()
             }
-            Mutation::Rename { to, .. }
-            | Mutation::PosixRename { to, .. }
-            | Mutation::HardLink { to, .. } => to.storage(),
-            Mutation::Symlink { target, .. } => target.as_bytes().len(),
-            _ => 0,
+            _ => match self.change.second() {
+                Some(Operand::Path(path)) => path.storage(),
+                Some(Operand::Target(target)) => target.as_bytes().len(),
+                None => 0,
+            },
         };
         let text = if let Fate::Refused(_, message) = fate {
             message.as_bytes().len()
@@ -502,18 +531,6 @@ impl Entry {
             change: self.change,
             outcome,
         }
-    }
-
-    /// The next part of a write is asked for.
-    fn write_on(&mut self, upto: crate::Submitted, ticket: Ticket<Answer>) {
-        assert!(matches!(self.state, State::Final(Fate::Done)));
-        if let Mutation::Write { progress, .. } = &mut self.change {
-            assert!(progress.confirmed.get() <= upto.get() && upto.get() <= progress.length.get());
-            progress.submitted = upto;
-        } else {
-            unreachable!("only a write can continue")
-        }
-        self.state = State::Waiting(ticket);
     }
 
     /// What the caller of a dropped call is told.
@@ -578,6 +595,7 @@ pub(crate) struct Changes {
     uploads: VecDeque<Arc<InterruptedUpload>>,
     upload: Upload,
     transient: Vec<DroppedFile>,
+    pub(crate) directories: Vec<crate::DirHandle>,
     dropped_files: Arc<DroppedFiles>,
     file_permits: Arc<()>,
     forgotten: u64,
@@ -627,6 +645,94 @@ fn compact<T>(
 /// Only the borrowing call can relinquish these receipts. Cancellation
 /// drops this token and leaves them available for settlement.
 pub(crate) struct Receipts(ChangeId);
+
+/// Where to account for operations after the last upload write.
+#[derive(Clone, Copy)]
+pub(crate) enum UploadTarget<'a> {
+    Direct(&'a RemotePath),
+    Temporary(&'a RemotePath),
+}
+
+impl<'a> UploadTarget<'a> {
+    pub(crate) fn path(self) -> &'a RemotePath {
+        match self {
+            Self::Direct(path) | Self::Temporary(path) => path,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UploadStep<'a> {
+    Attributes(&'a AttrPatch),
+    Sync,
+    Close,
+}
+
+/// A split write can only continue its own entry, on the original handle.
+pub(crate) struct Writing<'a> {
+    file: &'a crate::RemoteFile,
+    offset: crate::Offset,
+    length: crate::ByteCount,
+    id: Option<ChangeId>,
+}
+
+impl<'a> Writing<'a> {
+    pub(crate) fn new(
+        file: &'a crate::RemoteFile,
+        offset: crate::Offset,
+        length: crate::ByteCount,
+    ) -> Self {
+        Self {
+            file,
+            offset,
+            length,
+            id: None,
+        }
+    }
+
+    pub(crate) fn confirmed(&self, changes: &Changes) -> Result<crate::Confirmed> {
+        let Some(id) = self.id else {
+            return Ok(crate::Confirmed::new(0));
+        };
+        changes
+            .get(id)
+            .and_then(Entry::progress)
+            .map(WriteProgress::confirmed)
+            .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        changes: &mut Changes,
+        session: &mut Session,
+        chunk: &[u8],
+    ) -> Result<ChangeId> {
+        let Some(id) = self.id else {
+            let first = Prepared::write(self.file, self.offset, self.length, chunk);
+            let id = changes.ask(session, first, None)?;
+            self.id = Some(id);
+            return Ok(id);
+        };
+        let at = changes
+            .position(id)
+            .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
+        let entry = &mut changes.entries[at];
+        let Mutation::Write { progress, .. } = &mut entry.change else {
+            return Err(crate::Error::Internal(crate::InternalFault::MissingEntry));
+        };
+        assert!(matches!(entry.state, State::Final(Fate::Done)));
+        let confirmed = progress.confirmed().get();
+        let upto = crate::Submitted::new(confirmed + chunk.len() as u64);
+        assert!(confirmed <= upto.get() && upto.get() <= progress.length.get());
+        let offset = self.offset.advance(crate::ByteCount::new(confirmed))?;
+        let request = crate::session::calls::write(&self.file.handle, offset, chunk);
+        let ticket = session.record(Ledger(()), request.ledger().erase())?;
+        progress.submitted = upto;
+        entry.state = State::Waiting(ticket);
+        changes.settled = changes.settled.min(id);
+        Ok(id)
+    }
+}
 
 impl Changes {
     /// A call begins, so all there is belongs to dropped ones.
@@ -720,22 +826,23 @@ impl Changes {
         id
     }
 
-    /// The close of a dropped file waits for its turn, or never gets one if the
-    /// session has ended.
-    fn file_dropped(&mut self, file: DroppedFile, queue: CloseQueue) {
-        let DroppedFile { handle, path, duty } = file;
-        let state = if matches!(queue, CloseQueue::Available) {
-            State::Queued(handle)
-        } else if duty == CloseDuty::Report {
-            State::Final(Fate::NotSent)
-        } else {
-            return;
+    /// A writable file can report delayed failures at close. For a dropped
+    /// file only failures are retained. An explicit call needs its answer
+    /// even when there is nothing to report to a later caller.
+    fn close_entry(
+        &mut self,
+        path: RemotePath,
+        options: OpenOptions,
+        origin: CloseOrigin,
+        state: State,
+    ) -> ChangeId {
+        let purpose = match (origin, options.writes()) {
+            (CloseOrigin::Explicit, true) => Purpose::Report,
+            (CloseOrigin::Explicit, false) => Purpose::ReadOnlyClose,
+            (CloseOrigin::Dropped, true) => Purpose::DroppedFile,
+            (CloseOrigin::Dropped, false) => Purpose::Cleanup,
         };
-        self.push(
-            Mutation::CloseFile { path },
-            Purpose::DroppedFile { duty },
-            state,
-        );
+        self.push(Mutation::CloseFile { path }, purpose, state)
     }
 
     fn upload_ended(&mut self, upload: InterruptedUpload) {
@@ -791,13 +898,13 @@ impl Changes {
                 && let Some(reply) = answer(ticket)
             {
                 let fate = match reply {
-                    Ok(Answer::Handle(handle)) => {
+                    Ok(Answer::File(handle)) => {
                         let Mutation::Open { path, options, .. } = &entry.change else {
                             unreachable!("only opens return handles")
                         };
                         self.transient.push(DroppedFile {
                             path: path.clone(),
-                            duty: CloseDuty::for_file(*options),
+                            options: *options,
                             handle,
                         });
                         Fate::Done
@@ -842,14 +949,7 @@ impl Changes {
                 Err(crate::Error::Status {
                     code: *code,
                     message: message.clone(),
-                    operands: matches!(
-                        change,
-                        Mutation::Rename { .. }
-                            | Mutation::PosixRename { .. }
-                            | Mutation::HardLink { .. }
-                            | Mutation::Symlink { .. }
-                    )
-                    .then(|| Box::new(change.clone())),
+                    operands: change.second().map(|_| Box::new(change.clone())),
                     operation: change.operation(),
                     path: path.clone(),
                 })
@@ -857,33 +957,17 @@ impl Changes {
         }
     }
 
-    pub(crate) fn confirmed(&self, id: ChangeId) -> Result<crate::Confirmed> {
-        match self.get(id).map(|entry| &entry.change) {
-            Some(Mutation::Write { progress, .. }) => Ok(progress.confirmed()),
-            _ => Err(crate::Error::Internal(crate::InternalFault::MissingEntry)),
-        }
-    }
-
     pub(crate) fn queue_close(&mut self, file: &crate::RemoteFile, live: bool) -> ChangeId {
-        let purpose = if file.options.writes() {
-            Purpose::Report
-        } else {
-            Purpose::Internal
-        };
+        self.queue_file(DroppedFile::from_file(file), CloseOrigin::Explicit, live)
+    }
+    fn queue_file(&mut self, file: DroppedFile, origin: CloseOrigin, live: bool) -> ChangeId {
         let state = if live {
-            State::Queued(file.handle.clone())
+            State::Queued(file.handle)
         } else {
             State::Final(Fate::NotSent)
         };
-        self.push(
-            Mutation::CloseFile {
-                path: file.path.clone(),
-            },
-            purpose,
-            state,
-        )
+        self.close_entry(file.path, file.options, origin, state)
     }
-
     /// Admission and recording cannot be separated by an await or an error.
     pub(crate) fn ask(
         &mut self,
@@ -891,15 +975,14 @@ impl Changes {
         prepared: Prepared<'_>,
         cell: Option<CreationCell>,
     ) -> Result<ChangeId> {
-        let ticket = session.request(prepared.call())?;
+        let ticket = session.record(Ledger(()), prepared.call())?;
         let change = prepared.receipt();
         let purpose = match cell {
             Some(cell) => Purpose::Creation(cell),
-            None if matches!(self.upload, Upload::Active(_)) => Purpose::Internal,
             // Track even a non-mutating writable open. If its caller goes
             // away the eventual handle still needs a reportable close.
             None if matches!(&change,Mutation::Open {options,..} if !options.changes()) => {
-                Purpose::Internal
+                Purpose::OpenedExisting
             }
             None => Purpose::Report,
         };
@@ -909,20 +992,15 @@ impl Changes {
     pub(crate) fn adopt(&mut self, live: bool) {
         let dropped = std::mem::take(&mut *self.dropped_files.lock());
         for (file, _permit) in dropped {
-            self.file_dropped(
-                file,
-                if live {
-                    CloseQueue::Available
-                } else {
-                    CloseQueue::Ended
-                },
-            );
+            self.queue_file(file, CloseOrigin::Dropped, live);
         }
     }
 
     pub(crate) fn check_capacity(&self) -> Result<()> {
         if Arc::weak_count(&self.file_permits) >= crate::session::MAX_OPEN_FILES {
-            return Err(crate::Error::LimitExceeded(crate::Limit::OpenFiles));
+            return Err(crate::Error::LimitExceeded(crate::Limit::OpenFiles(
+                crate::limits::MAX_OPEN_FILES,
+            )));
         }
         Ok(())
     }
@@ -934,10 +1012,14 @@ impl Changes {
         )
     }
 
-    pub(crate) fn remember(&mut self, file: DroppedFile) {
-        self.transient.push(file);
+    pub(crate) fn remember_download(&mut self, handle: FileHandle, path: RemotePath) {
+        self.transient.push(DroppedFile {
+            handle,
+            path,
+            options: OpenOptions::read(),
+        });
     }
-    pub(crate) fn last_handle(&self) -> Result<Handle> {
+    pub(crate) fn last_handle(&self) -> Result<FileHandle> {
         Ok(self
             .transient
             .last()
@@ -945,21 +1027,35 @@ impl Changes {
             .handle
             .clone())
     }
-    pub(crate) fn transfer(&mut self) -> Result<Handle> {
+    pub(crate) fn transfer(&mut self) -> Result<FileHandle> {
         Ok(self
             .transient
             .pop()
             .ok_or(crate::Error::Internal(crate::InternalFault::MissingHandle))?
             .handle)
     }
-    pub(crate) fn close_transient(
+    pub(crate) fn upload_step(
         &mut self,
         session: &mut Session,
-        path: &RemotePath,
-        handle: &Handle,
+        target: UploadTarget<'_>,
+        handle: &FileHandle,
+        step: UploadStep<'_>,
     ) -> Result<ChangeId> {
-        let id = self.ask(session, Prepared::close(path, handle), None)?;
-        self.transient.retain(|other| &other.handle != handle);
+        let path = target.path();
+        let prepared = match step {
+            UploadStep::Attributes(attrs) => Prepared::fset_stat(path, handle, attrs),
+            UploadStep::Sync => Prepared::fsync(path, handle),
+            UploadStep::Close => Prepared::close(path, handle),
+        };
+        let purpose = match target {
+            UploadTarget::Direct(_) => Purpose::Report,
+            UploadTarget::Temporary(_) => Purpose::TemporaryFile,
+        };
+        let ticket = session.record(Ledger(()), prepared.call())?;
+        let id = self.push(prepared.receipt(), purpose, State::Waiting(ticket));
+        if matches!(step, UploadStep::Close) {
+            self.transient.retain(|other| &other.handle != handle);
+        }
         Ok(id)
     }
 
@@ -969,51 +1065,33 @@ impl Changes {
     /// them after every earlier request on the handle. If it refuses one it may
     /// keep the handle until the connection ends; nothing more can be done.
     pub(crate) fn release(&mut self, session: &mut Session) -> Result<()> {
-        session.abandon_all()?;
+        session.abandon_all(Ledger(()))?;
+        for handle in self.directories.drain(..) {
+            session.cleanup(Ledger(()), &handle)?;
+        }
         while let Some(file) = self.transient.pop() {
-            if file.duty == CloseDuty::Report {
-                let prepared = Prepared::close(&file.path, &file.handle);
-                let ticket = session.request(prepared.call())?;
-                self.push(
-                    prepared.receipt(),
-                    Purpose::DroppedFile { duty: file.duty },
-                    State::Waiting(ticket),
-                );
-            } else {
-                session.close_abandoned(&file.handle)?;
-            }
+            let ticket = session.record(
+                Ledger(()),
+                crate::session::calls::close(&file.handle).erase(),
+            )?;
+            self.close_entry(
+                file.path,
+                file.options,
+                CloseOrigin::Dropped,
+                State::Waiting(ticket),
+            );
         }
         Ok(())
     }
 
-    /// The next part of the write `id` is asked for.
-    pub(crate) fn write_on(
-        &mut self,
-        id: crate::ChangeId,
-        upto: crate::Submitted,
-        session: &mut Session,
-        request: crate::session::Call<'_, ()>,
-    ) -> Result<()> {
-        let at = self
-            .position(id)
-            .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
-        let ticket = session.request(request.erase())?;
-        self.entries[at].write_on(upto, ticket);
-        self.settled = self.settled.min(id);
-        Ok(())
-    }
-
     /// The close `id` was sent, if it was still waiting for its turn.
-    pub(crate) fn send_one(
-        &mut self,
-        id: crate::ChangeId,
-        send: impl FnOnce(&Handle) -> Result<Ticket<Answer>>,
-    ) -> Result<()> {
+    pub(crate) fn send_one(&mut self, id: crate::ChangeId, session: &mut Session) -> Result<()> {
         let at = self
             .position(id)
             .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
         if let State::Queued(handle) = &self.entries[at].state {
-            let ticket = send(handle)?;
+            let ticket =
+                session.record(Ledger(()), crate::session::calls::close(handle).erase())?;
             self.entries[at].state = State::Waiting(ticket);
         }
         Ok(())
@@ -1051,7 +1129,7 @@ impl Changes {
         &mut self,
         end: Option<crate::ChangeId>,
         most: usize,
-        mut send: impl FnMut(&Handle) -> Result<Ticket<Answer>>,
+        session: &mut Session,
     ) -> Result<usize> {
         let at = self.first_open();
         let mut sent = 0;
@@ -1062,7 +1140,9 @@ impl Changes {
             if let State::Queued(handle) = &entry.state
                 && (end.is_none_or(|end| entry.id < end) || entry.is_of_dropped_file())
             {
-                entry.state = State::Waiting(send(handle)?);
+                entry.state = State::Waiting(
+                    session.record(Ledger(()), crate::session::calls::close(handle).erase())?,
+                );
                 sent += 1;
             }
         }
@@ -1208,7 +1288,7 @@ mod tests {
     #[test]
     fn a_close_requires_a_receipt() {
         assert!(matches!(
-            Changes::default().send_one(ChangeId(0), |_| unreachable!()),
+            Changes::default().send_one(ChangeId(0), &mut Session::new()),
             Err(crate::Error::Internal(crate::InternalFault::MissingEntry))
         ));
     }

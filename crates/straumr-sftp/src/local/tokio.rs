@@ -26,7 +26,9 @@ async fn submit<T: Send + 'static>(
     .map_err(lost)
 }
 
+use super::{LocalResult, at};
 use super::{Place, open_source, open_target};
+use crate::LocalOp;
 use crate::transport::{Sink, retry};
 
 /// The file and what is to be done with it. It goes to a blocking thread and
@@ -40,30 +42,35 @@ struct Work {
 }
 
 impl Work {
-    fn step(&mut self) -> io::Result<usize> {
+    fn step(&mut self) -> LocalResult<usize> {
         if self.file.is_none() {
-            self.file = Some(retry(|| open_target(&self.place.path, self.offset))?);
+            self.file = Some(open_target(&self.place.path, self.offset)?);
         }
-        let file = self.file.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| at(LocalOp::OpenTarget)(io::ErrorKind::NotFound.into()))?;
         if self.data.is_empty() {
             return Ok(0);
         }
-        retry(|| file.write(&self.data))
+        retry(|| file.write(&self.data)).map_err(at(LocalOp::WriteSink))
     }
 
     /// What was done, or `None` if somebody else has the gate.
-    fn try_step(&mut self, call: &Weak<()>) -> Option<io::Result<usize>> {
+    fn try_step(&mut self, call: &Weak<()>) -> Option<LocalResult<usize>> {
         let gate = Arc::clone(&self.place.gate);
         let _held = gate.try_hold()?;
         // Nobody sees what a dropped call is told.
         Some(if call.strong_count() == 0 {
-            Err(io::Error::other("the download was dropped"))
+            Err(at(LocalOp::WriteSink)(io::Error::other(
+                "the download was dropped",
+            )))
         } else {
             self.step()
         })
     }
 
-    async fn run(mut self, call: Weak<()>) -> io::Result<(Self, io::Result<usize>)> {
+    async fn run(mut self, call: Weak<()>) -> io::Result<(Self, LocalResult<usize>)> {
         loop {
             // Waiting is done here and not on the blocking thread, or a file
             // that hangs would take one more with every attempt.
@@ -85,7 +92,7 @@ fn lost(error: JoinError) -> io::Error {
     io::Error::other(error)
 }
 
-type Running = Pin<Box<dyn Future<Output = io::Result<(Work, io::Result<usize>)>> + Send>>;
+type Running = Pin<Box<dyn Future<Output = io::Result<(Work, LocalResult<usize>)>> + Send>>;
 
 /// A local file that is opened by the first write or flush.
 pub(crate) struct TokioFile {
@@ -114,7 +121,7 @@ impl TokioFile {
         })
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<LocalResult<usize>> {
         loop {
             match std::mem::replace(&mut self.state, State::Failed) {
                 State::Idle(mut work) => {
@@ -127,11 +134,19 @@ impl TokioFile {
                         self.state = State::Running(running);
                         return Poll::Pending;
                     };
-                    let (work, result) = ended?;
+                    let (work, result) = ended.map_err(at(if data.is_empty() {
+                        LocalOp::FlushSink
+                    } else {
+                        LocalOp::WriteSink
+                    }))?;
                     self.state = State::Idle(work);
                     return Poll::Ready(result);
                 }
-                State::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                State::Failed => {
+                    return Poll::Ready(Err(at(LocalOp::WriteSink)(
+                        io::ErrorKind::BrokenPipe.into(),
+                    )));
+                }
             }
         }
     }
@@ -139,17 +154,17 @@ impl TokioFile {
 
 /// Asked again with the same data until it is ready.
 impl Sink for TokioFile {
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<LocalResult<usize>> {
         self.poll(cx, data)
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<LocalResult<()>> {
         // Nothing is held back in here, so an open file needs no thread for it.
         if let State::Idle(Work {
             file: Some(file), ..
         }) = &mut self.state
         {
-            return Poll::Ready(retry(|| file.flush()));
+            return Poll::Ready(retry(|| file.flush()).map_err(at(LocalOp::FlushSink)));
         }
         self.poll(cx, &[]).map_ok(drop)
     }
@@ -158,18 +173,19 @@ impl Sink for TokioFile {
 pub(crate) async fn open_upload(
     path: PathBuf,
     offset: crate::Offset,
-) -> io::Result<::tokio::fs::File> {
-    let place = Place::new(&path)?;
+) -> LocalResult<::tokio::fs::File> {
+    let place = Place::new(&path).map_err(at(LocalOp::OpenSource))?;
     place.gate.pass().await;
     let call = Arc::new(());
     let live = Arc::downgrade(&call);
     let file = submit(&JOBS, move || {
         if live.strong_count() == 0 {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Err(at(LocalOp::OpenSource)(io::ErrorKind::Interrupted.into()));
         }
         open_source(&place.path, offset)
     })
-    .await??;
+    .await
+    .map_err(at(LocalOp::OpenSource))??;
     Ok(::tokio::fs::File::from_std(file))
 }
 

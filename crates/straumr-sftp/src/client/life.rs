@@ -207,7 +207,9 @@ fn end_reason(error: &Error) -> SftpEnd {
 #[test]
 fn exhausting_the_cleanup_reserve_is_a_local_end() {
     assert_eq!(
-        end_reason(&Error::LimitExceeded(Limit::Cleanup)),
+        end_reason(&Error::LimitExceeded(Limit::Cleanup(
+            crate::limits::CLOSE_RESERVE
+        ))),
         SftpEnd::Local
     );
 }

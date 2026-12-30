@@ -111,7 +111,7 @@ impl Changes {
             .check_size(session)?;
         let attrs = options.mode.creation_attrs();
         let open = Prepared::open(temporary, OpenOptions::write().create_new(), &attrs);
-        let ticket = session.request(open.call())?;
+        let ticket = session.record(Ledger(()), open.call())?;
         let id = self.push(open.receipt(), Purpose::Atomic, State::Waiting(ticket));
         self.upload = Upload::Active(Atomic {
             id,
@@ -137,7 +137,7 @@ impl Changes {
             from: &active.temporary,
             to: &active.path,
         });
-        let ticket = session.request(commit.call())?;
+        let ticket = session.record(Ledger(()), commit.call())?;
         active.phase = Phase::Committing;
         let receipt = commit.receipt();
         Ok(self.push(receipt, Purpose::Atomic, State::Waiting(ticket)))
@@ -152,7 +152,7 @@ impl Changes {
             unreachable!("outstanding request after settlement")
         };
         let remove = Prepared::remove(&active.temporary);
-        let ticket = session.request(remove.call())?;
+        let ticket = session.record(Ledger(()), remove.call())?;
         active.phase = Phase::Removing { rename };
         let change = remove.receipt();
         self.push(change, Purpose::Atomic, State::Waiting(ticket));
@@ -249,11 +249,16 @@ fn committing() -> (Changes, Session, Receipts) {
         )
         .unwrap();
     wire.take_output();
-    let handle = Handle::raw(vec![1]).bind(wire.id(), crate::model::HandleKind::File);
-    assert!(ledger.resolve(wire.id(), |_| Some(Ok(Answer::Handle(handle.clone())))));
+    let handle = FileHandle::fixture(wire.id());
+    assert!(ledger.resolve(wire.id(), |_| Some(Ok(Answer::File(handle.clone())))));
     assert!(matches!(ledger.decision(id), Ok(Decision::Accepted)));
     let close = ledger
-        .close_transient(&mut wire, &RemotePath::new("temp").unwrap(), &handle)
+        .upload_step(
+            &mut wire,
+            UploadTarget::Temporary(&RemotePath::new("temp").unwrap()),
+            &handle,
+            UploadStep::Close,
+        )
         .unwrap();
     wire.take_output();
     assert!(ledger.resolve(wire.id(), |_| Some(Ok(Answer::Done))));

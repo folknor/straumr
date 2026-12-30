@@ -35,21 +35,21 @@ impl PromptPlan {
 impl SshConfig {
     pub(super) fn authentication(
         &self,
-        host: &Host<'_>,
-        user: Option<User<'_>>,
+        host: &Host,
         options: Options<'_>,
         paths: &mut Paths<'_>,
         config: ConfigSource,
         set: &mut impl FnMut(&'static str, &str),
     ) -> Result<PromptPlan> {
-        let (source, key) = match &self.auth {
+        enum Prompt<'a> {
+            Password(&'a User),
+            Key(Readable),
+        }
+        let (source, prompt) = match &self.auth {
             Auth::Default => return Ok(PromptPlan::Off),
-            Auth::Password(source) => {
+            Auth::Password(user, source) => {
                 set("PreferredAuthentications", "password");
-                if user.is_none() {
-                    return Err(required(Setting::User, RequiredBy::Password));
-                }
-                (Some(source), None)
+                (Some(source), Prompt::Password(user))
             }
             Auth::Key { path, passphrase } => {
                 let path = paths.readable(path, Setting::PrivateKey)?;
@@ -57,7 +57,7 @@ impl SshConfig {
                 set("IdentitiesOnly", "yes");
                 set("IdentityAgent", "none");
                 set("IdentityFile", &quote(&path.0, Setting::PrivateKey)?.0);
-                (passphrase.as_ref(), Some(path))
+                (passphrase.as_ref(), Prompt::Key(path))
             }
         };
         set("NumberOfPasswordPrompts", "1");
@@ -71,32 +71,25 @@ impl SshConfig {
             Some(AnswerSource::BuiltIn(secret)) => secret,
         };
         let needed = |by| required(Setting::Askpass, by);
-        let (kind, asked) = if key.is_some() {
-            (Setting::Passphrase, Setting::PrivateKey)
-        } else {
-            (Setting::Password, Setting::User)
+        let asked = match prompt {
+            Prompt::Key(_) => Setting::PrivateKey,
+            Prompt::Password(_) => Setting::User,
         };
-        secret.checked(kind)?;
         if config == ConfigSource::Files {
             return Err(needed(RequiredBy::ConfigFile));
         }
         let program = printenv_program()?;
-        let prompts = if let Some(key) = key {
-            passphrase_prompts(&key.0)?
-        } else {
-            let User(user) = user.ok_or_else(|| required(Setting::User, RequiredBy::Password))?;
-            let host = asked_host(host, options).map_err(needed)?;
-            vec![format!("{user}@{host}'s password: ")]
+        let prompts = match prompt {
+            Prompt::Key(key) => passphrase_prompts(&key.0)?,
+            Prompt::Password(User(user)) => {
+                let host = asked_host(host, options).map_err(needed)?;
+                vec![format!("{user}@{host}'s password: ")]
+            }
         };
         if prompts.iter().any(|prompt| prompt.contains('=')) {
             return Err(needed(RequiredBy::EqualsSign(asked)));
         }
-        let leaks = |(name, _): &(String, String)| {
-            ["SendEnv", "Include"]
-                .iter()
-                .any(|bad| name.eq_ignore_ascii_case(bad))
-        };
-        if let Some(index) = options.0.iter().position(leaks) {
+        if let Some(index) = options.0.iter().position(|(name, _)| name.leaks()) {
             return Err(needed(RequiredBy::LeakingOption(
                 crate::model::OptionIndex::new(index),
             )));
@@ -116,7 +109,7 @@ impl SshConfig {
 /// refused, since the login could fail with a password that is right. This includes a family
 /// selection that could leave an IPv6 address in its original spelling.
 pub(super) fn asked_host(
-    host: &Host<'_>,
+    host: &Host,
     options: Options<'_>,
 ) -> std::result::Result<String, RequiredBy> {
     // `ssh` keeps the first of several.
@@ -149,10 +142,10 @@ pub(super) fn asked_host(
             setting,
             check_host(value).map_err(|_| RequiredBy::UnforeseenPrompt(setting))?,
         ),
-        None => (Setting::Host, *host),
+        None => (Setting::Host, host.clone()),
     };
     let Some((address, scope)) = host.v6 else {
-        let host = host.raw;
+        let host = host.raw.as_str();
         // `ssh` also takes the short, octal and hexadecimal forms for addresses.
         let number = |part: &str| {
             let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
@@ -180,7 +173,9 @@ pub(super) fn asked_host(
     // of an interface for its number.
     let segments = address.segments();
     let compatible = segments[..6] == [0; 6] && segments[6] != 0;
-    let numbered = scope.is_some_and(|scope| scope.bytes().all(|b| b.is_ascii_digit()));
+    let numbered = scope
+        .as_ref()
+        .is_some_and(|scope| scope.bytes().all(|b| b.is_ascii_digit()));
     if compatible || numbered {
         return unforeseen(setting);
     }

@@ -24,6 +24,7 @@ impl<T: Transport> Client<T> {
                 patience: options.last_words_timeout.get(),
             },
             limits: crate::LimitNegotiation::Absent,
+            transfer: crate::LimitNegotiation::Absent.effective(&options),
             evidence: None,
             changes: Changes::default(),
             options,
@@ -67,6 +68,7 @@ impl<T: Transport> Client<T> {
             LimitNegotiation::Absent
         };
         self.connection.session.apply_limits(self.limits());
+        self.transfer = self.limits.effective(&self.options);
         Ok(())
     }
 }
@@ -191,8 +193,8 @@ impl<T: Transport> Connection<T> {
         &mut self,
         changes: &mut Changes,
         mut mode: LocalWait<'_, '_>,
-        mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Res<LocalResult<std::io::Result<R>>> {
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
+    ) -> Res<LocalResult<crate::local::LocalResult<R>>> {
         enum Over {
             Late,
             Ended,

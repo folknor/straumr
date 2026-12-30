@@ -234,7 +234,7 @@ fn both_drivers_report_session_and_pipe_events() {
         .enable_all()
         .build()
         .unwrap();
-    let invalid = straumr_sftp::SshConfig::new("");
+    let invalid = straumr_sftp::SshConfig::new("h").unwrap().program("");
     let options = SessionOptions::default();
     for error in [
         Sftp::connect_with(&invalid, options.clone()).unwrap_err(),

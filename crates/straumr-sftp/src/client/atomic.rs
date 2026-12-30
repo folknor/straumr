@@ -79,8 +79,14 @@ impl<T: Transport> Client<T> {
         let handle = self.changes.last_handle()?;
 
         let mut sent = crate::Offset::default();
-        self.send_file(temporary, &handle, source, options, &mut sent)
-            .await?;
+        self.send_file(
+            crate::change::UploadTarget::Temporary(temporary),
+            &handle,
+            source,
+            options,
+            &mut sent,
+        )
+        .await?;
 
         // The protocol's own rename is to refuse an existing target, and needs no
         // extension. OpenSSH can miss one where it cannot make a hard link. The

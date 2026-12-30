@@ -2081,66 +2081,6 @@ The second rule is deliberate for a dial that has judged its own time, and for "
 
 `straumr-tls` has already done this work in `StreamFailure::of` and `transport_error`. The `Wire` wrapper exists to prove that an error came from the socket, which the TLS stream itself knows best. If `straumr-tls` returned that origin as a type from a failed `open`, then `Wire`, `fault` and `broken` could go, and `ProxyTlsFault` could be computed once.
 
-## CON-165 - What does this operation change, and what is its receipt?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-The `operations!` table in `proto/operation.rs` owns name, header, reply kind and constructor. Whether
-an operation changes something, and what is remembered about it, is answered by hand in:
-
-- `change::Mutation` (13 variants), `Mutation::operation` and `Mutation::path`,
-- `client/prepared.rs`, one constructor per operation that pairs a call with a receipt,
-- `Client::refusal`, which lists the four operations with two operands,
-- `Display for Mutation`, which lists the four operations with two operands,
-- `Entry::history`, which lists what each variant retains,
-- `OPS` in `tests/suite/changes.rs`, a copy of the list of mutating operations.
-
-The pairing is not enforced. `Client::call(calls::remove(path))` compiles, and sends a change
-that no ledger knows. Uploads do send writes past the ledger on purpose, with the checkpoint as
-the account, and nothing in the types tells the two apart.
-
-Proposal: add an effect column to the table (`Reads` or `Changes`), and type `Call` by it.
-`Client::call` takes only reading calls. A changing call can only be admitted with an account:
-ledger, checkpoint or atomic upload. Generate `Mutation::operation`, the operand list and the
-`Prepared` constructors from the table, or derive the receipt from `Request` with one
-`fn receipt(&Request, &Paths) -> Mutation`. `OPS` becomes a filter over `Op::ALL`.
-
-## CON-166 - Does anybody have to hear of this close?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-"A close matters only if the file was open for writing" is decided in:
-
-- `Client::begin_close`: `writes()` selects `Report` or `Internal`.
-- `Client::release`: `file.writes` selects a ledger entry or `Session::close_abandoned`.
-- `Changes::file_dropped`: with an ended session, `writes` selects `NotSent` or nothing.
-- `Entry::is_listed`: `Purpose::DroppedFile { writes }`, once more, together with the fate.
-- `Changes::end_queued` and `Changes::resolve`, which remove entries by combinations of the above.
-
-They agree. The rule should be a constructor, `Entry::close(file, why)`, the only way to make a
-close entry. `release` would also stop using two mechanisms for the same thing: today a read-only
-transient goes through the session's cleanup reserve and a dropped read-only `RemoteFile` goes
-through the ledger and the ordinary slots.
-
-## CON-170 - How large may a write be?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-The framing of WRITE is counted in four places:
-
-- `Request::write_room`: `1 + 4 + frame_len(handle) + 8 + 4`.
-- `limits::WRITE_FRAMING`: `MAX_CLOSE_FRAME + 8 + 4`, with the longest handle and the prefix.
-- `limits::OVERHEAD`: 1024, from which `MAX_CHUNK` follows.
-- `Request::encode_body`, the truth.
-
-Constant assertions and the test `settings_session` hold them in step. The encoder could answer: a
-`const fn` sum of the field sizes that both `encode_body`'s budget and the limits use. In the same
-area, `Client::read_chunk` and `Client::write_ceiling` each decide what an unstated server limit
-means (`unwrap_or(UNSTATED_LIMIT)`). The rule belongs in `LimitNegotiation::effective`, which now
-returns a `Limits` full of `None` and leaves each reader to interpret that. A resolved
-`TransferLimits`, computed once after the handshake, would replace `read_chunk`, `window` and most of
-`write_ceiling`.
-
 ## CON-174 - Is the child gone, and when do we look again?
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*

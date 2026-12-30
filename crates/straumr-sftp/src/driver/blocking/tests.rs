@@ -76,11 +76,11 @@ fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
     let mut reader = ChildPipe::new(near_reader, &wake).unwrap();
     let mut writer = ChildPipe::new(near_writer, &wake).unwrap();
     far_writer.write_all(b"x").unwrap();
-    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 1);
-    let reading = thread::spawn(move || reader.read(&mut [0; 4]));
+    assert_eq!(reader.read_pipe(&mut [0; 4]).unwrap(), 1);
+    let reading = thread::spawn(move || reader.read_pipe(&mut [0; 4]));
     let writing = thread::spawn(move || {
         loop {
-            match writer.write(&[0; 4096]) {
+            match writer.write_pipe(&[0; 4096]) {
                 Ok(count) => assert_ne!(count, 0),
                 Err(error) => return error.kind(),
             }

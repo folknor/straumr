@@ -150,7 +150,12 @@ fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
         let Error::Closed(failure) = error else {
             panic!("{error}");
         };
-        let source = &failure.io().expect("the error of the writer").source;
+        let source = failure
+            .io()
+            .expect("the error of the writer")
+            .source
+            .as_io()
+            .unwrap();
         let own = source.get_ref().and_then(|e| e.downcast_ref::<Mark>());
         assert_eq!(own.expect("the original error").0, 9);
     });
@@ -441,7 +446,7 @@ fn close_respects_the_writers_shutdown_result() {
         };
         let failure = failure.io().unwrap();
         assert_eq!(failure.operation, straumr_sftp::PipeOp::ShutdownInput);
-        let source = &failure.source;
+        let source = failure.source.as_io().unwrap();
         assert_eq!(
             source.get_ref().unwrap().downcast_ref::<Mark>().unwrap().0,
             9
@@ -492,6 +497,11 @@ fn each_driver_respects_the_write_count_for_the_opening_message() {
             let failure = failure.io().unwrap();
             assert_eq!(failure.operation, straumr_sftp::PipeOp::WriteInput);
             assert_eq!(failure.source.kind(), kind);
+            if count > 0 {
+                assert!(
+                    matches!(failure.source,straumr_sftp::LocalFault::Count{offered,claimed} if offered.get()==9 && claimed.get()==count)
+                );
+            }
         }
     }
 }

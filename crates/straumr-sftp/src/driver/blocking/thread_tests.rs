@@ -364,8 +364,8 @@ fn queued_request_cannot_confirm_a_change_even_after_the_writer_catches_up() {
     let init = session.take_output().len();
     session.receive(VERSION).unwrap();
     let path = crate::RemotePath::new("p").unwrap();
-    session
-        .request(crate::session::calls::remove(&path))
+    crate::change::Changes::default()
+        .ask(&mut session, crate::client::Prepared::remove(&path), None)
         .unwrap();
     let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
     let mut state = pipes.shared.lock();

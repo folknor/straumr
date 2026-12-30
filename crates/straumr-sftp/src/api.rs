@@ -40,13 +40,8 @@ macro_rules! shared_methods {
 
         /// What holds for each transfer, after applying the server's limits.
         pub fn transfer_limits(&self) -> crate::TransferLimits {
-            crate::TransferLimits {
-                read_bytes: self.client.read_chunk(),
-                write_bytes: self.client.write_ceiling(0),
-                requests: self.client.transfer_window(),
-            }
-        }
-
+self.client.transfer
+}
         /// End the session if it still has something to send, or to wait for,
         /// when `timeout` from now has passed on its clock. This replaces the
         /// deadline set before, and `Duration::MAX` removes it. It holds on top

@@ -47,7 +47,7 @@ use crate::process::ProcessFailure;
 use crate::process::ProcessLink;
 #[cfg(test)]
 use crate::session::next_id;
-use crate::session::{Arrival, Session};
+use crate::session::{Arrival, Managed as Session};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
@@ -233,8 +233,8 @@ impl Shared {
     fn attempt<T>(
         &self,
         over: impl Fn(&State) -> bool,
-        mut call: impl FnMut() -> io::Result<T>,
-    ) -> Option<io::Result<T>> {
+        mut call: impl FnMut() -> PipeResult<T>,
+    ) -> Option<PipeResult<T>> {
         while !over(&self.lock()) {
             match call() {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -275,16 +275,16 @@ impl Shared {
         });
     }
 
-    fn read_loop(&self, mut from: impl Read) {
+    fn read_loop(&self, mut from: impl PipeRead) {
         let mut buf = vec![0; crate::limits::IO_BUFFER];
         loop {
             let mut failure = None;
             let count = self
-                .attempt(|state| state.stop, || from.read(&mut buf))
+                .attempt(|state| state.stop, || from.read_pipe(&mut buf))
                 .unwrap_or(Ok(0))
                 .and_then(|count| checked_read(count, buf.len()))
                 .unwrap_or_else(|error| {
-                    failure = Some(PipeFailure::untold(PipeOp::ReadOutput, error));
+                    failure = Some(PipeFailure::from_fault(PipeOp::ReadOutput, error));
                     0
                 });
             let mut state = self.lock();
@@ -305,7 +305,7 @@ impl Shared {
         }
     }
 
-    fn write_loop(&self, mut to: impl Write, end: Option<ProcessEnd>) {
+    fn write_loop(&self, mut to: impl PipeWrite, end: Option<ProcessEnd>) {
         // Trades places with `outgoing` on each batch, so the two buffers go
         // round between this thread and the session's instead of one being
         // allocated by one thread and freed by the other.
@@ -357,7 +357,7 @@ impl Shared {
 
     fn write_batch(
         &self,
-        to: &mut impl Write,
+        to: &mut impl PipeWrite,
         mut rest: &[u8],
     ) -> std::result::Result<(), PipeFailure> {
         while !rest.is_empty() {
@@ -371,23 +371,23 @@ impl Shared {
                 }
                 state.writing = part.len();
             }
-            let result = to.write(part);
+            let result = to.write_pipe(part);
             if matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
                 self.tell(|state| state.resolve(0));
                 continue;
             }
             let count = result
                 .and_then(|n| checked_write(n, part.len()))
-                .map_err(|error| PipeFailure::untold(PipeOp::WriteInput, error))?;
+                .map_err(|error| PipeFailure::from_fault(PipeOp::WriteInput, error))?;
             rest = &rest[count..];
             self.tell(|state| state.resolve(count));
         }
         self.attempt(
             |state| state.stop || state.admission == Admission::Stopped,
-            || to.flush(),
+            || to.flush_pipe(),
         )
         .unwrap_or(Ok(()))
-        .map_err(|error| PipeFailure::untold(PipeOp::FlushInput, error))
+        .map_err(|error| PipeFailure::from_fault(PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends, which is news, or the session
@@ -396,7 +396,7 @@ impl Shared {
     #[cfg(unix)]
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
-        while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
+        while let Some(read) = self.attempt(|state| state.stop, || stderr.read_pipe(&mut buf)) {
             if crate::process::record(tail, &buf, read) == crate::process::CollectionStep::Stop {
                 return self.tell(|_| {});
             }
@@ -413,8 +413,11 @@ impl Shared {
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         let mut backoff = crate::process::StderrPoll::default();
-        while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
-            if let Some(delay) = backoff.delay(&read) {
+        while let Some(read) = self.attempt(
+            |state| state.stop,
+            || stderr.read(&mut buf).map_err(Into::into),
+        ) {
+            if let Some(delay) = backoff.delay(read.as_ref().err().map(crate::LocalFault::kind)) {
                 let state = self.lock();
                 if state.stop {
                     return;
@@ -432,6 +435,27 @@ impl Shared {
 
 mod pipes;
 use pipes::*;
+type PipeResult<T> = std::result::Result<T, crate::LocalFault>;
+trait PipeRead {
+    fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize>;
+}
+trait PipeWrite {
+    fn write_pipe(&mut self, buf: &[u8]) -> PipeResult<usize>;
+    fn flush_pipe(&mut self) -> PipeResult<()>;
+}
+impl<T: Read> PipeRead for T {
+    fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize> {
+        self.read(buf).map_err(crate::LocalFault::transport)
+    }
+}
+impl<T: Write> PipeWrite for T {
+    fn write_pipe(&mut self, buf: &[u8]) -> PipeResult<usize> {
+        self.write(buf).map_err(crate::LocalFault::transport)
+    }
+    fn flush_pipe(&mut self) -> PipeResult<()> {
+        self.flush().map_err(crate::LocalFault::transport)
+    }
+}
 
 type Interrupt = Box<dyn FnOnce() + Send>;
 
@@ -533,7 +557,7 @@ impl Pipes {
 
     /// Start the threads that read and write, and return where they expect the
     /// reader and the writer.
-    fn start_io<R: Read + Send + 'static, W: Write + Send + 'static>(
+    fn start_io<R: PipeRead + Send + 'static, W: PipeWrite + Send + 'static>(
         &self,
     ) -> Result<IoThreads<R, W>> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
@@ -927,6 +951,7 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         })
     };
     started.map(drop).map_err(|error| Error::WorkerSpawn {
+        session: None,
         role,
         source: error.into(),
     })
@@ -1215,10 +1240,13 @@ impl Sftp {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<crate::ByteCount> {
         let local = local.as_ref();
-        let sink = BlockingFile::new(local, checkpoint.offset())
+        let mut sink = BlockingFile::new(local, checkpoint.offset())
             .map_err(|source| crate::Error::target_error(source, local))?;
-        self.download_with(path, sink, options, checkpoint)
-            .map_err(|error| error.with_local_path(local))
+        block!(
+            self.client,
+            download(path.borrow(), &mut sink, options, checkpoint)
+        )
+        .map_err(|error| error.with_local_path(local))
     }
 
     /// Upload a regular local file, from the start or from `checkpoint`.

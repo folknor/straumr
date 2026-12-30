@@ -472,9 +472,9 @@ mod tests {
     #[test]
     fn unmarked_option_hints_are_never_verdicts() {
         for (option, hint, version) in [
-            ("permitremoteopen", RejectedOption::PermitRemoteOpen, "8.5"),
-            ("stdinnull", RejectedOption::StdinNull, "8.7"),
-            ("LogVerbose", RejectedOption::LogVerbose, "8.5"),
+            ("permitremoteopen", RejectedOption::PermitRemoteOpen, (8, 5)),
+            ("stdinnull", RejectedOption::StdinNull, (8, 7)),
+            ("LogVerbose", RejectedOption::LogVerbose, (8, 5)),
         ] {
             let mut reader = Plan {
                 keys: HostKeyPolicy::Strict,

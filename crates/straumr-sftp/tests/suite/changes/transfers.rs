@@ -164,7 +164,11 @@ fn the_error_of_a_sink_or_source_comes_back_as_it_was() {
         let up = sftp.upload(remote("/a"), Sentinel).await.unwrap_err();
         for (error, on, mark) in [(down, LocalOp::WriteSink, 7), (up, LocalOp::ReadSource, 8)] {
             assert!(!format!("{error} {error:?}").contains("mark"), "{error:?}");
-            let Error::Local { operation, source } = error else {
+            let Error::Local {
+                operation,
+                source: straumr_sftp::LocalFault::Io(source),
+            } = error
+            else {
                 panic!("{error}");
             };
             assert_eq!(operation, on);

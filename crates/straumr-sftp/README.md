@@ -9,13 +9,15 @@ configuration files or classify host-key and authentication failures).
 ## Quick start
 
 ```rust,no_run
-use straumr_sftp::{Auth, RemotePath, Result, Sftp, SshConfig, UploadOptions};
+use straumr_sftp::{Auth, RemotePath, Result, Secret, Sftp, SshConfig, UploadOptions, User};
 
 fn exchange() -> Result<()> {
-    let config = SshConfig::new("sftp.example.com")
-        .user("partner")
+    let config = SshConfig::new("sftp.example.com")?
         .known_hosts("/etc/service/known_hosts")
-        .auth(Auth::Password("secret".into()));
+        .auth(Auth::Password(
+            User::new("partner")?,
+            Secret::password("secret")?.into(),
+        ));
     let mut sftp = Sftp::connect(&config)?;
     let inbox = RemotePath::new("/inbox")?;
     for entry in sftp.read_dir(&inbox)? {
@@ -46,7 +48,9 @@ fn exchange() -> Result<()> {
   `Some(Ok(value))` or `Some(Err(status))`. Use
   `Session::remaining_capacity()` for free slots including the cost of
   uncollected replies. Return read buffers with `Session::recycle` to avoid
-  per-reply allocation.
+  per-reply allocation. `open` returns a `FileHandle` and `open_dir` a `DirHandle`.
+  Both support `close` and `fstat`. A `proto::RawHandle` carries only wire bytes.
+  Standalone sessions leave tracking changes to the caller.
 
 ## Connecting and authentication
 
@@ -55,6 +59,12 @@ passes `ssh` only the variables listed under `SshConfigFile::Isolated`, refuses
 unknown host keys, and never prompts the terminal. `SshConfig::inherit_env` adds
 a variable to those. Use `SshConfig::validate` to resolve paths and build a reusable
 command template for `connect_validated`.
+
+`SshConfig::new`, `user`, `option`, `inherit_env` and `environment` check their
+inputs as you supply them. `Port::new` rejects zero. `Auth::Password` carries
+a checked `User` and its answer source. Setting `user` later changes the login
+and the expected password prompt together. `Secret::password` and
+`Secret::passphrase` check the single-line, 1023-byte limit of the built-in helper.
 
 Direct connections and validation both resolve the executable and snapshot the
 environment at command preparation. On Unix the default prefers executable
@@ -190,7 +200,10 @@ calls return `Error::Disconnected`.
 
 Each error's `Display` describes its own layer; `WithCauses` prints it with every
 cause behind it. SSH output can include account names, hosts and paths. For logs
-that should omit this text, use the error's metadata alone.
+that should omit this text, use `Error::metadata`. Its `kind`, `session` and
+`status` fields are available separately. `Error::LocalFile` carries the failed
+operation, path and a `LocalFault`. Match `LocalFault::ShortPrefix { required, actual }`
+to inspect a local resume mismatch or `LocalFault::Io` for the underlying I/O error.
 
 ```rust
 fn report(error: &straumr_sftp::Error) {

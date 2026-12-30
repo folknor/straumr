@@ -1044,8 +1044,9 @@ known. An observer gets the complete event.
 An SFTP driver reports `SftpStarted` when the session is ready for use and `SftpEnded` once
 when it ends. Every event of a session has its number, `session`, which is unique in the process.
 `Sftp::session()` gives it, and `straumr_sftp::Error::session()` for an error that ended a session or
-kept one from opening once the driver began transport setup. Both drivers resolve and check the
-settings of an `SshConfig` before that, within the connect timeout. A wrong setting has no session and no
+kept one from opening once the driver began transport setup. `SshConfig` checks host names, user names, options and explicit environment entries
+as they are supplied. Both drivers resolve the remaining settings before transport setup,
+within the connect timeout. A wrong setting has no session and no
 `SftpEnded`, and neither has a connect timeout that ends the wait for this on Tokio. A failure to start a worker, spawn the child or register its pipes
 ends the numbered attempt even before the first handshake byte. An opening that fails
 during the handshake has only the end, with the same SSH verdict or connect timeout as the

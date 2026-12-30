@@ -95,7 +95,8 @@ pub struct TransferLimits {
 /// assert_eq!(options.max_entries.get(), 1_000_000);
 /// assert_eq!(options.max_listing_bytes.get(), 256 * 1024 * 1024);
 /// assert!(ChunkSize::new(0).is_none());
-/// assert!(ChunkSize::new(255 * 1024 + 1).is_none());
+/// assert!(ChunkSize::new(ChunkSize::MAX).is_some());
+/// assert!(ChunkSize::new(ChunkSize::MAX + 1).is_none());
 /// assert!(TransferWindow::new(0).is_none());
 /// assert!(TransferWindow::new(513).is_none());
 /// ```
@@ -138,7 +139,7 @@ pub struct SessionOptions {
     /// Defaults to 2 seconds.
     pub last_words_timeout: SessionTimeout,
     /// Bytes per read and write request.
-    /// Defaults to 32 KiB. The maximum is 255 KiB. Each direction falls
+    /// Defaults to 32 KiB. The maximum is [`ChunkSize::MAX`]. Each direction falls
     /// back to a ceiling of 32 KiB without a reported limit. Server limits
     /// can lower it further. See [`transfer_limits`](crate::Sftp::transfer_limits).
     pub chunk_size: ChunkSize,
@@ -216,8 +217,33 @@ pub enum LimitNegotiation {
     Reported(crate::Limits),
 }
 
+impl crate::Limits {
+    pub(crate) fn packet_budget(self) -> usize {
+        self.packet
+            .and_then(|n| usize::try_from(n.get().get()).ok())
+            .unwrap_or(limits::MAX_PACKET)
+            .min(limits::MAX_PACKET)
+    }
+}
 impl LimitNegotiation {
-    pub(crate) fn effective(&self) -> crate::Limits {
+    pub(crate) fn effective(&self, options: &SessionOptions) -> TransferLimits {
+        let limits = self.reported();
+        let bound = |n: Option<u64>| {
+            u32::try_from(n.unwrap_or(u64::from(limits::UNSTATED_LIMIT)))
+                .unwrap_or(u32::MAX)
+                .min(options.chunk_size.get())
+        };
+        let packet = limits.packet_budget();
+        TransferLimits {
+            read_bytes: crate::ReadLength::new(bound(limits.read.map(|n| n.get().get()))),
+            write_bytes: crate::WriteLength::new(
+                crate::proto::Request::write_room(packet, 0)
+                    .min(bound(limits.write.map(|n| n.get().get())) as usize),
+            ),
+            requests: options.window,
+        }
+    }
+    pub(crate) fn reported(&self) -> crate::Limits {
         match self {
             Self::Reported(limits) => *limits,
             Self::Absent | Self::OtherVersion | Self::Declined(_) => crate::Limits::default(),

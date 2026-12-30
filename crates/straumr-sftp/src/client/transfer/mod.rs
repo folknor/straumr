@@ -3,7 +3,7 @@ use crate::change::CreationCell;
 use crate::{AttrPatch, Error, Mode, RemotePath, Result};
 use std::sync::Arc;
 mod download;
-pub(super) mod upload;
+pub(crate) mod upload;
 
 /// How [`download_with`](crate::Sftp::download_with) decides where the file
 /// ends.

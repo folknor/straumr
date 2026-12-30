@@ -32,17 +32,18 @@ use straumr_diagnostics::{Event, SftpEnd, report};
 
 use straumr_time::Deadline;
 
+use crate::FileHandle;
 use crate::change::{
-    Changes, CloseDuty, CreationCell, Decision, DroppedChanges, DroppedFile, DroppedFiles, Mutation,
+    Changes, CreationCell, Decision, DroppedChanges, DroppedFile, DroppedFiles, Mutation,
 };
 use crate::error::{
     Capability, Change, Error, Expired, Failure, Fault, Frame, Limit, LocalOp, Op, Res, Result,
 };
-use crate::limits::{MAX_OUTSTANDING, UNSTATED_LIMIT};
+use crate::limits::MAX_OUTSTANDING;
 use crate::login::Verdict;
-use crate::model::{AttrPatch, Attrs, Handle, Limits, Mode, OpenOptions, StatVfs};
+use crate::model::{AttrPatch, Attrs, Limits, Mode, OpenOptions, StatVfs};
 use crate::proto::{Extension, Extensions, Status, StatusCode};
-use crate::session::{Answer, Call, Session, Ticket, calls};
+use crate::session::{Answer, Call, Managed as Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Length, Publication,
@@ -133,6 +134,7 @@ pub(crate) struct Client<T: Transport> {
     connection: Connection<T>,
     options: SessionOptions,
     limits: crate::LimitNegotiation,
+    pub(crate) transfer: crate::TransferLimits,
     changes: Changes,
 }
 
@@ -168,7 +170,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn limits(&self) -> Limits {
-        self.limits.effective()
+        self.limits.reported()
     }
 
     pub(crate) fn limit_negotiation(&self) -> &crate::LimitNegotiation {
@@ -312,14 +314,8 @@ impl<T: Transport> Client<T> {
     async fn local<R>(
         &mut self,
         mode: LocalWait<'_, '_>,
-        poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+        poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
     ) -> Res<Option<R>> {
-        let operation = match mode {
-            LocalWait::Source(_) => LocalOp::ReadSource,
-            LocalWait::FlushSink => LocalOp::FlushSink,
-            LocalWait::WriteSink => LocalOp::WriteSink,
-            LocalWait::BeforeSettlement => LocalOp::OpenSource,
-        };
         let LocalResult::Ready(result) = self
             .connection
             .guarded(&mut self.changes, mode, poll)
@@ -327,13 +323,7 @@ impl<T: Transport> Client<T> {
         else {
             return Ok(None);
         };
-        result.map(Some).map_err(|source| {
-            Error::Local {
-                operation,
-                source: source.into(),
-            }
-            .into()
-        })
+        result.map(Some).map_err(|step| step.error().into())
     }
 
     /// Wait for something local that comes before [`Client::settle`]. Nothing
@@ -341,7 +331,7 @@ impl<T: Transport> Client<T> {
     /// for `settle` to judge.
     async fn before_settling<R>(
         &mut self,
-        poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+        poll: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<R>>,
     ) -> Res<R> {
         self.local(LocalWait::BeforeSettlement, poll)
             .await?
@@ -395,9 +385,7 @@ impl<T: Transport> Client<T> {
         loop {
             self.changes.adopt(self.is_usable());
             let session = &mut self.connection.session;
-            let sent = self.changes.send_queued(end, MAX_OUTSTANDING, |handle| {
-                session.request(calls::close(handle).erase())
-            })?;
+            let sent = self.changes.send_queued(end, MAX_OUTSTANDING, session)?;
             if sent == 0 {
                 break;
             }
@@ -437,49 +425,24 @@ impl<T: Transport> Client<T> {
 
     // Transfers.
 
-    pub(crate) fn transfer_window(&self) -> crate::TransferWindow {
-        self.options.window
-    }
-
-    pub(crate) fn read_chunk(&self) -> crate::ReadLength {
-        let most = u64::from(crate::limits::MAX_CHUNK);
-        let limit = self
-            .limits()
-            .read
-            .map(|value| value.get().get())
-            .unwrap_or(u64::from(UNSTATED_LIMIT))
-            .min(most);
-        // At most MAX_PACKET, so it fits.
-        crate::ReadLength::new(
-            u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX),
-        )
-    }
-
-    pub(crate) fn write_ceiling(&self, handle_len: usize) -> crate::WriteLength {
-        let limit = self
-            .limits()
-            .write
-            .map(|n| n.get().get())
-            .unwrap_or(u64::from(UNSTATED_LIMIT));
-        let chunk = limit.min(u64::from(self.options.chunk_size.get()));
-        crate::WriteLength::new(
-            self.connection
-                .session
-                .write_room(handle_len)
-                .min(usize::try_from(chunk).unwrap_or(usize::MAX)),
-        )
-    }
-
-    fn write_chunk(&self, handle: &Handle) -> Result<crate::WriteLength> {
-        let length = self.write_ceiling(handle.as_bytes().len());
+    fn write_chunk(&self, handle: &FileHandle) -> Result<crate::WriteLength> {
+        let length = crate::WriteLength::new(
+            self.transfer
+                .write_bytes
+                .get()
+                .min(self.connection.session.write_room(handle.as_bytes().len())),
+        );
         match length.get() {
-            0 => Err(Error::LimitExceeded(Limit::RequestTooLong)),
+            0 => Err(Error::LimitExceeded(Limit::NoWriteRoom {
+                handle_bytes: handle.as_bytes().len(),
+                limit: self.connection.session.packet_limit(),
+            })),
             _ => Ok(length),
         }
     }
 
     /// Attributes of an open file, or none if the server cannot tell.
-    async fn fstat_if_possible(&mut self, handle: &Handle, path: &RemotePath) -> Res<Attrs> {
+    async fn fstat_if_possible(&mut self, handle: &FileHandle, path: &RemotePath) -> Res<Attrs> {
         let evidence = match self.call(calls::fstat(handle)).await? {
             (_, Ok(attrs)) => {
                 self.evidence = Some(FileEvidence::Reported {
@@ -517,12 +480,8 @@ impl<T: Transport> Client<T> {
                 unreachable!("sink writes have no watch")
             };
             let count = result.map_err(|source| S::write_error(path, source))?;
-            let count = crate::transport::checked_write(count, data.len()).map_err(|source| {
-                Error::Local {
-                    operation,
-                    source: source.into(),
-                }
-            })?;
+            let count = crate::transport::checked_write(count, data.len())
+                .map_err(|source| Error::Local { operation, source })?;
             *offset = offset.advance(crate::ByteCount::new(count as u64))?;
             data = &data[count..];
         }
@@ -622,7 +581,7 @@ impl<T: Transport> Client<T> {
     /// Open a local file and upload it.
     pub(crate) async fn upload_file<F, S: Source>(
         &mut self,
-        open: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<F>>,
+        open: impl FnMut(&mut Context<'_>) -> Poll<crate::local::LocalResult<F>>,
         source: impl FnOnce(F) -> S,
         path: &RemotePath,
         options: &UploadOptions,

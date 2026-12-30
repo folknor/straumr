@@ -6,7 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: sftp_upload HOST USER KNOWN_HOSTS LOCAL REMOTE".into());
     };
     let remote = RemotePath::new(remote)?;
-    let config = SshConfig::new(host).user(user).known_hosts(known_hosts);
+    let config = SshConfig::new(host)?.user(user)?.known_hosts(known_hosts);
     let mut sftp = Sftp::connect(&config)?;
     let sent = sftp.upload_file(
         local,

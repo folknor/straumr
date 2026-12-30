@@ -58,7 +58,7 @@ fn futures_can_move_between_threads() {
     fn check<T: Send>(value: T) -> T {
         value
     }
-    let config = SshConfig::new("h");
+    let config = SshConfig::new("h").unwrap();
     drop(check(Sftp::connect(&config)));
     run(async {
         let mut sftp = check(connect().await);

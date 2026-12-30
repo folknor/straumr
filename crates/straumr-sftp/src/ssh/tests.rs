@@ -59,12 +59,9 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
     let asked = |host: &str, options: &[(&str, &str)]| {
         let options: Vec<_> = options
             .iter()
-            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .map(|&(name, value)| (OptionName(name.to_owned()), value.to_owned()))
             .collect();
-        asked_host(
-            &check_host(host).unwrap(),
-            Options::check(&options).unwrap(),
-        )
+        asked_host(&check_host(host).unwrap(), Options(&options))
     };
     for (host, name) in [
         ("Example.COM", "example.com"),
@@ -132,16 +129,20 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
         // It is no matter where nobody has to foresee the question.
         let own = std::env::current_exe().unwrap();
         let config = SshConfig::new("h")
+            .unwrap()
             .program(&own)
             .user("u")
-            .option(name, value);
-        let password = config
-            .clone()
-            .auth(Auth::Password(AnswerSource::Helper(own.clone())));
+            .unwrap()
+            .option(name, value)
+            .unwrap();
+        let password = config.clone().auth(Auth::Password(
+            User::new("u").unwrap(),
+            AnswerSource::Helper(own.clone()),
+        ));
         password.validate().unwrap();
         let key = Auth::Key {
             path: own,
-            passphrase: cfg!(unix).then(|| "x".into()),
+            passphrase: cfg!(unix).then(|| Secret::passphrase("x").unwrap().into()),
         };
         config.auth(key).validate().unwrap();
     }
@@ -177,6 +178,7 @@ fn preparation_uses_only_the_supplied_environment() {
     let name = exe.file_name().unwrap();
     let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
     let config = SshConfig::new("h")
+        .unwrap()
         .program(name)
         .environment([
             ("PATH", OsString::new()),
@@ -190,7 +192,9 @@ fn preparation_uses_only_the_supplied_environment() {
             ("EXTRA", "one".into()),
             ("some.name", "hidden".into()),
         ])
-        .inherit_env("EXTRA");
+        .unwrap()
+        .inherit_env("EXTRA")
+        .unwrap();
     for (auth, agent) in [
         (Auth::Default, true),
         (
@@ -200,9 +204,15 @@ fn preparation_uses_only_the_supplied_environment() {
             },
             false,
         ),
-        (Auth::Password(AnswerSource::Helper(exe.clone())), false),
+        (
+            Auth::Password(
+                User::new("alice").unwrap(),
+                AnswerSource::Helper(exe.clone()),
+            ),
+            false,
+        ),
     ] {
-        let config = config.clone().user("alice").auth(auth);
+        let config = config.clone().user("alice").unwrap().auth(auth);
         for prepared in [
             config.command(timeout).unwrap(),
             config.validate().unwrap().command(timeout),
@@ -240,9 +250,11 @@ fn preparation_uses_only_the_supplied_environment() {
     assert!(user.get_envs().any(|(k, _)| k == "some.name"));
     assert!(!user.get_envs().any(|(k, _)| k == "HOME"));
     let explicit = SshConfig::new("h")
+        .unwrap()
         .base_directory(parent)
         .program(Path::new(".").join(name))
-        .environment([("OTHER", "value")]);
+        .environment([("OTHER", "value")])
+        .unwrap();
     assert_eq!(
         Path::new(
             explicit
@@ -269,8 +281,8 @@ fn preparation_uses_only_the_supplied_environment() {
 #[test]
 fn invalid_snapshots_are_rejected_without_printing_the_entry() {
     for entry in [("", "sentinel"), ("a=b", "sentinel"), ("sentinel", "a\0b")] {
-        let config = SshConfig::new("h").environment([entry]);
-        let error = config.validate().unwrap_err();
+        let config = SshConfig::new("h").unwrap().environment([entry]);
+        let error = config.as_ref().unwrap_err();
         assert!(!format!("{config:?} {error:?} {error}").contains("sentinel"));
         assert!(matches!(error, Error::InvalidConfig(e)
             if e.fault() == SettingFault::InvalidEnvironment));
@@ -299,8 +311,8 @@ fn rooted_settings_keep_the_base_drive_or_share() {
 #[test]
 fn invalid_environment_names_are_rejected_before_lookup() {
     for name in ["", "1PATH", "A=B", "A\0B"] {
-        let config = SshConfig::new("host").inherit_env(name);
-        assert!(matches!(config.validate(), Err(Error::InvalidConfig(_))));
+        let config = SshConfig::new("host").unwrap().inherit_env(name);
+        assert!(matches!(config, Err(Error::InvalidConfig(_))));
     }
 }
 
@@ -330,12 +342,17 @@ fn refused_settings_are_named_and_never_quoted() {
 
     const PASTED: &str = "ssh://u5er:pa55word@h0st/pa7h?t0ken=qu3ry";
     const MARKERS: [&str; 6] = ["u5er", "pa55word", "h0st", "pa7h", "t0ken", "qu3ry"];
-    let config = || SshConfig::new("h");
-    let secret = |text: &str| config().user("u5er").auth(Auth::Password(text.into()));
+    let config = || SshConfig::new("h").unwrap();
+    let secret = |text: &str| {
+        config().user("u5er").unwrap().auth(Auth::Password(
+            User::new("u5er").unwrap(),
+            Secret::password(text).unwrap().into(),
+        ))
+    };
     let key = |path: &str| {
         config().auth(Auth::Key {
             path: path.into(),
-            passphrase: Some("pa55word\n".into()),
+            passphrase: None,
         })
     };
     let refused = |config: SshConfig| {
@@ -348,31 +365,36 @@ fn refused_settings_are_named_and_never_quoted() {
     let pasted_with = |end: &str| format!("{PASTED}{end}");
 
     let mut cases = vec![
-        (refused(SshConfig::new("")), (Setting::Host, Fault::Empty)),
         (
-            refused(SshConfig::new(PASTED)),
+            SshConfig::new("").unwrap_err(),
+            (Setting::Host, Fault::Empty),
+        ),
+        (
+            SshConfig::new(PASTED).unwrap_err(),
             (Setting::Host, Fault::NotAHost),
         ),
         (
-            refused(config().port(crate::Port::new(0))),
+            crate::Port::new(0).unwrap_err(),
             (Setting::Port, Fault::OutOfRange),
         ),
-        (refused(config().user("")), (Setting::User, Fault::Empty)),
         (
-            refused(config().user(pasted_with(";"))),
+            config().user("").unwrap_err(),
+            (Setting::User, Fault::Empty),
+        ),
+        (
+            config().user(pasted_with(";")).unwrap_err(),
             (Setting::User, Fault::UnsafeText),
         ),
         (
-            refused(config().auth(Auth::Password("pa55word".into()))),
-            (Setting::User, Fault::Required(RequiredBy::Password)),
+            Secret::password("").unwrap_err(),
+            (Setting::Password, Fault::Empty),
         ),
-        (refused(secret("")), (Setting::Password, Fault::Empty)),
         (
-            refused(secret(&pasted_with("\0"))),
+            Secret::password(pasted_with("\0")).unwrap_err(),
             (Setting::Password, Fault::LineBreakOrNul),
         ),
         (
-            refused(secret(&PASTED.repeat(30))),
+            Secret::password(PASTED.repeat(30)).unwrap_err(),
             (
                 Setting::Password,
                 Fault::TooLong {
@@ -381,7 +403,7 @@ fn refused_settings_are_named_and_never_quoted() {
             ),
         ),
         (
-            refused(key(own)),
+            Secret::passphrase("pa55word\n").unwrap_err(),
             (Setting::Passphrase, Fault::LineBreakOrNul),
         ),
         (
@@ -409,11 +431,10 @@ fn refused_settings_are_named_and_never_quoted() {
             (Setting::ConfigFile, Fault::Unreadable),
         ),
         (
-            refused(
-                config()
-                    .user("u")
-                    .auth(Auth::Password(AnswerSource::Helper("".into()))),
-            ),
+            refused(config().user("u").unwrap().auth(Auth::Password(
+                User::new("u").unwrap(),
+                AnswerSource::Helper("".into()),
+            ))),
             (Setting::Askpass, Fault::Unresolved),
         ),
         (
@@ -421,21 +442,25 @@ fn refused_settings_are_named_and_never_quoted() {
             needs(RequiredBy::ConfigFile),
         ),
         (
-            refused(config().option("", PASTED)),
+            config().option("", PASTED).unwrap_err(),
             (
                 Setting::OptionName(crate::model::OptionIndex::new(0)),
                 Fault::Empty,
             ),
         ),
         (
-            refused(config().option("Good", PASTED).option(PASTED, PASTED)),
+            config()
+                .option("Good", PASTED)
+                .unwrap()
+                .option(PASTED, PASTED)
+                .unwrap_err(),
             (
                 Setting::OptionName(crate::model::OptionIndex::new(1)),
                 Fault::NotAlphanumeric,
             ),
         ),
         (
-            refused(config().option("t0ken", pasted_with("\n"))),
+            config().option("t0ken", pasted_with("\n")).unwrap_err(),
             (
                 Setting::OptionValue(crate::model::OptionIndex::new(0)),
                 Fault::LineBreakOrNul,
@@ -460,6 +485,7 @@ fn refused_settings_are_named_and_never_quoted() {
             config()
                 .program("qu3ry")
                 .environment([] as [(&str, &str); 0])
+                .unwrap()
                 .validate()
                 .unwrap_err(),
             (Setting::Program, Fault::ProgramNotFound),
@@ -487,26 +513,30 @@ fn refused_settings_are_named_and_never_quoted() {
         ));
         cases.extend([
             (
-                refused(secret("pa55word").user("u5er=x")),
+                refused(secret("pa55word").user("u5er=x").unwrap()),
                 needs(RequiredBy::EqualsSign(Setting::User)),
             ),
             (
                 refused(
                     secret("pa55word")
                         .option("Good", PASTED)
-                        .option("sendenv", PASTED),
+                        .unwrap()
+                        .option("sendenv", PASTED)
+                        .unwrap(),
                 ),
                 needs(RequiredBy::LeakingOption(crate::model::OptionIndex::new(1))),
             ),
             (
-                refused(secret("pa55word").option("HostKeyAlias", PASTED)),
+                refused(secret("pa55word").option("HostKeyAlias", PASTED).unwrap()),
                 needs(RequiredBy::UnforeseenPrompt(Setting::OptionValue(
                     crate::model::OptionIndex::new(0),
                 ))),
             ),
             // An askpass would not help with this one.
             (
-                refused(secret("pa55word").option("HostName", pasted_with("\n"))),
+                secret("pa55word")
+                    .option("HostName", pasted_with("\n"))
+                    .unwrap_err(),
                 (
                     Setting::OptionValue(crate::model::OptionIndex::new(0)),
                     Fault::LineBreakOrNul,
@@ -570,11 +600,7 @@ fn paths_are_one_literal_word() {
 
 #[test]
 fn secrets_ssh_would_garble_are_refused() {
-    assert!(
-        Secret::new("x".repeat(1023))
-            .checked(Setting::Password)
-            .is_ok()
-    );
+    assert!(Secret::password("x".repeat(1023)).is_ok());
     for bad in [
         String::new(),
         "x".repeat(1024),
@@ -582,9 +608,12 @@ fn secrets_ssh_would_garble_are_refused() {
         "a\rb".into(),
         "a\0".into(),
     ] {
-        assert!(Secret::new(bad).checked(Setting::Password).is_err());
+        assert!(Secret::password(bad).is_err());
     }
-    assert_eq!(format!("{:?}", Secret::new("hunter2")), "Secret(..)");
+    assert_eq!(
+        format!("{:?}", Secret::password("hunter2").unwrap()),
+        "Secret(..)"
+    );
 }
 
 #[test]
@@ -614,8 +643,10 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let launch = SshConfig::new("example.invalid")
+            .unwrap()
             .program("ssh")
             .environment([("PATH", directory)])
+            .unwrap()
             .host_key_policy(policy)
             .command(timeout)
             .unwrap()
@@ -645,25 +676,33 @@ fn fixed_options_are_rejected_case_insensitively() {
     let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
     for name in ["port", "USER", "BatchMode", "ConnectTimeout", "LogVerbose"] {
         let error = SshConfig::new("example.invalid")
-            .port(crate::Port::new(2222))
+            .unwrap()
+            .port(crate::Port::new(2222).unwrap())
             .user("alice")
+            .unwrap()
             .option(name, "ignored")
+            .unwrap()
             .command(timeout)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidConfig(e)
             if e.fault() == SettingFault::AlreadySet));
     }
     SshConfig::new("h")
+        .unwrap()
         .program(std::env::current_exe().unwrap())
         .option("IdentityFile", "first")
+        .unwrap()
         .option("IdentityFile", "second")
+        .unwrap()
         .command(timeout)
         .unwrap();
 }
 
 #[test]
 fn connect_timeout_rounds_up_for_openssh() {
-    let cfg = SshConfig::new("example.invalid").program(std::env::current_exe().unwrap());
+    let cfg = SshConfig::new("example.invalid")
+        .unwrap()
+        .program(std::env::current_exe().unwrap());
     let timeout = Duration::from_millis(1900);
     let command = cfg
         .command(SessionTimeout::new(timeout).unwrap())
@@ -685,6 +724,7 @@ fn custom_askpass_checks_the_helper_without_predicting_the_prompt() {
     let own = std::env::current_exe().unwrap();
     let config = |program: PathBuf| {
         SshConfig::new("h")
+            .unwrap()
             .program(&own)
             .base_directory(dir)
             .auth(Auth::Key {
@@ -720,7 +760,10 @@ fn path_search_skips_a_program_only_others_can_execute() {
     std::fs::write(&first, b"fixture").unwrap();
     std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o601)).unwrap();
     let search = std::env::join_paths([scratch.path(), own.parent().unwrap()]).unwrap();
-    let config = SshConfig::new("h").environment([("PATH", search)]);
+    let config = SshConfig::new("h")
+        .unwrap()
+        .environment([("PATH", search)])
+        .unwrap();
     let error = config.clone().program(first).validate().unwrap_err();
     assert!(matches!(error, Error::InvalidConfig(e)
         if e.setting() == Setting::Program && e.fault() == SettingFault::NotExecutable));
@@ -733,6 +776,7 @@ fn accepting_new_keys_checks_the_destination_without_creating_it() {
     let scratch = straumr_test_support::Scratch::new("sftp-store");
     let dir = scratch.path();
     let config = SshConfig::new("h")
+        .unwrap()
         .program(std::env::current_exe().unwrap())
         .host_key_policy(HostKeyPolicy::AcceptNew);
     assert!(config.clone().known_hosts(dir).validate().is_err());
@@ -755,8 +799,10 @@ fn pinned_search_and_child_agree_and_report_the_failed_candidate() {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     let config = SshConfig::new("h")
+        .unwrap()
         .working_directory(dir)
-        .environment([("PATH", ".")]);
+        .environment([("PATH", ".")])
+        .unwrap();
     let command = config
         .clone()
         .program(exe.file_name().unwrap())
@@ -782,15 +828,34 @@ fn pinned_search_and_child_agree_and_report_the_failed_candidate() {
 #[test]
 fn built_in_lookup_also_sees_unrelated_inherited_names() {
     let cfg = SshConfig::new("h")
+        .unwrap()
         .program(std::env::current_exe().unwrap())
         .environment([("EXTRA", "visible")])
+        .unwrap()
         .inherit_env("EXTRA")
-        .user("alice")
-        .auth(Auth::Password("example".into()));
+        .unwrap()
+        .user("first")
+        .unwrap()
+        .auth(Auth::Password(
+            User::new("second").unwrap(),
+            Secret::password("example").unwrap().into(),
+        ));
+    assert_eq!(cfg.remote_user().unwrap().0, "second");
+    let cfg = cfg.user("alice").unwrap();
+    assert_eq!(
+        cfg.clone().auth(Auth::Default).remote_user().unwrap().0,
+        "alice"
+    );
     let command = cfg
         .command(SessionTimeout::new(Duration::from_secs(1)).unwrap())
         .unwrap()
         .into_command();
+    assert!(command.get_args().any(|arg| arg == "alice"));
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "alice@h's password: " && v == Some(OsStr::new("example")))
+    );
     assert!(
         command
             .get_envs()

@@ -116,22 +116,6 @@ async fn staged(peers: &Peers, act: Act) -> (Sftp, Arc<Stage>) {
     (sftp, stage)
 }
 
-const OPS: [Op; 13] = [
-    Op::Remove,
-    Op::Rmdir,
-    Op::Mkdir,
-    Op::SetStat,
-    Op::Rename,
-    Op::PosixRename,
-    Op::HardLink,
-    Op::Symlink,
-    Op::Open,
-    Op::Write,
-    Op::FsetStat,
-    Op::Fsync,
-    Op::Close,
-];
-
 async fn open_for_writing(sftp: &mut Sftp) -> RemoteFile {
     // This changes nothing by itself.
     sftp.open(remote("/a"), OpenOptions::write(), &AttrPatch::default())
@@ -252,7 +236,7 @@ impl AsyncRead for Stuck {
 
 #[test]
 fn a_change_says_what_is_known_when_the_session_ends_under_it() {
-    for op in OPS {
+    for op in Op::ALL.iter().copied().filter(|op| op.may_change()) {
         with_peers(async |peers| {
             for act in [Act::HangUp, Act::AnswerAndBreak, Act::RefuseAndBreak] {
                 let (mut sftp, stage) = staged(peers, act).await;
@@ -291,7 +275,7 @@ fn a_change_says_what_is_known_when_the_session_ends_under_it() {
 
 #[test]
 fn a_change_that_begins_too_late_leaves_no_trace() {
-    for op in OPS {
+    for op in Op::ALL.iter().copied().filter(|op| op.may_change()) {
         with_peers(async |peers| {
             let (mut sftp, stage) = staged(peers, Act::Answer).await;
             let file = open_for_writing(&mut sftp).await;
@@ -317,7 +301,7 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
 
 #[test]
 fn a_dropped_change_is_told_and_blamed_on_no_other_call() {
-    for op in OPS {
+    for op in Op::ALL.iter().copied().filter(|op| op.may_change()) {
         with_peers(async |peers| {
             for act in [Act::Answer, Act::Refuse, Act::HangUp] {
                 let (mut sftp, stage) = staged(peers, act).await;

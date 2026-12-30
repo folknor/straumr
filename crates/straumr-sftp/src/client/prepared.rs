@@ -2,133 +2,45 @@
 use super::*;
 
 pub(crate) struct Prepared<'a> {
-    call: Call<'a, Answer>,
+    call: Call<'a, Answer, crate::session::Changes>,
     receipt: Mutation,
 }
 
-impl<'a> Prepared<'a> {
-    fn new<R>(call: Call<'a, R>, receipt: Mutation) -> Self {
-        Self {
-            call: call.erase(),
-            receipt,
-        }
-    }
+use crate::session::BoundHandle;
 
-    pub(crate) fn call(&self) -> Call<'a, Answer> {
+// A change row must supply its receipt. Generate the call and the receipt from
+// the same arguments. A write additionally needs the whole logical range.
+macro_rules! prepare {
+    ($(
+        #[$doc:meta]
+        fn $name:ident $(<$lifetime:lifetime>)? ($($arg:ident: $ty:ty),* $(,)?)
+        -> Call<$lt:lifetime, $result:ty, $effect:ident>;
+        $variant:ident $fields:tt => $kind:ident, $label:literal, $header:ident($tag:ident);
+        $(receipt $receipt:ident $context:tt $init:tt;)?
+    )*) => {$(
+        prepare!(@row $effect $name ($($arg:$ty),*) $($receipt $context $init)?);
+    )*};
+    (@row Reads $name:ident $args:tt) => {};
+    (@row Writes write $args:tt Write () {}) => {};
+    (@row Changes $name:ident ($($arg:ident:$ty:ty),*) $receipt:ident ($($extra:ident:$ety:ty),*) $init:tt) => {
+        pub(crate) fn $name($($extra:$ety,)* $($arg:$ty),*) -> Self {
+            Self {
+                call: calls::$name($($arg),*).erase(),
+                receipt: Mutation::$receipt $init,
+            }
+        }
+    };
+}
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn call(&self) -> Call<'a, Answer, crate::session::Changes> {
         self.call
     }
     pub(crate) fn receipt(self) -> Mutation {
         self.receipt
     }
 
-    pub(crate) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a AttrPatch) -> Self {
-        Self::new(
-            calls::open(path, options, attrs),
-            Mutation::Open {
-                path: path.clone(),
-                options,
-                attrs: Box::new(attrs.clone()),
-            },
-        )
-    }
-
-    pub(crate) fn set_stat(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
-        Self::new(
-            calls::set_stat(path, attrs),
-            Mutation::SetAttrs {
-                path: path.clone(),
-                attrs: Box::new(attrs.clone()),
-            },
-        )
-    }
-
-    pub(crate) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a AttrPatch) -> Self {
-        Self::new(
-            calls::fset_stat(handle, attrs),
-            Mutation::SetFileAttrs {
-                path: path.clone(),
-                attrs: Box::new(attrs.clone()),
-            },
-        )
-    }
-
-    pub(crate) fn fsync(path: &RemotePath, handle: &'a Handle) -> Self {
-        Self::new(
-            calls::fsync(handle),
-            Mutation::SyncFile { path: path.clone() },
-        )
-    }
-
-    pub(crate) fn close(path: &RemotePath, handle: &'a Handle) -> Self {
-        Self::new(
-            calls::close(handle),
-            Mutation::CloseFile { path: path.clone() },
-        )
-    }
-
-    pub(crate) fn remove(path: &'a RemotePath) -> Self {
-        Self::new(
-            calls::remove(path),
-            Mutation::RemoveFile { path: path.clone() },
-        )
-    }
-
-    pub(crate) fn rmdir(path: &'a RemotePath) -> Self {
-        Self::new(
-            calls::rmdir(path),
-            Mutation::RemoveDir { path: path.clone() },
-        )
-    }
-
-    pub(crate) fn mkdir(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
-        Self::new(
-            calls::mkdir(path, attrs),
-            Mutation::CreateDir {
-                path: path.clone(),
-                mode: attrs.permissions,
-            },
-        )
-    }
-
-    pub(crate) fn rename(paths: PathPair<'a>) -> Self {
-        Self::new(
-            calls::rename(paths),
-            Mutation::Rename {
-                from: paths.from.clone(),
-                to: paths.to.clone(),
-            },
-        )
-    }
-
-    pub(crate) fn posix_rename(paths: PathPair<'a>) -> Self {
-        Self::new(
-            calls::posix_rename(paths),
-            Mutation::PosixRename {
-                from: paths.from.clone(),
-                to: paths.to.clone(),
-            },
-        )
-    }
-
-    pub(crate) fn hard_link(paths: PathPair<'a>) -> Self {
-        Self::new(
-            calls::hard_link(paths),
-            Mutation::HardLink {
-                from: paths.from.clone(),
-                to: paths.to.clone(),
-            },
-        )
-    }
-
-    pub(crate) fn symlink(target: &'a SymlinkTarget, link: &'a RemotePath) -> Self {
-        Self::new(
-            calls::symlink(target, link),
-            Mutation::Symlink {
-                target: target.clone(),
-                link: link.clone(),
-            },
-        )
-    }
+    crate::proto::operations!(prepare);
 
     pub(crate) fn write(
         file: &'a RemoteFile,
@@ -141,9 +53,9 @@ impl<'a> Prepared<'a> {
         } else {
             crate::Placement::At(offset)
         };
-        Self::new(
-            calls::write(&file.handle, offset, chunk),
-            Mutation::Write {
+        Self {
+            call: calls::write(&file.handle, offset, chunk).ledger().erase(),
+            receipt: Mutation::Write {
                 path: file.path.clone(),
                 placement,
                 progress: crate::WriteProgress::first(
@@ -151,7 +63,7 @@ impl<'a> Prepared<'a> {
                     crate::Submitted::new(chunk.len() as u64),
                 ),
             },
-        )
+        }
     }
 }
 

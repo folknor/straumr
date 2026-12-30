@@ -40,7 +40,7 @@ use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::process::ProcessFailure;
 use crate::process::ProcessLink;
-use crate::session::Session;
+use crate::session::Managed as Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
@@ -197,7 +197,10 @@ impl Pipes {
             let output = session.output();
             let chunk = &output[..output.len().min(crate::limits::IO_BUFFER)];
             let result = ready!(poll_again(write.as_mut().poll_write(cx, chunk), cx));
-            match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
+            match result
+                .map_err(crate::LocalFault::transport)
+                .and_then(|n| crate::transport::checked_write(n, chunk.len()))
+            {
                 Ok(count) => {
                     session.advance_output(crate::model::OutputBytes::new(count));
                     self.written = self.written.after(count);
@@ -213,7 +216,11 @@ impl Pipes {
                 Err(error) => {
                     drop(PipeFailure::record(
                         &mut self.failure,
-                        Some(PipeFailure::new(self.session, PipeOp::WriteInput, error)),
+                        Some({
+                            let failure = PipeFailure::from_fault(PipeOp::WriteInput, error);
+                            failure.report(self.session);
+                            failure
+                        }),
                     ));
                     self.write = Writer::Stopped;
                 }
@@ -504,23 +511,34 @@ fn begin(options: &SessionOptions) -> Result<(Timer, Deadline)> {
 struct Async<T>(T);
 
 impl<T: AsyncRead + Unpin> Source for Async<T> {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<crate::local::LocalResult<usize>> {
         let mut buf = ReadBuf::new(buf);
         ready!(poll_again(
             Pin::new(&mut self.0).poll_read(cx, &mut buf),
             cx
-        ))?;
+        ))
+        .map_err(crate::local::at(crate::LocalOp::ReadSource))?;
         Poll::Ready(Ok(buf.filled().len()))
     }
 }
 
 impl<T: AsyncWrite + Unpin> Sink for Async<T> {
-    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<crate::local::LocalResult<usize>> {
         poll_again(Pin::new(&mut self.0).poll_write(cx, buf), cx)
+            .map_err(crate::local::at(crate::LocalOp::WriteSink))
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<crate::local::LocalResult<()>> {
         poll_again(Pin::new(&mut self.0).poll_flush(cx), cx)
+            .map_err(crate::local::at(crate::LocalOp::FlushSink))
     }
 }
 

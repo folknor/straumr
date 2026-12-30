@@ -9,7 +9,7 @@
 use crate::error::protocol;
 use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 pub use crate::limits::{MAX_OPEN_FILES, MAX_OUTSTANDING, REPLY_BYTES};
-use crate::model::{AttrPatch, Attrs, Handle, HandleKind, Limits, StatVfs};
+use crate::model::{AttrPatch, Attrs, Limits, StatVfs};
 use std::collections::HashMap;
 
 use crate::error::{Capability, Error, Limit, Op, Result, Violation};
@@ -105,13 +105,63 @@ impl<R> Clone for Ticket<R> {
     }
 }
 
+/// Session authority shared by operations valid on either handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundHandle(proto::RawHandle, SessionId);
+impl BoundHandle {
+    /// Exact bytes supplied by the server.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+    pub(crate) fn check(&self, id: SessionId) -> Result<()> {
+        if self.1 == id {
+            Ok(())
+        } else {
+            Err(Error::ForeignHandle)
+        }
+    }
+}
+macro_rules! handle {
+    ($name:ident,$doc:literal) => {
+        #[doc=$doc]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name(BoundHandle);
+        impl std::ops::Deref for $name {
+            type Target = BoundHandle;
+            fn deref(&self) -> &BoundHandle {
+                &self.0
+            }
+        }
+    };
+}
+handle!(FileHandle, "A file opened by a session.");
+handle!(DirHandle, "A directory opened by a session.");
+#[cfg(test)]
+impl FileHandle {
+    pub(crate) fn fixture(id: SessionId) -> Self {
+        Self(BoundHandle(proto::RawHandle::raw(vec![1]), id))
+    }
+}
+
+/// A request with no mutation receipt.
+#[derive(Debug)]
+pub enum Reads {}
+/// A request accounted for by the change ledger.
+#[derive(Debug)]
+pub enum Changes {}
+/// A write accounted for by the ledger or an upload checkpoint.
+#[derive(Debug)]
+pub enum Writes {}
+
 /// A reply checked against the original request.
 #[derive(PartialEq, Eq)]
 pub enum Answer {
     /// Successful completion with no response body.
     Done,
-    /// An opened file or directory.
-    Handle(Handle),
+    /// An opened file.
+    File(FileHandle),
+    /// An opened directory.
+    Directory(DirHandle),
     /// Bytes returned for a read, or the end of the file.
     Data(Option<Vec<u8>>),
     /// A directory listing batch, or the end of the directory.
@@ -133,7 +183,8 @@ impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Done => f.write_str("Done"),
-            Self::Handle(handle) => f.debug_tuple("Handle").field(handle).finish(),
+            Self::Directory(handle) => f.debug_tuple("Directory").field(handle).finish(),
+            Self::File(handle) => f.debug_tuple("File").field(handle).finish(),
             Self::Data(data) => f
                 .debug_tuple("Data")
                 .field(&data.as_ref().map(|bytes| Hidden(bytes.len())))
@@ -154,30 +205,53 @@ impl fmt::Debug for Answer {
     }
 }
 
-/// A request paired with the type of its successful reply.
+/// A request paired with its successful reply and accounting requirement.
+/// Erasing the reply type preserves the effect.
+///
+/// ```compile_fail
+/// use straumr_sftp::{RemotePath,session::{Call,calls}};
+/// fn read_only(_:Call<'_,()>){}
+/// read_only(calls::remove(&RemotePath::new("p").unwrap()));
+/// ```
+/// ```compile_fail
+/// use straumr_sftp::{DirHandle,Offset,ReadLength,session::calls};
+/// fn read(dir:&DirHandle){calls::read(dir,Offset::new(0),ReadLength::new(1));}
+/// ```
+/// ```compile_fail
+/// use straumr_sftp::{FileHandle,session::calls};
+/// fn list(file:&FileHandle){calls::read_dir(file);}
+/// ```
+/// ```compile_fail
+/// use straumr_sftp::{proto::RawHandle,session::calls};
+/// fn close(raw:&RawHandle){calls::close(raw);}
+/// ```
 #[derive(Debug)]
-pub struct Call<'a, R> {
+pub struct Call<'a, R, E = Reads> {
+    effect: std::marker::PhantomData<E>,
+    owner: Option<&'a BoundHandle>,
     request: Request<'a>,
     expect: Expect,
     project: fn(Answer) -> Option<R>,
 }
 
-impl<R> Copy for Call<'_, R> {}
-impl<R> Clone for Call<'_, R> {
+impl<R, E> Copy for Call<'_, R, E> {}
+impl<R, E> Clone for Call<'_, R, E> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, R> Call<'a, R> {
-    pub(crate) fn check_size(&self, session: &Session) -> Result<()> {
+impl<'a, R, E> Call<'a, R, E> {
+    pub(crate) fn check_size(&self, session: &Managed) -> Result<()> {
         self.request
             .encode_bounded(RequestId::default(), &mut Vec::new(), session.request_limit)
     }
 
     /// Erase the result type for collections of different operations.
-    pub fn erase(self) -> Call<'a, Answer> {
+    pub fn erase(self) -> Call<'a, Answer, E> {
         Call {
+            effect: std::marker::PhantomData,
+            owner: self.owner,
             request: self.request,
             expect: self.expect,
             project: Some,
@@ -190,6 +264,17 @@ impl<'a, R> Call<'a, R> {
     }
 }
 
+impl<'a> Call<'a, (), Writes> {
+    pub(crate) fn ledger(self) -> Call<'a, (), Changes> {
+        Call {
+            effect: std::marker::PhantomData,
+            request: self.request,
+            owner: self.owner,
+            expect: self.expect,
+            project: self.project,
+        }
+    }
+}
 pub mod calls {
     //! Constructors for typed session requests.
     use super::*;
@@ -202,6 +287,8 @@ pub mod calls {
         };
         ($request:expr, Status) => {
             Call {
+                effect: std::marker::PhantomData,
+                owner: None,
                 request: $request,
                 expect: Expect::Status,
                 project: |answer| match answer {
@@ -213,6 +300,8 @@ pub mod calls {
         ($request:expr, $kind:ident) => { typed!(@make $request, $kind) };
         (@make $request:expr, $kind:ident $(($bound:ident))?) => {
             Call {
+                effect: std::marker::PhantomData,
+                owner: None,
                 request: $request,
                 expect: Expect::$kind $(($bound))?,
                 project: |answer| match answer {
@@ -227,13 +316,33 @@ pub mod calls {
         ($(
             #[$doc:meta]
             fn $name:ident $(<$lifetime:lifetime>)? ($($arg:ident: $ty:ty),* $(,)?)
-            -> $call:ty; $variant:ident $fields:tt => $kind:ident, $label:literal, $header:ident($tag:ident);
+            -> Call<$lt:lifetime, $result:ty, $effect:ident>;
+            $variant:ident $fields:tt => $kind:ident, $label:literal, $header:ident($tag:ident);
+            $(receipt $receipt:ident $context:tt $init:tt;)?
         )*) => {$(
             #[$doc]
-            pub fn $name $(<$lifetime>)? ($($arg: $ty),*) -> $call {
-                define_calls!(@call $variant $fields => $kind)
+            pub fn $name $(<$lifetime>)? ($($arg: $ty),*) -> Call<$lt,$result,$effect> {
+                define_calls!(@bind $variant $fields => $kind)
             }
         )*};
+        // A bound argument cannot be passed straight to the wire codec.
+        // Borrow the bytes and the authority together, before erasing the kind.
+        (@bind $variant:ident { $h:ident $(,$rest:ident)* } => $kind:ident) => {
+            define_calls!(@first $h, $h, $variant, {$($rest),*}, $kind)
+        };
+        (@first handle, $h:ident, $variant:ident, {$($rest:ident),*}, $kind:ident) => {{
+            let bound: &BoundHandle = $h;
+            let $h = &bound.0;
+            let mut call = define_calls!(@call $variant {$h $(,$rest)*} => $kind);
+            call.owner = Some(bound);
+            call
+        }};
+        (@first $first:ident, $h:ident, $variant:ident, {$($rest:ident),*}, $kind:ident) => {
+            define_calls!(@call $variant {$h $(,$rest)*} => $kind)
+        };
+        (@bind $variant:ident $fields:tt => $kind:ident) => {
+            define_calls!(@call $variant $fields => $kind)
+        };
         (@call Read $fields:tt => Data) => { typed!(Read $fields) };
         (@call Read $fields:tt => $kind:ident) => { compile_error!("Read requires bounded data") };
         (@call $variant:ident $fields:tt => $kind:ident) => {
@@ -242,12 +351,24 @@ pub mod calls {
     }
 
     crate::proto::operations!(define_calls);
+    /// Open for reading without creation or truncation.
+    pub fn open_read<'a>(path: &'a RemotePath, attrs: &'a AttrPatch) -> Call<'a, FileHandle> {
+        typed!(
+            Request::Open {
+                path,
+                options: OpenOptions::read(),
+                attrs
+            },
+            File
+        )
+    }
 }
 /// The reply a request may get, besides a status that reports a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
     Status,
-    Handle,
+    File,
+    Directory,
     Data(crate::ReadLength),
     Name,
     RealPath,
@@ -281,7 +402,8 @@ impl Completion {
         size_of::<Self>()
             + match &self.outcome {
                 Err(status) => status.message.len(),
-                Ok(Answer::Handle(handle)) => handle.as_bytes().len(),
+                Ok(Answer::Directory(handle)) => handle.as_bytes().len(),
+                Ok(Answer::File(handle)) => handle.as_bytes().len(),
                 Ok(Answer::Data(Some(data))) => data.len(),
                 Ok(Answer::RealPath(path)) => path.storage(),
                 Ok(Answer::ReadLink(path)) => path.as_bytes().len(),
@@ -301,8 +423,16 @@ impl Completion {
     }
 }
 
-/// The client side of one SFTP connection.
-pub struct Session {
+/// A standalone session. The caller owns all tickets and their accounting.
+pub type Session = Engine<Manual>;
+/// Standalone request accounting.
+pub enum Manual {}
+pub(crate) enum Tracked {}
+pub(crate) type Managed = Engine<Tracked>;
+
+/// The client side of one SFTP connection. Use Session for manual driving.
+pub struct Engine<M> {
+    mode: std::marker::PhantomData<M>,
     id: SessionId,
     /// A framing error consumes the decoder. Completed replies remain readable.
     decoder: Option<Decoder>,
@@ -325,7 +455,7 @@ pub struct Session {
 }
 
 /// Without what is on its way in either direction.
-impl fmt::Debug for Session {
+impl<M> fmt::Debug for Engine<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("id", &self.id)
@@ -340,7 +470,7 @@ impl fmt::Debug for Session {
     }
 }
 
-impl Default for Session {
+impl<M> Default for Engine<M> {
     fn default() -> Self {
         Self::new()
     }
@@ -361,6 +491,50 @@ impl ReceiveError {
 }
 
 impl Session {
+    /// Give up on every request made so far.
+    ///
+    /// The server still carries them out, and their replies are still checked.
+    /// A handle that comes back is closed.
+    pub fn abandon_all(&mut self) -> Result<()> {
+        self.abandon()
+    }
+
+    /// Queue a call and take responsibility for its outcome.
+    pub fn request<R, E>(&mut self, call: Call<'_, R, E>) -> Result<Ticket<R>> {
+        self.enqueue(call)
+    }
+    /// Close an abandoned handle using the cleanup reserve.
+    pub fn close_abandoned(&mut self, handle: &BoundHandle) -> Result<()> {
+        self.discard(handle)
+    }
+}
+impl Managed {
+    pub(crate) fn abandon_all(&mut self, _: crate::change::Ledger) -> Result<()> {
+        self.abandon()
+    }
+
+    pub(crate) fn request<R>(&mut self, call: Call<'_, R>) -> Result<Ticket<R>> {
+        self.enqueue(call)
+    }
+    pub(crate) fn record(
+        &mut self,
+        _: crate::change::Ledger,
+        call: Call<'_, Answer, Changes>,
+    ) -> Result<Ticket<Answer>> {
+        self.enqueue(call)
+    }
+    pub(crate) fn cleanup(&mut self, _: crate::change::Ledger, handle: &BoundHandle) -> Result<()> {
+        self.discard(handle)
+    }
+    pub(crate) fn checkpoint(
+        &mut self,
+        _: crate::client::transfer::upload::CheckpointWrite,
+        call: Call<'_, (), Writes>,
+    ) -> Result<Ticket<()>> {
+        self.enqueue(call)
+    }
+}
+impl<M> Engine<M> {
     /// A session whose opening message waits in [`Session::output`].
     pub fn new() -> Self {
         Self::numbered(next_id())
@@ -370,6 +544,7 @@ impl Session {
     pub(crate) fn numbered(id: SessionId) -> Self {
         let output = proto::init();
         Self {
+            mode: std::marker::PhantomData,
             request_limit: proto::MAX_PACKET,
             opening: OutputPosition(output.len() as u64),
             id,
@@ -479,7 +654,7 @@ impl Session {
 
     /// Queue a request. Replies that nobody has taken count against the limit
     /// of [`MAX_OUTSTANDING`] too.
-    pub fn request<R>(&mut self, call: Call<'_, R>) -> Result<Ticket<R>> {
+    fn enqueue<R, E>(&mut self, call: Call<'_, R, E>) -> Result<Ticket<R>> {
         if !self.is_usable() {
             return Err(Error::Disconnected);
         }
@@ -490,9 +665,11 @@ impl Session {
             self.require_extension(extension)?;
         }
         if self.remaining_capacity().get() == 0 {
-            return Err(Error::LimitExceeded(Limit::Outstanding));
+            return Err(Error::LimitExceeded(Limit::Outstanding(
+                crate::limits::MAX_OUTSTANDING,
+            )));
         }
-        let (number, end) = self.queue(&call.request, call.expect, Recipient::Caller)?;
+        let (number, end) = self.queue(&call, Recipient::Caller)?;
         Ok(Ticket {
             number,
             session: self.id,
@@ -503,7 +680,7 @@ impl Session {
     }
 
     /// Build the close of a handle whose owner is gone.
-    pub fn close_abandoned(&mut self, handle: &Handle) -> Result<()> {
+    fn discard(&mut self, handle: &BoundHandle) -> Result<()> {
         if !self.is_usable() {
             return Err(Error::Disconnected);
         }
@@ -513,42 +690,33 @@ impl Session {
         // An uncollected reply can itself be a handle. Keep its slot until
         // it is taken or converted to a close by abandon_all.
         if self.used_slots() >= MAX_OUTSTANDING + CLOSE_RESERVE {
-            return Err(Error::LimitExceeded(Limit::Cleanup));
+            return Err(Error::LimitExceeded(Limit::Cleanup(
+                crate::limits::CLOSE_RESERVE,
+            )));
         }
         let close = calls::close(handle);
-        self.queue(&close.request, close.expect, Recipient::Abandoned)
-            .map(drop)
+        self.queue(&close, Recipient::Abandoned).map(drop)
     }
 
     pub(crate) fn apply_limits(&mut self, limits: Limits) {
-        self.request_limit = limits
-            .packet
-            .and_then(|n| usize::try_from(n.get().get()).ok())
-            .unwrap_or(proto::MAX_PACKET)
-            .min(proto::MAX_PACKET);
+        self.request_limit = limits.packet_budget();
     }
-
+    pub(crate) fn packet_limit(&self) -> usize {
+        self.request_limit
+    }
     pub(crate) fn write_room(&self, handle_len: usize) -> usize {
         Request::write_room(self.request_limit, handle_len)
     }
 
-    fn queue(
+    fn queue<R, E>(
         &mut self,
-        request: &Request<'_>,
-        expect: Expect,
+        call: &Call<'_, R, E>,
         recipient: Recipient,
     ) -> Result<(RequestId, OutputPosition)> {
-        // Only an accepted OPEN or OPENDIR gives the wire bytes authority
-        // in this session. The raw codec remains usable independently.
-        match request {
-            Request::Read { handle, .. }
-            | Request::Write { handle, .. }
-            | Request::Fsync { handle } => handle.check(self.id, Some(HandleKind::File))?,
-            Request::ReadDir { handle } => handle.check(self.id, Some(HandleKind::Directory))?,
-            Request::Close { handle }
-            | Request::Fstat { handle }
-            | Request::FsetStat { handle, .. } => handle.check(self.id, None)?,
-            _ => {}
+        let request = &call.request;
+        let expect = call.expect;
+        if let Some(owner) = call.owner {
+            owner.check(self.id)?;
         }
         // Keep consumed bytes from accumulating if writes and requests interleave.
         if self.output.len() + proto::frame_len(proto::MAX_PACKET) > OUTPUT_COMPACT_AT {
@@ -711,14 +879,12 @@ impl Session {
                 _ => Err(status),
             },
             reply => Ok(match (reply, pending.expect) {
-                (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle.bind(
-                    self.id,
-                    match operation {
-                        Op::Open => HandleKind::File,
-                        Op::OpenDir => HandleKind::Directory,
-                        _ => return Err(mismatch(Mismatch::Kind)),
-                    },
-                )),
+                (Reply::Handle(h), Expect::File) => {
+                    Answer::File(FileHandle(BoundHandle(h, self.id)))
+                }
+                (Reply::Handle(h), Expect::Directory) => {
+                    Answer::Directory(DirHandle(BoundHandle(h, self.id)))
+                }
                 // OpenSSH also takes an empty READDIR batch as the end.
                 (Reply::Name(names), Expect::Name) => {
                     Answer::Name((!names.is_empty()).then_some(names))
@@ -778,23 +944,26 @@ impl Session {
         if !abandoned {
             let bytes = completion.bytes();
             if bytes > REPLY_BYTES - self.reply_bytes {
-                return Err(Error::LimitExceeded(Limit::ReplyBytes));
+                return Err(Error::LimitExceeded(Limit::ReplyBytes(
+                    crate::limits::REPLY_BYTES,
+                )));
             }
             self.reply_bytes += bytes;
         }
         self.awaiting -= 1;
         if abandoned {
             self.slots.remove(&id);
-            self.discard(completion)?;
+            self.discard_reply(completion)?;
         } else {
             self.slots.insert(id, Slot::Complete(completion));
         }
         Ok(())
     }
 
-    fn discard(&mut self, reply: Completion) -> Result<()> {
+    fn discard_reply(&mut self, reply: Completion) -> Result<()> {
         match reply.outcome {
-            Ok(Answer::Handle(handle)) => self.close_abandoned(&handle),
+            Ok(Answer::Directory(handle)) => self.discard(&handle),
+            Ok(Answer::File(handle)) => self.discard(&handle),
             _ => Ok(()),
         }
     }
@@ -872,11 +1041,7 @@ impl Session {
             && matches!(self.slots.get(&id.number),Some(Slot::Complete(reply)) if reply.end==id.end && reply.outcome.is_err())
     }
 
-    /// Give up on every request made so far.
-    ///
-    /// The server still carries them out, and their replies are still checked.
-    /// A handle that comes back is closed.
-    pub fn abandon_all(&mut self) -> Result<()> {
+    fn abandon(&mut self) -> Result<()> {
         let mut handles = Vec::new();
         self.slots.retain(|_, slot| match slot {
             Slot::Awaiting(pending) => {
@@ -884,17 +1049,17 @@ impl Session {
                 true
             }
             Slot::Complete(reply) => {
-                if let Ok(Answer::Handle(handle)) =
-                    std::mem::replace(&mut reply.outcome, Ok(Answer::Done))
-                {
-                    handles.push(handle);
+                match std::mem::replace(&mut reply.outcome, Ok(Answer::Done)) {
+                    Ok(Answer::File(h)) => handles.push(h.0),
+                    Ok(Answer::Directory(h)) => handles.push(h.0),
+                    _ => {}
                 }
                 false
             }
         });
         self.reply_bytes = 0;
         for handle in handles {
-            self.close_abandoned(&handle)?;
+            self.discard(&handle)?;
         }
         Ok(())
     }
@@ -941,7 +1106,9 @@ mod tests {
         reply[8] = 1;
         assert!(matches!(
             session.receive(&reply),
-            Err(Error::LimitExceeded(Limit::ReplyBytes))
+            Err(Error::LimitExceeded(Limit::ReplyBytes(
+                crate::limits::REPLY_BYTES
+            )))
         ));
     }
 

@@ -304,7 +304,7 @@ fn file_capacity_returns_after_queued_closes_settle() {
         assert!(matches!(
             sftp.open(remote("/more"), OpenOptions::write(), &AttrPatch::default())
                 .await,
-            Err(Error::LimitExceeded(straumr_sftp::Limit::OpenFiles))
+            Err(Error::LimitExceeded(straumr_sftp::Limit::OpenFiles(_)))
         ));
         drop(files.pop());
         drop(open_named(&mut sftp, "/again").await);
