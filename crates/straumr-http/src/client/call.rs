@@ -265,7 +265,9 @@ impl Client {
                 Ok(answer) => answer,
                 Err(error) => {
                     let loss = progress.loss();
-                    let repeats = |_: &policy::Hop| repeats(error.kind(), loss) && !total.expired();
+                    let repeats = |next: &policy::Hop| {
+                        repeats(error.kind(), loss, &next.head.method) && !total.expired()
+                    };
                     let Some(next) = again.filter(repeats) else {
                         return Err(error);
                     };

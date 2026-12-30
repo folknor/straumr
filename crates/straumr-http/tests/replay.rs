@@ -84,9 +84,6 @@ impl Connector for EndsOnReuse {
         })
     }
 }
-fn ended(s: &mut Peer) {
-    assert_eq!(s.read(&mut [0]).unwrap(), 0);
-}
 impl Origin {
     fn new(scripts: Vec<Script>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -164,17 +161,36 @@ fn a_request_lost_with_a_pooled_connection_is_made_once_more() {
         (Method::PUT, "PUT /again "),
         (Method::DELETE, "DELETE /again "),
     ] {
-        let origin = Origin::new(vec![stale(b"")]);
+        let origin = Origin::new(vec![stale(b""), answers(line)]);
         let client = origin.client();
         warm(&client, &origin.url);
-        let error = client
-            .request(method.clone(), &origin.url)
-            .send()
-            .err()
-            .unwrap();
-        assert_eq!(error.dispatch(), Some(Dispatch::Sent));
-        assert!(!error.unprocessed() && error.lost_attempts().is_empty());
-        origin.done(client, 1);
+        let url = format!("{}again", origin.url);
+        let response = client.request(method, &url).send().unwrap();
+        let [lost] = response.lost_attempts() else {
+            panic!("{:?}", response.lost_attempts())
+        };
+        // The close can also be found as a reset.
+        assert!(matches!(
+            lost.kind(),
+            ErrorKind::Truncated | ErrorKind::Transport
+        ));
+        assert_eq!(lost.connection_reused(), Some(true));
+        assert_eq!(lost.dispatch(), Some(Dispatch::Sent));
+        assert!(!lost.unprocessed(), "the server can have acted on it");
+        assert_eq!(response.bytes().unwrap(), b"ok");
+        origin.done(client, 2);
+    }
+}
+
+#[test]
+fn a_write_that_took_nothing_permits_any_method() {
+    for (method, line) in [
+        (Method::GET, "GET /again "),
+        (Method::PUT, "PUT /again "),
+        (Method::DELETE, "DELETE /again "),
+        (Method::POST, "POST /again "),
+        (Method::PATCH, "PATCH /again "),
+    ] {
         let origin = Origin::new(vec![answers("GET "), answers(line)]);
         let client = BlockingClient::try_new(origin.ends_on_reuse()).unwrap();
         warm(&client, &origin.url);
@@ -260,12 +276,17 @@ fn the_second_attempt_takes_no_connection_that_was_idle_at_the_first() {
             read_head(s);
             all.wait();
             s.write_all(OK).unwrap();
-            ended(s);
+            // Asked again, or given up with the client.
+            while !matches!(s.read(&mut [0]), Ok(0) | Err(_)) {
+                if s.read(&mut [0; 1024]).is_ok() {
+                    return;
+                }
+            }
         }));
     }
     scripts.push(answers("GET "));
     let origin = Origin::new(scripts);
-    let client = BlockingClient::try_new(origin.ends_on_reuse()).unwrap();
+    let client = origin.client();
     thread::scope(|scope| {
         for _ in 0..IDLE {
             scope.spawn(|| warm(&client, &origin.url));
@@ -286,7 +307,7 @@ fn a_second_attempt_that_fails_is_the_last() {
             let clock = HandClock::new();
             let second = Arc::clone(&clock);
             let origin = Origin::new(vec![
-                answers("GET "),
+                stale(b""),
                 Box::new(move |s| {
                     read_head(s);
                     if silent {
@@ -299,7 +320,7 @@ fn a_second_attempt_that_fails_is_the_last() {
             let client = BlockingClient::try_new(Config {
                 clock: Some(clock.handle()),
                 total_timeout: straumr_time::Timeout::After(HEAD * 2),
-                ..origin.ends_on_reuse()
+                ..origin.config()
             })
             .unwrap();
             warm(&client, &origin.url);
@@ -316,15 +337,15 @@ fn a_second_attempt_that_fails_is_the_last() {
             origin.done(client, 2);
         });
     }
-    // Nobody listens any more. The request was never sent.
-    let origin = Origin::new(vec![answers("GET ")]);
-    let client = BlockingClient::try_new(origin.ends_on_reuse()).unwrap();
+    // Nobody listens any more. The request may have been acted on all the same.
+    let origin = Origin::new(vec![stale(b"")]);
+    let client = origin.client();
     warm(&client, &origin.url);
     let error = client.get(&origin.url).send().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Connect);
     assert_eq!(error.connection_reused(), None);
-    assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
-    assert!(error.unprocessed() && !error.redirected());
+    assert_eq!(error.dispatch(), Some(Dispatch::Sent));
+    assert!(!error.unprocessed() && !error.redirected());
     assert_eq!(error.lost_attempts().len(), 1);
     origin.done(client, 2);
 }
@@ -337,17 +358,13 @@ fn a_redirect_can_be_made_again_too() {
             assert!(read_head(s).starts_with(line));
             s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
-            ended(s);
+            assert!(read_head(s).starts_with("GET /b "));
         })
     };
-    let origin = Origin::new(vec![
-        answers("GET "),
-        redirect("GET /a "),
-        answers("GET /b "),
-    ]);
+    let origin = Origin::new(vec![stale(b""), redirect("GET /a "), answers("GET /b ")]);
     let config = Config {
         redirects: Redirect::Follow(NonZeroUsize::MIN),
-        ..origin.ends_on_reuse()
+        ..origin.config()
     };
     let client = BlockingClient::try_new(config.clone()).unwrap();
     warm(&client, &origin.url);
@@ -356,14 +373,14 @@ fn a_redirect_can_be_made_again_too() {
     assert_eq!(response.lost_attempts().len(), 2);
     let after_redirect = &response.lost_attempts()[1];
     // It speaks of its own attempt alone.
-    assert!(!after_redirect.redirected() && after_redirect.unprocessed());
+    assert!(!after_redirect.redirected() && !after_redirect.unprocessed());
     assert_eq!(response.bytes().unwrap(), b"ok");
     origin.done(client, 3);
 
     // The client would, and this request does not, behind the redirect either.
     let origin = Origin::new(vec![redirect("GET /a ")]);
     let client = BlockingClient::try_new(Config {
-        connector: origin.ends_on_reuse().connector,
+        connector: Arc::new(Counted(Arc::clone(&origin.dials))),
         ..config
     })
     .unwrap();
@@ -417,18 +434,6 @@ fn streams_lost_together_share_one_new_connection() {
             for _ in 0..CALLERS {
                 request(s);
             }
-            s.write_all(&frame(
-                7,
-                0,
-                0,
-                &stream
-                    .to_be_bytes()
-                    .into_iter()
-                    .chain([0; 4])
-                    .collect::<Vec<_>>(),
-            ))
-            .unwrap();
-            drop(io::copy(s, &mut io::sink()));
         }),
         Box::new(|s| {
             preface(s);
@@ -535,18 +540,6 @@ fn a_caller_that_hears_late_of_a_loss_uses_the_connection_there_is() {
             s.write_all(&no_content(stream)).unwrap();
             request(s);
             request(s);
-            s.write_all(&frame(
-                7,
-                0,
-                0,
-                &stream
-                    .to_be_bytes()
-                    .into_iter()
-                    .chain([0; 4])
-                    .collect::<Vec<_>>(),
-            ))
-            .unwrap();
-            drop(io::copy(s, &mut io::sink()));
         }),
         Box::new(|s| {
             preface(s);
@@ -585,36 +578,30 @@ fn both_attempts_share_one_total() {
     let [first, second] = [(); 2].map(|()| Arc::clone(&clock));
     let origin = Origin::new(vec![
         Box::new(move |s| {
-            preface(s);
-            let stream = request(s);
-            s.write_all(&no_content(stream)).unwrap();
-            request(s);
+            read_head(s);
+            s.write_all(OK).unwrap();
+            read_head(s);
             first.advance(SHARE);
-            s.write_all(&frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]))
-                .unwrap();
-            drop(io::copy(s, &mut io::sink()));
         }),
         Box::new(move |s| {
-            preface(s);
-            let stream = request(s);
+            read_head(s);
             second.advance(SHARE);
             // In time only if the second attempt had a total of its own. The client can
             // have hung up by now.
-            drop(s.write_all(&no_content(stream)));
+            drop(s.write_all(OK));
             drop(io::copy(s, &mut io::sink()));
         }),
     ]);
     let runtime = runtime();
     let error = runtime.block_on(async {
         let client = Client::try_tokio(Config {
-            protocol: H2,
             clock: Some(clock.handle()),
             total_timeout: straumr_time::Timeout::After(SHARE * 2 - Duration::from_secs(1)),
             ..origin.config()
         })
         .unwrap();
         let first = client.get(&origin.url).send().await.unwrap();
-        assert_eq!(first.bytes().await.unwrap(), b"");
+        assert_eq!(first.bytes().await.unwrap(), b"ok");
         client.get(&origin.url).send().await.err().unwrap()
     });
     assert_eq!(error.kind(), ErrorKind::TotalTimeout);

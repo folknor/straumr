@@ -7,7 +7,7 @@
 //! - A connection has one request at a time, and none behind an answer after which it cannot be
 //!   trusted or used.
 //! - A request that fails has a server to blame for it, or found no place. If it says that nobody has
-//!   seen it, nobody has. No server sees the same request twice.
+//!   seen it, nobody has. Only a silent loss can lead to a second GET on a different connection.
 //! - A connection that was idle for too long takes no request, and one that can be used again is.
 //!
 //! What a single connection makes of a transport that fails is for [`pump`](crate::pump).
@@ -331,7 +331,7 @@ struct Got {
     result: Result<Vec<u8>, ErrorKind>,
     unprocessed: bool,
     /// The attempts that were lost before.
-    lost: Vec<ErrorKind>,
+    lost: Vec<(ErrorKind, bool)>,
 }
 
 async fn get(client: &Client, n: usize) -> Got {
@@ -339,9 +339,11 @@ async fn get(client: &Client, n: usize) -> Got {
     let kinds = |lost: &[straumr_http::Error]| {
         lost.iter()
             .map(|error| {
-                assert!(error.unprocessed());
-                assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::NotSent));
-                error.kind()
+                assert_eq!(
+                    error.unprocessed(),
+                    error.dispatch() == Some(straumr_http::Dispatch::NotSent)
+                );
+                (error.kind(), error.unprocessed())
             })
             .collect()
     };
@@ -503,16 +505,27 @@ fn check(world: &World, rounds: &[Round], got: &[Vec<Got>], replays: bool, marks
                 got.lost.len() <= usize::from(replays),
                 "made again too often"
             );
-            assert!(asked.len() <= 1, "it goes out twice");
+            assert!(asked.len() <= 1 + got.lost.len(), "too many requests");
+            if let [(first, nth, server), (second, ..)] = asked[..] {
+                assert_ne!(first, second, "reused the failed connection");
+                assert!(!got.lost[0].1, "the first server saw it");
+                assert_eq!(server.conduct.fate(nth), Fate::Fails);
+                assert_ne!(server.conduct, Conduct::Cuts, "the answer had begun");
+            }
             let gone = |kind: &ErrorKind| {
                 use ErrorKind::{ConnectionClosed, Transport, Truncated};
                 matches!(kind, ConnectionClosed | Transport | Truncated)
             };
-            assert!(got.lost.iter().all(gone), "made again for {:?}", got.lost);
+            assert!(
+                got.lost.iter().all(|(kind, _)| gone(kind)),
+                "made again for {:?}",
+                got.lost
+            );
             if again {
                 marks.reached("made again");
             }
-            // That of the last attempt, if a server has seen it.
+            // A partial write can be lost before a flush. Only a complete
+            // request is visible to a server, even when dispatch is uncertain.
             let last = asked
                 .last()
                 .map(|&(_, nth, server)| server.conduct.fate(nth));
@@ -639,9 +652,9 @@ fn seeds() -> Vec<Seed> {
             &["answer", "lost", "used again"],
         ),
         Seed::new(
-            "a sent request is never repeated",
+            "a sent GET is repeated after a silent loss",
             seed(true, &[7, 0], HOLDS, &[0, 0, 0]),
-            &["answer", "lost", "used again"],
+            &["answer", "made again", "used again"],
         ),
         Seed::new(
             "a request that is made again",

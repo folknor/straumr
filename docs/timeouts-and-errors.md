@@ -868,8 +868,10 @@ setting that asks.
   such a request again, once, on a connection that came into the pool after that one was
   lost, and within the same total timeout. Each redirect that is followed can be made again
   too. It does so only if the connection came from the pool, nothing had come that is known
-  to belong to an answer to this request, the body is one of bytes, and the attempt
-  is known to be unprocessed. Even GET needs that evidence. A connection handed over
+  to belong to an answer to this request, the body is `Body::empty` or `Body::bytes`, and
+  the method is idempotent or the attempt is known to be unprocessed. A repeated `DELETE`
+  can return 404 because the first attempt succeeded. Check `unprocessed()` on the lost
+  attempt to see whether the client can rule out processing. A connection handed over
   after another caller stopped polling counts as pooled, even on its first exchange.
   The response or error records each such failure in `lost_attempts()`.
 

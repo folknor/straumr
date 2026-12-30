@@ -7,12 +7,12 @@ use straumr_http_core::status::RedirectKind;
 ///
 /// [`ErrorKind::ConnectionClosed`] is about a request that had not gone out at all, so
 /// it does not matter here what ended the connection for the others.
-pub(super) fn repeats(kind: ErrorKind, loss: session::Loss) -> bool {
+pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> bool {
     let gone = matches!(
         kind.connection_loss(),
         Some(ConnectionLoss::Transport | ConnectionLoss::Ping | ConnectionLoss::GoAway)
     );
-    gone && loss.silent() && loss.unprocessed()
+    gone && loss.silent() && (loss.unprocessed() || method.is_idempotent())
 }
 
 pub(super) fn can_forward_cross_origin(name: &HeaderName, value: &HeaderValue) -> bool {

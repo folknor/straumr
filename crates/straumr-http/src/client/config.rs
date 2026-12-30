@@ -54,7 +54,8 @@ pub enum Replay {
     ///   [`PingTimeout`](ErrorKind::PingTimeout) or [`GoAway`](ErrorKind::GoAway).
     /// - Nothing had come that is known to belong to an answer to this request, not even
     ///   a part of its head.
-    /// - The request is known to be unprocessed, even for GET.
+    /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`, `QUERY`),
+    ///   or the client knows that the server did not process the request.
     /// - The body was made with [`Body::bytes`] or [`Body::empty`], as those of
     ///   [`Request::json`] and [`Request::form`] are. One that is read from somewhere,
     ///   a [`Multipart`] among them, cannot be sent twice.
@@ -66,6 +67,9 @@ pub enum Replay {
     /// the error, with the first one in [`Error::lost_attempts`]. It can also find no
     /// connection, or no place for one ([`ErrorKind::PoolFull`]).
     ///
+    /// The server may have acted on the first attempt. A repeated `DELETE` can return
+    /// 404 because the first attempt already deleted the resource. See
+    /// [`Response::lost_attempts`] for the evidence from that attempt.
     StaleConnection,
 }
 
