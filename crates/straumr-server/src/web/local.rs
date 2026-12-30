@@ -310,6 +310,8 @@ mod tests {
         let scratch = Scratch::new("lookup");
         let parent = scratch.path().join("parent");
         fs::create_dir(&parent).unwrap();
+        // Whatever the umask is.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         let path = parent.join("s.sock");
         let (listener, file) = bind(path.clone()).unwrap();
         drop(listener);
