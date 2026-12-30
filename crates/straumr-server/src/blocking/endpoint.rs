@@ -19,7 +19,7 @@ use std::{
 };
 #[cfg(feature = "web")]
 pub(crate) use straumr_time::sockets::PACE;
-#[cfg(any(feature = "tls", feature = "web", windows))]
+#[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) use straumr_time::sockets::SAMPLE;
 pub(crate) use straumr_time::sockets::{READABLE, at_once, first, timespec, wait};
 
