@@ -30,7 +30,8 @@ impl Scope<'_> {
         }
         // The connector's last poll may have a more precise failure.
         if connect.passed(now) && result.is_ok() {
-            return Err(Error::timeout(ConnectStage::Connector, connect));
+            // What was waited for is known to the call, see `timed_out_in`.
+            return Err(Error::new(crate::Reason::AcquisitionTimeout(connect)));
         }
         result
     }
@@ -41,6 +42,21 @@ pub(super) fn in_time<T>(total: &Cutoff, connect: &Cutoff, result: Result<T>) ->
 }
 pub(super) fn within_total<T>(total: &Cutoff, result: Result<T>) -> Result<T> {
     Scope::Call.judge(total, result)
+}
+
+/// The wait for the pool is not the connector's.
+#[test]
+fn a_late_step_is_told_of_the_stage_the_call_was_in() {
+    let clock = straumr_test_support::HandClock::new();
+    let total = Cutoff::after(clock.handle(), Duration::MAX);
+    let connect = Cutoff::after(clock.handle(), Duration::ZERO);
+    for stage in [ConnectStage::Pool, ConnectStage::Connector] {
+        let error = in_time(&total, &connect, Ok(())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+        assert_eq!(error.connect_stage(), None);
+        let error = error.timed_out_in(Some(stage));
+        assert_eq!(error.connect_stage(), Some(stage));
+    }
 }
 
 #[test]
