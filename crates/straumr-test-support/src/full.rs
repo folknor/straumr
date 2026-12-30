@@ -19,14 +19,16 @@ use straumr_test_wait::{look_until, until};
 pub struct Connection {
     pub near: TcpStream,
     pub far: TcpStream,
-    /// Whether an end that has refused a byte takes none before the other end reads. If not, room
-    /// can turn up at any time, and a test has to accept that.
     pub room: Room,
 }
 
+/// When an end that has refused a byte takes one again.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Room {
+    /// At any time, and a test has to accept that.
     MayReturn,
+    /// Not before the other end reads.
     UntilRead,
 }
 
@@ -72,8 +74,8 @@ impl Connection {
     }
 }
 
-/// Set non-blocking mode and fill a socket whose peer reads nothing, until its system refuses even one byte: macOS
-/// refuses a large write while there is still room for a small one.
+/// Set non-blocking mode and fill a socket whose peer reads nothing, until its system refuses even
+/// one byte: macOS refuses a large write while there is still room for a small one.
 ///
 /// Only on a [held](Connection::held) connection does that say anything about the next write.
 #[track_caller]
@@ -93,7 +95,8 @@ pub fn fill(mut socket: &TcpStream) {
     }
 }
 
-/// Set non-blocking mode and wait until what a socket has to read is `all` that is meant to come, and leave it there.
+/// Set non-blocking mode and wait until what a socket has to read is `all` that is meant to come,
+/// and leave it there.
 ///
 /// However much that is, as long as the socket holds it: what does not fit into its receive buffer
 /// waits at the sender for somebody to read.

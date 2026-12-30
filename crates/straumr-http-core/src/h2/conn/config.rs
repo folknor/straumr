@@ -603,8 +603,6 @@ const fn at_least(n: u32, least: u32) -> u32 {
     if n < least { least } else { n }
 }
 
-/// `docs/security.md` gives these numbers too, since whoever judges the limits has
-/// to see them. Change both together.
 #[cfg(test)]
 #[test]
 fn derived_header_list_limits_round_trip() {

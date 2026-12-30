@@ -14,8 +14,8 @@ use std::{
 use straumr_test_wait::{PAUSE, end_of};
 
 /// A serial or bounded concurrent server drains pending connections on
-/// drop. A counted one instead requires an explicit successful finish.
-/// Each stop is bounded by the shared patience. As with end_of, a handler
+/// drop, for no longer than twice the shared patience. One that has to see a
+/// number of clients is [`Expecting`]. As with end_of, a handler
 /// that cannot be interrupted may outlive the failed test.
 #[must_use]
 pub struct Server {

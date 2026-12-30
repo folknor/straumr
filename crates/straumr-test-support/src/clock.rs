@@ -384,7 +384,7 @@ impl HandClock {
         let thread = thread::spawn(move || {
             let mut served = None;
             let end = until(limit);
-            // real-time: the pause between two looks, which the drop of the clock ends.
+            // real-time: the pause between two looks, which the drop of the mover ends.
             while stopped.recv_timeout(PAUSE) == Err(RecvTimeoutError::Timeout) {
                 let late = end.expired();
                 match catch_unwind(AssertUnwindSafe(&ready)) {
