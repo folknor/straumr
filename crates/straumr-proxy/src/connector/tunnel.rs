@@ -42,6 +42,14 @@ impl fmt::Debug for Tunnel {
     }
 }
 impl Inner {
+    #[cfg(feature = "http-connector")]
+    pub(crate) fn hop(&self) -> straumr_http::Hop {
+        match self {
+            Self::Plain(_) => straumr_http::Hop::Plain,
+            Self::Tls(_) => straumr_http::Hop::ProxyTls,
+        }
+    }
+
     /// Whether TLS with the proxy is what its errors come from.
     pub fn is_tls(&self) -> bool {
         matches!(self, Self::Tls(_))
@@ -70,8 +78,8 @@ impl Leave for Tunnel {
 }
 impl Tunnel {
     #[cfg(feature = "http-connector")]
-    pub(crate) fn is_tls(&self) -> bool {
-        self.inner.is_tls()
+    pub(crate) fn hop(&self) -> straumr_http::Hop {
+        self.inner.hop()
     }
     #[cfg(feature = "http-connector")]
     pub(crate) fn way(&self) -> &Way {

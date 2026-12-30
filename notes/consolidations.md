@@ -2049,15 +2049,6 @@ Owner: `straumr_http::socket::dns`, with the finer result, used by both. The PAC
 engine would drop its `libc` and `errno` dependencies, and dials would gain the
 distinction.
 
-## CON-108 - Who retries a failed trust load, and who shares the failure? (they disagree)
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-- `tls/roots.rs::Configured`: whoever joins a load under way shares its outcome, failure included. The module comment gives the reason: callers must not load one after the other, or with a slow source the last one times out without hearing why.
-- `straumr-proxy/src/connector.rs::FirstTrust::get`: only the caller that ran the load gets the error. Each waiter wakes with `result = Ok(())`, finds no value, clears the attempt, and one of them loads again. With N waiters and a failing source that is N loads in a row, each blocking.
-
-`FirstTrust` is exactly the case the other comment warns about. Owner: one shared-load primitive (`offload::Shared` is most of it) with a blocking and an async wait.
-
 ## CON-109 - After a failed write, which failure is told?
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
@@ -2911,14 +2902,6 @@ It is resolved once per candidate and handed to the ordering, admission, the han
 
 Owner: `Policy`. It needs no clock or socket, so `check` can drive it with a stub that answers "would fail with a remembered refusal" or "could go on", and stop at the first that could.
 
-## CON-160 - How much time do the remaining routes get after a verdict?
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Policy::allocate` uses `limit.share(now, self.count)` for a route that begins under a verdict. `Search::end_early` uses `Share::at(end, now, self.routes.len())` for those that already run, "and has as much time" says the comment. `count` is `routes.len()` by construction. Let `Policy::stop_at(now)` return the share and keep it for `allocate`.
-
-`ProxyConnector::reader` divides the time by the number of routes as well, to choose an evidence class. That is another question with the same formula, and is documented so.
-
 ## CON-161 - Is it too late for this step of a proxy route?
 
 *Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -2946,12 +2929,6 @@ The second rule is deliberate for a dial that has judged its own time, and for "
 - `straumr_tls::failure_cause`, for the event: `Tls`, `Transport`, `Closed`
 
 `straumr-tls` has already done this work in `StreamFailure::of` and `transport_error`. The `Wire` wrapper exists to prove that an error came from the socket, which the TLS stream itself knows best. If `straumr-tls` returned that origin as a type from a failed `open`, then `Wire`, `fault` and `broken` could go, and `ProxyTlsFault` could be computed once.
-
-## CON-164 - Is the connection below plain or TLS?
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`http.rs::transport` maps `is_tls()` to `Hop` twice. `Inner::hop()` is the owner. Small, but it decides `tls_peer` and so whom a later TLS error is blamed on.
 
 ## CON-165 - What does this operation change, and what is its receipt?
 

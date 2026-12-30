@@ -43,7 +43,14 @@ pub(super) struct Share {
 }
 impl Share {
     pub fn at(limit: straumr_time::Deadline, now: Instant, count: usize) -> Self {
-        let end = limit.share(now, divisor(count));
+        Self::between(limit, limit.share(now, divisor(count)), now)
+    }
+
+    pub fn between(
+        limit: straumr_time::Deadline,
+        end: straumr_time::Deadline,
+        now: Instant,
+    ) -> Self {
         Self {
             end,
             beyond: limit.left(now).saturating_sub(end.left(now)),

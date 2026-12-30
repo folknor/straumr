@@ -377,7 +377,7 @@ impl<'a> Search<'a> {
         let unanswered = running.hold_against(standing.evidence(&error), &error);
         let error = running.reported(error);
         if last {
-            self.policy.stop_at(index, order, &error);
+            self.policy.decide(index, order, &error);
         }
         self.tell(&running, error, unanswered);
         if !last {
@@ -400,7 +400,8 @@ impl<'a> Search<'a> {
         if end == Deadline::NEVER {
             return;
         }
-        let cut = Share::at(end, now, self.routes.len());
+        let stop = self.policy.stop_at(self.plan, now);
+        let cut = Share::between(end, stop.end.end(), now);
         for running in &mut self.running {
             running.attempt.end_early(cut);
             running.turn = Turn::Keeps;

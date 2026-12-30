@@ -30,9 +30,12 @@ impl Policy {
     pub fn pending(&self) -> bool {
         !self.waiting.is_empty()
     }
+    pub fn stop_at(&self, limit: &Plan, now: Instant) -> Plan {
+        limit.share(now, self.count)
+    }
     pub fn allocate(&mut self, limit: &Plan, now: Instant) -> Option<Allocation> {
         let plan = match self.decided {
-            Some(_) => limit.share(now, self.count),
+            Some(_) => self.stop_at(limit, now),
             None => limit.whole(),
         };
         let end = plan.end.end();
@@ -57,7 +60,7 @@ impl Policy {
             self.waiting.insert(0, index);
         }
     }
-    pub fn stop_at(&mut self, index: Position, order: Start, error: &Error) {
+    pub fn decide(&mut self, index: Position, order: Start, error: &Error) {
         // A timeout on the shortened deadline cannot displace a verdict.
         if self.decided.is_none() || !matches!(error, Error::Timeout { .. }) {
             self.decided = Some(order);

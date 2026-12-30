@@ -173,11 +173,15 @@ pub struct ConnectorSettings {
 }
 
 /// Publish one success. Wait for a concurrent attempt without holding a
-/// ranked lock over filesystem work. Its caller retains the original error.
+/// ranked lock over filesystem work. Waiters share a failure, but a
+/// later call can retry. The loader retains the original error.
+#[cfg(feature = "system-trust")]
+type TrustAttempt = OnceLock<std::io::Result<()>>;
+
 #[cfg(feature = "system-trust")]
 struct FirstTrust<T> {
     value: OnceLock<T>,
-    attempt: crate::locks::TrustLoadLock<Option<Arc<OnceLock<()>>>>,
+    attempt: crate::locks::TrustLoadLock<Option<Arc<TrustAttempt>>>,
 }
 
 #[cfg(feature = "system-trust")]
@@ -201,21 +205,32 @@ impl<T> FirstTrust<T> {
                 }
                 Arc::clone(slot.get_or_insert_with(Default::default))
             };
-            let mut result = Ok(());
+            let mut original = None;
             let mut events = straumr_diagnostics::PendingEvents::default();
-            attempt.get_or_init(|| {
+            let result = attempt.get_or_init(|| {
                 if self.value.get().is_some() {
-                    return;
+                    return Ok(());
                 }
                 let (made, told) = straumr_diagnostics::gather(&load);
                 events = told;
-                result = made.map(|value| {
-                    drop(self.value.set(value));
-                });
+                match made {
+                    Ok(value) => {
+                        drop(self.value.set(value));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let shared = std::io::Error::new(error.kind(), error.to_string());
+                        original = Some(error);
+                        Err(shared)
+                    }
+                }
             });
             // A logger may need this connector itself.
             events.deliver();
-            result?;
+            if let Err(error) = result {
+                return Err(original
+                    .unwrap_or_else(|| std::io::Error::new(error.kind(), error.to_string())));
+            }
         }
     }
 }
@@ -798,6 +813,31 @@ mod tests {
                 .get(|| Err(std::io::ErrorKind::NotFound.into()))
                 .unwrap();
             assert!(std::ptr::eq(first.join().unwrap().unwrap(), second));
+        });
+    }
+
+    #[cfg(feature = "system-trust")]
+    #[test]
+    fn first_trust_waiter_shares_failure() {
+        let shared = FirstTrust::<usize>::new();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                shared.get(|| {
+                    while Arc::strong_count(shared.attempt.lock().as_ref().unwrap()) < 3 {
+                        std::thread::yield_now();
+                    }
+                    Err(std::io::Error::other("load failed"))
+                })
+            });
+            while shared.attempt.lock().is_none() {
+                std::thread::yield_now();
+            }
+            let second = shared.get(|| panic!("duplicate load"));
+            assert_eq!(second.unwrap_err().to_string(), "load failed");
+            assert_eq!(
+                first.join().unwrap().unwrap_err().to_string(),
+                "load failed"
+            );
         });
     }
 

@@ -13,7 +13,7 @@ use crate::{
 };
 use straumr_diagnostics::{Event, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report};
 use straumr_http::{
-    Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, Hop, LocalKind,
+    Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, LocalKind,
     Negotiation, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
     WeakRouteId,
 };
@@ -253,11 +253,7 @@ impl HttpConnector {
         let tunnel = match opened.await? {
             Opened::Target(tunnel) => tunnel,
             Opened::Forward(mut inner, way, login) => {
-                let hop = if inner.get_mut().is_tls() {
-                    Hop::ProxyTls
-                } else {
-                    Hop::Plain
-                };
+                let hop = inner.get_mut().hop();
                 let (io, taken) = Watched::new(inner.into_inner());
                 return Ok(Transport::forward(
                     io,
@@ -278,11 +274,7 @@ impl HttpConnector {
         let way = tunnel.way().clone();
         let transport = match session {
             OriginSession::Plain(protocol) => {
-                let hop = if tunnel.is_tls() {
-                    Hop::ProxyTls
-                } else {
-                    Hop::Plain
-                };
+                let hop = tunnel.hop();
                 return Ok(Transport::tunnel(tunnel, protocol, hop));
             }
             OriginSession::Tls(session) => {
