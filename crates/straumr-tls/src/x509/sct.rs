@@ -42,7 +42,7 @@ use straumr_crypto::der::Reader;
 use straumr_crypto::ec::CurveId;
 #[cfg(test)]
 use straumr_crypto::hash::{Digest, Sha256};
-use straumr_crypto::keys::{AnyPublicKey, PublicKeyError, SubjectPublicKeyInfo};
+use straumr_crypto::keys::{AnyPublicKey, PublicKeyError};
 use straumr_crypto::rsa::RsaPolicy;
 
 /// Upper bound on the number of SCTs accepted in one
@@ -199,11 +199,7 @@ impl CtLog {
         let fit = match &key {
             AnyPublicKey::Rsa(_) => true,
             // A compressed point is the same key under another `LogID`.
-            AnyPublicKey::Ecdsa(ec) => {
-                let spki = SubjectPublicKeyInfo::from_der(spki_der)
-                    .map_err(|error| CtLogError::Key(PublicKeyError::Der(error)))?;
-                ec.curve() == CurveId::P256 && spki.key().first() == Some(&4)
-            }
+            AnyPublicKey::Ecdsa(ec) => ec.curve() == CurveId::P256 && key.to_spki_der() == spki_der,
             AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => false,
         };
         if !fit {

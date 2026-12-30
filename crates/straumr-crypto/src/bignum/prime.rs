@@ -10,14 +10,10 @@ use super::uint::{
 };
 use super::{BoxedMontModulus, BoxedUint};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
-use crate::rng::{RngCore, RngError};
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub(crate) enum DrawError {
-    Source(RngError),
-    Exhausted,
-}
-
-use crate::zeroize::Zeroizing;
+use crate::rng::RngCore;
+#[cfg(test)]
+use crate::rng::RngError;
+use crate::rng::sample::{DrawError, uniform_below};
 use alloc::vec::Vec;
 
 /// Exclusive upper bound of the trial-division sieve: every odd prime below
@@ -202,50 +198,6 @@ fn random_base<R: RngCore>(n_minus_1: &BoxedUint, rng: &mut R) -> Result<BoxedUi
     uniform_below(2, n_minus_1, rng)
 }
 
-pub(crate) const DRAW_LIMIT: usize = 128;
-
-/// Uniform in [low, upper). Mask unused bits before rejection so even a
-/// 521-bit order accepts about half the draws or more. Both comparisons
-/// run before revealing the verdict, independent of the accepted scalar.
-pub(crate) fn uniform_below<R: RngCore>(
-    low: u64,
-    upper: &BoxedUint,
-    rng: &mut R,
-) -> Result<BoxedUint, DrawError> {
-    let lower = BoxedUint::from_u64(low);
-    draw(upper.public_bit_len(), rng, |bytes| {
-        let base = BoxedUint::from_be_bytes(bytes);
-        (!base.ct_lt(&lower) & base.ct_lt(upper))
-            .declassify()
-            .then_some(base)
-    })
-}
-
-/// Draws numbers of at most `bits` bits, big-endian, until `accept` makes something of one,
-/// or [`DRAW_LIMIT`] is reached. Every number is as likely as another, so if `accept` goes by
-/// the number alone and takes each for something else, so is every result. How many
-/// were refused is public.
-///
-/// The highest bits are cut off here. The nonces of RFC 6979 lose the lowest instead, so they do
-/// not come from here.
-pub(crate) fn draw<T, R: RngCore>(
-    bits: usize,
-    rng: &mut R,
-    accept: impl Fn(&[u8]) -> Option<T>,
-) -> Result<T, DrawError> {
-    let mut bytes = Zeroizing::new(alloc::vec![0u8; bits.div_ceil(8)]);
-    for _ in 0..DRAW_LIMIT {
-        rng.try_fill_bytes(&mut bytes).map_err(DrawError::Source)?;
-        if !bits.is_multiple_of(8) {
-            bytes[0] &= (1 << (bits % 8)) - 1;
-        }
-        if let Some(accepted) = accept(&bytes) {
-            return Ok(accepted);
-        }
-    }
-    Err(DrawError::Exhausted)
-}
-
 /// Whether `n` is prime, for tests: exact for the small numbers that key generation
 /// never asks about, and Miller-Rabin above them.
 #[cfg(test)]
@@ -297,26 +249,6 @@ mod tests {
     use super::*;
     use crate::hash::Sha256;
     use crate::test_util::FixtureDrbg;
-
-    #[test]
-    fn settings_final_draw() {
-        for success in [false, true] {
-            let calls = core::cell::Cell::new(0);
-            let result = draw(8, &mut rng(), |_| {
-                calls.set(calls.get() + 1);
-                (success && calls.get() == DRAW_LIMIT).then_some(())
-            });
-            assert_eq!(calls.get(), DRAW_LIMIT);
-            assert_eq!(
-                result,
-                if success {
-                    Ok(())
-                } else {
-                    Err(DrawError::Exhausted)
-                }
-            );
-        }
-    }
 
     fn rng() -> FixtureDrbg<Sha256> {
         crate::test_util::drbg(b"bignum-prime-test-seed", b"nonce")

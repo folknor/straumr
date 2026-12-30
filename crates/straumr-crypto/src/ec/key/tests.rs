@@ -16,7 +16,7 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
     impl RngCore for StuckRng {
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             self.0 += 1;
-            assert!(self.0 <= crate::bignum::prime::DRAW_LIMIT);
+            assert!(self.0 <= crate::rng::sample::DRAW_LIMIT);
             dest.fill(0);
             Ok(())
         }
@@ -29,14 +29,14 @@ fn key_generation_rejects_a_stuck_rng_at_draw_limit() {
         EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).err(),
         Some(RngError::RetryLimitExceeded)
     );
-    assert_eq!(rng.0, crate::bignum::prime::DRAW_LIMIT);
+    assert_eq!(rng.0, crate::rng::sample::DRAW_LIMIT);
 
     let mut rng = StuckRng::default();
     assert_eq!(
         EcdhPrivateKey::try_generate(CurveId::P521, &mut rng).err(),
         Some(RngError::RetryLimitExceeded)
     );
-    assert_eq!(rng.0, crate::bignum::prime::DRAW_LIMIT);
+    assert_eq!(rng.0, crate::rng::sample::DRAW_LIMIT);
 }
 
 // RFC 6979 A.2.5 - P-256, SHA-256, message "sample".
@@ -189,8 +189,28 @@ fn from_sec1_compressed_roundtrip() {
             compressed.extend_from_slice(x);
             assert_eq!(pk.compressed_sec1(), compressed);
             assert_eq!(curve.uncompressed_point_len(), uncompressed.len());
-            assert!(curve.is_uncompressed_point_encoding(&uncompressed));
-            assert!(!curve.is_uncompressed_point_encoding(&compressed));
+            assert_eq!(
+                EcPublicKey::from_uncompressed_sec1(curve, &uncompressed)
+                    .unwrap()
+                    .to_sec1(),
+                uncompressed
+            );
+            let mut bad = uncompressed.clone();
+            bad[0] = 2;
+            assert_eq!(
+                EcPublicKey::from_uncompressed_sec1(curve, &bad).unwrap_err(),
+                Error::PointTag
+            );
+            bad.fill(0);
+            bad[0] = 4;
+            assert_eq!(
+                EcPublicKey::from_uncompressed_sec1(curve, &bad).unwrap_err(),
+                Error::InvalidPoint
+            );
+            assert_eq!(
+                EcPublicKey::from_uncompressed_sec1(curve, &compressed).unwrap_err(),
+                Error::PointLength
+            );
             let parsed = EcPublicKey::from_sec1(curve, &compressed).unwrap();
             assert_eq!(parsed.to_sec1(), uncompressed);
         }

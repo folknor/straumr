@@ -1,11 +1,8 @@
 //! The numbers and points that keys and signatures are made of. Their fields are private
 //! to this module, so whoever has one relies on what its type says and checks nothing again.
-//!
-//! The curve is part of the type, by its parameters and not by the backend that computes
-//! on it: both P-256 implementations take the same values.
 
 use super::Error;
-use super::ecdsa::CurveArith;
+
 use super::weierstrass::{CurveParams, Engine, MAX_LIMBS};
 use crate::bignum::Uint;
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess, declassify_mut};
@@ -44,13 +41,6 @@ impl super::CurveId {
     /// Encoded length of an uncompressed SEC 1 point on this curve.
     pub const fn uncompressed_point_len(self) -> usize {
         Sec1Point::full_len(self.field_len())
-    }
-    /// Checks the framing only. Use EcPublicKey::from_sec1 to validate the point.
-    pub fn is_uncompressed_point_encoding(self, bytes: &[u8]) -> bool {
-        matches!(
-            Sec1Point::split(bytes, self.field_len()),
-            Ok(Sec1Point::Uncompressed { .. })
-        )
     }
 }
 
@@ -162,17 +152,23 @@ impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
     }
 
     /// This number times the generator.
-    pub(super) fn times_generator<A: CurveArith<L, Params = C>>(&self, c: &A) -> Product<C, L> {
-        c.generator_mul(self)
+    pub(super) fn times_generator(&self, c: &Engine<C, L>) -> Product<C, L> {
+        let point = Zeroizing::new(c.mul_generator(self.residue().multiplier()));
+        Product::finite(c.to_affine(&point))
+    }
+
+    /// The x-coordinate of the shared point, as wide as the field.
+    pub(super) fn ecdh(&self, c: &Engine<C, L>, peer: &Affine<C, L>) -> Zeroizing<Vec<u8>> {
+        let width = C::P_BITS.div_ceil(8);
+        let product = self.times(c, peer);
+        Zeroizing::new(octets(product.x())[MAX_BYTES - width..].to_vec())
     }
 
     /// This number times `point`.
-    pub(super) fn times<A: CurveArith<L, Params = C>>(
-        &self,
-        c: &A,
-        point: &Affine<C, L>,
-    ) -> Product<C, L> {
-        c.point_mul(self, point)
+    pub(super) fn times(&self, c: &Engine<C, L>, point: &Affine<C, L>) -> Product<C, L> {
+        let result =
+            Zeroizing::new(c.scalar_mul(self.residue().multiplier(), &c.lift_affine(point)));
+        Product::finite(c.to_affine(&result))
     }
 }
 
@@ -209,16 +205,15 @@ impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
 
     /// A uniformly random one.
     pub(super) fn try_generate<R: CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
-        use crate::bignum::prime::DrawError;
-        crate::bignum::prime::draw(C::N_BITS, rng, Self::from_be_bytes).map_err(|error| match error
-        {
+        use crate::rng::sample::DrawError;
+        crate::rng::sample::draw(C::N_BITS, rng, Self::from_be_bytes).map_err(|error| match error {
             DrawError::Source(e) => e,
             DrawError::Exhausted => RngError::RetryLimitExceeded,
         })
     }
 
     /// The public key of this private one, and with it the only product that is released.
-    pub(super) fn public_point<A: CurveArith<L, Params = C>>(&self, c: &A) -> Affine<C, L> {
+    pub(super) fn public_point(&self, c: &Engine<C, L>) -> Affine<C, L> {
         self.times_generator(c).release()
     }
 }
@@ -247,12 +242,11 @@ pub(super) struct Affine<C, const L: usize> {
 }
 
 impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
-    /// Reads either SEC 1 form of a point. [`Error::PointLength`] or [`Error::PointTag`] for bad framing,
+    /// Reads either SEC 1 form of a point.
     /// [`Error::InvalidPoint`] for coordinates that are no point of the curve.
-    pub(super) fn from_sec1(bytes: &[u8]) -> Result<Self, Error> {
-        let len = C::P_BITS.div_ceil(8);
+    pub(super) fn from_sec1(point: Sec1Point<'_>) -> Result<Self, Error> {
         let engine = Engine::<C, L>::new();
-        let (x, y) = match Sec1Point::split(bytes, len)? {
+        let (x, y) = match point {
             Sec1Point::Compressed { x, odd } => engine
                 .decompress(&Uint::from_be_bytes(x), odd)
                 .ok_or(Error::InvalidPoint)?,

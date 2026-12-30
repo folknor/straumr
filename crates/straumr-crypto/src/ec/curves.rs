@@ -1,7 +1,12 @@
 //! The set of supported elliptic curves and their parameters.
 
 use super::values::{Affine, SecretScalar, Signature};
-use super::weierstrass::{CurveParams, Engine};
+use super::weierstrass::{CurveParams, Engine, Entry, Field};
+
+mod p256;
+pub(super) mod p256_field;
+mod p384;
+mod p521;
 #[cfg(test)]
 use crate::bignum::BoxedUint;
 use crate::bignum::Uint;
@@ -128,7 +133,7 @@ impl CurveId {
 /// Declares the [`CurveParams`] marker type of one curve over `L` limbs
 /// (decoding its hex parameters at compile time).
 macro_rules! curve_params {
-    ($(#[$meta:meta])* $name:ident, $id:expr, $limbs:literal $(, $base:ident)?) => {
+    ($(#[$meta:meta])* $name:ident, $id:expr, $limbs:literal, $table:ident $(, $field:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Copy)]
         pub(crate) struct $name;
@@ -137,20 +142,39 @@ macro_rules! curve_params {
             const P: Uint<$limbs> = Uint::from_be_hex_const($id.params().p);
             const A: Uint<$limbs> = Uint::from_be_hex_const($id.params().a);
             const B: Uint<$limbs> = Uint::from_be_hex_const($id.params().b);
+            #[cfg(test)]
             const GX: Uint<$limbs> = Uint::from_be_hex_const($id.params().gx);
+            #[cfg(test)]
             const GY: Uint<$limbs> = Uint::from_be_hex_const($id.params().gy);
             const N: Uint<$limbs> = Uint::from_be_hex_const($id.params().n);
 
+            const WIDTH: usize = $table::WIDTH;
+            const TABLE: &'static [Entry<Self, $limbs>] = &$table::TABLE;
+            const TOP: Entry<Self, $limbs> = $table::TOP;
+
             $(
-                fn mul_generator(
-                    engine: &Engine<Self, $limbs>,
-                    scalar: super::values::Multiplier<'_,Self,$limbs>,
-                ) -> super::weierstrass::Point<Self,$limbs> {
-                    engine.$base(scalar)
-                }
+                #[inline(always)]
+                fn mul(a: &$field::Fe, b: &$field::Fe) -> $field::Fe { $field::mul(a, b) }
+                #[inline(always)]
+                fn square(a: &$field::Fe) -> $field::Fe { $field::square(a) }
+                #[inline(always)]
+                fn add(a: &$field::Fe, b: &$field::Fe) -> $field::Fe { $field::add(a, b) }
+                #[inline(always)]
+                fn sub(a: &$field::Fe, b: &$field::Fe) -> $field::Fe { $field::sub(a, b) }
+                #[inline(always)]
+                fn mul_small(a: &$field::Fe, k: u64) -> $field::Fe { $field::mul_small(a, k) }
+                fn negate(y: &$field::Fe) -> $field::Fe { $field::negate(y) }
+                fn encode(x: &Uint<$limbs>) -> $field::Fe { $field::to_mont(x) }
+                fn decode(x: &$field::Fe) -> Uint<$limbs> { $field::from_mont(x) }
+                fn invert(x: &$field::Fe) -> $field::Fe { $field::invert(x) }
             )?
         }
         const _: () = {
+            // For B = 16 and B = 2^WIDTH, n/B + 2B < n follows
+            // from n >= 256 and 16 <= B <= 64. See jac_madd.
+            assert!($name::N.adc(&Uint::from_u64(63), 0).1 == 0);
+            assert!($name::N_BITS >= 9 && $name::WIDTH >= 4 && $name::WIDTH <= 6);
+            assert!($name::TABLE.len() == $name::N_BITS.div_ceil($name::WIDTH) << ($name::WIDTH - 1));
             assert!(core::mem::size_of::<Engine<$name, $limbs>>() == 0);
             assert!($id.field_len() == $name::P_BITS.div_ceil(8));
             assert!($id.order_len() == $name::N_BITS.div_ceil(8));
@@ -159,13 +183,10 @@ macro_rules! curve_params {
 }
 
 // Each limb count covers both the field modulus and the group order.
-curve_params!(P256Params, CurveId::P256, 4);
-curve_params!(P384Params, CurveId::P384, 6, mul_base);
-curve_params!(P521Params, CurveId::P521, 9);
+curve_params!(P256Params, CurveId::P256, 4, p256, p256_field);
+curve_params!(P384Params, CurveId::P384, 6, p384);
+curve_params!(P521Params, CurveId::P521, 9, p521);
 
-/// What the other P-256 backend is compared with. Shipping code goes through the generic
-/// formulas for P-256 only to read a point.
-#[cfg(test)]
 pub(super) static P256_ENGINE: Engine<P256Params, 4> = Engine::new();
 pub(super) static P384_ENGINE: Engine<P384Params, 6> = Engine::new();
 pub(super) static P521_ENGINE: Engine<P521Params, 9> = Engine::new();
@@ -231,7 +252,7 @@ macro_rules! on_curve {
     (with $in:ident($value:expr) => $out:ident, |$c:ident, $v:ident| $op:expr) => {
         match $value {
             $in::P256($v) => {
-                let $c = &$crate::ec::p256::P256::new();
+                let $c = &$crate::ec::curves::P256_ENGINE;
                 $out::P256($op)
             }
             $in::P384($v) => {
@@ -248,7 +269,7 @@ macro_rules! on_curve {
         // No arm for whatever is left, so that a new curve cannot fall into `else`.
         match $x {
             $a::P256($v) => {
-                let $c = &$crate::ec::p256::P256::new();
+                let $c = &$crate::ec::curves::P256_ENGINE;
                 if let $b::P256($w) = $y { $op } else { $other }
             }
             $a::P384($v) => {
@@ -264,8 +285,7 @@ macro_rules! on_curve {
 }
 pub(super) use on_curve;
 
-/// Exercise the generic formulas on every curve, including P-256 where
-/// production key operations use a different backend.
+/// Exercise the group operations over each field and generator table.
 #[cfg(test)]
 macro_rules! for_each_engine {
     ($check:ident $(, $arg:expr)*) => {

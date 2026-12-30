@@ -1,3 +1,11 @@
+use crate::ec::curves::{P256Params, p256_field as field};
+type P256 = Engine<P256Params, 4>;
+type Integer = Uint<4>;
+type Point = super::Point<P256Params, 4>;
+type Jacobian = super::Jacobian<P256Params, 4>;
+fn fe_from_hex(hex: &str) -> Integer {
+    Integer::from_be_hex_const(hex)
+}
 use super::*;
 use crate::rng::RngCore;
 
@@ -62,7 +70,7 @@ fn scalar_mul_matches_repeated_addition() {
 #[test]
 fn order_times_generator_is_identity() {
     let curve = P256::new();
-    let n = P256::order();
+    let n = P256Params::N;
     let result = curve.mul_generator(Multiplier::bits(&n));
     assert!(
         curve.to_affine(&result).is_none(),
@@ -76,46 +84,9 @@ fn generator_matches_hex() {
     let curve = P256::new();
     let g = curve.generator();
     let (gx, gy) = curve.to_affine(&g).unwrap();
-    assert_eq!(gx, fe_from_hex(GX_HEX));
-    assert_eq!(gy, fe_from_hex(GY_HEX));
+    assert_eq!(gx, P256Params::GX);
+    assert_eq!(gy, P256Params::GY);
     assert!(curve.is_on_curve(&gx, &gy));
-}
-
-/// Re-derives every entry of the embedded fixed-base table from the
-/// group law and cross-checks the constants, so `P256_GEN_TABLE` is
-/// verified on every test run rather than trusted. The check is
-/// inversion-free: the stored affine `(x, y)` matches the computed
-/// projective `(X : Y : Z)` iff `x·Z == X` and `y·Z == Y`.
-#[test]
-fn gen_table_matches_computed() {
-    let curve = P256::new();
-    let check = |entry: &AffineEntry, acc: &Point| {
-        assert!(
-            !bool::from(acc.z.is_zero()),
-            "table entry must not be the identity"
-        );
-        let ex = entry.x;
-        let ey = entry.y;
-        assert_eq!(curve.mul(&ex, &acc.z), acc.x, "x mismatch");
-        assert_eq!(curve.mul(&ey, &acc.z), acc.y, "y mismatch");
-    };
-    // base = [B^i]G; entry j of window i is [(2j + 1)·B^i]G.
-    let mut base = curve.generator();
-    for window in &P256_GEN_TABLE {
-        let two_base = curve.double(&base);
-        let mut acc = base;
-        for (j, entry) in window.iter().enumerate() {
-            if j > 0 {
-                acc = curve.point_add(&acc, &two_base);
-            }
-            check(entry, &acc);
-        }
-        for _ in 0..COMB_W {
-            base = curve.double(&base);
-        }
-    }
-    // After every window, base = [B^W]G, the comb's starting point.
-    check(&P256_GEN_TOP, &base);
 }
 
 /// Differential test: the fixed-base comb agrees with the generic
@@ -125,7 +96,7 @@ fn gen_table_matches_computed() {
 fn mul_generator_matches_generic_scalar_mul() {
     let curve = P256::new();
     let g = curve.generator();
-    let n = P256::order();
+    let n = P256Params::N;
 
     let check = |k: &Integer| {
         assert_eq!(
@@ -161,7 +132,7 @@ fn mul_generator_matches_generic_scalar_mul() {
 #[test]
 fn mul_double_vartime_matches_constant_time() {
     let curve = P256::new();
-    let n = P256::order();
+    let n = P256Params::N;
 
     let mut rng = crate::test_util::drbg(b"p256-vartime-differential", b"nonce");
 
@@ -211,59 +182,6 @@ fn mul_double_vartime_matches_constant_time() {
     }
 }
 
-/// Regenerates the fixed-base table source (`src/ec/p256_gtable.rs`) for
-/// the current [`COMB_W`]. Run with:
-/// `brokkr test -p straumr-crypto gen_p256_gen_table -- --ignored --nocapture`
-/// Paste the emitted `static`s between the header comment and EOF, then
-/// run `brokkr fmt`. The non-ignored `gen_table_matches_computed` test keeps the
-/// pasted constants honest on every test run.
-#[test]
-#[ignore = "table generator; emits Rust source on stdout"]
-#[allow(
-    clippy::print_stdout,
-    reason = "the generated Rust source is the output"
-)]
-fn gen_p256_gen_table() {
-    use std::{print, println};
-    let curve = P256::new();
-    // base = [B^i]G for the current window i.
-    let mut base = curve.generator();
-    let emit = |indent: &str, point: &Point| {
-        let (x, y) = curve
-            .to_affine(point)
-            .expect("table entry is never identity");
-        print!("{indent}AffineEntry::from_limbs([");
-        for l in field::to_mont(&x).as_limbs() {
-            print!("0x{l:016x}, ");
-        }
-        for l in field::to_mont(&y).as_limbs() {
-            print!("0x{l:016x}, ");
-        }
-        println!("]),");
-    };
-    println!("pub(crate) static P256_GEN_TABLE: [[AffineEntry; COMB_ENTRIES]; COMB_WINDOWS] = [");
-    for _ in 0..COMB_WINDOWS {
-        println!("    [");
-        let two_base = curve.double(&base);
-        let mut acc = base;
-        for j in 0..COMB_ENTRIES {
-            if j > 0 {
-                acc = curve.point_add(&acc, &two_base);
-            }
-            emit("        ", &acc);
-        }
-        println!("    ],");
-        for _ in 0..COMB_W {
-            base = curve.double(&base);
-        }
-    }
-    println!("];");
-    println!();
-    println!("/// `[B^W]G` (`B = 2^COMB_W`, `W = COMB_WINDOWS`), the comb's starting point.");
-    print!("pub(crate) static P256_GEN_TOP: AffineEntry = ");
-    emit("", &base);
-}
-
 /// Plain left-to-right double-and-add over the bits of `k` with the
 /// complete formulas - the reference for the windowed ladders.
 fn reference_mul(curve: &P256, k: &Integer, p: &Point) -> Point {
@@ -282,7 +200,7 @@ fn reference_mul(curve: &P256, k: &Integer, p: &Point) -> Point {
 /// `2²⁵⁵` and `n` (reduced first), all-ones, powers of 16 (every other
 /// digit even), and the all-`0xf` / alternating-nibble patterns.
 fn recoding_edge_scalars() -> [Integer; 16] {
-    let n = P256::order();
+    let n = P256Params::N;
     [
         Integer::ZERO,
         Integer::ONE,
@@ -309,7 +227,7 @@ fn recoding_edge_scalars() -> [Integer; 16] {
 #[test]
 fn ladders_match_double_and_add_reference() {
     let curve = P256::new();
-    let n = P256::order();
+    let n = P256Params::N;
     let g = curve.generator();
     let mut rng = crate::test_util::drbg(b"p256-ladder-reference", b"nonce");
     let mut rand_fe = || random_fe(&mut rng);
@@ -364,7 +282,7 @@ fn ladders_match_double_and_add_reference() {
 #[test]
 fn ladders_final_window_exceptions() {
     let curve = P256::new();
-    let n = P256::order();
+    let n = P256Params::N;
     let g = curve.generator();
     let mut rng = crate::test_util::drbg(b"p256-final-window", b"nonce");
     let t = random_fe(&mut rng).reduce(&n);
@@ -413,8 +331,8 @@ fn ladders_final_window_exceptions() {
 /// 256`), with every digit odd and below `2^w` in magnitude.
 #[test]
 fn odd_scalar_recoding_any_width() {
-    let n = P256::order();
-    let fq = P256::order_modulus();
+    let n = P256Params::N;
+    let fq = &P256Params::FQ;
     let mut rng = crate::test_util::drbg(b"p256-odd-recoding-w", b"nonce");
     let mut scalars = recoding_edge_scalars().to_vec();
     for _ in 0..32 {
@@ -424,7 +342,7 @@ fn odd_scalar_recoding_any_width() {
         let windows = 256usize.div_ceil(w);
         let base = Integer::from_u64(1 << w);
         for k in &scalars {
-            let odd = OddScalar::new(Multiplier::bits(k));
+            let odd = OddScalar::new::<P256Params>(Multiplier::bits(k));
             // Horner mod n from the implicit top digit 1.
             let mut acc = Integer::ONE;
             for i in (0..windows).rev() {
@@ -450,10 +368,10 @@ fn odd_scalar_recoding_any_width() {
 /// parity.
 #[test]
 fn odd_scalar_recoding_is_exact() {
-    let n = P256::order();
+    let n = P256Params::N;
     let mut rng = crate::test_util::drbg(b"p256-odd-recoding", b"nonce");
     let check = |k: &Integer| {
-        let odd = OddScalar::new(Multiplier::bits(k));
+        let odd = OddScalar::new::<P256Params>(Multiplier::bits(k));
         let reduced = k.reduce_once(&n);
         let even = !bool::from(reduced.is_odd());
         assert_eq!(odd.negate_result.word(), if even { u64::MAX } else { 0 });
@@ -500,7 +418,7 @@ fn odd_scalar_recoding_is_exact() {
 #[test]
 fn mul_double_vartime_exceptional_bases() {
     let curve = P256::new();
-    let n = P256::order();
+    let n = P256Params::N;
     let g = curve.generator();
     let pow2 = |k: u32| {
         let mut p = g;
@@ -617,4 +535,161 @@ fn jacobian_add_affine_branches() {
     assert!(bool::from(
         curve.jac_double(&Jacobian::IDENTITY).z.is_zero()
     ));
+}
+
+use crate::ct::ConstantTimeLess;
+use crate::ec::curves::{CurveId, for_each_engine};
+
+/// Derive every stored Montgomery pair from G with RCB Algorithm 1.
+/// Cross multiplication also checks both signs of every table lookup.
+#[test]
+fn gen_table_matches_computed() {
+    for_each_engine!(check);
+    fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>) {
+        let validate = |entry: &Entry<C, L>, p: &super::Point<C, L>| {
+            assert!(!p.z.is_zero().declassify(), "{id:?}");
+            assert!(entry.x.raw().ct_lt(&C::P).declassify());
+            assert!(entry.y.raw().ct_lt(&C::P).declassify());
+            assert_eq!(c.mul(&entry.x, &p.z), p.x);
+            assert_eq!(c.mul(&entry.y, &p.z), p.y);
+        };
+        let mut base = c.generator();
+        for i in 0..C::N_BITS.div_ceil(C::WIDTH) {
+            let row = Engine::<C, L>::window(i);
+            let step = c.add_general(&base, &base);
+            let mut p = base;
+            for (j, entry) in row.iter().enumerate() {
+                validate(entry, &p);
+                for sign in 0..2 {
+                    let (x, y) = gather_affine(
+                        row,
+                        Digit {
+                            index: j as u64,
+                            neg: mask_from_bit(sign),
+                        },
+                    );
+                    validate(&Entry { x, y }, &if sign == 0 { p } else { c.negate(&p) });
+                }
+                p = c.add_general(&p, &step);
+            }
+            for _ in 0..C::WIDTH {
+                base = c.add_general(&base, &base);
+            }
+        }
+        validate(&C::TOP, &base);
+    }
+}
+
+#[test]
+fn signed_ladders_against_unsigned_oracle() {
+    for_each_engine!(check);
+    fn check<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>) {
+        let g = c.generator();
+        let max = Uint::from_limbs([u64::MAX; L]);
+        let rem = max.wrapping_sub(&C::N);
+        let mut seed = straumr_test_support::random::Stream::seeded(0x384);
+        let mut inputs = alloc::vec::Vec::new();
+        for k in [
+            Uint::ZERO,
+            C::N,
+            max,
+            rem,
+            rem.shr1(),
+            max.wrapping_sub(&rem.shr1()),
+        ] {
+            inputs.extend([k, k.wrapping_sub(&Uint::ONE), k.wrapping_add(&Uint::ONE)]);
+        }
+        for byte in [0x55, 0xaa, 0x80, 0x01] {
+            inputs.push(Uint::from_limbs([u64::from_le_bytes([byte; 8]); L]));
+        }
+        for _ in 0..64 {
+            inputs.push(Uint::from_limbs(core::array::from_fn(|_| seed.word())));
+        }
+        // Include the final doubling when n+d0 is a multiple of 2B,
+        // and cancellation (the odd representative n for zero).
+        for b in [16, 1 << C::WIDTH] {
+            let d = C::N.as_limbs()[0] % b;
+            inputs.push(C::N.wrapping_sub(&Uint::from_u64(2 * d)));
+        }
+        for k in inputs {
+            let bits = Multiplier::bits(&k);
+            let want = c.to_affine(&c.reference_mul(bits, &g));
+            for got in [c.mul_generator(bits), c.scalar_mul(bits, &g)] {
+                if got.z.is_zero().declassify() {
+                    assert_eq!(got.x, Field::ZERO);
+                    assert_ne!(got.y, Field::ZERO);
+                }
+                assert_eq!(c.to_affine(&got), want, "{id:?} {k:x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_add_exceptional_inputs() {
+    for_each_engine!(check);
+    fn check<C: CurveParams<L>, const L: usize>(_: CurveId, c: &Engine<C, L>) {
+        for i in 0..C::N_BITS.div_ceil(C::WIDTH) {
+            let row = Engine::<C, L>::window(i);
+            let lift = |e: &Entry<C, L>| super::Point {
+                x: e.x,
+                y: e.y,
+                z: C::ONE_MONT,
+            };
+            let q = lift(&row[0]);
+            for p in [c.identity(), q, c.negate(&q), lift(&row[1])] {
+                let l = c.to_mont(&Uint::from_u64(i as u64 + 2));
+                let p = super::Point {
+                    x: c.mul(&p.x, &l),
+                    y: c.mul(&p.y, &l),
+                    z: c.mul(&p.z, &l),
+                };
+                let got = c.add_complete(&p, &q.x, &q.y, None);
+                assert_eq!(c.to_affine(&got), c.to_affine(&c.add_general(&p, &q)));
+            }
+        }
+    }
+}
+
+/// Test the second candidate directly, including its strict upper
+/// bound. An arbitrary projective ratio suffices to isolate the predicate.
+#[test]
+fn second_x_candidate() {
+    for_each_engine!(check);
+    fn check<C: CurveParams<L>, const L: usize>(_: CurveId, c: &Engine<C, L>) {
+        let z = c.to_mont(&Uint::from_u64(7));
+        let limit = C::P.wrapping_sub(&C::N);
+        let r = limit.wrapping_sub(&Uint::ONE);
+        let mut point = super::Jacobian {
+            x: c.mul(&c.to_mont(&C::P.wrapping_sub(&Uint::ONE)), &c.sqr(&z)),
+            y: C::ONE_MONT,
+            z,
+        };
+        assert!(c.affine_x_eq_mod_n(&point, &crate::ec::values::Order::reduced(r)));
+        point.x = Field::ZERO;
+        assert!(!c.affine_x_eq_mod_n(&point, &crate::ec::values::Order::reduced(limit)));
+        point.z = Field::ZERO;
+        assert!(!c.affine_x_eq_mod_n(&point, &crate::ec::values::Order::reduced(Uint::ONE)));
+    }
+}
+
+#[test]
+fn every_scalar_bit_crosses_the_right_windows() {
+    for_each_engine!(check);
+    fn check<C: CurveParams<L>, const L: usize>(_: CurveId, _: &Engine<C, L>) {
+        for pos in 0..C::N_BITS {
+            let mut limbs = [0; L];
+            limbs[pos / 64] = 1 << (pos % 64);
+            let k = OddScalar {
+                k: Uint::from_limbs(limbs),
+                negate_result: mask_from_bit(0),
+            };
+            for w in [4, C::WIDTH] {
+                for i in 0..=C::N_BITS.div_ceil(w) {
+                    let expected = if i == pos / w { 1 << (pos % w) } else { 0 };
+                    assert_eq!(k.bits(i * w, w), expected);
+                }
+            }
+        }
+    }
 }

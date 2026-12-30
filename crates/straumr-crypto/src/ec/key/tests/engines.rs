@@ -1,15 +1,15 @@
 use super::*;
+use crate::ec::values::Multiplier;
 use straumr_test_support::random::Stream;
 
 fn rand_bytes(state: &mut Stream, len: usize) -> Vec<u8> {
     (0..len).map(|_| state.byte()).collect()
 }
 
-/// The P-256 fixed backend behind the runtime-curve API must be
-/// indistinguishable from the generic arithmetic they replace: the same
-/// public keys, signatures, verification verdicts and shared secrets.
+/// Hold the runtime API to unsigned windows, general addition, Fermat
+/// inversion and an affine verification comparison.
 #[test]
-fn fixed_backends_match_generic() {
+fn runtime_api_matches_reference() {
     let curve = CurveId::P256;
     let one = BoxedUint::from_u64(1);
     let n = hex(curve.params().n);
@@ -47,13 +47,21 @@ fn fixed_backends_match_generic() {
         let scalar =
             SecretScalar::<P256Params, 4>::from_be_bytes(&d.to_be_bytes(32).unwrap()).unwrap();
         let pk = sk.public_key();
-        let point = scalar.public_point(&P256_ENGINE);
+        let multiply = |base| {
+            P256_ENGINE
+                .to_affine(&P256_ENGINE.reference_mul(Multiplier::bits(scalar.value()), &base))
+                .unwrap()
+        };
+        let (x, y) = multiply(P256_ENGINE.generator());
+        let point = Affine::<P256Params, 4>::checked(x, y);
         assert_eq!(pk.to_sec1(), point.to_sec1(), "public key");
 
         let dh = EcdhPrivateKey::from(sk.clone());
         assert_eq!(
             dh.diffie_hellman(&peer).unwrap()[..],
-            ecdsa::ecdh(&P256_ENGINE, &scalar, peer_point)[..],
+            widen(&multiply(P256_ENGINE.lift_affine(peer_point)).0)
+                .to_be_bytes(32)
+                .unwrap()[..],
             "ECDH"
         );
 
@@ -61,11 +69,11 @@ fn fixed_backends_match_generic() {
             let h = rand_bytes(&mut st, len);
             // Raw signature, two nonce hashes.
             let sig = sk.sign_digest_bytes::<Sha256>(&h).unwrap();
-            let raw = ecdsa::sign::<Sha256, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
-            assert_eq!(halves(&sig), limbs(&raw), "sign len {len}");
+            let raw = ecdsa::tests::reference_sign::<Sha256>(&sk.to_bytes(), &h);
+            assert_eq!(halves(&sig), raw, "sign len {len}");
             let sig512 = sk.sign_digest_bytes::<Sha512>(&h).unwrap();
-            let raw = ecdsa::sign::<Sha512, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
-            assert_eq!(halves(&sig512), limbs(&raw), "sign/SHA-512 len {len}");
+            let raw = ecdsa::tests::reference_sign::<Sha512>(&sk.to_bytes(), &h);
+            assert_eq!(halves(&sig512), raw, "sign/SHA-512 len {len}");
             // Verification verdicts.
             let r = BoxedUint::from_be_bytes(&sig.r_bytes());
             let s = BoxedUint::from_be_bytes(&sig.s_bytes());
@@ -102,12 +110,9 @@ fn fixed_backends_match_generic() {
                 }
             }
             for (i, (cand, msg)) in cases.iter().enumerate() {
-                let SignatureOn::P256(raw) = &cand.0 else {
-                    unreachable!()
-                };
                 assert_eq!(
-                    pk.verify_digest_bytes(msg, cand),
-                    ecdsa::verify(&P256_ENGINE, &point, msg, raw),
+                    pk.verify_digest_bytes(msg, cand).is_ok(),
+                    ecdsa::tests::verify_ct_reference(&pk, msg, cand),
                     "verify case {i} len {len}"
                 );
             }

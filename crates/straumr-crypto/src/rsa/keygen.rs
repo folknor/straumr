@@ -14,16 +14,39 @@ use super::private_op::check;
 use super::{GenerationError as Error, RsaPolicy, RsaPrivateKey, Search};
 use crate::bignum::BoxedUint;
 use crate::bignum::inverse::invert_public_exponent;
-use crate::bignum::prime::DrawError;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
 use crate::ct::{Choice, ConstantTimeLess};
+use crate::rng::sample::DrawError;
 use crate::rng::{CryptoRng, RngError};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
 const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
 
-use super::work::{PAIRS, ROUNDS, WINDOW, WINDOWS};
+/// Miller-Rabin rounds for each prime. With independent uniform bases one composite
+/// number passes them all with a probability of at most `4^-64 = 2^-128`, whichever
+/// it is. The smaller counts of FIPS 186-5 table B.1 are averages over candidates
+/// that are each drawn at random, which those of an incremental search are not.
+const ROUNDS: usize = 64;
+
+/// How far an incremental search goes from its random start before it draws another
+/// one. Among 1024-bit numbers a window has about 46 primes, and about 11 among
+/// 4096-bit ones, the largest that a public key is made of.
+const WINDOW: u64 = 1 << 15;
+const _: () = assert!(WINDOW > 0 && WINDOW <= TrialDivision::DELTA_LIMIT);
+
+/// Windows without a prime before the source is given up. At 4096 bits a healthy
+/// one gets there with a probability of about `e^-92`, estimated from the density
+/// of primes. A stuck source draws the same window every time, and each costs
+/// thousands of exponentiations.
+const WINDOWS: usize = 8;
+
+/// Pairs of primes that are tried for a public exponent coprime to `φ(n)`. With
+/// 65537 one in 32768 pairs is not. The small divisors of other exponents make
+/// that more frequent.
+const PAIRS: usize = 512;
+
+const _: () = assert!(WINDOWS > 0 && PAIRS > 0);
 
 impl RsaPrivateKey {
     /// Generates a new key with a modulus of exactly `bits` bits, from 2048 to

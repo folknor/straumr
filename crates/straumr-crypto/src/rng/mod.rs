@@ -8,6 +8,7 @@
 //! adapter that synchronizes access to its mutable state.
 
 mod hmac_drbg;
+pub(crate) mod sample;
 // NIST PQCgenKAT AES-256 CTR_DRBG, for reproducing official PQC `.rsp` KATs.
 #[cfg(test)]
 pub(crate) mod nist_kat;

@@ -104,17 +104,15 @@ impl EcdheKey {
         match self {
             Self::X25519(_) => Ok(self.agree_x25519(peer, message)?.to_vec().into()),
             Self::Nist(key) => {
-                // `from_sec1` also takes the compressed forms, which TLS does not have. So
-                // the form and the length come first.
-                let curve = key.curve();
-                if peer.len() != curve.uncompressed_point_len() {
-                    return Err(refuse(KeyShareRule::Length).into());
-                }
-                if !curve.is_uncompressed_point_encoding(peer) {
-                    return Err(refuse(KeyShareRule::Form).into());
-                }
+                use straumr_crypto::ec::Error as PointError;
                 let peer =
-                    EcPublicKey::from_sec1(curve, peer).map_err(|_| refuse(KeyShareRule::Point))?;
+                    EcPublicKey::from_uncompressed_sec1(key.curve(), peer).map_err(|error| {
+                        refuse(match error {
+                            PointError::PointLength => KeyShareRule::Length,
+                            PointError::PointTag => KeyShareRule::Form,
+                            _ => KeyShareRule::Point,
+                        })
+                    })?;
                 // Fails for a point of another curve alone, and this one was read for ours. The
                 // identity cannot come out of a point on a curve of prime order and a scalar in
                 // `[1, n-1]`.

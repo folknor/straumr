@@ -1,18 +1,16 @@
-//! Stack arithmetic shared by ECDSA and ECDH. The key boundary supplies a
-//! single backend, including the scalar field, for the entire operation.
+//! Deterministic ECDSA signing and public verification.
 
 use super::{
-    curves::P256Params,
-    p256::P256,
-    values::{Affine, MAX_BYTES, Product, Scalar, Signature, octets},
+    values::{Affine, MAX_BYTES, Scalar, Signature, octets},
     weierstrass::{self, CurveParams, Engine},
 };
 use crate::bignum::Uint;
+#[cfg(test)]
 use crate::ct::ConstantTimeEq;
 use crate::ec::values::Order;
 use crate::hash::Digest;
 use crate::zeroize::Zeroizing;
-use alloc::vec::Vec;
+
 #[cfg(test)]
 type Integer = Uint<4>;
 
@@ -26,99 +24,24 @@ impl<C: CurveParams<L>, const L: usize> Order<C, L> {
 }
 
 /// The two public multipliers are named to keep their bases explicit.
-pub(super) struct Verification<C, const L: usize> {
+struct Verification<C, const L: usize> {
     generator: Order<C, L>,
     public_key: Order<C, L>,
 }
 
-pub(super) trait CurveArith<const L: usize> {
-    type Params: CurveParams<L>;
-    fn inverse(&self, k: &Scalar<Self::Params, L>) -> Order<Self::Params, L>;
-    fn product(
-        &self,
-        a: &Order<Self::Params, L>,
-        b: &Order<Self::Params, L>,
-    ) -> Order<Self::Params, L>;
-    fn generator_mul(&self, k: &Scalar<Self::Params, L>) -> Product<Self::Params, L>;
-    fn point_mul(
-        &self,
-        k: &Scalar<Self::Params, L>,
-        point: &Affine<Self::Params, L>,
-    ) -> Product<Self::Params, L>;
-    fn double_mul_x_eq_vartime(
-        &self,
-        weights: &Verification<Self::Params, L>,
-        key: &Affine<Self::Params, L>,
-        r: &Scalar<Self::Params, L>,
-    ) -> bool;
-}
-impl<C: CurveParams<L>, const L: usize> CurveArith<L> for Engine<C, L> {
-    type Params = C;
-    fn inverse(&self, k: &Scalar<C, L>) -> Order<C, L> {
-        self.invert_mod_n(k.residue())
-    }
-    fn product(&self, a: &Order<C, L>, b: &Order<C, L>) -> Order<C, L> {
-        self.mul_mod_n(a, b)
-    }
-    fn generator_mul(&self, k: &Scalar<C, L>) -> Product<C, L> {
-        Product::finite(self.to_affine(&Zeroizing::new(
-            self.mul_generator(k.residue().multiplier()),
-        )))
-    }
-    fn point_mul(&self, k: &Scalar<C, L>, point: &Affine<C, L>) -> Product<C, L> {
-        Product::finite(self.to_affine(&Zeroizing::new(
-            self.scalar_mul(k.residue().multiplier(), &self.lift_affine(point)),
-        )))
-    }
+impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     fn double_mul_x_eq_vartime(
         &self,
         weights: &Verification<C, L>,
         key: &Affine<C, L>,
         r: &Scalar<C, L>,
     ) -> bool {
-        let point = self.mul_double_vartime(
+        let point = self.straus_vartime(
             weights.generator.multiplier(),
             weights.public_key.multiplier(),
             &self.lift_affine(key),
         );
         self.affine_x_eq_mod_n(&point, r.residue())
-    }
-}
-impl CurveArith<4> for P256 {
-    type Params = P256Params;
-    fn inverse(&self, k: &Scalar<P256Params, 4>) -> Order<P256Params, 4> {
-        Self::invert_scalar(k.residue())
-    }
-    fn product(&self, a: &Order<P256Params, 4>, b: &Order<P256Params, 4>) -> Order<P256Params, 4> {
-        Order::reduced(Self::order_modulus().mul_mod(a.integer(), b.integer()))
-    }
-    fn generator_mul(&self, k: &Scalar<P256Params, 4>) -> Product<P256Params, 4> {
-        Product::finite(self.to_affine(&Zeroizing::new(
-            self.mul_generator(k.residue().multiplier()),
-        )))
-    }
-    fn point_mul(
-        &self,
-        k: &Scalar<P256Params, 4>,
-        point: &Affine<P256Params, 4>,
-    ) -> Product<P256Params, 4> {
-        Product::finite(self.to_affine(&Zeroizing::new(
-            self.scalar_mul(k.residue().multiplier(), &self.lift_affine(point)),
-        )))
-    }
-    fn double_mul_x_eq_vartime(
-        &self,
-        weights: &Verification<P256Params, 4>,
-        key: &Affine<P256Params, 4>,
-        r: &Scalar<P256Params, 4>,
-    ) -> bool {
-        let point = self.mul_double_vartime(
-            weights.generator.multiplier(),
-            weights.public_key.multiplier(),
-            &self.lift_affine(key),
-        );
-        self.to_affine(&point)
-            .is_some_and(|(vx, _)| vx.reduce_once(&Self::order()).ct_eq(r.value()).declassify())
     }
 }
 // RFC 6979 bits2int. P-521 candidates drop seven low bits.
@@ -127,24 +50,13 @@ fn bits2int<const L: usize>(data: &[u8], bits: usize) -> Uint<L> {
     Uint::from_be_bytes(&data[..len]).shr_bits((8 * len).saturating_sub(bits))
 }
 
-/// The x-coordinate of `d` times the point, as wide as the field.
-pub(super) fn ecdh<const L: usize, C: CurveArith<L>>(
-    c: &C,
-    d: &Scalar<C::Params, L>,
-    peer: &Affine<C::Params, L>,
-) -> Zeroizing<Vec<u8>> {
-    let width = C::Params::P_BITS.div_ceil(8);
-    let product = d.times(c, peer);
-    Zeroizing::new(octets(product.x())[MAX_BYTES - width..].to_vec())
-}
-
-pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
-    c: &C,
-    d: &Scalar<C::Params, L>,
+pub(super) fn sign<D: Digest, const L: usize, C: CurveParams<L>>(
+    c: &Engine<C, L>,
+    d: &Scalar<C, L>,
     hash: &[u8],
-) -> Result<Signature<C::Params, L>, crate::rng::RngError> {
-    let n = C::Params::N;
-    let bits = C::Params::N_BITS;
+) -> Result<Signature<C, L>, crate::rng::RngError> {
+    let n = C::N;
+    let bits = C::N_BITS;
     let z = Order::digest(hash);
     let start = MAX_BYTES - bits.div_ceil(8);
     let mut scratch = Zeroizing::new([0; MAX_BYTES]);
@@ -161,25 +73,25 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
             // the computation went wrong. Then another nonce is tried, too.
             let r = k.times_generator(c).x().reduce_once(&n);
             let r = Scalar::new(Zeroizing::new(r))?;
-            let inverse = c.inverse(&k);
-            let rd = c.product(r.residue(), d.residue());
-            let s = Scalar::new(c.product(&inverse, &z.add(&rd)).into_integer())?;
+            let inverse = c.invert_mod_n(k.residue());
+            let rd = c.mul_mod_n(r.residue(), d.residue());
+            let s = Scalar::new(c.mul_mod_n(&inverse, &z.add(&rd)).into_integer())?;
             Some(Signature::finish(r, s))
         },
     )
 }
 
-pub(super) fn verify<const L: usize, C: CurveArith<L>>(
-    c: &C,
-    key: &Affine<C::Params, L>,
+pub(super) fn verify<const L: usize, C: CurveParams<L>>(
+    c: &Engine<C, L>,
+    key: &Affine<C, L>,
     hash: &[u8],
-    signature: &Signature<C::Params, L>,
+    signature: &Signature<C, L>,
 ) -> Result<(), super::VerificationFailed> {
     let r = signature.r();
-    let w = c.inverse(signature.s());
+    let w = c.invert_mod_n(signature.s().residue());
     let weights = Verification {
-        generator: c.product(&Order::digest(hash), &w),
-        public_key: c.product(r.residue(), &w),
+        generator: c.mul_mod_n(&Order::digest(hash), &w),
+        public_key: c.mul_mod_n(r.residue(), &w),
     };
     if c.double_mul_x_eq_vartime(&weights, key, r) {
         Ok(())
@@ -189,12 +101,16 @@ pub(super) fn verify<const L: usize, C: CurveArith<L>>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::ec::values::SecretScalar;
     use crate::ec::{
         CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature as Signature, Error,
-        p256::{P256, fe_from_hex},
+        curves::P256Params,
     };
+    type P256 = Engine<P256Params, 4>;
+    fn fe_from_hex(hex: &str) -> Integer {
+        Integer::from_be_hex_const(hex)
+    }
     const CURVE: CurveId = CurveId::P256;
     fn signature(r: Integer, s: Integer) -> Signature {
         let octets = |x: Integer| {
@@ -231,7 +147,7 @@ mod tests {
         let masks = crate::ct::barrier::count_masks(|| {
             assert_eq!(
                 *curve
-                    .product(&Order::reduced(Integer::ONE), &Order::reduced(Integer::ONE))
+                    .mul_mod_n(&Order::reduced(Integer::ONE), &Order::reduced(Integer::ONE))
                     .integer(),
                 Integer::ONE
             );
@@ -243,8 +159,28 @@ mod tests {
     fn rfc6979_retries_zero_signature_components() {
         // On this small prime-order curve the exceptional results occur
         // frequently enough to exercise the real signing loop.
+        #[derive(Clone, Copy)]
         struct Small;
+        use super::weierstrass::Entry;
+        const fn entry(x: u64, y: u64) -> Entry<Small, 1> {
+            Entry {
+                x: Small::FP.public_to_mont(&Uint::from_u64(x)),
+                y: Small::FP.public_to_mont(&Uint::from_u64(y)),
+            }
+        }
         impl CurveParams<1> for Small {
+            // B=4 gives n/B+2B < 23. Rows [1,3], [4,12], [16,48],
+            // top [64]G. Only the fixed-base ladder signs here.
+            const WIDTH: usize = 2;
+            const TABLE: &'static [Entry<Self, 1>] = &[
+                entry(0, 1),
+                entry(18, 11),
+                entry(9, 17),
+                entry(16, 1),
+                entry(22, 16),
+                entry(8, 11),
+            ];
+            const TOP: Entry<Self, 1> = entry(20, 11);
             const P: Uint<1> = Uint::from_u64(23);
             const A: Uint<1> = Uint::from_u64(20);
             const B: Uint<1> = Uint::ONE;
@@ -270,8 +206,9 @@ mod tests {
                         break Uint::from_u64(u64::from(candidate));
                     }
                 };
-                let first_r = curve
-                    .generator_mul(&Scalar::new(Zeroizing::new(k)).unwrap())
+                let first_r = Scalar::new(Zeroizing::new(k))
+                    .unwrap()
+                    .times_generator(&curve)
                     .x()
                     .as_limbs()[0];
                 if first_r == 0 {
@@ -451,14 +388,37 @@ mod tests {
         );
     }
 
-    /// Reference verification over the constant-time scalar-multiplication
-    /// paths (`mul_generator` + `scalar_mul`) - the exact computation
-    /// `verify_prehash` performed before the variable-time double-scalar
-    /// path was introduced.
-    fn verify_ct_reference(pk: &EcPublicKey, prehash: &[u8], sig: &Signature) -> bool {
+    /// Independent signing oracle with Fermat inversion, long division,
+    /// and the unsigned ladder over general projective addition.
+    pub(in crate::ec) fn reference_sign<D: Digest>(secret: &[u8], hash: &[u8]) -> [[u64; 4]; 2] {
+        let d = Integer::from_be_bytes(secret);
+        let z = Integer::from_be_bytes(&hash[..hash.len().min(32)]).reduce(&P256Params::N);
+        let mut nonce = [0; 32];
+        z.write_be_bytes(&mut nonce);
+        let c = P256::new();
+        let fq = &P256Params::FQ;
+        crate::rng::rfc6979::<D, _>(secret, &nonce, &mut [0; 32], |bytes| {
+            let k = Integer::from_be_bytes(bytes);
+            if k == Integer::ZERO || !k.ct_lt(&P256Params::N).declassify() {
+                return None;
+            }
+            let (x, _) = c.to_affine(&c.reference_mul(Multiplier::bits(&k), &c.generator()))?;
+            let r = x.reduce(&P256Params::N);
+            let s = fq.mul_mod(&fq.inv_prime(&k), &fq.add_mod(&z, &fq.mul_mod(&r, &d)));
+            (r != Integer::ZERO && s != Integer::ZERO).then(|| [*r.as_limbs(), *s.as_limbs()])
+        })
+        .unwrap()
+    }
+
+    /// Unsigned RCB ladder with affine comparison.
+    pub(in crate::ec) fn verify_ct_reference(
+        pk: &EcPublicKey,
+        prehash: &[u8],
+        sig: &Signature,
+    ) -> bool {
         let curve = P256::new();
-        let n = P256::order();
-        let fq = P256::order_modulus();
+        let n = P256Params::N;
+        let fq = &P256Params::FQ;
         let (r, s) = components(sig);
         // Not left to the types: this is what they are compared with.
         for half in [&r, &s] {
@@ -475,9 +435,9 @@ mod tests {
             Integer::from_be_bytes(&bytes[1..33]),
             Integer::from_be_bytes(&bytes[33..]),
         ));
-        let sum = curve.point_add(
-            &curve.mul_generator(Multiplier::bits(&u1)),
-            &curve.scalar_mul(Multiplier::bits(&u2), &point),
+        let sum = curve.add_general(
+            &curve.reference_mul(Multiplier::bits(&u1), &curve.generator()),
+            &curve.reference_mul(Multiplier::bits(&u2), &point),
         );
         match curve.to_affine(&sum) {
             Some((vx, _)) => bool::from(vx.reduce_once(&n).ct_eq(&r)),
@@ -520,7 +480,7 @@ mod tests {
             // Malleability twin (r, n − s): both accept.
             let (r, s) = components(&sig);
             assert!(agree(
-                &signature(r, P256::order().wrapping_sub(&s)),
+                &signature(r, P256Params::N.wrapping_sub(&s)),
                 &digest
             ));
             assert!(!agree(

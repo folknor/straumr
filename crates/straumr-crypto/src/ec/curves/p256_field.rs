@@ -52,7 +52,7 @@ use crate::ct::barrier::mask_from_bit;
 
 /// A 256-bit base-field element in Montgomery form (`a·R mod p`, `R = 2²⁵⁶`),
 /// four little-endian 64-bit limbs in `[0, p)`.
-pub(crate) type Fe = super::weierstrass::Field<super::curves::P256Params, 4>;
+pub(crate) type Fe = super::Field<super::P256Params, 4>;
 
 /// The prime `p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1` as little-endian 64-bit limbs.
 pub(crate) const P_LIMBS: [u64; 4] = *P.as_limbs();
@@ -69,6 +69,7 @@ const R_LIMBS: [u64; 4] = [
 ];
 
 /// The field element `1` in Montgomery form (`R mod p`).
+#[cfg(test)]
 pub(crate) const ONE: Fe = Fe::from_limbs(R_LIMBS);
 
 /// `R² mod p`, the [`to_mont`] multiplier, derived at compile time by 256
@@ -412,12 +413,6 @@ pub(crate) fn to_mont(a: &Uint<4>) -> Fe {
     Fe::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), R2.as_limbs())))
 }
 
-/// [`to_mont`] for compile-time constants (see [`mul_const`]).
-#[inline]
-pub(crate) const fn to_mont_const(a: &Uint<4>) -> Fe {
-    Fe::encoded(mul_const(a, &R2))
-}
-
 /// Converts a Montgomery-form element back into the plain residue `a < p`.
 #[inline]
 pub(crate) fn from_mont(a: &Fe) -> Uint<4> {
@@ -453,7 +448,7 @@ mod tests {
 
     /// Generic-Montgomery differential oracle over the same prime.
     struct Oracle {
-        fp: MontModulus<4, super::super::curves::P256Params>,
+        fp: MontModulus<4, super::super::P256Params>,
     }
 
     impl Oracle {

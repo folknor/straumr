@@ -72,7 +72,15 @@ pub(in crate::rsa) fn salt_from<R: crate::rng::RngCore + ?Sized>(
     Ok(salt)
 }
 
-use crate::rsa::work::{BLINDER_ATTEMPTS, REFRESH_INTERVAL};
+/// Pairs that the cache of a key hands out for one full derivation (a fresh base and
+/// its inverse): that one, and those it is updated to by squaring and a per-operation
+/// multiplier.
+pub(in crate::rsa) const REFRESH_INTERVAL: u32 = 64;
+
+/// Stop a single derivation after repeated rejection. Independent of
+/// the number of operations that can use a successful derivation.
+const BLINDER_ATTEMPTS: u32 = 64;
+const _: () = assert!(BLINDER_ATTEMPTS > 0 && REFRESH_INTERVAL > 0);
 
 /// A blinding pair for one operation, in the Montgomery form of the key's modulus.
 #[derive(Clone)]
