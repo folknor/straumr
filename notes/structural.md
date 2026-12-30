@@ -4036,79 +4036,6 @@ Nothing suggests that these differences were chosen. With an `Outgoing` type (CO
 - **Unit tests sit in the middle of production files**: `blocking.rs` (two), `dial.rs` (three plus the `Says` stream), `driver/opening.rs`, `tokio/handshake.rs`. `Says` is a `cfg(test)` type at module level in `dial.rs` because two sibling modules use it.
 - `tools/autobahn.rs` is a peer for an external test suite declared as an example of a published crate. It belongs in `devtools/`.
 
-## STR-257 - The PAC script source
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-The most valuable one. A script location is a `String` from the settings to the engine:
-`PacSource::Location(String)`, `Source::Location(String)`, `Source::Apple(String)`,
-`Loaded::load_named(&str)`, `wpad::Location { url: String }`. Whether it is usable is
-asked again at each step (CON-148). The backend that will run it is not in the type either:
-
-- `Session::evaluate` in `system/winhttp.rs` treats every source that is not a
-  `Location` as automatic detection (`_ => None`). Only `ScriptKind::select`, elsewhere,
-  keeps a `Source::Text` from silently becoming WPAD.
-- `load_source` in `pac/script/load.rs` has two `unreachable!` arms for sources that
-  belong to another engine.
-- `Engine::evaluate` recomputes `source.kind().backend()` and matches it against `cfg`.
-
-Proposed: `ScriptLocation` (parsed, private fields, constructors that say who named it:
-`configured`, `leased`, `guessed`), and one source enum per backend:
-`PortableSource { Text, Location, Search }`, `WinHttpSource { Location, Detect }`,
-`CfNetworkSource { .. }`. Choosing the backend is then the conversion, and it happens
-once.
-
-## STR-258 - `SystemSettings` permits states that mean nothing
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Public fields `auto_detect: bool`, `source_problem: Option<SettingCause>`,
-`pac: Option<PacSource>`, `proxies`, and the hidden
-`apple_discovery: Option<Result<String, ()>>`. An application can set
-`source_problem` beside a script, and then the script is asked and the problem shows
-only when it is not there. `apple_discovery` is compared by `PartialEq` but absent from
-`Debug`, and `Err(())` carries a failure without saying which.
-
-Proposed:
-
-```rust
-enum Configured { Unreadable(SettingCause), Usable(Settings) }
-struct Settings { discovery: Option<Discovery>, script: Option<Script>,
-                  manual: ManualProxies, bypass: Bypass }
-```
-
-with `Discovery::{Search, Found(ScriptLocation), Unreadable}`. That also fixes BUG-106 by
-construction.
-
-## STR-259 - Which vendor's settings these are is spelled in five types
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-One fact, "which vendor's settings are these", is spelled as `Origin`,
-`proxy::Vocabulary`, `bypass::Dialect`, `SettingsHelper`, and in the diagnostics as
-`ProxySettingsOrigin` and `ProxyHelperQuery`. Each reader pairs them by hand:
-`gnome.rs` names `Origin::Gnome`, `Vocabulary::GSettings` and `Dialect::GSettings` in one
-function. Any mismatch compiles. `Vocabulary` even mixes vendors with the
-syntaxes `ProxyUrl` and `Pac`, and has `CfNetwork` and `MacOs` as separate values with
-identical rows.
-
-Proposed: a descriptor per vendor (`Vendor { origin, schemes, bypass syntax }`), and
-readers that build through it, so `set_at` needs no vocabulary argument.
-
-## STR-260 - `SlotFailure` mixes two worlds
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`SlotFailure::Variable` can only come from the environment, `Malformed` and `Endpoint`
-only from system settings. Consequences: `Resolver::select` needs an
-`Error::Internal(Invariant::TableOrigin)` arm, `SystemProblem::slot` drops the variable,
-and since the type is public an application can put a `Variable` failure into system
-settings. `ManualProxies<F>` or a table that owns its failure type would remove the
-invariant and the `unreadable` callback of `ManualProxies::routes`.
-
-`ConfigError::field` is documented as "one of `http`, `https` or `all`" and typed
-`RouteSlot`, which also has `Ftp`, and calls `all` `Fallback`.
-
 ## STR-261 - Which helper was asked for what
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -4140,17 +4067,6 @@ third one go.
 would let the error say "no absolute directory in PATH", which `InvalidInput::HelperPath`
 already does for the pinned case.
 
-## STR-264 - Script secrets fall out of the wiped types
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-A PAC location "can hold a login" and "can hold a token" according to the comments on
-`Source` and `SystemSettings`. `InternetOptions::pac_url` and `macos::Value::Text` hold it
-as `SecretText`, and `PacSource::location` copies it into a plain `String`. From there it
-is cloned into `Source`, the cache key, and one or two snapshots, none of which is
-wiped. `nmcli::unescape` returns a plain `String` for the same field. The type should
-carry it from the reader to the engine. `tests/wipe.rs` has no case for a script source.
-
 ## STR-265 - Fact and absence collapsed in public results
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -4163,41 +4079,6 @@ carry it from the reader to the engine. `tests/wipe.rs` has no case for a script
 - `Snapshot::named: Option<Result<Named, Origin>>`, where `Err` is "unreadable" and its
   value repeats `settings.origin`.
 
-## STR-266 - Flags of proxy discovery
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Scripts` has seven booleans, `Syntax` five and a separator, `PacAnswer.skipped` and
-`first_rejected` can disagree since both are public, and `judge(error, hung_up: bool)` in
-`pac/script/document.rs` separates an error from the evidence about it, which the error
-itself has (`connection_ended_without_input`). `Scripts` disappears with STR-267.
-
-## STR-267 - Compile proxy settings once, then execute and inspect the same thing
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Today a lookup interprets `Kind`, `Snapshot`, `SystemSettings` and options as it goes,
-and three other parts re-interpret them. I would replace that by a pure function
-
-```rust
-fn plan(input: &Selected, engines: Engines) -> Plan
-struct Plan { bypass: Bypass, stages: Vec<Stage>, issues: Vec<ConfigIssue> }
-enum Stage {
-    Script { source: BackendSource, if_unreachable: Next, .. },
-    Manual { proxies, bypass, implicit_loopback: No },
-    Refuse(Error), Direct,
-}
-```
-
-- `lookup` walks the stages. It is the only code that knows what follows what.
-- `validate`, `Debug`, `path_dependent`, `names_https_proxy` and the settings event are
-  folds over the same stages. `Scripts`, `may_ask_script`, `Named`, `TableOrigin`,
-  `Options::requested_source` and the `debug_assert!` go.
-- `Engines` (which backend runs text, locations and searches) is a value, so the plans
-  of all platforms can be tested on one host. `ScriptKind::select` and its test already
-  want this.
-- For live settings the plan is made once for each read and shared by `Arc`.
-
 ## STR-268 - One seam for the three PAC engines
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -4208,7 +4089,7 @@ backend, URL admission, the source type and the engine with three bodies spliced
 others. Suggested:
 
 - `pac/answer.rs`: `parse_pac_result`, `PacAnswer`, `collect`. Pure.
-- `pac/source.rs`: STR-257.
+- The checked inputs now live in `pac/input.rs`.
 - `pac/engine.rs`: a trait or enum with `evaluate(&Source, &Target, ..)`, and
   `engine/portable`, `engine/winhttp`, `engine/cfnetwork`.
 
@@ -4241,7 +4122,7 @@ It has 1130 lines and at least six subjects: `ProxyVariable`, `ProxyConfig` and
 `ConfigError`; the plan (`Named`, `Snapshot`, `Scripts`, `Kind`); the resolver; the
 options and the builder; `SettingsSource`; and an inherent impl on `Error`
 (`settings_summary`) that belongs in `error/`. Children start with `use super::*`, so the
-split into files gives no boundary. After STR-267: `config.rs` (explicit and environment
+split into files gives no boundary. With the plan in place: `config.rs` (explicit and environment
 input), `plan.rs`, `builder.rs`, `resolver.rs`, `settings_cache.rs` with the news.
 
 The two halves of news are worth keeping apart: ordered delivery (`queue`, `published`,

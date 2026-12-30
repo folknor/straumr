@@ -2003,80 +2003,6 @@ Decided in `permit`, `within`, `drive_client` (`whole.expired()`), `By::call`, `
 restatement would be a deliberate independent expectation. Three in one crate is a copy. Put one in
 `line.rs`, either derived or deliberately literal.
 
-## CON-147 - "Will a script be asked for this target, and by which engine?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Sites: `Inner::system` and `Inner::detected` (do it), `Scripts::settings` and
-`Scripts::for_kind` (predict it), `Inner::may_ask_script`, `Resolver::path_dependent`,
-`inspection.rs` (`settings`, `validate`), `Snapshot::new`, `Engine::evaluate`.
-
-They are held in step by a `debug_assert!` in `Inner::ask`, by
-`only_a_script_makes_the_route_depend_on_the_path` and by
-`script_backends_and_the_options_they_use`, which restates the table it tests. The cost
-of drift is real: `path_dependent` decides whether HTTP connections are pooled across
-paths, so a wrong "no" would send a request over a proxy chosen for another path.
-
-Owner: the plan of STR-267.
-
-## CON-148 - "Is this script location usable?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Sites: `pac::location`, called by `Named::location`, `Scripts::location`,
-`Scripts::for_kind` (an inline copy of the previous one), `inspection::location`,
-`Engine::evaluate`, `document::fetch`; plus `wpad::fetchable`, the NUL check in
-`winhttp.rs`, `url()` in `cfnetwork.rs`, and `Request::get` in `fetch`.
-
-They already disagree on whitespace and control characters (BUG-112) and on logins (BUG-111).
-`Named` holds the checked answer, yet `validate` for fixed system settings asks again
-from the raw text. The size of inline text has the same pattern: `Named::text`,
-`Cache::evaluate`, `PacScript::load_inline`, `inspection::inline`.
-
-Owner: the constructor of `ScriptLocation` and of a `ScriptText` (STR-257).
-
-## CON-149 - "Which settings source did the application choose?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`ResolverBuilder::source` holds it, `Options::requested_source` a second copy, and
-"unset means desktop" is written out in `Options::build`, in `validate` and in `Debug`.
-`Options::build` and `validate` each compute "helpers are used" from it. One enum with
-a `Default`, kept in the plan, answers all of them.
-
-## CON-150 - "Which desktop is this, and whose settings count?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `input.rs`: `names_kde` or empty decides whether KDE directories are gathered.
-- `input.rs`: the same test again decides whether KDE variables are kept.
-- `input.rs`: GNOME and MATE are known, everything else is `Issue::UnknownDesktop`.
-- `system/posix.rs`, `choose`: everything that is not KDE is read as GNOME.
-
-The last two say different things of Cinnamon, Budgie or XFCE: `validate` calls the
-desktop unknown, so `checked()` fails, while the lookup reads GSettings for it on purpose
-and a test (`the_running_desktop_decides`) confirms that. Owner: this entry.
-
-`DesktopEnvironment::desktop` is the raw `String` of `XDG_CURRENT_DESKTOP`, with `""`
-for "not set" and also for "not readable". It is interpreted in four places (this entry). It
-should be `Desktop::{Unnamed, Kde, Gnome, OtherAsGnome}`, made once.
-
-## CON-151 - "What does a bypass list mean that is not text?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `resolver/compile.rs`: `NO_PROXY` through `from_utf8_lossy`. Readable entries count,
-  damaged ones are mostly skipped, a damaged wildcard is silently dead.
-- `system/posix/kde.rs`, mode 4: the whole variable becomes one unreadable entry, so its
-  readable entries are lost.
-- `system/posix/gnome.rs`: one damaged string loses the whole list.
-- `system/wininet.rs`: one unpaired surrogate fails the entire read, so every target is
-  refused.
-- `system/macos.rs`: only the damaged item is unreadable.
-
-Five answers to one policy question. Owner: `Bypass`, with constructors from bytes and
-from items, decoding per entry.
-
 ## CON-152 - "Can what is kept still be used, and for how long?"
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -2090,17 +2016,6 @@ The first two are the same rule (failure class times budget, then age) over the 
 `Judged.retention` with a placeholder `Keep`, and `Cache::evaluate` overwrites it.
 Owner: `Flight`, storing `Lifetime::{Once, For(Duration), Always}` with the value, and
 `fresh(now)`. The placeholder then has nowhere to live.
-
-## CON-153 - "What does a failure say about its source?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Says` is the good central idea, but the mapping is spread:
-`SettingsProgramFailure::says`, `FileFailure::says` and `NativeSettingsFailure::says` in
-`error/`, `PacFailureCause::says` as an inherent method in `pac/script/load.rs` on a
-type of `error/`, `cache_settings_error` in the resolver with a catch-all (BUG-110), and
-`WorkerFailure`, which has no `says` and is repeated as `Says::Here` in each. Owner:
-`error/`, one total method per type including `Error`.
 
 ## CON-154 - "How is this failure told to the diagnostics?"
 
@@ -2124,20 +2039,6 @@ polls by age, and GSettings, System Configuration and the KDE files are never
 subscribed to. One `Resolver::network_changed()`, present in every build, that expires
 settings, scripts, names and the WinHTTP session, would be the owner, and a later
 watcher would call the same.
-
-## CON-156 - Which scheme does a slot of the system's settings mean?
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`SystemSettings::set_endpoint` (`RouteSlot::Ftp => "http"`) and
-`Scheme::from_vocabulary` (`(WinInet, "ftp") => Http`). They agree today. Resolved by this entry.
-
-`SystemSettings::set_endpoint` turns a `RouteSlot` into `"http"`, `"https"` or
-`"socks"`, then `Scheme::from_vocabulary(..).expect(..)` turns that into a `Scheme`.
-`wininet.rs` does the same from its `PROTOCOLS` strings with its own `expect`, and
-`cfnetwork.rs` makes a word from a CFNetwork constant. What is wanted is
-`fn default_scheme(vendor, RouteSlot) -> Scheme`, total, with no `expect`.
-`from_vocabulary` should parse only words that a person or a script wrote.
 
 ## CON-157 - Limits and settings of proxy discovery that are stated twice
 
