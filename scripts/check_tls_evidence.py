@@ -81,7 +81,7 @@ WORDING = [
     ("MAX_CERTIFICATE_MESSAGE", TIMEOUTS, "to {size}. A longer one is `TlsLimit::CertificateMessage`"),
     ("MAX_HANDSHAKE_MESSAGE", TIMEOUTS, "| Handshake message | {size} |"),
     ("MAX_CLIENT_HELLO", TIMEOUTS, "| ClientHello | {size} |"),
-    ("MAX_HS_PEEK", TIMEOUTS, "| Version selection | {size} |"),
+    ("MAX_VERSION_SELECTION", TIMEOUTS, "| Version selection | {size} |"),
     ("MAX_HRR_COOKIE_LEN", TIMEOUTS, "| Retry cookie | {size} |"),
     ("MAX_EXTENSIONS", TIMEOUTS, "| Extensions | {plain} |"),
     ("MAX_QUIET_BYTES", TIMEOUTS, "| Quiet bytes | {size} |"),

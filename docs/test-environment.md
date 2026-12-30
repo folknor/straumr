@@ -85,7 +85,7 @@ optional feature that the detector looks for, nor one of the others that the tes
 baseline lists, or the choice of a kernel would not be put to the test. `host` and `portable` are
 refused, as they say nothing. On a Sandy Bridge:
 
-`STRAUMR_EXPECT_CPU=sandybridge RUSTFLAGS=-Ctarget-cpu=x86-64 brokkr test --sweep all -p straumr-crypto a_long_message_takes_the_stitched_kernel_of_each_level`
+`STRAUMR_EXPECT_CPU=sandybridge brokkr test --sweep crypto-baseline-cpu -p straumr-crypto a_long_message_takes_the_stitched_kernel_of_each_level`
 
 A pass means that the 128-bit AES-GCM kernel ran on a CPU with those features. That it was
 that model, and no guest or other CPU with the same features, is for whoever ran it to say.

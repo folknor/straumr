@@ -112,7 +112,7 @@ fn sign_rsa<R: CryptoRng>(
 
 /// The client borrows the configured entropy source only while creating
 /// the connection. Reserve signing entropy for local RSA and ML-DSA identities.
-/// A version handoff transfers ownership and signing consumes it once. Boxed, so that
+/// The opening gives it to the selected engine and signing consumes it once. Boxed, so that
 /// handing it on leaves no copy behind.
 pub(crate) struct PreparedSigner {
     pub(crate) identity: Arc<EngineIdentity>,

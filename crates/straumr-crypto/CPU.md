@@ -121,9 +121,9 @@ operation that should have used it.
 A pass means that Memcheck reported nothing on the paths that these inputs took in this
 optimized build of the unit tests. The tests select kernels up to `haswell` at run time, or
 up to a lower level in `STRAUMR_TEST_CPU`. One that has more is refused. Levels that choose the same kernels share a run. This limit
-does not restrict the instructions the compiler emits for the test binary. Build with
-`RUSTFLAGS=-Ctarget-cpu=x86-64` so a native build setting cannot introduce instructions
-that Valgrind cannot execute. A build with features beyond Sandy Bridge is refused.
+does not restrict the instructions the compiler emits for the test binary. Build for
+`-Ctarget-cpu=x86-64`, as the sweep `crypto-baseline-cpu` of `brokkr.toml` does, so a
+native build setting cannot introduce instructions that Valgrind cannot execute. A build with features beyond Sandy Bridge is refused.
 
 The tests measure no time. Memcheck does not report a conditional move or an instruction that takes longer
 for some operands only because these are marked, and it cannot tell whether a value was

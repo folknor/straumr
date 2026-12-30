@@ -119,7 +119,7 @@ impl AlpnName {
         version == ProtocolVersion::TLSv1_2 && name == crate::ALPN_H2
     }
 
-    /// Check either the compiled offer or the actual ClientHello after a version handoff.
+    /// Check either the compiled offer or the ClientHello that was sent, once TLS 1.2 is chosen.
     pub(crate) fn check_http2_baseline(
         mut groups: impl Iterator<Item = NamedGroup>,
         mut suites: impl Iterator<Item = SupportedCipherSuite>,

@@ -176,6 +176,17 @@ lib_tests = true
 only = ["cpu_profile_tier", "a_long_message_takes_the_stitched_kernel_of_each_level"]
 env = { STRAUMR_TEST_CPU = "sandybridge" }
 
+# The build for the baseline CPU, which the native lanes are exempt from. Memcheck and a run on
+# a real older CPU select this lane by name (reference/releasing.md): brokkr puts a lane's flags
+# behind an inherited RUSTFLAGS, so no environment can lower the CPU of a native one.
+[[check]]
+name = "crypto-baseline-cpu"
+packages = ["straumr-crypto"]
+features = ["straumr-crypto/legacy-digests"]
+lib_tests = true
+only = ["build_stays_within_sandy_bridge"]
+rustflags = ["-Ctarget-cpu=x86-64"]
+
 # The protocol and the certificates over a cryptography that shows what it did, with
 # the CPU as it is and under both masks. Each entry of `only` is the name of one test that
 # exists only with the cfg, so a lane fails if the cfg or a test is lost: brokkr wants
@@ -417,12 +428,14 @@ exclude = ["crates/straumr-tls/src/tls/limits.rs"]
 message = "name the record-size constant from crates/straumr-tls/src/tls/limits.rs"
 
 # A peer's ECDHE share is read in one place, so the same bad one gets the same alert in both
-# versions, from both roles and as half of a hybrid.
+# versions, from both roles and as half of a hybrid. Whatever a type of public key has as an
+# associated function counts, so a decoder that is added there is found too. A key of a
+# certificate is read as an `AnyPublicKey`.
 [[textlint]]
 name = "tls-peer-share-owner"
-pattern = '\b(?:EcPublicKey::from_sec1|X25519PublicKey::from_bytes)\b|\.diffie_hellman\('
+pattern = '\b(?:EcPublicKey|X25519PublicKey)\s*>?\s*::\s*\w|\bdiffie_hellman\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"]
 region = "code"
 test_code = "skip"

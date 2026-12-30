@@ -19,6 +19,7 @@ mod pkcs1;
 mod pkcs1v15;
 mod private_op;
 mod pss;
+mod work;
 pub use pss::{DigestPss, ExactSalt, MinimumSalt, PssParams, PssSalt, PssSpec};
 
 pub use key::{ExtraCrt, Factors, PrivateComponents, RsaPrivateKey, RsaPublicKey, SuppliedCrt};

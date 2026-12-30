@@ -50,6 +50,7 @@ use super::{CurveParams, P256Params};
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::barrier::mask_from_bit;
+use crate::zeroize::Zeroizing;
 
 /// A 256-bit base-field element in Montgomery form (`a·R mod p`, `R = 2²⁵⁶`),
 /// four little-endian 64-bit limbs in `[0, p)`.
@@ -346,10 +347,9 @@ const SAFEGCD_P: SafegcdModulus = SafegcdModulus::new(&P);
 /// `R³` turns into `a⁻¹R`. A fixed 590-divstep schedule with masked steps,
 /// so constant time in `a`.
 pub(crate) fn invert(a: &Fe) -> Fe {
-    Fe::from_limbs(mont_reduce(&mul_wide(
-        SAFEGCD_P.invert(a.raw()).as_limbs(),
-        R3.as_limbs(),
-    )))
+    // Of a secret coordinate this is as secret as the result.
+    let inverse = Zeroizing::new(SAFEGCD_P.invert(a.raw()));
+    Fe::from_limbs(mont_reduce(&mul_wide(inverse.as_limbs(), R3.as_limbs())))
 }
 
 #[cfg(test)]

@@ -149,7 +149,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
 /// empty.
 #[test]
 fn cached_blinding_through_refreshes() {
-    use crate::rsa::private_op::blinding::REFRESH_INTERVAL;
+    use crate::rsa::work::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-cache");
     assert!(key.blinding.cache.is_empty());
     let pk = key.public_key();
@@ -280,7 +280,7 @@ fn each_index_picks_its_multiplier() {
 /// across a refresh; and consecutive pairs differ.
 #[test]
 fn cached_blinding_pairs_are_consistent() {
-    use crate::rsa::private_op::blinding::REFRESH_INTERVAL;
+    use crate::rsa::work::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-pairs");
     let mont = &key.public.mont;
     let c = BoxedUint::from_u64(12345);

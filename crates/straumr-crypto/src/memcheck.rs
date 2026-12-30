@@ -163,7 +163,7 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     let beyond = crate::cpu::compiled_beyond_sandy_bridge();
     assert!(
         beyond.is_empty(),
-        "compiled with {beyond:?}: build with RUSTFLAGS=-Ctarget-cpu=x86-64"
+        "compiled with {beyond:?}: use --sweep crypto-baseline-cpu"
     );
     let mut valgrind = straumr_test_support::require_peer("valgrind");
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first

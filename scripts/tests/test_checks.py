@@ -530,7 +530,15 @@ class Checks(unittest.TestCase):
             ("let _ = client.feed(&wire);", 1), ("client.feed(&wire).ok();", 1),
             ("drop(client.pop());", 0), ("client.feed(&wire).unwrap();", 0), ("let error = client.feed(&wire).err();", 0),
         ]
-        for name, examples in [("tls-tests-one-pump", pumps), ("tls-tests-keep-errors", drops)]:
+        shares = [
+            ("EcPublicKey::from_sec1(curve, peer)", 1), ("EcPublicKey::from_uncompressed_sec1(curve, peer)", 1),
+            ("ec::EcPublicKey::a_later_decoder(peer)", 1), ("<X25519PublicKey>::from_bytes(peer)", 1),
+            ("peer.map(X25519PublicKey::from_bytes)", 1), ("key.diffie_hellman(&peer)", 1),
+            ("fn compressed(key: &straumr_crypto::ec::EcPublicKey) -> Self {", 0),
+            ("AnyPublicKey::from_spki_der(der)", 0), ("SharedSecret<X25519PublicKey, 32>", 0),
+        ]
+        for name, examples in [("tls-tests-one-pump", pumps), ("tls-tests-keep-errors", drops),
+                               ("tls-peer-share-owner", shares)]:
             for text, count in examples:
                 with self.subTest(rule=name, text=text):
                     self.assertEqual(len(re.findall(rules[name], text)), count)
@@ -603,8 +611,8 @@ class Checks(unittest.TestCase):
     def test_fuzz_sources(self):
         for directory, inside, outside in [
             ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-base", "crates/straumr-http-core", "devtools/fuzz-engine",
-                               "crates/straumr-test-http1"},
-             {"crates/straumr-ws", "crates/straumr-sftp", "devtools/fuzz-ws", "crates/straumr-test-ws"}),
+                               "crates/straumr-test-http1", "crates/straumr-sftp"},
+             {"crates/straumr-ws", "devtools/fuzz-ws", "crates/straumr-test-ws"}),
             ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz-engine",
                                   "crates/straumr-test-ws"},
              {"crates/straumr-sftp", "devtools/fuzz", "crates/straumr-test-http1"}),
