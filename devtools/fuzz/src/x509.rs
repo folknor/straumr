@@ -269,10 +269,19 @@ fn accessors(cert: &Certificate) -> Result<(), straumr_tls::x509::Error> {
 /// and read again.
 fn read_all(cert: &Certificate) {
     assert_eq!(accessors(cert), Ok(()));
+    let spki = cert.spki_der().unwrap();
+    assert_eq!(
+        straumr_tls::x509::SpkiRef::from_der(spki.as_bytes()),
+        Ok(spki)
+    );
     for name in [cert.issuer(), cert.subject()].into_iter().flatten() {
         for attribute in name.attributes() {
             drop((attribute.value(), attribute.oid().to_string()));
         }
+        assert_eq!(
+            straumr_tls::x509::NameRef::from_der(name.to_der()),
+            Ok(name.encoded())
+        );
         assert_eq!(Name::from_der(name.to_der()), Ok(name));
     }
 }

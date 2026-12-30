@@ -112,6 +112,8 @@ const READERS: &[(&str, Evidence)] = &[
     ("Certificate::from_pem", Mark("x509", "read")),
     ("Certificate::parse_der", Mark("x509", "read")),
     ("Name::from_der", Mark("x509", "read")),
+    ("NameRef::from_der", Mark("x509", "read")),
+    ("SpkiRef::from_der", Mark("x509", "read")),
     ("reconstruct_precert_tbs", Mark("x509", "rebuilt")),
     ("RootCertStore::add_der", Mark("x509", "anchor")),
     ("RootCertStore::add_pem", Mark("x509", "anchor")),

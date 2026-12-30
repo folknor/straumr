@@ -298,8 +298,14 @@ fn a_staple_is_renewed_under_the_same_device() {
             signed_once(&heard);
             let shown = stream.connection();
             assert_eq!(
-                shown.peer_certificates(),
-                Some(straumr_tls::tls::Identity::from(id.clone()).chain())
+                shown
+                    .peer_certificates()
+                    .map(straumr_tls::tls::CertChain::as_slice),
+                Some(
+                    straumr_tls::tls::Identity::from(id.clone())
+                        .chain()
+                        .as_slice()
+                )
             );
             shown
                 .peer_ocsp_response(straumr_tls::tls::OcspIndex(0))
