@@ -71,7 +71,6 @@ reasons! {
 reasons! {
     /// Internal states that should be impossible.
     Invariant {
-        TableOrigin => "inconsistent proxy table origin",
         NamedSearch => "search result for a configured script",
         UnexpectedForward => "forwarding on a tunnel-only route",
         EmptyPlan => "no route or address to try",
