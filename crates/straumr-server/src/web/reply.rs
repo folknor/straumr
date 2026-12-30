@@ -758,7 +758,7 @@ impl Reply {
         }
         if !kept {
             if let Some(reason) = Refusal::upload(&failure) {
-                self.replace_refused(reason);
+                self.replace_refused(reason.into());
             } else {
                 self.replace(unreadable(&failure));
             }

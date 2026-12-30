@@ -254,7 +254,7 @@ impl Reply {
         if !allowed {
             return self;
         }
-        self.response = super::app::vary(self.response, "Accept-Encoding");
+        self.response = super::coding::vary(self.response);
         if accepts.accept(ContentCoding::Identity)
             && (self.length().is_some_and(|n| n < options.min_length)
                 || media_type.is_some_and(|kind| !(options.worth_compressing)(&kind)))
@@ -265,7 +265,10 @@ impl Reply {
             Some(Offer::Encode(setup)) => setup,
             Some(Offer::Identity) => return self,
             None => {
-                self.replace(super::coding::refusal(Some(&self.response)));
+                self.replace(super::coding::copy_vary(
+                    &self.response,
+                    crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE),
+                ));
                 return self;
             }
         };
@@ -273,8 +276,10 @@ impl Reply {
             Ok(lease) => lease,
             Err(_) if accepts.accept(ContentCoding::Identity) => return self,
             Err(reason) => {
-                self.replace_refused(reason.into());
-                return self.header("vary", "Accept-Encoding");
+                let mut refusal = Self::from(super::Refusal::from(reason));
+                refusal.response = super::coding::copy_vary(&self.response, refusal.response);
+                self.replace_refused(refusal);
+                return self;
             }
         };
         let coding = setup.coding().token();
@@ -323,6 +328,7 @@ mod tests {
                 panic!("request")
             };
             let response = crate::Response::new(crate::FinalStatus::OK)
+                .header("vary", "Origin")
                 .body(vec![1; 512])
                 .close();
             let options = Compression {
@@ -331,6 +337,10 @@ mod tests {
             };
             let reply = Reply::from(response).compress_with(&head, &options);
             assert_eq!(reply.response().status(), expected);
+            assert_eq!(
+                reply.response().header_list("vary").collect::<Vec<_>>(),
+                [b"Origin".as_slice(), b"Accept-Encoding"]
+            );
             assert!(reply.response().closes());
             assert_eq!(reply.refusal().is_some(), expected == 503);
             assert!(reply.response().header_value("content-encoding").is_none());

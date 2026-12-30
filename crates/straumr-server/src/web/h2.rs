@@ -651,7 +651,7 @@ struct Conn<'a> {
     app: &'a App,
     #[cfg(feature = "tokio")]
     shared: Option<Shared>,
-    cfg: Config,
+    cfg: Arc<Config>,
     max_streams: usize,
     /// The engine is told the time, by which its windows grow.
     adaptive_window: bool,
@@ -746,7 +746,7 @@ impl<'a> Conn<'a> {
             app,
             #[cfg(feature = "tokio")]
             shared: None,
-            cfg,
+            cfg: Arc::new(cfg),
             timed_sources,
             max_streams: limits.get_max_concurrent_streams() as usize,
             adaptive_window: http2.adaptive_window,
@@ -812,7 +812,7 @@ impl<'a> Conn<'a> {
         link.begin();
         if let Err(over) = link.alive() {
             // The time for all of it is up, whatever the policy.
-            self.cfg.on_disconnect = OnDisconnect::EndRequest;
+            Arc::make_mut(&mut self.cfg).on_disconnect = OnDisconnect::EndRequest;
             let phase = self.phase();
             let failed = self.broken(link, over.into(), phase);
             self.clear(over);
@@ -1268,7 +1268,7 @@ impl<'a> Conn<'a> {
         })
     }
     fn start(&self, req: Request, mail: Arc<Mail>, whose: Whose) -> Running<'a> {
-        let cfg = self.cfg.clone();
+        let cfg = Arc::clone(&self.cfg);
         #[cfg(feature = "tokio")]
         if let Some(Shared { app, alive }) = self.shared.clone() {
             // Dropped in this order, also if it never runs.

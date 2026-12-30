@@ -57,9 +57,7 @@ impl Meta<'_> {
             .filter(|&s| s <= HttpDate::MAX_SECONDS);
         let modified = m.map(HttpDate::from_unix_seconds);
         let response = |code| {
-            let mut r = Response::new(code)
-                .header("vary", "Accept-Encoding")
-                .header("etag", self.tag);
+            let mut r = super::coding::vary(Response::new(code)).header("etag", self.tag);
             if let Some(d) = &modified {
                 r = r.header("last-modified", d.as_str());
             }

@@ -2,19 +2,6 @@ use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
 use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
-/// Preserve repeated lines and the spelling of existing list members.
-#[cfg(feature = "compression")]
-pub(super) fn vary(response: Response, name: &'static str) -> Response {
-    if response
-        .header_list("vary")
-        .any(|item| item == b"*" || item.eq_ignore_ascii_case(name.as_bytes()))
-    {
-        response
-    } else {
-        response.header("vary", name)
-    }
-}
-
 #[test]
 fn nested_cors_respects_existing_variation() {
     let mut app = App::default();

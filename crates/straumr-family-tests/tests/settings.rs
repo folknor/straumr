@@ -566,7 +566,7 @@ fn guide_server() {
         tls::Stream::set_write_timeout,
     );
     let workers = 256;
-    let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
+    let _: fn(web::Concurrency, usize, Duration) -> web::Concurrency = web::Concurrency::queue;
     tables(
         "server",
         &[

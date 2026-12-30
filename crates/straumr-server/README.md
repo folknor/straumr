@@ -149,7 +149,7 @@ fn main() -> io::Result<()> {
   `Config::silence`). Transform bodies with `Reply::filter_body`. Set
   `Config::on_disconnect` to end a quiet reply or a pending request when its
   client disconnects or, on HTTP/2, cancels it.
-- **Limits on concurrency:** `Concurrency::with_queue` lets so many run at once,
+- **Limits on concurrency:** `Concurrency::new(parallel).queue(waiting, timeout)` lets so many run at once,
   and so many more wait, for a time you set, before the answer is 503. Give the
   same one to as many routes as should share it: `App::collected_route` receives
   the upload before the wait, and refuses one before it is sent if there is no

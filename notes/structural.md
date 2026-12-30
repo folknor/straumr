@@ -4300,10 +4300,6 @@ unnecessary, because the type says it.
 
 *Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
 
-- `Concurrency::with_queue(parallel: usize, waiting: usize, timeout)` is public API with two
-  adjacent `usize`. `with_queue(64, 4, ..)` compiles and is a different limit. Use a builder
-  (`Concurrency::new(4).queue(64, timeout)`), which also removes the "no queue if either is zero"
-  normalisation from the constructor.
 - `Http2::reset_budget(burst, per_response)` and `control_budget(burst, per_work)` have the same
   problem and take it from the engine's `Config`.
 - **`Config::upload_yield_every` has two units.** Its own documentation says parser events on the
@@ -4478,16 +4474,6 @@ could take the check as an argument. Forgetting it is a lost wake-up, and that i
   `conn.buffered_reply = ..`). They pin the flags that STR-206 wants to replace. `Script` and
   `Conn::turn` are the better entry, and newer tests use them. Move the others over first, and the
   state machine can be changed afterwards.
-
-## STR-209 - Every HTTP/2 request clones the whole `Config`
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Every HTTP/2 request clones the whole `Config`** (`h2::Conn::start`, `self.cfg.clone()`), and
-`Connection::prepare` clones `ContextInfo` and `Threads` as well. The Tokio server already has an
-`Arc<Config>` and gives up the sharing in `drive`, which does `cfg: cfg.clone()` for
-`h2::Start`. One `Arc` of what all requests of a connection share (app, config, info, threads)
-would remove this and four of the fields of `h2::Conn`.
 
 ## STR-210 - Several full scans of all streams in one turn of HTTP/2
 

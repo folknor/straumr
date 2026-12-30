@@ -94,21 +94,34 @@ pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<
     Preferences::of(h).ranked()
 }
 
+#[cfg(feature = "compression")]
+pub(super) fn copy_vary(
+    response: &crate::Response,
+    replacement: crate::Response,
+) -> crate::Response {
+    response
+        .header_fields()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
+        .fold(replacement, |r, (_, value)| r.header("vary", value))
+}
+
+/// Preserve repeated lines and the spelling of existing list members.
 #[cfg(any(feature = "files", feature = "compression"))]
-pub(super) fn refusal(varies: Option<&crate::Response>) -> crate::Response {
-    let refusal = crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE);
-    match varies {
-        None => refusal.header("vary", "Accept-Encoding"),
-        Some(response) => response
-            .header_fields()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
-            .fold(refusal, |r, (_, value)| r.header("vary", value)),
+pub(super) fn vary(response: crate::Response) -> crate::Response {
+    let name = "Accept-Encoding";
+    if response
+        .header_list("vary")
+        .any(|item| item == b"*" || item.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        response
+    } else {
+        response.header("vary", name)
     }
 }
 
 #[cfg(feature = "files")]
 pub(super) fn unavailable() -> super::Reply {
-    refusal(None).into()
+    vary(crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE)).into()
 }
 
 fn weights(h: &RequestHead<'_>) -> [Quality; ContentCoding::ALL.len()] {

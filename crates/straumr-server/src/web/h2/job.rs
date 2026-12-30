@@ -37,7 +37,7 @@ pub(super) struct Job<A> {
     /// Until it runs.
     pub req: Option<Request>,
     pub mail: Arc<Mail>,
-    pub cfg: Config,
+    pub cfg: Arc<Config>,
     pub whose: Whose,
 }
 impl<A: Deref<Target = App>> Job<A> {

@@ -231,7 +231,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
     const WAITING: usize = 8;
     const UPLOAD: usize = 300 * 1024;
     everywhere(|at| {
-        let limit = Concurrency::with_queue(1, WAITING, Duration::MAX);
+        let limit = Concurrency::new(1).queue(WAITING, Duration::MAX);
         let (entered, seen) = mpsc::channel();
         let mut app = app();
         app.sync_route(
@@ -306,7 +306,7 @@ fn uploads_beyond_the_queue_are_refused_before_they_are_sent() {
     use straumr_server::web::{Concurrency, NoPlace};
     const ROOM: usize = 1 + 2;
     everywhere(|at| {
-        let limit = Concurrency::with_queue(1, ROOM - 1, Duration::MAX);
+        let limit = Concurrency::new(1).queue(ROOM - 1, Duration::MAX);
         let mut app = app();
         app.collected_route(Method::POST, "/", BodyLimit(1 << 20), &limit, |_, body| {
             ok().body(body.len().to_string().into_bytes())

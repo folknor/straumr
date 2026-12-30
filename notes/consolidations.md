@@ -2321,20 +2321,6 @@ bodies may carry trailers. For the first, both have to ask the engine and then l
 
 **Owner:** `stage::furnish` could take the outcome of one `Reply::handoff(kind)`.
 
-## CON-120 - Is the stub satisfied?
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Counts::verified` tests `incomplete == 0 && unmatched == 0 && remaining.iter().all(0)`.
-`Finished::check` tests `incomplete != 0 || unmatched != 0 || outstanding_rules != 0` on a
-`Verification`. They agree now. The first answers `Stub::verified()`, the second decides whether the
-drop panics, so a new condition in one of them would let a test pass that says it is not verified.
-Put `Verification::is_satisfied()` there and use it for both.
-
-The stub also builds a `DeliveryFailure` in two ways: `DeliveryFailure::report`, which sends the
-diagnostic, and a literal in `PendingReply::send`, which does not because `Stub::start_on` reports the
-returned error later. Separate `of(phase, &Failed)` from `report`.
-
 ## CON-121 - How does an HTTP/1.1 upload go on, and what does its failure mean?
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -2489,14 +2475,7 @@ classification of field names, with `Reply::without_representation_fields()` for
 
 *Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
 
-`Vary: Accept-Encoding` is written by `files::Meta::plan`, `coding::refusal`, `compress_for` through
-`app::vary`, and the capacity branch of `compress_for`. Only one goes through `vary`, which avoids repeats.
-The 406 copies the `vary` of the reply it replaces, and the 503 a few lines below **does not**: it sends
-`Accept-Encoding` alone, although `Vary: Origin` or `Accept-Language` may have been there. A cache is
-unlikely to keep a 503, so the effect is small, but this is exactly the kind of drift to expect here.
-
-Owner: `coding.rs`, with one `Negotiated` that knows the preferences, adds the field and makes both the 406
-and the 503. `app::vary` has nothing to do with `App` and should live there too.
+Group the preferences and construction of the 406 and 503 in one `Negotiated` in `coding.rs`.
 
 ## CON-129 - The cap on automatic collection
 

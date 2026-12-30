@@ -79,7 +79,7 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
 
 fn shared_limit() {
     const WAITING: usize = 24;
-    let limit = Concurrency::with_queue(1, WAITING, Duration::MAX);
+    let limit = Concurrency::new(1).queue(WAITING, Duration::MAX);
     let (hold, seen, release) = held();
     let mut app = App::default();
     app.max_workers(0);
@@ -158,7 +158,7 @@ impl Over for Request {
 fn a_wait_that_takes_too_long_is_a_503() {
     let start = Instant::now();
     let clock = straumr_server::web::ManualQueueClock::new(start);
-    let limit = Concurrency::with_queue_clock(clock.clone(), 1, 9, SHORT);
+    let limit = Concurrency::new(1).queue_clock(clock.clone(), 9, SHORT);
     let place = limit.acquire_blocking().unwrap();
     let mut app = App::default();
     app.sync_route(Method::GET, "/", BodyLimit(0), &limit, |_| {
@@ -182,7 +182,7 @@ fn a_wait_that_takes_too_long_is_a_503() {
 #[test]
 fn an_upload_is_received_before_the_wait() {
     // The slow one takes up room to wait.
-    let limit = Concurrency::with_queue(1, 1, BEYOND);
+    let limit = Concurrency::new(1).queue(1, BEYOND);
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
     app.collected_route(Method::POST, "/", BodyLimit(5), &limit, move |_, body| {
@@ -219,7 +219,7 @@ fn an_upload_is_received_before_the_wait() {
 #[cfg(feature = "tokio")]
 #[test]
 fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
-    let limit = Concurrency::with_queue(1, 2, BEYOND);
+    let limit = Concurrency::new(1).queue(2, BEYOND);
     let mut app = App::default();
     app.max_workers(1);
     app.collected_route(Method::POST, "/", BodyLimit(9), &limit, |_, body| {
@@ -260,7 +260,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
 #[test]
 fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     use straumr_server::web::OnDisconnect;
-    let limit = Concurrency::with_queue(1, 1, Duration::MAX);
+    let limit = Concurrency::new(1).queue(1, Duration::MAX);
     let place = limit.acquire_blocking().unwrap();
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();

@@ -82,8 +82,7 @@ impl From<Refusal> for Reply {
 impl Reply {
     /// Keep the close flag, layer values and any earlier error when the
     /// response has to give way to a refusal.
-    pub(super) fn replace_refused(&mut self, reason: Refusal) {
-        let mut reply = Self::from(reason);
+    pub(super) fn replace_refused(&mut self, mut reply: Self) {
         self.trouble().refusal = reply.trouble().refusal.take();
         self.replace(reply.response);
     }

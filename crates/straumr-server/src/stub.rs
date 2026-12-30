@@ -301,16 +301,20 @@ pub struct DeliveryFailure {
 }
 
 impl DeliveryFailure {
+    fn of(current: crate::Phase, failed: &Failed) -> Self {
+        Self {
+            phase: failed.phase.unwrap_or(current),
+            cause: failed.cause.diagnostic(),
+            kind: failed.error.kind(),
+        }
+    }
+
     fn report(
         connection: straumr_diagnostics::ServerConnection,
         current: crate::Phase,
         failed: &Failed,
     ) -> Self {
-        let failure = Self {
-            phase: failed.phase.unwrap_or(current),
-            cause: failed.cause.diagnostic(),
-            kind: failed.error.kind(),
-        };
+        let failure = Self::of(current, failed);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
             connection,
             phase: failure.phase,
@@ -435,11 +439,7 @@ impl Final<&Endpoint> for PendingReply {
             let outcomes = &mut counts.deliveries;
             outcomes.pending -= 1;
             if let Err(error) = &result {
-                failure.get_or_insert_with(|| DeliveryFailure {
-                    phase: error.phase.unwrap_or(crate::Phase::Response),
-                    cause: error.cause.diagnostic(),
-                    kind: error.error.kind(),
-                });
+                failure.get_or_insert_with(|| DeliveryFailure::of(crate::Phase::Response, error));
             }
             if let Some(failure) = failure {
                 outcomes.failed += 1;
@@ -507,6 +507,13 @@ pub struct Verification {
     pub sample: Vec<(usize, usize)>,
 }
 
+impl Verification {
+    /// All rules matched and callbacks completed, regardless of delivery failures.
+    pub fn is_satisfied(&self) -> bool {
+        self.incomplete == 0 && self.unmatched == 0 && self.outstanding_rules == 0
+    }
+}
+
 impl Counts {
     fn snapshot(&self) -> Verification {
         let pending = self
@@ -525,10 +532,6 @@ impl Counts {
             outstanding_rules: pending.clone().count(),
             sample: pending.take(8).map(|(i, left)| (i + 1, left)).collect(),
         }
-    }
-
-    fn verified(&self) -> bool {
-        self.incomplete == 0 && self.unmatched == 0 && self.remaining.iter().all(|n| *n == 0)
     }
 }
 
@@ -673,7 +676,7 @@ impl Stub {
     /// Whether rule matching and reply callbacks succeeded. Inspect
     /// [Verification::deliveries] separately for the resulting writes.
     pub fn verified(&self) -> bool {
-        self.counts.lock().verified()
+        self.verification().is_satisfied()
     }
 }
 
@@ -734,7 +737,7 @@ impl Finished {
             panic!("HTTP stub listener failed {error}");
         }
         let summary = self.verification;
-        if summary.incomplete != 0 || summary.unmatched != 0 || summary.outstanding_rules != 0 {
+        if !summary.is_satisfied() {
             panic!("HTTP stub verification failed {summary:?}");
         }
     }
