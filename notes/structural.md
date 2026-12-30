@@ -433,86 +433,6 @@ better.
 
 `HashId` has no `const` comparison, so `scheme.rs` compares `as u8`. Give it one.
 
-## STR-042 - Give signature algorithms a home in `straumr-crypto`
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-**What is there.** One concept has these representations:
-
-| Type | Where | What it adds |
-|---|---|---|
-| `Operation` | `signature_registry/algorithm.rs` | the real algebra |
-| `Kind` | same | `Operation`, or ECDSA with the curve open |
-| `AlgorithmId` | same | 27 flat names, bijective with `Kind` |
-| `SignatureAlgId` | `x509/signer.rs` | the same algebra again, for issuing |
-| `SignatureAlgorithmIdentifier`, `SignatureParams`, `KeptAlgorithm` | `x509/sigalg.rs` | as read from a certificate |
-| `CertSigner` | `x509/signer.rs` | algorithm and key, for issuing |
-| `SigningKey` | `tls/identity.rs` | key, for handshakes |
-| `SigningKeyRef` | `keys/private.rs` | key that can sign |
-| `Family` | `signature_registry/scheme.rs` | kind of scheme |
-| `SigKind` | `tls/crypto/suite.rs` | kind of key for TLS 1.2 suites |
-| `Ps256` | `jose.rs` | one row, for tokens |
-
-The verifier for an algorithm exists once (`AlgorithmId::verify`). Its counterpart, the signer, exists
-three times: `SigningKey::sign`/`sign_rsa`, `CertSigner::sign_with_rng` and `Ps256Signer`. Each picks the
-digest, calls `with_digest!`, and maps entropy failures out of `rsa::Error` and `mldsa::Error` for
-itself.
-
-**Edges that point the wrong way.** `signature_registry` sits at the crate root as if it were below
-`x509` and `tls`. In fact:
-
-- it returns `x509::Error`, reads `x509::limits`, and takes `x509::SignatureAlgorithmIdentifier`;
-- it re-exports `tls::codec::SignatureScheme` and uses `tls::ProtocolVersion`;
-- `x509` uses it for OIDs, policy and verification, and `x509::signed` also reads
-  `tls::pki::limits`;
-- `tls` uses both.
-
-So `x509` cannot be understood, tested or published without TLS, and `jose` cannot use the registry at all.
-
-**Proposal.** A module `straumr_crypto::signature`:
-
-```rust
-/// How a signature is made. Knows nothing of certificates, schemes or policies.
-pub enum SignatureAlgorithm {
-    Pkcs1(Pkcs1Hash),           // SHA-1 is a variant here and nowhere else
-    Pss(PssParams),             // mask and exact salt included
-    PssShake(Shake),
-    Ecdsa(HashId),              // the curve is the key's
-    MlDsa(ParameterSet),
-}
-
-impl SignatureAlgorithm {
-    fn read(id: &AlgorithmIdentifier<'_>) -> Result<Self, ReadError>;  // unknown OID is a variant of its own
-    fn write(&self) -> Encoded;
-    /// The only place that says whether this key makes such signatures.
-    fn with_key<'k>(self, key: &'k AnyPublicKey) -> Result<Fitting<'k>, KeyMismatch>;
-}
-
-pub enum KeyMismatch { Kind, Curve, ParameterSet, PssOnly, Restriction, NoRoom }
-
-impl Fitting<'_> { fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), VerifyError>; }
-impl SigningKeyRef<'_> { fn sign(&self, algorithm: SignatureAlgorithm, ...) -> Result<Vec<u8>, SignError>; }
-```
-
-`Fitting` has no other constructor, so there is no verification of a pair that has not been matched, and
-`InternalFault::SchemeWithoutVerifier` in `tls/crypto/sign.rs::verify_signature` stops being possible.
-
-What stays in `straumr-tls`:
-
-- `tls::schemes`: `scheme()`, `SCHEMES`, `find_by_tls_scheme`, `tls12_names`, and the `rsae`/`pss` form,
-  which is a TLS notion about how the key is certified.
-- `SignaturePolicy`, `Use`, the configuration names. It judges a `Fitting`, not an id and a key that
-  were matched elsewhere.
-
-`SignatureAlgId` and `CertSigner::algorithm` disappear into `SignatureAlgorithm`. `jose` becomes a table
-from JWS names to `SignatureAlgorithm` with a floor, and ES256 or RS256 is a row and not a module.
-
-The PSS parameters also stop getting lost. Today `resolve` turns an identifier with parameters into an
-`AlgorithmId` without them, and `verify` pairs the id with `algorithm.params()` again. `SignatureParams::None`
-under a PSS entry silently means "the TLS profile". A policy cannot see the mask or the salt: permitting
-`rsa-pss-pss-sha256` permits MGF1 with SHA-384 and an empty salt on certificates. That may be the right
-policy, but the type should let it be a decision.
-
 ## STR-043 - `ident.rs` holds two different things
 
 *Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
@@ -533,7 +453,7 @@ both are about DNS. The second group belongs in `x509`, as the constructor of a 
 - The tests in `signature_registry/rsa.rs` build PSS SPKIs and parameters by hand (`pss_spki_der`, `pss_params`).
   `x509/sigalg.rs`, `keys/pss.rs`, `keys/public.rs`, `keys/envelope_tests.rs` and `tls/shown.rs` have builders of
   their own for the same bytes. That is only repetition, but it repeats because reading of one structure is
-  tested through four layers. With STR-042 the parameter grammar is tested once, in `keys/pss.rs`.
+  tested through four layers. The shared parameter grammar lives in `keys/pss.rs`.
 - `der/mod.rs` is reader, tags, errors, integer helpers and elements in one. `pem` is under `der` and shares
   only `Error::Pem`, which is there so that `?` works. PEM is a container around any bytes and would do better
   as a sibling with its own error. Then `der::Error` no longer says "invalid DER" for a missing block.
@@ -541,24 +461,6 @@ both are about DNS. The second group belongs in `x509`, as the constructor of a 
   `u64` of bits (or two) would make it `Copy`, usable in `const`, and equality, `without_curve`,
   `has_public_chains` and `permits_curve` one mask each. `has_public_chains` now builds a whole `modern()` and two
   `Vec`s to compare. The indices can come from `AlgorithmId::ALL`.
-
-## STR-045 - The verdict of a policy on a pair
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`check_chain_signature` returns `Ok(())` for "permitted" and also for "the policy has a use for both, but they do not
-go together, so ask the verifier". `x509/signed.rs` keeps the meaning alive in prose: once the policy has passed,
-`UnsupportedAlgorithm` from the verifier "means that the signature is not by this key". The same variant means
-"unknown algorithm" everywhere else. A third outcome (`Ok(Permitted)`, `Err(Mismatch)`, `Err(Refused(..))`) removes the
-convention, and with it the reason for `Unverified`'s long comment. `fits` and `with_key` give it for nothing.
-
-## STR-046 - Message and signature are neighbours of one type
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`message` and `signature` are adjacent `&[u8]` in every verifier: `AlgorithmId::verify`,
-`signature_registry::verify`, `rsa::verify_*`, `Ps256Verifier::verify`, `mldsa::PublicKey::verify`. Swapping them
-compiles and fails closed. `EcdsaSignature` shows the better shape. A borrowed `Signature<'a>(&'a [u8])` is enough.
 
 ## STR-047 - What a buffer of DER is
 
@@ -612,9 +514,8 @@ on input and the separate checks on what the issuer may sign.
 - `der::Error::Malformed` covers a reserved tag, a negative integer, a leading zero, a bad BOOLEAN, unsorted sets, an
   unsupported PKCS#8 version and a wrong OID for PSS. A key file that fails says "malformed DER value", without a
   position or a field. X.509 has `Fault` for this. An offset and the expected construct would do for keys.
-- `x509::Error::UnsupportedAlgorithm` means unknown OID, wrong kind of key, forbidden by a PSS restriction, SHA-1 PSS
-  defaults, X25519 asked to sign, and a signer that does not match a prepared document (`SignatureAlgId::sign`).
-  Its text has an "or" in it. `KeyMismatch` and `ReadError` from STR-042 split it.
+- `x509::Error::KeyMismatch` distinguishes a known signature algorithm with an incompatible key.
+  `UnsupportedAlgorithm` still covers unknown OIDs, unsupported PSS defaults and a request to sign with X25519.
 - `PublicKeyError` has `UnsupportedAlgorithm` for an unknown kind of key and for an unknown curve. The OID is known at
   that point and is not handed on, so an operator is not told which one. Printing it needs the usual care, a typed
   field does not.
