@@ -580,7 +580,6 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
         Ok(&response)
     );
     let _ = (
-        response.check_extensions(),
         response.delegated_responder_cert(),
         response.responder_certificate_error(),
     );
@@ -609,6 +608,9 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
         marks.reached("nonce");
     }
     let Ok(staple) = checked else { return };
+    // What cannot be read beside the status excuses nothing but a revocation.
+    let revoked = matches!(staple.status(), OcspCertStatus::Revoked { .. });
+    assert!(revoked || response.check_extensions().is_ok());
     // Somebody in charge has signed a row about it.
     assert!(response.responses_for(leaf, ca).next().is_some());
     let key = match staple.signer() {
