@@ -11,6 +11,8 @@ straumr_base::lock_classes! {
     /// That process, which is asked while nobody else may.
     #[cfg(feature = "tokio")]
     Child: ChildLock under [Known];
+    /// Which failures the observer is being told of.
+    Reports: ReportsLock under [Pipes, Known];
     /// The files that were dropped open.
     Dropped: DroppedLock under [];
     /// The gates of the local files.

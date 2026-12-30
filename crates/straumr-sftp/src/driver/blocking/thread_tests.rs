@@ -319,7 +319,9 @@ fn a_failure_is_not_handed_out_before_its_observer_returns() {
             let (told, tells) = mpsc::channel();
             let caller = std::thread::spawn(move || {
                 asks.send(()).unwrap();
-                told.send(pipes.pipe_failure().unwrap().operation).unwrap();
+                let mut pipes = pipes;
+                told.send(pipes.known_failure().io().unwrap().operation)
+                    .unwrap();
             });
             asked.recv().unwrap();
             assert_eq!(tells.try_recv(), Err(mpsc::TryRecvError::Empty));

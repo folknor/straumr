@@ -14,6 +14,7 @@ mod login;
 pub mod model;
 mod options;
 mod process;
+mod reports;
 pub use process::{Capture, Collection, PipeStage, ProcessReport, Retention, Stream, Termination};
 pub mod session;
 pub use options::RejectedOption;

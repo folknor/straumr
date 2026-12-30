@@ -17,6 +17,7 @@ use crate::locks::KnownLock;
 use crate::login::Login;
 #[cfg(test)]
 use crate::login::Verdict;
+use crate::reports::Report;
 
 pub(crate) use straumr_diagnostics::ProcessId;
 
@@ -35,6 +36,10 @@ pub(crate) trait ProcessLink {
         let cleanup = self.stop();
         if let Some(process) = &mut failure.process {
             process.cleanup = cleanup;
+        }
+        // All that the caller gets passes here. Behind the cleanup, which waits for nobody.
+        if let Some(session) = failure.session {
+            crate::reports::told(session);
         }
         failure
     }
@@ -325,6 +330,7 @@ pub(crate) fn record(
         return CollectionStep::Stop;
     }
     let session = state.session;
+    let failed = failure.map(|failure| Report::begin(&failure, session));
     let step = state.record_read(buf, result);
     #[cfg(all(test, unix, feature = "tokio"))]
     if step == CollectionStep::Stop
@@ -347,8 +353,8 @@ pub(crate) fn record(
     drop(state);
     let report =
         || {
-            if let Some(failure) = failure {
-                failure.report(session);
+            if let Some(failed) = failed {
+                failed.tell();
             }
             for event in events.into_iter().flatten() {
                 use crate::login::LoginEvent;
@@ -405,14 +411,14 @@ pub(crate) fn observe(
                 PipeOp::Wait,
                 crate::LocalFault::Io(crate::error::IoCause(error)),
             );
-            known.observation = Termination::Failed(failure.clone());
-            let session = known.session;
+            let failed = Report::begin(&failure, known.session);
+            known.observation = Termination::Failed(failure);
             // The watcher can unwind in the report before it reaches its final wake.
             #[cfg(feature = "tokio")]
             let waker = known.waker.take();
             drop(known);
             run_both(
-                || failure.report(session),
+                || failed.tell(),
                 || {
                     #[cfg(feature = "tokio")]
                     wake_all(waker);
@@ -965,6 +971,57 @@ mod tests {
             failed_ops(&told.take()),
             (vec![PipeOp::ReadStderr, PipeOp::Wait], vec![])
         );
+    }
+
+    /// Also for a failure of the standard error and of the wait, whoever's thread that is on.
+    #[test]
+    fn a_process_failure_is_not_handed_out_before_its_observer_returns() {
+        use std::sync::{Arc, mpsc};
+        for op in [PipeOp::ReadStderr, PipeOp::Wait] {
+            let patience = straumr_test_support::patience();
+            straumr_test_support::watched(patience, move || {
+                let state = Arc::new(KnownLock::new(ProcessFailure::default()));
+                let session = state.lock().session;
+                let (called, call) = mpsc::channel();
+                let (go, wait) = mpsc::channel::<()>();
+                let shared = Arc::clone(&state);
+                let worker = std::thread::spawn(move || {
+                    let observer = move |_| {
+                        called.send(()).unwrap();
+                        wait.recv().unwrap();
+                    };
+                    straumr_test_support::observe(observer, || {
+                        if op == PipeOp::Wait {
+                            let error = io::Error::from(io::ErrorKind::PermissionDenied);
+                            drop(observe(&shared, || Some(End::Failed(error.into()))));
+                        } else {
+                            let error = io::ErrorKind::InvalidData;
+                            assert_eq!(
+                                record(&shared, &[], Err(error.into())),
+                                CollectionStep::Stop
+                            );
+                        }
+                    });
+                });
+                call.recv().unwrap();
+                // Everybody can see it already, and another session has no part in this.
+                assert_eq!(state.lock().failure().io().unwrap().operation, op);
+                crate::reports::told(crate::session::next_id());
+                let (tells, told) = mpsc::channel();
+                let caller = std::thread::spawn(move || {
+                    tells.send(None).unwrap();
+                    crate::reports::told(session);
+                    tells.send(Some(op)).unwrap();
+                });
+                assert_eq!(told.recv(), Ok(None));
+                assert_eq!(told.try_recv(), Err(mpsc::TryRecvError::Empty));
+                go.send(()).unwrap();
+                assert_eq!(told.recv(), Ok(Some(op)));
+                for thread in [worker, caller] {
+                    straumr_test_support::joined("failure report", patience, thread);
+                }
+            });
+        }
     }
 
     /// It comes back for the state, and panics when it is woken and when it is dropped. The

@@ -665,11 +665,11 @@ impl PipeFailure {
         error: io::Error,
     ) -> Self {
         let failure = Self::untold(operation, error);
-        failure.report(session);
+        crate::reports::Report::begin(&failure, session).tell();
         failure
     }
 
-    /// For whoever holds a lock, and calls [`PipeFailure::report`] after that.
+    /// For whoever makes it known under a lock, with a [`Report`](crate::reports::Report).
     pub(crate) fn untold(operation: PipeOp, error: io::Error) -> Self {
         Self::from_fault(
             operation,
@@ -689,19 +689,6 @@ impl PipeFailure {
             operation,
             source,
         }
-    }
-    pub(crate) fn report(&self, session: straumr_diagnostics::SessionId) {
-        // The event has no source to look for the original in.
-        let kind = self
-            .source
-            .as_io()
-            .and_then(straumr_time::ended_by)
-            .map_or_else(|| self.source.kind(), io::Error::kind);
-        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
-            session,
-            op: self.operation,
-            kind,
-        });
     }
 }
 

@@ -196,7 +196,7 @@ impl Pipes {
                         &mut self.failure,
                         Some({
                             let failure = PipeFailure::from_fault(PipeOp::WriteInput, error);
-                            failure.report(self.session);
+                            crate::reports::Report::begin(&failure, self.session).tell();
                             failure
                         }),
                     ));
