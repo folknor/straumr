@@ -1,7 +1,7 @@
 //! Settings, discovery and lookup report the cause at the layer that failed.
 use super::*;
 use crate::Origin;
-#[cfg(feature = "pac")]
+#[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
 use straumr_diagnostics::DiscoveryStage;
 use straumr_diagnostics::{
     DiscoveryCause, ProxyLookupFailure as Lookup, ProxySettingsFailure as Failure,
@@ -141,7 +141,8 @@ impl PacUnreachable {
         }
     }
 }
-#[cfg(feature = "pac")]
+// Only the portable search names a candidate.
+#[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
 impl PacFailureCause {
     pub(crate) fn diagnostic(&self, at: DiscoveryStage) -> (DiscoveryStage, DiscoveryCause) {
         use DiscoveryCause as Why;

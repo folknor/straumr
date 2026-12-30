@@ -37,6 +37,7 @@ mod support;
 mod tunnel;
 
 use crate::common::{Args, Markers, Outcome, Report};
+#[cfg(target_os = "linux")]
 use straumr_bench::figure::field;
 
 #[cfg(target_os = "linux")]

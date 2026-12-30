@@ -114,6 +114,21 @@ pub fn cancellation() -> (Option<io::PipeWriter>, Cancellation) {
     (None, Cancellation())
 }
 
+impl Cancellation {
+    /// A wait for the end of the process that closing the other end ends too. None where
+    /// there is no such wait: then its end has to be asked for.
+    #[cfg(target_os = "linux")]
+    fn watch(self, process: ProcessId) -> Option<super::ProcessEnd<std::os::fd::OwnedFd>> {
+        let wake = self.0?;
+        super::ProcessEnd { process, wake }.open()
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn watch(self, _: ProcessId) -> Option<super::ProcessEnd> {
+        let Self() = self;
+        None
+    }
+}
+
 impl Supervised {
     /// Wait after draining output. The fallback is bounded by the caller's
     /// clock and may stop the wait at any turn.
@@ -125,23 +140,15 @@ impl Supervised {
         if let Some(end) = self.observe() {
             return Some(end);
         }
-        #[cfg(target_os = "linux")]
-        if let Some(wake) = cancel.0
-            && let Some(fd) = (super::ProcessEnd {
-                process: self.pid,
-                wake,
-            })
-            .open()
-        {
+        if let Some(watch) = cancel.watch(self.pid) {
+            // Behind the opening, so it was the right process if it still runs.
             if let Some(end) = self.observe() {
                 return Some(end);
             }
-            if fd.wait().is_break() {
+            if watch.wait().is_break() {
                 return None;
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = cancel;
         super::blocking(
             &mut self,
             |child| match child.observe() {

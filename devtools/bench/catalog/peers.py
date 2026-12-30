@@ -39,9 +39,12 @@ def roles():
     lines.extend(['    }}', '    pub fn shared(self) -> &\'static [&\'static str] { match self {'])
     for name, (_, fields) in SHARED.items():
         lines.append(f'        Self::{role(name)} => &{json.dumps(fields.split())},')
-    lines.extend(['        _ => &[],', '    }}', '}',
+    every = ', '.join(f'Self::{role(name)}' for name in PEERS)
+    lines.extend(['        _ => &[],', '    }}',
+                  '    /// On every platform, also those without an instrument that starts it.',
+                  f'    const ALL: [Self; {len(PEERS)}] = [{every}];', '}',
                   'pub fn is_peer(name: &str) -> bool {',
-                  '    matches!(name, ' + ' | '.join(map(json.dumps, PEERS)) + ')', '}', ''])
+                  '    Role::ALL.iter().any(|role| role.name() == name)', '}', ''])
     return '\n'.join(lines)
 
 # Extra peer arguments, independent of the flags forwarded from the public plan.

@@ -17,6 +17,7 @@
 //! says so and the run fails.
 
 use crate::common::Outcome;
+#[cfg(target_os = "linux")]
 use straumr_bench::figure::field;
 
 /// Starts this process again in a network of its own, unless it is there. It stays

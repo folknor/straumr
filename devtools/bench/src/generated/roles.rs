@@ -60,19 +60,20 @@ impl Role {
             _ => &[],
         }
     }
+    /// On every platform, also those without an instrument that starts it.
+    const ALL: [Self; 10] = [
+        Self::HttpClientPeer,
+        Self::ServerClient,
+        Self::ServerIdlePeer,
+        Self::ProxyPeer,
+        Self::TlsIdlePeer,
+        Self::StderrHolder,
+        Self::WsPeer,
+        Self::WsOpeningPeer,
+        Self::WsBlockingPeer,
+        Self::WsClient,
+    ];
 }
 pub fn is_peer(name: &str) -> bool {
-    matches!(
-        name,
-        "http-client-peer"
-            | "server-client"
-            | "server-idle-peer"
-            | "proxy-peer"
-            | "tls-idle-peer"
-            | "stderr-holder"
-            | "ws-peer"
-            | "ws-opening-peer"
-            | "ws-blocking-peer"
-            | "ws-client"
-    )
+    Role::ALL.iter().any(|role| role.name() == name)
 }

@@ -44,6 +44,8 @@ pub enum Step {
     Drain,
     Reply,
     Progress,
+    /// Only the server instruments start that many connections.
+    #[cfg(target_os = "linux")]
     Start,
 }
 
@@ -54,6 +56,7 @@ impl Step {
                 Self::Drain => 1,
                 Self::Reply => 3,
                 Self::Progress => 6,
+                #[cfg(target_os = "linux")]
                 Self::Start => 12,
             }
     }
