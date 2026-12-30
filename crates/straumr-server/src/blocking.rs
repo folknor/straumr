@@ -379,13 +379,11 @@ impl Driver {
         conn: &mut ServerConn,
         deadline: Deadline,
         mut budget: BodyBudget,
-        expect: bool,
     ) -> Result<Collected, Failed> {
         let mut pump = UploadPump::new(
             deadline,
             Duration::MAX,
             self.config.transport.write_timeout,
-            expect,
         );
         let mut body = Vec::new();
         loop {
@@ -512,7 +510,6 @@ impl Driver {
         transport: fn(&S) -> Option<&Transport>,
         conn: &mut ServerConn,
         framing: BodyFraming,
-        expect: bool,
         complete: F,
     ) -> Result<(R, crate::exchange::UploadDisposition), Failed>
     where
@@ -529,7 +526,7 @@ impl Driver {
         } else if budget.admit(declared_length(framing)).is_err() {
             Err(BodyError::TooLarge)
         } else {
-            self.collect(stream, conn, deadline, budget, expect)?
+            self.collect(stream, conn, deadline, budget)?
         };
         self.io.remaining()?;
         if let Err(e) = &body {
@@ -578,7 +575,7 @@ impl Driver {
             Exchange::new(config.exchange, config.transport.clocks.clock());
         loop {
             self.io.phase(Phase::Head);
-            let (decision, expect, framing) = loop {
+            let (decision, framing) = loop {
                 // What has been read is judged first, whatever became of the
                 // connection since. A stop then ends the next read, or keeps
                 // the request from the handler.
@@ -600,7 +597,7 @@ impl Driver {
                             handler(&head, &ctx)
                         };
                         ctx.check()?;
-                        break (decision, head.expects_continue(), head.framing());
+                        break (decision, head.framing());
                     }
                     Head::Read(head_deadline) => {
                         let cap = exchange.capacity(&conn);
@@ -640,7 +637,7 @@ impl Driver {
                     },
                 ),
                 Decision::ReadBody(complete) => {
-                    self.admitted(stream, transport, &mut conn, framing, expect, complete)?
+                    self.admitted(stream, transport, &mut conn, framing, complete)?
                 }
             };
             let unread = Exchange::before_reply(

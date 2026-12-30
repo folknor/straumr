@@ -1297,6 +1297,16 @@ impl ServerConn {
         }
     }
 
+    /// Whether the driver owes a 100 before waiting for request bytes.
+    /// Receiving body data or sending a final head ends the obligation.
+    #[must_use]
+    pub fn continue_due(&self) -> bool {
+        matches!(&self.state, RequestPhase::Active(Exchange {
+            info, response:ResponsePhase::Idle,
+            body: BodyRead::Reading {decoder,interim:ContinueState::Available}, ..
+        }) if info.expect_continue && !decoder.is_read())
+    }
+
     /// Writes `HTTP/1.1 100 Continue` into `out`: the answer to
     /// [`RequestHead::expects_continue`](crate::RequestHead::expects_continue)
     /// that tells the client to send the body.

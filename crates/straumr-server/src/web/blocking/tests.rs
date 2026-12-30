@@ -243,7 +243,7 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer
     let upload = Upload {
         link: link(socket, cfg),
         conn,
-        pump: cfg.pump(&state, false),
+        pump: cfg.pump(&state),
         state: Arc::clone(&state),
         rest: Vec::new(),
         at: 0,

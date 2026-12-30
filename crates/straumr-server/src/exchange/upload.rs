@@ -107,7 +107,6 @@ pub(crate) struct UploadPump {
     pace: Pace,
     total: Deadline,
     write: Duration,
-    expect: bool,
 }
 pub(crate) enum UploadStep<'a> {
     Need(UploadNeed),
@@ -121,12 +120,11 @@ pub(crate) enum UploadNeed {
 }
 
 impl UploadPump {
-    pub fn new(total: Deadline, window: Duration, write: Duration, expect: bool) -> Self {
+    pub fn new(total: Deadline, window: Duration, write: Duration) -> Self {
         Self {
             pace: Pace::new(window),
             total,
             write,
-            expect,
         }
     }
     pub fn poll<'a>(
@@ -137,13 +135,13 @@ impl UploadPump {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
+        let due = conn.continue_due();
         match conn.poll().map_err(BodyError::from)? {
             ServerEvent::Body(bytes) => {
-                self.expect = false;
                 self.pace.moved(bytes.len());
                 Ok(UploadStep::Data(bytes))
             }
-            ServerEvent::NeedInput => self.need(now).map(UploadStep::Need),
+            ServerEvent::NeedInput => self.need(now, due).map(UploadStep::Need),
             ServerEvent::RequestEnd => Ok(UploadStep::End),
             ServerEvent::Trailers(_)
             | ServerEvent::Request(_)
@@ -155,11 +153,11 @@ impl UploadPump {
     /// What to do for the parser once it has asked for input, with its time
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
-    pub fn need(&self, now: Instant) -> Result<UploadNeed, BodyError> {
+    pub fn need(&self, now: Instant, due: bool) -> Result<UploadNeed, BodyError> {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
-        Ok(if self.expect {
+        Ok(if due {
             UploadNeed::Continue(Deadline::after(now, self.write).min(self.total))
         } else {
             let (end, limit) = pace::first(self.pace.from(now), self.total);
@@ -169,7 +167,6 @@ impl UploadPump {
     /// The interim response, to be sent now. It is asked for no more. That the engine
     /// refuses it is no failure of the connection.
     pub fn interim(&mut self, conn: &mut ServerConn) -> Result<Vec<u8>, Failed> {
-        self.expect = false;
         let mut out = Vec::new();
         let made = conn.send_continue(&mut out);
         made.map_err(|error| Failed::internal(io::Error::other(error)))?;

@@ -1047,7 +1047,6 @@ impl Wire for Direct<'_> {
         req: super::request::Pending,
         state: Arc<UploadState>,
     ) -> Result<(Self, Reply), Failed> {
-        let expect = req.head.view().expects_continue();
         // The upload has the connection meanwhile, and whoever waits for that
         // has the upload.
         let (life, leave) = (self.link.io.life().clone(), self.leave());
@@ -1055,7 +1054,7 @@ impl Wire for Direct<'_> {
         let upload = Upload {
             link,
             conn: std::mem::take(c),
-            pump: cfg.pump(&state, expect),
+            pump: cfg.pump(&state),
             left: state.left(),
             state: Arc::clone(&state),
             rest: Vec::new(),
@@ -1393,7 +1392,7 @@ impl Upload {
     /// on anybody's thread, and it costs the peer none of its time.
     fn arrived(&mut self) -> Arrived {
         let start = self.link.now();
-        let (end, limit) = match self.pump.need(start) {
+        let (end, limit) = match self.pump.need(start, self.conn.continue_due()) {
             Err(e) => {
                 drop(self.fail(e));
                 return Arrived::Something;
@@ -1424,7 +1423,7 @@ impl Upload {
                 return self.receive(begun);
             }
             let start = self.link.now();
-            match self.pump.need(start) {
+            match self.pump.need(start, self.conn.continue_due()) {
                 Err(e) => drop(self.fail(e)),
                 Ok(UploadNeed::Continue(d)) => {
                     let Some(sent) = self.state.interim(&mut self.pump, &mut self.conn) else {

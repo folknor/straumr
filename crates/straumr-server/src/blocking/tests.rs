@@ -250,7 +250,7 @@ fn a_budget_that_is_off_stays_off() {
     let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n";
     assert_eq!(conn.feed(head), head.len());
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
-    let mut pump = UploadPump::new(Deadline::NEVER, Duration::MAX, ms(10), false);
+    let mut pump = UploadPump::new(Deadline::NEVER, Duration::MAX, ms(10));
     #[cfg(feature = "web")]
     pump.waited(clock(), clock() + ms(5));
     assert!(matches!(

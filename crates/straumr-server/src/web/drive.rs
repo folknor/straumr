@@ -289,7 +289,7 @@ pub(crate) trait Wire: Runs + Sized {
         state: Arc<UploadState>,
     ) -> impl Future<Output = Result<(Self, Reply), Failed>> {
         Box::pin(async move {
-            let (upload, body) = Upload::new(cfg, req.head.view().expects_continue(), state);
+            let (upload, body) = Upload::new(cfg, state);
             let req = req.attach(body);
             let task = Box::pin(app.call(req));
             let reply = upload.run(&mut self, c, cfg, task).await?;
@@ -754,17 +754,16 @@ struct Upload {
     left: Option<u64>,
 }
 impl Config {
-    pub(super) fn pump(&self, state: &UploadState, expect: bool) -> UploadPump {
+    pub(super) fn pump(&self, state: &UploadState) -> UploadPump {
         UploadPump::new(
             state.total(),
             self.upload_timeout,
             self.transport.write_timeout,
-            expect,
         )
     }
 }
 impl Upload {
-    fn new(cfg: &Config, expect: bool, state: Arc<UploadState>) -> (Self, Body) {
+    fn new(cfg: &Config, state: Arc<UploadState>) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
         let body = Body::new(
@@ -782,7 +781,7 @@ impl Upload {
                 demand,
                 spare: Vec::new(),
                 send,
-                pump: cfg.pump(&state, expect),
+                pump: cfg.pump(&state),
                 left: state.left(),
                 state,
             },
