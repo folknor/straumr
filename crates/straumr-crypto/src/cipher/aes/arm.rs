@@ -110,6 +110,7 @@ fn dec_n<S: Schedule, const N: usize>(round_keys: &S, b: &mut [uint8x16_t; N]) {
 #[target_feature(enable = "aes")]
 fn load_n<const N: usize>(blocks: &[[u8; 16]; N]) -> [uint8x16_t; N] {
     let mut b = [vdupq_n_u8(0); N];
+
     for (bj, block) in b.iter_mut().zip(blocks) {
         *bj = cpu::from_array(block);
     }
@@ -154,6 +155,7 @@ fn sub_word_kernel(w: [u8; 4]) -> [u8; 4] {
 #[target_feature(enable = "aes")]
 fn encrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
     let mut b = [cpu::from_array(block)];
+
     enc_n::<S, 1>(round_keys, &mut b);
     cpu::to_array(block, b[0]);
 }
@@ -162,6 +164,7 @@ fn encrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
 #[target_feature(enable = "aes")]
 fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
     let mut b = [cpu::from_array(block)];
+
     dec_n::<S, 1>(round_keys, &mut b);
     cpu::to_array(block, b[0]);
 }
@@ -171,11 +174,11 @@ fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
 #[target_feature(enable = "aes")]
 fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     let (groups, rest) = blocks.as_chunks_mut::<8>();
-    // Hoisted so the wipe below covers the last group's outputs (raw
+    // Hoisted so the guard covers the last group's outputs (raw
     // keystream when the caller is a CTR mode).
-    let mut b = [vdupq_n_u8(0); 8];
+    let mut b = cpu::Wiped([vdupq_n_u8(0); 8]);
     for c in groups {
-        b = load_n::<8>(c);
+        *b = load_n::<8>(c);
         enc_n::<S, 8>(round_keys, &mut b);
         store_n::<8>(c, &b);
     }
@@ -192,7 +195,6 @@ fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
         cpu::to_array(block, s[0]);
         b[0] = s[0];
     }
-    cpu::wipe(&mut b);
 }
 
 /// Inverse permutation over independent 16-byte blocks, eight at a time
@@ -200,9 +202,9 @@ fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
 #[target_feature(enable = "aes")]
 fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     let (groups, rest) = blocks.as_chunks_mut::<8>();
-    let mut b = [vdupq_n_u8(0); 8];
+    let mut b = cpu::Wiped([vdupq_n_u8(0); 8]);
     for c in groups {
-        b = load_n::<8>(c);
+        *b = load_n::<8>(c);
         dec_n::<S, 8>(round_keys, &mut b);
         store_n::<8>(c, &b);
     }
@@ -219,5 +221,4 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
         cpu::to_array(block, s[0]);
         b[0] = s[0];
     }
-    cpu::wipe(&mut b);
 }

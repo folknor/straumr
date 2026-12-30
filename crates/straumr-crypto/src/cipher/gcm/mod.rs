@@ -20,7 +20,6 @@ use super::aead::{Direction, Open, Progress, Seal};
 use super::aes::with_schedule;
 use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey};
 mod ghash;
-use crate::zeroize::ZeroizeOnDrop;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use fused_x86::{GcmBlocks, gcm_at_every_level};
 use ghash::{Accumulator, Ghash};
@@ -441,7 +440,7 @@ impl Gcm {
     }
 }
 
-impl ZeroizeOnDrop for Gcm {}
+crate::secret_type!(Gcm, cipher, ghash);
 
 #[cfg(test)]
 mod tests {

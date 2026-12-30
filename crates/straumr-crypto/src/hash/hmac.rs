@@ -20,7 +20,9 @@ const OPAD: u8 = 0x5c;
 /// stays guarded while both keyed digest states are initialized.
 pub struct HmacKey<D: Digest>(Zeroizing<D::Block>);
 
-impl<D: Digest> crate::ZeroizeOnDrop for HmacKey<D> {}
+crate::secret_type!(HmacKey<D>, 0);
+crate::secret_type!(Hmac<D>, inner, outer);
+crate::secret_type!(PreparedHmac<D>, inner, outer);
 
 impl<D: Digest> HmacKey<D> {
     /// Reduce a long key with D and zero-pad to a full block.

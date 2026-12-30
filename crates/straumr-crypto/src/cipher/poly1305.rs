@@ -231,8 +231,7 @@ impl Poly1305 {
     }
 }
 
-impl Drop for Poly1305 {
-    fn drop(&mut self) {
+crate::secret_type!(drop Poly1305, |self| {
         // Wipe every field derived from the one-time key. ChaCha20-Poly1305
         // builds and drops a fresh `Poly1305` per record, so this is on the
         // per-record path, where a volatile store and a fence for each limb cost
@@ -241,8 +240,7 @@ impl Drop for Poly1305 {
         self.pad.zeroize();
         self.buffer.zeroize();
         self.leftover.zeroize();
-    }
-}
+});
 
 /// Radix-2⁴⁴ polynomial state: `r` and `h` in three
 /// limbs of 44, 44 and 42 bits, partial products as `u128`. Limbs are kept

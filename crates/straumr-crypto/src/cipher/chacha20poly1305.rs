@@ -28,6 +28,10 @@ use crate::zeroize::Zeroizing;
 /// constructs it. A bench build has [`ChaChaPoly1305Parts`] beside that.
 pub(super) struct OneTimeKey(pub(super) Zeroizing<[u8; 32]>);
 
+crate::secret_type!(OneTimeKey, 0);
+crate::secret_type!(ChaCha20Poly1305, cipher);
+#[cfg(straumr_bench)]
+crate::secret_type!(ChaChaPoly1305Parts, 0);
 impl OneTimeKey {
     pub(super) fn bytes(&self) -> &[u8; 32] {
         &self.0

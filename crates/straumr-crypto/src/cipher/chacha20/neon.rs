@@ -153,20 +153,20 @@ fn apply<'a>(
     let mut ctr = counter;
     // The two state sets live outside the loops so that one wipe at
     // the end covers them; every pass fully overwrites them.
-    let mut ia = [isa.vdupq_n_u32(0); 16];
-    let mut ib = ia;
-    let mut a = ia;
-    let mut b = ib;
+    let mut ia = cpu::Wiped([isa.vdupq_n_u32(0); 16]);
+    let mut ib = cpu::Wiped(*ia);
+    let mut a = cpu::Wiped(*ia);
+    let mut b = cpu::Wiped(*ib);
 
     // Eight blocks per pass: two independent 4-block sets whose round
     // computations interleave.
     let (sets, mut rest) = buf.as_chunks_mut::<256>();
     let (pairs, odd) = sets.as_chunks_mut::<2>();
-    for [first, second] in &mut *pairs {
-        ia = init4(isa, key, &n, ctr);
-        ib = init4(isa, key, &n, ctr.advance(4));
-        a = ia;
-        b = ib;
+    for [first, second] in pairs {
+        *ia = init4(isa, key, &n, ctr);
+        *ib = init4(isa, key, &n, ctr.advance(4));
+        *a = *ia;
+        *b = *ib;
         for _ in 0..10 {
             double_round(isa, &mut a, tbl);
             double_round(isa, &mut b, tbl);
@@ -177,8 +177,8 @@ fn apply<'a>(
     }
     // At most one more full 4-block set.
     for set in odd {
-        ia = init4(isa, key, &n, ctr);
-        a = ia;
+        *ia = init4(isa, key, &n, ctr);
+        *a = *ia;
         for _ in 0..10 {
             double_round(isa, &mut a, tbl);
         }
@@ -190,29 +190,20 @@ fn apply<'a>(
     // end of `buf` are computed and discarded, so the counter wrap
     // they could incur is harmless.
     if MIN_LEN.admits(rest.len()) {
-        ia = init4(isa, key, &n, ctr);
-        a = ia;
+        *ia = init4(isa, key, &n, ctr);
+        *a = *ia;
         for _ in 0..10 {
             double_round(isa, &mut a, tbl);
         }
-        let mut ks = [0u8; 256];
+        let mut ks = crate::Zeroizing::new([0u8; 256]);
         emit4::<false>(isa, &a, &ia, &mut ks);
         for (dst, k) in rest.iter_mut().zip(ks.iter()) {
             *dst ^= *k;
         }
-        crate::zeroize::Zeroize::zeroize(&mut ks);
         ctr = ctr.advance(rest.len().div_ceil(64) as u32);
         rest = &mut [];
     }
     // The key broadcast across lanes, and key-equivalent state.
-    cpu::wipe(&mut a);
-    cpu::wipe(&mut ia);
-    // The second set is only written by the 8-way loop (a public
-    // length condition).
-    if !pairs.is_empty() {
-        cpu::wipe(&mut b);
-        cpu::wipe(&mut ib);
-    }
     super::Progress {
         prefix: (),
         tail: rest,

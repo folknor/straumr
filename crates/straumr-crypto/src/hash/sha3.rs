@@ -16,6 +16,7 @@ macro_rules! keccak_hash {
             keccak: Keccak<Self, $rate>,
         }
 
+        crate::secret_type!($name, keccak);
         impl super::keccak::Parameters<$rate> for $name {
             const DOMAIN: u8 = 0x06;
         }

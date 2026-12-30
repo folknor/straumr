@@ -507,14 +507,8 @@ mod x86 {
                     }
                 }
                 *state = [a, b, c, d, e, f, g, h];
-                // The buffer holds message-derived words (key material under
-                // HMAC): wipe it, a vector at a time (a word-wise volatile
-                // wipe costs a fifth of a one-block hash). The live schedule
-                // vectors in `x` count as register copies, which with
-                // compiler spills are not covered: wiping them would force
-                // them into memory.
-                wk.wipe();
-
+                // WordBuffer wipes the schedule on drop. Live register copies
+                // and compiler spills remain outside that guarantee.
             }
         };
     }
@@ -673,7 +667,6 @@ mod xmm {
         // The buffer holds message-derived words (key material under
         // HMAC). As in the 256-bit kernels, the schedule vectors in `x`,
         // register copies and compiler spills are not covered.
-        wk.wipe();
     }
 }
 

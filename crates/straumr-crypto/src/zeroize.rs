@@ -26,7 +26,6 @@
 //! [`SecretBytes`] or [`SecretPem`], which cannot be changed.
 //!
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::sync::atomic::{Ordering, compiler_fence};
 use straumr_base::wipe;
 
 /// Types whose contents can be overwritten with zeros.
@@ -70,8 +69,8 @@ pub trait Zeroize {
 
 /// Marker for types that wipe their secrets when dropped.
 ///
-/// This is purely documentary - it carries no methods - and lets generic code
-/// and readers see at a glance that a type takes care of its own cleanup.
+/// Generic code can require this guarantee. For shared secrets, the last owner
+/// wipes the allocation. The limits on copies described above still apply.
 /// [`Zeroizing`] implements it.
 pub trait ZeroizeOnDrop {}
 
@@ -150,11 +149,9 @@ impl<Z: Zeroize> Zeroize for Option<Z> {
         if let Some(z) = self.as_mut() {
             z.zeroize();
         }
-        // `Option<Z>` has no volatile-write path of its own: the discriminant
-        // is set through a normal store, and the barrier below keeps the inner
-        // wipe from being reordered past it.
+        // The inner wipe supplies the barrier. Dropping the wiped value also
+        // releases any allocation that it owns.
         *self = None;
-        compiler_fence(Ordering::SeqCst);
     }
 }
 

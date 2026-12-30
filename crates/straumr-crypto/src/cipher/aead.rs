@@ -46,6 +46,10 @@ macro_rules! algorithms {
             $($alg(Zeroizing<[u8; $n]>),)+
         }
 
+        crate::secret_type!(AeadKey => |key, wipes| {
+            match &key.0 { $(KeyBytes::$alg(k)=>wipes(k),)+ }
+        });
+
         impl AeadAlgorithm {
             /// All algorithms supported by this crate.
             pub const ALL: &'static [Self] = &[$(Self::$alg,)+];
@@ -128,6 +132,13 @@ enum Cipher {
     AesGcm(Gcm),
     ChaCha20Poly1305(ChaCha20Poly1305),
 }
+
+crate::secret_type!(Aead => |aead, wipes| {
+    match &aead.0 {
+        Cipher::AesGcm(key)=>wipes(key),
+        Cipher::ChaCha20Poly1305(key)=>wipes(key),
+    }
+});
 
 impl Aead {
     /// Encrypts `buffer` in place and returns the tag over it and `aad`.

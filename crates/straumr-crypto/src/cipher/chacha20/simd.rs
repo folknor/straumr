@@ -154,7 +154,7 @@ fn apply<'a>(
     }
     let rest_len = rest.len();
     if MIN_LEN.admits(rest_len) {
-        let mut ks = keystream8(isa, key, &n, ctr);
+        let ks = cpu::Wiped(keystream8(isa, key, &n, ctr));
         let (halves, tail) = rest.as_chunks_mut::<32>();
         for (half, k) in halves.iter_mut().zip(ks.iter()) {
             xor_half(isa, *k, half);
@@ -169,7 +169,6 @@ fn apply<'a>(
         }
         // An array in the frame here (see the AVX-512 kernel): this
         // pass's 512 bytes of raw keystream. Once per call.
-        cpu::wipe(&mut ks);
         ctr = ctr.advance(rest_len.div_ceil(64) as u32);
         rest = &mut [];
     }

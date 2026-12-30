@@ -91,28 +91,28 @@ fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
 #[target_feature(enable = "aes,sse2")]
 fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     // Preload the schedule once (≤ 15 round keys for AES-256).
-    let mut ks = [_mm_setzero_si128(); 15];
+    let mut ks = cpu::Wiped([_mm_setzero_si128(); 15]);
     for (i, k) in ks.iter_mut().enumerate().take(S::NR + 1) {
         *k = rk(round_keys, i);
     }
 
     let (groups, rest) = blocks.as_chunks_mut::<8>();
-    // Hoisted so the wipe below covers the last group's outputs (raw
+    // Hoisted so the guard covers the last group's outputs (raw
     // keystream when the caller is a CTR mode).
-    let mut b = [_mm_setzero_si128(); 8];
+    let mut b = cpu::Wiped([_mm_setzero_si128(); 8]);
     for c in groups {
         for (bj, block) in b.iter_mut().zip(c.iter()) {
             *bj = cpu::from_array(block);
         }
-        for bj in &mut b {
+        for bj in &mut *b {
             *bj = _mm_xor_si128(*bj, ks[0]);
         }
         for &k in ks.iter().take(S::NR).skip(1) {
-            for bj in &mut b {
+            for bj in &mut *b {
                 *bj = _mm_aesenc_si128(*bj, k);
             }
         }
-        for bj in &mut b {
+        for bj in &mut *b {
             *bj = _mm_aesenclast_si128(*bj, ks[S::NR]);
         }
         for (&bj, block) in b.iter().zip(c.iter_mut()) {
@@ -129,15 +129,13 @@ fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
         s = _mm_aesenclast_si128(s, ks[S::NR]);
         cpu::to_array(block, s);
     }
-    cpu::wipe(&mut ks);
-    cpu::wipe(&mut b);
 }
 
 /// Inverse permutation over independent 16-byte blocks, pipelining 8 at a time.
 #[target_feature(enable = "aes,sse2")]
 fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     // Equivalent-inverse-cipher schedule: rk[0], imc(rk[1..S::NR]), rk[S::NR].
-    let mut ks = [_mm_setzero_si128(); 15];
+    let mut ks = cpu::Wiped([_mm_setzero_si128(); 15]);
     ks[0] = rk(round_keys, 0);
     ks[S::NR] = rk(round_keys, S::NR);
     for (i, k) in ks.iter_mut().enumerate().take(S::NR).skip(1) {
@@ -145,20 +143,20 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     }
 
     let (groups, rest) = blocks.as_chunks_mut::<8>();
-    let mut b = [_mm_setzero_si128(); 8];
+    let mut b = cpu::Wiped([_mm_setzero_si128(); 8]);
     for c in groups {
         for (bj, block) in b.iter_mut().zip(c.iter()) {
             *bj = cpu::from_array(block);
         }
-        for bj in &mut b {
+        for bj in &mut *b {
             *bj = _mm_xor_si128(*bj, ks[S::NR]);
         }
         for r in (1..S::NR).rev() {
-            for bj in &mut b {
+            for bj in &mut *b {
                 *bj = _mm_aesdec_si128(*bj, ks[r]);
             }
         }
-        for bj in &mut b {
+        for bj in &mut *b {
             *bj = _mm_aesdeclast_si128(*bj, ks[0]);
         }
         for (&bj, block) in b.iter().zip(c.iter_mut()) {
@@ -178,8 +176,6 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     // This is the only copy of the AESIMC-transformed inverse schedule
     // anywhere - the cipher struct keeps just the forward keys - so its
     // spill slots are the only place it could survive.
-    cpu::wipe(&mut ks);
-    cpu::wipe(&mut b);
 }
 
 #[cfg(test)]

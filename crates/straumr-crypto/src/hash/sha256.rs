@@ -383,7 +383,6 @@ mod xmm {
         // HMAC). The four live schedule vectors in `x` count as register
         // copies, which with compiler spills are not covered: wiping
         // them would force them into memory.
-        wk.wipe();
     }
 }
 

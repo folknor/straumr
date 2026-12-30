@@ -124,8 +124,7 @@ impl Ghash {
     }
 }
 
-impl Drop for Ghash {
-    fn drop(&mut self) {
+crate::secret_type!(drop Ghash, |self| {
         // Both H and its precomputed powers are key material.
         match &mut self.0 {
             Engine::Soft(h) => h.zeroize(),
@@ -137,8 +136,7 @@ impl Drop for Ghash {
             #[cfg(target_arch = "aarch64")]
             Engine::Pmull { table, .. } => table.zeroize(),
         }
-    }
-}
+});
 
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod tests {

@@ -193,7 +193,7 @@ fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 {
     // `x` and the powers are `u128`, so their little-endian bytes
     // already are the reflected representation; the message blocks are
     // reversed by `load_rev` when they are big-endian GCM blocks.
-    let mut h = [vdupq_n_u8(0); 8];
+    let mut h = cpu::Wiped([vdupq_n_u8(0); 8]);
     for (hv, hp) in h.iter_mut().zip(hpow.ascending()) {
         let b = hp.to_le_bytes();
         *hv = cpu::from_array(&b);
@@ -223,6 +223,5 @@ fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 {
     let mut out = [0u8; 16];
     cpu::to_array(&mut out, acc);
     // A second copy of the powers of H, which forge tags.
-    cpu::wipe(&mut h);
     u128::from_le_bytes(out)
 }

@@ -167,8 +167,8 @@ pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
     // advancing by that many blocks. The scalar tail uses one block per lane.
     unsafe {
         let l = V::L;
-        let mut hp = [V::zero(isa); G];
-        let mut hk = [V::zero(isa); G];
+        let mut hp = cpu::Wiped([V::zero(isa); G]);
+        let mut hk = cpu::Wiped([V::zero(isa); G]);
         if n >= G * l {
             load_powers(isa, htab, G, &mut hp, &mut hk);
             while n >= G * l {
@@ -184,16 +184,12 @@ pub(in crate::cipher) unsafe fn ghash_run<V: Lanes>(
             p = p.add(16 * v * l);
             n -= v * l;
         }
-        cpu::wipe(&mut hp);
-        cpu::wipe(&mut hk);
         if n > 0 {
             let isa = isa.xmm();
-            let mut hp = [Xmm::zero(isa); G];
-            let mut hk = [Xmm::zero(isa); G];
+            let mut hp = cpu::Wiped([Xmm::zero(isa); G]);
+            let mut hk = cpu::Wiped([Xmm::zero(isa); G]);
             load_powers(isa, htab, n, &mut hp, &mut hk);
             a = ghash_chunk::<Xmm>(isa, a, &hp, &hk, p, n);
-            cpu::wipe(&mut hp);
-            cpu::wipe(&mut hk);
         }
         a
     }

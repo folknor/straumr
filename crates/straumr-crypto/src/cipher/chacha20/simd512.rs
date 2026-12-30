@@ -165,7 +165,7 @@ fn apply<'a>(
     if MIN_LEN.admits(rest_len) {
         // A partial pass: every whole block it covers, plus the
         // final partial block through a scratch block.
-        let mut ks = keystream16(isa, key, &n, ctr, &mut ());
+        let ks = cpu::Wiped(keystream16(isa, key, &n, ctr, &mut ()));
         let (blocks, tail) = rest.as_chunks_mut::<64>();
         for (block, k) in blocks.iter_mut().zip(ks.iter()) {
             xor_block(isa, *k, block);
@@ -182,7 +182,6 @@ fn apply<'a>(
         // (consumed from registers) this pass's 1 KiB of raw
         // keystream is an array in the frame, lanes past the end of
         // the buffer included.
-        cpu::wipe(&mut ks);
         ctr = ctr.advance(rest_len.div_ceil(64) as u32);
         rest = &mut [];
     }

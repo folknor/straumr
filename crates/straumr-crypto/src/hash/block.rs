@@ -42,6 +42,7 @@ pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
     msg_len: u128,
 }
 
+impl<const B: usize, S: Compress<B>> crate::ZeroizeOnDrop for MdBuffer<B, S> {}
 impl<const B: usize, S: Compress<B>> Drop for MdBuffer<B, S> {
     fn drop(&mut self) {
         self.state.zeroize();
@@ -193,6 +194,7 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
 /// Bind the digest to its compression, IV and exact chaining value.
 macro_rules! keyed_digest {
     ($name:ident, $compression:ty, $iv:expr, $width:literal, $words:ty, $out:expr) => {
+        crate::secret_type!($name, state);
         impl super::sealed::Implementation<[u8; $out], [u8; $width]> for $name {
             type Keyed = super::block::Pad<Self, $words>;
             fn absorb_pad(block: &[u8; $width]) -> Self::Keyed {

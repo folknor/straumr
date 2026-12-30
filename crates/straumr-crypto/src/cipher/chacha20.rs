@@ -44,7 +44,7 @@ use crate::cpu::{Avx, Avx2, Avx512f, Ssse3};
 /// little-endian words (RFC 8439 §2.3).
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
+use crate::zeroize::Zeroizing;
 
 /// The ChaCha20 quarter-round on four words of the state (RFC 8439 §2.1).
 #[inline]
@@ -76,7 +76,7 @@ pub struct ChaCha20 {
     key: Zeroizing<[u32; 8]>,
 }
 
-impl ZeroizeOnDrop for ChaCha20 {}
+crate::secret_type!(ChaCha20, key);
 
 impl ChaCha20 {
     /// Creates a ChaCha20 cipher from a 32-byte key.

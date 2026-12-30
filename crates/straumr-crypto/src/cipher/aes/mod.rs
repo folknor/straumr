@@ -120,12 +120,14 @@ macro_rules! schedule {
             }
         }
 
-        impl crate::zeroize::ZeroizeOnDrop for $name {}
+        crate::secret_type!($name, keys);
     };
 }
 schedule!(Aes128, K128, 16, 10);
 schedule!(Aes256, K256, 32, 14);
-impl crate::zeroize::ZeroizeOnDrop for AesKey {}
+crate::secret_type!(AesKey => |key, wipes| {
+    match key { AesKey::K128(k)=>wipes(k), AesKey::K256(k)=>wipes(k) }
+});
 
 // Match once at a kernel boundary. The body is monomorphised separately
 // for each schedule, including inside target-feature entry points.

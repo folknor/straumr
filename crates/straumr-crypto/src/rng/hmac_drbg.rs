@@ -202,7 +202,7 @@ pub(crate) fn rfc6979<D: Digest, T>(
     }
 }
 
-impl<D: Digest> crate::zeroize::ZeroizeOnDrop for HmacDrbg<D> {}
+crate::secret_type!(HmacDrbg<D>, keyed, v);
 
 impl<D: Digest> RngCore for HmacDrbg<D> {
     /// [`generate`](HmacDrbg::generate) without additional input. An
@@ -270,7 +270,7 @@ impl<D: Digest> RngCore for SecureDrbg<D> {
         self.generate(dest, &[])
     }
 }
-impl<D: Digest> crate::zeroize::ZeroizeOnDrop for SecureDrbg<D> {}
+crate::secret_type!(SecureDrbg<D>, 0);
 
 // Adding a digest for protocol interoperability must never implicitly opt
 // its generator into key generation.

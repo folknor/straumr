@@ -100,7 +100,7 @@ unsafe fn ctr_run<V: Lanes, S: Schedule>(
         let l = V::L;
         let mut next = c;
         if n >= l {
-            let mut k = enc_keys::<V, S>(isa, rk);
+            let k = cpu::Wiped(enc_keys::<V, S>(isa, rk));
             let mut cv = ctr_add::<V>(isa, V::splat(isa, c), lane_index());
             while n >= G * l {
                 ctr_group::<V, S, G>(isa, &k, &mut cv, p);
@@ -123,19 +123,17 @@ unsafe fn ctr_run<V: Lanes, S: Schedule>(
                 n -= l;
             }
             next = cv.first(isa);
-            cpu::wipe(&mut k);
         }
         if n > 0 {
             // At most three blocks (`L ≤ 4`), one at a time.
             let isa = isa.xmm();
-            let mut k = enc_keys::<Xmm, S>(isa, rk);
+            let k = cpu::Wiped(enc_keys::<Xmm, S>(isa, rk));
             let mut cv = Xmm::from(next);
             for _ in 0..n {
                 ctr_group::<Xmm, S, 1>(isa, &k, &mut cv, p);
                 p = p.add(16);
             }
             next = cv.first(isa);
-            cpu::wipe(&mut k);
         }
         next
     }
@@ -240,9 +238,9 @@ fn gcm_kernel<V: Lanes, S: Schedule, D: Operation>(
         let mut a = cpu::from_array(&x.to_le_bytes());
 
         if n >= LAG * G * l + G * l || (D::OPEN && n >= G * l) {
-            let mut k = enc_keys::<V, S>(isa, rk);
-            let mut hp = [V::zero(isa); G];
-            let mut hk = [V::zero(isa); G];
+            let k = cpu::Wiped(enc_keys::<V, S>(isa, rk));
+            let mut hp = cpu::Wiped([V::zero(isa); G]);
+            let mut hk = cpu::Wiped([V::zero(isa); G]);
             group_powers(isa, htab, &mut hp, &mut hk);
             let mut cv = ctr_add::<V>(isa, V::splat(isa, c), lane_index());
             if !D::OPEN {
@@ -276,9 +274,6 @@ fn gcm_kernel<V: Lanes, S: Schedule, D: Operation>(
                 }
             }
             c = cv.first(isa);
-            cpu::wipe(&mut k);
-            cpu::wipe(&mut hp);
-            cpu::wipe(&mut hk);
         }
 
         // Fewer than one stitched group left: the two halves separately,

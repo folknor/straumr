@@ -63,56 +63,6 @@ point, outside tests too. Labels, reports and coverage then all come from the de
 `kernels()` returns `[(Primitive, KernelId)]`. Both of its callers are under `cfg(straumr_bench)`, so it
 can move to `bench.rs` and leave the public API.
 
-## CON-003 - What makes a wipe stick
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`straumr_base::wipe` fills a range and lets an empty `asm!` block read it, and its header explains why
-volatile stores were given up for ranges. `cpu::wipe` in `cpu/memory.rs` does volatile stores of each
-vector and a fence, because `Zeroize` cannot take a vendor vector type. `Option<Z>::zeroize` adds its own
-fence. Both headers mention the exception, so this is known, but it remains two answers to one question,
-and one gained a better method that the other did not.
-
-`cpu::Vector` is already an `unsafe trait` with the promise that any bits are valid. Export an
-`unsafe trait AnyBits` from `straumr_base::wipe`, make it a supertrait of `Vector`, and let `cpu::wipe`
-call the one implementation. The test counter stays in the wrapper. Check the result in the benches,
-since these run once per kernel call.
-
-**Which locals are wiped** is decided anew in each kernel, by calls at the end: `encrypt_many`,
-`ctr_run`, `ghash_run`, `gcm_kernel`, `fused_kernel`, the ChaCha20 kernels, both Poly1305 kernels and
-`WordBuffer::wipe`. `Stitch` alone has a `Drop`. A new early return leaves key material behind and no test
-fails, because tests count vectors on the normal path. `cpu::Wiped<[V; N]>`, a guard with `Deref`, moves
-this into the declaration. If the generated code suffers in a hot loop, that kernel can keep the call
-and say why. `KeccakXn` has a `Drop` for its interleaved states, whose comment says so. Neither
-permutation kernel wipes its 25 vectors, and nothing says whether that is meant. ML-KEM feeds secret
-seeds through them.
-
-## CON-004 - Which types wipe themselves
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ZeroizeOnDrop` is a marker with no methods, implemented by hand beside, not because of, a `Drop`. Its
-documentation says that code can rely on it. The list has drifted:
-
-| Marked | Wipe themselves and are not marked |
-|---|---|
-| `HmacKey` | `Hmac`, `PreparedHmac`, all digests, `Shake128`, `Shake256`, `Prk` |
-| `Gcm`, `AesKey`, `Aes128`, `Aes256`, `ChaCha20`, `Cbc` | `AeadKey`, `Aead`, `ChaCha20Poly1305`, `Poly1305`, `Ghash`, `OneTimeKey` |
-| `EcdsaPrivateKey`, `EcdhPrivateKey`, `X25519PrivateKey`, `RsaPrivateKey` | The ML-DSA `PrivateKey` and the ML-KEM decapsulation keys have no marker |
-
-`Digest` is documented as "sealed to hashers that wipe their state on drop", which the bound does not
-say. The test `unfinished_hashes_and_keyed_states_have_drop_glue` checks `needs_drop`, which is true of any
-type with a `Vec` in it.
-
-The rule against printing secrets has the same shape. `secret_debug::Check` in `lib.rs` is applied by hand
-to five key types. `AeadKey`, `Prk`, `HmacKey`, `HmacDrbg` and `PreparedHmac` rely on nobody deriving
-`Debug`.
-
-**The owner.** One macro `secret_type!` that checks at compile time that the fields wipe
-(`fn wipes<T: ZeroizeOnDrop>()` for each), implements the marker and forbids `Debug`, or implements it as
-redacted. `Digest: ZeroizeOnDrop` as a supertrait. Or delete the marker, if nothing generic is going to
-use it: only tests bound on it now.
-
 ## CON-005 - Who knows the rule of PKCS#7 padding?
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

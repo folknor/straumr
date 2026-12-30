@@ -186,6 +186,19 @@ impl AnyPrivateKey {
         })
     }
 }
+
+crate::secret_type!(redacted AnyPrivateKey => |key, wipes| {
+    match key {
+        AnyPrivateKey::Rsa(k) => wipes(k),
+        AnyPrivateKey::Ecdsa(k) => wipes(k),
+        AnyPrivateKey::X25519(k) => wipes(k),
+        AnyPrivateKey::MlDsa(k) => wipes(k),
+    }
+});
+crate::secret_type!(redacted LoadedPrivateKey => |loaded, wipes| {
+    wipes(&loaded.key);
+});
+
 impl core::fmt::Debug for AnyPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Never print key material.

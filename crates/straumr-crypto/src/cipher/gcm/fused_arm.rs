@@ -47,7 +47,7 @@ fn fused_kernel<S: Schedule, D: Operation>(
     {
         // The powers are `u128`, so their little-endian bytes already
         // are the reflected representation.
-        let mut h = [vdupq_n_u8(0); 8];
+        let mut h = cpu::Wiped([vdupq_n_u8(0); 8]);
         for (hv, hp) in h.iter_mut().zip(hpow.ascending()) {
             let b = hp.to_le_bytes();
             *hv = cpu::from_array(&b);
@@ -58,11 +58,11 @@ fn fused_kernel<S: Schedule, D: Operation>(
 
         let mut block = 0;
 
-        // Hoisted out of the loop so the wipe below covers the last
+        // Hoisted out of the loop so the guard covers the last
         // group's raw keystream.
-        let mut b = [vdupq_n_u8(0); 8];
+        let mut b = cpu::Wiped([vdupq_n_u8(0); 8]);
         for g in 0..groups.len() {
-            for bj in &mut b {
+            for bj in &mut *b {
                 let cb = ctr.advance(block).0.to_be_bytes();
                 *bj = cpu::from_array(&cb);
                 block += 1;
@@ -76,7 +76,7 @@ fn fused_kernel<S: Schedule, D: Operation>(
             let mut hi = zero;
             for r in 0..S::NR - 1 {
                 let k = rk(round_keys, r);
-                for bj in &mut b {
+                for bj in &mut *b {
                     *bj = vaesmcq_u8(vaeseq_u8(*bj, k));
                 }
                 // One PMULL pair of the aggregated 8-block GHASH per AES
@@ -92,14 +92,14 @@ fn fused_kernel<S: Schedule, D: Operation>(
             }
             let k = rk(round_keys, S::NR - 1);
             let last = rk(round_keys, S::NR);
-            for bj in &mut b {
+            for bj in &mut *b {
                 *bj = veorq_u8(vaeseq_u8(*bj, k), last);
             }
             if hash {
                 acc = reduce(lo, hi);
             }
             // XOR the keystream into the data.
-            for (block, bj) in groups[g].as_chunks_mut::<16>().0.iter_mut().zip(&b) {
+            for (block, bj) in groups[g].as_chunks_mut::<16>().0.iter_mut().zip(&*b) {
                 let data = cpu::from_array(block);
                 cpu::to_array(block, veorq_u8(data, *bj));
             }
@@ -116,8 +116,6 @@ fn fused_kernel<S: Schedule, D: Operation>(
         // The GHASH key powers (H alone forges tags) and the last
         // keystream group are key material. The round keys
         // were read from the schedule in place and never copied.
-        cpu::wipe(&mut h);
-        cpu::wipe(&mut b);
         u128::from_le_bytes(out)
     }
 }

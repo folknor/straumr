@@ -138,10 +138,10 @@ struct Pow {
     step_s: [__m512i; 2],
 }
 
-impl Pow {
+impl Drop for Pow {
     /// Scrubs the powers of `r` (one lane of `pw[0]` is `r` itself).
     #[inline(always)]
-    fn wipe(&mut self) {
+    fn drop(&mut self) {
         cpu::wipe(self.pw.as_flattened_mut());
         cpu::wipe(&mut self.step);
         cpu::wipe(&mut self.step_s);
@@ -234,7 +234,7 @@ fn fold(
     groups: usize,
 ) {
     let z = [isa._mm512_setzero_si512(); 3];
-    let mut tot = z;
+    let mut tot = cpu::Wiped(z);
     for (c, x) in acc.iter().enumerate() {
         let k = (groups + CHAINS - 1 - c) % CHAINS;
         let f = mul_add(isa, x, &pow.pw[k], &mults(isa, &pow.pw[k]), &z);
@@ -244,7 +244,6 @@ fn fold(
     }
     let sum: [u64; 3] = core::array::from_fn(|l| isa._mm512_reduce_add_epi64(tot[l]) as u64);
     st.set_h44(sum);
-    cpu::wipe(&mut tot);
 }
 
 #[inline(always)]
@@ -252,20 +251,23 @@ fn absorb_all(isa: Avx512Ifma, st: &mut imp::State, groups: &[Group]) {
     if groups.is_empty() {
         return;
     }
-    let mut pow = setup(isa, st);
+    let pow = setup(isa, st);
     let (first, rest) = groups.split_at(groups.len().min(CHAINS));
-    let mut acc = start(isa, st, first);
+    let mut acc = Chains(start(isa, st, first));
     let (rounds, last) = rest.as_chunks::<CHAINS>();
     for round in rounds {
-        step(isa, &mut acc, &pow, round);
+        step(isa, &mut acc.0, &pow, round);
     }
-    step(isa, &mut acc, &pow, last);
-    fold(isa, st, &pow, &acc, groups.len());
-    // The powers of `r` forge tags for this key and the chains are
-    // the running hash: do not leave them in the dead frame (the
-    // AVX2 kernel and the scalar paths wipe their powers likewise).
-    pow.wipe();
-    cpu::wipe(acc.as_flattened_mut());
+    step(isa, &mut acc.0, &pow, last);
+    fold(isa, st, &pow, &acc.0, groups.len());
+}
+
+struct Chains([[__m512i; 3]; CHAINS]);
+impl Drop for Chains {
+    #[inline(always)]
+    fn drop(&mut self) {
+        cpu::wipe(self.0.as_flattened_mut());
+    }
 }
 
 /// ChaCha20-Poly1305's stitched-loop handle: absorbs 128-byte groups
@@ -280,7 +282,7 @@ pub(in crate::cipher) struct Stitch<'a> {
     isa: Avx512Ifma,
     st: &'a mut imp::State,
     pow: Pow,
-    acc: [[__m512i; 3]; CHAINS],
+    acc: Chains,
     groups: usize,
 }
 
@@ -291,7 +293,7 @@ impl<'a> Stitch<'a> {
             isa,
             pow: setup(isa, st),
             st,
-            acc: [[isa._mm512_setzero_si512(); 3]; CHAINS],
+            acc: Chains([[isa._mm512_setzero_si512(); 3]; CHAINS]),
             groups: 0,
         }
     }
@@ -304,15 +306,15 @@ impl<'a> Stitch<'a> {
         let c = g % CHAINS;
         if g < CHAINS {
             if g == 0 {
-                self.acc = start(isa, self.st, core::slice::from_ref(group));
+                self.acc.0 = start(isa, self.st, core::slice::from_ref(group));
             } else {
-                self.acc[c] = load8(isa, group);
+                self.acc.0[c] = load8(isa, group);
             }
         } else {
             let pow = &self.pow;
-            self.acc[c] = mul_add(
+            self.acc.0[c] = mul_add(
                 isa,
-                &self.acc[c],
+                &self.acc.0[c],
                 &pow.step,
                 &pow.step_s,
                 &load8(isa, group),
@@ -329,15 +331,7 @@ impl<'a> Stitch<'a> {
     #[inline(always)]
     pub(in crate::cipher) fn finish(&mut self) {
         if self.groups != 0 {
-            fold(self.isa, self.st, &self.pow, &self.acc, self.groups);
+            fold(self.isa, self.st, &self.pow, &self.acc.0, self.groups);
         }
-    }
-}
-
-impl Drop for Stitch<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.pow.wipe();
-        cpu::wipe(self.acc.as_flattened_mut());
     }
 }

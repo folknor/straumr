@@ -149,14 +149,14 @@ mod avx512 {
 
     #[inline(always)]
     fn permute(isa: Avx512f, state: &mut [u64; super::MAX_STATE]) {
-        let mut v = [isa._mm512_setzero_si512(); 25];
+        let mut v = cpu::Wiped([isa._mm512_setzero_si512(); 25]);
         for (vi, words) in v.iter_mut().zip(state.as_chunks::<8>().0) {
             *vi = cpu::from_array(words);
         }
         for &rc in &RC {
             round(isa, &mut v, isa._mm512_set1_epi64(rc as i64));
         }
-        for (vi, words) in v.into_iter().zip(state.as_chunks_mut::<8>().0) {
+        for (vi, words) in v.iter().copied().zip(state.as_chunks_mut::<8>().0) {
             cpu::to_array(words, vi);
         }
     }
@@ -276,14 +276,14 @@ mod avx2 {
 
     #[inline(always)]
     fn permute(isa: Avx2, state: &mut [u64; 100]) {
-        let mut v = [isa._mm256_setzero_si256(); 25];
+        let mut v = cpu::Wiped([isa._mm256_setzero_si256(); 25]);
         for (vi, words) in v.iter_mut().zip(state.as_chunks::<4>().0) {
             *vi = cpu::from_array(words);
         }
         for &rc in &RC {
             round(isa, &mut v, isa._mm256_set1_epi64x(rc as i64));
         }
-        for (vi, words) in v.into_iter().zip(state.as_chunks_mut::<4>().0) {
+        for (vi, words) in v.iter().copied().zip(state.as_chunks_mut::<4>().0) {
             cpu::to_array(words, vi);
         }
     }
@@ -379,7 +379,8 @@ mod tests {
                         interleaved[L * i + l] = *w;
                     }
                 }
-                kernel.permute(&mut interleaved);
+                let wiped = crate::cpu::count_wiped(|| kernel.permute(&mut interleaved));
+                assert_eq!(wiped, 25);
                 for (l, st) in scalar.iter_mut().enumerate() {
                     keccak_p(st);
                     for (i, w) in st.iter().enumerate() {

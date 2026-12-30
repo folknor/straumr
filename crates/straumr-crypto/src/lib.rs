@@ -63,7 +63,43 @@ pub use zeroize::{SecretBytes, SecretPem, SharedSecret, Zeroize, ZeroizeOnDrop, 
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-#[cfg(test)]
+// Every marked aggregate checks the actual fields it delegates wiping to.
+// The checks are type-checked but never executed. A manual destructor can
+// instead be declared together with the marker.
+macro_rules! secret_type {
+    ($ty:ident, $($field:tt),+ $(,)?) => {
+        $crate::secret_type!($ty => |value, wipes| {$(wipes(&value.$field);)+});
+    };
+    ($ty:ident => |$value:ident, $wipes:ident| $check:block) => {
+        $crate::secret_type!(redacted $ty => |$value, $wipes| $check);
+        const _: () = <$ty as $crate::secret_debug::Check<_>>::OK;
+    };
+    (redacted $ty:ident => |$value:ident, $wipes:ident| $check:block) => {
+        impl $crate::ZeroizeOnDrop for $ty {}
+        const _: fn(&$ty) = |$value| {
+            fn $wipes<T: $crate::ZeroizeOnDrop>(_: &T) {}
+            $check
+        };
+    };
+    ($ty:ident<$d:ident>, $($field:tt),+ $(,)?) => {
+        impl<$d: $crate::hash::Digest> $crate::ZeroizeOnDrop for $ty<$d> {}
+        const _: () = {
+            fn check<$d: $crate::hash::Digest>(value: &$ty<$d>) {
+                fn wipes<T: $crate::ZeroizeOnDrop>(_: &T) {}
+                $(wipes(&value.$field);)+
+            }
+            let _ = check::<$crate::hash::Sha256>;
+        };
+        const _: () = <$ty<$crate::hash::Sha256> as $crate::secret_debug::Check<_>>::OK;
+    };
+    (drop $ty:ident, |$this:ident| $body:block) => {
+        impl Drop for $ty { fn drop(&mut $this) $body }
+        impl $crate::ZeroizeOnDrop for $ty {}
+        const _: () = <$ty as $crate::secret_debug::Check<_>>::OK;
+    };
+}
+pub(crate) use secret_type;
+
 mod secret_debug {
     // A Debug implementation would give the compiler two possible markers.
     pub(crate) trait Check<Marker> {

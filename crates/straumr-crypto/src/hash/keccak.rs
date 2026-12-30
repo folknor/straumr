@@ -165,6 +165,8 @@ pub(super) fn pad_block<P: Parameters<R>, const R: usize>(block: &mut [u8; R], u
     block[R - 1] ^= 0x80;
 }
 
+impl<P: Parameters<R>, const R: usize> crate::ZeroizeOnDrop for Keccak<P, R> {}
+impl<const R: usize> crate::ZeroizeOnDrop for KeccakReader<R> {}
 impl<P: Parameters<R>, const R: usize> Keccak<P, R> {
     pub(super) fn new() -> Self {
         Self::from_state(crate::Zeroizing::new([0; 25]))

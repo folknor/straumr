@@ -89,7 +89,7 @@ pub(crate) fn to_array<V: Vector, T: Word, const N: usize>(words: &mut [T; N], v
 /// are unrolled the checks fold away.
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
-pub(crate) struct WordBuffer<V, const N: usize>([V; N]);
+pub(crate) struct WordBuffer<V: Vector, const N: usize>([V; N]);
 
 #[cfg(target_arch = "x86_64")]
 impl<V: Vector, const N: usize> WordBuffer<V, N> {
@@ -113,34 +113,68 @@ impl<V: Vector, const N: usize> WordBuffer<V, N> {
         // any bytes are a `Word`.
         unsafe { self.0.as_ptr().cast::<T>().add(i).read() }
     }
+}
 
-    /// Wipes the buffer.
+#[cfg(target_arch = "x86_64")]
+impl<V: Vector, const N: usize> Drop for WordBuffer<V, N> {
     #[inline(always)]
-    pub(crate) fn wipe(&mut self) {
+    fn drop(&mut self) {
         wipe(&mut self.0);
     }
 }
 
-/// Wipe key schedules, power tables and persistent accumulators, plus
-/// reusable block buffers that can retain keystream. Round temporaries and
-/// register-local groups are outside this contract. Neither registers nor
-/// compiler-generated copies can be reliably scrubbed.
-///
-/// Best-effort wipe of vectors: volatile stores and a compiler fence, the
-/// contract of [`crate::zeroize::Zeroize`], which cannot take a vendor vector
-/// type. It reaches the memory the vectors live in and not the slots the
-/// register allocator spills to. It executes no optional instruction, so a
-/// `Drop` can call it.
+/// Kernel-owned storage for schedules, powers, accumulators and keystream.
+/// The guard covers early exits as well as the normal return. Registers
+/// and spill slots chosen by the compiler remain outside this guarantee.
+pub(crate) struct Wiped<V: Vector, const N: usize>(pub(crate) [V; N]);
+
+impl<V: Vector, const N: usize> core::ops::Deref for Wiped<V, N> {
+    type Target = [V; N];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<V: Vector, const N: usize> core::ops::DerefMut for Wiped<V, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<V: Vector, const N: usize> Drop for Wiped<V, N> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Use the family range wipe even for vendor vectors. This needs no
+/// optional instructions, including when called outside a kernel.
 #[inline(always)]
 pub(crate) fn wipe<V: Vector>(vectors: &mut [V]) {
     #[cfg(test)]
     WIPED.set(WIPED.get().wrapping_add(vectors.len()));
-    for v in vectors {
-        // SAFETY: `v` is a live exclusive reference, and all-zero bytes are
-        // a value of every `Vector`.
-        unsafe { core::ptr::write_volatile(v, core::mem::zeroed()) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: Vector promises initialized bytes without padding and permits
+    // every bit pattern. The exclusive borrow covers exactly this byte range.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(vectors.as_mut_ptr().cast::<u8>(), size_of_val(vectors))
+    };
+    straumr_base::wipe::slice(bytes);
+}
+
+#[cfg(all(test, not(target_arch = "aarch64")))]
+#[test]
+fn vector_guards_cover_unwinding() {
+    let count = count_wiped(|| {
+        let result = std::panic::catch_unwind(|| {
+            let _guard = Wiped([[42u8; 16]; 3]);
+            panic!("leave the kernel");
+        });
+        assert!(result.is_err());
+    });
+    assert_eq!(count, 3);
 }
 
 #[cfg(test)]

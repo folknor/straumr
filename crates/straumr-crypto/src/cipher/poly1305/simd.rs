@@ -148,7 +148,7 @@ fn times5(isa: Avx2, v: __m256i) -> __m256i {
 /// Loops and not `array::from_fn`: a closure is not compiled with the
 /// kernel's features, and LLVM can leave its intrinsics out of line.
 #[inline(always)]
-fn multiplier(isa: Avx2, r: [&[u32; 5]; 4]) -> ([__m256i; 5], [__m256i; 4]) {
+fn multiplier(isa: Avx2, r: [&[u32; 5]; 4]) -> (cpu::Wiped<__m256i, 5>, cpu::Wiped<__m256i, 4>) {
     let mut limbs = [isa._mm256_setzero_si256(); 5];
     for (j, limb) in limbs.iter_mut().enumerate() {
         *limb = isa._mm256_setr_epi64x(
@@ -162,7 +162,7 @@ fn multiplier(isa: Avx2, r: [&[u32; 5]; 4]) -> ([__m256i; 5], [__m256i; 4]) {
     for (w, limb) in wrapped.iter_mut().zip(&limbs[1..]) {
         *w = times5(isa, *limb);
     }
-    (limbs, wrapped)
+    (cpu::Wiped(limbs), cpu::Wiped(wrapped))
 }
 
 #[inline(always)]
@@ -185,13 +185,13 @@ fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
     let mut r8 = mul_mod(&r4, &r4);
 
     // r⁸ broadcast to every lane, for the striped Horner loop.
-    let (mut rr, mut ss) = multiplier(isa, [&r8, &r8, &r8, &r8]);
+    let (rr, ss) = multiplier(isa, [&r8, &r8, &r8, &r8]);
 
     // Two independent accumulators, blocks 0..4 and 4..8 of each
     // 128-byte stripe; h_in joins lane 0 of the first (the stream of
     // the oldest block, whose exponent is the highest).
-    let mut ha = load4(isa, &first.as_chunks::<64>().0[0]);
-    let mut hb = load4(isa, &first.as_chunks::<64>().0[1]);
+    let mut ha = cpu::Wiped(load4(isa, &first.as_chunks::<64>().0[0]));
+    let mut hb = cpu::Wiped(load4(isa, &first.as_chunks::<64>().0[1]));
     let mut h_in = st.h26();
     for (a, &hin) in ha.iter_mut().zip(h_in.iter()) {
         *a = isa._mm256_add_epi64(*a, isa._mm256_setr_epi64x(hin as i64, 0, 0, 0));
@@ -201,8 +201,8 @@ fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
     // chains have no data dependency until the fold.
     for group in rest {
         let (halves, _) = group.as_chunks::<64>();
-        ha = mul_carry(isa, &ha, &rr, &ss);
-        hb = mul_carry(isa, &hb, &rr, &ss);
+        *ha = mul_carry(isa, &ha, &rr, &ss);
+        *hb = mul_carry(isa, &hb, &rr, &ss);
         let ma = load4(isa, &halves[0]);
         let mb = load4(isa, &halves[1]);
         for (i, a) in ha.iter_mut().enumerate() {
@@ -213,10 +213,10 @@ fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
 
     // Fold: lane k of the first accumulator still owes a factor
     // r⁸⁻ᵏ, lane k of the second r⁴⁻ᵏ; then sum all eight lanes.
-    let (mut rpa, mut spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
-    let (mut rpb, mut spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
-    ha = mul_carry(isa, &ha, &rpa, &spa);
-    hb = mul_carry(isa, &hb, &rpb, &spb);
+    let (rpa, spa) = multiplier(isa, [&r8, &r7, &r6, &r5]);
+    let (rpb, spb) = multiplier(isa, [&r4, &r3, &r2, &r1]);
+    *ha = mul_carry(isa, &ha, &rpa, &spa);
+    *hb = mul_carry(isa, &hb, &rpb, &spb);
 
     let mut sum = [0u64; 5];
     for i in 0..5 {
@@ -232,8 +232,6 @@ fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
 
     // Carry back into lazy 26-bit limbs, then into the scalar state.
     st.set_h26(super::limbs26::carry(sum));
-    cpu::wipe(&mut ha);
-    cpu::wipe(&mut hb);
     sum.zeroize();
     h_in.zeroize();
 
@@ -242,11 +240,5 @@ fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
         &mut r1, &mut r2, &mut r3, &mut r4, &mut r5, &mut r6, &mut r7, &mut r8,
     ] {
         p.zeroize();
-    }
-    for limbs in [&mut rr, &mut rpa, &mut rpb] {
-        cpu::wipe(limbs);
-    }
-    for wrapped in [&mut ss, &mut spa, &mut spb] {
-        cpu::wipe(wrapped);
     }
 }

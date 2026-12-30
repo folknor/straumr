@@ -26,6 +26,7 @@ impl core::error::Error for Error where Self: Send + Sync + 'static {}
 
 /// An HKDF pseudorandom key for digest `D`.
 pub struct Prk<D: Digest>(Zeroizing<D::Output>);
+crate::secret_type!(Prk<D>, 0);
 
 impl<D: Digest> Prk<D> {
     /// Expand to a fixed output whose length is checked at compile time.

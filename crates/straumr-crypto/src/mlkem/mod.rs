@@ -91,6 +91,7 @@ pub struct SeedMaterial<'a> {
 }
 /// Wiped on drop, including when a reserved exchange is abandoned.
 pub struct KeySeeds(SecretArray<[u8; 32], 2>);
+crate::secret_type!(KeySeeds, 0);
 impl KeySeeds {
     pub fn import(SeedMaterial { d, z }: SeedMaterial<'_>) -> Self {
         let mut pair = Self(SecretArray::new());
@@ -132,8 +133,7 @@ macro_rules! keys {
         /// An ML-KEM decapsulation key, erased on drop.
         pub struct $dk(SecretArray<u8, { $set::DECAPS_KEY_BYTES }>);
 
-        #[cfg(test)]
-        const _: () = <$dk as crate::secret_debug::Check<_>>::OK;
+        crate::secret_type!($dk, 0);
 
         /// An ML-KEM encapsulation key with a cached SHA3-256 digest.
         #[derive(Clone, Copy)]

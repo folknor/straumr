@@ -228,8 +228,15 @@ impl PublicKey {
 #[derive(Clone)]
 pub struct PrivateKey(Arc<Prepared>);
 
-#[cfg(test)]
-const _: () = <PrivateKey as crate::secret_debug::Check<_>>::OK;
+// The last owner drops the prepared secret. The matrix is public.
+crate::secret_type!(PrivateKey => |key, wipes| {
+    let Prepared { public:_, matrix:_,seed,expanded,s1,s2,t0 } = &*key.0;
+    if let Some(value) = seed {wipes(value);}
+    wipes(expanded);
+    wipes(s1);
+    wipes(s2);
+    wipes(t0);
+});
 
 struct Prepared {
     public: PublicKey,

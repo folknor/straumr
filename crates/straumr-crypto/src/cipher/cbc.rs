@@ -9,7 +9,7 @@ mod pkcs7;
 pub(crate) use pkcs7::pkcs7_unpad;
 
 use super::{InvalidLength, aes::AesKey};
-use crate::zeroize::{Zeroize, ZeroizeOnDrop};
+use crate::zeroize::Zeroize;
 
 /// AES-CBC with a running chaining value.
 #[derive(Clone)]
@@ -84,16 +84,12 @@ impl Cbc {
     }
 }
 
-impl Drop for Cbc {
-    fn drop(&mut self) {
+crate::secret_type!(drop Cbc, |self| {
         // Best-effort wipe of the residual chaining block, through
         // `Zeroize` (whose stores LLVM cannot elide as dead). The key itself lives in `cipher`,
         // whose own `Drop` wipes it.
         self.chain.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for Cbc {}
+});
 
 #[cfg(test)]
 mod tests {

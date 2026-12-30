@@ -171,7 +171,9 @@ use sealed::Array;
 ///
 /// Sealed to hashers that wipe their state on drop.
 pub trait Digest:
-    Clone + sealed::Implementation<<Self as Digest>::Output, <Self as Digest>::Block>
+    crate::ZeroizeOnDrop
+    + Clone
+    + sealed::Implementation<<Self as Digest>::Output, <Self as Digest>::Block>
 {
     /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
     /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
@@ -230,9 +232,9 @@ pub trait Digest:
 /// Feed data with [`update`](ExtendableOutput::update), then call
 /// [`finalize_xof`](ExtendableOutput::finalize_xof) to obtain a
 /// [`XofReader`] from which any number of output bytes can be squeezed.
-pub trait ExtendableOutput: Clone {
+pub trait ExtendableOutput: crate::ZeroizeOnDrop + Clone {
     /// The reader that squeezes output bytes after finalization.
-    type Reader: XofReader;
+    type Reader: XofReader + crate::ZeroizeOnDrop;
 
     /// Internal block length (rate), in bytes - the unit HMAC-style
     /// constructions key on.
@@ -274,13 +276,17 @@ mod drop_tests {
     use super::*;
 
     #[test]
-    fn unfinished_hashes_and_keyed_states_have_drop_glue() {
+    fn unfinished_hashes_and_keyed_states_wipe_on_drop() {
+        fn wipes<T: crate::ZeroizeOnDrop>() {
+            assert!(core::mem::needs_drop::<T>());
+        }
         fn check<D: Digest>() {
             assert_eq!(D::zeroed_output().as_ref(), &alloc::vec![0; D::OUTPUT_LEN]);
             assert_eq!(D::zeroed_block().as_ref(), &alloc::vec![0; D::BLOCK_LEN]);
-            assert!(core::mem::needs_drop::<PreparedHmac<D>>());
-            assert!(core::mem::needs_drop::<D>());
-            assert!(core::mem::needs_drop::<Hmac<D>>());
+            wipes::<PreparedHmac<D>>();
+            wipes::<D>();
+            wipes::<HmacKey<D>>();
+            wipes::<Hmac<D>>();
         }
 
         check::<Sha1>();
@@ -294,8 +300,8 @@ mod drop_tests {
         }
         check::<Sha3_256>();
         check::<Sha3_512>();
-        assert!(core::mem::needs_drop::<Shake128>());
-        assert!(core::mem::needs_drop::<Shake256>());
-        assert!(core::mem::needs_drop::<keccak::KeccakReader<168>>());
+        wipes::<Shake128>();
+        wipes::<Shake256>();
+        wipes::<keccak::KeccakReader<168>>();
     }
 }

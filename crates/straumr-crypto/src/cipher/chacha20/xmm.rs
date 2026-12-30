@@ -167,12 +167,12 @@ fn body<'a>(
     let mut ctr = counter;
     // Outside the loop so that one wipe at the end covers them; every
     // pass overwrites them fully.
-    let mut init = [isa._mm_setzero_si128(); 16];
-    let mut v = init;
+    let mut init = cpu::Wiped([isa._mm_setzero_si128(); 16]);
+    let mut v = cpu::Wiped(*init);
     let (passes, mut rest) = buf.as_chunks_mut::<256>();
     for pass in passes {
-        init = init4(isa, key, &n, ctr);
-        v = init;
+        *init = init4(isa, key, &n, ctr);
+        *v = *init;
         rounds(isa, &mut v);
         emit4::<true>(isa, &v, &init, pass);
         ctr = ctr.advance(4);
@@ -182,22 +182,19 @@ fn body<'a>(
     // `buf` are computed and discarded, so a counter wrap they could
     // incur is harmless.
     if MIN_LEN.admits(rest.len()) {
-        init = init4(isa, key, &n, ctr);
-        v = init;
+        *init = init4(isa, key, &n, ctr);
+        *v = *init;
         rounds(isa, &mut v);
-        let mut ks = [0u8; 256];
+        let mut ks = crate::Zeroizing::new([0u8; 256]);
         emit4::<false>(isa, &v, &init, &mut ks);
         for (dst, k) in rest.iter_mut().zip(ks.iter()) {
             *dst ^= *k;
         }
-        crate::zeroize::Zeroize::zeroize(&mut ks);
         ctr = ctr.advance(rest.len().div_ceil(64) as u32);
         rest = &mut [];
     }
     // `init[4..12]` is the key broadcast across lanes and `v` the
     // pre-feed-forward state (key-equivalent).
-    cpu::wipe(&mut v);
-    cpu::wipe(&mut init);
     super::Progress {
         prefix: (),
         tail: rest,
