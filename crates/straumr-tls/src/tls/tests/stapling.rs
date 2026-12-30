@@ -19,7 +19,7 @@ const V13: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
 /// Of a sound signature that somebody else made.
 const WRONG_KEY: crate::x509::Error =
-    crate::x509::Error::Ec(straumr_crypto::ec::Error::Verification);
+    crate::x509::Error::Ec(straumr_crypto::ec::VerificationFailed);
 
 /// A certificate, its key and its name.
 struct Ca {
@@ -626,7 +626,10 @@ fn a_signature_that_does_not_verify_says_why() {
         let cause = direct.unwrap_err();
         assert_eq!(cause == WRONG_KEY, !malformed);
         assert_eq!(
-            matches!(cause, X509::Ec(straumr_crypto::ec::Error::Der(_))),
+            matches!(
+                cause,
+                X509::EcSignature(straumr_crypto::ec::SignatureError::Der(_))
+            ),
             malformed
         );
 

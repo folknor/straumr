@@ -1,6 +1,62 @@
 //! Parameterized RSA-PSS signatures.
 use super::emsa;
-use super::{Error, PssHasher, RsaPrivateKey, RsaPublicKey};
+use crate::hash::HashId;
+/// The exact salt length in a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactSalt;
+/// A key's minimum salt length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinimumSalt;
+/// Supported RSASSA-PSS parameters. RFC 4055 fixes the trailer to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PssParams<S = ExactSalt> {
+    hash: HashId,
+    mgf1_hash: HashId,
+    salt_len: u32,
+    role: core::marker::PhantomData<S>,
+}
+impl PssParams {
+    /// A signature with these exact parameters.
+    pub const fn new(hash: HashId, mgf1_hash: HashId, salt_len: u32) -> Self {
+        Self {
+            hash,
+            mgf1_hash,
+            salt_len,
+            role: core::marker::PhantomData,
+        }
+    }
+    /// Require these hashes and at least this salt length on a key.
+    pub const fn minimum(self) -> PssParams<MinimumSalt> {
+        PssParams {
+            hash: self.hash,
+            mgf1_hash: self.mgf1_hash,
+            salt_len: self.salt_len,
+            role: core::marker::PhantomData,
+        }
+    }
+    /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
+    /// a salt as long as the digest output.
+    pub fn for_hash(hash: HashId) -> Self {
+        crate::with_digest!(hash,D=>crate::rsa::DigestPss::<D>::parameters())
+    }
+}
+impl<S> PssParams<S> {
+    /// Message digest.
+    pub const fn hash(&self) -> HashId {
+        self.hash
+    }
+    /// MGF1 digest.
+    pub const fn mgf1_hash(&self) -> HashId {
+        self.mgf1_hash
+    }
+    /// Salt length in octets, exact for a signature and a lower bound for a key.
+    pub const fn salt_len(&self) -> usize {
+        const { assert!(usize::BITS >= u32::BITS) };
+        self.salt_len as usize
+    }
+}
+
+use super::{PssHasher, RsaPrivateKey, RsaPublicKey};
 use crate::rng::CryptoRng;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -28,8 +84,8 @@ impl<D: crate::hash::IdentifiedDigest> DigestPss<D> {
     pub const SPEC: PssSpec<super::Mgf1Scheme<D>> = PssSpec::new(PssSalt::Digest);
 
     /// The parameters to advertise or check for this operation.
-    pub fn parameters() -> crate::keys::PssParams {
-        crate::keys::PssParams::new(
+    pub fn parameters() -> PssParams {
+        PssParams::new(
             D::ID,
             D::ID,
             u32::try_from(Self::SPEC.salt_len()).expect("digest length fits in u32"),
@@ -42,7 +98,7 @@ impl<D: crate::hash::IdentifiedDigest> DigestPss<D> {
         msg: &[u8],
         salt: &D::Output,
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, crate::rsa::SignError> {
         PssSpec::<super::Mgf1Scheme<D>>::sign_with_salt(key, msg, salt.as_ref(), rng)
     }
 }
@@ -65,7 +121,7 @@ impl<S: PssHasher> PssSpec<S> {
     }
 
     /// Whether the modulus is long enough for a signature with this hash and salt.
-    /// Signing with a shorter one is [`Error::PssCapacity`]. Whether that length
+    /// Signing with a shorter one is [`crate::rsa::SignError::PssCapacity`]. Whether that length
     /// is safe is another question.
     pub fn fits(&self, key: &RsaPublicKey) -> bool {
         emsa::PssLayout::new::<S>(em_bits(key), emsa::SaltMode::Exact(self.salt_len())).is_some()
@@ -86,9 +142,10 @@ impl<S: PssHasher> PssSpec<S> {
         key: &RsaPrivateKey,
         msg: &[u8],
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, crate::rsa::SignError> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), self.salt_len(), |salt| {
-            rng.try_fill_bytes(salt).map_err(Error::Entropy)
+            rng.try_fill_bytes(salt)
+                .map_err(crate::rsa::SignError::Entropy)
         })?;
         key.sign_encoded(em, rng)
     }
@@ -101,17 +158,17 @@ impl<S: PssHasher> PssSpec<S> {
     /// unpredictable, so do not give it what the salt was derived from.
     ///
     /// # Errors
-    /// * [`Error::PssCapacity`] if the modulus has no room for a salt of this length.
+    /// * [`crate::rsa::SignError::PssCapacity`] if the modulus has no room for a salt of this length.
     ///   Nothing is drawn then.
-    /// * [`Error::Entropy`] if `rng` fails, or no usable value to blind with was found.
-    /// * [`Error::SelfCheck`] if the result fails its check with the public key, and so
+    /// * [`crate::rsa::SignError::Entropy`] if `rng` fails, or no usable value to blind with was found.
+    /// * [`crate::rsa::SignError::SelfCheck`] if the result fails its check with the public key, and so
     ///   does that of a second computation.
     pub fn sign_with_salt(
         key: &RsaPrivateKey,
         msg: &[u8],
         salt: &[u8],
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, crate::rsa::SignError> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), salt.len(), |place| {
             place.copy_from_slice(salt);
             Ok(())
@@ -120,7 +177,12 @@ impl<S: PssHasher> PssSpec<S> {
     }
 
     /// Verify the message with the configured hash, mask and salt policy.
-    pub fn verify(&self, key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    pub fn verify(
+        &self,
+        key: &RsaPublicKey,
+        msg: &[u8],
+        sig: &[u8],
+    ) -> Result<(), crate::rsa::VerifyError> {
         Self::check(key, msg, sig, emsa::SaltMode::Exact(self.salt_len()))
     }
 
@@ -130,7 +192,11 @@ impl<S: PssHasher> PssSpec<S> {
     /// use straumr_crypto::{hash::Sha256, rsa::*};
     /// let _ = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Any);
     /// ```
-    pub fn verify_any_salt(key: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    pub fn verify_any_salt(
+        key: &RsaPublicKey,
+        msg: &[u8],
+        sig: &[u8],
+    ) -> Result<(), crate::rsa::VerifyError> {
         Self::check(key, msg, sig, emsa::SaltMode::Recover)
     }
 
@@ -141,19 +207,22 @@ impl<S: PssHasher> PssSpec<S> {
         msg: &[u8],
         sig: &[u8],
         mode: emsa::SaltMode,
-    ) -> Result<(), Error> {
+    ) -> Result<(), crate::rsa::VerifyError> {
         let em_bits = em_bits(key);
         let m = key.recover(sig)?;
-        let layout = emsa::PssLayout::new::<S>(em_bits, mode).ok_or(Error::Verification)?;
+        let layout = emsa::PssLayout::new::<S>(em_bits, mode)
+            .ok_or(crate::rsa::VerifyError::Verification)?;
         let em_len = layout.width;
         // With modBits ≡ 1 mod 8 the encoded message is one octet shorter than the
         // modulus, and a value below the modulus can need that octet.
         if m.bit_len() > 8 * em_len {
-            return Err(Error::Verification);
+            return Err(crate::rsa::VerifyError::Verification);
         }
         emsa::pss_verify::<S>(
             msg,
-            &mut m.to_be_bytes(em_len).map_err(|_| Error::Verification)?,
+            &mut m
+                .to_be_bytes(em_len)
+                .map_err(|_| crate::rsa::VerifyError::Verification)?,
             layout,
         )
     }
@@ -168,7 +237,7 @@ fn em_bits(key: &RsaPublicKey) -> usize {
 #[cfg(test)]
 mod tests {
     use crate::hash::{Sha1, Sha256, Sha384, Shake128, Shake256};
-    use crate::rsa::{Error, Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
+    use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
     use crate::test_util::rsa_test_key_a;
 
     /// RFC 8702 round trip, for both SHAKEs: the
@@ -195,29 +264,29 @@ mod tests {
         PssSpec::<ShakeScheme<Shake128>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(20)).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         // SHAKE128-as-XOF is not SHA3-256 + MGF1-SHA3-256.
         assert_eq!(
             PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::new(PssSalt::Digest)
                 .verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<crate::hash::Sha3_256>>::verify_any_salt(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
 
         let sig = PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Digest)
@@ -232,12 +301,12 @@ mod tests {
         PssSpec::<ShakeScheme<Shake256>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<crate::hash::Sha3_512>>::new(PssSalt::Digest)
                 .verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
 
         for &slen in &[0usize, 20, 64] {
@@ -251,12 +320,12 @@ mod tests {
             assert_eq!(
                 PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Exact(slen + 1))
                     .verify(pk, b"m", &sig),
-                Err(Error::Verification)
+                Err(crate::rsa::VerifyError::Verification)
             );
             if slen != 32 {
                 assert_eq!(
                     PssSpec::<ShakeScheme<Shake128>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-                    Err(Error::Verification)
+                    Err(crate::rsa::VerifyError::Verification)
                 );
             }
         }
@@ -264,7 +333,7 @@ mod tests {
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(usize::MAX))
                 .sign(&key, b"m", &mut r),
-            Err(Error::PssCapacity {
+            Err(crate::rsa::SignError::PssCapacity {
                 available: 256,
                 digest: 64,
                 salt: usize::MAX
@@ -273,7 +342,7 @@ mod tests {
         assert_eq!(
             PssSpec::<ShakeScheme<Shake256>>::new(PssSalt::Exact(usize::MAX))
                 .verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
     }
 
@@ -336,32 +405,32 @@ mod tests {
         PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(pk, b"m", &sig).unwrap();
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         // The salt length still follows the message hash `D`, not `M`.
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(20)).verify(pk, b"m", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
     }
 
@@ -381,14 +450,14 @@ mod tests {
         // Wrong message fails.
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"other", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         // Tampered signature fails.
         let mut bad = sig.clone();
         bad[20] ^= 1;
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"pss message", &bad),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
     }
 
@@ -436,13 +505,13 @@ mod tests {
         impl CryptoRng for Source {}
 
         let key = rsa_test_key_a();
-        let failed = Err(Error::Entropy(RngError::Os(5)));
+        let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
         for (salt, fails_at, asked, expected) in [
             (
                 223,
                 0,
                 &[][..],
-                Err(Error::PssCapacity {
+                Err(crate::rsa::SignError::PssCapacity {
                     available: 256,
                     digest: 32,
                     salt: 223,
@@ -483,7 +552,7 @@ mod tests {
                 );
                 assert_eq!(
                     signed,
-                    Err(Error::PssCapacity {
+                    Err(crate::rsa::SignError::PssCapacity {
                         available: 256,
                         digest: 32,
                         salt: len
@@ -574,7 +643,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen + 1)).verify(pk, b"m", &sig),
-                Err(Error::Verification),
+                Err(crate::rsa::VerifyError::Verification),
                 "sLen={slen}: verify with wrong length must fail"
             );
         }
@@ -598,7 +667,7 @@ mod tests {
         for &slen in &[usize::MAX, usize::MAX - 1, usize::MAX / 2, 1 << 40, 300] {
             assert_eq!(
                 PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen)).sign(&key, b"m", &mut r),
-                Err(Error::PssCapacity {
+                Err(crate::rsa::SignError::PssCapacity {
                     available: 256,
                     digest: 32,
                     salt: slen
@@ -607,7 +676,7 @@ mod tests {
             );
             assert_eq!(
                 PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(slen)).verify(pk, b"m", &sig),
-                Err(Error::Verification),
+                Err(crate::rsa::VerifyError::Verification),
                 "verify with sLen={slen}"
             );
         }
@@ -626,7 +695,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(pk, b"m", &sig),
-            Err(Error::Verification),
+            Err(crate::rsa::VerifyError::Verification),
             "strict verify must reject sLen=16 (!= 32)"
         );
         PssSpec::<Mgf1Scheme<Sha256>>::verify_any_salt(pk, b"m", &sig).unwrap();

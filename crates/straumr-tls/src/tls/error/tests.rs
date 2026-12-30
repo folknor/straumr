@@ -29,8 +29,10 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
     let all = [
         Error::Internal(InternalFault::HandshakeState),
         Error::Exporter(ExporterFault::Ended),
-        Error::RsaSigning(rsa::Error::Verification),
-        Error::MlDsaSigning(mldsa::Error::UnexpectedAlgorithm),
+        Error::RsaSigning(rsa::SignError::Search(rsa::Search::Blinder)),
+        Error::MlDsaSigning(mldsa::SignError::Search(
+            straumr_crypto::mldsa::Search::Candidate,
+        )),
         Error::Limit(TlsLimit::RetryCookie),
         Error::Limit(TlsLimit::QuietBytes),
         Error::Limit(TlsLimit::UnreadPlaintext),
@@ -56,7 +58,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::InappropriateFallback,
         Error::NoApplicationProtocol,
         Error::FinishedInvalid,
-        Error::PeerSignatureInvalid(crate::x509::Error::Rsa(rsa::Error::Verification)),
+        Error::PeerSignatureInvalid(crate::x509::Error::Rsa(rsa::VerifyError::Verification)),
         Error::CertificateRequired,
         Error::NoVerificationTime,
         Error::MissingServerName,
@@ -149,7 +151,7 @@ fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
         Error::BadRecordMac,
         Error::FinishedInvalid,
         Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
-            straumr_crypto::rsa::Error::Verification,
+            straumr_crypto::rsa::VerifyError::Verification,
         )),
     ] {
         assert_eq!(error.peer_alert(), None);
@@ -297,7 +299,9 @@ fn local_failures_keep_their_alerts() {
             80,
         ),
         (
-            Error::MlDsaSigning(straumr_crypto::mldsa::Error::UnexpectedAlgorithm),
+            Error::MlDsaSigning(straumr_crypto::mldsa::SignError::Search(
+                straumr_crypto::mldsa::Search::Candidate,
+            )),
             80,
         ),
         (
@@ -311,7 +315,7 @@ fn local_failures_keep_their_alerts() {
         (Error::Exporter(E::OutputLength), 80),
         (Error::Exporter(E::LabelLength), 80),
         (
-            Error::RsaSigning(straumr_crypto::rsa::Error::PssCapacity {
+            Error::RsaSigning(straumr_crypto::rsa::SignError::PssCapacity {
                 available: 64,
                 digest: 32,
                 salt: 32,
@@ -441,7 +445,7 @@ fn shared_failure_alerts() {
         (Error::FinishedInvalid, 51),
         (
             Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
-                straumr_crypto::rsa::Error::Verification,
+                straumr_crypto::rsa::VerifyError::Verification,
             )),
             51,
         ),

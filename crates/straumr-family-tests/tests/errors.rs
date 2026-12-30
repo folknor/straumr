@@ -273,8 +273,7 @@ fn process_and_identity_errors_read_well() {
 /// The server says which part of an identity is at fault, and the reader of the key why.
 #[test]
 fn an_unusable_private_key_keeps_its_cause() {
-    use straumr_crypto::ec::X25519Error;
-    use straumr_crypto::{algorithm_oid, der, ec, keys::PrivateKeyError as KeyError, mldsa};
+    use straumr_crypto::{algorithm_oid, der, keys::PrivateKeyError as KeyError};
     use straumr_server::tls::{IdentityError, IdentityField};
     let encrypted = straumr_test_support::pem::P256_ENCRYPTED;
     let damaged = der::pem_encode(
@@ -310,9 +309,9 @@ fn an_unusable_private_key_keeps_its_cause() {
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),
         (&damaged, KeyError::Der(der::Error::Truncated)),
-        (&mldsa, KeyError::MlDsa(mldsa::Error::Der(trailing))),
-        (&x25519, KeyError::X25519(X25519Error::Der(trailing))),
-        (&ec, KeyError::Ec(ec::Error::Der(der::Error::Truncated))),
+        (&mldsa, KeyError::Der(trailing)),
+        (&x25519, KeyError::Der(trailing)),
+        (&ec, KeyError::Der(der::Error::Truncated)),
     ] {
         let error = Identity::from_pem("", pem).err().unwrap();
         let error = IdentityError::of(&error).unwrap();
@@ -325,18 +324,6 @@ fn an_unusable_private_key_keeps_its_cause() {
         match (expected, &below[..]) {
             (KeyError::PasswordRequired, []) => {}
             (KeyError::Der(cause), [root]) => assert_eq!(root.downcast_ref(), Some(&cause)),
-            (KeyError::MlDsa(cause), [key, root]) => {
-                assert_eq!(key.downcast_ref(), Some(&cause));
-                assert_eq!(root.downcast_ref(), Some(&trailing));
-            }
-            (KeyError::X25519(cause), [key, root]) => {
-                assert_eq!(key.downcast_ref(), Some(&cause));
-                assert_eq!(root.downcast_ref(), Some(&trailing));
-            }
-            (KeyError::Ec(cause), [key, root]) => {
-                assert_eq!(key.downcast_ref(), Some(&cause));
-                assert_eq!(root.downcast_ref(), Some(&der::Error::Truncated));
-            }
             _ => panic!("{expected:?}: {below:?}"),
         }
     }

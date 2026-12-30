@@ -2,7 +2,6 @@
 //! single backend, including the scalar field, for the entire operation.
 
 use super::{
-    Error,
     curves::P256Params,
     p256::P256,
     values::{Affine, MAX_BYTES, Product, Scalar, Signature, octets},
@@ -175,7 +174,7 @@ pub(super) fn verify<const L: usize, C: CurveArith<L>>(
     key: &Affine<C::Params, L>,
     hash: &[u8],
     signature: &Signature<C::Params, L>,
-) -> Result<(), Error> {
+) -> Result<(), super::VerificationFailed> {
     let r = signature.r();
     let w = c.inverse(signature.s());
     let weights = Verification {
@@ -185,7 +184,7 @@ pub(super) fn verify<const L: usize, C: CurveArith<L>>(
     if c.double_mul_x_eq_vartime(&weights, key, r) {
         Ok(())
     } else {
-        Err(Error::Verification)
+        Err(super::VerificationFailed)
     }
 }
 

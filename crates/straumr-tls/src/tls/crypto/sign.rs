@@ -73,8 +73,8 @@ fn ecdsa_hash(version: ProtocolVersion, scheme: SignatureScheme, curve: CurveId)
     }
 }
 
-fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
-    use straumr_crypto::rsa::Error as Rsa;
+fn rsa_signing_error(error: straumr_crypto::rsa::SignError) -> Error {
+    use straumr_crypto::rsa::SignError as Rsa;
     match error {
         Rsa::Entropy(cause) => Error::Entropy(cause),
         Rsa::SelfCheck => Error::OwnSignatureInvalid,
@@ -351,7 +351,7 @@ impl SigningKey {
                 .try_sign(rng.ok_or(InternalFault::SigningMode)?, content)
                 .map(straumr_crypto::mldsa::Signature::into_bytes)
                 .map_err(|cause| match cause {
-                    straumr_crypto::mldsa::Error::Entropy(e) => Error::Entropy(e),
+                    straumr_crypto::mldsa::SignError::Entropy(e) => Error::Entropy(e),
                     other => Error::MlDsaSigning(other),
                 }),
             Self::External { .. } => Err(Error::UnsupportedKeyType),

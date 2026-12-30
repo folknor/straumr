@@ -29,7 +29,7 @@ use crate::zeroize::SecretBytes;
 /// It says nothing of the version, of attributes or of tags, since [`parse`](Self::parse)
 /// alone decides over them. A reader looks at the algorithm, then at its parameters and then
 /// at the keys.
-pub(crate) struct PrivateKeyInfo<'a> {
+pub(super) struct PrivateKeyInfo<'a> {
     algorithm: AlgorithmIdentifier<'a>,
     private_key: &'a [u8],
     public_key: Option<&'a [u8]>,
@@ -41,17 +41,33 @@ std::thread_local! {
 }
 
 impl<'a> PrivateKeyInfo<'a> {
-    pub(crate) const fn algorithm(&self) -> AlgorithmIdentifier<'a> {
+    pub(super) const fn algorithm(&self) -> AlgorithmIdentifier<'a> {
         self.algorithm
     }
-    pub(crate) const fn public_key(&self) -> Option<&'a [u8]> {
+    // No algorithm importer receives the optional public field. Bind it
+    // after decoding, including for keys opened under PBES2.
+    pub(super) fn bind(
+        &self,
+        key: super::AnyPrivateKey,
+        origin: super::KeyOrigin,
+    ) -> Result<super::LoadedPrivateKey, super::PrivateKeyError> {
+        if self
+            .public_key
+            .is_some_and(|bits| !key.public_key().matches_bits(bits))
+        {
+            return Err(super::PrivateKeyError::PublicKeyMismatch);
+        }
+        Ok(super::LoadedPrivateKey { key, origin })
+    }
+    #[cfg(test)]
+    pub(super) const fn public_key(&self) -> Option<&'a [u8]> {
         self.public_key
     }
-    pub(crate) const fn private_key(&self) -> &'a [u8] {
+    pub(super) const fn private_key(&self) -> &'a [u8] {
         self.private_key
     }
 
-    pub(crate) fn parse(der: &'a [u8]) -> Result<Self, Error> {
+    pub(super) fn parse(der: &'a [u8]) -> Result<Self, Error> {
         #[cfg(test)]
         PARSES.set(PARSES.get() + 1);
         let mut seq = Reader::only_sequence(der)?;
@@ -127,7 +143,7 @@ macro_rules! pkcs8_writers {
                 password: &[u8],
                 params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut impl $crate::rng::CryptoRng,
-            ) -> Result<alloc::vec::Vec<u8>, $crate::keys::pbes2::Error> {
+            ) -> Result<alloc::vec::Vec<u8>, $crate::keys::pbes2::EncryptError> {
                 $crate::keys::pbes2::encrypt(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
                     $crate::keys::pbes2::Password(password),
@@ -143,7 +159,7 @@ macro_rules! pkcs8_writers {
                 password: &[u8],
                 params: &$crate::keys::pbes2::Pbes2Params,
                 rng: &mut impl $crate::rng::CryptoRng,
-            ) -> Result<alloc::string::String, $crate::keys::pbes2::Error> {
+            ) -> Result<alloc::string::String, $crate::keys::pbes2::EncryptError> {
                 $crate::keys::pbes2::encrypt_pem(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
                     $crate::keys::pbes2::Password(password),

@@ -47,24 +47,17 @@ pub enum Error {
     MissingCurve,
     /// Inner and outer curve identifiers disagree.
     ConflictingCurves,
-    /// The two keys of an agreement are on different curves.
-    CurveMismatch,
-    /// A signature failed verification.
-    Verification,
-    /// A signature or key has invalid DER, or a key has invalid PEM or PKCS#8 (see
-    /// [`keys::pkcs8`](crate::keys::pkcs8)).
+    /// A SEC 1 point has the wrong length.
+    PointLength,
+    /// Unknown SEC 1 point tag.
+    PointTag,
+    /// Invalid key DER.
     Der(crate::der::Error),
-    /// The structure of a key is valid DER and breaks another rule, or a point has the wrong
-    /// length or an unknown form.
+    /// Malformed curve parameters.
     Malformed,
     /// The parameters of a key are of a curve that this crate does not have, or do not say
     /// which one it is.
     UnsupportedCurve,
-    /// The algorithm that a PKCS#8 structure names is not `id-ecPublicKey`. The file can be
-    /// a sound key for something else, RSA or X25519, say.
-    UnexpectedAlgorithm,
-    /// An encrypted PKCS#8 key was not decrypted, for the reason given.
-    Decryption(crate::keys::pbes2::Error),
 }
 
 impl core::fmt::Display for Error {
@@ -78,15 +71,11 @@ impl core::fmt::Display for Error {
             Error::Sec1Version => f.write_str("SEC 1 private key version must be 1"),
             Error::MissingCurve => f.write_str("EC private key has no curve parameters"),
             Error::ConflictingCurves => f.write_str("SEC 1 and PKCS#8 name different curves"),
-            Error::CurveMismatch => f.write_str("the keys are on different elliptic curves"),
-            Error::Der(_) => f.write_str("the elliptic-curve key or signature cannot be read"),
-            Error::Verification => f.write_str("ECDSA signature verification failed"),
+            Error::Der(_) => f.write_str("the elliptic-curve key cannot be read"),
+            Self::PointLength => f.write_str("wrong SEC 1 point length"),
+            Self::PointTag => f.write_str("unknown SEC 1 point tag"),
             Error::Malformed => f.write_str("malformed elliptic-curve encoding"),
             Error::UnsupportedCurve => f.write_str("elliptic curve not supported"),
-            Error::UnexpectedAlgorithm => {
-                f.write_str("the algorithm of the private key is not id-ecPublicKey")
-            }
-            Error::Decryption(_) => f.write_str("the encrypted EC key was not decrypted"),
         }
     }
 }
@@ -98,18 +87,7 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
-            Self::Decryption(cause) => Some(cause),
-            Self::InvalidPoint
-            | Self::InvalidKey
-            | Self::Sec1Version
-            | Self::MissingCurve
-            | Self::ConflictingCurves
-            | Self::PublicKeyMismatch
-            | Self::CurveMismatch
-            | Self::Verification
-            | Self::Malformed
-            | Self::UnsupportedCurve
-            | Self::UnexpectedAlgorithm => None,
+            _ => None,
         }
     }
 }
@@ -117,5 +95,53 @@ where
 impl From<crate::der::Error> for Error {
     fn from(cause: crate::der::Error) -> Self {
         Self::Der(cause)
+    }
+}
+
+/// The keys are on different elliptic curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurveMismatch;
+impl core::fmt::Display for CurveMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("The keys are on different elliptic curves")
+    }
+}
+impl core::error::Error for CurveMismatch {}
+
+/// ECDSA signature verification failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerificationFailed;
+impl core::fmt::Display for VerificationFailed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ECDSA signature verification failed")
+    }
+}
+impl core::error::Error for VerificationFailed {}
+
+/// ECDSA signature decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureError {
+    Der(crate::der::Error),
+    ComponentRange,
+}
+impl core::fmt::Display for SignatureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Der(_) => "malformed ECDSA signature",
+            Self::ComponentRange => "ECDSA component outside the scalar range",
+        })
+    }
+}
+impl core::error::Error for SignatureError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            Self::ComponentRange => None,
+        }
+    }
+}
+impl From<crate::der::Error> for SignatureError {
+    fn from(e: crate::der::Error) -> Self {
+        Self::Der(e)
     }
 }

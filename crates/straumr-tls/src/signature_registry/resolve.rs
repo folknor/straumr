@@ -95,8 +95,9 @@ mod tests {
     use straumr_crypto::der::Oid;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey, X25519PublicKey};
     use straumr_crypto::hash::{HashId, Sha256, Sha384, Sha512};
-    use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+    use straumr_crypto::rsa::PssParams;
     use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 
     fn rsa() -> AnyPublicKey {
@@ -385,7 +386,7 @@ mod tests {
         verify(&rsa, &sha256, b"hi", &signature).unwrap();
         assert_eq!(
             verify(&rsa, &long, b"hi", &signature),
-            Err(Error::Rsa(straumr_crypto::rsa::Error::Verification))
+            Err(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
         );
     }
 

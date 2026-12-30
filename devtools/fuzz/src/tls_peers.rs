@@ -101,7 +101,10 @@ static P256: LazyLock<Parties> = LazyLock::new(|| Parties {
 
 static RSA: LazyLock<Parties> = LazyLock::new(|| {
     let other = include_str!("../../../crates/straumr-crypto/testdata/rsa2048_test_b.pem");
-    let other = RsaPrivateKey::from_pkcs1_pem(other).unwrap();
+    let other = straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(other)
+        .unwrap();
     let ca = CertSigner::Ecdsa(&KEYS.ca);
     Parties {
         client: issued(&ca, true, Key::Rsa(Box::new(other))),

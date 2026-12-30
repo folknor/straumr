@@ -16,7 +16,8 @@ use straumr_crypto::algorithm_oid;
 
 use super::{Error, fault::PssField, oid};
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf};
-use straumr_crypto::keys::{PssParams, PssParamsError};
+use straumr_crypto::keys::PssParamsError;
+use straumr_crypto::rsa::PssParams;
 
 /// The parameters a signature `AlgorithmIdentifier` carries, as far as they
 /// affect verification.

@@ -19,17 +19,17 @@ fn sign_in_tls12(
 
 #[test]
 fn rsa_signing_keeps_the_local_cause() {
-    use straumr_crypto::rsa::Error as Rsa;
+    use straumr_crypto::rsa::SignError as Rsa;
     let rng = straumr_crypto::rng::RngError::Unavailable;
     assert_eq!(rsa_signing_error(Rsa::Entropy(rng)), Error::Entropy(rng));
     assert_eq!(
         rsa_signing_error(Rsa::SelfCheck),
         Error::OwnSignatureInvalid
     );
-    // This is about a key and not about what was signed with it.
+    // A failed blinding search stays a local signing failure.
     assert_eq!(
-        rsa_signing_error(Rsa::InvalidKey),
-        Error::RsaSigning(Rsa::InvalidKey)
+        rsa_signing_error(Rsa::Search(straumr_crypto::rsa::Search::Blinder)),
+        Error::RsaSigning(Rsa::Search(straumr_crypto::rsa::Search::Blinder))
     );
     let cause = Rsa::PssCapacity {
         available: 64,
@@ -494,7 +494,7 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     assert_eq!(permitted(LeafRsaForm::Other), all);
 
     let params =
-        |mask, len| straumr_crypto::keys::PssParams::new(HashId::Sha256, mask, len).minimum();
+        |mask, len| straumr_crypto::rsa::PssParams::new(HashId::Sha256, mask, len).minimum();
     let accepts = |params| {
         leaf_permits(
             LeafRsaForm::RsaPss(PssRestriction::Restricted(params)),
@@ -619,7 +619,7 @@ fn rfc8448_certificate_verify() {
     assert!(matches!(
         verify_signature(TLS13, SIGNED, scheme, &key, &bad, sig, &policy),
         Err(Error::PeerSignatureInvalid(X509Error::Rsa(
-            straumr_crypto::rsa::Error::Verification
+            straumr_crypto::rsa::VerifyError::Verification
         )))
     ));
 
@@ -665,11 +665,11 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     );
     // 512 bits: too small for any PSS digest-length salt and for the
     // SHA-384/512 DigestInfo, but `rsa_pkcs1_sha256` fits (64 ≥ 62).
-    let small = RsaPrivateKey::from_pkcs8_pem_with_policy(
-        straumr_test_support::pem::RSA_512,
-        &straumr_crypto::rsa::RsaPolicy::LEGACY,
-    )
-    .unwrap();
+    let small = straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .rsa_policy(straumr_crypto::rsa::RsaPolicy::LEGACY)
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_512)
+        .unwrap();
     assert_eq!(
         choose(&small, &offered),
         Some(SignatureScheme::RSA_PKCS1_SHA256)
@@ -869,15 +869,17 @@ fn verifiers_refuse_by_cause() {
                 good,
                 &key,
                 &sig[..],
-                X509Error::Ec(ec::Error::Der(straumr_crypto::der::Error::Truncated)),
-                X509Error::Ec(ec::Error::Verification),
+                X509Error::EcSignature(ec::SignatureError::Der(
+                    straumr_crypto::der::Error::Truncated,
+                )),
+                X509Error::Ec(ec::VerificationFailed),
             ),
             (
                 pss,
                 &rsa,
                 &pss_sig,
-                X509Error::Rsa(rsa::Error::InvalidLength),
-                X509Error::Rsa(rsa::Error::Verification),
+                X509Error::Rsa(rsa::VerifyError::InvalidLength),
+                X509Error::Rsa(rsa::VerifyError::Verification),
             ),
         ]);
         if version == TLS13 {
@@ -885,8 +887,8 @@ fn verifiers_refuse_by_cause() {
                 SignatureScheme::MLDSA44,
                 &ml,
                 &ml_sig,
-                X509Error::MlDsa(mldsa::Error::MalformedSignature),
-                X509Error::MlDsa(mldsa::Error::Verification),
+                X509Error::MlDsa(mldsa::VerifyError::MalformedSignature),
+                X509Error::MlDsa(mldsa::VerifyError::Verification),
             ));
         }
         for (scheme, key, signature, malformed, wrong) in kinds {

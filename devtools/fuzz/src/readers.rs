@@ -64,64 +64,32 @@ const READERS: &[(&str, Evidence)] = &[
     ("PublicKey::from_spki_der", Mark("keys", "mldsa")),
     ("CtLog::from_spki_der", Mark("keys", "log")),
     // Private keys.
-    ("AnyPrivateKey::from_pkcs8_der", Mark("private_keys", "ec")),
-    ("AnyPrivateKey::from_pem", Mark("private_keys", "ec")),
     (
-        "EcdsaPrivateKey::from_pkcs8_der",
+        "PrivateKeyReadOptions::read_der",
         Mark("private_keys", "ec"),
     ),
     (
-        "EcdsaPrivateKey::from_pkcs8_pem",
+        "PrivateKeyReadOptions::read_pem",
         Mark("private_keys", "ec"),
+    ),
+    (
+        "PrivateKeyReadOptions::read_der_as",
+        Mark("private_keys", "mldsa"),
+    ),
+    (
+        "PrivateKeyReadOptions::read_pem_as",
+        Mark("private_keys", "mldsa"),
     ),
     (
         "EcdsaPrivateKey::from_sec1_der",
         Mark("private_keys", "sec1"),
     ),
     (
-        "EcdsaPrivateKey::from_sec1_pem",
-        Mark("private_keys", "sec1"),
-    ),
-    (
-        "X25519PrivateKey::from_pkcs8_der",
-        Mark("private_keys", "x25519"),
-    ),
-    (
-        "X25519PrivateKey::from_pkcs8_pem",
-        Mark("private_keys", "x25519"),
-    ),
-    ("PrivateKey::from_pkcs8_der", Mark("private_keys", "mldsa")),
-    ("PrivateKey::from_pkcs8_pem", Mark("private_keys", "mldsa")),
-    (
-        "RsaPrivateKey::from_pkcs8_der",
-        Mark("private_keys", "rsa default"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs8_pem",
-        Mark("private_keys", "rsa default"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs8_der_with_policy",
-        Mark("private_keys", "rsa"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs8_pem_with_policy",
-        Mark("private_keys", "rsa"),
-    ),
-    (
         "RsaPrivateKey::from_pkcs1_der",
         Mark("private_keys", "pkcs1 default"),
     ),
     (
-        "RsaPrivateKey::from_pkcs1_pem",
-        Mark("private_keys", "pkcs1 default"),
-    ),
-    (
         "RsaPrivateKey::from_pkcs1_der_with_policy",
-        Mark("private_keys", "pkcs1"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs1_pem_with_policy",
         Mark("private_keys", "pkcs1"),
     ),
     ("Ps256Signer::from_pkcs8_der", Mark("private_keys", "jose")),
@@ -131,18 +99,6 @@ const READERS: &[(&str, Evidence)] = &[
     ("decrypt", Mark("pbes2", "default")),
     ("decrypt_pem_with_limits", Through("decrypt_pem")),
     ("decrypt_pem", Mark("pbes2", "default")),
-    (
-        "EcdsaPrivateKey::from_pkcs8_der_encrypted",
-        Mark("pbes2", "ec"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs8_der_encrypted",
-        Mark("pbes2", "rsa default"),
-    ),
-    (
-        "RsaPrivateKey::from_pkcs8_der_encrypted_with_policy",
-        Mark("pbes2", "rsa"),
-    ),
     // Certificates, and what is signed like one.
     (
         "Certificate::from_der_with_budget",
@@ -217,8 +173,10 @@ fn is_reader(path: &str, name: &str) -> bool {
         .iter()
         .any(|verb| name.starts_with(verb));
     let encoded = |part| ["der", "pem", "sec1", "sct"].contains(&part);
+    let private =
+        path.contains("keys/") && name.starts_with("read_") && name.split('_').any(encoded);
     let envelope = path.contains("keys/pbes2") && name.starts_with("decrypt");
-    begins && name.split('_').any(encoded) || envelope
+    begins && name.split('_').any(encoded) || envelope || private
 }
 
 /// The public functions in a source file, by `Type::name` or `name`, and whether each is a

@@ -8,13 +8,13 @@ use crate::der::{
     Error, Oid, encode_bit_string, encode_context, encode_null, encode_octet_string, encode_oid,
     encode_sequence, encode_tlv, tag,
 };
-use crate::ec::{self, CurveId, EcdsaPrivateKey, X25519Error, X25519PrivateKey};
+use crate::ec::{CurveId, EcdsaPrivateKey, X25519PrivateKey};
 use crate::hash::Sha256;
 use crate::keys::pbes2::{self, CipherChoice, Pbes2Params};
 use crate::keys::pkcs8::PrivateKeyInfo;
 use crate::mldsa::{self, ParameterSet};
 use crate::mlkem::{KeyValidationError, MlKem768DecapsKey, MlKem1024DecapsKey};
-use crate::rsa::{self, RsaPrivateKey};
+use crate::rsa::RsaPrivateKey;
 use crate::test_util::FixtureDrbg;
 use crate::test_util::{drbg, rsa_test_key_a, rsa_test_key_b};
 use crate::{SecretBytes, SecretPem};
@@ -53,51 +53,17 @@ struct Sample {
 }
 
 impl Kind {
-    /// By the reader for this type alone. Gives the key as it is written here.
     fn read(self, der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
+        self.typed(der, &PrivateKeyReadOptions::new())
+    }
+    fn typed(self, der: &[u8], opts: &PrivateKeyReadOptions) -> Result<Vec<u8>, PrivateKeyError> {
         let written = match self {
-            Self::Rsa => RsaPrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
-            Self::Ec => EcdsaPrivateKey::from_pkcs8_der(der)
-                .map_err(PrivateKeyError::Ec)?
-                .to_pkcs8_der(),
-            Self::X25519 => X25519PrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
-            Self::MlDsa => mldsa::PrivateKey::from_pkcs8_der(der)?.to_pkcs8_der(),
+            Self::Rsa => opts.read_der_as::<RsaPrivateKey>(der)?.to_pkcs8_der(),
+            Self::Ec => opts.read_der_as::<EcdsaPrivateKey>(der)?.to_pkcs8_der(),
+            Self::X25519 => opts.read_der_as::<X25519PrivateKey>(der)?.to_pkcs8_der(),
+            Self::MlDsa => opts.read_der_as::<mldsa::PrivateKey>(der)?.to_pkcs8_der(),
         };
         Ok(written.to_vec())
-    }
-
-    /// How that reader says that there is a fault in the encoding.
-    fn encoding(self, cause: Error) -> PrivateKeyError {
-        match self {
-            Self::Rsa => rsa::Error::Der(cause).into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::Der(cause)),
-            Self::X25519 => X25519Error::Der(cause).into(),
-            Self::MlDsa => mldsa::Error::Der(cause).into(),
-        }
-    }
-
-    fn unexpected(self) -> PrivateKeyError {
-        match self {
-            Self::Rsa => rsa::Error::UnexpectedAlgorithm.into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::UnexpectedAlgorithm),
-            Self::X25519 => X25519Error::UnexpectedAlgorithm.into(),
-            Self::MlDsa => mldsa::Error::UnexpectedAlgorithm.into(),
-        }
-    }
-
-    /// The public key beside the private one belongs to another.
-    fn not_its_own(self) -> PrivateKeyError {
-        match self {
-            Self::Rsa => rsa::Error::InvalidKey.into(),
-            Self::Ec => PrivateKeyError::Ec(ec::Error::PublicKeyMismatch),
-            Self::X25519 => X25519Error::PublicKeyMismatch.into(),
-            Self::MlDsa => mldsa::Error::InvalidKey {
-                set: ParameterSet::MlDsa44,
-                form: mldsa::KeyForm::PrivateEnvelope,
-                fault: mldsa::ImportFault::Inconsistent,
-            }
-            .into(),
-        }
     }
 }
 
@@ -153,7 +119,7 @@ impl Sample {
         let any = |cause| Err(PrivateKeyError::from(cause));
         let (typed, any) = match expected {
             Expected::Key => (Ok(self.written.clone()), Ok(self.written.clone())),
-            Expected::Envelope(cause) => (Err(self.kind.encoding(cause)), any(cause)),
+            Expected::Envelope(cause) => (Err(PrivateKeyError::Der(cause)), any(cause)),
             Expected::Refused(error) => (Err(error), Err(error)),
         };
         assert_eq!(self.kind.read(der), typed, "{:?} {der:02x?}", self.kind);
@@ -163,7 +129,7 @@ impl Sample {
 
 fn read_any(der: &[u8]) -> Result<Vec<u8>, PrivateKeyError> {
     let options = PrivateKeyReadOptions::new().password(b"p");
-    let key = AnyPrivateKey::from_pkcs8_der(der, options)?;
+    let key = options.read_der(der).map(|loaded| loaded.key)?;
     Ok(key.to_pkcs8_der().to_vec())
 }
 
@@ -205,7 +171,7 @@ fn samples() -> [Sample; 4] {
             };
             let check = |sample:&Sample, family:PrivateKeyKind| {
                 let options = PrivateKeyReadOptions::new().expected(family);
-                let key = AnyPrivateKey::from_pkcs8_der(&sample.written, options).unwrap();
+                let key = options.read_der(&sample.written).map(|loaded|loaded.key).unwrap();
                 assert_eq!(private(key),family);
                 let der = encode_sequence(&[sample.algorithm(),encode_bit_string(&sample.public)].concat());
                 let key = AnyPublicKey::from_spki_der(&der).unwrap();
@@ -235,7 +201,11 @@ fn pem_selection_precedes_signer_suitability() {
     for sample in samples {
         let pem = pem_encode(crate::der::PemLabel::PrivateKey, &sample.written);
         let adjacent = pem_encode(crate::der::PemLabel::Certificate, &[0x30, 0]) + &pem;
-        let read = |s: &str| AnyPrivateKey::from_pem(s, PrivateKeyReadOptions::new());
+        let read = |s: &str| {
+            PrivateKeyReadOptions::new()
+                .read_pem(s)
+                .map(|loaded| loaded.key)
+        };
         assert!(read(&adjacent).is_ok());
         assert_eq!(
             Ps256Signer::from_pem(&adjacent).is_ok(),
@@ -248,7 +218,7 @@ fn pem_selection_precedes_signer_suitability() {
             );
             assert_eq!(
                 Ps256Signer::from_pem(&pair).err(),
-                Some(rsa::Error::Der(PemError::Several.into()))
+                Some(PrivateKeyError::Der(PemError::Several.into()))
             );
         }
     }
@@ -283,7 +253,6 @@ fn one_envelope_for_every_type_of_key() {
     };
     let usage = key_usage();
     for sample in samples() {
-        let kind = sample.kind;
         let public = public_field(0, &sample.public);
         let explicit = encode_context::<1>(&encode_bit_string(&sample.public));
         let foreign = public_field(0, &sample.foreign);
@@ -304,8 +273,12 @@ fn one_envelope_for_every_type_of_key() {
                 (V2, &public, Key),
                 (V1, &explicit, Envelope(Error::TrailingData)),
                 (V2, &explicit, missing(0xa1)),
-                (V2, &foreign, Refused(kind.not_its_own())),
-                (V2, &[0x81, 1, 0], Refused(kind.not_its_own())),
+                (V2, &foreign, Refused(PrivateKeyError::PublicKeyMismatch)),
+                (
+                    V2,
+                    &[0x81, 1, 0],
+                    Refused(PrivateKeyError::PublicKeyMismatch),
+                ),
                 (V2, &[0x81, 0], Envelope(Error::Malformed)),
                 (V2, &uneven, Envelope(Error::Malformed)),
                 (V2, &miscounted, Envelope(Error::Malformed)),
@@ -356,14 +329,14 @@ fn every_octet_of_the_public_key_counts() {
         let mut public = sample.public.clone();
         *public.last_mut().unwrap() ^= 2;
         let der = sample.wrapped(V2, &[&public_field(0, &public)]);
-        sample.check(&der, Refused(sample.kind.not_its_own()));
+        sample.check(&der, Refused(PrivateKeyError::PublicKeyMismatch));
         let mut public = sample.public.clone();
         public[0] ^= 1;
         let der = sample.wrapped(V2, &[&public_field(0, &public)]);
-        sample.check(&der, Refused(sample.kind.not_its_own()));
+        sample.check(&der, Refused(PrivateKeyError::PublicKeyMismatch));
     }
     let der = x25519.wrapped(V2, &[&public_field(0, &[0; 32])]);
-    x25519.check(&der, Refused(x25519.kind.not_its_own()));
+    x25519.check(&der, Refused(PrivateKeyError::PublicKeyMismatch));
 
     // The compressed form is the same point.
     let mut point = ec.public[..33].to_vec();
@@ -371,27 +344,18 @@ fn every_octet_of_the_public_key_counts() {
     ec.check(&ec.wrapped(V2, &[&public_field(0, &point)]), Key);
     point[0] ^= 1;
     let der = ec.wrapped(V2, &[&public_field(0, &point)]);
-    ec.check(&der, Refused(ec.kind.not_its_own()));
+    ec.check(&der, Refused(PrivateKeyError::PublicKeyMismatch));
 }
 
 #[test]
 fn an_x25519_key_has_32_octets() {
     let [_, _, mut x25519, _] = samples();
-    let encoding = |cause| Kind::X25519.encoding(cause);
+    let encoding = |cause| PrivateKeyError::Der(cause);
     let whole = encode_octet_string(&[7; 32]);
     for (private, error) in [
-        (
-            encode_octet_string(&[7; 31]),
-            X25519Error::PrivateKeyLength.into(),
-        ),
-        (
-            encode_octet_string(&[7; 33]),
-            X25519Error::PrivateKeyLength.into(),
-        ),
-        (
-            encode_octet_string(&[]),
-            X25519Error::PrivateKeyLength.into(),
-        ),
+        (encode_octet_string(&[7; 31]), PrivateKeyError::X25519Length),
+        (encode_octet_string(&[7; 33]), PrivateKeyError::X25519Length),
+        (encode_octet_string(&[]), PrivateKeyError::X25519Length),
         (whole[..33].to_vec(), encoding(Error::Truncated)),
         ([&whole[..], &[0]].concat(), encoding(Error::TrailingData)),
     ] {
@@ -420,25 +384,25 @@ fn a_key_of_another_type_is_called_that() {
     };
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V1, &[]),
-        &Kind::unexpected,
+        &|_| PrivateKeyError::WrongKind,
     );
     everywhere(
         &|sample, algorithm| {
             sample.under(algorithm, V2, &[&key_usage(), &public_field(0, b"any key")])
         },
-        &Kind::unexpected,
+        &|_| PrivateKeyError::WrongKind,
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V2, &[]),
-        &Kind::unexpected,
+        &|_| PrivateKeyError::WrongKind,
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V2, &[&[0x81]]),
-        &|reader| reader.encoding(Error::Truncated),
+        &|_| PrivateKeyError::Der(Error::Truncated),
     );
     everywhere(
         &|sample, algorithm| sample.under(algorithm, V1, &[&encode_null()]),
-        &|reader| reader.encoding(Error::TrailingData),
+        &|_| PrivateKeyError::Der(Error::TrailingData),
     );
 
     // Nobody but the reader for RSA knows what its parameters have to be.
@@ -447,8 +411,8 @@ fn a_key_of_another_type_is_called_that() {
     let two = raw_identifier(rsa.oid, &[5, 0, 5, 0]);
     for reader in others.iter().map(|sample| sample.kind) {
         let read = |algorithm| reader.read(&rsa.under(algorithm, V1, &[])).err();
-        assert_eq!(read(&odd), Some(reader.unexpected()));
-        assert_eq!(read(&two), Some(reader.encoding(Error::TrailingData)));
+        assert_eq!(read(&odd), Some(PrivateKeyError::WrongKind));
+        assert_eq!(read(&two), Some(PrivateKeyError::Der(Error::TrailingData)));
     }
 
     // Whoever asks for any type hears that this one is not here, and not of a fault in it.
@@ -479,7 +443,7 @@ fn each_type_has_its_parameters() {
         (mldsa, &octets, Error::TrailingData),
     ] {
         let algorithm = raw_identifier(sample.oid, parameters);
-        let refused = Expected::Refused(sample.kind.encoding(cause));
+        let refused = Expected::Refused(PrivateKeyError::Der(cause));
         sample.check(&sample.under(&algorithm, V1, &[]), refused);
         let public = public_field(0, &sample.public);
         sample.check(&sample.under(&algorithm, V2, &[&public]), refused);
@@ -503,7 +467,7 @@ fn encryption_hides_only_a_broken_envelope() {
                 (&[&usage[..], &public][..], Ok(sample.written.clone())),
                 (&[&usage], Ok(sample.written.clone())),
                 (&[&usage, &[0x81]], Err(undecrypted)),
-                (&[&foreign], Err(kind.not_its_own())),
+                (&[&foreign], Err(PrivateKeyError::PublicKeyMismatch)),
             ] {
                 let plain = sample.wrapped(V2, tail);
                 let sealed = pbes2::encrypt(
@@ -518,21 +482,7 @@ fn encryption_hides_only_a_broken_envelope() {
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
                 assert_eq!(PARSES.get(), 1);
                 PARSES.set(0);
-                let typed = match kind {
-                    Kind::Rsa => RsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
-                        .map(|key| key.to_pkcs8_der().to_vec())
-                        .map_err(|error| match error {
-                            rsa::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
-                            cause => cause.into(),
-                        }),
-                    Kind::Ec => EcdsaPrivateKey::from_pkcs8_der_encrypted(&sealed, b"p")
-                        .map(|key| key.to_pkcs8_der().to_vec())
-                        .map_err(|error| match error {
-                            ec::Error::Decryption(cause) => PrivateKeyError::Decryption(cause),
-                            cause => PrivateKeyError::Ec(cause),
-                        }),
-                    Kind::X25519 | Kind::MlDsa => continue,
-                };
+                let typed = kind.typed(&sealed, &PrivateKeyReadOptions::encrypted(b"p"));
                 assert_eq!(typed, expected, "{kind:?} {cipher:?}");
                 assert_eq!(PARSES.get(), 1);
             }
@@ -545,7 +495,7 @@ fn encryption_hides_only_a_broken_envelope() {
 fn every_type_of_key_is_written_in_every_form() {
     let params = pbes2::test_params(CipherChoice::Aes256Gcm);
     macro_rules! check {
-        ($key:expr, $any:path) => {{
+        ($key:expr, $any:path, $ty:ty) => {{
             let key = $key;
             let any = $any(key.clone());
             let (der, pem) = (key.to_pkcs8_der(), key.to_pkcs8_pem());
@@ -578,6 +528,8 @@ fn every_type_of_key_is_written_in_every_form() {
                 *der
             );
             let required = PrivateKeyReadOptions::authenticated(b"p");
+            let restored = required.read_pem_as::<$ty>(&sealed_pem).unwrap();
+            assert_eq!(*restored.to_pkcs8_der(), *der);
             for plain in [required.read_der(&der), required.read_pem(&pem)] {
                 assert_eq!(plain.unwrap_err(), PrivateKeyError::EncryptionRequired);
             }
@@ -599,32 +551,40 @@ fn every_type_of_key_is_written_in_every_form() {
             }
             let options = || PrivateKeyReadOptions::new().password(b"p");
             for read in [
-                AnyPrivateKey::from_pkcs8_der(&der, options()),
-                AnyPrivateKey::from_pem(&pem, options()),
-                AnyPrivateKey::from_pkcs8_der(&sealed, options()),
-                AnyPrivateKey::from_pem(&sealed_pem, options()),
+                options().read_der(&der).map(|loaded| loaded.key),
+                options().read_pem(&pem).map(|loaded| loaded.key),
+                options().read_der(&sealed).map(|loaded| loaded.key),
+                options().read_pem(&sealed_pem).map(|loaded| loaded.key),
             ] {
                 assert_eq!(*read.unwrap().to_pkcs8_der(), *der);
             }
         }};
     }
-    check!(rsa_test_key_a(), AnyPrivateKey::Rsa);
+    check!(
+        rsa_test_key_a(),
+        AnyPrivateKey::Rsa,
+        crate::rsa::RsaPrivateKey
+    );
     for &curve in CurveId::ALL {
         let key = EcdsaPrivateKey::from_bytes(curve, &[7]).unwrap();
-        check!(key, AnyPrivateKey::Ecdsa);
+        check!(key, AnyPrivateKey::Ecdsa, EcdsaPrivateKey);
     }
     check!(
         X25519PrivateKey::from_bytes(&[7; 32]),
-        AnyPrivateKey::X25519
+        AnyPrivateKey::X25519,
+        X25519PrivateKey
     );
     let set = ParameterSet::MlDsa44;
     let seeded = mldsa::PrivateKey::from_seed(set, &[7; 32]);
     let expanded = mldsa::PrivateKey::from_expanded_bytes(set, seeded.expanded_bytes()).unwrap();
     assert!(expanded.seed().is_none());
     for key in [seeded, expanded] {
-        let read = mldsa::PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
+        let read = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<mldsa::PrivateKey>(&key.to_pkcs8_pem())
+            .unwrap();
         assert_eq!(*read.to_pkcs8_der(), *key.to_pkcs8_der());
-        check!(key, AnyPrivateKey::MlDsa);
+        check!(key, AnyPrivateKey::MlDsa, mldsa::PrivateKey);
     }
 }
 
@@ -633,7 +593,7 @@ fn every_type_of_key_is_written_in_every_form() {
 #[test]
 fn a_private_key_leaves_only_in_a_guarded_buffer() {
     type Rng = FixtureDrbg<Sha256>;
-    type Sealed<T> = Result<T, pbes2::Error>;
+    type Sealed<T> = Result<T, pbes2::EncryptError>;
     macro_rules! check {
         ($($key:ty),+) => {$(
             let _: fn(&$key) -> SecretBytes = <$key>::to_pkcs8_der;
@@ -666,8 +626,8 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         )+};
     }
     lent!(MlKem768DecapsKey, MlKem1024DecapsKey);
-    let _: fn(&[u8], pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt;
-    let _: fn(&str, pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt_pem;
+    let _: fn(&[u8], pbes2::Password<'_>) -> Result<SecretBytes, pbes2::Error> = pbes2::decrypt;
+    let _: fn(&str, pbes2::Password<'_>) -> Result<SecretBytes, pbes2::Error> = pbes2::decrypt_pem;
 }
 
 fn raw_identifier(oid: Oid<'_>, parameters: &[u8]) -> Vec<u8> {

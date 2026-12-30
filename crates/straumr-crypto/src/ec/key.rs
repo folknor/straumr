@@ -6,10 +6,9 @@ use super::Error;
 use super::curves::{CurveId, PointOn, SecretOn, SignatureOn, on_curve};
 use super::ecdsa;
 use super::values::{Affine, SecretScalar, Signature};
-use crate::der::PemLabel;
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::{SecretBytes, SecretPem};
+use crate::zeroize::SecretBytes;
 use alloc::vec::Vec;
 
 /// A validated affine point for ECDSA verification or ECDH.
@@ -98,29 +97,8 @@ impl EcPublicKey {
         on_curve!(with PointOn(&self.0), |point| point.to_sec1())
     }
 
-    /// Encodes the key as a PKIX `SubjectPublicKeyInfo` with the uncompressed point.
-    pub(crate) fn to_spki_der(&self) -> Vec<u8> {
-        self.spki_with_point(&self.to_sec1())
-    }
-
-    /// The same with the compressed point, the second RFC 5480 representation that a
-    /// reader accepts.
-    pub fn compressed_spki_der(&self) -> Vec<u8> {
-        self.spki_with_point(&self.compressed_sec1())
-    }
-    fn compressed_sec1(&self) -> Vec<u8> {
+    pub(crate) fn compressed_sec1(&self) -> Vec<u8> {
         on_curve!(with PointOn(&self.0), |point| point.compressed_sec1())
-    }
-
-    fn spki_with_point(&self, point: &[u8]) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_sequence};
-        encode_sequence(
-            &[
-                crate::keys::Codec::ec(self.curve()),
-                encode_bit_string(point),
-            ]
-            .concat(),
-        )
     }
 
     /// The named curve this key belongs to.
@@ -129,7 +107,11 @@ impl EcPublicKey {
     }
 
     /// Verifies `sig` over `msg`, hashing with `D`.
-    pub fn verify<D: Digest>(&self, msg: &[u8], sig: &EcdsaSignature) -> Result<(), Error> {
+    pub fn verify<D: Digest>(
+        &self,
+        msg: &[u8],
+        sig: &EcdsaSignature,
+    ) -> Result<(), super::VerificationFailed> {
         self.verify_prehash(&Prehash::<D>::digest(msg), sig)
     }
 
@@ -141,13 +123,17 @@ impl EcPublicKey {
         &self,
         prehash: &Prehash<D>,
         sig: &EcdsaSignature,
-    ) -> Result<(), Error> {
+    ) -> Result<(), super::VerificationFailed> {
         self.verify_digest_bytes(prehash.0.as_ref(), sig)
     }
-    fn verify_digest_bytes(&self, bytes: &[u8], sig: &EcdsaSignature) -> Result<(), Error> {
+    fn verify_digest_bytes(
+        &self,
+        bytes: &[u8],
+        sig: &EcdsaSignature,
+    ) -> Result<(), super::VerificationFailed> {
         on_curve!(both PointOn(&self.0), SignatureOn(&sig.0),
             |c, key, sig| ecdsa::verify(c, key, bytes, sig),
-            else Err(Error::Verification))
+            else Err(super::VerificationFailed))
     }
 }
 
@@ -234,9 +220,13 @@ impl EcdsaPrivateKey {
 }
 
 impl EcdsaSignature {
-    pub(super) fn from_components(curve: CurveId, r: &[u8], s: &[u8]) -> Result<Self, Error> {
+    pub(super) fn from_components(
+        curve: CurveId,
+        r: &[u8],
+        s: &[u8],
+    ) -> Result<Self, super::SignatureError> {
         Ok(Self(on_curve!(make curve => SignatureOn,
-            Signature::from_be_bytes(r, s).ok_or(Error::Verification)?)))
+            Signature::from_be_bytes(r, s).ok_or(super::SignatureError::ComponentRange)?)))
     }
 
     /// Both halves, big-endian and as wide as the order.
@@ -280,8 +270,8 @@ impl EcdsaSignature {
 
     /// Decodes a strict DER signature with both components in `[1, n-1]`,
     /// where `n` is the order of the given curve. What is not valid DER is
-    /// [`Error::Der`].
-    pub fn from_der(der: &[u8], curve: CurveId) -> Result<Self, Error> {
+    /// [`super::SignatureError::Der`].
+    pub fn from_der(der: &[u8], curve: CurveId) -> Result<Self, super::SignatureError> {
         use crate::der::Reader;
         let mut reader = Reader::new(der);
         let mut seq = reader.read_sequence()?;
@@ -330,9 +320,7 @@ fn check_public_point(key: &EcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
     }
 }
 
-crate::keys::pkcs8::pkcs8_writers!(EcdsaPrivateKey);
-
-/// SEC1 `ECPrivateKey` DER/PEM (`EC PRIVATE KEY`), the format OpenSSL emits for
+/// SEC1 `ECPrivateKey` DER (`EC PRIVATE KEY`), the format OpenSSL emits for
 /// EC keys.
 impl EcdsaPrivateKey {
     /// Encodes a SEC1 `ECPrivateKey` with the named-curve OID and public key.
@@ -346,11 +334,6 @@ impl EcdsaPrivateKey {
         let body =
             crate::der::SecretWriter::concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
         crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
-    }
-
-    /// Encodes the key as a SEC1 PEM document (`-----BEGIN EC PRIVATE KEY-----`).
-    pub fn to_sec1_pem(&self) -> SecretPem {
-        crate::der::pem_encode_secret(PemLabel::EcPrivateKey, &self.to_sec1_der())
     }
 
     /// Parses a SEC1 `ECPrivateKey` DER structure. The parameters are a
@@ -368,7 +351,7 @@ impl EcdsaPrivateKey {
     }
 
     // PKCS#8 can supply the curve when the inner ECPrivateKey omits it.
-    fn parse_sec1(der: &[u8], outer_curve: Option<CurveId>) -> Result<Self, Error> {
+    pub(crate) fn parse_sec1(der: &[u8], outer_curve: Option<CurveId>) -> Result<Self, Error> {
         use crate::der::{Reader, tag};
         let mut outer = Reader::new(der);
         let mut seq = outer.read_sequence()?;
@@ -398,81 +381,6 @@ impl EcdsaPrivateKey {
         check_embedded_public_key(&mut seq, &key)?;
         seq.finish()?;
         Ok(key)
-    }
-
-    /// Parses a SEC1 PEM EC private key.
-    pub fn from_sec1_pem(pem: &str) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, PemLabel::EcPrivateKey)?;
-        Self::from_sec1_der(&der)
-    }
-
-    /// Encodes the key as an unencrypted PKCS#8 `PrivateKeyInfo` (RFC 5958):
-    /// `id-ecPublicKey` + the curve parameters, wrapping the SEC1
-    /// `ECPrivateKey` ([`Self::to_sec1_der`]) in the `privateKey` OCTET STRING.
-    pub fn to_pkcs8_der(&self) -> SecretBytes {
-        crate::keys::pkcs8::encode(&crate::keys::Codec::ec(self.curve()), &self.to_sec1_der())
-    }
-
-    /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` (see
-    /// [`keys::pkcs8`](crate::keys::pkcs8)) wrapping a SEC1
-    /// EC private key. The curve is taken from the `privateKeyAlgorithm`
-    /// parameters (a named curve, or explicit ones - see
-    /// [`CurveId::from_ec_parameters_der`]).
-    ///
-    /// The inner SEC1 version must be 1, and its private scalar may be of any
-    /// width, as in [`from_sec1_der`](Self::from_sec1_der). An optional `[0]`
-    /// parameter must name the same curve as the PKCS#8 algorithm parameter,
-    /// and a `[1]` publicKey must be the public key of the private scalar. The
-    /// outer public key, if present, must also match the scalar. Trailing
-    /// data after either structure is rejected. An algorithm other than
-    /// `id-ecPublicKey` is [`Error::UnexpectedAlgorithm`].
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        let info = crate::keys::pkcs8::PrivateKeyInfo::parse(der)?;
-        Self::from_pkcs8_info(&info)
-    }
-
-    pub(crate) fn from_pkcs8_info(
-        info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
-    ) -> Result<Self, Error> {
-        if crate::keys::Codec::of(info.algorithm().oid()) != Some(crate::keys::Codec::Ec) {
-            return Err(Error::UnexpectedAlgorithm);
-        }
-        // Absent ones are cut off, as those of an RSA key are.
-        let parameters = info.algorithm().raw_parameters().unwrap_or_default();
-        let curve =
-            CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, parameters)?;
-        let key = Self::parse_sec1(info.private_key(), Some(curve))?;
-        if let Some(bits) = info.public_key() {
-            check_public_point(&key, bits)?;
-        }
-        Ok(key)
-    }
-
-    /// Parses an unencrypted PKCS#8 PEM private key
-    /// (`-----BEGIN PRIVATE KEY-----`).
-    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, PemLabel::PrivateKey)?;
-        Self::from_pkcs8_der(&der)
-    }
-
-    /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
-    /// PKCS#8 EC private key. An envelope that is not opened is
-    /// [`Error::Decryption`] with the cause. It is read under
-    /// [`Pbes2Limits::DEFAULT`](crate::keys::pbes2::Pbes2Limits::DEFAULT);
-    /// for other limits use [`AnyPrivateKey`](crate::keys::AnyPrivateKey).
-    pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
-        use crate::keys::pbes2::{Pbes2Limits, decrypt_private_key};
-        decrypt_private_key(der, password, &Pbes2Limits::DEFAULT, |info, _| {
-            Self::from_pkcs8_info(info)
-        })
-        .map_err(Error::Decryption)?
-    }
-
-    #[cfg(test)]
-    /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
-    pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
-        let der = crate::der::pem_decode_secret(pem, PemLabel::EncryptedPrivateKey)?;
-        Self::from_pkcs8_der_encrypted(&der, password)
     }
 }
 
@@ -508,11 +416,14 @@ impl EcdhPrivateKey {
 
     /// The ECDH shared secret with `peer`: the affine x-coordinate of
     /// `d * peer`, big-endian, `field_len` bytes. A `peer` on another curve is
-    /// [`Error::CurveMismatch`], and nothing else fails.
-    pub fn diffie_hellman(&self, peer: &EcPublicKey) -> Result<crate::Zeroizing<Vec<u8>>, Error> {
+    /// [`super::CurveMismatch`], and nothing else fails.
+    pub fn diffie_hellman(
+        &self,
+        peer: &EcPublicKey,
+    ) -> Result<crate::Zeroizing<Vec<u8>>, super::CurveMismatch> {
         on_curve!(both SecretOn(&self.0), PointOn(&peer.0),
             |c, d, peer| Ok(ecdsa::ecdh(c, d, peer)),
-            else Err(Error::CurveMismatch))
+            else Err(super::CurveMismatch))
     }
 }
 

@@ -78,11 +78,12 @@ pub struct Keys {
 pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     let [ca, leaf, log, responder] =
         [2, 3, 5, 7].map(|d| EcdsaPrivateKey::from_bytes(CurveId::P256, &[d]).unwrap());
-    let AnyPrivateKey::Rsa(rsa512) = AnyPrivateKey::from_pem(
-        include_str!(crypto_data!("rsa512_selfsigned_key.pem")),
-        PrivateKeyReadOptions::new().rsa_policy(RsaPolicy::LEGACY),
-    )
-    .unwrap() else {
+    let AnyPrivateKey::Rsa(rsa512) = PrivateKeyReadOptions::new()
+        .rsa_policy(RsaPolicy::LEGACY)
+        .read_pem(include_str!(crypto_data!("rsa512_selfsigned_key.pem")))
+        .map(|loaded| loaded.key)
+        .unwrap()
+    else {
         panic!("an RSA key");
     };
     Keys {
@@ -91,7 +92,9 @@ pub static KEYS: LazyLock<Keys> = LazyLock::new(|| {
         log,
         responder,
         rsa512,
-        rsa2048: RsaPrivateKey::from_pkcs1_pem(include_str!(crypto_data!("rsa2048_test_a.pem")))
+        rsa2048: straumr_crypto::keys::PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(include_str!(crypto_data!("rsa2048_test_a.pem")))
             .unwrap(),
     }
 });

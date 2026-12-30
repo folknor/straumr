@@ -43,12 +43,12 @@ pub(in crate::rsa) fn derive_crt(
     factors: crate::rsa::Factors,
     e: &BoxedUint,
     d: &crate::bignum::SecretInt,
-) -> Option<alloc::boxed::Box<RsaCrt>> {
+) -> Result<alloc::boxed::Box<RsaCrt>, crate::rsa::Error> {
     let prepare = |value: crate::bignum::SecretInt| {
-        Some(Factor {
+        Ok::<_, crate::rsa::Error>(Factor {
             power: FactorPower::new(
                 BoxedMontModulus::new(value.arithmetic()),
-                crate::rsa::key::crt_exponent(e, d.arithmetic(), value.arithmetic()).ok()?,
+                crate::rsa::key::crt_exponent(e, d.arithmetic(), value.arithmetic())?,
             ),
             value,
         })
@@ -59,6 +59,9 @@ pub(in crate::rsa) fn derive_crt(
         present
             .declassify()
             .then(|| r.power.modulus().reduce(&inverse))
+            .ok_or(crate::rsa::Error::InvalidKey(
+                crate::rsa::KeyFault::CommonDivisor,
+            ))
     };
     let p = prepare(factors.p)?;
     let q = prepare(factors.q)?;
@@ -73,7 +76,7 @@ pub(in crate::rsa) fn derive_crt(
             others.push(ExtraFactor { factor, t });
         }
     }
-    Some(alloc::boxed::Box::new(RsaCrt { p, q, qinv, others }))
+    Ok(alloc::boxed::Box::new(RsaCrt { p, q, qinv, others }))
 }
 
 /// Raw RSA private operation via the CRT, blinded with `pair`: one exponentiation

@@ -162,7 +162,10 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let input = read_fixture(if form == "plain" { &plain } else { &encrypted })?;
     let load = |der: &[u8]| {
-        AnyPrivateKey::from_pkcs8_der(der, options()).map_err(|e| format!("key: {e:?}"))
+        options()
+            .read_der(der)
+            .map(|loaded| loaded.key)
+            .map_err(|e| format!("key: {e:?}"))
     };
     // Both files have the same key.
     let public = public_key(&load(&input)?)?;

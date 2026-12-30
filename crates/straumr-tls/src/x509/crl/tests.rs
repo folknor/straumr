@@ -118,7 +118,8 @@ fn roundtrip_two_entries_and_verify() {
 #[test]
 fn pss_signed_crl_verifies_under_its_parameters() {
     use crate::x509::SignatureAlgorithmIdentifier;
-    use straumr_crypto::keys::{PssParams, PssRestriction};
+    use straumr_crypto::keys::PssRestriction;
+    use straumr_crypto::rsa::PssParams;
     let key = rsa_test_key_a();
     let dn = issuer_dn();
     let build = || {

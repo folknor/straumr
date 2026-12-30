@@ -196,14 +196,18 @@ impl Identity {
                     .map_err(|error| identity_input(IdentityField::Certificate(index), error))
             })
             .collect::<io::Result<_>>()?;
-        let key = AnyPrivateKey::from_pem(key, PrivateKeyReadOptions::new())
+        let key = PrivateKeyReadOptions::new()
+            .read_pem(key)
+            .map(|loaded| loaded.key)
             .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
         Self::checked(certs, key)
     }
 
     /// DER certificates, leaf first, and an unencrypted PKCS#8 key.
     pub fn from_der(chain: Vec<Vec<u8>>, pkcs8: &[u8]) -> io::Result<Self> {
-        let key = AnyPrivateKey::from_pkcs8_der(pkcs8, PrivateKeyReadOptions::new())
+        let key = PrivateKeyReadOptions::new()
+            .read_der(pkcs8)
+            .map(|loaded| loaded.key)
             .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
         Self::checked(chain, key)
     }

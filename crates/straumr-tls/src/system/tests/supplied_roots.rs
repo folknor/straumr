@@ -113,7 +113,7 @@ fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
 /// What our own check of a signature by another key says.
 fn not_by_the_issuer() -> Reason {
     Reason::InvalidSignature(Some(crate::x509::Error::Ec(
-        straumr_crypto::ec::Error::Verification,
+        straumr_crypto::ec::VerificationFailed,
     )))
 }
 

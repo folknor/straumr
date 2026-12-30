@@ -23,19 +23,25 @@ pub(crate) fn p384_key(label: &[u8]) -> EcdsaPrivateKey {
 
 /// A fixed 2048-bit RSA key, so that a test does not have to generate one.
 pub(crate) fn rsa_test_key_a() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_a.pem"))
+    straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_test_a.pem"))
         .expect("parse RSA-2048 test key A")
 }
 
 /// A second one.
 pub(crate) fn rsa_test_key_b() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_b.pem"))
+    straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_test_b.pem"))
         .expect("parse RSA-2048 test key B")
 }
 
 /// A key that can be read and signs nothing: one of its two factors is no
 /// prime, which no reader tests.
 pub(crate) fn rsa_key_with_a_composite_factor() -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_composite_factor.pem"))
+    straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(include_str!("../testdata/rsa2048_composite_factor.pem"))
         .expect("parse the RSA key with a composite factor")
 }

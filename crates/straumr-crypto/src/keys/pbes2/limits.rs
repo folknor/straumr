@@ -30,7 +30,7 @@ impl Pbes2Params {
         iterations: u32,
         cipher: CipherChoice,
         salt_len: usize,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, ParameterError> {
         let profile = Pbes2Limits::WRITE;
         profile.validate_salt_len(salt_len)?;
         let iterations = profile.validate_iterations(iterations)?;
@@ -116,13 +116,13 @@ impl Pbes2Limits {
         min_iterations: u32,
         max_iterations: u32,
         allow_cbc: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, InvalidLimits> {
         if min_salt_len == 0
             || min_salt_len > Pbes2Params::MAX_SALT_LEN
             || min_iterations == 0
             || max_iterations < min_iterations
         {
-            return Err(Error::InvalidLimits);
+            return Err(InvalidLimits);
         }
         Ok(Self {
             min_salt_len,
@@ -155,9 +155,9 @@ impl Pbes2Limits {
         }
     }
 
-    pub(super) fn validate_salt_len(&self, salt_len: usize) -> Result<(), Error> {
+    pub(super) fn validate_salt_len(&self, salt_len: usize) -> Result<(), ParameterError> {
         if !(self.min_salt_len..=Pbes2Params::MAX_SALT_LEN).contains(&salt_len) {
-            return Err(Error::SaltLength {
+            return Err(ParameterError::SaltLength {
                 actual: salt_len,
                 min: self.min_salt_len,
                 max: Pbes2Params::MAX_SALT_LEN,
@@ -166,12 +166,15 @@ impl Pbes2Limits {
         Ok(())
     }
 
-    pub(super) fn validate_iterations(&self, iterations: u32) -> Result<NonZeroU32, Error> {
+    pub(super) fn validate_iterations(
+        &self,
+        iterations: u32,
+    ) -> Result<NonZeroU32, ParameterError> {
         let min = self.min_iterations;
         let max = self.max_iterations;
         NonZeroU32::new(iterations)
             .filter(|count| (min..=max).contains(&count.get()))
-            .ok_or(Error::IterationsOutOfRange {
+            .ok_or(ParameterError::IterationsOutOfRange {
                 iterations,
                 min,
                 max,

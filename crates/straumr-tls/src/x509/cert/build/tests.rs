@@ -737,7 +737,7 @@ fn an_unreadable_extension_hides_nothing() {
                     public: rsa(255),
                     ..sound.clone()
                 },
-                Error::Rsa(RsaError::ModulusBits {
+                Error::RsaKey(RsaError::ModulusBits {
                     bits: 255,
                     policy: RsaPolicy::LEGACY,
                 }),

@@ -70,7 +70,7 @@ fn from_pem_rejects_trailing_bytes() {
 /// and the full `check_for_cert` path accepts the response.
 #[test]
 fn pss_signed_response_verifies_under_its_parameters() {
-    use straumr_crypto::keys::PssParams;
+    use straumr_crypto::rsa::PssParams;
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
     for hash in [
@@ -1436,7 +1436,7 @@ fn check_for_cert_distinguishes_freshness_from_missing_and_invalid_signatures() 
     assert_eq!(
         bad.check_for_cert(&leaf, &issuer, &end),
         Err(OcspCheckError::InvalidSignature(Error::Rsa(
-            straumr_crypto::rsa::Error::Verification
+            straumr_crypto::rsa::VerifyError::Verification
         )))
     );
 }

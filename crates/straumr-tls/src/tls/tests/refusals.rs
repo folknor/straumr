@@ -85,7 +85,7 @@ fn a_peer_without_the_key_of_its_certificate_is_no_bad_certificate() {
     let ends = Ends::new();
     let stolen = SigningKey::Ecdsa(ecdsa_key(b"refusal-other"));
     let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-        straumr_crypto::ec::Error::Verification,
+        straumr_crypto::ec::VerificationFailed,
     ));
     for v in VERSIONS {
         let client = verifying_client(v, v, ends.ca.roots());
@@ -656,7 +656,7 @@ fn a_leaf_with_a_key_that_is_no_use_is_refused_for_the_key() {
     .concat();
     let impossible =
         encode_sequence(&[encode_sequence(&p256), encode_bit_string(&off_curve)].concat());
-    let no_point = crate::x509::Error::Ec(straumr_crypto::ec::Error::InvalidPoint);
+    let no_point = crate::x509::Error::EcKey(straumr_crypto::ec::Error::InvalidPoint);
     let signer = CertSigner::Ecdsa(&ends.ca.ca_key);
     let algorithm = signer.algorithm_identifier();
     for (spki, reason) in [

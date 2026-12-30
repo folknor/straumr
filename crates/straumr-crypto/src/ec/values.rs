@@ -35,7 +35,8 @@ impl<'a> Sec1Point<'a> {
                 let (x, y) = xy.split_at(width);
                 Ok(Self::Uncompressed { x, y })
             }
-            _ => Err(Error::Malformed),
+            [] | [2..=4, ..] => Err(Error::PointLength),
+            _ => Err(Error::PointTag),
         }
     }
 }
@@ -246,7 +247,7 @@ pub(super) struct Affine<C, const L: usize> {
 }
 
 impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
-    /// Reads either SEC 1 form of a point. [`Error::Malformed`] for another length or tag,
+    /// Reads either SEC 1 form of a point. [`Error::PointLength`] or [`Error::PointTag`] for bad framing,
     /// [`Error::InvalidPoint`] for coordinates that are no point of the curve.
     pub(super) fn from_sec1(bytes: &[u8]) -> Result<Self, Error> {
         let len = C::P_BITS.div_ceil(8);

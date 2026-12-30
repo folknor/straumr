@@ -70,7 +70,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
     use crate::tls::opts::EngineIdentity;
 
     let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-        straumr_crypto::ec::Error::Verification,
+        straumr_crypto::ec::VerificationFailed,
     ));
     const VERIFY: Message = Message::CertificateVerify;
     let unoffered = Error::from(ProtocolFault::UnofferedScheme(VERIFY));
@@ -208,9 +208,9 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
     use crate::tls::opts::EngineIdentity;
     use crate::x509::Error as X509Error;
 
-    let invalid = Error::PeerSignatureInvalid(X509Error::Ec(straumr_crypto::ec::Error::Der(
-        straumr_crypto::der::Error::Truncated,
-    )));
+    let invalid = Error::PeerSignatureInvalid(X509Error::EcSignature(
+        straumr_crypto::ec::SignatureError::Der(straumr_crypto::der::Error::Truncated),
+    ));
     for by in [End::Server, End::Client] {
         let from = if by == End::Server {
             Message::ServerKeyExchange

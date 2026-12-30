@@ -257,7 +257,9 @@ impl Keys {
                 .map_err(failed("ML-DSA key generation")),
             Kind::Rsa => {
                 let pem = if self.drawn % 2 == 1 { RSA_A } else { RSA_B };
-                RsaPrivateKey::from_pkcs1_pem(pem)
+                straumr_crypto::keys::PrivateKeyReadOptions::new()
+                    .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+                    .read_pem_as::<RsaPrivateKey>(pem)
                     .map(|key| Key::Rsa(Box::new(key)))
                     .map_err(failed("RSA test key"))
             }
@@ -702,7 +704,9 @@ fn rsa_fixtures(dir: &Path, original: &Path) -> Result<u64, Failure> {
         let path = original.join(format!("rsa{bits}.pem"));
         let pem =
             String::from_utf8(crate::common::read_fixture(&path)?).map_err(failed("RSA PEM"))?;
-        let key = RsaPrivateKey::from_pkcs1_pem(&pem)
+        let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(&pem)
             .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
         let found = key.modulus().bit_len();
         if found != bits {

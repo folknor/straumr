@@ -102,7 +102,10 @@ fn pki_ps256_and_thumbprints() {
         rsa::RsaPrivateKey,
     };
     let pem = straumr_test_support::pem::RSA_2048;
-    let rsa = RsaPrivateKey::from_pkcs1_pem(pem).unwrap();
+    let rsa = straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(pem)
+        .unwrap();
     for signer in [
         Ps256Signer::from_pem(pem),
         Ps256Signer::from_pem(&rsa.to_pkcs8_pem()),
@@ -139,10 +142,16 @@ fn pki_ps256_and_thumbprints() {
     let public = AnyPublicKey::Rsa(signer.public_key());
     let (own, own_pss) = (
         certify(&CertSigner::Rsa(
-            &RsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+            &straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+                .read_pem_as::<RsaPrivateKey>(pem)
+                .unwrap(),
         )),
         certify(&CertSigner::RsaPss(
-            &RsaPrivateKey::from_pkcs1_pem(pem).unwrap(),
+            &straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+                .read_pem_as::<RsaPrivateKey>(pem)
+                .unwrap(),
             HashId::Sha256,
         )),
     );
@@ -314,7 +323,7 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
     let mut broken = g.leaf.to_der().to_vec();
     *broken.last_mut().unwrap() ^= 1;
     let unknown = straumr_crypto::oid!(1, 2, 3, 4);
-    let wrong = straumr_tls::x509::Error::Ec(straumr_crypto::ec::Error::Verification);
+    let wrong = straumr_tls::x509::Error::Ec(straumr_crypto::ec::VerificationFailed);
     vec![
         sound("a sound chain", None),
         Row {

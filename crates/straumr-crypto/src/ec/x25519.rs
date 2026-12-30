@@ -15,9 +15,7 @@ use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
 use crate::zeroize::{SecretArray, Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Errors from reading an X25519 private key and from agreeing on a secret.
-///
-/// An agreement has one way to fail, [`SmallOrderPeer`](Self::SmallOrderPeer).
+/// Agreement failed because the peer supplied a small-order point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum X25519Error {
@@ -27,52 +25,17 @@ pub enum X25519Error {
     /// check for this and abort; RFC 8446 §7.4.2 makes it a MUST, aborting the
     /// handshake with `illegal_parameter`.
     SmallOrderPeer,
-    /// The encoding of a private key is not valid DER or PEM, or not that of RFC 8410.
-    Der(crate::der::Error),
-    /// The algorithm that a PKCS#8 structure names is not `id-X25519`. The file can be a
-    /// sound key for something else.
-    UnexpectedAlgorithm,
-    /// The inner private OCTET STRING must contain exactly 32 bytes.
-    PrivateKeyLength,
-    /// The public key in the envelope differs from the derived one.
-    PublicKeyMismatch,
 }
-
 impl core::fmt::Display for X25519Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::SmallOrderPeer => {
                 "X25519 peer public key is a small-order / contributory-failure point"
             }
-            Self::Der(_) => "the X25519 key cannot be read",
-            Self::UnexpectedAlgorithm => "the algorithm of the private key is not id-X25519",
-            Self::PrivateKeyLength => "X25519 private key must contain 32 octets",
-            Self::PublicKeyMismatch => "embedded X25519 public key does not match the private key",
         })
     }
 }
-
-impl core::error::Error for X25519Error
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Der(cause) => Some(cause),
-            Self::SmallOrderPeer
-            | Self::UnexpectedAlgorithm
-            | Self::PrivateKeyLength
-            | Self::PublicKeyMismatch => None,
-        }
-    }
-}
-
-impl From<crate::der::Error> for X25519Error {
-    fn from(cause: crate::der::Error) -> Self {
-        Self::Der(cause)
-    }
-}
-
+impl core::error::Error for X25519Error {}
 /// The only constructor performs RFC 7748 §5 decoding on a guarded copy.
 pub(crate) struct ClampedScalar(Zeroizing<[u8; 32]>);
 
@@ -322,59 +285,6 @@ impl X25519PublicKey {
     }
 }
 
-crate::keys::pkcs8::pkcs8_writers!(X25519PrivateKey);
-
-/// PKCS#8 v1 (RFC 8410) private-key serialization: the `id-X25519` OID and the
-/// raw 32-byte scalar.
-impl X25519PrivateKey {
-    /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
-    pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
-        // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
-        let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar[..]);
-        let algorithm = crate::keys::Codec::X25519.fixed();
-        crate::keys::pkcs8::encode(&algorithm, &key)
-    }
-
-    /// Parses a PKCS#8 `OneAsymmetricKey` DER structure (see
-    /// [`keys::pkcs8`](crate::keys::pkcs8)). An algorithm other than `id-X25519` is
-    /// [`X25519Error::UnexpectedAlgorithm`].
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, X25519Error> {
-        let info = crate::keys::pkcs8::PrivateKeyInfo::parse(der)?;
-        Self::from_pkcs8_info(&info)
-    }
-
-    pub(crate) fn from_pkcs8_info(
-        info: &crate::keys::pkcs8::PrivateKeyInfo<'_>,
-    ) -> Result<Self, X25519Error> {
-        if crate::keys::Codec::of(info.algorithm().oid()) != Some(crate::keys::Codec::X25519) {
-            return Err(X25519Error::UnexpectedAlgorithm);
-        }
-        // RFC 8410 §3 forbids parameters and §7 wraps the raw key once more.
-        crate::keys::Codec::X25519.check_fixed(info.algorithm())?;
-        let mut inner = crate::der::Reader::new(info.private_key());
-        let Ok(scalar) = <&[u8; 32]>::try_from(inner.read_octet_string()?) else {
-            return Err(X25519Error::PrivateKeyLength);
-        };
-        inner.finish()?;
-        let key = Self::from_bytes(scalar);
-        if info
-            .public_key()
-            .is_some_and(|bits| bits != key.public_key().as_bytes())
-        {
-            return Err(X25519Error::PublicKeyMismatch);
-        }
-        Ok(key)
-    }
-
-    /// Parses a PKCS#8 PEM private key, as [`from_pkcs8_der`](Self::from_pkcs8_der).
-    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, X25519Error> {
-        Self::from_pkcs8_der(&crate::der::pem_decode_secret(
-            pem,
-            crate::der::PemLabel::PrivateKey,
-        )?)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,7 +343,10 @@ mod tests {
         let pem = "-----BEGIN PRIVATE KEY-----\n\
                    MC4CAQAwBQYDK2VuBCIEIBDbvDuVda/X1UZ3g65tEsm+q+F6ZGOwACWUqgSKcElA\n\
                    -----END PRIVATE KEY-----\n";
-        let sk = X25519PrivateKey::from_pkcs8_pem(pem).expect("parse openssl x25519");
+        let sk = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<X25519PrivateKey>(pem)
+            .expect("parse openssl x25519");
         assert_eq!(
             *sk.as_bytes(),
             from_hex::<32>("10dbbc3b9575afd7d5467783ae6d12c9beabe17a6463b0002594aa048a704940")
@@ -453,7 +366,10 @@ mod tests {
         let sk = X25519PrivateKey::from_bytes(&scalar);
         let pem = sk.to_pkcs8_pem();
         assert!(pem.contains("BEGIN PRIVATE KEY"));
-        let sk2 = X25519PrivateKey::from_pkcs8_pem(&pem).expect("parse pkcs8");
+        let sk2 = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<X25519PrivateKey>(&pem)
+            .expect("parse pkcs8");
         assert_eq!(*sk2.as_bytes(), scalar);
         assert_eq!(sk2.public_key(), sk.public_key());
     }
@@ -467,7 +383,11 @@ mod tests {
             .to_vec();
         der.push(0xff);
         der.push(0x00);
-        assert!(X25519PrivateKey::from_pkcs8_der(&der).is_err());
+        assert!(
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<X25519PrivateKey>(&der)
+                .is_err()
+        );
     }
 
     #[test]
@@ -490,7 +410,9 @@ mod tests {
         pubkey_field.extend_from_slice(&pub_bitstring);
         let der = encode_sequence(&[version, algid, privkey, pubkey_field].concat());
 
-        let parsed = X25519PrivateKey::from_pkcs8_der(&der).expect("v2 parse");
+        let parsed = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<X25519PrivateKey>(&der)
+            .expect("v2 parse");
         assert_eq!(*parsed.as_bytes(), scalar);
         assert_eq!(parsed.public_key(), pub_enc);
 
@@ -498,7 +420,11 @@ mod tests {
         let mut wrong = der.clone();
         let last = wrong.len() - 1;
         wrong[last] ^= 0x01;
-        assert!(X25519PrivateKey::from_pkcs8_der(&wrong).is_err());
+        assert!(
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<X25519PrivateKey>(&wrong)
+                .is_err()
+        );
 
         // So are bytes after the CurvePrivateKey inside the privateKey wrapper.
         let privkey = encode_octet_string(
@@ -512,7 +438,11 @@ mod tests {
             ]
             .concat(),
         );
-        assert!(X25519PrivateKey::from_pkcs8_der(&der).is_err());
+        assert!(
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<X25519PrivateKey>(&der)
+                .is_err()
+        );
     }
 
     #[test]

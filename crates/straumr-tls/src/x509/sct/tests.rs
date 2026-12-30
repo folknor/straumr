@@ -499,7 +499,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     tampered.timestamp = CtTimestamp(ts + 5);
     assert_eq!(
         standalone(&tampered, &leaf_der, core::slice::from_ref(&log.log), now),
-        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification))
+        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::VerificationFailed))
     );
     // Tampered signature bytes → BadSignature.
     let mut badsig = sct.clone();
@@ -507,7 +507,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
     badsig.signature[n - 1] ^= 0x01;
     assert_eq!(
         standalone(&badsig, &leaf_der, core::slice::from_ref(&log.log), now),
-        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification))
+        SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::VerificationFailed))
     );
     // Future timestamp (now before the SCT) → FutureTimestamp.
     assert_eq!(
@@ -708,7 +708,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     for (checked, expected) in [
         (
             check(&wrong_issuer, &log, now),
-            SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::Error::Verification)),
+            SctVerification::BadSignature(Error::Ec(straumr_crypto::ec::VerificationFailed)),
         ),
         (
             check(&issuer, &make_test_log(b"nope"), now),

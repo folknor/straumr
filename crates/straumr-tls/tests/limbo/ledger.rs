@@ -132,7 +132,7 @@ fn answers() -> Vec<(&'static str, Option<Refusal>)> {
     use CertificateReason::{ForbiddenKeyUsage, InvalidSignature, Limit, MissingKeyUsage};
     let leaf = |reason| Some((reason, Some(0)));
     let limit = |limit| Some((Limit(limit), None));
-    let wrong = Error::MlDsa(mldsa::Error::Verification);
+    let wrong = Error::MlDsa(mldsa::VerifyError::Verification);
     vec![
         ("rfc9881::ml-dsa-44", None),
         ("rfc9881::ml-dsa-65", None),
@@ -187,7 +187,7 @@ fn census() -> Vec<(usize, Refusal)> {
     let malformed = |fault| Malformed(Some(Error::Malformed(fault)));
     let candidate = |reason| RejectedIssuerCandidate(Box::new(reason));
     let constraint = |list, rule| candidate(malformed(Fault::Constraint(list, rule)));
-    let signature = InvalidSignature(Some(Error::MlDsa(mldsa::Error::Verification)));
+    let signature = InvalidSignature(Some(Error::MlDsa(mldsa::VerifyError::Verification)));
     let sequence = der::Error::UnexpectedTag {
         expected: 0x30,
         found: 0x65,

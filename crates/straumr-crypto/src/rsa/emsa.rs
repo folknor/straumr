@@ -17,7 +17,7 @@
 //! SHAKE128 or SHAKE256 as the hash *and* - squeezed directly, no MGF1
 //! counter - as the mask generation function).
 
-use super::{Error, Pkcs1Digest};
+use super::Pkcs1Digest;
 use crate::ct::ConstantTimeEq;
 use crate::hash::{Digest, ExtendableOutput, Shake128, Shake256, XofReader};
 use alloc::{vec, vec::Vec};
@@ -33,7 +33,7 @@ pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
     k >= pkcs1_required::<D>()
 }
 
-fn pkcs1_required<D: Pkcs1Digest>() -> usize {
+pub(super) fn pkcs1_required<D: Pkcs1Digest>() -> usize {
     D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
@@ -72,9 +72,12 @@ impl PssLayout {
 
 /// EMSA-PKCS1-v1_5 (RFC 8017 §9.2) in `k` octets:
 /// `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
-pub(super) fn pkcs1_encode<D: Pkcs1Digest>(msg: &[u8], k: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn pkcs1_encode<D: Pkcs1Digest>(
+    msg: &[u8],
+    k: usize,
+) -> Result<Vec<u8>, crate::rsa::SignError> {
     if !pkcs1_fits::<D>(k) {
-        return Err(Error::Pkcs1Capacity {
+        return Err(crate::rsa::SignError::Pkcs1Capacity {
             available: k,
             required: pkcs1_required::<D>(),
         });
@@ -248,9 +251,9 @@ pub(super) fn pss_encode<S: PssHasher>(
     msg: &[u8],
     em_bits: usize,
     salt_len: usize,
-    fill_salt: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-) -> Result<Vec<u8>, Error> {
-    let capacity = Error::PssCapacity {
+    fill_salt: impl FnOnce(&mut [u8]) -> Result<(), crate::rsa::SignError>,
+) -> Result<Vec<u8>, crate::rsa::SignError> {
+    let capacity = crate::rsa::SignError::PssCapacity {
         available: em_bits.div_ceil(8),
         digest: S::H_LEN,
         salt: salt_len,
@@ -290,14 +293,14 @@ pub(super) fn pss_verify<S: PssHasher>(
     msg: &[u8],
     em: &mut [u8],
     layout: PssLayout,
-) -> Result<(), Error> {
+) -> Result<(), crate::rsa::VerifyError> {
     if em.len() != layout.width || em[layout.digest.end] != 0xbc {
-        return Err(Error::Verification);
+        return Err(crate::rsa::VerifyError::Verification);
     }
     let (db, tail) = em.split_at_mut(layout.digest.start);
     let h = &tail[..layout.digest.len()];
     if db[0] & !layout.mask != 0 {
-        return Err(Error::Verification);
+        return Err(crate::rsa::VerifyError::Verification);
     }
     S::mask_xor(h, db);
     db[0] &= layout.mask;
@@ -305,7 +308,7 @@ pub(super) fn pss_verify<S: PssHasher>(
         Some(range) => {
             let ps_len = range.start - 1;
             if db[..ps_len].iter().any(|&b| b != 0) || db[ps_len] != 0x01 {
-                return Err(Error::Verification);
+                return Err(crate::rsa::VerifyError::Verification);
             }
             &db[range]
         }
@@ -314,7 +317,7 @@ pub(super) fn pss_verify<S: PssHasher>(
             // exactly 0x01 (everything before it is the zero PS).
             match db.iter().position(|&b| b != 0) {
                 Some(i) if db[i] == 0x01 => &db[i + 1..],
-                _ => return Err(Error::Verification),
+                _ => return Err(crate::rsa::VerifyError::Verification),
             }
         }
     };
@@ -334,7 +337,7 @@ pub(super) fn pss_verify<S: PssHasher>(
     if h_prime.as_ref().ct_eq(h).declassify() {
         Ok(())
     } else {
-        Err(Error::Verification)
+        Err(crate::rsa::VerifyError::Verification)
     }
 }
 
@@ -345,7 +348,6 @@ mod tests {
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
     // These run on the embedded test key, parsed from a PEM fixture (`der`).
-    use crate::rsa::Error;
     use crate::test_util::rsa_test_key_a;
 
     /// (a) A genuine PSS signature still verifies, and (b) `s + n` is rejected.
@@ -390,7 +392,7 @@ mod tests {
         assert_ne!(mal, sig, "s + n must differ from s");
         assert_eq!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, msg, &mal),
-            Err(Error::Verification),
+            Err(crate::rsa::VerifyError::Verification),
             "PSS s + n must be rejected (RSAVP1 step 1)"
         );
     }
@@ -430,7 +432,7 @@ mod tests {
             assert_ne!(mal, sig);
             assert_eq!(
                 public.verify_pkcs1v15::<Sha256>(&msg, &mal),
-                Err(Error::Verification),
+                Err(crate::rsa::VerifyError::Verification),
                 "s + n must be rejected (RSAVP1 step 1)"
             );
             return; // found a representable s + n and asserted rejection.
@@ -522,24 +524,28 @@ mod tests {
             expect.push(0xbc);
 
             // Through the encoder.
-            let fill = |salt: &mut [u8]| drbg().try_fill_bytes(salt).map_err(Error::Entropy);
+            let fill = |salt: &mut [u8]| {
+                drbg()
+                    .try_fill_bytes(salt)
+                    .map_err(crate::rsa::SignError::Entropy)
+            };
             let em = super::pss_encode::<ShakeScheme<X>>(msg, em_bits, s_len, fill).unwrap();
             assert_eq!(em, expect, "hLen={h_len} emBits={em_bits}");
 
             let verify = |msg: &[u8], salt_len| {
                 let layout = super::PssLayout::new::<ShakeScheme<X>>(em_bits, salt_len)
-                    .ok_or(Error::Verification)?;
+                    .ok_or(crate::rsa::VerifyError::Verification)?;
                 super::pss_verify::<ShakeScheme<X>>(msg, &mut em.clone(), layout)
             };
             assert_eq!(verify(msg, super::SaltMode::Exact(s_len)), Ok(()));
             assert_eq!(verify(msg, super::SaltMode::Recover), Ok(()));
             assert_eq!(
                 verify(msg, super::SaltMode::Exact(s_len - 1)),
-                Err(Error::Verification)
+                Err(crate::rsa::VerifyError::Verification)
             );
             assert_eq!(
                 verify(b"other", super::SaltMode::Exact(s_len)),
-                Err(Error::Verification)
+                Err(crate::rsa::VerifyError::Verification)
             );
         }
         check::<Shake128>(b"rfc 8702", 2047);

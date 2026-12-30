@@ -37,7 +37,7 @@ fn a_handshake_signature_is_one_that_was_offered() {
             let (own, fine) = (leaf.key.as_ref(), Ok(Some(0x0503)));
             const WRONG: Refusal = |_| {
                 Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-                    straumr_crypto::ec::Error::Verification,
+                    straumr_crypto::ec::VerificationFailed,
                 ))
             };
             let (wrong, nothing) = (Err(WRONG), Err(UNOFFERED));
@@ -106,7 +106,7 @@ fn a_client_that_has_only_rsa_left_is_as_strict_with_it() {
         });
         const WRONG: Refusal = |_| {
             Error::PeerSignatureInvalid(crate::x509::Error::Rsa(
-                straumr_crypto::rsa::Error::Verification,
+                straumr_crypto::rsa::VerifyError::Verification,
             ))
         };
         for (scheme, key, client, server) in [
@@ -199,7 +199,7 @@ fn a_client_that_checks_no_chain_still_checks_the_signature() {
                 (
                     &stranger.key,
                     Err(Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-                        straumr_crypto::ec::Error::Verification,
+                        straumr_crypto::ec::VerificationFailed,
                     ))),
                 ),
             ] {

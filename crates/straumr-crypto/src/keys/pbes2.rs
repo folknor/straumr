@@ -94,21 +94,116 @@ pub enum CipherChoice {
 
 mod limits;
 pub use limits::{Pbes2Limits, Pbes2Params};
-/// Errors returned by [`encrypt`] and [`decrypt`] and their variants. A reader
-/// of private keys preserves the envelope cause.
+/// Invalid reader bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidLimits;
+impl core::fmt::Display for InvalidLimits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("invalid PBES2 reader limits")
+    }
+}
+impl core::error::Error for InvalidLimits {}
+
+/// Bounds shared by the writer and reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterError {
+    /// The PBKDF2 salt is outside the accepted range.
+    SaltLength {
+        /// Observed salt length.
+        actual: usize,
+        /// Minimum allowed length.
+        min: usize,
+        /// Maximum allowed length.
+        max: usize,
+    },
+    /// The PBKDF2 iteration count lies outside the accepted range.
+    IterationsOutOfRange {
+        /// The count the envelope carries.
+        iterations: u32,
+        /// The smallest count accepted.
+        min: u32,
+        /// The largest count accepted.
+        max: u32,
+    },
+}
+
+impl core::fmt::Display for ParameterError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SaltLength { actual, min, max } => write!(
+                f,
+                "PBKDF2 salt length {actual} outside the accepted {min}..={max}"
+            ),
+            Self::IterationsOutOfRange {
+                iterations,
+                min,
+                max,
+            } => write!(
+                f,
+                "PBES2 iteration count {iterations} outside the accepted {min}..={max}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ParameterError {}
+impl From<ParameterError> for Error {
+    fn from(e: ParameterError) -> Self {
+        match e {
+            ParameterError::SaltLength { actual, min, max } => {
+                Self::SaltLength { actual, min, max }
+            }
+            ParameterError::IterationsOutOfRange {
+                iterations,
+                min,
+                max,
+            } => Self::IterationsOutOfRange {
+                iterations,
+                min,
+                max,
+            },
+        }
+    }
+}
+/// Failures while writing an encrypted key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptError {
+    /// Internal padding or parameter encoding failed.
+    Encoding,
+    /// Storage for the payload could not be reserved.
+    Capacity,
+    /// The generator could not supply the salt or initialization vector.
+    Entropy(RngError),
+    /// GCM could not encrypt the supplied plaintext.
+    Encryption(crate::cipher::AeadLengthError),
+}
+impl core::fmt::Display for EncryptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
+            Self::Encryption(_) => f.write_str("PBES2 encryption failed"),
+            Self::Encoding => f.write_str("PBES2 encoding failed"),
+            Self::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
+        }
+    }
+}
+impl core::error::Error for EncryptError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Entropy(e) => Some(e),
+            Self::Encryption(e) => Some(e),
+            Self::Capacity | Self::Encoding => None,
+        }
+    }
+}
+/// Errors returned by [`decrypt`] and its variants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// Storage for the payload could not be reserved.
     Capacity,
-    /// The configured reader bounds are impossible.
-    InvalidLimits,
-    /// The generator could not supply the salt or initialization vector.
-    Entropy(RngError),
     /// The outer envelope or its parameters failed DER or PEM decoding.
     Der(crate::der::Error),
-    /// GCM could not encrypt the supplied plaintext.
-    Encryption(crate::cipher::AeadLengthError),
     /// A field has the wrong size or a value outside its supported range.
     BadEncoding,
     /// Unsupported encryption scheme.
@@ -162,11 +257,8 @@ impl From<crate::der::Error> for Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
             Error::Der(_) => f.write_str("the encrypted private key cannot be read"),
-            Error::Encryption(_) => f.write_str("PBES2 encryption failed"),
             Error::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
-            Error::InvalidLimits => f.write_str("invalid PBES2 reader limits"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
             Error::UnsupportedScheme => f.write_str("unsupported encryption scheme"),
             Error::UnsupportedKdf => f.write_str("unsupported PBES2 key derivation algorithm"),
@@ -200,8 +292,6 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
-            Self::Encryption(cause) => Some(cause),
-            Self::Entropy(cause) => Some(cause),
             _ => None,
         }
     }
@@ -210,12 +300,23 @@ where
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
 const PEM_LABEL: PemLabel = crate::keys::PrivateFormat::Encrypted.label();
 
-fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Capacity> {
     let mut buf = Zeroizing::new(Vec::new());
-    buf.try_reserve_exact(bytes.len().checked_add(extra).ok_or(Error::Capacity)?)
-        .map_err(|_allocation| Error::Capacity)?;
+    buf.try_reserve_exact(bytes.len().checked_add(extra).ok_or(Capacity)?)
+        .map_err(|_allocation| Capacity)?;
     buf.extend_from_slice(bytes);
     Ok(buf)
+}
+struct Capacity;
+impl From<Capacity> for Error {
+    fn from(_: Capacity) -> Self {
+        Self::Capacity
+    }
+}
+impl From<Capacity> for EncryptError {
+    fn from(_: Capacity) -> Self {
+        Self::Capacity
+    }
 }
 
 /// Borrowed plaintext octets for encryption. No parsing is implied.
@@ -245,25 +346,28 @@ pub fn encrypt(
     Password(password): Password<'_>,
     params: &Pbes2Params,
     rng: &mut impl CryptoRng,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Vec<u8>, EncryptError> {
     let kdf = params.kdf;
 
     // 1. Salt.
     let mut salt = alloc::vec![0u8; params.salt_len];
-    rng.try_fill_bytes(&mut salt).map_err(Error::Entropy)?;
+    rng.try_fill_bytes(&mut salt)
+        .map_err(EncryptError::Entropy)?;
 
     // 2. Derive a 32-byte AES-256 key.
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     derive_key(password, &salt, &kdf, &mut key);
 
     // 3. Encrypt.
-    let cipher = CipherParams::generate(params.cipher, rng)?;
+    let cipher = CipherParams::generate(params.cipher, rng).map_err(EncryptError::Entropy)?;
     let cipher_algid = cipher.encode();
     let ciphertext = match cipher {
         CipherParams::Aes256Gcm { nonce } => {
             let gcm = Aead::new(&AeadKey::aes_256_gcm(key));
             let mut buf = payload(pkcs8_der, AeadTag::LEN)?;
-            let tag = gcm.seal(nonce, &[], &mut buf).map_err(Error::Encryption)?;
+            let tag = gcm
+                .seal(nonce, &[], &mut buf)
+                .map_err(EncryptError::Encryption)?;
             buf.extend_from_slice(&tag.0);
             buf
         }
@@ -271,14 +375,12 @@ pub fn encrypt(
             let pad_len = Cbc::BLOCK_LEN - (pkcs8_der.len() % Cbc::BLOCK_LEN);
             let mut buf = payload(pkcs8_der, pad_len)?;
             // Between 1 and 16, so this does not fail.
-            let Ok(pad) = u8::try_from(pad_len) else {
-                return Err(Error::BadEncoding);
-            };
+            let pad = u8::try_from(pad_len).map_err(|_cause| EncryptError::Encoding)?;
             buf.extend(core::iter::repeat_n(pad, pad_len));
             let mut cbc = Cbc::new(Aes256::new(&key), &iv);
             drop(key);
             cbc.encrypt(&mut buf)
-                .map_err(|crate::cipher::InvalidLength| Error::BadEncoding)?;
+                .map_err(|_cause| EncryptError::Encoding)?;
             buf
         }
     };
@@ -290,7 +392,7 @@ pub fn encrypt(
     // 5. Outer AlgorithmIdentifier.
     let outer_algid = algorithm_identifier(
         algorithm_oid::PBES2,
-        crate::der::Parameters::element(&pbes2_params)?,
+        crate::der::Parameters::element(&pbes2_params).map_err(|_cause| EncryptError::Encoding)?,
     );
 
     // 6. Final EncryptedPrivateKeyInfo.
@@ -399,7 +501,7 @@ fn open_envelope(
     clippy::map_err_ignore,
     reason = "a wrong password and damaged ciphertext or plaintext must look alike"
 )]
-pub(crate) fn decrypt_private_key<T>(
+pub(super) fn decrypt_private_key<T>(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
@@ -419,7 +521,7 @@ pub fn encrypt_pem(
     password: Password<'_>,
     params: &Pbes2Params,
     rng: &mut impl CryptoRng,
-) -> Result<String, Error> {
+) -> Result<String, EncryptError> {
     Ok(pem_encode(
         PEM_LABEL,
         &encrypt(pkcs8_der, password, params, rng)?,

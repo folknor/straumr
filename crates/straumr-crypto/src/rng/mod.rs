@@ -138,13 +138,13 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 ///
 /// ```
 /// use straumr_crypto::rng::{EntropySource, RngError};
-/// use straumr_crypto::rsa::{RsaPrivateKey, Error};
+/// use straumr_crypto::rsa::{RsaPrivateKey, GenerationError};
 ///
-/// fn make(mut source: &dyn EntropySource) -> Result<RsaPrivateKey, Error> {
+/// fn make(mut source: &dyn EntropySource) -> Result<RsaPrivateKey, GenerationError> {
 ///     RsaPrivateKey::try_generate(3072, &mut source)
 /// }
 /// # let dry = straumr_crypto::rng::entropy_source(|_| Err(RngError::Unavailable));
-/// # assert_eq!(make(&*dry).err(), Some(Error::Entropy(RngError::Unavailable)));
+/// # assert_eq!(make(&*dry).err(), Some(GenerationError::Entropy(RngError::Unavailable)));
 /// ```
 pub trait EntropySource: Send + Sync {
     /// Fills all of `dest` with cryptographically secure random bytes.

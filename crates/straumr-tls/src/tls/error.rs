@@ -470,9 +470,9 @@ pub enum Error {
     /// The exporter is unavailable or its arguments were refused. No alert is queued.
     Exporter(ExporterFault),
     /// Our RSA signer failed before it could produce a signature.
-    RsaSigning(straumr_crypto::rsa::Error),
+    RsaSigning(straumr_crypto::rsa::SignError),
     /// ML-DSA signing failed after the random draw.
-    MlDsaSigning(straumr_crypto::mldsa::Error),
+    MlDsaSigning(straumr_crypto::mldsa::SignError),
     /// A bound on what this side takes, keeps or may protect was reached, and which. The rest
     /// of what is wrong with a message has other variants.
     Limit(TlsLimit),

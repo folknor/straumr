@@ -79,7 +79,7 @@ pub(super) fn pack_hints(p: Params, sig: &mut [u8], hints: &[Poly]) {
 
 // FIPS 204 HintBitUnpack. Counts are cumulative. Only positions within
 // the same polynomial have to increase. Unused slots must all be zero.
-pub(super) fn unpack_hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, Error> {
+pub(super) fn unpack_hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, MalformedSignature> {
     let fields = p.signature();
     let positions = &input[fields.positions];
     let ends = &input[fields.ends];
@@ -87,9 +87,9 @@ pub(super) fn unpack_hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, Error> 
     let mut start = 0;
     for &end in ends {
         let end = usize::from(end);
-        let row = positions.get(start..end).ok_or(Error::MalformedSignature)?;
+        let row = positions.get(start..end).ok_or(MalformedSignature)?;
         if row.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::MalformedSignature);
+            return Err(MalformedSignature);
         }
         let mut v = Poly::zero();
         for &j in row {
@@ -99,7 +99,7 @@ pub(super) fn unpack_hints(p: Params, input: &[u8]) -> Result<Vec<Poly>, Error> 
         start = end;
     }
     if positions[start..].iter().any(|&v| v != 0) {
-        return Err(Error::MalformedSignature);
+        return Err(MalformedSignature);
     }
     Ok(out)
 }

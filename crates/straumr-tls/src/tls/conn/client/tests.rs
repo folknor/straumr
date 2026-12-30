@@ -584,7 +584,7 @@ fn chain_verification_without_a_clock_fails_closed() {
     assert_eq!(verify_with(pinned, false), unfit);
 
     // The vector of the signature belongs to the message, and what is in it does not.
-    let length = straumr_crypto::rsa::Error::InvalidLength;
+    let length = straumr_crypto::rsa::VerifyError::InvalidLength;
     let invalid = Error::PeerSignatureInvalid(crate::x509::Error::Rsa(length));
     let form = |field, rule| Message::CertificateVerify.field(field).breaks(rule);
     for (vector, expected, alert) in [

@@ -43,7 +43,7 @@ fn encrypt_reports_partial_entropy_failure() {
                     &params,
                     &mut FailsAfter(successes)
                 ),
-                Err(Error::Entropy(RngError::Unavailable))
+                Err(EncryptError::Entropy(RngError::Unavailable))
             );
         }
     }
@@ -58,7 +58,7 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     let mut rng = test_rng(b"seed");
     assert_eq!(
         short_salt,
-        Err(Error::SaltLength {
+        Err(ParameterError::SaltLength {
             actual: 7,
             min: 8,
             max: 1024
@@ -76,7 +76,7 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     ] {
         assert_eq!(
             Pbes2Params::new(Prf::Sha512, iterations, CipherChoice::Aes256Gcm, 16),
-            Err(Error::IterationsOutOfRange {
+            Err(ParameterError::IterationsOutOfRange {
                 iterations,
                 min,
                 max,
@@ -100,10 +100,7 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
 #[test]
 fn checked_envelope_profiles() {
     for (salt, min, max) in [(0, 1, 1), (1025, 1, 1), (1, 0, 1), (1, 2, 1)] {
-        assert_eq!(
-            Pbes2Limits::new(salt, min, max, false),
-            Err(Error::InvalidLimits)
-        );
+        assert_eq!(Pbes2Limits::new(salt, min, max, false), Err(InvalidLimits));
     }
     assert!(Pbes2Limits::new(1024, 1, 1, false).is_ok());
     let docs = include_str!("../../../../../docs/tls-trust.md");
@@ -179,7 +176,7 @@ fn encrypt_rejects_oversized_salt() {
             CipherChoice::Aes256Gcm,
             Pbes2Params::MAX_SALT_LEN + 1
         ),
-        Err(Error::SaltLength {
+        Err(ParameterError::SaltLength {
             actual: 1025,
             min: 8,
             max: 1024
@@ -289,12 +286,14 @@ fn a_changed_cbc_envelope_can_hold_another_key() {
             .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
             .unwrap();
         let read = |blob: &[u8]| {
-            AnyPrivateKey::from_pkcs8_der(blob, PrivateKeyReadOptions::new().password(b"pass")).map(
-                |key| match key {
+            PrivateKeyReadOptions::new()
+                .password(b"pass")
+                .read_der(blob)
+                .map(|loaded| loaded.key)
+                .map(|key| match key {
                     AnyPrivateKey::X25519(key) => *key.as_bytes(),
                     other => panic!("{other:?}"),
-                },
-            )
+                })
         };
         assert_eq!(read(&blob), Ok([42; 32]));
         // The structure is in front of the key and as long as a block. The key has two and

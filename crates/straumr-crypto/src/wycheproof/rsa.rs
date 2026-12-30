@@ -84,7 +84,9 @@ fn public_key(group: &Fields, pss_spki: bool) -> RsaPublicKey {
 }
 
 fn private_key(group: &Fields) -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs8_der(&group.hex("privateKeyPkcs8")).expect("PKCS#8")
+    crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<RsaPrivateKey>(&group.hex("privateKeyPkcs8"))
+        .expect("PKCS#8")
 }
 
 /// PKCS#1 v1.5 verification. `MissingNull` cases (`acceptable`) are

@@ -92,7 +92,7 @@ impl Blinder {
         mut nonce: u32,
         salt: &BlindingSalt,
         c: &BoxedUint,
-    ) -> Result<Self, crate::rsa::Error> {
+    ) -> Result<Self, crate::rsa::SignError> {
         let public = &key.public;
         find_blinder(|attempt| {
             if attempt != 0 {
@@ -175,8 +175,8 @@ impl BlindingCache {
         &self,
         mont: &BoxedMontModulus,
         t: Digit,
-        refresh: impl FnOnce() -> Result<Blinder, crate::rsa::Error>,
-    ) -> Result<Option<Blinder>, crate::rsa::Error> {
+        refresh: impl FnOnce() -> Result<Blinder, crate::rsa::SignError>,
+    ) -> Result<Option<Blinder>, crate::rsa::SignError> {
         let Some(mut slot) = self.walk.try_lock() else {
             straumr_diagnostics::report!(straumr_diagnostics::Event::RsaBlindingCacheBusy);
             return Ok(None);
@@ -212,8 +212,8 @@ impl BlindingCache {
 pub(in crate::rsa) fn blinding_pair(
     key: &RsaPrivateKey,
     t: Digit,
-    refresh: impl FnOnce() -> Result<Blinder, crate::rsa::Error>,
-) -> Result<Option<Blinder>, crate::rsa::Error> {
+    refresh: impl FnOnce() -> Result<Blinder, crate::rsa::SignError>,
+) -> Result<Option<Blinder>, crate::rsa::SignError> {
     key.blinding.cache.take(&key.public.mont, t, refresh)
 }
 
@@ -360,13 +360,15 @@ pub(in crate::rsa) fn derive_blinder(
 }
 
 // Bound work even for factors that are not prime.
-fn find_blinder<T>(mut candidate: impl FnMut(u32) -> Option<T>) -> Result<T, crate::rsa::Error> {
+fn find_blinder<T>(
+    mut candidate: impl FnMut(u32) -> Option<T>,
+) -> Result<T, crate::rsa::SignError> {
     for attempt in 0..BLINDER_ATTEMPTS {
         if let Some(r) = candidate(attempt) {
             return Ok(r);
         }
     }
-    Err(crate::rsa::Error::Search(crate::rsa::Search::Blinder))
+    Err(crate::rsa::SignError::Search(crate::rsa::Search::Blinder))
 }
 
 /// The per-operation multiplier index `t ∈ 0..16` of the cached blinding
@@ -394,6 +396,6 @@ fn blinder_search_stops_after_repeated_rejection() {
     assert_eq!(find_blinder(|i| (i == last).then_some(i)).unwrap(), last);
     assert_eq!(
         result.err(),
-        Some(crate::rsa::Error::Search(crate::rsa::Search::Blinder))
+        Some(crate::rsa::SignError::Search(crate::rsa::Search::Blinder))
     );
 }

@@ -84,12 +84,7 @@ impl core::fmt::Display for PssRule {
 
 const DEFAULT_SALT_LEN: u32 = 20;
 
-/// The exact salt length in a signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExactSalt;
-/// A key's minimum salt length.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MinimumSalt;
+use crate::rsa::{MinimumSalt, PssParams};
 /// Named digest roles, including unsupported algorithms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NamedDigests<'a> {
@@ -99,39 +94,7 @@ pub struct NamedDigests<'a> {
     pub mask: Option<Oid<'a>>,
 }
 
-/// Supported RSASSA-PSS parameters. RFC 4055 fixes the trailer to 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PssParams<S = ExactSalt> {
-    hash: HashId,
-    mgf1_hash: HashId,
-    salt_len: u32,
-    role: core::marker::PhantomData<S>,
-}
 impl PssParams {
-    /// A signature with these exact parameters.
-    pub const fn new(hash: HashId, mgf1_hash: HashId, salt_len: u32) -> Self {
-        Self {
-            hash,
-            mgf1_hash,
-            salt_len,
-            role: core::marker::PhantomData,
-        }
-    }
-    /// Require these hashes and at least this salt length on a key.
-    pub const fn minimum(self) -> PssParams<MinimumSalt> {
-        PssParams {
-            hash: self.hash,
-            mgf1_hash: self.mgf1_hash,
-            salt_len: self.salt_len,
-            role: core::marker::PhantomData,
-        }
-    }
-    /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
-    /// a salt as long as the digest output.
-    pub fn for_hash(hash: HashId) -> Self {
-        crate::with_digest!(hash,D=>crate::rsa::DigestPss::<D>::parameters())
-    }
-
     /// Reads the strict `RSASSA-PSS-params` that the parameters of `algorithm` are. The
     /// caller says before what it means if there are none: an unrestricted key, or a
     /// signature that nobody can verify.
@@ -162,12 +125,7 @@ impl PssParams {
         if !matches!(written.trailer_field, None | Some([1])) {
             return Err(PssParamsError::Rule(PssRule::TrailerField));
         }
-        Ok(PssParams {
-            hash,
-            mgf1_hash,
-            salt_len,
-            role: core::marker::PhantomData,
-        })
+        Ok(Self::new(hash, mgf1_hash, salt_len))
     }
 
     /// The digests that the parameters of `algorithm` name, supported or not: the one over
@@ -186,34 +144,23 @@ impl PssParams {
     }
 }
 impl<S> PssParams<S> {
-    /// Message digest.
-    pub const fn hash(&self) -> HashId {
-        self.hash
-    }
-    /// MGF1 digest.
-    pub const fn mgf1_hash(&self) -> HashId {
-        self.mgf1_hash
-    }
-    /// Salt length in octets, exact for a signature and a lower bound for a key.
-    pub const fn salt_len(&self) -> u32 {
-        self.salt_len
-    }
     /// Encodes the DER `RSASSA-PSS-params` SEQUENCE (fields equal to their
     /// `DEFAULT` omitted, as DER requires; the digest `AlgorithmIdentifier`s
     /// carry absent parameters per RFC 4055 §2.1). The trailer is always omitted.
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
-        let hash = algorithm_identifier(self.hash.oid(), crate::der::Parameters::Absent);
+        let hash = algorithm_identifier(self.hash().oid(), crate::der::Parameters::Absent);
         body.extend_from_slice(&encode_context::<0>(&hash));
-        let mgf1_hash = algorithm_identifier(self.mgf1_hash.oid(), crate::der::Parameters::Absent);
+        let mgf1_hash =
+            algorithm_identifier(self.mgf1_hash().oid(), crate::der::Parameters::Absent);
         let mgf = algorithm_identifier(
             algorithm_oid::ID_MGF1,
             crate::der::Parameters::element(&mgf1_hash).expect("one encoded parameter"),
         );
         body.extend_from_slice(&encode_context::<1>(&mgf));
-        if self.salt_len != DEFAULT_SALT_LEN {
-            let salt = encode_integer(&self.salt_len.to_be_bytes());
+        if self.salt_len() != DEFAULT_SALT_LEN as usize {
+            let salt = encode_integer(&self.salt_len().to_be_bytes());
             body.extend_from_slice(&encode_context::<2>(&salt));
         }
         encode_sequence(&body)
@@ -262,9 +209,9 @@ impl PssRestriction {
         match self {
             PssRestriction::Unrestricted => true,
             PssRestriction::Restricted(k) => {
-                k.hash == params.hash
-                    && k.mgf1_hash == params.mgf1_hash
-                    && params.salt_len >= k.salt_len
+                k.hash() == params.hash()
+                    && k.mgf1_hash() == params.mgf1_hash()
+                    && params.salt_len() >= k.salt_len()
             }
         }
     }
@@ -379,7 +326,7 @@ mod tests {
             );
             let read = PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm)?)?;
             assert_eq!(read.encode(), der);
-            Ok::<_, PssParamsError>(read.salt_len)
+            Ok::<_, PssParamsError>(read.salt_len())
         };
         for (salt, len) in [
             (Some(&[0][..]), 0),
@@ -390,7 +337,10 @@ mod tests {
         ] {
             assert_eq!(read(salt), Ok(len), "{salt:?}");
         }
-        assert_eq!(read(Some(&[0, 0xff, 0xff, 0xff, 0xff])), Ok(u32::MAX));
+        assert_eq!(
+            read(Some(&[0, 0xff, 0xff, 0xff, 0xff])),
+            Ok(u32::MAX as usize)
+        );
         let not_der = PssParamsError::Der(Error::Malformed);
         let rule = PssParamsError::Rule;
         for (salt, refused) in [
@@ -429,7 +379,7 @@ mod tests {
                 crate::der::Parameters::element(&params).expect("one encoded parameter"),
             );
             PssParams::from_algorithm(&AlgorithmIdentifier::from_der(&algorithm).unwrap())
-                .map(|params| params.salt_len)
+                .map(|params| params.salt_len())
         };
         let (known, foreign) = (algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA1);
         let integer = |body: &[u8]| encode_tlv(tag::INTEGER, body);

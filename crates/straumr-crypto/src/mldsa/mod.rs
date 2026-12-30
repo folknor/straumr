@@ -9,7 +9,6 @@
 //! Raw key sizes depend on the parameter set. RFC 9881 DER encodings carry
 //! that choice explicitly. Private DER export prefers the seed.
 
-mod encoding;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 mod packed;
@@ -47,7 +46,6 @@ pub enum KeyForm {
     Public,
     Seed,
     Expanded,
-    PrivateEnvelope,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportFault {
@@ -55,68 +53,76 @@ pub enum ImportFault {
     Inconsistent,
 }
 
-/// Errors from ML-DSA key import, signing and verification.
+/// A raw ML-DSA key failed validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Error {
-    Entropy(RngError),
-    Search(Search),
-    /// The encoding of a key is not valid DER, or not that of RFC 9881.
-    Der(crate::der::Error),
-    /// The algorithm that a PKCS#8 structure or a `SubjectPublicKeyInfo` names is no
-    /// parameter set of ML-DSA. It can be a sound key for something else.
-    UnexpectedAlgorithm,
-    /// A seed, raw key or expanded key of the wrong length or with values out of range,
-    /// or fields that do not belong together: a seed and an expanded key, or a private
-    /// key and the public key beside it.
     InvalidKey {
         set: ParameterSet,
         form: KeyForm,
         fault: ImportFault,
     },
-    /// The length or hint encoding is invalid.
-    MalformedSignature,
-    /// The signature failed the norm or challenge check.
-    Verification,
 }
 impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self::InvalidKey { set, form, fault } = self;
+        write!(f, "invalid {set:?} {form:?} key ({fault:?})")
+    }
+}
+impl core::error::Error for Error {}
+/// Failures of randomized signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignError {
+    Entropy(RngError),
+    Search(Search),
+}
+impl core::fmt::Display for SignError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Entropy(_) => "ML-DSA signing randomness unavailable",
             Self::Search(Search::Candidate) => "ML-DSA signing attempts exhausted",
             Self::Search(Search::Challenge) => "ML-DSA challenge sampling exhausted",
-            Self::Der(_) => "the ML-DSA key cannot be read",
-            Self::UnexpectedAlgorithm => "the algorithm of the key is not ML-DSA",
-            Self::InvalidKey { set, form, fault } => {
-                return write!(f, "invalid {set:?} {form:?} key ({fault:?})");
-            }
+        })
+    }
+}
+impl core::error::Error for SignError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Entropy(e) => Some(e),
+            Self::Search(_) => None,
+        }
+    }
+}
+
+/// Malformed ML-DSA signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedSignature;
+impl core::fmt::Display for MalformedSignature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Malformed ML-DSA signature")
+    }
+}
+impl core::error::Error for MalformedSignature {}
+
+/// The signature encoding or the verification equation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    MalformedSignature,
+    Verification,
+}
+impl core::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
             Self::MalformedSignature => "malformed ML-DSA signature",
             Self::Verification => "ML-DSA signature verification failed",
         })
     }
 }
-impl core::error::Error for Error
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Der(cause) => Some(cause),
-            Self::Entropy(cause) => Some(cause),
-            Self::Search(_) => None,
-            Self::UnexpectedAlgorithm
-            | Self::InvalidKey { .. }
-            | Self::MalformedSignature
-            | Self::Verification => None,
-        }
+impl core::error::Error for VerifyError {}
+impl From<MalformedSignature> for VerifyError {
+    fn from(_: MalformedSignature) -> Self {
+        Self::MalformedSignature
     }
 }
-impl From<crate::der::Error> for Error {
-    fn from(cause: crate::der::Error) -> Self {
-        Self::Der(cause)
-    }
-}
-
 fn shake(parts: &[&[u8]], out: &mut [u8]) {
     let mut h = Shake256::new();
     for part in parts {
@@ -138,7 +144,7 @@ pub struct Signature {
     bytes: Vec<u8>,
 }
 impl Signature {
-    pub fn parse(set: ParameterSet, bytes: &[u8]) -> Result<Self, Error> {
+    pub fn parse(set: ParameterSet, bytes: &[u8]) -> Result<Self, MalformedSignature> {
         parse_hints(set, bytes)?;
         Ok(Self {
             set,
@@ -158,9 +164,9 @@ impl core::ops::Deref for Signature {
         &self.bytes
     }
 }
-fn parse_hints(set: ParameterSet, bytes: &[u8]) -> Result<Vec<Poly>, Error> {
+fn parse_hints(set: ParameterSet, bytes: &[u8]) -> Result<Vec<Poly>, MalformedSignature> {
     if bytes.len() != set.signature_len() {
-        return Err(Error::MalformedSignature);
+        return Err(MalformedSignature);
     }
     packed::unpack_hints(set.params(), bytes)
 }
@@ -348,7 +354,7 @@ impl PrivateKey {
         Ok(key)
     }
 
-    fn check_expanded(&self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn check_expanded(&self, bytes: &[u8]) -> Result<(), Error> {
         if self.expanded_bytes().len() != bytes.len() {
             return Err(Error::InvalidKey {
                 set: self.parameter_set(),

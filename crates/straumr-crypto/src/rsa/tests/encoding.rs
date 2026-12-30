@@ -97,7 +97,10 @@ fn private_key_der_pem_roundtrip() {
     );
 
     let pem = key.to_pkcs1_pem();
-    let decoded = RsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
+    let decoded = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(&pem)
+        .unwrap();
     assert_eq!(decoded.modulus(), key.modulus());
 }
 
@@ -108,7 +111,10 @@ fn serialized_keys_still_work() {
     let key = rsa_test_key_a();
     let priv_pem = key.to_pkcs1_pem();
     let pub_der = key.public_key().to_pkcs1_der();
-    let priv2 = RsaPrivateKey::from_pkcs1_pem(&priv_pem).unwrap();
+    let priv2 = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(&priv_pem)
+        .unwrap();
     let pub2 = RsaPublicKey::from_pkcs1_der(&pub_der).unwrap();
 
     let sig = priv2.sign_pkcs1v15::<Sha256>(b"serialized").unwrap();
@@ -122,7 +128,9 @@ fn pkcs8_der_roundtrip() {
     let key = rsa_test_key_a();
     let der = key.to_pkcs8_der();
     assert_eq!(der[0], 0x30);
-    let parsed = RsaPrivateKey::from_pkcs8_der(&der).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<RsaPrivateKey>(&der)
+        .unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
     assert_eq!(
         parsed.private_exponent().arithmetic(),
@@ -144,7 +152,10 @@ fn pkcs8_pem_roundtrip() {
     let key = rsa_test_key_a();
     let pem = key.to_pkcs8_pem();
     assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-    let parsed = RsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(&pem)
+        .unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
 }
 
@@ -182,11 +193,17 @@ fn two_prime_key_respects_prime_count_limit() {
         ..crate::rsa::RsaPolicy::DEFAULT
     };
     assert_eq!(
-        RsaPrivateKey::from_pkcs8_der_with_policy(&key.to_pkcs8_der(), &policy).err(),
-        Some(Error::PrimeCount {
-            observed: 2,
-            max: 1
-        })
+        crate::keys::PrivateKeyReadOptions::new()
+            .rsa_policy(policy)
+            .read_der_as::<RsaPrivateKey>(&key.to_pkcs8_der())
+            .err(),
+        Some(
+            Error::PrimeCount {
+                observed: 2,
+                max: 1
+            }
+            .into()
+        )
     );
 }
 
@@ -277,7 +294,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&der),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::Product))
     ));
 }
 
@@ -306,7 +323,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&der),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::RepeatedFactor))
     ));
 }
 
@@ -333,7 +350,7 @@ fn from_pkcs1_der_rejects_unit_prime() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&der),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::FactorSize))
     ));
 }
 
@@ -356,7 +373,7 @@ fn synthetic_private_der(half_bits: usize) -> Vec<u8> {
     let e = Uint::<32>::from_u64(65537);
     // `d = e^-1 mod (p−1)(q−1)` satisfies the parser's per-prime check.
     // Nudge `p` upward (staying odd) until `e` is invertible mod φ and `q` mod `p`.
-    let (p, q, n, d) = {
+    let (p, q, n, d, qinv) = {
         use crate::bignum::test_support::inverse_oracle::inv_mod;
         let one = Uint::<32>::ONE;
         let mut p = p;
@@ -364,8 +381,8 @@ fn synthetic_private_der(half_bits: usize) -> Vec<u8> {
             let (n, hi) = p.mul_wide(&q);
             assert_eq!(hi, Uint::<32>::ZERO);
             let phi = p.wrapping_sub(&one).mul_wide(&q.wrapping_sub(&one)).0;
-            if let (Some(d), Some(_)) = (inv_mod(&e, &phi), inv_mod(&q, &p)) {
-                break (p, q, n, d);
+            if let (Some(d), Some(qinv)) = (inv_mod(&e, &phi), inv_mod(&q, &p)) {
+                break (p, q, n, d, qinv);
             }
             p = p.wrapping_add(&Uint::<32>::from_u64(2));
         }
@@ -378,9 +395,9 @@ fn synthetic_private_der(half_bits: usize) -> Vec<u8> {
             encode_integer(&uint_be(&d)),
             encode_integer(&uint_be(&p)),
             encode_integer(&uint_be(&q)),
-            encode_integer(&[1]),
-            encode_integer(&[1]),
-            encode_integer(&[1]),
+            encode_integer(&uint_be(&d.reduce(&p.wrapping_sub(&Uint::ONE)))),
+            encode_integer(&uint_be(&d.reduce(&q.wrapping_sub(&Uint::ONE)))),
+            encode_integer(&uint_be(&qinv)),
         ]
         .concat(),
     )
@@ -425,7 +442,7 @@ fn parser_rejects_inconsistent_private_exponent() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&bad),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::Inverse))
     ));
 }
 
@@ -493,9 +510,9 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
                 encode_integer(d),
                 encode_integer(&minimal_octets(p)),
                 encode_integer(&minimal_octets(q)),
-                encode_integer(&[1]),
-                encode_integer(&[1]),
-                encode_integer(&[1]),
+                encode_integer(&minimal_octets(crate::rsa::fixtures::crt_params(&key).0)),
+                encode_integer(&minimal_octets(crate::rsa::fixtures::crt_params(&key).1)),
+                encode_integer(&minimal_octets(crate::rsa::fixtures::crt_params(&key).2)),
             ]
             .concat(),
         )
@@ -506,11 +523,11 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&blob(&[0])),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent))
     ));
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&blob(&minimal_octets(key.modulus()))),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent))
     ));
 }
 
@@ -574,7 +591,9 @@ fn from_pkcs8_der_rejects_mismatched_modulus() {
         .concat(),
     );
     assert!(matches!(
-        RsaPrivateKey::from_pkcs8_der(&der),
-        Err(Error::InvalidKey)
+        crate::keys::PrivateKeyReadOptions::new().read_der_as::<RsaPrivateKey>(&der),
+        Err(crate::keys::PrivateKeyError::Rsa(Error::InvalidKey(
+            crate::rsa::KeyFault::Product
+        )))
     ));
 }

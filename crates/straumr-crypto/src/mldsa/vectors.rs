@@ -276,7 +276,10 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             };
             if !der.is_empty() {
                 assert_eq!(
-                    PrivateKey::from_pkcs8_der(der).unwrap().public_key(),
+                    crate::keys::PrivateKeyReadOptions::new()
+                        .read_der_as::<PrivateKey>(der)
+                        .unwrap()
+                        .public_key(),
                     key.public_key(),
                     "{id:?}"
                 );
@@ -315,7 +318,7 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
         match want {
             0 => assert_eq!(result, Ok(()), "{id:?}"),
             1 => assert!(result.is_err(), "{id:?}"),
-            4 => assert_eq!(result, Err(Error::MalformedSignature), "{id:?}"),
+            4 => assert_eq!(result, Err(VerifyError::MalformedSignature), "{id:?}"),
             _ => panic!("{id:?} was not refused at import or framing"),
         }
     }

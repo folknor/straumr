@@ -33,7 +33,7 @@ pub(super) fn verify(
     signature: &[u8],
 ) -> Result<(), Error> {
     let key = ecdsa_key(key, curve)?;
-    let signature = EcdsaSignature::from_der(signature, key.curve()).map_err(Error::Ec)?;
+    let signature = EcdsaSignature::from_der(signature, key.curve()).map_err(Error::EcSignature)?;
     straumr_crypto::with_digest!(hash, D => key.verify::<D>(message, &signature)).map_err(Error::Ec)
 }
 
@@ -56,11 +56,11 @@ mod tests {
         algo.verify(&pk, b"hi", &sig).unwrap();
         assert_eq!(
             algo.verify(&pk, b"other", &sig),
-            Err(Error::Ec(straumr_crypto::ec::Error::Verification))
+            Err(Error::Ec(straumr_crypto::ec::VerificationFailed))
         );
         assert_eq!(
             algo.verify(&pk, b"hi", &sig[..1]),
-            Err(Error::Ec(straumr_crypto::ec::Error::Der(
+            Err(Error::EcSignature(straumr_crypto::ec::SignatureError::Der(
                 straumr_crypto::der::Error::Truncated
             )))
         );

@@ -418,7 +418,7 @@ mod tests {
                 false,
             ),
             (
-                Error::RsaSigning(straumr_crypto::rsa::Error::PssCapacity {
+                Error::RsaSigning(straumr_crypto::rsa::SignError::PssCapacity {
                     available: 64,
                     digest: 32,
                     salt: 32,

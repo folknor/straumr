@@ -35,7 +35,7 @@ fn rejects_peer_on_a_different_curve() {
         .public_key();
     assert_eq!(
         local.diffie_hellman(&peer).unwrap_err(),
-        crate::ec::Error::CurveMismatch
+        crate::ec::CurveMismatch
     );
 }
 

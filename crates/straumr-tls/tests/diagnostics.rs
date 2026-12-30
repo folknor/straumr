@@ -71,7 +71,10 @@ impl HandshakeSigner for Signer {
 
 fn key() -> RsaPrivateKey {
     let pem = straumr_test_support::pem::RSA_2048;
-    RsaPrivateKey::from_pkcs1_pem(pem).unwrap()
+    straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(pem)
+        .unwrap()
 }
 
 /// A certificate of [`key`] for localhost.

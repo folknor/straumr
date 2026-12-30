@@ -11,7 +11,7 @@
 //! source: a predictable one gives a key like any other.
 
 use super::private_op::check;
-use super::{Error, RsaPolicy, RsaPrivateKey, Search};
+use super::{GenerationError as Error, RsaPolicy, RsaPrivateKey, Search};
 use crate::bignum::BoxedUint;
 use crate::bignum::inverse::invert_public_exponent;
 use crate::bignum::prime::DrawError;
@@ -45,7 +45,7 @@ impl RsaPrivateKey {
     /// ```no_run
     /// use straumr_crypto::{rng::OsRng, rsa::RsaPrivateKey};
     /// let key = RsaPrivateKey::try_generate(3072, &mut OsRng)?;
-    /// # Ok::<_, straumr_crypto::rsa::Error>(())
+    /// # Ok::<_, straumr_crypto::rsa::GenerationError>(())
     /// ```
     pub fn try_generate<R: CryptoRng>(bits: usize, rng: &mut R) -> Result<Self, Error> {
         if !(GENERATED.min_bits..=GENERATED.max_bits).contains(&bits) {
@@ -99,7 +99,8 @@ pub(super) fn generate<R: CryptoRng>(
         if invertible.declassify() {
             let n = p.mul(q).into_secret().declassify();
             let key = RsaPrivateKey::assemble(
-                super::key::CheckedPublicParts::new(n, e.clone(), policy)?,
+                super::key::CheckedPublicParts::new(n, e.clone(), policy)
+                    .map_err(|_| Error::SelfCheck)?,
                 d.into_secret(),
                 super::Factors {
                     p: prime_p,
@@ -107,8 +108,13 @@ pub(super) fn generate<R: CryptoRng>(
                     others: Vec::new(),
                 },
                 super::key::CrtInput::Generated,
-            )?;
-            check(&key, rng)?;
+            )
+            .map_err(|_| Error::SelfCheck)?;
+            check(&key, rng).map_err(|e| match e {
+                super::SignError::Entropy(e) => Error::Entropy(e),
+                super::SignError::Search(s) => Error::Search(s),
+                _ => Error::SelfCheck,
+            })?;
             return Ok(key);
         }
     }
@@ -243,7 +249,9 @@ mod tests {
             assert_eq!(prime.bit_len(), 1024);
             assert!(is_prime(prime, &mut OsRng, 8));
         }
-        let back = RsaPrivateKey::from_pkcs8_der(&key.to_pkcs8_der()).unwrap();
+        let back = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<RsaPrivateKey>(&key.to_pkcs8_der())
+            .unwrap();
         let signature = back.sign_pkcs1v15::<Sha256>(b"m").unwrap();
         key.public_key()
             .verify_pkcs1v15::<Sha256>(b"m", &signature)
@@ -324,7 +332,7 @@ mod tests {
         assert!(events.is_empty());
         key.crt.p.power.corrupt(BoxedUint::from_u64(0x1337));
         let (result, events) = observed(|| check(&key, &mut rng));
-        assert_eq!(result, Err(Error::SelfCheck));
+        assert_eq!(result, Err(crate::rsa::SignError::SelfCheck));
         assert_eq!(events, [Event::RsaFault { recovered: false }]);
     }
 

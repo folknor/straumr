@@ -97,7 +97,7 @@ fn fixed_backends_match_generic() {
                     }
                     Err(error) => {
                         assert!(!in_range);
-                        assert_eq!(error, Error::Verification);
+                        assert_eq!(error, crate::ec::SignatureError::ComponentRange);
                     }
                 }
             }

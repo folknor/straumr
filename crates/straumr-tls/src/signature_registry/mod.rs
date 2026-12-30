@@ -74,7 +74,7 @@ pub(crate) fn rsa_fits(
     usage: Use,
     operation: Operation,
     key: &RsaPublicKey,
-    min_salt: u32,
+    min_salt: usize,
 ) -> bool {
     use straumr_crypto::hash::{Sha1, Shake128, Shake256};
     use straumr_crypto::rsa::{Mgf1Scheme, PssHasher, PssSalt, PssSpec, ShakeScheme};
@@ -84,9 +84,6 @@ pub(crate) fn rsa_fits(
         spec.salt_len() >= min_salt && spec.fits(key)
     }
 
-    let Ok(min_salt) = usize::try_from(min_salt) else {
-        return false;
-    };
     let salt = match usage {
         Use::Handshake => PssSalt::Digest,
         Use::Chain => PssSalt::Exact(min_salt),
@@ -598,7 +595,8 @@ mod tests {
     /// has, and a certificate can still use them.
     #[test]
     fn a_pss_key_with_other_parameters_signs_certificates_only() {
-        use straumr_crypto::keys::{PssParams, PssRestriction};
+        use straumr_crypto::keys::PssRestriction;
+        use straumr_crypto::rsa::PssParams;
         let params = PssParams::new(HashId::Sha256, HashId::Sha256, 48).minimum();
         let demanding = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Restricted(params));
         let (policy, algo) = (SignaturePolicy::modern(), AlgorithmId::PssPssSha256);
@@ -609,7 +607,7 @@ mod tests {
     /// A key is admitted only if some permitted signature is possible with it.
     #[test]
     fn a_pss_key_is_held_to_its_own_hash() {
-        use straumr_crypto::keys::PssParams;
+        use straumr_crypto::rsa::PssParams;
         let sha256 = SignaturePolicy::empty().permit(AlgorithmId::PssPssSha256);
         let shake = SignaturePolicy::empty().permit(AlgorithmId::PssShake128);
         let with = |restriction| AnyPublicKey::RsaPss(rsa_key_of(2048), restriction);
@@ -637,7 +635,7 @@ mod tests {
     fn a_certificate_needs_the_scheme_of_the_key_that_signed_it() {
         use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
         use straumr_crypto::algorithm_oid;
-        use straumr_crypto::keys::PssParams;
+        use straumr_crypto::rsa::PssParams;
         let rsa = AnyPublicKey::Rsa(rsa_key_of(2048));
         let pss = AnyPublicKey::RsaPss(rsa_key_of(2048), PssRestriction::Unrestricted);
         let names = |algorithm: &Algorithm, issuer: Option<&AnyPublicKey>| {

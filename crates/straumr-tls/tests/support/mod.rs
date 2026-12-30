@@ -21,7 +21,10 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             SigningKey::MlDsa(PrivateKey::try_generate(set, &mut OsRng).unwrap())
         }
         "rsa" | "pss256" | "pss384" | "pss512" => SigningKey::Rsa(
-            RsaPrivateKey::from_pkcs1_pem(straumr_test_support::pem::RSA_2048).unwrap(),
+            straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+                .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_2048)
+                .unwrap(),
         ),
         curve => SigningKey::Ecdsa(
             EcdsaPrivateKey::try_generate(

@@ -20,7 +20,7 @@ mod pkcs1v15;
 mod private_op;
 mod pss;
 mod work;
-pub use pss::{DigestPss, PssSalt, PssSpec};
+pub use pss::{DigestPss, ExactSalt, MinimumSalt, PssParams, PssSalt, PssSpec};
 
 pub use key::{ExtraCrt, Factors, PrivateComponents, RsaPrivateKey, RsaPublicKey, SuppliedCrt};
 #[cfg(any(test, straumr_probe))]
@@ -105,25 +105,121 @@ pub enum Search {
     Blinder,
 }
 
-/// Errors produced by RSA operations.
+/// Why private RSA components cannot be assembled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFault {
+    /// Private exponent out of range.
+    PrivateExponent,
+    /// Factor too small or wider than the modulus.
+    FactorSize,
+    /// Combined factor widths exceed the modulus bound.
+    FactorWidths,
+    /// Even factor.
+    EvenFactor,
+    /// Repeated factor.
+    RepeatedFactor,
+    /// Factor product differs from the modulus.
+    Product,
+    /// Private exponent does not invert the public exponent.
+    Inverse,
+    /// Factors have a common divisor.
+    CommonDivisor,
+    /// Supplied crt values disagree with the factors.
+    CrtMismatch,
+    /// Private component wider than the modulus encoding.
+    ComponentWidth,
+}
+impl core::fmt::Display for KeyFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::PrivateExponent => "RSA private exponent out of range",
+            Self::FactorSize => "RSA factor too small or wider than the modulus",
+            Self::FactorWidths => "RSA combined factor widths exceed the modulus bound",
+            Self::EvenFactor => "RSA even factor",
+            Self::RepeatedFactor => "RSA repeated factor",
+            Self::Product => "RSA factor product differs from the modulus",
+            Self::Inverse => "RSA private exponent does not invert the public exponent",
+            Self::CommonDivisor => "RSA factors have a common divisor",
+            Self::CrtMismatch => "RSA supplied CRT values disagree with the factors",
+            Self::ComponentWidth => "RSA private component wider than the modulus encoding",
+        })
+    }
+}
+/// RSA key construction and PKCS#1 decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// Key encoding error.
     Der(crate::der::Error),
-    /// The algorithm that a PKCS#8 structure names is not `rsaEncryption`. The file can be
-    /// a sound key for something else, an elliptic curve or RSASSA-PSS alone, say.
-    UnexpectedAlgorithm,
     /// Modulus size outside the requested policy, in bits.
-    ModulusBits { bits: usize, policy: RsaPolicy },
+    ModulusBits {
+        bits: usize,
+        policy: RsaPolicy,
+    },
     /// The modulus is even.
     EvenModulus,
     /// Public exponent exceeds the policy bit limit.
-    ExponentBits { bits: usize, max: usize },
+    ExponentBits {
+        bits: usize,
+        max: usize,
+    },
     /// Invalid public exponent shape or range.
     Exponent,
     /// More factors than permitted by the private key policy.
-    PrimeCount { observed: usize, max: usize },
+    PrimeCount {
+        observed: usize,
+        max: usize,
+    },
+    InvalidKey(KeyFault),
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Der(_) => "the RSA key cannot be read",
+            Self::ModulusBits { bits, policy } => {
+                return write!(
+                    f,
+                    "RSA modulus has {bits} bits, expected {}..={}",
+                    policy.min_bits, policy.max_bits
+                );
+            }
+            Self::EvenModulus => "even RSA modulus",
+            Self::Exponent => "invalid RSA public exponent",
+            Self::PrimeCount { observed, max } => {
+                return write!(f, "RSA key needs at least {observed} factors, limit {max}");
+            }
+            Self::ExponentBits { bits, max } => {
+                return write!(f, "RSA exponent has {bits} bits, limit {max}");
+            }
+            Self::InvalidKey(fault) => return fault.fmt(f),
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for Error
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Der(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::der::Error> for Error {
+    fn from(value: crate::der::Error) -> Self {
+        Self::Der(value)
+    }
+}
+
+/// RSA signature generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignError {
     /// No suitable value was found within the operation's bounds.
     Search(Search),
     /// The random source failed.
@@ -141,29 +237,18 @@ pub enum Error {
     RawInputTooWide,
     #[cfg(test)]
     RawInputOutOfRange,
-    /// A signature length does not match the modulus size.
-    InvalidLength,
-    /// Signature verification failed.
-    Verification,
-    /// The components of a private key do not fit together, or the public key
-    /// beside it in a PKCS#8 structure is not its own.
-    InvalidKey,
     /// The result of a private operation failed its check with the public exponent, so
     /// no signature came out, or no new key. Why is not known. The computation can have
     /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
     SelfCheck,
-    /// An encrypted PKCS#8 key was not decrypted, for the reason given.
-    Decryption(crate::keys::pbes2::Error),
 }
 
-impl core::fmt::Display for Error {
+impl core::fmt::Display for SignError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
-            Error::Der(_) => "the RSA key cannot be read",
-            Error::UnexpectedAlgorithm => "the algorithm of the private key is not rsaEncryption",
-            Error::Entropy(_) => "no usable randomness for the RSA operation",
-            Error::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
-            Error::Pkcs1Capacity {
+            Self::Entropy(_) => "no usable randomness for the RSA operation",
+            Self::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
+            Self::Pkcs1Capacity {
                 available,
                 required,
             } => {
@@ -172,7 +257,7 @@ impl core::fmt::Display for Error {
                     "RSA modulus allows {available} bytes for PKCS#1 v1.5 encoding, need {required}"
                 );
             }
-            Error::PssCapacity {
+            Self::PssCapacity {
                 available,
                 digest,
                 salt,
@@ -183,50 +268,106 @@ impl core::fmt::Display for Error {
                 );
             }
             #[cfg(test)]
-            Error::RawInputTooWide => "raw RSA input wider than modulus",
+            Self::RawInputTooWide => "raw RSA input wider than modulus",
             #[cfg(test)]
-            Error::RawInputOutOfRange => "raw RSA input outside modulus",
-            Error::InvalidLength => "signature length mismatch",
-            Error::Verification => "RSA signature verification failed",
-            Error::ModulusBits { bits, policy } => {
+            Self::RawInputOutOfRange => "raw RSA input outside modulus",
+            Self::SelfCheck => "the result of the RSA private operation failed its check",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for SignError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Entropy(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+/// Signature checks, including the length and capacity of the modulus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VerifyError {
+    /// A signature length does not match the modulus size.
+    InvalidLength,
+    /// Signature verification failed.
+    Verification,
+    /// PKCS#1 v1.5 encoding capacity and minimum length, in bytes.
+    Pkcs1Capacity { available: usize, required: usize },
+}
+
+impl core::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::InvalidLength => "signature length mismatch",
+            Self::Verification => "RSA signature verification failed",
+            Self::Pkcs1Capacity {
+                available,
+                required,
+            } => {
+                return write!(
+                    f,
+                    "RSA modulus allows {available} bytes for PKCS#1 v1.5 encoding, need {required}"
+                );
+            }
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for VerifyError {}
+
+/// RSA key generation, including the pairwise consistency check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GenerationError {
+    /// Modulus size outside the requested policy, in bits.
+    ModulusBits { bits: usize, policy: RsaPolicy },
+    /// No suitable value was found within the operation's bounds.
+    Search(Search),
+    /// The random source failed.
+    Entropy(crate::rng::RngError),
+    /// The result of a private operation failed its check with the public exponent, so
+    /// no signature came out, or no new key. Why is not known. The computation can have
+    /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
+    SelfCheck,
+    #[cfg(test)]
+    InvalidExponent,
+}
+
+impl core::fmt::Display for GenerationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::ModulusBits { bits, policy } => {
                 return write!(
                     f,
                     "RSA modulus has {bits} bits, expected {}..={}",
                     policy.min_bits, policy.max_bits
                 );
             }
-            Error::EvenModulus => "even RSA modulus",
-            Error::Exponent => "invalid RSA public exponent",
-            Error::PrimeCount { observed, max } => {
-                return write!(f, "RSA key needs at least {observed} factors, limit {max}");
-            }
-            Error::ExponentBits { bits, max } => {
-                return write!(f, "RSA exponent has {bits} bits, limit {max}");
-            }
-            Error::InvalidKey => "the components of the RSA key do not fit together",
-            Error::SelfCheck => "the result of the RSA private operation failed its check",
-            Error::Decryption(_) => "the encrypted RSA key was not decrypted",
+            Self::Entropy(_) => "no usable randomness for the RSA operation",
+            Self::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
+            Self::SelfCheck => "the result of the RSA private operation failed its check",
+            #[cfg(test)]
+            Self::InvalidExponent => "invalid test exponent",
         };
         f.write_str(msg)
     }
 }
 
-impl core::error::Error for Error
+impl core::error::Error for GenerationError
 where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Der(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
-            Self::Decryption(cause) => Some(cause),
             _ => None,
         }
-    }
-}
-
-impl From<crate::der::Error> for Error {
-    fn from(value: crate::der::Error) -> Self {
-        Self::Der(value)
     }
 }

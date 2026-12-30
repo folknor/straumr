@@ -169,7 +169,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     );
     assert!(matches!(
         import(BoxedUint::from_u64(0), &RsaPolicy::DEFAULT),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch))
     ));
     assert!(matches!(
         import(
@@ -201,12 +201,20 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     );
 
     let pkcs8 = key.to_pkcs8_der();
-    let parsed = RsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<RsaPrivateKey>(&pkcs8)
+        .unwrap();
     assert_eq!(parsed.factor_count(), 3);
     assert_eq!(*parsed.to_pkcs8_der(), *pkcs8);
-    let parsed = RsaPrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(&key.to_pkcs8_pem())
+        .unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *der);
-    let parsed = RsaPrivateKey::from_pkcs1_pem(&key.to_pkcs1_pem()).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(&key.to_pkcs1_pem())
+        .unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *der);
 
     // A two-prime key still serializes as version 0 without the field.
@@ -230,12 +238,13 @@ fn three_prime_pkcs1_der_rejections() {
     let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
     let good = pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false);
     RsaPrivateKey::from_pkcs1_der(&good).expect("the honest blob parses");
-    // The blob's own d₃ / t₃ are recomputed, not trusted: garbage there
-    // still parses to a correct key.
-    let garbage = pkcs1_blob(1, &c, &c.d, &[(&c.r, &two, &two)], false);
-    let k = RsaPrivateKey::from_pkcs1_der(&garbage).unwrap();
-    assert_eq!(*k.to_pkcs1_der(), good);
-
+    for (exponent, coefficient) in [(&two, &t3), (&d3, &two), (&two, &two)] {
+        let garbage = pkcs1_blob(1, &c, &c.d, &[(&c.r, exponent, coefficient)], false);
+        assert_eq!(
+            RsaPrivateKey::from_pkcs1_der(&garbage).err(),
+            Some(Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch))
+        );
+    }
     // Right for `p` and `q`, so that only the check for `r` can refuse it.
     let d_of_two = c.d.reduce(&c.p.sub(&one).mul(&c.q.sub(&one)));
     assert!(
@@ -265,12 +274,12 @@ fn three_prime_pkcs1_der_rejections() {
         (
             "r does not divide n",
             pkcs1_blob(1, &c, &c.d, &[(&c.r.add(&two), &d3, &t3)], false),
-            Error::InvalidKey,
+            Error::InvalidKey(crate::rsa::KeyFault::Product),
         ),
         (
             "d inconsistent mod r − 1",
             pkcs1_blob(1, &c, &d_of_two, &[(&c.r, &d3, &t3)], false),
-            Error::InvalidKey,
+            Error::InvalidKey(crate::rsa::KeyFault::Inverse),
         ),
         (
             "nine primes",
@@ -306,7 +315,7 @@ fn three_prime_pkcs1_der_rejections() {
     let blob = pkcs1_blob(1, &dup, &dup.d, &[(&dup.r, &d3, &t3)], false);
     assert_eq!(
         RsaPrivateKey::from_pkcs1_der(&blob).err(),
-        Some(Error::InvalidKey)
+        Some(Error::InvalidKey(crate::rsa::KeyFault::RepeatedFactor))
     );
     assert!(dup.d.lt(&dup.n));
 }

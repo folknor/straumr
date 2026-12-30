@@ -37,7 +37,12 @@ pub(super) fn small_rsa_keys() -> [RsaPrivateKey; 2] {
         include_str!("../../../testdata/rsa1024_test_a.pem"),
         include_str!("../../../testdata/rsa1024_test_b.pem"),
     ]
-    .map(|pem| RsaPrivateKey::from_pkcs1_pem(pem).unwrap());
+    .map(|pem| {
+        straumr_crypto::keys::PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(pem)
+            .unwrap()
+    });
     assert!(keys.iter().all(|key| key.modulus().bit_len() == 1024));
     assert_ne!(keys[0].modulus(), keys[1].modulus());
     keys
@@ -348,12 +353,17 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
         .unwrap()
         .to_der()
         .to_vec();
-    let key = RsaPrivateKey::from_pkcs8_pem_with_policy(
-        RSA512_KEY_PEM,
-        &straumr_crypto::rsa::RsaPolicy::LEGACY,
-    )
-    .unwrap();
-    assert!(RsaPrivateKey::from_pkcs8_pem(RSA512_KEY_PEM).is_err());
+    let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .rsa_policy(straumr_crypto::rsa::RsaPolicy::LEGACY)
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(RSA512_KEY_PEM)
+        .unwrap();
+    assert!(
+        straumr_crypto::keys::PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<RsaPrivateKey>(RSA512_KEY_PEM)
+            .is_err()
+    );
     let v = ProtocolVersion::TLSv1_2;
     let server_cfg = server_builder(v, v, vec![leaf.clone()], SigningKey::Rsa(key))
         .policy(|p| p.with_rsa_from(512))

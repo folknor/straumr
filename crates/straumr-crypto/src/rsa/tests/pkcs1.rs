@@ -1,7 +1,7 @@
 // The tests run on the embedded test keys, parsed from PEM fixtures.
 mod tests {
     use crate::hash::{Digest, Sha256, Sha384};
-    use crate::rsa::{Error, Pkcs1Digest};
+    use crate::rsa::Pkcs1Digest;
     use crate::test_util::rsa_test_key_a;
     use alloc::vec::Vec;
 
@@ -18,19 +18,19 @@ mod tests {
         // Wrong message fails.
         assert_eq!(
             pk.verify_pkcs1v15::<Sha256>(b"other", &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         // Tampered signature fails.
         let mut bad = sig.clone();
         bad[40] ^= 1;
         assert_eq!(
             pk.verify_pkcs1v15::<Sha256>(msg, &bad),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
         // Wrong hash algorithm fails (different DigestInfo).
         assert_eq!(
             pk.verify_pkcs1v15::<Sha384>(msg, &sig),
-            Err(Error::Verification)
+            Err(crate::rsa::VerifyError::Verification)
         );
     }
 
@@ -113,7 +113,7 @@ mod tests {
             assert_eq!(em.len(), k, "{what}");
             assert_eq!(
                 pk.verify_pkcs1v15::<Sha256>(msg, &sign_em(em)),
-                Err(Error::Verification),
+                Err(crate::rsa::VerifyError::Verification),
                 "{what} must be rejected"
             );
         }
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(
             (signed, &source.0[..]),
             (
-                Err(Error::Pkcs1Capacity {
+                Err(crate::rsa::SignError::Pkcs1Capacity {
                     available: 64,
                     required: 94
                 }),
@@ -153,7 +153,7 @@ mod tests {
             )
         );
         let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut source);
-        let failed = Err(Error::Entropy(RngError::Os(5)));
+        let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
         assert_eq!((signed, &source.0[..]), (failed, &[16][..]));
     }
 }

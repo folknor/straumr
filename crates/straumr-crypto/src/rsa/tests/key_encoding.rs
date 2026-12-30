@@ -1,5 +1,4 @@
 use super::*;
-use crate::rsa::fixtures::from_pkcs8_pem_encrypted;
 
 #[test]
 fn public_key_from_pkcs1_der() {
@@ -108,9 +107,9 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
                 encode_integer(d),
                 encode_integer(&be32(p)),
                 encode_integer(&be32(q)),
-                encode_integer(&[1]),
-                encode_integer(&[1]),
-                encode_integer(&[1]),
+                encode_integer(&be32(crate::rsa::fixtures::crt_params(&key).0)),
+                encode_integer(&be32(crate::rsa::fixtures::crt_params(&key).1)),
+                encode_integer(&be32(crate::rsa::fixtures::crt_params(&key).2)),
             ]
             .concat(),
         )
@@ -148,9 +147,9 @@ fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
                 encode_integer(&be(d)),
                 encode_integer(&be(key.crt.p.value.arithmetic())),
                 encode_integer(&be(key.crt.q.value.arithmetic())),
-                encode_integer(&[0]),
-                encode_integer(&[0]),
-                encode_integer(&[0]),
+                encode_integer(&be(crate::rsa::fixtures::crt_params(&key).0)),
+                encode_integer(&be(crate::rsa::fixtures::crt_params(&key).1)),
+                encode_integer(&be(crate::rsa::fixtures::crt_params(&key).2)),
             ]
             .concat(),
         )
@@ -171,7 +170,9 @@ fn rsa_private_key_pkcs8_der_roundtrip() {
     let sk = gen_small_key(b"rsa-pkcs8-der");
     let der = sk.to_pkcs8_der();
     assert_eq!(der[0], 0x30);
-    let parsed = RsaPrivateKey::from_pkcs8_der(&der).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<RsaPrivateKey>(&der)
+        .unwrap();
     // PKCS#1 export is byte-deterministic for a given key, so the
     // round-tripped key re-serializes to the same PKCS#1 bytes.
     assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
@@ -189,7 +190,10 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
     let pem = sk.to_pkcs8_pem();
     assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
     assert!(pem.trim_end().ends_with("-----END PRIVATE KEY-----"));
-    let parsed = RsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(&pem)
+        .unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
 }
 
@@ -217,14 +221,18 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
             .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
     );
 
-    let parsed = from_pkcs8_pem_encrypted(&pem, b"swordfish").unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+        .read_pem_as::<RsaPrivateKey>(&pem)
+        .unwrap();
     // PKCS#1 export is byte-deterministic, so the re-serialized keys
     // must match exactly.
     assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
 
     assert!(matches!(
-        from_pkcs8_pem_encrypted(&pem, b"wrong"),
-        Err(Error::Decryption(crate::keys::pbes2::Error::Decryption))
+        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong").read_pem_as::<RsaPrivateKey>(&pem),
+        Err(crate::keys::PrivateKeyError::Decryption(
+            crate::keys::pbes2::Error::Decryption
+        ))
     ));
 
     // Functional: the round-tripped key still signs and verifies.
@@ -252,21 +260,24 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     let der = sk
         .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
         .unwrap();
-    let parsed = RsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::encrypted(b"pass")
+        .read_der_as::<RsaPrivateKey>(&der)
+        .unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *sk.to_pkcs1_der());
     use crate::keys::pbes2;
     assert_eq!(
-        RsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
-        Some(Error::Decryption(pbes2::Error::Decryption))
+        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong")
+            .read_der_as::<RsaPrivateKey>(&der)
+            .err(),
+        Some(crate::keys::PrivateKeyError::Decryption(
+            pbes2::Error::Decryption
+        ))
     );
     assert_eq!(
-        RsaPrivateKey::from_pkcs8_der_encrypted(&sk.to_pkcs8_der(), b"pass").err(),
-        Some(Error::Decryption(pbes2::Error::Der(
-            crate::der::Error::UnexpectedTag {
-                expected: crate::der::tag::SEQUENCE,
-                found: crate::der::tag::INTEGER
-            }
-        )))
+        crate::keys::PrivateKeyReadOptions::encrypted(b"pass")
+            .read_der_as::<RsaPrivateKey>(&sk.to_pkcs8_der())
+            .err(),
+        Some(crate::keys::PrivateKeyError::EncryptionRequired)
     );
 }
 
@@ -348,7 +359,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&der),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::Product))
     ));
 }
 
@@ -398,7 +409,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     ] {
         assert!(matches!(
             RsaPrivateKey::from_pkcs1_der_with_policy(&der, &RsaPolicy::LEGACY),
-            Err(Error::InvalidKey)
+            Err(Error::InvalidKey(crate::rsa::KeyFault::ComponentWidth))
         ));
     }
     // The component-level guard (also reached via `from_crt_components`):
@@ -463,8 +474,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
             encode_integer(&be(sk.d.arithmetic())),
             encode_integer(&be(sk.crt.p.value.arithmetic())),
             encode_integer(&be(sk.crt.p.value.arithmetic())), // q := p
-            // Padding for the three CRT params - parser doesn't validate
-            // them, so any nonzero value works.
+            // Equal factors are refused before the CRT comparison.
             encode_integer(&[1]),
             encode_integer(&[1]),
             encode_integer(&[1]),
@@ -473,6 +483,6 @@ fn from_pkcs1_der_rejects_equal_primes() {
     );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&der),
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(crate::rsa::KeyFault::RepeatedFactor))
     ));
 }

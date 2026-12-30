@@ -30,7 +30,7 @@ fn assemble_rsa_cert(
 }
 
 /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
-fn pss_algid(params: straumr_crypto::keys::PssParams) -> Vec<u8> {
+fn pss_algid(params: straumr_crypto::rsa::PssParams) -> Vec<u8> {
     let params = params.encode();
     encode_sequence(&[encode_oid(algorithm_oid::ID_RSASSA_PSS), params].concat())
 }
@@ -47,7 +47,8 @@ fn pss_signature_params_select_the_verifier() {
     use crate::signature_registry::SignaturePolicy;
     use crate::x509::{CertSigner, SignatureAlgId, SignatureAlgorithmIdentifier};
     use straumr_crypto::hash::{Sha384, Sha512};
-    use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+    use straumr_crypto::rsa::PssParams;
     let ca_key = rsa_test_key_a();
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("pss issuer");
@@ -165,7 +166,7 @@ fn pss_signature_params_select_the_verifier() {
 #[test]
 fn pss_params_must_match_between_tbs_and_outer_algid() {
     use straumr_crypto::hash::Sha384;
-    use straumr_crypto::keys::PssParams;
+    use straumr_crypto::rsa::PssParams;
     let key = rsa_test_key_a();
     let mut rng = crate::test_util::drbg(b"cert-pss-mismatch", b"n");
     let inner = pss_algid(PssParams::for_hash(straumr_crypto::hash::HashId::Sha256));
@@ -212,7 +213,8 @@ fn pss_params_must_match_between_tbs_and_outer_algid() {
 /// of at most 20, and is refused under one restricted to 32.
 #[test]
 fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
-    use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+    use straumr_crypto::rsa::PssParams;
     let key = rsa_test_key_a();
     let pk = key.public_key();
     let mut rng = crate::test_util::drbg(b"cert-pss-salt", b"n");
@@ -325,7 +327,8 @@ fn pss_signature_without_params_is_unsupported() {
 #[test]
 fn openssl_pss_sha384_fixtures_verify() {
     use crate::x509::SignatureAlgorithmIdentifier;
-    use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+    use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+    use straumr_crypto::rsa::PssParams;
     let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(
         straumr_crypto::hash::HashId::Sha384,
     ));

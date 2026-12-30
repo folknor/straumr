@@ -132,7 +132,7 @@ fn signature_cache_preserves_refusal_and_budget() {
     .unwrap();
     let (cert, _) = verifier.target(leaf).unwrap();
     let stranger = IssuerKey::new(AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone()));
-    let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::Error::Verification);
+    let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::VerifyError::Verification);
     for (key, policy, fault) in [
         (
             &key,

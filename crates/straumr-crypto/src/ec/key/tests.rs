@@ -161,7 +161,10 @@ fn ec_private_key_sec1_roundtrip() {
 
         let pem = sk.to_sec1_pem();
         assert!(pem.starts_with("-----BEGIN EC PRIVATE KEY-----"));
-        let parsed = EcdsaPrivateKey::from_sec1_pem(&pem).unwrap();
+        let parsed = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Sec1)
+            .read_pem_as::<EcdsaPrivateKey>(&pem)
+            .unwrap();
         assert_eq!(parsed.curve(), curve);
         // Same key: public points match.
         assert_eq!(parsed.public_key().to_sec1(), sk.public_key().to_sec1());
@@ -205,11 +208,16 @@ fn ec_pkcs8_roundtrip() {
         // Unencrypted PKCS#8 PEM round-trip.
         let pem = sk.to_pkcs8_pem();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"));
-        let parsed = EcdsaPrivateKey::from_pkcs8_pem(&pem).unwrap();
+        let parsed = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<EcdsaPrivateKey>(&pem)
+            .unwrap();
         assert_eq!(parsed.curve(), curve);
         assert_eq!(parsed.public_key().to_sec1(), sk.public_key().to_sec1());
         // DER round-trip too.
-        let parsed_der = EcdsaPrivateKey::from_pkcs8_der(&sk.to_pkcs8_der()).unwrap();
+        let parsed_der = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&sk.to_pkcs8_der())
+            .unwrap();
         assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
     }
 }
@@ -243,8 +251,8 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
             let inner = encode_octet_string(&encode_sequence(&[head, point].concat()));
             let pkcs8 = encode_sequence(&[encode_integer(&[0]), alg.clone(), inner].concat());
             [
-                EcdsaPrivateKey::from_sec1_der(&sec1),
-                EcdsaPrivateKey::from_pkcs8_der(&pkcs8),
+                EcdsaPrivateKey::from_sec1_der(&sec1).map_err(crate::keys::PrivateKeyError::from),
+                crate::keys::PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(&pkcs8),
             ]
         };
         let mut full = vec![0; width];
@@ -261,7 +269,7 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
             for parsed in parse(&d, &public(5)) {
                 assert_eq!(
                     parsed.err(),
-                    Some(Error::PublicKeyMismatch),
+                    Some(crate::keys::PrivateKeyError::PublicKeyMismatch),
                     "{curve:?} {len}"
                 );
             }
@@ -278,7 +286,11 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
             above,
         ] {
             for parsed in parse(&d, &public(3)) {
-                assert_eq!(parsed.err(), Some(Error::InvalidKey), "{curve:?} {d:x?}");
+                assert_eq!(
+                    parsed.err(),
+                    Some(Error::InvalidKey.into()),
+                    "{curve:?} {d:x?}"
+                );
             }
         }
     }
@@ -330,28 +342,32 @@ fn ec_private_key_optional_fields_are_validated() {
         sec1(None, Some(&sk)),
         sec1(Some(CurveId::P256), Some(&sk)),
     ] {
-        let k = EcdsaPrivateKey::from_pkcs8_der(&pkcs8(inner)).unwrap();
+        let k = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&pkcs8(inner))
+            .unwrap();
         assert_eq!(k.public_key().to_sec1(), sk.public_key().to_sec1());
     }
 
     // A public key belonging to a different scalar: rejected either way.
     let mismatched = sec1(Some(CurveId::P256), Some(&other));
-    let refused = |read: Result<EcdsaPrivateKey, Error>, error| {
-        assert_eq!(read.err(), Some(error));
+    let refused = |read: Result<EcdsaPrivateKey, crate::keys::PrivateKeyError>, error| {
+        assert_eq!(read.err(), Some(crate::keys::PrivateKeyError::from(error)));
     };
     refused(
-        EcdsaPrivateKey::from_sec1_der(&mismatched),
+        EcdsaPrivateKey::from_sec1_der(&mismatched).map_err(crate::keys::PrivateKeyError::from),
         Error::PublicKeyMismatch,
     );
     refused(
-        EcdsaPrivateKey::from_pkcs8_der(&pkcs8(mismatched.clone())),
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&pkcs8(mismatched.clone())),
         Error::PublicKeyMismatch,
     );
 
     // An inner [0] naming a different curve than the PKCS#8 parameter.
     let wrong_curve = sec1(Some(CurveId::P384), Some(&sk));
     refused(
-        EcdsaPrivateKey::from_pkcs8_der(&pkcs8(wrong_curve)),
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&pkcs8(wrong_curve)),
         Error::ConflictingCurves,
     );
 
@@ -359,21 +375,30 @@ fn ec_private_key_optional_fields_are_validated() {
     let mut trailing = sec1(Some(CurveId::P256), Some(&sk));
     trailing.push(0x00);
     let more = Error::Der(crate::der::Error::TrailingData);
-    refused(EcdsaPrivateKey::from_sec1_der(&trailing), more);
+    refused(
+        EcdsaPrivateKey::from_sec1_der(&trailing).map_err(crate::keys::PrivateKeyError::from),
+        more,
+    );
     let mut trailing8 = pkcs8(sec1(None, None));
     trailing8.extend_from_slice(&[0x00, 0x00]);
-    refused(EcdsaPrivateKey::from_pkcs8_der(&trailing8), more);
+    refused(
+        crate::keys::PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(&trailing8),
+        more,
+    );
     // ... and inside the SEC1 structure wrapped by PKCS#8.
     let mut inner_trailing = sec1(None, None);
     inner_trailing.push(0x05);
     refused(
-        EcdsaPrivateKey::from_pkcs8_der(&pkcs8(inner_trailing)),
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&pkcs8(inner_trailing)),
         more,
     );
 
     // The keys this crate emits still load.
     EcdsaPrivateKey::from_sec1_der(&sk.to_sec1_der()).unwrap();
-    EcdsaPrivateKey::from_pkcs8_der(&sk.to_pkcs8_der()).unwrap();
+    crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<EcdsaPrivateKey>(&sk.to_pkcs8_der())
+        .unwrap();
 }
 
 /// Each fault in a key file is told as what it is.
@@ -382,20 +407,33 @@ fn a_refused_key_says_why() {
     use crate::der::{Error as DerError, PemError, encode_bit_string, encode_context, tag};
     use crate::der::{encode_integer, encode_octet_string, encode_sequence};
     let sk = EcdsaPrivateKey::from_bytes(CurveId::P256, &[7]).unwrap();
-    let sec1 = EcdsaPrivateKey::from_sec1_pem;
-    let pkcs8 = EcdsaPrivateKey::from_pkcs8_pem;
+    let sec1 = |pem: &str| {
+        crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Sec1)
+            .read_pem_as::<EcdsaPrivateKey>(pem)
+    };
+    let pkcs8 = |pem: &str| {
+        crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<EcdsaPrivateKey>(pem)
+    };
     let other = |found| {
         let found = Some(found);
-        Some(Error::Der(PemError::OtherLabel { found }.into()))
+        Some(crate::keys::PrivateKeyError::Der(
+            PemError::OtherLabel { found }.into(),
+        ))
     };
-    assert_eq!(sec1(&sk.to_pkcs8_pem()).err(), other(PemLabel::PrivateKey));
+    assert_eq!(
+        sec1(&sk.to_pkcs8_pem()).err(),
+        other(crate::der::PemLabel::PrivateKey)
+    );
     assert_eq!(
         pkcs8(&sk.to_sec1_pem()).err(),
-        other(PemLabel::EcPrivateKey)
+        other(crate::der::PemLabel::EcPrivateKey)
     );
     // What is broken is no sound key of another format.
     let broken = sk.to_sec1_pem().replace("MI", "!!").replace("MH", "!!");
-    let base64 = Some(Error::Der(PemError::Base64.into()));
+    let base64 = Some(crate::keys::PrivateKeyError::Der(PemError::Base64.into()));
     assert_eq!(pkcs8(&broken).err(), base64);
     assert_eq!(sec1(&broken).err(), base64);
 
@@ -467,13 +505,22 @@ x2dqVh/sT12MnE=\n\
         "0436ab9c84d88199b0ea0c00217b03edf8f54354e3f6e81c2c179f369dec04f733\
          78bf7291f3cf8850e526a63d5b2240787bf513cc221a6d6a7ac797e22a1e7656",
     );
-    let plain = EcdsaPrivateKey::from_pkcs8_pem(PLAIN).unwrap();
+    let plain = crate::keys::PrivateKeyReadOptions::new()
+        .pem_format(crate::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<EcdsaPrivateKey>(PLAIN)
+        .unwrap();
     assert_eq!(plain.curve(), CurveId::P256);
     assert_eq!(plain.public_key().to_sec1(), expected);
 
-    let enc = EcdsaPrivateKey::from_pkcs8_pem_encrypted(ENC, b"swordfish").unwrap();
+    let enc = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+        .read_pem_as::<EcdsaPrivateKey>(ENC)
+        .unwrap();
     assert_eq!(enc.public_key().to_sec1(), expected);
-    assert!(EcdsaPrivateKey::from_pkcs8_pem_encrypted(ENC, b"bad").is_err());
+    assert!(
+        crate::keys::PrivateKeyReadOptions::encrypted(b"bad")
+            .read_pem_as::<EcdsaPrivateKey>(ENC)
+            .is_err()
+    );
 }
 
 #[test]
@@ -492,19 +539,31 @@ fn ec_encrypted_pkcs8_roundtrip() {
         .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)
         .unwrap();
     assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
-    let parsed = EcdsaPrivateKey::from_pkcs8_pem_encrypted(&pem, b"swordfish").unwrap();
+    let parsed = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+        .read_pem_as::<EcdsaPrivateKey>(&pem)
+        .unwrap();
     assert_eq!(parsed.public_key().to_sec1(), sk.public_key().to_sec1());
     // Wrong password is rejected.
-    assert!(EcdsaPrivateKey::from_pkcs8_pem_encrypted(&pem, b"wrong").is_err());
+    assert!(
+        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong")
+            .read_pem_as::<EcdsaPrivateKey>(&pem)
+            .is_err()
+    );
     // DER round-trip.
     let der = sk
         .to_pkcs8_der_encrypted(b"swordfish", &params, &mut rng)
         .unwrap();
-    let parsed_der = EcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"swordfish").unwrap();
+    let parsed_der = crate::keys::PrivateKeyReadOptions::encrypted(b"swordfish")
+        .read_der_as::<EcdsaPrivateKey>(&der)
+        .unwrap();
     assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());
     assert_eq!(
-        EcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"wrong").err(),
-        Some(Error::Decryption(crate::keys::pbes2::Error::Decryption))
+        crate::keys::PrivateKeyReadOptions::encrypted(b"wrong")
+            .read_der_as::<EcdsaPrivateKey>(&der)
+            .err(),
+        Some(crate::keys::PrivateKeyError::Decryption(
+            crate::keys::pbes2::Error::Decryption
+        ))
     );
 }
 
@@ -550,7 +609,7 @@ fn signature_curve_controls_encoding_and_verification() {
     let der = encode_sequence(&[encode_integer(&[0x7f; 40]), encode_integer(&[1])].concat());
     assert_eq!(
         EcdsaSignature::from_der(&der, CurveId::P256),
-        Err(Error::Verification)
+        Err(crate::ec::SignatureError::ComponentRange)
     );
     let sig = EcdsaSignature::from_der(&der, CurveId::P384).unwrap();
     assert_eq!(sig.r_bytes().len(), 48);
@@ -568,7 +627,7 @@ fn signature_curve_controls_encoding_and_verification() {
     assert_ne!(sig, other);
     assert_eq!(
         sk.public_key().verify::<Sha256>(b"hello", &other),
-        Err(Error::Verification)
+        Err(crate::ec::VerificationFailed)
     );
 }
 
@@ -643,7 +702,12 @@ fn sec1_version_encoding_errors_keep_the_der_cause() {
         let pkcs8 = crate::keys::pkcs8::encode(&crate::keys::Codec::ec(curve), &sec1);
         let cause = Some(Error::Der(crate::der::Error::Malformed));
         assert_eq!(EcdsaPrivateKey::from_sec1_der(&sec1).err(), cause);
-        assert_eq!(EcdsaPrivateKey::from_pkcs8_der(&pkcs8).err(), cause);
+        assert_eq!(
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<EcdsaPrivateKey>(&pkcs8)
+                .err(),
+            cause.map(Into::into)
+        );
     }
 }
 
@@ -675,7 +739,9 @@ fn private_key_parsers_check_the_version() {
     // v2 (OneAsymmetricKey) without a public key in the PKCS#8 structure is the same key.
     let mut v2 = p8.to_vec();
     v2[5] = 1;
-    let read = EcdsaPrivateKey::from_pkcs8_der(&v2).unwrap();
+    let read = crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<EcdsaPrivateKey>(&v2)
+        .unwrap();
     assert_eq!(*read.to_pkcs8_der(), *p8);
     let with_public = |version, point: &[u8]| {
         let mut body = p8[3..].to_vec();
@@ -687,18 +753,32 @@ fn private_key_parsers_check_the_version() {
         .unwrap()
         .public_key()
         .to_sec1();
-    assert!(EcdsaPrivateKey::from_pkcs8_der(&with_public(1, &public)).is_ok());
-    assert!(EcdsaPrivateKey::from_pkcs8_der(&with_public(0, &public)).is_err());
+    assert!(
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&with_public(1, &public))
+            .is_ok()
+    );
+    assert!(
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&with_public(0, &public))
+            .is_err()
+    );
     assert_eq!(
-        EcdsaPrivateKey::from_pkcs8_der(&with_public(1, &wrong)).err(),
-        Some(Error::PublicKeyMismatch)
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&with_public(1, &wrong))
+            .err(),
+        Some(crate::keys::PrivateKeyError::PublicKeyMismatch)
     );
     for v in [2u8, 0x7f] {
         let mut bad = p8.to_vec();
         bad[5] = v;
         assert_eq!(
-            EcdsaPrivateKey::from_pkcs8_der(&bad).err(),
-            Some(Error::Der(crate::der::Error::Malformed)),
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<EcdsaPrivateKey>(&bad)
+                .err(),
+            Some(crate::keys::PrivateKeyError::Der(
+                crate::der::Error::Malformed
+            )),
             "PKCS#8 version {v}"
         );
     }
@@ -709,8 +789,10 @@ fn private_key_parsers_check_the_version() {
     let mut bad = p8.to_vec();
     bad[at] = 0;
     assert_eq!(
-        EcdsaPrivateKey::from_pkcs8_der(&bad).err(),
-        Some(Error::Sec1Version)
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&bad)
+            .err(),
+        Some(Error::Sec1Version.into())
     );
 }
 
@@ -732,7 +814,7 @@ fn der_signature_components_must_be_nonzero_and_below_the_order() {
             for encoded in [der(invalid, &[1]), der(&[1], invalid)] {
                 assert_eq!(
                     EcdsaSignature::from_der(&encoded, curve),
-                    Err(Error::Verification)
+                    Err(crate::ec::SignatureError::ComponentRange)
                 );
             }
         }
@@ -740,7 +822,7 @@ fn der_signature_components_must_be_nonzero_and_below_the_order() {
         for encoded in [der(&wide, &[1]), der(&[1], &wide)] {
             assert_eq!(
                 EcdsaSignature::from_der(&encoded, curve),
-                Err(Error::Verification)
+                Err(crate::ec::SignatureError::ComponentRange)
             );
         }
     }

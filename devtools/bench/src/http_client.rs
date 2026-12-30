@@ -397,7 +397,9 @@ fn identity(
     key: &Path,
 ) -> Result<(tls::Identity, RootCertStore), Failure> {
     let der = read_fixture(key)?;
-    let parsed = AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new())
+    let parsed = PrivateKeyReadOptions::new()
+        .read_der(&der)
+        .map(|loaded| loaded.key)
         .map_err(|e| format!("{}: {e:?}", key.display()))?;
     let signer = match parsed {
         AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),

@@ -6,9 +6,10 @@
 
 use super::RsaForm;
 use crate::x509::Error;
-use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+use straumr_crypto::rsa::PssParams;
 use straumr_crypto::rsa::{
-    self, Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, RsaPublicKey, ShakeScheme,
+    Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, RsaPublicKey, ShakeScheme,
 };
 use straumr_crypto::with_digest;
 
@@ -61,11 +62,7 @@ pub(super) fn verify_pss(
         RsaForm::RsaEncryption => false,
         RsaForm::RsassaPss => restriction.permits_params(params),
     })?;
-    // No modulus has room for a salt that does not even fit into the memory.
-    let Ok(salt_len) = usize::try_from(params.salt_len()) else {
-        return Err(Error::Rsa(rsa::Error::Verification));
-    };
-    let salt = PssSalt::Exact(salt_len);
+    let salt = PssSalt::Exact(params.salt_len());
     with_digest!(params.hash(), D => with_digest!(params.mgf1_hash(), M => {
         PssSpec::<Mgf1Scheme<D, M>>::new(salt).verify(key, message, signature)
     }))
@@ -452,7 +449,7 @@ mod tests {
                 SignatureParams::RsaPss(PssParams::new(HashId::Sha256, HashId::Sha384, 32))
             )
             .err(),
-            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
         );
 
         // Unsupported trailers cannot reach verification.
@@ -546,7 +543,7 @@ mod tests {
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, params(HashId::Sha512))
                 .err(),
-            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
         );
         // The plain-profile signature does not verify under the mixed
         // parameters, nor the mixed one under the plain parameters or the
@@ -554,12 +551,12 @@ mod tests {
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &plain, params(HashId::Sha384))
                 .err(),
-            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
         );
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, params(HashId::Sha256))
                 .err(),
-            Some(Error::Rsa(straumr_crypto::rsa::Error::Verification))
+            Some(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
         );
         assert!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, SignatureParams::None)

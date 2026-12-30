@@ -69,16 +69,19 @@ impl CipherChoice {
 }
 
 impl CipherParams {
-    pub(super) fn generate(choice: CipherChoice, rng: &mut impl CryptoRng) -> Result<Self, Error> {
+    pub(super) fn generate(
+        choice: CipherChoice,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Self, RngError> {
         match choice {
             CipherChoice::Aes256Gcm => {
                 let mut iv = [0u8; Nonce96::LEN];
-                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
+                rng.try_fill_bytes(&mut iv)?;
                 Ok(Self::Aes256Gcm { nonce: Nonce96(iv) })
             }
             CipherChoice::Aes256Cbc => {
                 let mut iv = [0u8; Cbc::BLOCK_LEN];
-                rng.try_fill_bytes(&mut iv).map_err(Error::Entropy)?;
+                rng.try_fill_bytes(&mut iv)?;
                 Ok(Self::Aes256Cbc { iv })
             }
         }

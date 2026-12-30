@@ -145,7 +145,11 @@ static SETS: LazyLock<[Fixture; 3]> = LazyLock::new(|| {
             ]
             .concat(),
         );
-        assert!(PrivateKey::from_pkcs8_der(&both).is_ok());
+        assert!(
+            straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<PrivateKey>(&both)
+                .is_ok()
+        );
         let containers = [
             spki,
             key.to_pkcs8_der().to_vec(),
@@ -203,8 +207,12 @@ fn der(data: &[u8], marks: &mut Marks) {
         // For what they check. How far this gets in them is for their own targets.
         super::keys::public_keys(input, &mut Marks::default());
         super::x509::certificate(input, &mut Marks::default());
-        if let Ok(key) = PrivateKey::from_pkcs8_der(input) {
-            let read = PrivateKey::from_pkcs8_der(&key.to_pkcs8_der()).unwrap();
+        if let Ok(key) =
+            straumr_crypto::keys::PrivateKeyReadOptions::new().read_der_as::<PrivateKey>(input)
+        {
+            let read = straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<PrivateKey>(&key.to_pkcs8_der())
+                .unwrap();
             assert_eq!(read.expanded_bytes(), key.expanded_bytes());
             marks.reached("private");
         }

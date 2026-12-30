@@ -43,7 +43,6 @@ pub struct SuppliedCrt {
 }
 pub(super) enum CrtInput {
     Generated,
-    Rebuild,
     Check(SuppliedCrt),
 }
 
@@ -92,14 +91,14 @@ pub struct RsaPublicKey {
 /// use a key-derived HMAC seed, an operation counter and a salt from the
 /// caller's random source, or from the system's where a function takes none.
 /// So every signature needs randomness when it is made, also one that comes
-/// out the same each time, and a source that fails is [`Error::Entropy`]. That
+/// out the same each time, and a source that fails is [`crate::rsa::SignError::Entropy`]. That
 /// the key could be read says nothing about that, for a program that gives up
 /// access to the system in between. Cloning starts with an empty cache.
 ///
 /// Every result is checked with the public exponent before it is released. If
 /// one that was computed with the primes fails, it is computed again without
 /// the CRT, and `RsaFault` is reported to diagnostics. Signing returns
-/// [`Error::SelfCheck`] if that result fails its check too.
+/// [`crate::rsa::SignError::SelfCheck`] if that result fails its check too.
 #[derive(Clone)]
 pub struct RsaPrivateKey {
     pub(super) blinding: Blinding,
@@ -187,7 +186,7 @@ fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint) -> Result<(), Error> {
 /// is malformed and costing proportionally more per operation.
 fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> {
     if (d.ct_is_zero() | !d.ct_lt(n)).declassify() {
-        return Err(Error::InvalidKey);
+        return Err(Error::InvalidKey(super::KeyFault::PrivateExponent));
     }
     Ok(())
 }
@@ -223,11 +222,11 @@ pub(super) fn validate_private_components(
         let b = r.public_bit_len();
         // With the odd check below, 3 bits are `r ≥ 5`: this refuses 0, 1 and 3.
         if b < 3 || b > n_bits {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey(super::KeyFault::FactorSize));
         }
         sum += b;
         if sum > max_sum {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey(super::KeyFault::FactorWidths));
         }
     }
     let one = BoxedUint::from_u64(1);
@@ -238,19 +237,19 @@ pub(super) fn validate_private_components(
         // explicitly: an even factor cannot be a real prime and never reaches
         // the assert-odd Montgomery path that an even `n` would.
         if !crate::ct::declassify(r.is_odd()) {
-            return Err(Error::InvalidKey);
+            return Err(Error::InvalidKey(super::KeyFault::EvenFactor));
         }
         // The primes are secret: compare without an early exit at the first
         // differing limb (the branch on the single verdict bit is fine).
         for other in &primes[i + 1..] {
             if r.ct_eq(other).declassify() {
-                return Err(Error::InvalidKey);
+                return Err(Error::InvalidKey(super::KeyFault::RepeatedFactor));
             }
         }
         prod = prod.mul(r);
     }
     if !prod.ct_eq(n).declassify() {
-        return Err(Error::InvalidKey);
+        return Err(Error::InvalidKey(super::KeyFault::Product));
     }
     Ok(())
 }
@@ -275,7 +274,7 @@ pub(super) fn crt_exponent(
     if e.mul(&dx).reduce(&pm1).ct_eq(&one).declassify() {
         Ok(dx)
     } else {
-        Err(Error::InvalidKey)
+        Err(Error::InvalidKey(super::KeyFault::Inverse))
     }
 }
 
@@ -332,17 +331,17 @@ impl RsaPublicKey {
     /// operation, so none can leave out a check.
     ///
     /// # Errors
-    /// * [`Error::InvalidLength`] if `sig` is not as long as the modulus.
-    /// * [`Error::Verification`] if its value is not below the modulus. The Montgomery
+    /// * [`crate::rsa::VerifyError::InvalidLength`] if `sig` is not as long as the modulus.
+    /// * [`crate::rsa::VerifyError::Verification`] if its value is not below the modulus. The Montgomery
     ///   power reduces its base, so without this `s + n` would pass wherever `s` does,
     ///   and anybody could make a second signature out of one.
-    pub(super) fn recover(&self, sig: &[u8]) -> Result<BoxedUint, Error> {
+    pub(super) fn recover(&self, sig: &[u8]) -> Result<BoxedUint, super::VerifyError> {
         if sig.len() != self.k {
-            return Err(Error::InvalidLength);
+            return Err(crate::rsa::VerifyError::InvalidLength);
         }
         let s = BoxedUint::from_be_bytes(sig);
         if !s.ct_lt(&self.parts.n).declassify() {
-            return Err(Error::Verification);
+            return Err(crate::rsa::VerifyError::Verification);
         }
         // `e` and `s` are both public, so the public-exponent modexp - sized to
         // `e`'s bit length instead of the modulus width - is the right tool. (For
@@ -397,7 +396,7 @@ impl RsaPrivateKey {
                 q: q.into_secret(),
                 others: others.into_iter().map(BoxedUint::into_secret).collect(),
             },
-            CrtInput::Rebuild,
+            CrtInput::Generated,
         )
     }
 
@@ -407,7 +406,7 @@ impl RsaPrivateKey {
     /// pass their checks: the range of `d`, that the factors are odd,
     /// at least 5, distinct and multiply to `n`, that `d` inverts `e` modulo
     /// each of them less one, and that no two have a divisor in common. Failing that, it
-    /// is [`Error::InvalidKey`]. So every key
+    /// is an error. So every key
     /// has CRT parameters and what the blinding needs.
     pub(super) fn assemble(
         parts: CheckedPublicParts,
@@ -419,10 +418,10 @@ impl RsaPrivateKey {
         all.extend(factors.others.iter().map(SecretInt::arithmetic));
         validate_private_exponent(&parts.n, d.arithmetic())?;
         validate_private_components(&parts.n, &all)?;
-        let crt = derive_crt(factors, &parts.e, &d).ok_or(Error::InvalidKey)?;
+        let crt = derive_crt(factors, &parts.e, &d)?;
         if let CrtInput::Check(s) = input {
             if s.others.len() != crt.others.len() {
-                return Err(Error::InvalidKey);
+                return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
             }
             let mut ok = crt.p.power.exponent().ct_eq(&s.dp)
                 & crt.q.power.exponent().ct_eq(&s.dq)
@@ -432,7 +431,7 @@ impl RsaPrivateKey {
                     & a.t.integer().ct_eq(b.coefficient.arithmetic());
             }
             if !ok.declassify() {
-                return Err(Error::InvalidKey);
+                return Err(Error::InvalidKey(super::KeyFault::CrtMismatch));
             }
         }
         let public = RsaPublicKey::from_checked_components(parts);
@@ -490,8 +489,8 @@ impl RsaPrivateKey {
         &self,
         em: Vec<u8>,
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
-        let salt = salt_from(rng).map_err(Error::Entropy)?;
+    ) -> Result<Vec<u8>, super::SignError> {
+        let salt = salt_from(rng).map_err(crate::rsa::SignError::Entropy)?;
         let m = BoxedUint::from_be_bytes(&em);
         let s = raw_private_checked(self, &m, &salt)?;
         s.signature(em, self.public.k)

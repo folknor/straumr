@@ -536,7 +536,7 @@ mod tests {
             (
                 CertificateReason::OcspResponse(OcspRefusal::Check(
                     OcspCheckError::ResponderSignature(crate::x509::Error::Rsa(
-                        straumr_crypto::rsa::Error::Verification,
+                        straumr_crypto::rsa::VerifyError::Verification,
                     )),
                 )),
                 5,

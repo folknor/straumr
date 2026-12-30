@@ -15,7 +15,9 @@ fn openssl() {
         .zip(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
     {
         let generated = run(8192, &["genpkey", "-algorithm", name, "-outform", "DER"]);
-        let imported = PrivateKey::from_pkcs8_der(&generated).unwrap();
+        let imported = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<PrivateKey>(&generated)
+            .unwrap();
         assert_eq!(imported.parameter_set(), set);
         for key in [
             PrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap(),

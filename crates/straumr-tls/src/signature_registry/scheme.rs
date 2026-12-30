@@ -7,8 +7,9 @@ use crate::tls::ProtocolVersion;
 use crate::tls::codec::SignatureScheme;
 use alloc::vec::Vec;
 use straumr_crypto::hash::HashId;
-use straumr_crypto::keys::{AnyPublicKey, PssParams};
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::ParameterSet;
+use straumr_crypto::rsa::PssParams;
 
 /// The schemes this crate can verify, in the order they are offered. An RSA key also signs in
 /// this order.

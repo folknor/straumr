@@ -278,10 +278,7 @@ mod tests {
     /// Every path has to be good to its end, or lead to where nothing is known.
     #[test]
     fn every_possible_pss_authority_must_be_acceptable() {
-        use straumr_crypto::{
-            hash::HashId,
-            keys::{PssParams, PssRestriction},
-        };
+        use straumr_crypto::{hash::HashId, keys::PssRestriction, rsa::PssParams};
         let key = rsa().public_key().clone();
         let link = |key, authority, self_signed, signers| {
             Some(Link {

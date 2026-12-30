@@ -410,7 +410,7 @@ impl CertificateReason {
         use crate::x509::Error;
         use straumr_crypto::rsa;
         match error {
-            Error::Rsa(rsa::Error::ModulusBits { .. })
+            Error::RsaKey(rsa::Error::ModulusBits { .. })
             | Error::UnsupportedAlgorithm
             | Error::DisallowedKey => Self::DisallowedKey,
             error => Self::Malformed(Some(error)),

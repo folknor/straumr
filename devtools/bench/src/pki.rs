@@ -90,7 +90,9 @@ fn accept_p256(policy: CertificatePolicy) -> CertificatePolicy {
 }
 
 fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
-    AnyPrivateKey::from_pkcs8_der(&read_fixture(path)?, PrivateKeyReadOptions::new())
+    PrivateKeyReadOptions::new()
+        .read_der(&read_fixture(path)?)
+        .map(|loaded| loaded.key)
         .map_err(|e| format!("{}: {e:?}", path.display()))
 }
 
@@ -350,7 +352,9 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     args.finish()?;
     let pem =
         String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = RsaPrivateKey::from_pkcs1_pem(&pem)
+    let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(&pem)
         .map_err(|e| format!("{}: not a PKCS#1 RSA key: {e:?}", path.display()))?;
     let found = key.modulus().bit_len();
     if u64::try_from(found).ok() != Some(bits) {

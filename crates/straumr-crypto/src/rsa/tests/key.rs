@@ -14,10 +14,11 @@ use crate::rsa::fixtures::{
 use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
 
-fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
+fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, crate::rsa::SignError> {
     let m = raw_input(key.k, key.modulus(), input)?;
     let c = key.mont.pow_public(&m, PublicExponent(key.exponent()));
-    c.to_be_bytes(key.k).map_err(|_| Error::SelfCheck)
+    c.to_be_bytes(key.k)
+        .map_err(|_| crate::rsa::SignError::SelfCheck)
 }
 
 /// A finished key of which both the full-width exponent and a CRT one were changed.
@@ -69,19 +70,19 @@ fn mgf1_default_and_mixed_digests() {
     PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
-        Err(Error::Verification)
+        Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
-        Err(Error::Verification)
+        Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
-        Err(Error::Verification)
+        Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
-        Err(Error::Verification)
+        Err(crate::rsa::VerifyError::Verification)
     );
 }
 
@@ -169,20 +170,20 @@ fn unverifiable_private_op_fails_closed() {
     let c = BoxedUint::from_u64(0x1234_5678);
     assert_eq!(
         raw_private_checked(&key, &c, &crate::Zeroizing::new([0; 16])),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
     let mut rng = crate::test_util::drbg(b"broken key", b"nonce");
     assert_eq!(
         key.sign_pkcs1v15::<Sha256>(b"broken key"),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
     assert_eq!(
         key.sign_pkcs1v15_with_rng::<Sha256, _>(b"broken key", &mut rng),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
     assert_eq!(
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(&key, b"broken key", &mut rng),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
     // Sanity: with the correct `d` the same path still works.
     let key = rsa_test_key_a();
@@ -243,12 +244,15 @@ fn raw_private_roundtrips_against_raw_public() {
     let n_be = key.public.modulus().to_be_bytes(k).unwrap();
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &n_be),
-        Err(Error::RawInputOutOfRange)
+        Err(crate::rsa::SignError::RawInputOutOfRange)
     );
-    assert_eq!(raw_public(pk, &n_be), Err(Error::RawInputOutOfRange));
+    assert_eq!(
+        raw_public(pk, &n_be),
+        Err(crate::rsa::SignError::RawInputOutOfRange)
+    );
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &vec![0xff; k]),
-        Err(Error::RawInputOutOfRange)
+        Err(crate::rsa::SignError::RawInputOutOfRange)
     );
     let n_minus_1 = key
         .public
@@ -263,9 +267,12 @@ fn raw_private_roundtrips_against_raw_public() {
     wide[k] = 1;
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &wide),
-        Err(Error::RawInputTooWide)
+        Err(crate::rsa::SignError::RawInputTooWide)
     );
-    assert_eq!(raw_public(pk, &wide), Err(Error::RawInputTooWide));
+    assert_eq!(
+        raw_public(pk, &wide),
+        Err(crate::rsa::SignError::RawInputTooWide)
+    );
 }
 
 /// A key whose `d` fails the fault check on both paths reports
@@ -275,7 +282,7 @@ fn raw_private_releases_nothing_on_a_fault() {
     let broken = wrong_on_both_paths();
     assert_eq!(
         raw_private(&[0x5a; 16], &broken, &[0x42; 64]),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
 }
 
@@ -356,14 +363,14 @@ fn a_key_that_is_wrong_on_both_paths_signs_nothing() {
     macro_rules! pss {
         ($($hash:ty),+) => {$(
             let spec = PssSpec::<Mgf1Scheme<$hash>>::new(PssSalt::Digest);
-            assert_eq!(spec.sign(&wrong, b"m", &mut rng), Err(Error::SelfCheck));
+            assert_eq!(spec.sign(&wrong, b"m", &mut rng), Err(crate::rsa::SignError::SelfCheck));
             spec.sign(&good, b"m", &mut rng).unwrap();
         )+};
     }
     pss!(Sha256, Sha384, Sha512);
     assert_eq!(
         wrong.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng),
-        Err(Error::SelfCheck)
+        Err(crate::rsa::SignError::SelfCheck)
     );
     good.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng)
         .unwrap();
@@ -374,7 +381,10 @@ fn a_key_that_is_wrong_on_both_paths_signs_nothing() {
 #[test]
 fn a_composite_factor_signs_nothing() {
     let key = crate::test_util::rsa_key_with_a_composite_factor();
-    assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m"), Err(Error::SelfCheck));
+    assert_eq!(
+        key.sign_pkcs1v15::<Sha256>(b"m"),
+        Err(crate::rsa::SignError::SelfCheck)
+    );
 }
 
 /// With 1025 bits the encoded message has one octet less than the modulus. What
@@ -396,7 +406,7 @@ fn pss_refuses_a_value_above_the_encoded_message() {
         let sig = raw_private(&[0x5a; 16], &key, &em).ok()?;
         Some(spec.verify(pk, b"m", &sig))
     });
-    assert_eq!(verdict, Some(Err(Error::Verification)));
+    assert_eq!(verdict, Some(Err(crate::rsa::VerifyError::Verification)));
 }
 
 /// A signature that takes nothing from its source for itself still fails with it. The
@@ -414,13 +424,13 @@ fn no_signature_is_made_without_randomness() {
     }
     type Pss = PssSpec<Mgf1Scheme<Sha256>>;
     let key = rsa_test_key_a();
-    let failed = Err(Error::Entropy(RngError::Os(5)));
+    let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
     let mut dry = Dry(0);
     let signed = Pss::sign_with_salt(&key, b"m", &[7; 300], &mut dry);
     assert_eq!(
         (signed, dry.0),
         (
-            Err(Error::PssCapacity {
+            Err(crate::rsa::SignError::PssCapacity {
                 available: 256,
                 digest: 32,
                 salt: 300

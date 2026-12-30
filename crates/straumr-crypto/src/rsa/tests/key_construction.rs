@@ -184,8 +184,8 @@ fn from_crt_components_rejects_inconsistent_parts() {
         // n
         (
             "n ≠ p·q",
-            with(0, other.public.modulus().clone()),
-            Error::InvalidKey
+            with(0, n.add(&two)),
+            Error::InvalidKey(crate::rsa::KeyFault::Product)
         ),
         ("n even", with(0, n.add(&one)), Error::EvenModulus),
         (
@@ -206,7 +206,7 @@ fn from_crt_components_rejects_inconsistent_parts() {
         (
             "e ≠ the inverse of d",
             with(1, BoxedUint::from_u64(3)),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::Inverse)
         ),
         (
             "e ≥ n",
@@ -217,47 +217,108 @@ fn from_crt_components_rejects_inconsistent_parts() {
             }
         ),
         // d
-        ("d = 0", with(2, BoxedUint::zero(1)), Error::InvalidKey),
-        ("d ≥ n", with(2, n.add(&one)), Error::InvalidKey),
-        ("d not e⁻¹", with(2, d.sub(&two)), Error::InvalidKey),
+        (
+            "d = 0",
+            with(2, BoxedUint::zero(1)),
+            Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent)
+        ),
+        (
+            "d ≥ n",
+            with(2, n.add(&one)),
+            Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent)
+        ),
+        (
+            "d not e⁻¹",
+            with(2, d.sub(&two)),
+            Error::InvalidKey(crate::rsa::KeyFault::Inverse)
+        ),
         // p, q
-        ("p = 1", with(3, one.clone()), Error::InvalidKey),
-        ("p even", with(3, p.add(&one)), Error::InvalidKey),
+        (
+            "p = 1",
+            with(3, one.clone()),
+            Error::InvalidKey(crate::rsa::KeyFault::FactorSize)
+        ),
+        (
+            "p even",
+            with(3, p.add(&one)),
+            Error::InvalidKey(crate::rsa::KeyFault::EvenFactor)
+        ),
         (
             "p from another key",
             with(3, other.crt.p.value.arithmetic().clone()),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::Product)
         ),
-        ("q = p", with(4, p.clone()), Error::InvalidKey),
-        ("q = 0", with(4, BoxedUint::zero(1)), Error::InvalidKey),
+        (
+            "q = p",
+            with(4, p.clone()),
+            Error::InvalidKey(crate::rsa::KeyFault::RepeatedFactor)
+        ),
+        (
+            "q = 0",
+            with(4, BoxedUint::zero(1)),
+            Error::InvalidKey(crate::rsa::KeyFault::FactorSize)
+        ),
         // CRT values
-        ("dP off by two", with(5, dp.sub(&two)), Error::InvalidKey),
+        (
+            "dP off by two",
+            with(5, dp.sub(&two)),
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
+        ),
         (
             "dP unreduced",
             with(5, dp.add(&p.sub(&one))),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
         ),
-        ("dP = dQ", with(5, dq.clone()), Error::InvalidKey),
-        ("dQ off by two", with(6, dq.add(&two)), Error::InvalidKey),
+        (
+            "dP = dQ",
+            with(5, dq.clone()),
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
+        ),
+        (
+            "dQ off by two",
+            with(6, dq.add(&two)),
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
+        ),
         (
             "dQ unreduced",
             with(6, dq.add(&q.sub(&one))),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
         ),
         (
             "qInv off by one",
             with(7, qinv.add(&one)),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
         ),
-        ("qInv unreduced", with(7, qinv.add(p)), Error::InvalidKey),
+        (
+            "qInv unreduced",
+            with(7, qinv.add(p)),
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
+        ),
         (
             "qInv = p⁻¹ mod q",
             with(7, inv_mod_boxed(p, q).unwrap()),
-            Error::InvalidKey
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
         ),
-        ("qInv = 0", with(7, BoxedUint::zero(1)), Error::InvalidKey),
+        (
+            "qInv = 0",
+            with(7, BoxedUint::zero(1)),
+            Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch)
+        ),
     ];
     for (what, parts, want) in cases {
+        if want == Error::InvalidKey(crate::rsa::KeyFault::CrtMismatch) {
+            use crate::der::{encode_integer, encode_sequence};
+            let mut body = encode_integer(&[0]);
+            for part in &parts {
+                body.extend(encode_integer(&part.minimal_be_bytes()));
+            }
+            let der = encode_sequence(&body);
+            assert_eq!(
+                RsaPrivateKey::from_pkcs1_der(&der).err(),
+                Some(want),
+                "{what}"
+            );
+        }
         assert_eq!(from_parts(parts).err(), Some(want), "{what}");
     }
     // p and q swapped is a different (equally valid) labelling, but only
@@ -286,7 +347,11 @@ fn factors_with_a_common_divisor_make_no_key() {
     // 3·47 = 141 = 1 (mod 20) and (mod 14).
     for (p, q) in [(21, 15), (15, 21)] {
         let key = RsaPrivateKey::test_key(uint(p * q), uint(3), uint(47), uint(p), uint(q), vec![]);
-        assert_eq!(key.err(), Some(Error::InvalidKey), "{p} {q}");
+        assert_eq!(
+            key.err(),
+            Some(Error::InvalidKey(crate::rsa::KeyFault::CommonDivisor)),
+            "{p} {q}"
+        );
     }
     // 7·103 = 721 = 1 (mod 4), (mod 6) and (mod 24).
     let key = RsaPrivateKey::test_key(
@@ -297,7 +362,10 @@ fn factors_with_a_common_divisor_make_no_key() {
         uint(7),
         vec![uint(25)],
     );
-    assert_eq!(key.err(), Some(Error::InvalidKey));
+    assert_eq!(
+        key.err(),
+        Some(Error::InvalidKey(crate::rsa::KeyFault::CommonDivisor))
+    );
 }
 
 /// Whoever makes a key, with whatever private components, it has consistent ones or
@@ -315,7 +383,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
         );
         RsaPrivateKey::test_key(n, e, d.clone(), p.clone(), q.clone(), more).err()
     };
-    let refused = Some(Error::InvalidKey);
+
     assert_eq!(
         make(
             good.d.arithmetic(),
@@ -332,9 +400,12 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             other.crt.q.value.arithmetic(),
             &[]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::Product))
     );
-    assert_eq!(make(good.d.arithmetic(), &zero, &zero, &[]), refused);
+    assert_eq!(
+        make(good.d.arithmetic(), &zero, &zero, &[]),
+        Some(Error::InvalidKey(crate::rsa::KeyFault::FactorSize))
+    );
     assert_eq!(
         make(
             good.d.arithmetic(),
@@ -342,7 +413,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             good.crt.p.value.arithmetic(),
             &[]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::RepeatedFactor))
     );
     assert_eq!(
         make(
@@ -351,7 +422,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             good.crt.q.value.arithmetic(),
             &[&one]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::FactorSize))
     );
     assert_eq!(
         make(
@@ -360,7 +431,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             good.crt.q.value.arithmetic(),
             &[]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::Inverse))
     );
     assert_eq!(
         make(
@@ -369,7 +440,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             good.crt.q.value.arithmetic(),
             &[]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent))
     );
     assert_eq!(
         make(
@@ -378,7 +449,7 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
             good.crt.q.value.arithmetic(),
             &[]
         ),
-        refused
+        Some(Error::InvalidKey(crate::rsa::KeyFault::PrivateExponent))
     );
 }
 

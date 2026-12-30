@@ -12,25 +12,26 @@ fn columns(l: usize) -> u16 {
 }
 fn retry<T>(
     l: usize,
-    mut attempt: impl FnMut(u16) -> Result<Option<T>, Error>,
-) -> Result<T, Error> {
+    mut attempt: impl FnMut(u16) -> Result<Option<T>, SignError>,
+) -> Result<T, SignError> {
     let l = columns(l);
     for i in 0..ATTEMPTS {
         if let Some(result) = attempt(i * l)? {
             return Ok(result);
         }
     }
-    Err(Error::Search(Search::Candidate))
+    Err(SignError::Search(Search::Candidate))
 }
 
 impl PrivateKey {
     /// Signs a message using pure ML-DSA with empty context. Always hedged. The
     /// signature is not verified before it is returned.
-    /// Returns the entropy error or [`Error::Search`] on
+    /// Returns the entropy error or [`SignError::Search`] on
     /// candidate or challenge sampler exhaustion.
-    pub fn try_sign<R: CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, Error> {
+    pub fn try_sign<R: CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, SignError> {
         let mut rnd = Zeroizing::new([0; 32]);
-        rng.try_fill_bytes(&mut rnd[..]).map_err(Error::Entropy)?;
+        rng.try_fill_bytes(&mut rnd[..])
+            .map_err(SignError::Entropy)?;
         let mu = self
             .public_key()
             .representative(&[], msg)
@@ -42,7 +43,7 @@ impl PrivateKey {
         &self,
         Representative(mu): &Representative,
         rnd: &[u8; 32],
-    ) -> Result<Signature, Error> {
+    ) -> Result<Signature, SignError> {
         let key = &self.0;
         let set = key.public.set;
         let p = set.params();
@@ -81,7 +82,7 @@ impl PrivateKey {
             }
             h.finalize_into(digest);
             sample::challenge(digest, p.tau, &mut tmp)
-                .map_err(|_| Error::Search(Search::Challenge))?;
+                .map_err(|_| SignError::Search(Search::Challenge))?;
             c.transform(&tmp);
 
             let mut bad = 0u64;
@@ -144,7 +145,7 @@ impl PrivateKey {
 
 impl PublicKey {
     /// Verifies a pure ML-DSA signature with the empty context.
-    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), VerifyError> {
         let mu = self.representative(&[], msg).expect("empty context");
         self.verify_mu(&mu, sig)
     }
@@ -153,7 +154,7 @@ impl PublicKey {
         &self,
         Representative(mu): &Representative,
         sig: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<(), VerifyError> {
         let hints = parse_hints(self.set, sig)?;
         let p = self.set.params();
         let fields = p.signature();
@@ -164,13 +165,13 @@ impl PublicKey {
         for bytes in encoded.chunks_exact(p.z_bytes()) {
             tmp.unpack_z(bytes, p);
             if tmp.0.iter().any(|x| x.abs() >= p.response_limit()) {
-                return Err(Error::Verification);
+                return Err(VerifyError::Verification);
             }
             let mut v = Ntt::zero();
             v.transform(&tmp);
             z.push(v);
         }
-        sample::challenge(digest, p.tau, &mut tmp).map_err(|_| Error::Verification)?;
+        sample::challenge(digest, p.tau, &mut tmp).map_err(|_| VerifyError::Verification)?;
         let mut c = Ntt::zero();
         c.transform(&tmp);
         let public = p.public();
@@ -207,7 +208,7 @@ impl PublicKey {
         if digest.ct_eq(&check[..p.commitment]).declassify() {
             Ok(())
         } else {
-            Err(Error::Verification)
+            Err(VerifyError::Verification)
         }
     }
 }
@@ -228,7 +229,7 @@ fn last_attempt() {
                 if accept {
                     Ok(820 * l)
                 } else {
-                    Err(Error::Search(Search::Candidate))
+                    Err(SignError::Search(Search::Candidate))
                 }
             );
         }

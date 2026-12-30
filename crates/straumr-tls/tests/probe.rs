@@ -26,7 +26,10 @@ use straumr_tls::{
 };
 
 fn rsa_key(pem: &str) -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs1_pem(pem).unwrap()
+    straumr_crypto::keys::PrivateKeyReadOptions::new()
+        .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(pem)
+        .unwrap()
 }
 
 /// What is done with a record.

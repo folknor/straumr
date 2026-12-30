@@ -366,7 +366,7 @@ fn first_refusals(
         Error::Malformed(Fault::Time(TimeField::NotAfter, TimeRule::Month)),
         subject,
         parameters,
-        Error::MlDsa(mldsa::Error::InvalidKey {
+        Error::MlDsaKey(mldsa::Error::InvalidKey {
             set: mldsa::ParameterSet::MlDsa44,
             form: mldsa::KeyForm::Public,
             fault: mldsa::ImportFault::Length,

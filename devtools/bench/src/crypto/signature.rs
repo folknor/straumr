@@ -81,7 +81,9 @@ fn load(kind: Kind, args: &mut Args) -> Result<SigningKey, Failure> {
             let pem = pem.ok_or_else(|| args.reject("--pem is required for an RSA key"))?;
             let pem = std::path::Path::new(&pem);
             let text = String::from_utf8(read_fixture(pem)?).map_err(|e| e.to_string())?;
-            let key = RsaPrivateKey::from_pkcs1_pem(&text)
+            let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
+                .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+                .read_pem_as::<RsaPrivateKey>(&text)
                 .map_err(|e| format!("{}: {e:?}", pem.display()))?;
             SigningKey::Rsa(key)
         }

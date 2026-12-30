@@ -45,24 +45,44 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
     );
 
     assert_eq!(
-        RsaPrivateKey::from_pkcs8_pem(RSA512_PKCS8).err(),
-        Some(Error::ModulusBits {
-            bits: 512,
-            policy: RsaPolicy::DEFAULT
-        })
+        crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<RsaPrivateKey>(RSA512_PKCS8)
+            .err(),
+        Some(
+            Error::ModulusBits {
+                bits: 512,
+                policy: RsaPolicy::DEFAULT
+            }
+            .into()
+        )
     );
     assert_eq!(
-        RsaPrivateKey::from_pkcs1_pem(RSA512_PKCS1).err(),
-        Some(Error::ModulusBits {
-            bits: 512,
-            policy: RsaPolicy::DEFAULT
-        })
+        crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(RSA512_PKCS1)
+            .err(),
+        Some(
+            Error::ModulusBits {
+                bits: 512,
+                policy: RsaPolicy::DEFAULT
+            }
+            .into()
+        )
     );
     assert!(AnyPublicKey::from_spki_pem(RSA512_SPKI).is_err());
 
     let legacy = &RsaPolicy::LEGACY;
-    let sk8 = RsaPrivateKey::from_pkcs8_pem_with_policy(RSA512_PKCS8, legacy).unwrap();
-    let sk1 = RsaPrivateKey::from_pkcs1_pem_with_policy(RSA512_PKCS1, legacy).unwrap();
+    let sk8 = crate::keys::PrivateKeyReadOptions::new()
+        .rsa_policy(*legacy)
+        .pem_format(crate::keys::PrivateFormat::Pkcs8)
+        .read_pem_as::<RsaPrivateKey>(RSA512_PKCS8)
+        .unwrap();
+    let sk1 = crate::keys::PrivateKeyReadOptions::new()
+        .rsa_policy(*legacy)
+        .pem_format(crate::keys::PrivateFormat::Pkcs1)
+        .read_pem_as::<RsaPrivateKey>(RSA512_PKCS1)
+        .unwrap();
     let any = AnyPublicKey::from_spki_pem_with_rsa_policy(RSA512_SPKI, legacy).unwrap();
     assert_eq!(any.to_spki_pem(), RSA512_SPKI);
     let AnyPublicKey::Rsa(pk) = any else {
@@ -82,8 +102,15 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
     let pk2 = RsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();
     assert!(RsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).is_err());
     RsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();
-    assert!(RsaPrivateKey::from_pkcs8_der(&sk8.to_pkcs8_der()).is_err());
-    RsaPrivateKey::from_pkcs8_der_with_policy(&sk8.to_pkcs8_der(), legacy).unwrap();
+    assert!(
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<RsaPrivateKey>(&sk8.to_pkcs8_der())
+            .is_err()
+    );
+    crate::keys::PrivateKeyReadOptions::new()
+        .rsa_policy(*legacy)
+        .read_der_as::<RsaPrivateKey>(&sk8.to_pkcs8_der())
+        .unwrap();
     assert!(RsaPrivateKey::from_pkcs1_der(&sk8.to_pkcs1_der()).is_err());
     RsaPrivateKey::from_pkcs1_der_with_policy(&sk8.to_pkcs1_der(), legacy).unwrap();
     assert_eq!(

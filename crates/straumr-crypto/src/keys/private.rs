@@ -2,17 +2,17 @@
 //! [`AnyPublicKey`](super::AnyPublicKey).
 //!
 //! PKCS#8 `PrivateKeyInfo` (RFC 5958) is self-describing: the
-//! `privateKeyAlgorithm` OID names the key type. [`AnyPrivateKey::from_pkcs8_der`]
+//! `privateKeyAlgorithm` OID names the key type. [`PrivateKeyReadOptions::read_der`]
 //! reads that OID and dispatches to the concrete key type's own parser, so a
 //! caller can load "whatever key is in this file" without knowing its type up
 //! front. What the structure around the key may look like is the same for every
 //! type, see [`keys::pkcs8`](crate::keys::pkcs8). Encrypted keys (PBES2
 //! `EncryptedPrivateKeyInfo`) are decrypted transparently when a password is
 //! supplied via [`PrivateKeyReadOptions`]. [`AnyPrivateKey::to_pkcs8_der`] and its
-//! kin write whatever key it is. [`AnyPrivateKey::from_pem`] goes by the label and also reads the
+//! kin write whatever key it is. [`PrivateKeyReadOptions::read_pem`] goes by the label and also reads the
 //! formats that are for one type of key, SEC 1 and PKCS#1.
 
-use super::{Codec, PrivateCodec};
+use super::{Codec, PrivateFormat};
 use super::{
     only_private_key,
     pbes2::{self, Pbes2Limits},
@@ -20,8 +20,9 @@ use super::{
 };
 #[cfg(test)]
 use crate::algorithm_oid;
-use crate::der::{Reader, tag};
+use crate::der::{Reader, SecretWriter, tag};
 use crate::ec::{EcdsaPrivateKey, X25519PrivateKey};
+use crate::mldsa;
 use crate::rsa::RsaPrivateKey;
 use crate::zeroize::SecretBytes;
 
@@ -47,7 +48,9 @@ pub enum PrivateKeyError {
     /// The elliptic curve key is not well formed.
     Ec(crate::ec::Error),
     /// The X25519 key is not well formed.
-    X25519(crate::ec::X25519Error),
+    X25519Length,
+    /// The supplied public key differs from the derived key.
+    PublicKeyMismatch,
     /// The ML-DSA key is not well formed.
     MlDsa(crate::mldsa::Error),
     /// Unsupported key family or curve.
@@ -64,30 +67,6 @@ pub enum PrivateKeyError {
     Decryption(pbes2::Error),
 }
 
-impl From<crate::der::Error> for PrivateKeyError {
-    fn from(cause: crate::der::Error) -> Self {
-        Self::Der(cause)
-    }
-}
-
-impl From<crate::rsa::Error> for PrivateKeyError {
-    fn from(cause: crate::rsa::Error) -> Self {
-        Self::Rsa(cause)
-    }
-}
-
-impl From<crate::ec::X25519Error> for PrivateKeyError {
-    fn from(cause: crate::ec::X25519Error) -> Self {
-        Self::X25519(cause)
-    }
-}
-
-impl From<crate::mldsa::Error> for PrivateKeyError {
-    fn from(cause: crate::mldsa::Error) -> Self {
-        Self::MlDsa(cause)
-    }
-}
-
 impl core::fmt::Display for PrivateKeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -99,7 +78,8 @@ impl core::fmt::Display for PrivateKeyError {
             Self::Der(_) => "the private key cannot be read",
             Self::Rsa(_) => "the RSA private key cannot be used",
             Self::Ec(_) => "the elliptic curve private key cannot be used",
-            Self::X25519(_) => "the X25519 private key cannot be used",
+            Self::X25519Length => "X25519 private key must contain 32 octets",
+            Self::PublicKeyMismatch => "embedded public key does not match the private key",
             Self::MlDsa(_) => "the ML-DSA private key cannot be used",
             Self::UnsupportedAlgorithm => "private key algorithm not supported",
             Self::PemLabelMismatch => {
@@ -121,7 +101,7 @@ where
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
-            Self::X25519(cause) => Some(cause),
+            Self::X25519Length | Self::PublicKeyMismatch => None,
             Self::MlDsa(cause) => Some(cause),
             Self::Decryption(cause) => Some(cause),
             Self::EncryptionRequired
@@ -135,8 +115,8 @@ where
     }
 }
 
-/// A private key loaded by [`AnyPrivateKey::from_pem`] or
-/// [`AnyPrivateKey::from_pkcs8_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).
+/// A private key loaded by [`PrivateKeyReadOptions::read_pem`] or
+/// [`PrivateKeyReadOptions::read_der`]. Mirrors [`AnyPublicKey`](super::AnyPublicKey).
 ///
 /// A `Debug` is provided but deliberately redacts the secret key material.
 #[derive(Clone)]
@@ -201,14 +181,7 @@ crate::secret_type!(redacted LoadedPrivateKey => |loaded, wipes| {
 
 impl core::fmt::Debug for AnyPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // Never print key material.
-        let kind = match self {
-            AnyPrivateKey::MlDsa(_) => "MlDsa",
-            AnyPrivateKey::Rsa(_) => "Rsa",
-            AnyPrivateKey::Ecdsa(_) => "Ecdsa",
-            AnyPrivateKey::X25519(_) => "X25519",
-        };
-        write!(f, "AnyPrivateKey::{kind}(<redacted>)")
+        write!(f, "AnyPrivateKey::{:?}(<redacted>)", self.kind())
     }
 }
 
@@ -284,6 +257,7 @@ pub struct PrivateKeyReadOptions<'a> {
     password: Option<&'a [u8]>,
     budget: KeyBudget,
     requirement: Requirement,
+    format: Option<PrivateFormat>,
     expected: Option<PrivateKeyKind>,
     limits: Pbes2Limits,
     rsa_policy: crate::rsa::RsaPolicy,
@@ -351,78 +325,116 @@ impl<'a> PrivateKeyReadOptions<'a> {
     }
 }
 
-impl AnyPrivateKey {
-    /// Parses a PKCS#8 private key from DER, returning the algorithm-specific
-    /// variant. Handles both plaintext `PrivateKeyInfo` and PBES2
-    /// `EncryptedPrivateKeyInfo` - the latter requires
-    /// `opts.`[`password`](PrivateKeyReadOptions::password) (else
-    /// [`PrivateKeyError::PasswordRequired`]); a plaintext key ignores any supplied
-    /// password.
-    ///
-    /// What attributes in the structure say, such as a key usage or a certificate, is
-    /// neither heeded nor kept (see [`keys::pkcs8`](crate::keys::pkcs8)).
-    ///
-    /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
-    /// AES-256 in CBC or GCM mode) within the
-    /// [`limits`](PrivateKeyReadOptions::limits), by default those that admit what
-    /// `openssl pkcs8 -topk8` writes.
-    /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
-    /// wrong password, which cannot be told from a damaged file, or an iteration
-    /// count outside the limits. In CBC mode a changed file can also be read as another
-    /// key, since nothing authenticates it (see [`pbes2`]). Envelope refusals
-    /// preserve the reason under [`PrivateKeyError::Decryption`].
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The public parser takes its options by value like the PEM entry point"
-    )]
-    pub fn from_pkcs8_der(
-        der: &[u8],
-        opts: PrivateKeyReadOptions,
-    ) -> Result<Self, PrivateKeyError> {
-        Ok(opts.read_der(der)?.key)
+/// A concrete private key supported by the shared reader.
+pub trait PrivateKeyType: sealed::Key {}
+mod sealed {
+    use super::*;
+    pub trait Key: Sized {
+        const KIND: PrivateKeyKind;
+        fn take(key: AnyPrivateKey) -> Result<Self, PrivateKeyError>;
     }
+}
+// Each private family gets all protection modes, typed extraction, and a
+// mandatory public encoding shared with SPKI for the RFC 5958 comparison.
+macro_rules! families {
+    ($($kind:ident($ty:ty) $key:ident => ($public:expr, $algorithm:expr, $inner:expr);)+) => {
+        impl AnyPrivateKey {
+            /// Family of this key.
+            pub fn kind(&self) -> PrivateKeyKind {
+                match self { $(Self::$kind(_) => PrivateKeyKind::$kind,)+ }
+            }
 
-    fn import(
-        info: &PrivateKeyInfo<'_>,
-        opts: &PrivateKeyReadOptions,
-    ) -> Result<Self, PrivateKeyError> {
-        match Codec::of(info.algorithm().oid()).and_then(Codec::private) {
-            Some(PrivateCodec::Rsa) => Ok(AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs8_info(
-                info,
-                &opts.rsa_policy,
-            )?)),
-            Some(PrivateCodec::Ec) => Ok(AnyPrivateKey::Ecdsa(
-                EcdsaPrivateKey::from_pkcs8_info(info).map_err(ec_error)?,
-            )),
-            Some(PrivateCodec::MlDsa) => Ok(Self::MlDsa(
-                crate::mldsa::PrivateKey::from_pkcs8_info(info)?,
-            )),
-            Some(PrivateCodec::X25519) => Ok(AnyPrivateKey::X25519(
-                X25519PrivateKey::from_pkcs8_info(info)?,
-            )),
-            None => Err(PrivateKeyError::UnsupportedAlgorithm),
+            /// Public half, without certificate restrictions.
+            pub fn public_key(&self) -> super::AnyPublicKey {
+                match self { $(Self::$kind($key) => super::AnyPublicKey::$kind($public),)+ }
+            }
+
+            /// Encodes an unencrypted PKCS#8 key.
+            pub fn to_pkcs8_der(&self) -> SecretBytes {
+                match self { $(Self::$kind(k) => k.to_pkcs8_der(),)+ }
+            }
         }
-    }
 
-    /// Reads the private key in a PEM text, whatever it is: PKCS#8, encrypted or not, SEC 1
-    /// (`EC PRIVATE KEY`) or PKCS#1 (`RSA PRIVATE KEY`).
-    ///
-    /// Certificates, EC parameters and whatever else is no private key are passed over, and the
-    /// parameters are not used. More than one block with the label of a private key is an error,
-    /// also if one of them is damaged or in a format that is not read here: which one is meant
-    /// is not for this function to say. [`pem_blocks`](crate::der::pem_blocks) says what counts as
-    /// a block.
-    ///
-    /// For PKCS#8 the label must agree with the body, and the rest is as in
-    /// [`from_pkcs8_der`](Self::from_pkcs8_der). The traditional encryption of OpenSSL is not
-    /// read.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The public parser takes its options by value like the DER entry point"
-    )]
-    pub fn from_pem(pem: &str, opts: PrivateKeyReadOptions) -> Result<Self, PrivateKeyError> {
-        Ok(opts.read_pem(pem)?.key)
+        $(
+            impl PrivateKeyType for $ty {}
+            impl sealed::Key for $ty {
+                const KIND: PrivateKeyKind = PrivateKeyKind::$kind;
+
+                fn take(key: AnyPrivateKey) -> Result<Self, PrivateKeyError> {
+                    match key {
+                        AnyPrivateKey::$kind(k) => Ok(k),
+                        _ => Err(PrivateKeyError::WrongKind),
+                    }
+                }
+            }
+
+            impl $ty {
+                /// Encodes an unencrypted PKCS#8 key.
+                pub fn to_pkcs8_der(&self) -> SecretBytes {
+                    let $key = self;
+                    super::pkcs8::encode(&$algorithm, &$inner)
+                }
+            }
+            super::pkcs8::pkcs8_writers!($ty);
+        )+
     }
+}
+
+families! {
+    Rsa(RsaPrivateKey) k => (k.public_key().clone(), Codec::Rsa.fixed(), k.to_pkcs1_der());
+    Ecdsa(EcdsaPrivateKey) k => (k.public_key(), Codec::ec(k.curve()), k.to_sec1_der());
+    X25519(X25519PrivateKey) k => (
+        k.public_key(), Codec::X25519.fixed(), SecretWriter::tlv(tag::OCTET_STRING, k.as_bytes())
+    );
+    MlDsa(mldsa::PrivateKey) k => (
+        k.public_key().clone(), Codec::MlDsa(k.parameter_set()).fixed(),
+        match k.seed() {
+            Some(seed) => SecretWriter::tlv(tag::context_primitive::<0>(), seed),
+            None => SecretWriter::tlv(tag::OCTET_STRING, k.expanded_bytes()),
+        }
+    );
+}
+
+impl RsaPrivateKey {
+    /// Writes a traditional RSA PRIVATE KEY document.
+    pub fn to_pkcs1_pem(&self) -> crate::SecretPem {
+        crate::der::pem_encode_secret(PrivateFormat::Pkcs1.label(), &self.to_pkcs1_der())
+    }
+}
+impl EcdsaPrivateKey {
+    /// Writes a traditional EC PRIVATE KEY document.
+    pub fn to_sec1_pem(&self) -> crate::SecretPem {
+        crate::der::pem_encode_secret(PrivateFormat::Sec1.label(), &self.to_sec1_der())
+    }
+}
+
+// RFC 9881 permits a seed, an expanded key or a consistent pair.
+fn ml_dsa(set: mldsa::ParameterSet, bytes: &[u8]) -> Result<mldsa::PrivateKey, PrivateKeyError> {
+    let seed = |bytes: &[u8]| -> Result<_, mldsa::Error> {
+        let seed = bytes.try_into().map_err(|_| mldsa::Error::InvalidKey {
+            set,
+            form: mldsa::KeyForm::Seed,
+            fault: mldsa::ImportFault::Length,
+        })?;
+        Ok(mldsa::PrivateKey::from_seed(set, seed))
+    };
+    let mut inner = Reader::new(bytes);
+    let (kind, value) = inner.read_element()?.parts();
+    inner.finish()?;
+    Ok(match kind {
+        t if t == tag::context_primitive::<0>() => seed(value)?,
+        tag::OCTET_STRING => mldsa::PrivateKey::from_expanded_bytes(set, value)?,
+        tag::SEQUENCE => {
+            let mut pair = Reader::new(value);
+            let short = pair.read_octet_string()?;
+            let expanded = pair.read_octet_string()?;
+            pair.finish()?;
+            let key = seed(short)?;
+            key.check_expanded(expanded)?;
+            key
+        }
+        _ => return Err(crate::der::Error::Malformed.into()),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -440,31 +452,73 @@ impl PrivateKeyReadOptions<'_> {
         }
     }
 
-    fn finish(
-        &self,
-        key: AnyPrivateKey,
-        origin: KeyOrigin,
-    ) -> Result<LoadedPrivateKey, PrivateKeyError> {
-        let kind = match &key {
-            AnyPrivateKey::Rsa(_) => PrivateKeyKind::Rsa,
-            AnyPrivateKey::Ecdsa(_) => PrivateKeyKind::Ecdsa,
-            AnyPrivateKey::X25519(_) => PrivateKeyKind::X25519,
-            AnyPrivateKey::MlDsa(_) => PrivateKeyKind::MlDsa,
-        };
+    fn check_kind(&self, kind: PrivateKeyKind) -> Result<(), PrivateKeyError> {
         if self.expected.is_some_and(|expected| kind != expected) {
             return Err(PrivateKeyError::WrongKind);
         }
-        Ok(LoadedPrivateKey { key, origin })
+        Ok(())
     }
-
+    /// Restrict PEM input to one label. DER input always expects PKCS#8.
+    pub fn pem_format(mut self, format: PrivateFormat) -> Self {
+        self.format = Some(format);
+        self
+    }
+    /// Read PKCS#8 as a concrete key, checking the family before its parameters.
+    pub fn read_der_as<K: PrivateKeyType>(&self, der: &[u8]) -> Result<K, PrivateKeyError> {
+        self.check_kind(K::KIND)?;
+        K::take(self.clone().expected(K::KIND).read_der(der)?.key)
+    }
+    /// Read the sole private key in a PEM bundle as a concrete key.
+    pub fn read_pem_as<K: PrivateKeyType>(&self, pem: &str) -> Result<K, PrivateKeyError> {
+        self.check_kind(K::KIND)?;
+        K::take(self.clone().expected(K::KIND).read_pem(pem)?.key)
+    }
+    fn import(
+        &self,
+        info: &PrivateKeyInfo<'_>,
+        origin: KeyOrigin,
+    ) -> Result<LoadedPrivateKey, PrivateKeyError> {
+        let algorithm = info.algorithm();
+        let unsupported = if self.expected.is_some() {
+            PrivateKeyError::WrongKind
+        } else {
+            PrivateKeyError::UnsupportedAlgorithm
+        };
+        let codec = Codec::of(algorithm.oid()).ok_or(unsupported)?;
+        self.check_kind(codec.private().ok_or(unsupported)?)?;
+        codec.check_fixed(algorithm)?;
+        let bytes = info.private_key();
+        let key = match codec {
+            Codec::RsaPss => return Err(unsupported),
+            Codec::Rsa => AnyPrivateKey::Rsa(RsaPrivateKey::from_pkcs1_der_with_policy(
+                bytes,
+                &self.rsa_policy,
+            )?),
+            Codec::Ec => {
+                let curve = crate::ec::CurveId::from_ec_parameters_der(
+                    crate::ec::EcParameterFormat::Private,
+                    algorithm.raw_parameters().unwrap_or_default(),
+                )?;
+                AnyPrivateKey::Ecdsa(EcdsaPrivateKey::parse_sec1(bytes, Some(curve))?)
+            }
+            Codec::MlDsa(set) => AnyPrivateKey::MlDsa(ml_dsa(set, bytes)?),
+            Codec::X25519 => {
+                let mut inner = Reader::new(bytes);
+                let scalar = inner
+                    .read_octet_string()?
+                    .try_into()
+                    .map_err(|_| PrivateKeyError::X25519Length)?;
+                inner.finish()?;
+                AnyPrivateKey::X25519(X25519PrivateKey::from_bytes(scalar))
+            }
+        };
+        info.bind(key, origin)
+    }
     fn load(&self, envelope: Envelope<'_>) -> Result<LoadedPrivateKey, PrivateKeyError> {
         match envelope {
             Envelope::Plain(der) => {
                 self.permit_plain()?;
-                self.finish(
-                    AnyPrivateKey::import(&PrivateKeyInfo::parse(der)?, self)?,
-                    KeyOrigin::Pkcs8,
-                )
+                self.import(&PrivateKeyInfo::parse(der)?, KeyOrigin::Pkcs8)
             }
             Envelope::Encrypted(der) => {
                 let password = self.password.ok_or(PrivateKeyError::PasswordRequired)?;
@@ -474,40 +528,78 @@ impl PrivateKeyReadOptions<'_> {
                     self.limits
                 };
                 pbes2::decrypt_private_key(der, password, &limits, |info, cipher| {
-                    self.finish(
-                        AnyPrivateKey::import(info, self)?,
-                        KeyOrigin::Encrypted(cipher),
-                    )
+                    self.import(info, KeyOrigin::Encrypted(cipher))
                 })
                 .map_err(PrivateKeyError::Decryption)?
             }
         }
     }
 
+    /// Parses a PKCS#8 private key from DER, returning the algorithm-specific
+    /// variant. Handles both plaintext `PrivateKeyInfo` and PBES2
+    /// `EncryptedPrivateKeyInfo` - the latter requires
+    /// [`password`](PrivateKeyReadOptions::password) (else
+    /// [`PrivateKeyError::PasswordRequired`]); a plaintext key ignores any supplied
+    /// password.
+    ///
+    /// What attributes in the structure say, such as a key usage or a certificate, is
+    /// neither heeded nor kept (see [`keys::pkcs8`](crate::keys::pkcs8)).
+    ///
+    /// Encrypted input is PBES2 (PBKDF2 with HMAC-SHA-256 or HMAC-SHA-512, and
+    /// AES-256 in CBC or GCM mode) within the
+    /// [`limits`](PrivateKeyReadOptions::limits), by default those that admit what
+    /// `openssl pkcs8 -topk8` writes.
+    /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
+    /// wrong password, which cannot be told from a damaged file, or an iteration
+    /// count outside the limits. In CBC mode a changed file can also be read as another
+    /// key, since nothing authenticates it (see [`pbes2`]). Envelope refusals
+    /// preserve the reason under [`PrivateKeyError::Decryption`].
     /// Read a PKCS#8 DER envelope and report the protection used.
     pub fn read_der(&self, der: &[u8]) -> Result<LoadedPrivateKey, PrivateKeyError> {
         check_size(der.len(), self.budget.input.min(self.budget.decoded))?;
         self.load(classify(der)?)
     }
 
-    /// Read the sole private key in a PEM bundle.
+    /// Reads the private key in a PEM text, whatever it is: PKCS#8, encrypted or not, SEC 1
+    /// (`EC PRIVATE KEY`) or PKCS#1 (`RSA PRIVATE KEY`).
+    ///
+    /// Certificates, EC parameters and whatever else is no private key are passed over, and the
+    /// parameters are not used. More than one block with the label of a private key is an error,
+    /// also if one of them is damaged or in a format that is not read here: which one is meant
+    /// is not for this function to say. [`pem_blocks`](crate::der::pem_blocks) says what counts as
+    /// a block.
+    ///
+    /// For PKCS#8 the label must agree with the body, and the rest is as in
+    /// [`read_der`](Self::read_der). The traditional encryption of OpenSSL is not
+    /// read.
     pub fn read_pem(&self, pem: &str) -> Result<LoadedPrivateKey, PrivateKeyError> {
-        use crate::keys::PrivateFormat;
         check_size(pem.len(), self.budget.input)?;
         let der_error = crate::der::Error::from;
         let block = only_private_key(pem).map_err(der_error)?;
+
         check_size(block.decoded_len().map_err(der_error)?, self.budget.decoded)?;
         let der = block.decode_secret().map_err(der_error)?;
+        if self.format.is_some_and(|format| format != block.format) {
+            return Err(der_error(block.unwanted()).into());
+        }
         match block.format {
             PrivateFormat::Sec1 => {
                 self.permit_plain()?;
-                let key = EcdsaPrivateKey::from_sec1_der(&der).map_err(ec_error)?;
-                self.finish(AnyPrivateKey::Ecdsa(key), KeyOrigin::Sec1)
+                self.check_kind(PrivateKeyKind::Ecdsa)?;
+                let key = EcdsaPrivateKey::from_sec1_der(&der)?;
+                Ok(LoadedPrivateKey {
+                    key: AnyPrivateKey::Ecdsa(key),
+                    origin: KeyOrigin::Sec1,
+                })
             }
             PrivateFormat::Pkcs1 => {
                 self.permit_plain()?;
+                self.check_kind(PrivateKeyKind::Rsa)?;
                 let key = RsaPrivateKey::from_pkcs1_der_with_policy(&der, &self.rsa_policy)?;
-                self.finish(AnyPrivateKey::Rsa(key), KeyOrigin::Pkcs1)
+                Ok(LoadedPrivateKey {
+                    key: AnyPrivateKey::Rsa(key),
+                    origin: KeyOrigin::Pkcs1,
+                })
             }
             format => {
                 let envelope = classify(&der)?;
@@ -523,27 +615,6 @@ impl PrivateKeyReadOptions<'_> {
 }
 
 crate::keys::pkcs8::pkcs8_writers!(AnyPrivateKey);
-
-impl AnyPrivateKey {
-    /// Encodes the key as an unencrypted PKCS#8 DER structure, as the type of key does that
-    /// is in it.
-    pub fn to_pkcs8_der(&self) -> SecretBytes {
-        match self {
-            Self::Rsa(key) => key.to_pkcs8_der(),
-            Self::Ecdsa(key) => key.to_pkcs8_der(),
-            Self::X25519(key) => key.to_pkcs8_der(),
-            Self::MlDsa(key) => key.to_pkcs8_der(),
-        }
-    }
-}
-
-/// A curve that is not here is told alike in every format.
-fn ec_error(error: crate::ec::Error) -> PrivateKeyError {
-    match error {
-        crate::ec::Error::UnsupportedCurve => PrivateKeyError::UnsupportedAlgorithm,
-        cause => PrivateKeyError::Ec(cause),
-    }
-}
 
 /// Distinguishes a plaintext `PrivateKeyInfo` (first inner element is the
 /// version `INTEGER`) from an `EncryptedPrivateKeyInfo` (first inner element is
@@ -576,7 +647,7 @@ mod tests {
         let mut r = rng(b"any-ec");
         let sk = EcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
         let der = sk.to_pkcs8_der();
-        match AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new()).unwrap() {
+        match PrivateKeyReadOptions::new().read_der(&der).unwrap().key {
             AnyPrivateKey::Ecdsa(k) => {
                 assert_eq!(k.public_key().to_sec1(), sk.public_key().to_sec1());
             }
@@ -585,7 +656,7 @@ mod tests {
         // PEM path too.
         let pem = sk.to_pkcs8_pem();
         assert!(matches!(
-            AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new()).unwrap(),
+            PrivateKeyReadOptions::new().read_pem(&pem).unwrap().key,
             AnyPrivateKey::Ecdsa(_)
         ));
     }
@@ -595,7 +666,11 @@ mod tests {
         use crate::der::pem_encode;
         let key = X25519PrivateKey::from_bytes(&[42; 32]);
         let plain = key.to_pkcs8_pem();
-        let parse = |s: &str| AnyPrivateKey::from_pem(s, PrivateKeyReadOptions::new());
+        let parse = |s: &str| {
+            PrivateKeyReadOptions::new()
+                .read_pem(s)
+                .map(|loaded| loaded.key)
+        };
         let commented = ["Convert to ENCRYPTED PRIVATE KEY after import.\n", &plain].concat();
         assert!(matches!(parse(&commented), Ok(AnyPrivateKey::X25519(_))));
         let mislabeled = pem_encode(
@@ -620,8 +695,12 @@ mod tests {
         for der in [&[0x30, 0][..], &[0x30, 2, 5, 0]] {
             let pem = crate::der::pem_encode(crate::der::PemLabel::PrivateKey, der);
             for result in [
-                AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new()),
-                AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new()),
+                PrivateKeyReadOptions::new()
+                    .read_der(der)
+                    .map(|loaded| loaded.key),
+                PrivateKeyReadOptions::new()
+                    .read_pem(&pem)
+                    .map(|loaded| loaded.key),
             ] {
                 assert_eq!(result.unwrap_err(), PrivateKeyError::Pkcs8FirstTag);
             }
@@ -633,16 +712,16 @@ mod tests {
         let pem = crate::der::pem_encode(PemLabel::EncryptedPrivateKey, &[1, 2, 3]);
         let options = || PrivateKeyReadOptions::new().byte_limits(pem.len(), 2);
         assert_eq!(
-            AnyPrivateKey::from_pem(&pem, options()).unwrap_err(),
+            options().read_pem(&pem).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 2 }
         );
         assert_eq!(
-            AnyPrivateKey::from_pkcs8_der(&[1, 2, 3], options()).unwrap_err(),
+            options().read_der(&[1, 2, 3]).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 2 }
         );
         let short = options().byte_limits(1, 100);
         assert_eq!(
-            AnyPrivateKey::from_pem(&pem, short).unwrap_err(),
+            short.read_pem(&pem).unwrap_err(),
             PrivateKeyError::TooLarge { limit: 1 }
         );
     }
@@ -651,7 +730,11 @@ mod tests {
     #[test]
     fn a_text_gives_its_only_private_key() {
         use crate::der::{Error as DerError, PemError, pem_encode};
-        let read = |pem: &str| AnyPrivateKey::from_pem(pem, PrivateKeyReadOptions::new());
+        let read = |pem: &str| {
+            PrivateKeyReadOptions::new()
+                .read_pem(pem)
+                .map(|loaded| loaded.key)
+        };
         let ec = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(b"any-pem")).unwrap();
         let rsa = crate::test_util::rsa_test_key_a();
         let pems = [
@@ -686,7 +769,7 @@ mod tests {
             ..Default::default()
         };
         let opts = PrivateKeyReadOptions::new().rsa_policy(strict);
-        let refused = AnyPrivateKey::from_pem(&pems[2], opts).err();
+        let refused = opts.read_pem(&pems[2]).err();
         assert!(matches!(refused, Some(PrivateKeyError::Rsa(_))));
         // P-224 is no curve of this crate.
         let curve =
@@ -735,7 +818,10 @@ mod tests {
         let alg = encode_sequence(&encode_oid(crate::oid!(1, 2, 840, 113549, 1, 5, 3)));
         let envelope = encode_sequence(&[alg, encode_octet_string(&[0; 16])].concat());
         assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(&envelope, PrivateKeyReadOptions::new().password(b"pw")),
+            PrivateKeyReadOptions::new()
+                .password(b"pw")
+                .read_der(&envelope)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::Decryption(pbes2::Error::UnsupportedScheme))
         ));
     }
@@ -749,25 +835,28 @@ mod tests {
             ..Default::default()
         };
         let opts = PrivateKeyReadOptions::new().rsa_policy(strict);
-        assert!(AnyPrivateKey::from_pkcs8_der(&der, opts.clone()).is_err());
+        assert!(opts.read_der(&der).is_err());
         let params = pbes2::test_params(CipherChoice::Aes256Gcm);
         let pem = key
             .to_pkcs8_pem_encrypted(b"pw", &params, &mut rng(b"rsa-policy"))
             .unwrap();
-        assert!(AnyPrivateKey::from_pem(&pem, opts.password(b"pw")).is_err());
+        assert!(opts.password(b"pw").read_pem(&pem).is_err());
         let encrypted = key
             .to_pkcs8_der_encrypted(b"pw", &params, &mut rng(b"rsa-policy-der"))
             .unwrap();
-        let read =
-            |policy| RsaPrivateKey::from_pkcs8_der_encrypted_with_policy(&encrypted, b"pw", policy);
+        let read = |policy: &crate::rsa::RsaPolicy| {
+            crate::keys::PrivateKeyReadOptions::encrypted(b"pw")
+                .rsa_policy(*policy)
+                .read_der_as::<RsaPrivateKey>(&encrypted)
+        };
         assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
         let public = key.public_key().to_pkcs1_pem();
         let read = |policy| crate::rsa::RsaPublicKey::from_pkcs1_pem_with_policy(&public, policy);
         assert!(read(&strict).is_err() && read(&crate::rsa::RsaPolicy::DEFAULT).is_ok());
         let defaults = PrivateKeyReadOptions::new().password(b"pw");
-        assert!(AnyPrivateKey::from_pem(&pem, defaults).is_ok());
+        assert!(defaults.read_pem(&pem).is_ok());
         assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new()).unwrap(),
+            PrivateKeyReadOptions::new().read_der(&der).unwrap().key,
             AnyPrivateKey::Rsa(_)
         ));
     }
@@ -784,17 +873,22 @@ mod tests {
         // Correct password decrypts and dispatches.
         let opts = PrivateKeyReadOptions::new().password(b"swordfish");
         assert!(matches!(
-            AnyPrivateKey::from_pem(&pem, opts).unwrap(),
+            opts.read_pem(&pem).unwrap().key,
             AnyPrivateKey::Ecdsa(_)
         ));
         // Missing password is reported distinctly.
         assert!(matches!(
-            AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new()),
+            PrivateKeyReadOptions::new()
+                .read_pem(&pem)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::PasswordRequired)
         ));
         // Wrong password fails to decrypt.
         assert!(matches!(
-            AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new().password(b"wrong")),
+            PrivateKeyReadOptions::new()
+                .password(b"wrong")
+                .read_pem(&pem)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::Decryption(
                 crate::keys::pbes2::Error::Decryption
             ))
@@ -808,7 +902,10 @@ mod tests {
         use crate::der::{encode_octet_string, encode_oid, encode_sequence};
         let mut r = rng(b"refused-envelope");
         let read = |der: &[u8]| {
-            AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new().password(b"p"))
+            PrivateKeyReadOptions::new()
+                .password(b"p")
+                .read_der(der)
+                .map(|loaded| loaded.key)
         };
         for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
             let params = pbes2::test_params(cipher);
@@ -864,16 +961,19 @@ FN7ev05ViuIhHs4Nf8urHf8E9mS7xW18RnHM0LqbtkLBpFgOCM7v0JXWsyacSGg\n\
 E2aHEj9+RUM5NRAvRB/ggKn1BUHMrJ1RRFpTJHBmL+XV9GJ8KiIeIyiCcogoils\n\
 x2dqVh/sT12MnE=\n\
 -----END ENCRYPTED PRIVATE KEY-----\n";
-        let a = AnyPrivateKey::from_pem(PLAIN, PrivateKeyReadOptions::new()).unwrap();
-        let b = AnyPrivateKey::from_pem(ENC, PrivateKeyReadOptions::new().password(b"swordfish"))
-            .unwrap();
+        let a = PrivateKeyReadOptions::new().read_pem(PLAIN).unwrap().key;
+        let b = PrivateKeyReadOptions::new()
+            .password(b"swordfish")
+            .read_pem(ENC)
+            .unwrap()
+            .key;
         // The same key as `openssl pkcs8 -topk8` writes it by itself: PBKDF2
         // with 2048 iterations, and CBC.
         const DEFAULT: &str = include_str!("../../testdata/p256_pkcs8_openssl_default.pem");
         let opts = || PrivateKeyReadOptions::new().password(b"swordfish");
         let der = crate::der::pem_decode_secret(DEFAULT, "ENCRYPTED PRIVATE KEY").unwrap();
-        let c = AnyPrivateKey::from_pem(DEFAULT, opts()).unwrap();
-        let d = AnyPrivateKey::from_pkcs8_der(&der, opts()).unwrap();
+        let c = opts().read_pem(DEFAULT).unwrap().key;
+        let d = opts().read_der(&der).unwrap().key;
         let point = |key: &AnyPrivateKey| match key {
             AnyPrivateKey::Ecdsa(ec) => {
                 assert_eq!(ec.curve(), CurveId::P256);
@@ -888,7 +988,10 @@ x2dqVh/sT12MnE=\n\
         // Whoever wants better files says so.
         let strict = Pbes2Limits::new(8, 10_000, 10_000_000, true).unwrap();
         assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(&der, opts().limits(strict)),
+            opts()
+                .limits(strict)
+                .read_der(&der)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::Decryption(
                 pbes2::Error::IterationsOutOfRange {
                     iterations: 2048,
@@ -899,7 +1002,10 @@ x2dqVh/sT12MnE=\n\
         ));
         let gcm_only = Pbes2Limits::DEFAULT.gcm_only();
         for (pem, expected) in [(DEFAULT, false), (PLAIN, true)] {
-            let read = AnyPrivateKey::from_pem(pem, opts().limits(gcm_only));
+            let read = opts()
+                .limits(gcm_only)
+                .read_pem(pem)
+                .map(|loaded| loaded.key);
             assert_eq!(read.is_ok(), expected);
         }
     }
@@ -915,7 +1021,9 @@ x2dqVh/sT12MnE=\n\
             0x04, 0x00, // privateKey OCTET STRING (empty)
         ];
         assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new()),
+            PrivateKeyReadOptions::new()
+                .read_der(der)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
         // A well-formed Ed25519 key is one of them.
@@ -927,7 +1035,9 @@ x2dqVh/sT12MnE=\n\
             &crate::der::encode_octet_string(&[7; 32]),
         );
         assert!(matches!(
-            AnyPrivateKey::from_pkcs8_der(&ed25519, PrivateKeyReadOptions::new()),
+            PrivateKeyReadOptions::new()
+                .read_der(&ed25519)
+                .map(|loaded| loaded.key),
             Err(PrivateKeyError::UnsupportedAlgorithm)
         ));
     }
@@ -944,7 +1054,7 @@ x2dqVh/sT12MnE=\n\
                 0x04, 0x00, // privateKey OCTET STRING (empty)
             ];
             let der = crate::der::encode_sequence(&[&head[..], public].concat());
-            AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new()).err()
+            PrivateKeyReadOptions::new().read_der(&der).err()
         };
         let public = [0x81, 0x01, 0x00];
         for (v, public) in [(0, &[][..]), (1, &public), (1, &[])] {

@@ -184,7 +184,7 @@ fn tls12_application_data_both_directions() {
 #[test]
 fn tls12_client_polices_the_server_key_exchange_scheme() {
     let wrong = Error::PeerSignatureInvalid(crate::x509::Error::Ec(
-        straumr_crypto::ec::Error::Verification,
+        straumr_crypto::ec::VerificationFailed,
     ));
     let unoffered = Error::from(ProtocolFault::UnofferedScheme(Message::ServerKeyExchange));
     let misfit = ProtocolFault::SchemeKey(Message::ServerKeyExchange).into();

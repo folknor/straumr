@@ -25,7 +25,7 @@ fn fixture_generator_rejects_even_exponent() {
     let mut r = crate::test_util::drbg(b"boxed-keygen-bad-e", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::generate_fixture(1024, BoxedUint::from_u64(2), &mut r).err(),
-        Some(Error::InvalidKey)
+        Some(crate::rsa::GenerationError::InvalidExponent)
     );
 }
 
@@ -35,7 +35,7 @@ fn fixture_generator_rejects_unit_exponent() {
     let mut r = crate::test_util::drbg(b"boxed-keygen-bad-e", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::generate_fixture(1024, BoxedUint::from_u64(1), &mut r).err(),
-        Some(Error::InvalidKey)
+        Some(crate::rsa::GenerationError::InvalidExponent)
     );
 }
 
@@ -45,7 +45,7 @@ fn fixture_generator_rejects_tiny_modulus() {
     let mut r = crate::test_util::drbg(b"boxed-keygen-bad-bits", b"nonce");
     assert_eq!(
         crate::rsa::fixtures::generate_fixture(2, BoxedUint::from_u64(65537), &mut r).err(),
-        Some(Error::ModulusBits {
+        Some(crate::rsa::GenerationError::ModulusBits {
             bits: 2,
             policy: RsaPolicy::LEGACY
         })
@@ -114,7 +114,7 @@ fn fixture_generator_is_reproducible_and_rejects_out_of_range() {
     for bits in [0usize, 2, 255, RsaPolicy::DEFAULT.max_bits + 1] {
         assert_eq!(
             crate::rsa::fixtures::generate_fixture(bits, e.clone(), &mut r).err(),
-            Some(Error::ModulusBits {
+            Some(crate::rsa::GenerationError::ModulusBits {
                 bits,
                 policy: RsaPolicy::LEGACY
             }),
@@ -132,7 +132,7 @@ fn fixture_generator_is_reproducible_and_rejects_out_of_range() {
     ] {
         assert_eq!(
             crate::rsa::fixtures::generate_fixture(bits, bad, &mut r).err(),
-            Some(Error::InvalidKey),
+            Some(crate::rsa::GenerationError::InvalidExponent),
         );
     }
     // A 256-bit `e` is fine once the modulus is 257 bits or more.

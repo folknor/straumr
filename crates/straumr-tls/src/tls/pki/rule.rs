@@ -26,9 +26,37 @@ pub(super) fn named(error: Option<&Error>) -> C {
     match error {
         Error::Malformed(fault) => of_fault(*fault),
         Error::Der(error) => C::Der(of_der(error)),
-        Error::Rsa(error) => of_rsa(error),
-        Error::Ec(error) => of_ec(error),
-        Error::MlDsa(error) => of_mldsa(error),
+        Error::RsaKey(error) => of_rsa(error),
+        Error::EcKey(error) => of_ec(error),
+        Error::MlDsaKey(_) => C::MlDsa(model::MlDsa::InvalidKey),
+        Error::Ec(_) => C::Ec(model::Ec::Verification),
+        Error::EcSignature(ec::SignatureError::Der(e)) => C::Der(of_der(e)),
+        Error::EcSignature(ec::SignatureError::ComponentRange) => C::Ec(model::Ec::Malformed),
+        Error::MlDsa(e) => C::MlDsa(match e {
+            mldsa::VerifyError::Verification => model::MlDsa::Verification,
+            mldsa::VerifyError::MalformedSignature => model::MlDsa::MalformedSignature,
+        }),
+        Error::MlDsaSigning(_) => C::MlDsa(model::MlDsa::Other),
+        Error::Rsa(e) => C::Rsa(match e {
+            rsa::VerifyError::InvalidLength => model::Rsa::InvalidLength,
+            rsa::VerifyError::Verification => model::Rsa::Verification,
+            rsa::VerifyError::Pkcs1Capacity { .. } => model::Rsa::EncodingCapacity,
+            _ => model::Rsa::Other,
+        }),
+        Error::RsaSigning(e) => C::Rsa(match e {
+            rsa::SignError::Pkcs1Capacity { .. } | rsa::SignError::PssCapacity { .. } => {
+                model::Rsa::EncodingCapacity
+            }
+            rsa::SignError::Entropy(_) => model::Rsa::Entropy,
+            rsa::SignError::SelfCheck => model::Rsa::SelfCheck,
+            _ => model::Rsa::Other,
+        }),
+        Error::RsaGeneration(e) => C::Rsa(match e {
+            rsa::GenerationError::ModulusBits { .. } => model::Rsa::ModulusBits,
+            rsa::GenerationError::Entropy(_) => model::Rsa::Entropy,
+            rsa::GenerationError::SelfCheck => model::Rsa::SelfCheck,
+            _ => model::Rsa::Other,
+        }),
         Error::DocumentLimit { .. } => C::Limit(model::ParseLimit::Document),
         Error::ExtensionLimit(..) => C::Limit(model::ParseLimit::Extensions),
         Error::LimitExceeded(limit) => C::Limit(
@@ -111,15 +139,13 @@ fn of_der(error: &der::Error) -> model::Der {
 fn of_rsa(error: &rsa::Error) -> C {
     use rsa::Error as Rsa;
     C::Rsa(project!(error, Rsa [
-        UnexpectedAlgorithm EvenModulus Exponent InvalidLength
-        Verification InvalidKey SelfCheck
+        EvenModulus Exponent
     ]
         Rsa::Der(error) => return C::Der(of_der(error)),
-        Rsa::Pkcs1Capacity { .. } | Rsa::PssCapacity { .. } => model::Rsa::EncodingCapacity,
+        Rsa::InvalidKey(_) => model::Rsa::InvalidKey,
         Rsa::PrimeCount { .. } => model::Rsa::PrimeCount,
         Rsa::ModulusBits { .. } => model::Rsa::ModulusBits,
-        Rsa::Entropy(_) => model::Rsa::Entropy,
-        Rsa::Decryption(_) => model::Rsa::Decryption,
+
         _ => model::Rsa::Other,
     ))
 }
@@ -127,24 +153,12 @@ fn of_rsa(error: &rsa::Error) -> C {
 fn of_ec(error: &ec::Error) -> C {
     use ec::Error as Ec;
     C::Ec(project!(error, Ec [
-        InvalidPoint InvalidKey CurveMismatch Verification Malformed UnsupportedCurve
-        UnexpectedAlgorithm
+        InvalidPoint InvalidKey Malformed UnsupportedCurve
     ]
         Ec::Der(error) => return C::Der(of_der(error)),
-        Ec::Decryption(_) => model::Ec::Decryption,
+        Ec::PointTag | Ec::PointLength => model::Ec::Malformed,
         _ => model::Ec::Other,
     ))
-}
-
-fn of_mldsa(error: &mldsa::Error) -> C {
-    use mldsa::Error as MlDsa;
-    C::MlDsa(
-        project!(error, MlDsa [UnexpectedAlgorithm MalformedSignature Verification]
-            MlDsa::InvalidKey{..}=>model::MlDsa::InvalidKey,
-            MlDsa::Der(error) => return C::Der(of_der(error)),
-            _ => model::MlDsa::Other,
-        ),
-    )
 }
 
 /// An application verifier can supply any X.509 cause, including ones that
@@ -153,31 +167,36 @@ fn of_mldsa(error: &mldsa::Error) -> C {
 fn a_verifiers_known_crypto_faults_keep_their_names() {
     use super::CertificateReason;
     use Error::{Ec, MlDsa, Rsa};
-    use straumr_crypto::{keys::pbes2, rng::RngError};
+    use straumr_crypto::rng::RngError;
     use straumr_diagnostics::CertificateRejection;
 
-    let encrypted = pbes2::Error::Decryption;
     for (cause, rule) in [
         (
-            Rsa(rsa::Error::PssCapacity {
+            Error::RsaSigning(rsa::SignError::PssCapacity {
                 available: 64,
                 digest: 32,
                 salt: 32,
             }),
             "Rsa.EncodingCapacity",
         ),
-        (Rsa(rsa::Error::Verification), "Rsa.Verification"),
-        (Rsa(rsa::Error::SelfCheck), "Rsa.SelfCheck"),
-        (Rsa(rsa::Error::Entropy(RngError::Os(5))), "Rsa.Entropy"),
-        (Rsa(rsa::Error::Decryption(encrypted)), "Rsa.Decryption"),
-        (Ec(ec::Error::CurveMismatch), "Ec.CurveMismatch"),
-        (Ec(ec::Error::Verification), "Ec.Verification"),
-        (Ec(ec::Error::Decryption(encrypted)), "Ec.Decryption"),
+        (Rsa(rsa::VerifyError::Verification), "Rsa.Verification"),
         (
-            MlDsa(mldsa::Error::MalformedSignature),
+            Error::RsaSigning(rsa::SignError::SelfCheck),
+            "Rsa.SelfCheck",
+        ),
+        (
+            Error::RsaSigning(rsa::SignError::Entropy(RngError::Os(5))),
+            "Rsa.Entropy",
+        ),
+        (Ec(ec::VerificationFailed), "Ec.Verification"),
+        (
+            MlDsa(mldsa::VerifyError::MalformedSignature),
             "MlDsa.MalformedSignature",
         ),
-        (MlDsa(mldsa::Error::Verification), "MlDsa.Verification"),
+        (
+            MlDsa(mldsa::VerifyError::Verification),
+            "MlDsa.Verification",
+        ),
     ] {
         let reason = CertificateReason::Malformed(Some(cause));
         let CertificateRejection::Malformed(kind) = reason.diagnostic() else {
@@ -229,12 +248,14 @@ fn a_rule_is_named_with_its_family_and_its_field() {
             "Der.InvalidLength",
         ),
         (
-            Some(Error::Ec(ec::Error::Der(der::Error::Truncated))),
+            Some(Error::EcSignature(ec::SignatureError::Der(
+                der::Error::Truncated,
+            ))),
             None,
             "Der.Truncated",
         ),
         (
-            Some(Error::Ec(ec::Error::InvalidPoint)),
+            Some(Error::EcKey(ec::Error::InvalidPoint)),
             None,
             "Ec.InvalidPoint",
         ),

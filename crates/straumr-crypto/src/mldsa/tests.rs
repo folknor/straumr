@@ -30,19 +30,17 @@ fn sizes_and_round_trips() {
             .unwrap();
         assert_eq!(sig.parameter_set(), set);
         assert_eq!(Signature::parse(set, &sig).unwrap(), sig);
-        assert_eq!(
-            Signature::parse(set, &sig[1..]),
-            Err(Error::MalformedSignature)
-        );
+        assert_eq!(Signature::parse(set, &sig[1..]), Err(MalformedSignature));
         assert_eq!(pk.verify(b"Message", &sig), Ok(()));
-        assert_eq!(pk.verify(b"message", &sig), Err(Error::Verification));
+        assert_eq!(pk.verify(b"message", &sig), Err(VerifyError::Verification));
         assert_eq!(
             pk.verify(b"Message", &sig[1..]),
-            Err(Error::MalformedSignature)
+            Err(VerifyError::MalformedSignature)
         );
         assert_eq!(PublicKey::from_spki_der(&pk.to_spki_der()).unwrap(), *pk);
         assert_eq!(
-            PrivateKey::from_pkcs8_der(&sk.to_pkcs8_der())
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<PrivateKey>(&sk.to_pkcs8_der())
                 .unwrap()
                 .public_key(),
             pk
@@ -58,19 +56,24 @@ fn sizes_and_round_trips() {
         assert_eq!(changed.public_key(), pk);
         assert!(changed.seed().is_none());
         assert_eq!(
-            PrivateKey::from_pkcs8_der(&changed.to_pkcs8_der())
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<PrivateKey>(&changed.to_pkcs8_der())
                 .unwrap()
                 .expanded_bytes(),
             expanded
         );
-        let mixed = PrivateKey::from_pkcs8_der(&both(&sk, &expanded));
+        let mixed = crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<PrivateKey>(&both(&sk, &expanded));
         assert_eq!(
             mixed.err(),
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Expanded,
-                fault: ImportFault::Inconsistent
-            })
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Expanded,
+                    fault: ImportFault::Inconsistent
+                }
+                .into()
+            )
         );
         expanded[128] = 255;
         assert!(PrivateKey::from_expanded_bytes(set, &expanded).is_err());
@@ -81,7 +84,7 @@ fn container(set: ParameterSet, version: u8, inner: &[u8], extra: &[u8]) -> Vec<
     encode_sequence(
         &[
             encode_integer(&[version]),
-            set.algorithm(),
+            crate::keys::Codec::MlDsa(set).fixed(),
             encode_octet_string(inner),
             extra.to_vec(),
         ]
@@ -109,7 +112,9 @@ fn strict_der() {
     let expanded = encode_octet_string(key.expanded_bytes());
     let pair = |parts: &[&[u8]]| encode_sequence(&parts.concat());
     let inner = encode_tlv(0x80, &[42; 32]);
-    let wrong_tag = |expected, found| Error::Der(DerError::UnexpectedTag { expected, found });
+    let wrong_tag = |expected, found| {
+        crate::keys::PrivateKeyError::Der(DerError::UnexpectedTag { expected, found })
+    };
     for (inner, expected) in [
         (&inner[..], None),
         (&expanded, None),
@@ -117,61 +122,87 @@ fn strict_der() {
         // A seed under the tag of the expanded key, and one of another length.
         (
             &seed,
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Expanded,
-                fault: ImportFault::Length,
-            }),
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Expanded,
+                    fault: ImportFault::Length,
+                }
+                .into(),
+            ),
         ),
         (
             &encode_tlv(0x80, &[42; 31]),
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Seed,
-                fault: ImportFault::Length,
-            }),
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Seed,
+                    fault: ImportFault::Length,
+                }
+                .into(),
+            ),
         ),
         (
             &encode_tlv(0x80, &[42; 33]),
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Seed,
-                fault: ImportFault::Length,
-            }),
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Seed,
+                    fault: ImportFault::Length,
+                }
+                .into(),
+            ),
         ),
         (
             &pair(&[&encode_octet_string(&[42; 31]), &expanded]),
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Seed,
-                fault: ImportFault::Length,
-            }),
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Seed,
+                    fault: ImportFault::Length,
+                }
+                .into(),
+            ),
         ),
         (
             &pair(&[&seed, &seed]),
-            Some(Error::InvalidKey {
-                set,
-                form: KeyForm::Expanded,
-                fault: ImportFault::Length,
-            }),
+            Some(
+                Error::InvalidKey {
+                    set,
+                    form: KeyForm::Expanded,
+                    fault: ImportFault::Length,
+                }
+                .into(),
+            ),
         ),
-        (&pair(&[&seed]), Some(Error::Der(DerError::Truncated))),
+        (
+            &pair(&[&seed]),
+            Some(crate::keys::PrivateKeyError::Der(DerError::Truncated)),
+        ),
         (&pair(&[&inner, &expanded]), Some(wrong_tag(4, 0x80))),
         (
             &pair(&[&seed, &expanded, &seed]),
-            Some(Error::Der(DerError::TrailingData)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::TrailingData)),
         ),
         (
             &encode_tlv(0xa0, &seed),
-            Some(Error::Der(DerError::Malformed)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::Malformed)),
         ),
-        (&inner[..33], Some(Error::Der(DerError::Truncated))),
+        (
+            &inner[..33],
+            Some(crate::keys::PrivateKeyError::Der(DerError::Truncated)),
+        ),
         (
             &[&inner[..], &[0]].concat(),
-            Some(Error::Der(DerError::TrailingData)),
+            Some(crate::keys::PrivateKeyError::Der(DerError::TrailingData)),
         ),
     ] {
-        let read = PrivateKey::from_pkcs8_der(&container(set, 0, inner, &[]));
+        let read = crate::keys::PrivateKeyReadOptions::new().read_der_as::<PrivateKey>(&container(
+            set,
+            0,
+            inner,
+            &[],
+        ));
         let head = &inner[..inner.len().min(40)];
         assert_eq!(read.as_ref().err(), expected.as_ref(), "{head:02x?}");
         if let Ok(read) = read {
@@ -181,18 +212,19 @@ fn strict_der() {
 
     // A raw key has no tag at all.
     let raw = container(set, 0, key.expanded_bytes(), &[]);
-    assert!(PrivateKey::from_pkcs8_der(&raw).is_err());
+    assert!(
+        crate::keys::PrivateKeyReadOptions::new()
+            .read_der_as::<PrivateKey>(&raw)
+            .is_err()
+    );
 
     // A seed does not say which set it is for. The public key beside it tells them apart.
     let public = encode_tlv(0x81, &[&[0][..], key.public_key().as_bytes()].concat());
-    let read = PrivateKey::from_pkcs8_der(&container(SETS[1], 1, &inner, &public));
+    let read = crate::keys::PrivateKeyReadOptions::new()
+        .read_der_as::<PrivateKey>(&container(SETS[1], 1, &inner, &public));
     assert_eq!(
         read.err(),
-        Some(Error::InvalidKey {
-            set: SETS[1],
-            form: KeyForm::PrivateEnvelope,
-            fault: ImportFault::Inconsistent
-        })
+        Some(crate::keys::PrivateKeyError::PublicKeyMismatch)
     );
 }
 
@@ -210,19 +242,19 @@ fn a_public_key_says_what_is_wrong_with_it() {
         (
             algorithm_identifier(RSA_ENCRYPTION, crate::der::Parameters::Null),
             key,
-            Error::UnexpectedAlgorithm,
+            PublicKeyError::UnsupportedAlgorithm,
             None,
         ),
         (
             algorithm_identifier(ID_X25519, crate::der::Parameters::Absent),
             key,
-            Error::UnexpectedAlgorithm,
+            PublicKeyError::UnsupportedAlgorithm,
             None,
         ),
         (
             algorithm_identifier(oid, crate::der::Parameters::Null),
             key,
-            Error::Der(DerError::TrailingData),
+            PublicKeyError::Der(DerError::TrailingData),
             Some(PublicKeyError::Der(DerError::TrailingData)),
         ),
         (
@@ -232,17 +264,17 @@ fn a_public_key_says_what_is_wrong_with_it() {
                     .expect("one encoded parameter"),
             ),
             key,
-            Error::Der(DerError::TrailingData),
+            PublicKeyError::Der(DerError::TrailingData),
             Some(PublicKeyError::Der(DerError::TrailingData)),
         ),
         (
             algorithm_identifier(oid, crate::der::Parameters::Absent),
             &key[1..],
-            Error::InvalidKey {
+            PublicKeyError::MlDsa(Error::InvalidKey {
                 set: SETS[0],
                 form: KeyForm::Public,
                 fault: ImportFault::Length,
-            },
+            }),
             Some(PublicKeyError::MlDsa(Error::InvalidKey {
                 set: SETS[0],
                 form: KeyForm::Public,
@@ -252,11 +284,11 @@ fn a_public_key_says_what_is_wrong_with_it() {
         (
             algorithm_identifier(SETS[1].oid(), crate::der::Parameters::Absent),
             key,
-            Error::InvalidKey {
+            PublicKeyError::MlDsa(Error::InvalidKey {
                 set: SETS[1],
                 form: KeyForm::Public,
                 fault: ImportFault::Length,
-            },
+            }),
             Some(PublicKeyError::MlDsa(Error::InvalidKey {
                 set: SETS[1],
                 form: KeyForm::Public,
@@ -270,10 +302,12 @@ fn a_public_key_says_what_is_wrong_with_it() {
             let error = AnyPublicKey::from_spki_der(&spki).unwrap_err();
             assert_eq!(error, any);
             let cause = error.source().unwrap();
-            if let Error::Der(der) = expected {
+            if let PublicKeyError::Der(der) = expected {
                 assert_eq!(cause.downcast_ref::<DerError>(), Some(&der));
+            } else if let PublicKeyError::MlDsa(e) = expected {
+                assert_eq!(cause.downcast_ref::<Error>(), Some(&e));
             } else {
-                assert_eq!(cause.downcast_ref::<Error>(), Some(&expected));
+                panic!()
             }
         }
     }
@@ -310,7 +344,7 @@ fn entropy_failure() {
     ));
     assert_eq!(
         PrivateKey::from_seed(SETS[0], &[0; 32]).try_sign(&mut Fail, b""),
-        Err(Error::Entropy(RngError::Unavailable))
+        Err(SignError::Entropy(RngError::Unavailable))
     );
 }
 
@@ -342,7 +376,10 @@ fn rfc9881_encodings() {
         let expanded = PrivateKey::from_expanded_bytes(set, key.expanded_bytes()).unwrap();
         let pair = both(&key, key.expanded_bytes());
         assert_eq!(
-            PrivateKey::from_pkcs8_der(&pair).unwrap().seed(),
+            crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<PrivateKey>(&pair)
+                .unwrap()
+                .seed(),
             key.seed()
         );
         assert_eq!(
@@ -405,7 +442,11 @@ fn decoder_mutations() {
         let der = both(&sk, sk.expanded_bytes());
         let spki = pk.to_spki_der();
         for end in 0..der.len() {
-            assert!(PrivateKey::from_pkcs8_der(&der[..end]).is_err());
+            assert!(
+                crate::keys::PrivateKeyReadOptions::new()
+                    .read_der_as::<PrivateKey>(&der[..end])
+                    .is_err()
+            );
         }
         for end in 0..spki.len() {
             assert!(PublicKey::from_spki_der(&spki[..end]).is_err());
@@ -414,7 +455,11 @@ fn decoder_mutations() {
             for i in 0..bytes.len() {
                 bytes[i] ^= 1 << (i % 8);
                 if private {
-                    assert!(PrivateKey::from_pkcs8_der(&bytes).is_err());
+                    assert!(
+                        crate::keys::PrivateKeyReadOptions::new()
+                            .read_der_as::<PrivateKey>(&bytes)
+                            .is_err()
+                    );
                 } else {
                     assert!(pk.verify(b"", &bytes).is_err());
                 }

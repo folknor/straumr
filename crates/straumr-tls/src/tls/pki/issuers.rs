@@ -686,7 +686,7 @@ mod tests {
             why(judge(&strict(&[namesake.root()]), &[weak.leaf(&leaf)])),
             Fault::at(
                 Reason::InvalidSignature(Some(crate::x509::Error::Ec(
-                    straumr_crypto::ec::Error::Verification
+                    straumr_crypto::ec::VerificationFailed
                 ))),
                 0
             )

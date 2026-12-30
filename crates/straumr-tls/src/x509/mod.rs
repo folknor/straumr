@@ -127,12 +127,19 @@ use straumr_crypto::der::{Oid, OidBuf};
 pub enum Error {
     /// A DER/PEM decoding error.
     Der(straumr_crypto::der::Error),
-    /// An RSA error (e.g. signature verification failure).
-    Rsa(straumr_crypto::rsa::Error),
-    /// An elliptic curve key or signature is malformed or invalid.
-    Ec(straumr_crypto::ec::Error),
-    /// An ML-DSA key or signature is malformed or invalid.
-    MlDsa(straumr_crypto::mldsa::Error),
+    /// A public key failed validation.
+    RsaKey(straumr_crypto::rsa::Error),
+    EcKey(straumr_crypto::ec::Error),
+    MlDsaKey(straumr_crypto::mldsa::Error),
+    /// Signature decoding and verification.
+    Rsa(straumr_crypto::rsa::VerifyError),
+    EcSignature(straumr_crypto::ec::SignatureError),
+    Ec(straumr_crypto::ec::VerificationFailed),
+    MlDsa(straumr_crypto::mldsa::VerifyError),
+    /// Local signing or generation.
+    RsaSigning(straumr_crypto::rsa::SignError),
+    RsaGeneration(straumr_crypto::rsa::GenerationError),
+    MlDsaSigning(straumr_crypto::mldsa::SignError),
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
     Entropy(straumr_crypto::rng::RngError),
@@ -220,11 +227,20 @@ impl From<straumr_crypto::der::Error> for Error {
 }
 
 /// A lack of randomness is [`Error::Entropy`] for every kind of key.
-impl From<straumr_crypto::rsa::Error> for Error {
-    fn from(e: straumr_crypto::rsa::Error) -> Self {
+impl From<straumr_crypto::rsa::SignError> for Error {
+    fn from(e: straumr_crypto::rsa::SignError) -> Self {
         match e {
-            straumr_crypto::rsa::Error::Entropy(cause) => Error::Entropy(cause),
-            cause => Error::Rsa(cause),
+            straumr_crypto::rsa::SignError::Entropy(cause) => Error::Entropy(cause),
+            cause => Error::RsaSigning(cause),
+        }
+    }
+}
+
+impl From<straumr_crypto::rsa::GenerationError> for Error {
+    fn from(e: straumr_crypto::rsa::GenerationError) -> Self {
+        match e {
+            straumr_crypto::rsa::GenerationError::Entropy(cause) => Error::Entropy(cause),
+            cause => Error::RsaGeneration(cause),
         }
     }
 }
@@ -236,13 +252,12 @@ impl From<straumr_crypto::keys::PublicKeyError> for Error {
         use straumr_crypto::keys::PublicKeyError;
         match e {
             PublicKeyError::Der(cause) => Error::Der(cause),
-            PublicKeyError::Rsa(cause) => Error::Rsa(cause),
-            PublicKeyError::Ec(cause) => Error::Ec(cause),
-            PublicKeyError::MlDsa(cause) => Error::MlDsa(cause),
-            PublicKeyError::RsaRequired
-            | PublicKeyError::PssRestriction
-            | PublicKeyError::PssAlgorithm
-            | PublicKeyError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
+            PublicKeyError::Rsa(cause) => Error::RsaKey(cause),
+            PublicKeyError::Ec(cause) => Error::EcKey(cause),
+            PublicKeyError::MlDsa(cause) => Error::MlDsaKey(cause),
+            PublicKeyError::PssAlgorithm | PublicKeyError::UnsupportedAlgorithm => {
+                Error::UnsupportedAlgorithm
+            }
             PublicKeyError::PssParameters(rule) => fault::PssField::PublicKey.breaks(rule),
             PublicKeyError::X25519Length => Error::Malformed(Fault::X25519KeyLength),
         }
@@ -256,9 +271,15 @@ impl core::fmt::Display for Error {
             Error::Entropy(_) => {
                 f.write_str("randomness or retries exhausted for the X.509 operation")
             }
-            Error::Ec(_) => f.write_str("an elliptic curve key or signature cannot be used"),
-            Error::Rsa(_) => f.write_str("an RSA key or signature cannot be used"),
-            Error::MlDsa(_) => f.write_str("an ML-DSA key or signature cannot be used"),
+            Error::Ec(_) | Error::EcKey(_) | Error::EcSignature(_) => {
+                f.write_str("an elliptic curve key or signature cannot be used")
+            }
+            Error::Rsa(_) | Error::RsaKey(_) | Error::RsaSigning(_) | Error::RsaGeneration(_) => {
+                f.write_str("an RSA key or signature cannot be used")
+            }
+            Error::MlDsa(_) | Error::MlDsaKey(_) | Error::MlDsaSigning(_) => {
+                f.write_str("an ML-DSA key or signature cannot be used")
+            }
             Error::UnsupportedAlgorithm => f.write_str(
                 "the algorithm or the kind of key is not supported, or the two do not go together",
             ),
@@ -301,8 +322,15 @@ where
         match self {
             Self::Der(cause) => Some(cause),
             Self::Rsa(cause) => Some(cause),
+            Self::RsaKey(cause) => Some(cause),
+            Self::RsaSigning(cause) => Some(cause),
+            Self::RsaGeneration(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
+            Self::EcKey(cause) => Some(cause),
+            Self::EcSignature(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
+            Self::MlDsaKey(cause) => Some(cause),
+            Self::MlDsaSigning(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }
@@ -366,12 +394,12 @@ mod error_tests {
             )?)
         };
         assert_eq!(make().err(), Some(Error::Entropy(RngError::Unavailable)));
-        let short = straumr_crypto::rsa::Error::PssCapacity {
+        let short = straumr_crypto::rsa::SignError::PssCapacity {
             available: 64,
             digest: 32,
             salt: 32,
         };
-        assert_eq!(Error::from(short), Error::Rsa(short));
+        assert_eq!(Error::from(short), Error::RsaSigning(short));
     }
 
     #[test]
@@ -432,7 +460,7 @@ mod error_tests {
         ] {
             assert_eq!(
                 error,
-                Error::MlDsa(mldsa::Error::InvalidKey {
+                Error::MlDsaKey(mldsa::Error::InvalidKey {
                     set,
                     form: mldsa::KeyForm::Public,
                     fault: mldsa::ImportFault::Length

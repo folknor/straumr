@@ -1,7 +1,7 @@
 //! JSON Web Signature support.
-use crate::der;
 use crate::hash::Sha256;
-use crate::keys::{AnyPublicKey, PublicKeyError};
+use crate::keys::AnyPublicKey;
+use crate::keys::{PrivateKeyError, PrivateKeyReadOptions};
 use crate::rng::{CryptoRng, OsRng};
 use crate::rsa::{Error, RsaPolicy, RsaPrivateKey, RsaPublicKey};
 #[cfg(test)]
@@ -36,7 +36,7 @@ impl Ps256Signer {
     /// Checks the size of the modulus and the public exponent. The private parts fit
     /// together in any [`RsaPrivateKey`], but nobody tests its factors for being
     /// prime. A signature that comes out wrong because of that is not returned:
-    /// signing fails with [`Error::SelfCheck`].
+    /// signing fails with [`crate::rsa::SignError::SelfCheck`].
     pub fn new(key: RsaPrivateKey) -> Result<Self, Error> {
         key.check_public_policy(&POLICY)?;
         Ok(Self(key))
@@ -45,23 +45,18 @@ impl Ps256Signer {
     /// Load an unencrypted PKCS#8 or PKCS#1 PEM key, the only private key in the text.
     /// PKCS#8 has to call it `rsaEncryption`, also for a certificate that names it
     /// `id-RSASSA-PSS`.
-    pub fn from_pem(pem: &str) -> Result<Self, Error> {
-        let read = |pem| -> Result<_, der::Error> {
-            let block = crate::keys::only_private_key(pem)?;
-            let read = match block.format {
-                crate::keys::PrivateFormat::Pkcs8 => RsaPrivateKey::from_pkcs8_der_with_policy,
-                crate::keys::PrivateFormat::Pkcs1 => RsaPrivateKey::from_pkcs1_der_with_policy,
-                _ => return Err(block.unwanted().into()),
-            };
-            Ok((read, block.decode_secret()?))
-        };
-        let (read, der) = read(pem)?;
-        read(&der, &POLICY).map(Self)
+    pub fn from_pem(pem: &str) -> Result<Self, PrivateKeyError> {
+        PrivateKeyReadOptions::new()
+            .rsa_policy(POLICY)
+            .read_pem_as(pem)
+            .map(Self)
     }
-
-    /// Load unencrypted PKCS#8 DER, as [`from_pem`](Self::from_pem).
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        RsaPrivateKey::from_pkcs8_der_with_policy(der, &POLICY).map(Self)
+    /// Load unencrypted PKCS#8 DER under the same policy.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, PrivateKeyError> {
+        PrivateKeyReadOptions::new()
+            .rsa_policy(POLICY)
+            .read_der_as(der)
+            .map(Self)
     }
 
     /// The public half. As an [`AnyPublicKey::Rsa`] it can be compared with the key of a
@@ -72,7 +67,7 @@ impl Ps256Signer {
 
     /// Sign the original message bytes, e.g. the ASCII JWT signing input, with the
     /// system's randomness.
-    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, crate::rsa::SignError> {
         // system source: `sign_with_rng` takes another
         self.sign_with_rng(message, &mut OsRng)
     }
@@ -83,11 +78,35 @@ impl Ps256Signer {
         &self,
         message: &[u8],
         rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Vec<u8>, crate::rsa::SignError> {
         Ps256::SPEC.sign(&self.0, message, rng)
     }
 }
 
+/// Why a public key cannot verify PS256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifierError {
+    RsaRequired,
+    PssRestriction,
+    Rsa(Error),
+}
+impl core::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::RsaRequired => "an RSA key is required",
+            Self::PssRestriction => "RSA-PSS key restrictions exclude PS256",
+            Self::Rsa(_) => "the RSA public key cannot be used",
+        })
+    }
+}
+impl core::error::Error for VerifierError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Rsa(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 /// Verifies JOSE PS256 signatures, as [`Ps256Signer`] makes them, under one key.
 #[derive(Clone, Debug)]
 pub struct Ps256Verifier(RsaPublicKey);
@@ -97,12 +116,12 @@ impl Ps256Verifier {
     /// this use, is not looked at.
     ///
     /// # Errors
-    /// * [`PublicKeyError::RsaRequired`] for other families.
-    /// * [`PublicKeyError::PssRestriction`] for an
+    /// * [`VerifierError::RsaRequired`] for other families.
+    /// * [`VerifierError::PssRestriction`] for an
     ///   `id-RSASSA-PSS` key that is restricted to something other than PS256.
-    /// * [`PublicKeyError::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
+    /// * [`VerifierError::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
     ///   exponent that is no good.
-    pub fn new(key: AnyPublicKey) -> Result<Self, PublicKeyError> {
+    pub fn new(key: AnyPublicKey) -> Result<Self, VerifierError> {
         let key = match key {
             AnyPublicKey::Rsa(key) => key,
             AnyPublicKey::RsaPss(key, restriction)
@@ -110,18 +129,18 @@ impl Ps256Verifier {
             {
                 key
             }
-            AnyPublicKey::RsaPss(..) => return Err(PublicKeyError::PssRestriction),
+            AnyPublicKey::RsaPss(..) => return Err(VerifierError::PssRestriction),
             AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => {
-                return Err(PublicKeyError::RsaRequired);
+                return Err(VerifierError::RsaRequired);
             }
         };
-        key.check_policy(&POLICY)?;
+        key.check_policy(&POLICY).map_err(VerifierError::Rsa)?;
         Ok(Self(key))
     }
 
     /// Checks `signature` over the original message bytes. The salt has to have
     /// exactly 32 bytes (RFC 7518 §3.5).
-    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), crate::rsa::VerifyError> {
         Ps256::SPEC.verify(&self.0, message, signature)
     }
 }
@@ -129,9 +148,10 @@ impl Ps256Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::der::PemLabel;
+
     use crate::hash::Sha384;
-    use crate::keys::{PssParams, PssRestriction};
+    use crate::keys::PssRestriction;
+    use crate::rsa::PssParams;
     use crate::test_util::{
         p384_key, rsa_key_with_a_composite_factor, rsa_test_key_a, rsa_test_key_b,
     };
@@ -155,14 +175,18 @@ mod tests {
         let signer = Ps256Signer::new(key).unwrap();
         assert_eq!(
             signer.sign_with_rng(b"m", &mut Dry),
-            Err(Error::Entropy(RngError::Unavailable))
+            Err(crate::rsa::SignError::Entropy(RngError::Unavailable))
         );
         verifier.verify(b"m", &signer.sign(b"m").unwrap()).unwrap();
     }
 
     fn small() -> RsaPrivateKey {
         let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
-        RsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
+        crate::keys::PrivateKeyReadOptions::new()
+            .rsa_policy(RsaPolicy::LEGACY)
+            .pem_format(crate::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<RsaPrivateKey>(pem)
+            .unwrap()
     }
 
     #[test]
@@ -180,7 +204,7 @@ mod tests {
         let composite = Ps256Signer::new(rsa_key_with_a_composite_factor()).unwrap();
         assert_eq!(
             composite.sign_with_rng(b"m", &mut rng()),
-            Err(Error::SelfCheck)
+            Err(crate::rsa::SignError::SelfCheck)
         );
         assert_eq!(
             Ps256Signer::new(good.clone())
@@ -206,13 +230,13 @@ mod tests {
             );
         }
         let refused = |pem: &str| Ps256Signer::from_pem(pem).err();
-        let because = |cause: PemError| Some(Error::Der(cause.into()));
+        let because = |cause: PemError| Some(PrivateKeyError::Der(cause.into()));
         for both in [[&*pkcs1, &*pkcs8].concat(), [&*pkcs8, &*pkcs1].concat()] {
             assert_eq!(refused(&both), because(PemError::Several));
         }
-        let found = Some(PemLabel::EcPrivateKey);
+
         let ec = p384_key(b"ps256").to_sec1_pem();
-        assert_eq!(refused(&ec), because(PemError::OtherLabel { found }));
+        assert_eq!(refused(&ec), Some(PrivateKeyError::WrongKind));
         assert!(refused(&small().to_pkcs1_pem()).is_some());
     }
 
@@ -226,13 +250,13 @@ mod tests {
         };
         assert_eq!(
             refused(AnyPublicKey::Rsa(small().public_key().clone())),
-            Some(PublicKeyError::Rsa(size))
+            Some(VerifierError::Rsa(size))
         );
         let ec = p384_key(b"ps256").public_key();
-        let unsupported = Some(PublicKeyError::RsaRequired);
+        let unsupported = Some(VerifierError::RsaRequired);
         assert_eq!(refused(AnyPublicKey::Ecdsa(ec)), unsupported);
 
-        let unsupported = Some(PublicKeyError::PssRestriction);
+        let unsupported = Some(VerifierError::PssRestriction);
         let restricted = |salt_len, hash, mgf1_hash| {
             let params = PssParams::new(hash, mgf1_hash, salt_len).minimum();
             refused(AnyPublicKey::RsaPss(
@@ -264,8 +288,14 @@ mod tests {
             .sign_with_rng(b"m", &mut rng())
             .unwrap();
         assert_eq!(verifier.verify(b"m", &good), Ok(()));
-        assert_eq!(verifier.verify(b"n", &good), Err(Error::Verification));
-        assert_eq!(verifier.verify(b"m", &good[1..]), Err(Error::InvalidLength));
+        assert_eq!(
+            verifier.verify(b"n", &good),
+            Err(crate::rsa::VerifyError::Verification)
+        );
+        assert_eq!(
+            verifier.verify(b"m", &good[1..]),
+            Err(crate::rsa::VerifyError::InvalidLength)
+        );
         let short = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20));
         let mask = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest);
         for other in [
@@ -278,7 +308,10 @@ mod tests {
                 .sign_with_rng(b"m", &mut rng())
                 .unwrap(),
         ] {
-            assert_eq!(verifier.verify(b"m", &other), Err(Error::Verification));
+            assert_eq!(
+                verifier.verify(b"m", &other),
+                Err(crate::rsa::VerifyError::Verification)
+            );
         }
     }
 

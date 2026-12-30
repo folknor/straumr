@@ -11,8 +11,9 @@ use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::Oid;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{HashId, Sha1, Shake128, Shake256};
-use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 use straumr_crypto::mldsa::ParameterSet;
+use straumr_crypto::rsa::PssParams;
 use straumr_crypto::with_digest;
 
 /// As what a key is certified that makes an RSASSA-PSS signature. TLS has a scheme for each

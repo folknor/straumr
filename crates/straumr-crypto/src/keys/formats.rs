@@ -3,7 +3,7 @@ use crate::der::{PemBlock, PemError, PemLabel, private_candidate};
 macro_rules! private_formats {
     ($($format:ident $label:ident),+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum PrivateFormat { $($format,)+ }
+        pub enum PrivateFormat { $($format,)+ }
         impl PrivateFormat {
             pub(crate) const fn label(self) -> PemLabel {
                 match self { $(Self::$format => PemLabel::$label,)+ }

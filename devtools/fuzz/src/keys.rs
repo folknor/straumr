@@ -15,11 +15,11 @@ use straumr_crypto::{
     jose::Ps256Signer,
     kdf::{Salt, pbkdf2_array},
     keys::{
-        AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssParams, PssRestriction,
+        AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssRestriction,
         pbes2::{self, Pbes2Limits},
     },
     mldsa::{self, ParameterSet},
-    rsa::{RsaPolicy, RsaPrivateKey, RsaPublicKey},
+    rsa::{PssParams, RsaPolicy, RsaPrivateKey, RsaPublicKey},
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_tls::x509::{CtLog, SignatureAlgorithmIdentifier};
@@ -270,7 +270,7 @@ fn pkcs8(key: &AnyPrivateKey) -> Vec<u8> {
 /// Without a password.
 fn any_key(der: &[u8]) -> Option<Vec<u8>> {
     let options = PrivateKeyReadOptions::new().rsa_policy(*ANY_SIZE);
-    let key = AnyPrivateKey::from_pkcs8_der(der, options).ok()?;
+    let key = options.read_der(der).ok()?.key;
     Some(pkcs8(&key))
 }
 
@@ -278,18 +278,20 @@ fn any_key(der: &[u8]) -> Option<Vec<u8>> {
 /// that kind takes, and nothing else.
 fn private_keys(data: &[u8], marks: &mut Marks) {
     let options = PrivateKeyReadOptions::new().rsa_policy(*ANY_SIZE);
-    let any = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
+    let any = options.read_der(data).map(|loaded| loaded.key).ok();
     let is = |kind: fn(&AnyPrivateKey) -> bool| any.as_ref().is_some_and(kind);
-    let rsa = RsaPrivateKey::from_pkcs8_der_with_policy(data, ANY_SIZE);
+    let rsa = PrivateKeyReadOptions::new()
+        .rsa_policy(*ANY_SIZE)
+        .read_der_as::<RsaPrivateKey>(data);
     assert_eq!(rsa.is_ok(), is(|key| matches!(key, AnyPrivateKey::Rsa(_))));
-    let ec = EcdsaPrivateKey::from_pkcs8_der(data);
+    let ec = PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(data);
     assert_eq!(ec.is_ok(), is(|key| matches!(key, AnyPrivateKey::Ecdsa(_))));
-    let x25519 = X25519PrivateKey::from_pkcs8_der(data);
+    let x25519 = PrivateKeyReadOptions::new().read_der_as::<X25519PrivateKey>(data);
     assert_eq!(
         x25519.is_ok(),
         is(|key| matches!(key, AnyPrivateKey::X25519(_)))
     );
-    let mldsa = mldsa::PrivateKey::from_pkcs8_der(data);
+    let mldsa = PrivateKeyReadOptions::new().read_der_as::<mldsa::PrivateKey>(data);
     assert_eq!(
         mldsa.is_ok(),
         is(|key| matches!(key, AnyPrivateKey::MlDsa(_)))
@@ -299,36 +301,45 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let der = any.to_pkcs8_der();
         assert_eq!(any_key(&der).as_deref(), Some(&der[..]));
         let pem = any.to_pkcs8_pem();
-        let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
+        let again = options.read_pem(&pem).unwrap().key;
         assert!(*again.to_pkcs8_der() == *der);
         let pem = pem_encode(straumr_crypto::der::PemLabel::PrivateKey, data);
-        let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
+        let again = options.read_pem(&pem).unwrap().key;
         assert!(*again.to_pkcs8_der() == *der);
         let (typed, again, mark) = match any {
             AnyPrivateKey::Rsa(_) => (
                 rsa.unwrap().to_pkcs8_der(),
-                RsaPrivateKey::from_pkcs8_pem_with_policy(&pem, ANY_SIZE)
+                PrivateKeyReadOptions::new()
+                    .rsa_policy(*ANY_SIZE)
+                    .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+                    .read_pem_as::<RsaPrivateKey>(&pem)
                     .unwrap()
                     .to_pkcs8_der(),
                 "rsa",
             ),
             AnyPrivateKey::Ecdsa(_) => (
                 ec.unwrap().to_pkcs8_der(),
-                EcdsaPrivateKey::from_pkcs8_pem(&pem)
+                PrivateKeyReadOptions::new()
+                    .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+                    .read_pem_as::<EcdsaPrivateKey>(&pem)
                     .unwrap()
                     .to_pkcs8_der(),
                 "ec",
             ),
             AnyPrivateKey::X25519(_) => (
                 x25519.unwrap().to_pkcs8_der(),
-                X25519PrivateKey::from_pkcs8_pem(&pem)
+                PrivateKeyReadOptions::new()
+                    .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+                    .read_pem_as::<X25519PrivateKey>(&pem)
                     .unwrap()
                     .to_pkcs8_der(),
                 "x25519",
             ),
             AnyPrivateKey::MlDsa(_) => (
                 mldsa.unwrap().to_pkcs8_der(),
-                mldsa::PrivateKey::from_pkcs8_pem(&pem)
+                PrivateKeyReadOptions::new()
+                    .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+                    .read_pem_as::<mldsa::PrivateKey>(&pem)
                     .unwrap()
                     .to_pkcs8_der(),
                 "mldsa",
@@ -337,8 +348,10 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         assert!(*typed == *der && *again == *der);
         marks.reached(mark);
 
-        let default = RsaPrivateKey::from_pkcs8_der(data);
-        let again = RsaPrivateKey::from_pkcs8_pem(&pem);
+        let default = PrivateKeyReadOptions::new().read_der_as::<RsaPrivateKey>(data);
+        let again = PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<RsaPrivateKey>(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
             assert!(*key.to_pkcs8_der() == *der && *again.to_pkcs8_der() == *der);
@@ -350,9 +363,11 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
     if let Ok(key) = EcdsaPrivateKey::from_sec1_der(data) {
         let der = key.to_sec1_der();
         let pem = key.to_sec1_pem();
-        let again = EcdsaPrivateKey::from_sec1_pem(&pem);
+        let again = PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Sec1)
+            .read_pem_as::<EcdsaPrivateKey>(&pem);
         assert_eq!(*again.unwrap().to_sec1_der(), *der);
-        let any = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
+        let any = options.read_pem(&pem).unwrap().key;
         assert!(matches!(any, AnyPrivateKey::Ecdsa(_)));
         marks.reached("sec1");
     }
@@ -361,12 +376,17 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
     if let Ok(key) = RsaPrivateKey::from_pkcs1_der_with_policy(data, ANY_SIZE) {
         let der = key.to_pkcs1_der();
         let pem = key.to_pkcs1_pem();
-        let again = RsaPrivateKey::from_pkcs1_pem_with_policy(&pem, ANY_SIZE);
+        let again = PrivateKeyReadOptions::new()
+            .rsa_policy(*ANY_SIZE)
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(&pem);
         assert_eq!(*again.unwrap().to_pkcs1_der(), *der);
-        let any = AnyPrivateKey::from_pem(&pem, options).unwrap();
+        let any = options.read_pem(&pem).unwrap().key;
         assert!(matches!(any, AnyPrivateKey::Rsa(_)));
         marks.reached("pkcs1");
-        let again = RsaPrivateKey::from_pkcs1_pem(&pem);
+        let again = PrivateKeyReadOptions::new()
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
+            .read_pem_as::<RsaPrivateKey>(&pem);
         assert_eq!(default.is_ok(), again.is_ok());
         if let (Ok(key), Ok(again)) = (default, again) {
             assert!(*key.to_pkcs1_der() == *der && *again.to_pkcs1_der() == *der);
@@ -468,8 +488,8 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
         .password(PASSWORD)
         .limits(LIMITS)
         .rsa_policy(*ANY_SIZE);
-    let key = AnyPrivateKey::from_pkcs8_der(data, options.clone()).ok();
-    let key = key.as_ref().map(pkcs8);
+    let loaded = options.read_der(data).map(|loaded| loaded.key).ok();
+    let key = loaded.as_ref().map(pkcs8);
     let Some(plain) = unsealed(data, PASSWORD) else {
         // It can be a key in the open, for which nobody needs a password.
         assert_eq!(key, any_key(data));
@@ -487,6 +507,21 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
         marks.reached("key");
     }
 
+    if let Some(key) = &expected {
+        let required = PrivateKeyReadOptions::encrypted(PASSWORD).limits(LIMITS);
+        match loaded.unwrap() {
+            AnyPrivateKey::X25519(_) => {
+                let typed = required.read_der_as::<X25519PrivateKey>(data).unwrap();
+                assert_eq!(typed.to_pkcs8_der().as_ref(), key.as_slice());
+            }
+            AnyPrivateKey::MlDsa(_) => {
+                let typed = required.read_der_as::<mldsa::PrivateKey>(data).unwrap();
+                assert_eq!(typed.to_pkcs8_der().as_ref(), key.as_slice());
+            }
+            AnyPrivateKey::Rsa(_) | AnyPrivateKey::Ecdsa(_) => {}
+        }
+    }
+
     // These have limits of their own, by which many of the envelopes ask for too little. One
     // that asks for too much for a run of the fuzzer has not come this far.
     let Ok(by_default) = pbes2::decrypt(data, pbes2::Password(PASSWORD)) else {
@@ -496,21 +531,33 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
     let pem = pem_encode(straumr_crypto::der::PemLabel::EncryptedPrivateKey, data);
     let by_pem = pbes2::decrypt_pem(&pem, pbes2::Password(PASSWORD)).unwrap();
     assert_eq!(*by_pem, plain);
-    let again = AnyPrivateKey::from_pem(&pem, options).ok();
+    let again = options.read_pem(&pem).map(|loaded| loaded.key).ok();
     assert_eq!(again.as_ref().map(pkcs8), expected);
     marks.reached("default");
 
-    let ec = EcdsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD);
-    assert_eq!(ec.is_ok(), EcdsaPrivateKey::from_pkcs8_der(&plain).is_ok());
+    let ec = PrivateKeyReadOptions::encrypted(PASSWORD).read_der_as::<EcdsaPrivateKey>(data);
+    assert_eq!(
+        ec.is_ok(),
+        PrivateKeyReadOptions::new()
+            .read_der_as::<EcdsaPrivateKey>(&plain)
+            .is_ok()
+    );
     if let Ok(ec) = ec {
         assert_eq!(Some(ec.to_pkcs8_der().to_vec()), expected);
         marks.reached("ec");
     }
-    let rsa = RsaPrivateKey::from_pkcs8_der_encrypted_with_policy(data, PASSWORD, ANY_SIZE).ok();
-    let open = RsaPrivateKey::from_pkcs8_der_with_policy(&plain, ANY_SIZE);
+    let rsa = PrivateKeyReadOptions::encrypted(PASSWORD)
+        .rsa_policy(*ANY_SIZE)
+        .read_der_as::<RsaPrivateKey>(data)
+        .ok();
+    let open = PrivateKeyReadOptions::new()
+        .rsa_policy(*ANY_SIZE)
+        .read_der_as::<RsaPrivateKey>(&plain);
     assert_eq!(rsa.is_some(), open.is_ok());
-    let default = RsaPrivateKey::from_pkcs8_der_encrypted(data, PASSWORD).ok();
-    let open = RsaPrivateKey::from_pkcs8_der(&plain);
+    let default = PrivateKeyReadOptions::encrypted(PASSWORD)
+        .read_der_as::<RsaPrivateKey>(data)
+        .ok();
+    let open = PrivateKeyReadOptions::new().read_der_as::<RsaPrivateKey>(&plain);
     assert_eq!(default.is_some(), open.is_ok());
     for (key, mark) in [(rsa, "rsa"), (default, "rsa default")] {
         if let Some(key) = key {

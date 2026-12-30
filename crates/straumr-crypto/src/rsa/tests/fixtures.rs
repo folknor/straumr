@@ -1,7 +1,7 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
 use super::private_op::{Blinder, crt_for_test, raw_private_checked};
-use super::{Error, RsaPolicy, RsaPrivateKey};
+use super::{RsaPolicy, RsaPrivateKey, SignError as Error};
 use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
@@ -201,21 +201,14 @@ pub(super) fn raw_private(
     m.to_be_bytes(key.public.k).map_err(|_| Error::SelfCheck)
 }
 
-/// PEM-wrapped variant of [`RsaPrivateKey::from_pkcs8_der_encrypted`].
-pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<RsaPrivateKey, Error> {
-    let inner = crate::keys::pbes2::decrypt_pem(pem, crate::keys::pbes2::Password(password))
-        .map_err(Error::Decryption)?;
-    RsaPrivateKey::from_pkcs8_der(&inner)
-}
-
 /// A test key with a modulus of 256 to 16384 bits and any public exponent, where
 /// [`RsaPrivateKey::try_generate`] makes only what is fit for use.
 ///
 /// # Errors
-/// * [`Error::ModulusBits`] - another size.
-/// * [`Error::InvalidKey`] - `e < 3`, `e` even, `e ≥ 2^256`, or
+/// * [`crate::rsa::GenerationError::ModulusBits`] - another size.
+/// * [`crate::rsa::GenerationError::InvalidExponent`] - `e < 3`, `e` even, `e ≥ 2^256`, or
 ///   `e ≥ 2^(bits − 1)`.
-/// * [`Error::Entropy`] - as for a key for use.
+/// * [`crate::rsa::GenerationError::Entropy`] - as for a key for use.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "the callers make the exponent on the spot"
@@ -224,15 +217,15 @@ pub(crate) fn generate_fixture<R: CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,
-) -> Result<RsaPrivateKey, Error> {
+) -> Result<RsaPrivateKey, crate::rsa::GenerationError> {
     if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
-        return Err(Error::ModulusBits {
+        return Err(crate::rsa::GenerationError::ModulusBits {
             bits,
             policy: RsaPolicy::LEGACY,
         });
     }
     if !keygen_exponent_ok(bits, &e) {
-        return Err(Error::InvalidKey);
+        return Err(crate::rsa::GenerationError::InvalidExponent);
     }
     super::keygen::generate(bits, &e, rng, &RsaPolicy::LEGACY)
 }

@@ -34,8 +34,8 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::Error;
 use super::RsaPrivateKey;
+use super::SignError as Error;
 use crate::bignum::PublicExponent;
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
@@ -132,7 +132,7 @@ pub(super) fn raw_private_checked(
     key: &RsaPrivateKey,
     c: &BoxedUint,
     salt: &BlindingSalt,
-) -> Result<Checked, super::Error> {
+) -> Result<Checked, super::SignError> {
     let mont = &key.public.mont;
     let nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
     // EMSA always supplies a reduced representative. Normalize wider inputs
@@ -167,7 +167,7 @@ pub(super) fn raw_private_checked(
         if verified(&m) {
             Ok(Checked(m))
         } else {
-            Err(super::Error::SelfCheck)
+            Err(super::SignError::SelfCheck)
         }
     });
     straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault {

@@ -126,43 +126,6 @@ and counters), each with an empty twin for other builds, as `ct::reveal` already
 - **Non-x86 levels** repeat five x86 names as empty rows in a second `profiles!`. Adding a level that
   the benches use means editing both, and only the script notices.
 
-## CON-010 - Does the public key in a private-key container belong to it, and what is it called if not?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-| Site | Accepts | Error |
-|---|---|---|
-| `ec/key.rs::check_public_point` (called for SEC 1 `[1]` and for PKCS#8) | either point encoding | `PublicKeyMismatch` |
-| `ec/x25519.rs::from_pkcs8_info` | raw bytes | `PublicKeyMismatch` |
-| `rsa/codec.rs::from_pkcs8_info` | PKCS#1 DER | `InvalidKey` |
-| `mldsa/encoding.rs::from_pkcs8_info` | raw bytes | `InvalidKey { form: PrivateEnvelope, fault: Inconsistent }` |
-
-They already disagree on the outcome: the same fault in the same field of the same envelope has three
-names, one of which it shares with eight other causes. A fifth algorithm could leave the check out and
-nothing would notice, since `PrivateKeyInfo` only hands the field over.
-
-Owner: `keys::pkcs8`. The envelope reader should take the key and its accepted public encodings, and
-return one `EnvelopePublicKeyMismatch`.
-
-The check that the algorithm is the expected one is repeated the same way in four `from_pkcs8_info`
-functions, with four `UnexpectedAlgorithm` variants, although `AnyPrivateKey::import` has just
-dispatched on that identifier.
-
-## CON-011 - Under which name is a DER fault inside a key filed?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `keys/public.rs`: for EC and ML-DSA, `Error::Der(cause)` becomes `PublicKeyError::Der`. For RSA it
-  stays `PublicKeyError::Rsa(Error::Der(..))`, and a test pins that.
-- `keys/private.rs`: it stays inside the family for all four (`Ec(Der)`, `Rsa(Der)`, ...).
-- `tls:tls/pki/rule.rs`: `of_rsa`, `of_ec` and `of_mldsa` flatten it again to `C::Der`.
-
-The mapping `UnsupportedCurve -> UnsupportedAlgorithm` is also written twice, in
-`keys/private.rs::ec_error` and in a closure in `keys/public.rs`.
-
-They disagree today. Owner: one conversion per family beside `keys::Codec`, used by both directions.
-With STR-032 done the algorithm modules would not see DER for envelopes at all, and most of this goes away.
-
 ## CON-014 - Is `x(R) ≡ r (mod n)`?
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
@@ -210,22 +173,6 @@ They agree. A third importer that goes straight to `assemble` would skip the lim
 early checks bound work and should stay, but as calls to one `RsaPolicy::check_prime_count(observed)`,
 with `assemble` as the chokepoint. For that `CheckedPublicParts` has to keep the policy it was
 checked under, or become a `CheckedParts` that includes the factors.
-
-## CON-017 - Do supplied CRT values have to be right?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `from_pkcs1_der_with_policy` reads `dP`, `dQ`, `qInv`, `dᵢ` and `tᵢ`, bounds their length and
-  ignores them.
-- `from_crt_components` refuses the key if one of them is wrong.
-
-So the same key material is a good key in a PEM file and `InvalidKey` as components. Neither is
-unsafe, since the values are always recomputed. It is still one question with two answers, and a file
-with a corrupted `qInv` loads without a word. Pick one. I would check in both, since a wrong value
-means that the file is damaged and the comparison costs nothing beside the inversion that is done
-anyway. If compatibility argues against it, report it as an observation of the reader.
-
-`from_crt_components` and its four public structs have no caller in this workspace outside tests.
 
 ## CON-019 - Did the private operation give the right result?
 
@@ -436,18 +383,6 @@ They disagree, and the code knows: `Identity::checked` says "The two readers dif
 no matter here". `parse_der` accepts a certificate whose `subject_public_key()` then fails. `SignaturePolicy` documents
 the better rule: parse structurally, then let one owner admit the key. Reading should always be structural, and
 `subject_public_key` infallible on a parsed certificate.
-
-## CON-029 - How is a private key file classified?
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`PrivateKeyReadOptions::read_pem` and `Ps256Signer::from_pem` each match on `PrivateFormat`. The second has no size
-budget, does not compare the label with the body (`PemLabelMismatch`), and says `Der(UnexpectedTag)` for an
-encrypted key under the wrong label. It should be `PrivateKeyReadOptions::new().expected(Rsa)` and
-`Ps256Signer::new`. The options, `KeyOrigin` and `LoadedPrivateKey` are used by nobody outside `keys/`: `read_der`,
-`read_pem`, `authenticated`, `expected` and `byte_limits` have no caller in the workspace apart from tests and
-fuzzers. `straumr-server::Identity::from_pem` and `from_der` could take the options and would get
-encrypted keys for free. Today they answer `PasswordRequired`, and there is no way to give one.
 
 ## CON-030 - Which blocks of a PEM bundle count?
 

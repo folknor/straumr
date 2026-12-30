@@ -227,10 +227,12 @@ mod tests {
         assert_eq!(p256, CurveId::P256);
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
-        let key = EcdsaPrivateKey::from_sec1_pem(include_str!(
-            "../../testdata/ec-explicit/key-prime256v1-explicit.pem"
-        ))
-        .unwrap();
+        let key = crate::keys::PrivateKeyReadOptions::new()
+            .pem_format(crate::keys::PrivateFormat::Sec1)
+            .read_pem_as::<EcdsaPrivateKey>(include_str!(
+                "../../testdata/ec-explicit/key-prime256v1-explicit.pem"
+            ))
+            .unwrap();
         assert_eq!(key.curve(), CurveId::P256);
         let der = key.to_sec1_der();
         assert_eq!(
@@ -278,9 +280,7 @@ mod tests {
             algorithm_identifier, encode_bit_string, encode_context, encode_integer,
             encode_octet_string, encode_oid, encode_sequence,
         };
-        use crate::keys::{
-            AnyPrivateKey, AnyPublicKey, PrivateKeyError, PrivateKeyReadOptions, PublicKeyError,
-        };
+        use crate::keys::{AnyPublicKey, PrivateKeyError, PrivateKeyReadOptions, PublicKeyError};
         let sec1 = |parameters: Option<&[u8]>| {
             let parameters = parameters.map_or_else(Vec::new, encode_context::<0>);
             let head = [encode_integer(&[1]), encode_octet_string(&[7; 32])].concat();
@@ -326,9 +326,16 @@ mod tests {
             let read = EcdsaPrivateKey::from_sec1_der(&sec1(Some(parameters)));
             assert_eq!(read.err(), unsupported, "{parameters:02x?}");
             let der = pkcs8(ec(parameters), sec1(None));
-            let read = EcdsaPrivateKey::from_pkcs8_der(&der);
-            assert_eq!(read.err(), unsupported, "{parameters:02x?}");
-            let read = AnyPrivateKey::from_pkcs8_der(&der, PrivateKeyReadOptions::new());
+            let read =
+                crate::keys::PrivateKeyReadOptions::new().read_der_as::<EcdsaPrivateKey>(&der);
+            assert_eq!(
+                read.err(),
+                Some(PrivateKeyError::UnsupportedAlgorithm),
+                "{parameters:02x?}"
+            );
+            let read = PrivateKeyReadOptions::new()
+                .read_der(&der)
+                .map(|loaded| loaded.key);
             assert_eq!(
                 read.err(),
                 Some(PrivateKeyError::UnsupportedAlgorithm),

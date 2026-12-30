@@ -5,9 +5,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::Codec;
-use super::{PssParams, PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
+use super::{PssParamsError, PssRestriction, PssRule, SubjectPublicKeyInfo};
 use crate::der::{PemLabel, encode_bit_string, encode_sequence, pem_decode, pem_encode};
 use crate::ec::{CurveId, EcPublicKey, X25519PublicKey};
+use crate::rsa::PssParams;
 use crate::rsa::{RsaPolicy, RsaPublicKey};
 #[cfg(test)]
 use crate::{algorithm_oid, der::algorithm_identifier};
@@ -33,26 +34,10 @@ pub enum PublicKeyError {
     UnsupportedAlgorithm,
     /// Unsupported hash or mask algorithm in PSS parameters.
     PssAlgorithm,
-    /// An operation requires an RSA key.
-    RsaRequired,
-    /// An RSA-PSS restriction rules out the requested operation.
-    PssRestriction,
     /// The parameters that an RSASSA-PSS key is restricted to break this rule.
     PssParameters(PssRule),
     /// The X25519 key does not have 32 octets.
     X25519Length,
-}
-
-impl From<crate::der::Error> for PublicKeyError {
-    fn from(cause: crate::der::Error) -> Self {
-        Self::Der(cause)
-    }
-}
-
-impl From<crate::rsa::Error> for PublicKeyError {
-    fn from(cause: crate::rsa::Error) -> Self {
-        Self::Rsa(cause)
-    }
 }
 
 impl From<PssParamsError> for PublicKeyError {
@@ -73,8 +58,6 @@ impl core::fmt::Display for PublicKeyError {
             Self::Ec(_) => "the elliptic curve public key cannot be used",
             Self::MlDsa(_) => "the ML-DSA public key cannot be used",
             Self::PssAlgorithm => "unsupported RSA-PSS hash or mask algorithm",
-            Self::RsaRequired => "an RSA key is required",
-            Self::PssRestriction => "RSA-PSS key restrictions exclude this operation",
             Self::UnsupportedAlgorithm => "public key algorithm or parameters not supported",
             Self::PssParameters(rule) => {
                 return write!(f, "the RSASSA-PSS parameters of the public key {rule}");
@@ -94,9 +77,7 @@ where
             Self::Rsa(cause) => Some(cause),
             Self::Ec(cause) => Some(cause),
             Self::MlDsa(cause) => Some(cause),
-            Self::RsaRequired
-            | Self::PssRestriction
-            | Self::PssAlgorithm
+            Self::PssAlgorithm
             | Self::UnsupportedAlgorithm
             | Self::PssParameters(_)
             | Self::X25519Length => None,
@@ -128,30 +109,28 @@ pub enum AnyPublicKey {
 impl AnyPublicKey {
     /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure.
     pub fn to_spki_der(&self) -> Vec<u8> {
+        let algorithm = match self {
+            Self::Rsa(_) => Codec::Rsa.fixed(),
+            Self::RsaPss(_, restriction) => Codec::pss(*restriction),
+            Self::Ecdsa(k) => Codec::ec(k.curve()),
+            Self::X25519(_) => Codec::X25519.fixed(),
+            Self::MlDsa(k) => Codec::MlDsa(k.parameter_set()).fixed(),
+        };
+        spki(algorithm, &self.bits())
+    }
+    fn bits(&self) -> Vec<u8> {
         match self {
-            AnyPublicKey::Rsa(k) => {
-                let algid = Codec::Rsa.fixed();
-                encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
-            }
-            // RFC 4055 §1.2: `id-RSASSA-PSS` with the parameters absent
-            // (unrestricted) or the `RSASSA-PSS-params` the key is pinned
-            // to - never re-encoded as `rsaEncryption`, which would drop the
-            // restriction.
-            AnyPublicKey::RsaPss(k, restriction) => {
-                let algid = Codec::pss(*restriction);
-                encode_sequence(&[algid, encode_bit_string(&k.to_pkcs1_der())].concat())
-            }
-            AnyPublicKey::Ecdsa(k) => k.to_spki_der(),
-            Self::MlDsa(k) => k.to_spki_der(),
-            AnyPublicKey::X25519(k) => {
-                // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid = Codec::X25519.fixed();
-                encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
-            }
+            Self::Rsa(k) | Self::RsaPss(k, _) => k.to_pkcs1_der(),
+            Self::Ecdsa(k) => k.to_sec1(),
+            Self::X25519(k) => k.as_bytes().to_vec(),
+            Self::MlDsa(k) => k.as_bytes().to_vec(),
         }
     }
+    pub(super) fn matches_bits(&self, bits: &[u8]) -> bool {
+        bits == self.bits() || matches!(self,Self::Ecdsa(k) if bits==k.compressed_sec1())
+    }
 
-    /// Encodes the key as a PKIX PEM document (`-----BEGIN PUBLIC KEY-----`).
+    /// Writes a PUBLIC KEY document.
     pub fn to_spki_pem(&self) -> String {
         pem_encode(SPKI_LABEL, &self.to_spki_der())
     }
@@ -189,19 +168,17 @@ impl AnyPublicKey {
         der: &[u8],
         rsa: &RsaPolicy,
     ) -> Result<Self, PublicKeyError> {
-        let policy = rsa;
+        Self::decode(SubjectPublicKeyInfo::from_der(der)?, rsa)
+    }
+    fn decode(spki: SubjectPublicKeyInfo<'_>, policy: &RsaPolicy) -> Result<Self, PublicKeyError> {
         let rsa = |bits: &[u8]| RsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
-        let spki = SubjectPublicKeyInfo::from_der(der)?;
+
         let (algorithm, key) = (spki.algorithm(), spki.key());
-        match Codec::of(algorithm.oid()) {
-            Some(Codec::Rsa) => {
-                // RFC 3279 §2.3.1: parameters MUST be NULL for rsaEncryption. A log of
-                // certificate transparency goes by the hash of this encoding, so to take
-                // absent ones as well would give one key two names.
-                Codec::Rsa.check_fixed(algorithm)?;
-                Ok(AnyPublicKey::Rsa(rsa(key)?))
-            }
-            Some(Codec::RsaPss) => {
+        let codec = Codec::of(algorithm.oid()).ok_or(PublicKeyError::UnsupportedAlgorithm)?;
+        codec.check_fixed(algorithm)?;
+        match codec {
+            Codec::Rsa => Ok(Self::Rsa(rsa(key)?)),
+            Codec::RsaPss => {
                 // RFC 4055 §1.2: a key without parameters goes with any.
                 let restriction = match algorithm.raw_parameters() {
                     None => PssRestriction::Unrestricted,
@@ -211,45 +188,20 @@ impl AnyPublicKey {
                 };
                 Ok(AnyPublicKey::RsaPss(rsa(key)?, restriction))
             }
-            Some(Codec::Ec) => {
+            Codec::Ec => {
                 let curve = CurveId::from_ec_parameters_der(
                     crate::ec::EcParameterFormat::Spki,
                     algorithm.raw_parameters().unwrap_or_default(),
-                )
-                .map_err(|e| match e {
-                    crate::ec::Error::Der(cause) => PublicKeyError::Der(cause),
-                    crate::ec::Error::UnsupportedCurve => PublicKeyError::UnsupportedAlgorithm,
-                    other => PublicKeyError::Ec(other),
-                })?;
-                Ok(AnyPublicKey::Ecdsa(
-                    EcPublicKey::from_sec1(curve, key).map_err(PublicKeyError::Ec)?,
-                ))
+                )?;
+                Ok(Self::Ecdsa(EcPublicKey::from_sec1(curve, key)?))
             }
-            Some(Codec::MlDsa(_)) => {
-                use crate::mldsa::Error;
-                // Without a wildcard, so that a new reason has to be decided on here.
-                let key =
-                    crate::mldsa::PublicKey::from_spki(&spki).map_err(|error| match error {
-                        Error::Der(cause) => PublicKeyError::Der(cause),
-                        Error::InvalidKey { .. }
-                        | Error::UnexpectedAlgorithm
-                        | Error::Entropy(_)
-                        | Error::Search(_)
-                        | Error::MalformedSignature
-                        | Error::Verification => PublicKeyError::MlDsa(error),
-                    })?;
-                Ok(Self::MlDsa(key))
-            }
-            Some(Codec::X25519) => {
-                // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
-                // parameters at all.
-                Codec::X25519.check_fixed(algorithm)?;
+            Codec::MlDsa(set) => Ok(Self::MlDsa(PublicKey::from_bytes(set, key)?)),
+            Codec::X25519 => {
                 let Ok(bytes) = <[u8; 32]>::try_from(key) else {
                     return Err(PublicKeyError::X25519Length);
                 };
                 Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
             }
-            None => Err(PublicKeyError::UnsupportedAlgorithm),
         }
     }
 
@@ -265,6 +217,55 @@ impl AnyPublicKey {
         rsa: &RsaPolicy,
     ) -> Result<Self, PublicKeyError> {
         Self::from_spki_der_with_rsa_policy(&pem_decode(pem, SPKI_LABEL)?, rsa)
+    }
+}
+
+fn spki(algorithm: Vec<u8>, bits: &[u8]) -> Vec<u8> {
+    encode_sequence(&[algorithm, encode_bit_string(bits)].concat())
+}
+impl EcPublicKey {
+    /// Writes an SPKI using the compressed SEC 1 point.
+    pub fn compressed_spki_der(&self) -> Vec<u8> {
+        spki(Codec::ec(self.curve()), &self.compressed_sec1())
+    }
+}
+impl RsaPublicKey {
+    /// Encodes the key as a PKCS#1 PEM document (`-----BEGIN RSA PUBLIC KEY-----`).
+    pub fn to_pkcs1_pem(&self) -> String {
+        pem_encode(PemLabel::RsaPublicKey, &self.to_pkcs1_der())
+    }
+
+    /// Decodes a PKCS#1 PEM public key.
+    pub fn from_pkcs1_pem(pem: &str) -> Result<Self, PublicKeyError> {
+        Self::from_pkcs1_pem_with_policy(pem, &RsaPolicy::DEFAULT)
+    }
+
+    /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
+    pub fn from_pkcs1_pem_with_policy(
+        pem: &str,
+        policy: &RsaPolicy,
+    ) -> Result<Self, PublicKeyError> {
+        Self::from_pkcs1_der_with_policy(&pem_decode(pem, PemLabel::RsaPublicKey)?, policy)
+            .map_err(Into::into)
+    }
+}
+
+use crate::mldsa::PublicKey;
+impl PublicKey {
+    /// Read an RFC 9881 SPKI, rejecting other identifiers before decoding their keys.
+    pub fn from_spki_der(bytes: &[u8]) -> Result<Self, PublicKeyError> {
+        let spki = SubjectPublicKeyInfo::from_der(bytes)?;
+        if !matches!(Codec::of(spki.algorithm().oid()), Some(Codec::MlDsa(_))) {
+            return Err(PublicKeyError::UnsupportedAlgorithm);
+        }
+        match AnyPublicKey::decode(spki, &RsaPolicy::DEFAULT)? {
+            AnyPublicKey::MlDsa(k) => Ok(k),
+            _ => unreachable!("ML-DSA identifier"),
+        }
+    }
+    /// RFC 9881 SPKI with absent parameters.
+    pub fn to_spki_der(&self) -> Vec<u8> {
+        spki(Codec::MlDsa(self.parameter_set()).fixed(), self.as_bytes())
     }
 }
 
@@ -308,7 +309,7 @@ mod tests {
         );
         assert!(matches!(
             rsa(&huge[..huge.len() - 1]),
-            Some(PublicKeyError::Rsa(crate::rsa::Error::Der(_)))
+            Some(PublicKeyError::Der(_))
         ));
         let ec = |point: &[u8]| {
             AnyPublicKey::from_spki_der(&spki(
@@ -331,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             ec(&point[..64]),
-            Some(PublicKeyError::Ec(crate::ec::Error::Malformed))
+            Some(PublicKeyError::Ec(crate::ec::Error::PointLength))
         );
     }
 

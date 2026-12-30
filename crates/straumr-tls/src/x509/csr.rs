@@ -1146,7 +1146,8 @@ mod tests {
     /// signer certifies), and a CA issues from it.
     #[test]
     fn pss_signed_csr_verifies_under_its_parameters() {
-        use straumr_crypto::keys::{AnyPublicKey, PssParams, PssRestriction};
+        use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+        use straumr_crypto::rsa::PssParams;
         let key = crate::test_util::rsa_test_key_a();
         for hash in [
             straumr_crypto::hash::HashId::Sha256,

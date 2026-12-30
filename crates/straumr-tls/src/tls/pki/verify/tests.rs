@@ -572,7 +572,7 @@ fn rejects_broken_signature() {
         .verify(&[bogus.to_der().to_vec()])),
         Fault::at(
             Reason::InvalidSignature(Some(crate::x509::Error::Rsa(
-                straumr_crypto::rsa::Error::Verification
+                straumr_crypto::rsa::VerifyError::Verification
             ))),
             0
         )

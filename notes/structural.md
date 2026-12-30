@@ -309,41 +309,18 @@ stores `h` beside the table for the second. The header of `gf_mul_x86.rs` names 
 decide whether it can go. A one-block call of `ghash_chunk::<Xmm>` with the last table entry would do. That
 benchmark is worth running: a file, a kernel, an entry point and a stored secret depend on it.
 
-## STR-028 - RSA sizes, salt lengths and `RsaPolicy`
+## STR-028 - RSA modulus sizes and policy
 
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
+RSA modulus bits are `usize` in `rsa::RsaPolicy` and `u32` in TLS signature policy.
+See `rsa_sizes` and `admits_size` in the TLS signature registry. Empty ranges
+are representable. The same policy carries structural work limits, a caller's
+minimum strength and the generation range, where exponent and prime limits
+do not apply.
 
-- RSA modulus bits are `usize` in `RsaPolicy` and `rsa::Error::ModulusBits`, and `u32` in
-  `SignaturePolicy::min_rsa_bits` and `MAX_RSA_BITS`. `tls:signature_registry/mod.rs` converts in
-  `rsa_sizes` (`unwrap_or(u32::MAX)`), `admits_size` and a const assertion.
-- PSS salt lengths are `u32` in `keys::PssParams` and `usize` in `rsa::PssSalt`. They are converted in
-  `DigestPss::parameters` (`expect`), `tls:signature_registry/rsa.rs::verify_pss` (a failure becomes
-  `Verification`) and `rsa_fits` (a failure becomes `false`). That is three answers to a case that
-  cannot arise on the supported targets.
-- `RsaPrivateKey::try_generate(bits: usize, ..)` accepts any number and refuses at run time.
-
-Proposal: `ModulusBits(u32)` and `SaltLen(u32)`, owned by `rsa`.
-
-`RsaPolicy` also carries four limits, of which a given operation uses one to four.
-`RsaPolicy::GENERATION` has to document that two of its fields "say nothing of a generated key", and
-`Error::ModulusBits` hands all four to somebody who asked for a size. Split it into a size range and
-the parser's work limits.
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-- `RsaPolicy.min_bits`/`max_bits` are `usize`, `SignaturePolicy.min_rsa_bits` is a public `u32`, `MAX_RSA_BITS` a
-  `u32`, with conversions and `unwrap_or(u32::MAX)` in `rsa_sizes`.
-- One struct is used as structural bounds (`DEFAULT`, `LEGACY`), as a strength policy (`POLICY` in `jose.rs`,
-  `LOG_KEYS` in `sct.rs`) and as the range of the generator (`GENERATION`, whose doc has to say that half its
-  fields mean nothing there). `LEGACY` is marked **Insecure** and is what every correct caller in `straumr-tls`
-  has to use.
-- An empty range is a legal value, and a test in `plan.rs` builds one through the public field.
-
-Proposal: `ModulusBits` as a type, a private constant for what the parsers can process at all (256 to 16384 bits,
-exponent, primes), and `RsaStrength(RangeInclusive<ModulusBits>)` for whoever judges. `AnyPublicKey::from_spki_der`
-then has no policy argument, and each `*_with_policy` twin disappears. This is a change of default for direct
-users of `straumr-crypto`, who get 512-bit keys parsed. The key should then be hard to use without naming a
-strength, at the least in `verify`.
+Consider a common modulus size type with checked ranges. Separate the parser's
+work limits from the strength a caller requires and from generation bounds.
+Keep today's default minimum for direct users. TLS explicitly selects broader
+parsing limits to apply its own strength checks.
 
 ## STR-029 - An ML-DSA signature has a type, and verification does not take it
 
@@ -375,94 +352,6 @@ from mixing its two halves up. The curve is known only at run time in `EcdhPriva
 `SharedSecret` that is tagged with its `CurveId`, or a typed `EcdhPrivateKey<P384>` for callers that
 know, would give TLS what it builds by hand. `SharedSecret` also implements `DerefMut`, which I see a
 use for only in tests.
-
-## STR-031 - Outcomes of the public-key code that a caller cannot branch on
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- **`rsa::Error::InvalidKey`** covers at least nine causes: `d` out of range, a factor too small or
-  too wide, bit lengths that cannot add up, an even factor, equal factors, a wrong product, a `d`
-  that does not invert `e`, factors with a common divisor, a supplied CRT value that is wrong, and a
-  public key in the envelope that is not this key's. `derive_crt` even turns a typed error into
-  `None` with `.ok()?` so that `assemble` can say `InvalidKey` again. ML-DSA gets this right with
-  `InvalidKey { set, form, fault }`. An operator with a broken key file learns only "the components
-  of the RSA key do not fit together".
-- **One enum per family for every operation.** `ec::Error` has 13 variants. `verify` can return
-  `Verification` alone and `diffie_hellman` can return `CurveMismatch` alone, but callers see all 13.
-  TLS answers with `.map_err(|_| ..)` and a comment explaining why the others cannot occur
-  (`ecdhe.rs::agree`). `lib.rs` says that "each operation says which of its errors it can give",
-  which means in prose. `EcdsaPrivateKey::sign` returning `RngError` alone shows the better way.
-  Proposal per family: a key-reading error, a signing error and a verification error.
-- **`EcdsaSignature::from_der`** reports a component out of range as `Error::Verification`, though
-  nothing was verified. A caller cannot tell a malformed signature from a wrong one, which it can
-  with ML-DSA (`MalformedSignature`).
-- **`EcPublicKey::from_sec1`** gives `Malformed` for a wrong length and for a wrong tag alike. TLS
-  needs the difference and so repeats the framing (CON-015).
-
-## STR-032 - Move key containers out of the arithmetic
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`keys` imports `ec`, `rsa` and `mldsa`, as a registry must. In the other direction:
-
-- `ec/key.rs`, `ec/x25519.rs`, `rsa/codec.rs` and `mldsa/encoding.rs` import `keys::Codec`,
-  `keys::pkcs8` and the macro `pkcs8_writers!`.
-- `ec::Error` and `rsa::Error` have `Decryption(keys::pbes2::Error)`. So the error of a scalar
-  multiplication can say that a password was wrong.
-- `rsa/pss.rs::DigestPss::parameters` returns `keys::PssParams`, and `keys/pss.rs::for_hash` calls
-  `rsa::DigestPss`. That is a cycle over one fact.
-
-Because no layer owns the container, the surface is uneven:
-
-| | PKCS#8 | encrypted PKCS#8, read | SPKI writer | SPKI reader |
-|---|---|---|---|---|
-| RSA | `rsa/codec.rs` | yes, with and without policy | `keys/public.rs` | `keys/public.rs` |
-| EC | `ec/key.rs` | yes | `ec/key.rs` | `keys/public.rs` |
-| X25519 | `ec/x25519.rs` | no | `keys/public.rs` | `keys/public.rs` |
-| ML-DSA | `mldsa/encoding.rs` | no | `mldsa/encoding.rs` | `mldsa/encoding.rs` |
-
-Proposal: an algorithm module knows only the formats that are its own (SEC 1 `ECPrivateKey` and
-points, PKCS#1, the raw FIPS encodings). `keys` owns PKCS#8, SPKI, PBES2 and PEM for all of them,
-through one internal trait (algorithm identifier, inner private encoding, public encodings). Typed
-access is then `PrivateKeyReadOptions::read::<EcdsaPrivateKey>()` or a `TryFrom<AnyPrivateKey>`.
-`PssParams` belongs to `rsa`, and its DER to `keys`.
-
-What it buys: CON-010 and CON-011 disappear, the per-type `from_pkcs8_*` families with and without policy and
-password go, and `ec::Error` and `rsa::Error` lose their container variants. A new algorithm gets every
-container by implementing one trait.
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`rsa/codec.rs`, `ec/key.rs`, `ec/x25519.rs` and `mldsa/encoding.rs` each read and write PKCS#8 by calling back
-into `keys::pkcs8`, `keys::pbes2` and `keys::Codec`, while `keys::private` and `keys::public` call into
-them. The cost is visible:
-
-- `rsa::Error` and `ec::Error` have `Decryption(pbes2::Error)` and `UnexpectedAlgorithm`, so a
-  *signature verification* has a type that includes "wrong password". `x509::Error` embeds those, and
-  `tls/pki/rule.rs` has to map and test `Rsa.Decryption` as a certificate fault.
-- The size of the API is a product: `RsaPrivateKey` has ten `from_*` functions (PKCS#1/PKCS#8 x DER/PEM x
-  default/policy, plus two encrypted). None honours `byte_limits`, `Pbes2Limits` or
-  `authenticated`. Only `PrivateKeyReadOptions` does.
-- The four readers say the same thing in four ways. "The public key in the envelope is not its own" is
-  `rsa::Error::InvalidKey`, `ec::Error::PublicKeyMismatch`, `X25519Error::PublicKeyMismatch` and
-  `mldsa::Error::InvalidKey { form: PrivateEnvelope, fault: Inconsistent }`. `envelope_tests.rs` has a
-  translation table (`Kind::encoding`, `unexpected`, `not_its_own`) just to assert that they agree. For RSA the
-  caller cannot tell a foreign public key from broken factors.
-
-Proposal: the algorithm modules take components (`RsaPrivateKey::from_crt_components`,
-`EcdsaPrivateKey::from_bytes`, `PrivateKey::from_seed` exist). `keys/` owns PKCS#1, SEC 1, PKCS#8, SPKI and
-PBES2, with one `KeyImportError { container, fault }`. One reader, `PrivateKeyReadOptions`, with
-`read_pem`/`read_der`, and typed access by `LoadedPrivateKey::into_rsa()` or `expected`. Remove the per-type
-`from_pkcs8_*` family. `rsa::Error` keeps only what RSA can do wrong.
-
-Four parallel enums then collapse as well: `Codec`, `PrivateCodec`, `PrivateKeyKind` and the variants of
-`AnyPrivateKey`. The mapping from a key to its kind is written inline in `PrivateKeyReadOptions::finish`, and
-again as strings in `Debug`. `AnyPrivateKey::kind()` should own it. `finish` also checks `expected` only
-after the whole import, so a damaged RSA key where ECDSA was asked for is reported as a bad RSA key.
-The kind is known from the OID.
-
-`RsaPrivateKey` and `EcdsaPrivateKey` have `from_pkcs8_der_encrypted`, X25519 and ML-DSA do not
-(`keys/envelope_tests.rs` has a `continue` for them).
 
 ## STR-033 - `ec` holds two implementations of prime curves, split by history
 
@@ -516,14 +405,11 @@ Smaller faults of the same area, which the layout above settles:
 **P-521 key generation and signing** use the general ladder for the base point (this entry). No TLS group
 uses P-521, so this matters for certificate signing alone.
 
-## STR-034 - `ec/key.rs` does four jobs
+## STR-034 - Separate SEC 1 and signature encoding in ec/key.rs
 
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-It has the key types, the ECDSA and ECDH operations, the DER of signatures, and SEC 1 with PKCS#8 and
-PEM. RSA (`key.rs`, `codec.rs`) and ML-DSA (`mod.rs`, `encoding.rs`) separate these. `ec/x25519.rs`
-mixes the function, the keys, the errors and PKCS#8 as well. After STR-032 each should be: the key, its
-operations, its own format.
+In `straumr-crypto/src/ec/key.rs` the EC key types, signing and agreement operations,
+DER signatures and SEC 1 key encoding share a module. Consider splitting the
+algorithm-specific codecs from the key operations. PKCS#8, SPKI and PEM are in `keys`.
 
 ## STR-035 - The uniform sampler lives in the prime search
 
@@ -830,7 +716,7 @@ under it.
 - `x509::fault` is written with `described!`, copied into `straumr-diagnostics::certificate`, and connected by the
   lists in `tls/pki/rule.rs`. For `Fault` that is exhaustive. For `der`, `rsa`, `ec` and `mldsa` it ends in `_ => Other`,
   and four `ec::Error` variants have gone there (`PublicKeyMismatch`, `Sec1Version`, `MissingCurve`,
-  `ConflictingCurves`). With STR-032 those leave `ec::Error`, and the enums can be closed.
+  `ConflictingCurves`). These are SEC 1 errors. Consider explicit diagnostic mappings.
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 

@@ -26,7 +26,7 @@ what is tested and what is not.
 | `mlkem`, `mldsa` | ML-KEM-768 and ML-KEM-1024, and the three sets of ML-DSA |
 | `keys` | `AnyPrivateKey` for PKCS#8, encrypted or not, and for the SEC 1 and PKCS#1 keys of a PEM file, and `AnyPublicKey` for `SubjectPublicKeyInfo` |
 | `jose` | `Ps256Signer` and `Ps256Verifier`: PS256 for JOSE |
-| `der` | A strict DER reader and writer, PEM, PKCS#8 and PBES2 |
+| `der` | Strict DER and PEM primitives |
 | `algorithm_oid` | The object identifiers of algorithms, kinds of key, curves and digests |
 | `ct` | Constant-time comparison and selection |
 | `bignum` | The type of the numbers in an RSA key, without arithmetic |
@@ -72,11 +72,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     key.public_key().verify::<Sha384>(b"message", &signature)?;
 
     let stored = key.to_pkcs8_pem();
-    let read = AnyPrivateKey::from_pem(&stored, PrivateKeyReadOptions::new())?;
+    let read = PrivateKeyReadOptions::new().read_pem(&stored)?.key;
     assert!(matches!(read, AnyPrivateKey::Ecdsa(_)));
     Ok(())
 }
 ```
+
+Use `read_pem_as::<EcdsaPrivateKey>` or `read_der_as::<EcdsaPrivateKey>` when
+you know the key type. The same readers support RSA, X25519 and ML-DSA.
+`PrivateKeyReadOptions::authenticated(password)` requires authenticated
+encryption. The reader checks any embedded public key against the private
+key and rejects inconsistent RSA CRT values.
 
 Generating RSA keys (`RsaPrivateKey::try_generate`) is slow in unoptimized
 builds. If your tests generate keys, set `opt-level = 2` under

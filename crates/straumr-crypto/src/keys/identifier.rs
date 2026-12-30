@@ -8,28 +8,32 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-// Each codec owns both directions of its parameter grammar. The private
-// projection deliberately has no variant for public-only algorithms.
-macro_rules! codecs{
- ($($kind:ident $oid:ident $rule:ident $private:expr;)+)=>{
- #[derive(Clone,Copy,Debug,PartialEq,Eq)]
- pub(crate) enum Codec{$($kind,)+ MlDsa(ParameterSet)}
- impl Codec{
- const FIXED:&'static [Self]=&[$(Self::$kind,)+];
- pub(crate) fn of(oid:Oid<'_>)->Option<Self>{
- Self::FIXED.iter().copied().find(|codec|codec.oid()==oid).or_else(||ParameterSet::from_oid(oid).map(Self::MlDsa))
- }
- pub(crate) const fn oid(self)->Oid<'static>{match self{$(Self::$kind=>id::$oid,)+Self::MlDsa(set)=>set.oid()}}
- fn rule(self)->Rule{match self{$(Self::$kind=>Rule::$rule,)+Self::MlDsa(_)=>Rule::Absent}}
- pub(crate) fn private(self)->Option<PrivateCodec>{match self{$(Self::$kind=>$private,)+Self::MlDsa(_)=>Some(PrivateCodec::MlDsa)}}
- }
- };
-}
-pub(crate) enum PrivateCodec {
-    Rsa,
-    Ec,
-    X25519,
-    MlDsa,
+// Each row binds the identifier to its parameter grammar and its private
+// family. A public-only algorithm has no private projection.
+use super::PrivateKeyKind;
+macro_rules! codecs {
+    ($($kind:ident $oid:ident $rule:ident $private:expr;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Codec { $($kind,)+ MlDsa(ParameterSet) }
+
+        impl Codec {
+            const FIXED: &'static [Self] = &[$(Self::$kind,)+];
+
+            pub(super) fn of(oid: Oid<'_>) -> Option<Self> {
+                Self::FIXED.iter().copied().find(|codec| codec.oid() == oid)
+                    .or_else(|| ParameterSet::from_oid(oid).map(Self::MlDsa))
+            }
+            const fn oid(self) -> Oid<'static> {
+                match self { $(Self::$kind => id::$oid,)+ Self::MlDsa(set) => set.oid() }
+            }
+            fn rule(self) -> Rule {
+                match self { $(Self::$kind => Rule::$rule,)+ Self::MlDsa(_) => Rule::Absent }
+            }
+            pub(super) fn private(self) -> Option<PrivateKeyKind> {
+                match self { $(Self::$kind => $private,)+ Self::MlDsa(_) => Some(PrivateKeyKind::MlDsa) }
+            }
+        }
+    };
 }
 enum Rule {
     Null,
@@ -38,19 +42,19 @@ enum Rule {
     Restriction,
 }
 codecs! {
- Rsa RSA_ENCRYPTION Null Some(PrivateCodec::Rsa);
+ Rsa RSA_ENCRYPTION Null Some(PrivateKeyKind::Rsa);
  RsaPss ID_RSASSA_PSS Restriction None;
- Ec EC_PUBLIC_KEY Curve Some(PrivateCodec::Ec);
- X25519 ID_X25519 Absent Some(PrivateCodec::X25519);
+ Ec EC_PUBLIC_KEY Curve Some(PrivateKeyKind::Ecdsa);
+ X25519 ID_X25519 Absent Some(PrivateKeyKind::X25519);
 }
 impl Codec {
     // RFC 3279 requires NULL for rsaEncryption. RFC 8410 and RFC 9881
     // require absence. EC and PSS have their own typed parameter codecs.
-    pub(crate) fn check_fixed(self, algorithm: AlgorithmIdentifier<'_>) -> Result<(), der::Error> {
+    pub(super) fn check_fixed(self, algorithm: AlgorithmIdentifier<'_>) -> Result<(), der::Error> {
         match self.rule() {
             Rule::Null => algorithm.null(),
             Rule::Absent => algorithm.no_parameters(),
-            Rule::Curve | Rule::Restriction => Err(der::Error::Malformed),
+            Rule::Curve | Rule::Restriction => Ok(()),
         }
     }
     pub(crate) fn fixed(self) -> Vec<u8> {
@@ -118,4 +122,11 @@ fn inventory() {
         assert_eq!(codec.private().is_none(), codec == Codec::RsaPss);
     }
     assert_eq!(Codec::of(id::ID_ED25519), None);
+}
+
+impl ParameterSet {
+    /// The set named by this identifier.
+    pub fn from_oid(oid: Oid<'_>) -> Option<Self> {
+        Self::ALL.iter().copied().find(|set| set.oid() == oid)
+    }
 }

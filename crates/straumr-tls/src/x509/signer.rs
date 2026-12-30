@@ -13,7 +13,8 @@ use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
 use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::{Digest, HashId, Sha256};
-use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssParams, PssRestriction};
+use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssRestriction};
+use straumr_crypto::rsa::PssParams;
 
 use straumr_crypto::rsa::RsaPrivateKey;
 
@@ -77,7 +78,7 @@ pub enum CertSigner<'a> {
     /// The digest, MGF1 digest and trailer field must match exactly. A
     /// self-signed CA built from it refuses PKCS#1 v1.5.
     ///
-    /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
+    /// [`PssParams::for_hash`]: straumr_crypto::rsa::PssParams::for_hash
     RsaPss(&'a RsaPrivateKey, HashId),
     /// An ECDSA signing key.
     Ecdsa(&'a EcdsaPrivateKey),
@@ -112,7 +113,7 @@ pub enum SignatureAlgId {
     /// certified as `rsaEncryption` or as an `id-RSASSA-PSS` key restricted
     /// to (or compatible with) this set.
     ///
-    /// [`PssParams::for_hash`]: straumr_crypto::keys::PssParams::for_hash
+    /// [`PssParams::for_hash`]: straumr_crypto::rsa::PssParams::for_hash
     RsaPss(HashId),
     /// `ecdsa-with-SHANNN`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
     Ecdsa(HashId),
@@ -251,8 +252,8 @@ impl CertSigner<'_> {
                 .try_sign(rng, tbs)
                 .map(straumr_crypto::mldsa::Signature::into_bytes)
                 .map_err(|cause| match cause {
-                    straumr_crypto::mldsa::Error::Entropy(e) => Error::Entropy(e),
-                    other => Error::MlDsa(other),
+                    straumr_crypto::mldsa::SignError::Entropy(e) => Error::Entropy(e),
+                    other => Error::MlDsaSigning(other),
                 }),
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Entropy)?.to_der()),
         }
@@ -413,18 +414,20 @@ mod tests {
 
     #[test]
     fn pss_issuance_says_that_a_key_is_too_small() {
-        let key = RsaPrivateKey::from_pkcs8_pem_with_policy(
-            straumr_test_support::pem::RSA_512,
-            &straumr_crypto::rsa::RsaPolicy::LEGACY,
-        )
-        .unwrap();
+        let key = straumr_crypto::keys::PrivateKeyReadOptions::new()
+            .rsa_policy(straumr_crypto::rsa::RsaPolicy::LEGACY)
+            .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs8)
+            .read_pem_as::<RsaPrivateKey>(straumr_test_support::pem::RSA_512)
+            .unwrap();
         assert_eq!(
             CertSigner::RsaPss(&key, HashId::Sha256).sign(b"certificate"),
-            Err(Error::Rsa(straumr_crypto::rsa::Error::PssCapacity {
-                available: 64,
-                digest: 32,
-                salt: 32
-            }))
+            Err(Error::RsaSigning(
+                straumr_crypto::rsa::SignError::PssCapacity {
+                    available: 64,
+                    digest: 32,
+                    salt: 32
+                }
+            ))
         );
     }
 

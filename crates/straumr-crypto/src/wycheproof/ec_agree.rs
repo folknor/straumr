@@ -269,7 +269,9 @@ fn x25519_asn() {
             _ => None,
         };
         xdh_case(case, public, |pk| {
-            let sk = X25519PrivateKey::from_pkcs8_der(&case.hex("private")).ok()?;
+            let sk = crate::keys::PrivateKeyReadOptions::new()
+                .read_der_as::<X25519PrivateKey>(&case.hex("private"))
+                .ok()?;
             sk.diffie_hellman(&crate::ec::X25519PublicKey::from_bytes(*pk))
                 .ok()
         })

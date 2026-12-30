@@ -42,7 +42,10 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         );
         let encoded = key.to_pkcs8_der();
         let load = |pem: &str| {
-            AnyPrivateKey::from_pem(pem, PrivateKeyReadOptions::new().password(b"password"))
+            PrivateKeyReadOptions::new()
+                .password(b"password")
+                .read_pem(pem)
+                .map(|loaded| loaded.key)
         };
         let pem = pem_encode(straumr_crypto::der::PemLabel::PrivateKey, &encoded);
         let private = load(&pem).unwrap();
@@ -490,7 +493,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
             ParameterSet::MlDsa65,
             true,
             Some(CertificateReason::InvalidSignature(Some(Error::MlDsa(
-                straumr_crypto::mldsa::Error::Verification,
+                straumr_crypto::mldsa::VerifyError::Verification,
             )))),
         ),
         (
