@@ -942,14 +942,6 @@ expect = "autobahn harness ok"
 match = "last-line"
 stage = "pre-test"
 
-[[script_check]]
-name = "package-files"
-command = "python3 -IB scripts/check_package_files.py"
-expect = "package files ok"
-
-# scripts/check_release.py has no entry: it compiles, which no script check may.
-# reference/releasing.md says how to run it.
-
 [[textlint]]
 name = "test-scratch-outside-build-dir"
 pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target|ROOT / "target".*mkdir'

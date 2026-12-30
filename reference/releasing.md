@@ -71,7 +71,12 @@ out of the packages. A normal or build dependency cannot use this exception.
    family. Mark public API breaks and give the replacement where there is one.
    Give the unreleased section the release version and date and include it in the
    commit in step 2.
-2. Run `brokkr check` and commit on `main`. `git status` has to be empty. No
+2. Check what each package would hold. This builds nothing, is no part of
+   `brokkr check`, and ends with `package files ok`:
+
+       python3 -IB scripts/check_package_files.py
+
+   Then run `brokkr check` and commit on `main`. `git status` has to be empty. No
    other work goes into the tree until the last crate is up: Cargo refuses only changes to
    what it packs, and a commit in between would split the family.
 3. Run the release check, which ends with `release ok`:

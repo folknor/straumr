@@ -415,7 +415,8 @@ outside of such macros.
 
 ## Package file inventory
 
-`brokkr check --script package-files` compares Cargo's release file lists
+`python3 -IB scripts/check_package_files.py` is run before a release and is no part of
+`brokkr check`: see [Releasing](../reference/releasing.md). It compares Cargo's release file lists
 with the README, the other Markdown files, notices and licences of each crate, and its
 copies of `LICENSE-MIT` and `LICENSE-APACHE` with those at the root. Every published crate
 has to have a README and the two licences. `NOTICE` and `LICENSES/` are for a crate with
