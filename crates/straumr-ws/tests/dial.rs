@@ -566,27 +566,35 @@ fn test_a_dialled_shutdown_ends_the_stream() {
     }
 }
 
-/// Both WebSocket Closes arrived, but the transport end was unauthenticated.
 #[test]
-fn test_finish_reports_an_end_without_close_notify() {
-    use straumr_tls::tls::Error as TlsError;
-    let (config, policy) = identity(&[b"http/1.1"]);
-    let server = serve(move |s| {
-        let s = TlsStream::new(s.into_timed(), Connection::server(&config)).unwrap();
-        drop(echo_on(s));
-    });
-    let url = format!("wss://localhost:{}/", server.address().port());
-    let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
-    runtime().block_on(async {
-        let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
-        let first = ws.recv().await.transpose().unwrap();
-        assert_eq!(first, Some(Message::text("/")));
-        assert_eq!(
-            ws.finish().await.unwrap_err().tls(),
-            Some(&TlsError::Truncated)
-        );
-        ws.finish().await.unwrap();
-    });
+fn test_both_closes_suffice_without_close_notify() {
+    for blocking_shutdown in [None, Some(false), Some(true)] {
+        let (config, policy) = identity(&[b"http/1.1"]);
+        let server = serve(move |s| {
+            let s = TlsStream::new(s.into_timed(), Connection::server(&config)).unwrap();
+            drop(echo_on(s));
+        });
+        let url = format!("wss://localhost:{}/", server.address().port());
+        let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
+        if let Some(shutdown) = blocking_shutdown {
+            let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+            assert_eq!(ws.read().unwrap(), Message::text("/"));
+            if shutdown {
+                ws.shutdown().unwrap();
+            } else {
+                ws.finish().unwrap();
+            }
+        } else {
+            runtime().block_on(async {
+                let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
+                assert_eq!(
+                    ws.recv().await.transpose().unwrap(),
+                    Some(Message::text("/"))
+                );
+                ws.finish().await.unwrap();
+            });
+        }
+    }
 }
 
 #[test]

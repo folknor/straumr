@@ -639,8 +639,8 @@ impl<S: Punctual> WebSocket<S> {
     /// All of it has the close timeout
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default).
     /// A peer that has answered the Close and then does not end the stream takes that long, and is
-    /// no error. A reported TLS truncation remains an error. Once
-    /// both Closes are through a reset is accepted. That says
+    /// no error. Once both Closes are through, the peer may reset
+    /// the connection or leave without a TLS `close_notify`. That says
     /// nothing about whether it had read all: an application that has to know needs an answer in
     /// its own protocol. If the stream has a
     /// timeout of its own, call this again after each [`Error::is_timeout`] or deferral. Any other error is

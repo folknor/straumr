@@ -339,7 +339,8 @@ are unavailable. This includes `WebSocket::from_upgraded`.
 - `shutdown` ends a blocking WebSocket and its stream, including a stream taken over
   from `straumr-server`. For custom streams, `shutdown_with` passes the callback
   the stream and the required shutdown confirmation. After both Close frames,
-  ordinary peer departure is allowed. TLS truncation remains an error.
+  the blocking and Tokio drivers accept ordinary peer departure, including a TLS peer that leaves
+  without `close_notify`. Until both Closes are through, TLS truncation is an error.
 - When a blocking server stops, one read of a session that took over ends early.
   `Error::is_timeout` holds for that too, and `straumr_time::is_recalled` on the `io::Error`
   tells it from the silence of the peer.

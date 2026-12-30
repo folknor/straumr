@@ -326,6 +326,13 @@ impl Session {
     /// Without a code of the system a `ConnectionAborted` is not taken for that: a timeout that has
     /// ended a stream is one, and so is a server's own end of a connection.
     fn departed(&self, error: &io::Error) -> bool {
+        #[cfg(feature = "tls")]
+        if matches!(
+            straumr_tls::tls::Error::of(error),
+            Some(straumr_tls::tls::Error::Truncated)
+        ) {
+            return self.phase.conn.handshake_done();
+        }
         straumr_time::departed(error)
             && (self.phase.conn.gone() || self.phase.conn.handshake_done())
     }

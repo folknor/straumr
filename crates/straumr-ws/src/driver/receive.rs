@@ -80,9 +80,11 @@ impl Session {
             }
             ReadFeedback::Failed(e) => {
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
-                    // A WebSocket Close cannot authenticate the transport end.
+                    // Still end our output even if the peer omitted close_notify.
+                    if !self.departed(&e) {
+                        self.phase.cut_short = Some(IoFailure::new(IoOperation::Read, e));
+                    }
                     self.phase.conn.departed();
-                    self.phase.cut_short = Some(IoFailure::new(IoOperation::Read, e));
                 } else if lingering && self.departed(&e) {
                     self.phase.conn.give_up(GiveUp::Transport);
                     self.phase.conn.shutdown_failed();

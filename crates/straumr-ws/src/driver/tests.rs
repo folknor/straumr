@@ -777,10 +777,27 @@ fn abort_fails_a_finish_only_while_it_has_work() {
     }
 }
 
-/// An authenticated end is still required behind a WebSocket Close.
+/// An unclassified UnexpectedEof remains an error even after both Closes.
 #[test]
-fn finish_reports_truncation_after_a_close() {
-    let cut = || io::Error::from(io::ErrorKind::UnexpectedEof);
+fn finish_reports_unclassified_eof_after_a_close() {
+    check_transport_end(|| io::Error::from(io::ErrorKind::UnexpectedEof), false);
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn only_a_completed_handshake_allows_missing_close_notify() {
+    check_transport_end(
+        || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                straumr_tls::tls::Error::Truncated,
+            )
+        },
+        true,
+    );
+}
+
+fn check_transport_end(cut: fn() -> io::Error, accepted: bool) {
     for client in [false, true] {
         let (conn, close): (_, &[u8]) = if client {
             (Connection::try_client().unwrap(), &[0x88, 0])
@@ -808,14 +825,19 @@ fn finish_reports_truncation_after_a_close() {
             d.finish(NOW, t),
             Err(Request::Read(ReadPlan::Discard, _))
         ));
-        d.read(NOW, t, ReadPlan::Frame, ReadFeedback::Failed(cut()));
+        d.read(NOW, t, ReadPlan::Discard, ReadFeedback::Failed(cut()));
         if client {
             assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown(..))));
             t.ended(Output::Failed(cut()));
         }
-        assert!(
-            matches!(d.finish(NOW,t),Ok(Err(Error::Io(e))) if e.kind()==io::ErrorKind::UnexpectedEof)
-        );
+        let result = d.finish(NOW, t).unwrap();
+        if accepted {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+            );
+        }
         d.finish(NOW, t).unwrap().unwrap();
     }
 

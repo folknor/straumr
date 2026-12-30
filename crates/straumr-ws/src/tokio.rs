@@ -952,8 +952,8 @@ macro_rules! receiving {
             /// close timeout of the [`Keepalive`] ends the wait, by default
             /// [`DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT). It waits for
             /// the peer as long as that and no longer: a stream the peer never
-            /// closes is no error. A reported TLS truncation remains an error.
-            /// Once both Closes are through, a reset is accepted. That says
+            /// closes is no error. Once both Closes are through, the peer may reset
+            /// the connection or leave without a TLS `close_notify`. That says
             /// nothing about whether the peer read everything: an application that has to know needs an answer in its own protocol. A read
             /// that fails otherwise is reported as [`Error::Io`].
             ///
