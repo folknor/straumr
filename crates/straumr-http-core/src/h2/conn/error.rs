@@ -305,7 +305,7 @@ pub enum Malformed {
     /// A TRACE request would expose credentials in the response.
     TraceCredential,
     /// A pseudo-header this crate does not accept (`:protocol` included,
-    /// unless [`Config::connect_protocol`](super::Config::connect_protocol)
+    /// unless [`ServerConfig::connect_protocol`](super::ServerConfig::connect_protocol)
     /// is on).
     UnknownPseudo,
     /// A pseudo-header after a regular field, or repeated.

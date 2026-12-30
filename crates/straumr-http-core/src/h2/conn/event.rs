@@ -77,6 +77,13 @@ pub enum Event<'a> {
         /// The new priority, complete (omitted members are defaults).
         priority: PriorityParams,
     },
+    /// Request DATA exceeded the body limit. The offending bytes were
+    /// discarded. The stream is still available for a 413 response.
+    BodyTooLarge {
+        stream: StreamId,
+        limit: crate::BodyLimit,
+        end_stream: bool,
+    },
     /// Body or tunnel bytes. Call [`Connection::release`] with their length
     /// once it has been dealt with (unless [`Config::auto_release`] is on).
     Data {
@@ -190,6 +197,16 @@ impl std::fmt::Debug for Event<'_> {
                 .field("stream", stream)
                 .field("priority", priority)
                 .finish(),
+            Self::BodyTooLarge {
+                stream,
+                limit,
+                end_stream,
+            } => f
+                .debug_struct("BodyTooLarge")
+                .field("stream", stream)
+                .field("limit", limit)
+                .field("end_stream", end_stream)
+                .finish(),
             Self::Data {
                 stream,
                 data,
@@ -246,6 +263,158 @@ impl std::fmt::Debug for Event<'_> {
                 .field("head", head)
                 .field("fields", fields)
                 .finish(),
+        }
+    }
+}
+
+/// Owned until delivery. A step lending the input or HPACK list is
+/// returned immediately, before either buffer can be reused.
+pub(super) enum Step {
+    ResetsSpent,
+    Priority(StreamId, PriorityParams),
+    Reset {
+        stream: StreamId,
+        outcome: ResetOutcome,
+    },
+    Rejected {
+        stream: StreamId,
+        reason: Rejection,
+    },
+    GoAway(ErrorCode),
+    Nothing,
+    Writable(StreamId),
+    BodyTooLarge(StreamId, bool),
+    Data {
+        stream: StreamId,
+        at: usize,
+        len: usize,
+        end_stream: bool,
+    },
+    Trailers(StreamId),
+    Request {
+        reply_to: ReplyTo,
+        /// [`ReceivedRequest`] without the list that it lends.
+        request: Result<(OwnedRequestHead, fields::Controls), OversizedHead>,
+        priority: PriorityParams,
+        end_stream: bool,
+    },
+    Response {
+        stream: StreamId,
+        status: StatusField,
+        kind: crate::status::ResponseKind,
+        length: Option<u64>,
+        end_stream: bool,
+    },
+    Informational {
+        stream: StreamId,
+        status: StatusField,
+        kind: crate::status::ResponseKind,
+    },
+}
+impl Step {
+    pub(super) fn lend<R: Role>(self, conn: &Connection<R>) -> Event<'_> {
+        match self {
+            Step::Data {
+                stream,
+                at,
+                len,
+                end_stream,
+            } => {
+                let data = conn.input.bytes.get(at..at + len).unwrap_or_default();
+                Event::Data {
+                    stream,
+                    data,
+                    end_stream,
+                }
+            }
+            Step::Trailers(stream) => Event::Trailers {
+                stream,
+                fields: conn.list.complete().expect("accepted section"),
+            },
+            Step::Request {
+                reply_to,
+                request,
+                priority,
+                end_stream,
+            } => {
+                let request = request.map(|(head, scheme)| {
+                    ReceivedRequest::new(
+                        head,
+                        scheme,
+                        conn.list.complete().expect("accepted request"),
+                    )
+                });
+                Event::Request {
+                    reply_to,
+                    request,
+                    priority,
+                    end_stream,
+                }
+            }
+            Step::Response {
+                stream,
+                kind,
+                length,
+                status,
+                end_stream,
+            } => {
+                let fields = conn.list.complete().expect("accepted section");
+                let (bytes, index) = fields.indexed();
+                let body = if end_stream || kind != crate::status::ResponseKind::Body {
+                    crate::BodySize::Empty
+                } else {
+                    length.map_or(crate::BodySize::Unmeasured, crate::BodySize::known)
+                };
+                let head = crate::ResponseMessage::new(
+                    bytes,
+                    &index[1..],
+                    status.status,
+                    kind,
+                    length,
+                    body,
+                );
+                Event::Response {
+                    stream,
+                    status,
+                    head,
+                    fields,
+                    end_stream,
+                }
+            }
+            Step::Informational {
+                stream,
+                status,
+                kind,
+            } => {
+                let fields = conn.list.complete().expect("accepted section");
+                let (bytes, index) = fields.indexed();
+                let head = crate::ResponseMessage::new(
+                    bytes,
+                    &index[1..],
+                    status.status,
+                    kind,
+                    None,
+                    crate::BodySize::Empty,
+                );
+                Event::Informational {
+                    stream,
+                    status,
+                    head,
+                    fields,
+                }
+            }
+            Step::BodyTooLarge(stream, end_stream) => Event::BodyTooLarge {
+                stream,
+                end_stream,
+                limit: conn.limits.max_body(),
+            },
+            Step::Writable(stream) => Event::Writable { stream },
+            Step::ResetsSpent => Event::ResetsSpent,
+            Step::Priority(stream, priority) => Event::Priority { stream, priority },
+            Step::Reset { stream, outcome } => Event::Reset { stream, outcome },
+            Step::Rejected { stream, reason } => Event::Rejected { stream, reason },
+            Step::GoAway(code) => Event::GoAway { code },
+            Step::Nothing => unreachable!("empty steps are skipped"),
         }
     }
 }

@@ -75,16 +75,18 @@ impl Engine for H2Engine {
         }
     }
 
+    fn transmission(&self, key: StreamId, _: bool) -> Transmission {
+        Transmission::Multiplexed(self.conn.request_output(key).expect("just opened"))
+    }
+    fn output_full(&self) -> bool {
+        self.conn.output_full()
+    }
     fn output(&self) -> &[u8] {
         self.conn.output()
     }
     fn consume(&mut self, n: usize, now: Reading) {
         // A partial write toward a queued probe is still progress.
-        if self
-            .conn
-            .pending_ping()
-            .is_some_and(|end| self.conn.consumed() < end)
-        {
+        if self.conn.ping_waits_for_write() {
             self.ping_end = Some(Deadline::after(now, self.ping_timeout.get()));
         }
         self.conn.consume_output(n);
@@ -326,7 +328,10 @@ impl Engine for H2Engine {
             // before the GOAWAY is out, which says nothing that a server needs.
             Event::ResetsSpent => Step::Retire(Retirement::ResetsSpent),
             Event::Writable { .. } => Step::Control,
-            Event::Rejected { .. } | Event::Request { .. } | Event::Priority { .. } => {
+            Event::BodyTooLarge { .. }
+            | Event::Rejected { .. }
+            | Event::Request { .. }
+            | Event::Priority { .. } => {
                 return Err(Error::invariant());
             }
         })
@@ -401,7 +406,7 @@ mod tests {
             .h2_connection_window(crate::ConnectionWindow(654_321))
             .unwrap();
         let settings = SessionConfig::from(&cfg);
-        assert_eq!(settings.h2.get_max_output(), 256 * 1024);
+        assert_eq!(settings.h2.get_max_output() as usize, OUTPUT_HIGH_WATER);
         let engine = H2Engine::new(&settings, connection(), Reading::system());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {

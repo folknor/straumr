@@ -102,6 +102,7 @@ fn request(method: &str, path: &str) -> Vec<(String, String)> {
 /// Events, owned, for comparing.
 #[derive(Debug, PartialEq, Eq)]
 enum Ev {
+    Excess(u32, crate::BodyLimit, bool),
     Request {
         stream: u32,
         path: String,
@@ -213,6 +214,11 @@ fn own(e: Event<'_>) -> Ev {
             reason: head.reason(),
             end: end_stream,
         },
+        Event::BodyTooLarge {
+            stream,
+            limit,
+            end_stream,
+        } => Ev::Excess(stream.value(), limit, end_stream),
         Event::Data {
             stream,
             data,
@@ -1510,7 +1516,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
     assert_eq!(
         late(Config::new(), 20_000),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
 }
@@ -1925,7 +1931,7 @@ fn data_on_its_way_when_its_stream_is_reset_is_no_flood() {
     assert_eq!(
         run(&mut conn, &wire),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
 }
@@ -2131,13 +2137,13 @@ fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
     }
     let left = vec![0u8; 65_535 - 2000 - 3 * 16_384];
     assert!(run(&mut conn, &c.data(3, &left, false).take()).is_empty());
-    assert_eq!(conn.excluded_window.left(), 0);
+    assert_eq!(conn.side.excluded_window.left(), 0);
     // Past that window it has read the GOAWAY, or is at fault.
     let wire = c.data(3, b"x", false).take().repeat(1001);
     assert_eq!(
         run(&mut conn, &wire),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
 }
@@ -2260,13 +2266,14 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     assert_eq!(conn.out.capacity(), 0);
     assert_eq!(conn.list.allocations(), [0; 2]);
     for _ in 0..128 {
-        conn.events.push_back(Queued::ResetsSpent);
+        conn.events.push_back(Step::ResetsSpent);
     }
-    conn.pending_priority
+    conn.side
+        .pending_priority
         .insert(ClientId::checked(sid(7)), PriorityParams::default());
     conn.shrink_idle_above(0);
     assert_eq!(conn.events.len(), 128);
-    assert!(conn.pending_priority.remove(&sid(7)).is_some());
+    assert!(conn.side.pending_priority.remove(&sid(7)).is_some());
     conn.events.clear();
     conn.shrink_idle_above(usize::MAX);
     assert!(conn.events.capacity() >= 128);
@@ -2504,7 +2511,9 @@ fn a_request_pays_for_a_control_frame() {
     assert_eq!(
         run(&mut conn, &ping),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(1, 1).get_control_budget()
+            ServerConfig::new()
+                .control_budget(1, 1)
+                .get_control_budget()
         )))]
     );
 }
@@ -2589,5 +2598,121 @@ fn a_refused_section_has_the_code_that_its_rejection_documents() {
         ),
     ] {
         assert_eq!(StreamError::Fields(reason).code(), code);
+    }
+}
+
+#[test]
+fn the_engine_refuses_declared_and_accumulated_excess_without_losing_framing() {
+    let limit = crate::BodyLimit(3);
+    let (mut conn, _) =
+        open(ServerConfig::new().message_limits(Limits::new().with_max_body(limit)));
+    let mut c = Client::bare();
+    let events = run(
+        &mut conn,
+        &c.post(1, &[(b"content-length", b"4")])
+            .data(1, b"x", true)
+            .take(),
+    );
+    assert!(
+        matches!(&events[..],[
+        Ev::Oversized{stream:1,reason:Rejection::OverLimit(over),..},
+        Ev::Reset{stream:1,outcome:ResetOutcome::Other(ResetCause::Local(StreamError::PrematureEnd))}
+    ] if over.limit()==crate::LimitKind::Body),
+        "{events:?}"
+    );
+    let events = run(
+        &mut conn,
+        &c.post(3, &[])
+            .data(3, b"abc", false)
+            .data(3, b"d", true)
+            .get(5, "/")
+            .take(),
+    );
+    assert!(
+        matches!(&events[..],[
+        Ev::Request{stream:3,..},Ev::Data{stream:3,data,..},Ev::Excess(3,crate::BodyLimit(3),true),Ev::Request{stream:5,..}
+    ] if data==b"abc"),
+        "{events:?}"
+    );
+    assert_eq!(
+        conn.send_headers(
+            sid(3),
+            crate::Status::new(413).unwrap(),
+            &[],
+            AfterHeaders::End
+        ),
+        Ok(ResponsePlan::Ended)
+    );
+}
+
+#[test]
+fn a_retained_job_holds_one_slot_through_the_last_write_and_a_late_reset() {
+    let (mut conn, _) = open(ServerConfig::new().try_max_concurrent_streams(1).unwrap());
+    let mut c = Client::bare();
+    run_ok(&mut conn, &c.get(1, "/").take());
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], AfterHeaders::End),
+        Ok(ResponsePlan::Ended)
+    );
+    conn.reserve_work([sid(1)]);
+    let events = run(
+        &mut conn,
+        &c.frame(&Frame::RstStream {
+            stream: sid(1),
+            code: ErrorCode::CANCEL,
+        })
+        .get(3, "/")
+        .take(),
+    );
+    assert_eq!(
+        events,
+        [Ev::Rejected {
+            stream: 3,
+            reason: Rejection::TooManyStreams
+        }]
+    );
+    assert_eq!(conn.ledger.last, Some(budget::Charge::Control));
+    conn.consume_output(usize::MAX);
+    conn.reserve_work([]);
+    assert!(matches!(
+        run(&mut conn, &c.get(5, "/").take())[..],
+        [Ev::Request { stream: 5, .. }]
+    ));
+}
+
+#[test]
+fn only_the_reset_finishing_an_early_reply_needs_a_flush() {
+    use straumr_time::Timeout;
+    for (code, owed) in [(ErrorCode::NO_ERROR, true), (ErrorCode::CANCEL, false)] {
+        let (mut conn, _) = open(ServerConfig::new());
+        run_ok(&mut conn, &Client::bare().post(1, &[]).take());
+        conn.set_reply_timeout(sid(1), Timeout::Off);
+        let after = if owed {
+            AfterHeaders::End
+        } else {
+            AfterHeaders::More
+        };
+        let plan = conn
+            .send_headers(sid(1), crate::status::OK, &[], after)
+            .unwrap();
+        assert_eq!(
+            plan,
+            if owed {
+                ResponsePlan::Ended
+            } else {
+                ResponsePlan::Body
+            }
+        );
+        conn.consume_output(usize::MAX);
+        assert!(conn.reply_pending() && conn.flush_pending());
+        assert_eq!(conn.reply_timeouts().collect::<Vec<_>>(), [Timeout::Off]);
+        conn.flushed();
+        assert!(!conn.reply_pending() && conn.reply_timeouts().next().is_none());
+        conn.reset(sid(1), code);
+        conn.consume_output(usize::MAX);
+        assert!(conn.flush_pending());
+        assert_eq!(conn.reply_pending(), owed);
+        conn.flushed();
+        assert!(!conn.reply_pending() && !conn.flush_pending());
     }
 }

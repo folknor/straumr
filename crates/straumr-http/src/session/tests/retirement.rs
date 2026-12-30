@@ -275,7 +275,11 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
     let out = &s.wire.output()[quiet..];
     assert_eq!(&out[..13], b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08");
     assert_eq!((out[13 + 3], &out[13 + 5..13 + 9]), (1, &[0, 0, 0, 3][..]));
-    assert_eq!(x.span.ahead, quiet + 13);
+    assert!(!x.span.started());
+    s.written(quiet + 13, w.now);
+    assert!(!s.active.values().next().unwrap().span.started());
+    s.written(1, w.now);
+    assert!(s.active.values().next().unwrap().span.started());
     assert!(
         w.entry.reserve(w.now).is_none(),
         "one place, given out once"

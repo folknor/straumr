@@ -78,28 +78,18 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     assert!(pump.uploads(&mut cx, &|| now));
     assert!(!pump.uploads(&mut cx, &|| now));
     assert!(pump.active.values().all(|x| x.upload.is_none()));
-    for x in pump.active.values_mut() {
-        x.written(prefix, Deadline::Never);
-        assert!(!x.span.started);
-        // Writing even the preface moves every queued upload closer
-        // to the socket, so it resets each one's idle timer.
-        assert_eq!(x.idle_end, Deadline::Never);
+    let now = now + Duration::from_millis(1);
+    pump.written(prefix, now);
+    for x in pump.active.values() {
+        assert!(!x.span.started());
+        assert_eq!(x.idle_end, Deadline::after(now, pump.cfg.idle_timeout));
         assert!(!x.job.pipe().progress.upload_complete());
-        x.written(1, Deadline::Never);
     }
-    assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);
-    let first_end = pump
-        .active
-        .values()
-        .next()
-        .unwrap()
-        .span
-        .end
-        .pending()
-        .unwrap();
-    for x in pump.active.values_mut() {
-        x.written(first_end, Deadline::Never);
-    }
+    pump.written(1, now);
+    assert_eq!(pump.active.values().filter(|x| x.span.started()).count(), 1);
+    // Stop exactly after the first one-byte DATA frame.
+    let first_end = pump.wire.output().len() - 39 * 10;
+    pump.written(first_end, now);
     assert_eq!(
         pump.active
             .values()
@@ -107,11 +97,8 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
             .count(),
         1
     );
-    for x in pump.active.values_mut() {
-        x.written(
-            pump.wire.output().len() - prefix - 1 - first_end,
-            Deadline::Never,
-        );
+    pump.written(pump.wire.output().len(), now);
+    for x in pump.active.values() {
         assert_eq!(x.job.pipe().progress.dispatch(), Dispatch::Sent);
     }
 }

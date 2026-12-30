@@ -4,6 +4,7 @@ use super::*;
 #[derive(Debug)]
 // The public Sealed trait exposes this associated type through Role.
 pub struct ClientStream {
+    output: RequestOutput,
     method: Kind,
     interim: u16,
     /// What those have taken, counted as `SETTINGS_MAX_HEADER_LIST_SIZE` does.
@@ -11,9 +12,86 @@ pub struct ClientStream {
 }
 
 impl sealed::Sealed for Client {
+    type Writes = output::Requests;
+    const LOCAL: Direction = Direction::Request;
+    type Magic = std::convert::Infallible;
+    const PREFACE: Preface<Self::Magic> = Preface::FirstSettings;
+    const MAGIC: &'static [u8] = crate::H2_PREFACE;
+    fn initial() -> Self {
+        Self {
+            forgotten: None,
+            next_stream: Some(ClientId::FIRST),
+            wants_open: false,
+        }
+    }
+    fn parameters(_: &ClientConfig, params: &mut Vec<Parameter>) {
+        params.push(Parameter::EnablePush(false));
+    }
+    fn limits(limits: Limits) -> Limits {
+        limits.response_sections()
+    }
+    fn idle(&self, id: StreamId) -> bool {
+        self.next_stream.is_some_and(|next| id >= next.0)
+    }
+    fn forgotten(&self, id: StreamId) -> bool {
+        self.forgotten.is_some_and(|last| id <= last.0)
+    }
+    fn forget(&mut self, id: ClientId) {
+        self.forgotten = self.forgotten.max(Some(id));
+    }
+    fn wait_open(&mut self, full: bool) {
+        self.wants_open = full;
+    }
+    fn retry_open(conn: &mut ClientConn) -> Option<StreamId> {
+        if std::mem::take(&mut conn.side.wants_open) {
+            conn.next_open().ok()
+        } else {
+            None
+        }
+    }
+    fn shutdown(conn: &mut ClientConn) {
+        conn.cut_off("");
+    }
+    fn can_probe(conn: &ClientConn) -> bool {
+        !conn.is_done()
+    }
+    fn collect(_: bool) -> crate::h2::request_meta::Summary {
+        crate::h2::request_meta::Summary::empty()
+    }
+    fn accepts_push() -> bool {
+        false
+    }
+    fn mark(&mut self, state: &mut ClientStream, out: &mut Self::Writes, _: OutputEnd, end: bool) {
+        out.request(&state.output, end);
+    }
+    fn left_out(conn: &mut ClientConn, code: ErrorCode, last_stream: Option<StreamId>) {
+        let left_out: Vec<ClientId> = conn
+            .streams
+            .range((
+                last_stream.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in left_out {
+            if let Some(s) = conn.streams.remove(&id) {
+                // A server that had begun to answer it may go on.
+                conn.remember(id.wire(), &s);
+                conn.release_connection(s.credit.retire());
+                conn.events.push_back(Step::Reset {
+                    stream: id.wire(),
+                    outcome: ClientConn::peer_outcome(&s, ResetCause::GoAway { code, last_stream }),
+                });
+            }
+        }
+    }
+    type Options = ClientOptions;
     type StreamState = ClientStream;
     fn forbids_request_content(state: &ClientStream) -> bool {
         state.method.content_refusal().is_some()
+    }
+    fn pending_connect(state: &ClientStream) -> bool {
+        state.method == Kind::Connect
     }
     fn sending_trace(state: &ClientStream) -> bool {
         state.method == Kind::Trace
@@ -21,18 +99,23 @@ impl sealed::Sealed for Client {
     fn untouched(state: &ClientStream) -> bool {
         state.interim == 0
     }
-    fn sections_due(state: &ClientStream, answered: bool, max_interim: u16) -> u32 {
+    fn sections_due(state: &ClientStream, answered: bool, options: &ClientOptions) -> u32 {
         if answered {
             // The trailers.
             1
         } else {
-            u32::from(max_interim.saturating_sub(state.interim)) + 2
+            u32::from(options.max_interim.saturating_sub(state.interim)) + 2
         }
     }
     fn charged(_: &ClientStream) -> bool {
         false
     }
-    fn headers(conn: &mut ClientConn, stream: StreamId, end: bool) -> Handled {
+    fn headers(
+        conn: &mut ClientConn,
+        _: crate::h2::request_meta::Summary,
+        stream: StreamId,
+        end: bool,
+    ) -> Handled {
         conn.response_block(stream, end)
     }
     fn priority_update(_: &mut ClientConn, _: StreamId, _: &[u8]) -> Handled {
@@ -42,24 +125,25 @@ impl sealed::Sealed for Client {
 }
 
 impl Connection<Client> {
+    fn next_open(&self) -> Result<StreamId, SendError> {
+        match self.state {
+            State::Closed => Err(SendError::Closed),
+            State::Draining => Err(SendError::GoingAway),
+            _ if self.peer_goaway.is_some() => Err(SendError::GoingAway),
+            _ => self
+                .side
+                .next_stream
+                .map(ClientId::wire)
+                .ok_or(SendError::GoingAway),
+        }
+    }
+
     /// Client: a field block on one of this side's streams: a response
     /// head (informational or final) or trailers.
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream;
-        let Some(s) = self.streams.get_mut(&id) else {
-            let identity = self.identity(stream);
-            if identity == Identity::Idle {
-                return Err(ConnErrorKind::Protocol(Violation::IdleStream {
-                    kind: frame::FrameType::HEADERS,
-                    stream,
-                }));
-            }
-            if matches!(identity, Identity::Reset | Identity::Forgotten) {
-                return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
-            }
-            return Err(ConnErrorKind::StreamClosed { stream });
-        };
-        if s.receive == Half::Ended {
+        let s = self.streams.get_mut(&id).expect("open response");
+        if s.receiving() == Some(Body::Ended) {
             return self.reset_for_peer(stream, StreamError::StreamClosed, end_stream);
         }
         let reject = |this: &mut Self, reason: Rejection| -> Handled {
@@ -72,7 +156,7 @@ impl Connection<Client> {
                 end_stream,
                 most,
                 fields::Trailers::Response(&self.limits),
-                s.receive.remaining(),
+                s.receiving().and_then(Body::remaining),
             ) {
                 return reject(self, reason);
             }
@@ -95,8 +179,9 @@ impl Connection<Client> {
             return reject(self, Rejection::Malformed(reason));
         }
         if kind.is_interim() {
-            if s.role.interim == self.config.max_interim {
-                let reason = Rejection::OverLimit(OverLimit::interim(self.config.max_interim));
+            if s.role.interim == self.config.options.max_interim {
+                let reason =
+                    Rejection::OverLimit(OverLimit::interim(self.config.options.max_interim));
                 return reject(self, reason);
             }
             let size = s.role.interim_size.saturating_add(self.list.size());
@@ -132,8 +217,13 @@ impl Connection<Client> {
     /// client preface and its `SETTINGS` (server push refused) are already
     /// in [`output`](Self::output): requests can follow at once.
     #[must_use]
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: ClientConfig) -> Self {
         Self::with_config(config)
+    }
+
+    /// Follow a request through writes, stream retirement and connection failure.
+    pub fn request_output(&self, stream: StreamId) -> Option<RequestOutput> {
+        self.streams.get(&stream).map(|s| s.role.output.clone())
     }
 
     /// Current minimum of the local and peer limits, also used for pool admission.
@@ -141,7 +231,7 @@ impl Connection<Client> {
         self.peer
             .max_concurrent_streams
             .unwrap_or(u32::MAX)
-            .min(self.config.client_stream_limit)
+            .min(self.config.get_max_concurrent_streams())
     }
 
     /// Whether another request can ever be opened here. False is for good:
@@ -186,19 +276,24 @@ impl Connection<Client> {
         }
         let (section, request_length) = Section::request(request, end_stream)?;
         let end_stream = self.write_section(stream, section)?;
-        self.next_stream = ClientId::checked(stream).next();
+        self.side.next_stream = ClientId::checked(stream).next();
         let method = Kind::from(request.target.method());
-        let mut s = self.opening_stream(
+        let output = RequestOutput::new();
+        self.out.writes.request(&output, end_stream);
+        let s = self.opening_stream(
             ClientStream {
+                output,
                 method,
                 interim: 0,
                 interim_size: 0,
             },
+            if method == Kind::Connect {
+                Some(0)
+            } else {
+                request_length
+            },
             end_stream,
         );
-        if !end_stream {
-            s.send = Half::request(method, request_length);
-        }
         let _ = self.streams.insert(ClientId::checked(stream), s);
         // It pays for the control frames that come of it, even if it is given up
         // before the server answers.

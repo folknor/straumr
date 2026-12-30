@@ -99,7 +99,7 @@ pub(crate) use submission::{Prepared, Submission};
 
 pub(crate) struct SessionConfig {
     pub h1: straumr_http_core::Limits,
-    pub h2: straumr_http_core::h2::conn::Config,
+    pub h2: straumr_http_core::h2::conn::ClientConfig,
     pub h1_read_ahead: crate::ReadAheadBytes,
     pub ping_timeout: straumr_time::Timeout<NonZeroDuration>,
     pub ping_interval: straumr_time::Timeout<NonZeroDuration>,
@@ -108,60 +108,73 @@ pub(crate) struct SessionConfig {
     pub continue_timeout: straumr_time::Timeout,
     pub idle_pool: Option<straumr_time::Timeout>,
 }
-enum FinalByte {
-    Producing,
-    HeadOnly(usize),
-    Queued(usize),
-    Written,
+/// The HTTP/1 driver owns a single, withdrawable request. Multiplexed
+/// writes, including those for retired streams, belong to the H2 engine.
+enum Transmission {
+    Serial {
+        head: usize,
+        tail: usize,
+        started: bool,
+        last: bool,
+    },
+    Multiplexed(straumr_http_core::h2::conn::RequestOutput),
 }
-impl FinalByte {
-    fn pending(&self) -> Option<usize> {
-        match self {
-            Self::HeadOnly(n) | Self::Queued(n) => Some(*n),
-            _ => None,
+struct WriteSpan {
+    wire: Transmission,
+    progress: Option<Arc<Progress>>,
+    body: bool,
+}
+impl WriteSpan {
+    fn started(&self) -> bool {
+        match &self.wire {
+            Transmission::Serial { started, .. } => *started,
+            Transmission::Multiplexed(receipt) => receipt.started(),
         }
     }
-}
-
-/// How much of one request the transport took, and the record that hears of it.
-///
-/// Byte positions relative to the shared output queue. Bytes preceding
-/// this request (including HTTP/2 control frames) never count for it.
-struct WriteSpan {
-    ahead: usize,
-    head_end: usize,
-    end: FinalByte,
-    started: bool,
-    progress: Arc<Progress>,
-}
-
-impl WriteSpan {
-    /// Snapshot for the forward exchange at a transport boundary.
     fn head(&self, uncertain: bool) -> Dispatch {
-        if self.head_end == 0 {
+        if matches!(self.wire, Transmission::Serial { head: 0, .. }) {
             Dispatch::Sent
-        } else if self.started || uncertain {
+        } else if self.started() || uncertain {
             Dispatch::MaybeSent
         } else {
             Dispatch::NotSent
         }
     }
-
-    fn advance(&mut self, n: usize) {
-        self.started |= n > self.ahead;
-        self.head_end = self.head_end.saturating_sub(n);
-        self.ahead = self.ahead.saturating_sub(n);
-        if let FinalByte::HeadOnly(end) | FinalByte::Queued(end) = &mut self.end {
-            *end = end.saturating_sub(n);
-            if *end == 0 {
-                self.end = FinalByte::Written;
-                self.progress.complete();
-            }
+    fn pending(&self) -> bool {
+        match &self.wire {
+            Transmission::Serial { tail, .. } => *tail > 0,
+            Transmission::Multiplexed(receipt) => receipt.pending(),
         }
     }
-    /// Whether the next bytes to go out can tell more of the request.
-    fn open(&self) -> bool {
-        !self.started || self.end.pending().is_some()
+    fn unsettled(&self) -> bool {
+        match &self.wire {
+            Transmission::Serial {
+                started,
+                last,
+                tail,
+                ..
+            } => !started || *last && *tail > 0,
+            Transmission::Multiplexed(receipt) => receipt.unsettled(),
+        }
+    }
+    fn advance(&mut self, n: usize) {
+        let complete = match &mut self.wire {
+            Transmission::Serial {
+                started,
+                head,
+                tail,
+                last,
+            } => {
+                *started |= n != 0;
+                *head = head.saturating_sub(n);
+                *tail = tail.saturating_sub(n);
+                *last && *tail == 0
+            }
+            Transmission::Multiplexed(receipt) => receipt.complete(),
+        };
+        if complete && let Some(progress) = self.progress.take() {
+            progress.complete();
+        }
     }
 }
 
@@ -191,9 +204,6 @@ struct Exchange<Upload> {
     span: WriteSpan,
     job: Job,
     upload: Option<(Upload, crate::body::Producer)>,
-    // Distance through the shared queue to the last pending byte of an
-    // upload, including its head while the reader or window holds up DATA.
-    tail: usize,
     final_status: Option<straumr_http_core::StatusClass>,
     chunk: Vec<u8>,
     pos: usize,
@@ -214,18 +224,12 @@ impl<Upload: Copy> Exchange<Upload> {
         upload: Option<Upload>,
         now: Reading,
         cfg: &SessionConfig,
-        head: std::ops::Range<usize>,
+        wire: Transmission,
     ) -> Self {
         let span = WriteSpan {
-            ahead: head.start,
-            head_end: head.end,
-            end: if upload.is_none() {
-                FinalByte::HeadOnly(head.end)
-            } else {
-                FinalByte::Producing
-            },
-            started: false,
-            progress: Arc::clone(&job.pipe().progress),
+            wire,
+            progress: Some(Arc::clone(&job.pipe().progress)),
+            body: upload.is_some(),
         };
         // With no upload the body is already complete, even while the head
         // waits to be written. Otherwise only the write that reaches the
@@ -243,7 +247,6 @@ impl<Upload: Copy> Exchange<Upload> {
         Self {
             job,
             span,
-            tail: if upload.is_some() { head.end } else { 0 },
             final_status: None,
             upload,
             chunk: Vec::new(),
@@ -265,7 +268,7 @@ impl<Upload: Copy> Exchange<Upload> {
     /// Some of the upload has not gone out: it is not all read, or its last
     /// bytes still wait in the output queue.
     fn uploading(&self) -> bool {
-        self.upload.is_some() || self.tail > 0
+        self.upload.is_some() || self.span.body && self.span.pending()
     }
 
     // A blocked window is Pending, and so is a request that is about to fail:
@@ -282,7 +285,7 @@ impl<Upload: Copy> Exchange<Upload> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
         };
-        if self.wait_until.is_some() || wire.output().len() >= OUTPUT_HIGH_WATER {
+        if self.wait_until.is_some() || wire.output_full() {
             return Poll::Pending;
         }
         let end = if self.final_status.is_some() {
@@ -342,22 +345,17 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         self.expect.started();
         self.pos += n;
-        self.tail = wire.output().len();
+        if let Transmission::Serial {
+            tail, last: queued, ..
+        } = &mut self.span.wire
+        {
+            *tail = wire.output().len();
+            *queued = last && n == len;
+        }
         if last && n == len {
             self.upload = None;
-            self.span.end = FinalByte::Queued(self.tail);
         }
         Poll::Ready(Ok(n))
-    }
-
-    fn written(&mut self, n: usize, idle_end: Deadline) {
-        self.span.advance(n);
-        // Other streams may have bytes before that last one. Only this upload
-        // moves it back, so their traffic cannot hide a stall for long.
-        if self.tail > 0 {
-            self.idle_end = idle_end;
-            self.tail = self.tail.saturating_sub(n);
-        }
     }
 
     fn head(
@@ -562,6 +560,18 @@ trait Engine: Send + 'static {
         false
     }
     fn output(&self) -> &[u8];
+    fn output_full(&self) -> bool {
+        self.output().len() >= OUTPUT_HIGH_WATER
+    }
+    fn transmission(&self, _: Self::Key, body: bool) -> Transmission {
+        let head = self.output().len();
+        Transmission::Serial {
+            head,
+            tail: head,
+            started: false,
+            last: !body,
+        }
+    }
     fn consume(&mut self, n: usize, now: Reading);
     /// The connection ends over `error`, which this side has found. Whether there
     /// is something in the output to tell the peer. All else that has not begun to
@@ -720,7 +730,7 @@ impl<E: Engine> Session<E> {
     /// Take one request from the queue, if it is `ready`. Returns whether anything was done.
     fn begin_next(&mut self, now: Reading, ready: Ready) -> bool {
         // A request that waits here can still be sent elsewhere.
-        let full = self.wire.output().len() >= OUTPUT_HIGH_WATER;
+        let full = self.wire.output_full();
         // A request with the wire to itself has times that cover this.
         if full && self.backlog.is_none() && self.wire.serial().is_none() {
             self.backlog = Some(Backlog {
@@ -745,7 +755,6 @@ impl<E: Engine> Session<E> {
         true
     }
     fn admit(&mut self, job: Job, now: Reading) {
-        let ahead = self.wire.output().len();
         let begun = self.wire.begin_prepared(job.number, &job.req.head);
         // Also after a success, which can be the last one.
         if !self.wire.can_begin() {
@@ -767,7 +776,7 @@ impl<E: Engine> Session<E> {
             wire.committed(job.pipe().progress.reused());
         }
         job.pipe().progress.begun(E::stream(key), ordinal);
-        let head = ahead..self.wire.output().len();
+        let head = self.wire.transmission(key, upload.is_some());
         self.active
             .insert(key, Exchange::new(job, upload, now, &self.cfg, head));
     }
@@ -816,7 +825,7 @@ impl<E: Engine> Session<E> {
             // was reset here: that only appends to it.
             if self.wire.output().is_empty() || self.recovery.loss().is_some() {
                 self.unsent(&x.span);
-            } else if x.span.open() {
+            } else if x.span.unsettled() {
                 self.departed.push(x.span);
             }
             // This wakes callers, which can run any code, so the span is in its place.
@@ -826,8 +835,11 @@ impl<E: Engine> Session<E> {
     }
     /// No more of this request goes out.
     fn unsent(&self, span: &WriteSpan) {
-        if !span.started && !self.offered {
-            span.progress.finish(Dispatch::NotSent);
+        if !span.started()
+            && !self.offered
+            && let Some(progress) = &span.progress
+        {
+            progress.finish(Dispatch::NotSent);
         }
     }
     /// The output queue is not written any more, or only what has begun to go out.
@@ -898,7 +910,8 @@ impl<E: Engine> Session<E> {
                     headers,
                     end,
                 } => {
-                    let waits = self.wire.serial().is_some() && x.span.head_end != 0;
+                    let waits =
+                        self.wire.serial().is_some() && x.span.head(false) != Dispatch::Sent;
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
                     x.heard(now, self.cfg.idle_timeout, self.recovery.loss().is_some());
                     head.handshake = self.security.origin_handshake();
@@ -1195,15 +1208,25 @@ impl<E: Engine> Session<E> {
     fn written(&mut self, n: usize, now: Reading) {
         let idle_end = Deadline::after(now, self.cfg.idle_timeout);
         for x in self.active.values_mut() {
-            x.written(n, idle_end);
+            if x.span.body && x.span.pending() {
+                x.idle_end = idle_end;
+            }
+            if matches!(x.span.wire, Transmission::Serial { .. }) {
+                x.span.advance(n);
+            }
+        }
+        self.tell_head(false);
+        self.wire.consume(n, now);
+        for x in self.active.values_mut() {
+            if matches!(x.span.wire, Transmission::Multiplexed(_)) {
+                x.span.advance(n);
+            }
         }
         self.departed.retain_mut(|span| {
             span.advance(n);
-            span.open()
+            span.unsettled()
         });
-        self.tell_head(false);
-        self.wire.consume(n, now);
-        if self.wire.output().len() < OUTPUT_HIGH_WATER {
+        if !self.wire.output_full() {
             self.backlog = None;
         } else if let Some(backlog) = &mut self.backlog {
             backlog.byte = idle_end;
@@ -1224,7 +1247,7 @@ impl<E: Engine> Session<E> {
             return Ok(());
         };
         wire.before_write().map_err(|e| {
-            let started = self.active.get(&key).is_some_and(|x| x.span.started);
+            let started = self.active.get(&key).is_some_and(|x| x.span.started());
             if started {
                 Error::interrupted_write(e)
             } else {

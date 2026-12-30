@@ -39,7 +39,7 @@ use super::{
 #[cfg(test)]
 use crate::BodyFraming;
 use crate::time::{Budget, Halt, Transfer};
-use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
+use crate::tuning::web::{KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
     BodyError, Cancelled, Http2Error, HttpRule, InvalidLimit, Phase,
     exchange::{BLOCK, HeadFailure},
@@ -68,9 +68,9 @@ use straumr_http_core::{
     h2::{
         ErrorCode,
         conn::{
-            BlockId, Event, OutputEnd, OversizedHead, PriorityParams, Probe, Receiving, ReplyTo,
-            RequestForm, ResetCause, ResponseHead, ResponsePlan, SendError, SendProgress,
-            ServerConn, Urgency,
+            BlockId, Event, OversizedHead, PriorityParams, Probe, Receiving, ReplyTo, RequestForm,
+            ResetCause, ResponseHead, ResponsePlan, SendError, SendProgress, SendState, ServerConn,
+            Urgency,
         },
         frame::StreamId,
     },
@@ -106,7 +106,6 @@ use straumr_time::Timeout;
 #[derive(Clone, Copy, Debug)]
 pub struct Http2 {
     engine: crate::h2::conn::Config,
-    adaptive_window: bool,
     /// Also speak HTTP/2 with a client that begins with that, without having
     /// asked. This is for connections whose encryption the server knows nothing
     /// of: cleartext, or a stream from the hook of a `tcp_with`.
@@ -119,12 +118,13 @@ pub struct Http2 {
 }
 
 /// What the engine starts from: the server releases upload bytes itself, does not
-/// offer extended CONNECT and reserves room for a frame whenever it takes more output.
+/// offer extended CONNECT and bounds queued output.
 const ENGINE: crate::h2::conn::Config = {
     let config = crate::h2::conn::Config::new()
         .auto_release(false)
-        .connect_protocol(false);
-    match config.try_max_output(ENGINE_OUTPUT) {
+        .connect_protocol(false)
+        .window_growth(crate::h2::conn::WindowGrowth::FIXED);
+    match config.try_max_output(OUTPUT) {
         Ok(config) => config,
         Err(_) => panic!("a usable output limit"),
     }
@@ -134,7 +134,6 @@ impl Default for Http2 {
     fn default() -> Self {
         Self {
             engine: ENGINE,
-            adaptive_window: false,
             prior_knowledge: false,
         }
     }
@@ -150,7 +149,7 @@ impl Http2 {
 
     /// The engine settings used with the given [request limits](crate::ExchangeConfig::limits).
     /// The server releases upload bytes itself, does not offer extended
-    /// CONNECT and reserves room for a frame whenever it takes more output.
+    /// CONNECT and bounds queued output.
     /// The engine computes dependent defaults after all settings are applied.
     pub const fn limits(&self, message_limits: crate::Limits) -> crate::h2::conn::Config {
         self.engine.message_limits(message_limits)
@@ -163,7 +162,12 @@ impl Http2 {
     /// for the memory that an upload can take up.
     #[must_use]
     pub const fn adaptive_window(mut self, on: bool) -> Self {
-        self.adaptive_window = on;
+        use crate::h2::conn::WindowGrowth;
+        self.engine = self.engine.window_growth(if on {
+            WindowGrowth::DEFAULT
+        } else {
+            WindowGrowth::FIXED
+        });
         self
     }
 
@@ -429,8 +433,6 @@ pub(super) fn serve<L: Link>(
 /// Whether the connection takes one more request.
 enum Room {
     Yes,
-    /// Work goes on for too many others, which has been told.
-    Full,
     /// The server stops, or the connection has lost its place.
     Gone,
 }
@@ -494,7 +496,6 @@ struct Stream<'a> {
     open: bool,
     /// All of the request is there.
     complete: bool,
-    received: u64,
     /// It wants to be told to send its body.
     expects: bool,
     continue_due: bool,
@@ -661,9 +662,6 @@ struct Conn<'a> {
     #[cfg(feature = "tokio")]
     shared: Option<Shared>,
     cfg: Arc<Config>,
-    max_streams: usize,
-    /// The engine is told the time, by which its windows grow.
-    adaptive_window: bool,
     info: &'a ContextInfo,
     whose: Whose,
     threads: &'a Threads,
@@ -672,16 +670,8 @@ struct Conn<'a> {
     /// Boxed, since a map keeps room for some eleven of what is in it, also when it is empty.
     streams: BTreeMap<StreamId, Box<Stream<'a>>>,
     /// The synchronous work of those that were cut and are gone from there.
-    left: Vec<Arc<AtomicUsize>>,
+    left: Vec<(StreamId, Arc<AtomicUsize>)>,
     input: Input,
-    /// The client must read through this position before the socket closes.
-    /// It covers replies and a final GOAWAY sent without warning.
-    owed: OutputEnd,
-    flushed: bool,
-    /// A write accepted reply bytes that the transport may still hold.
-    buffered_reply: bool,
-    /// Reply policies survive removal of a stream until its bytes leave the wire.
-    output_limits: std::collections::VecDeque<(OutputEnd, Timeout)>,
     tcp_limit: Timeout,
     /// Counts socket writes independently of flow control.
     stall: Pace,
@@ -749,11 +739,6 @@ impl<'a> Conn<'a> {
             since,
         } = start;
         let limits = http2.limits(cfg.exchange.limits);
-        let limits = if http2.adaptive_window {
-            limits
-        } else {
-            limits.window_growth(straumr_http_core::h2::conn::WindowGrowth::FIXED)
-        };
         let [stall, starved] = [(); 2].map(|()| Pace::new(cfg.transport.write_timeout));
         Self {
             app,
@@ -761,8 +746,6 @@ impl<'a> Conn<'a> {
             shared: None,
             cfg: Arc::new(cfg),
             timed_sources,
-            max_streams: limits.get_max_concurrent_streams() as usize,
-            adaptive_window: http2.adaptive_window,
             info,
             whose,
             threads,
@@ -771,10 +754,6 @@ impl<'a> Conn<'a> {
             streams: BTreeMap::new(),
             left: Vec::new(),
             input: input.into(),
-            owed: OutputEnd::default(),
-            flushed: true,
-            buffered_reply: false,
-            output_limits: Default::default(),
             tcp_limit: stall.timeout(),
             stall,
             starved,
@@ -884,7 +863,7 @@ impl<'a> Conn<'a> {
             Err(error) => return Turn::Over(self.cut_off(link, Failed::from(error))),
         }
         // Whoever wants the place does not wait for room.
-        let out = self.evicted || (self.engine.output().is_empty() && self.flushed);
+        let out = self.evicted || (self.engine.output().is_empty() && !self.engine.flush_pending());
         if ended && out {
             let excused = self.excused(link);
             let result = self.last.take().unwrap_or(Ok(()));
@@ -909,7 +888,7 @@ impl<'a> Conn<'a> {
                 // The next request may be a long time away, and a client that asks for nothing
                 // can still say something, a PING for one. Work that goes on for a cancelled
                 // request needs none of this.
-                if self.engine.open_streams() == 0 && !self.reply_pending() {
+                if self.engine.open_streams() == 0 && !self.engine.reply_pending() {
                     self.engine.shrink_idle_above(self.cfg.idle_buffer_bytes);
                 }
                 Turn::Wait(end)
@@ -996,31 +975,36 @@ impl<'a> Conn<'a> {
         if let Some(stream) = self.streams.remove(&number)
             && stream.cut
         {
-            self.left.push(Arc::clone(&stream.busy));
+            self.left.push((number, Arc::clone(&stream.busy)));
         }
     }
-    /// How many requests there is work for. What was cut counts while synchronous
-    /// code is at it, and is forgotten once nobody can call any for it.
-    fn places(&mut self) -> usize {
-        self.left.retain(|busy| Arc::strong_count(busy) > 1);
-        let left = self.left.iter();
-        self.streams.len() + left.filter(|busy| busy.load(Ordering::Acquire) > 0).count()
+    /// Report only work that outlived its wire stream. The engine knows
+    /// which of these still hold a slot for their last write.
+    fn reserve_work(&mut self) {
+        self.left.retain(|(_, busy)| Arc::strong_count(busy) > 1);
+        let gone = self
+            .left
+            .iter()
+            .filter(|(_, busy)| busy.load(Ordering::Acquire) > 0)
+            .map(|(id, _)| *id);
+        let retained = self
+            .streams
+            .iter()
+            .filter(|(_, s)| !s.open)
+            .map(|(&id, _)| id);
+        self.engine.reserve_work(gone.chain(retained));
     }
 
     /// Hand the engine what was read, and deal with what it makes of that.
     fn digest<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Result<(), Failed> {
         let mut input = std::mem::take(&mut self.input);
-        let now = self.adaptive_window.then(|| self.now());
+        let now = self.now();
+        self.reserve_work();
         loop {
             // Also with nothing: the engine may have something left to tell.
             let taken = self.engine.feed(input.rest());
             input.take(taken);
-            while let Some(event) = match now {
-                Some(now) => self.engine.poll_at(now),
-                None => self.engine.poll(),
-            }
-            .map_err(Http2Error::Connection)?
-            {
+            while let Some(event) = self.engine.poll_at(now).map_err(Http2Error::Connection)? {
                 match event {
                     Event::Request {
                         reply_to,
@@ -1038,6 +1022,17 @@ impl<'a> Conn<'a> {
                         });
                         self.request(on, reply_to, head, priority, end_stream);
                     }
+                    Event::BodyTooLarge {
+                        stream,
+                        limit,
+                        end_stream,
+                    } => {
+                        if let Some(known) = self.streams.get_mut(&stream) {
+                            known.complete |= end_stream;
+                            let _told = known.mail.state.fail(limit.exceeded().into());
+                            known.mail.stir();
+                        }
+                    }
                     Event::Data {
                         stream,
                         data,
@@ -1045,7 +1040,7 @@ impl<'a> Conn<'a> {
                     } => {
                         let n = data.len();
                         let wanted = match self.streams.get_mut(&stream) {
-                            Some(known) => known.take(data, end_stream, &self.cfg),
+                            Some(known) => known.take(data, end_stream),
                             None => false,
                         };
                         if !wanted {
@@ -1054,10 +1049,19 @@ impl<'a> Conn<'a> {
                     }
                     Event::Trailers { stream, .. } => {
                         if let Some(known) = self.streams.get_mut(&stream) {
-                            known.take(&[], true, &self.cfg);
+                            known.take(&[], true);
                         }
                     }
-                    Event::Reset { stream, outcome } => self.reset_by_peer(stream, outcome.cause()),
+                    Event::Reset { stream, outcome } => {
+                        self.reset_by_peer(stream, outcome.cause());
+                        self.reserve_work();
+                    }
+                    Event::Rejected {
+                        stream,
+                        reason: crate::h2::conn::Rejection::TooManyStreams,
+                    } => {
+                        self.whose.on_stream(stream).turned_away(Refusal::Streams);
+                    }
                     Event::Rejected { stream, reason, .. } => {
                         let refused = Http2Error::Request(reason);
                         self.whose
@@ -1075,7 +1079,6 @@ impl<'a> Conn<'a> {
                         // can be more on their way, and a socket that is closed under
                         // them can take the GOAWAY with it.
                         self.draining = true;
-                        self.owed = self.engine.output_end();
                         let spent = Http2Error::ResetsSpent;
                         self.whose.failure(Phase::Head, spent.into());
                     }
@@ -1113,9 +1116,6 @@ impl<'a> Conn<'a> {
         self.hear_stop(link, cx);
         let room = if self.draining {
             Room::Gone
-        } else if self.places() >= self.max_streams {
-            self.whose.on_stream(stream).turned_away(Refusal::Streams);
-            Room::Full
         } else if self.busy(link, phase) {
             self.farewell = None;
             link.disposition(Disposition::Active);
@@ -1156,15 +1156,15 @@ impl<'a> Conn<'a> {
         let stream = reply_to.stream();
         // Both a declared excess and a rejected field section are known at
         // the head. Only lack of stream capacity replaces that report.
-        let limit = self.cfg.exchange.limits.max_body();
-        let decision = match head {
-            Ok((head, _)) if head.view().content_length().is_some_and(|n| n > limit.0) => {
-                let error = limit.exceeded();
-                Err((error, HeadFailure::Parse(error).failed()))
-            }
-            Ok(request) => Ok(request),
-            Err(head) => Err((head.error(), Http2Error::Request(head.reason()).into())),
-        };
+        let decision = head.map_err(|head| {
+            let error = head.error();
+            let failure = if head.over().limit() == crate::LimitKind::Body {
+                HeadFailure::Parse(error).failed()
+            } else {
+                Http2Error::Request(head.reason()).into()
+            };
+            (error, failure)
+        });
         let phase = if decision.is_err() {
             Phase::Response
         } else {
@@ -1172,7 +1172,7 @@ impl<'a> Conn<'a> {
         };
         let room = self.admit(on, stream, phase);
         let known = match (room, decision) {
-            (Room::Full, _) | (Room::Gone, Ok(_)) => return,
+            (Room::Gone, Ok(_)) => return,
             (room, Err((error, reason))) => {
                 self.whose.on_stream(stream).failure(Phase::Head, reason);
                 let Room::Yes = room else { return };
@@ -1255,7 +1255,6 @@ impl<'a> Conn<'a> {
             busy,
             open: true,
             complete,
-            received: 0,
             expects: false,
             continue_due: false,
             urgency: priority.urgency,
@@ -1416,8 +1415,7 @@ impl<'a> Conn<'a> {
     /// All of them are looked at once. Until this returns, only sending something of a stream
     /// can give it more to send: nothing is read meanwhile, and windows only shrink.
     fn fill(&mut self) -> bool {
-        let full = |engine: &ServerConn| engine.output().len() >= OUTPUT as usize;
-        if full(&self.engine) {
+        if self.engine.output_full() {
             return false;
         }
         // For each urgency those above the last one that was served, and then the others.
@@ -1437,7 +1435,7 @@ impl<'a> Conn<'a> {
         let mut any = false;
         for (urgency, [above, others]) in queues.into_iter().enumerate() {
             let mut queue = self.join(above, others);
-            while !full(&self.engine)
+            while !self.engine.output_full()
                 && let Some(Queue {
                     first: number,
                     last,
@@ -1451,7 +1449,6 @@ impl<'a> Conn<'a> {
                 }
                 self.turns[urgency] = Some(number);
                 self.send(number);
-                self.owed = self.engine.output_end();
                 any = true;
                 if let Some(stream) = self.streams.get_mut(&number)
                     && stream.is_ready(&self.engine)
@@ -1482,19 +1479,11 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };
-        let window = self.engine.connection_send_window();
+        self.engine
+            .set_reply_timeout(number, stream.stall.timeout());
+        let before = stream.at;
         let sent = stream.send(&mut self.engine);
-        self.starved
-            .moved(window - self.engine.connection_send_window());
-        let limit = stream.stall.timeout();
-        let end = self.engine.output_end();
-        if let Some((last, prior)) = self.output_limits.back_mut()
-            && *prior == limit
-        {
-            *last = end;
-        } else {
-            self.output_limits.push_back((end, limit));
-        }
+        self.starved.moved(stream.at - before);
         match sent {
             Ok(false) => {
                 stream.refill();
@@ -1553,9 +1542,8 @@ impl<'a> Conn<'a> {
 
     /// The longest time that a reply on its way allows, if there is one.
     fn longest_limit(&self) -> Option<Timeout> {
-        self.output_limits
-            .iter()
-            .map(|&(_, limit)| limit)
+        self.engine
+            .reply_timeouts()
             .chain(
                 self.streams
                     .values()
@@ -1583,18 +1571,8 @@ impl<'a> Conn<'a> {
             match link.poll_write(cx, self.engine.output()) {
                 Poll::Ready(Ok(Step::Done(0))) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(Step::Done(n))) => {
-                    self.buffered_reply |= self.engine.consumed() < self.owed;
                     self.engine.consume_output(n);
                     self.stall.moved(n);
-                    while self.output_limits.len() > 1
-                        && self
-                            .output_limits
-                            .front()
-                            .is_some_and(|&(end, _)| end <= self.engine.consumed())
-                    {
-                        self.output_limits.pop_front();
-                    }
-                    self.flushed = false;
                     any = true;
                 }
                 // Nobody else wakes us for another try.
@@ -1605,15 +1583,13 @@ impl<'a> Conn<'a> {
                 Poll::Pending => return Ok(any),
             }
         }
-        if !self.flushed
+        if self.engine.flush_pending()
             && self.engine.output().is_empty()
             && let Poll::Ready(done) = link.poll_flush(cx)
         {
             match done {
                 Ok(Step::Done(())) => {
-                    self.flushed = true;
-                    self.buffered_reply = false;
-                    self.output_limits.clear();
+                    self.engine.flushed();
                 }
                 Ok(Step::Interrupted) => {}
                 Err(error) => return Err(error),
@@ -1628,10 +1604,10 @@ impl<'a> Conn<'a> {
     /// client. The connection may have been busy with the work of another request all along.
     fn settle<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Turn<Over> {
         let now = self.now();
-        let silent = self.engine.output().is_empty() && self.flushed;
-        let room = self.engine.connection_send_window() > 0;
+        let silent = self.engine.output().is_empty() && !self.engine.flush_pending();
+        let mut starved = false;
         let mut waiting: Option<Timeout> = None;
-        let mut wire = self.output_limits.iter().map(|&(_, limit)| limit).min();
+        let mut wire = self.engine.reply_timeouts().min();
         let mut end = Deadline::Never;
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
@@ -1643,20 +1619,25 @@ impl<'a> Conn<'a> {
                 continue;
             }
             let pending = stream.pending() > 0 && stream.head.is_none();
-            let shut = pending && self.engine.stream_send_window(stream.reply_to.stream()) == 0;
+            let capacity = self.engine.send_state(number);
+            let shut = pending && capacity == SendState::StreamBlocked;
+            let shared = pending && capacity == SendState::ConnectionBlocked;
+            starved |= shared;
             let limit = stream.stall.timeout();
             // A full engine can leave a ready reply behind a paused one
             // before even its headers enter the output queue.
-            if !silent && stream.is_ready(&self.engine) {
+            if !silent
+                && (stream.is_ready(&self.engine) || pending && capacity == SendState::OutputFull)
+            {
                 wire = Some(wire.map_or(limit, |prior| prior.min(limit)));
             }
             if pending {
                 waiting = Some(waiting.map_or(limit, |prior| prior.min(limit)));
             }
-            stream.stall.watch(shut && room, now);
+            stream.stall.watch(shut, now);
             let until = stream.stall.end();
             // Without its input there will never be room.
-            if until.passed(now).unwrap_or(true) || (self.eof && pending && (shut || !room)) {
+            if until.passed(now).unwrap_or(true) || (self.eof && (shut || shared)) {
                 late.push(number);
             }
             end = end.earlier(until).unwrap_or(Deadline::At(now));
@@ -1678,7 +1659,7 @@ impl<'a> Conn<'a> {
         if let Some(limit) = waiting {
             self.starved.set_timeout(limit);
         }
-        self.starved.watch(waiting.is_some() && !room, now);
+        self.starved.watch(starved, now);
         // A brief opening, a source pause or a drained socket does not
         // complete a block. Discard partial counts between exchanges.
         if silent && !self.streams.values().any(|s| s.open) {
@@ -1707,7 +1688,7 @@ impl<'a> Conn<'a> {
         }
 
         let open = self.streams.values().any(|stream| stream.open);
-        if self.idle.is_none() && (open || self.reply_pending()) {
+        if self.idle.is_none() && (open || self.engine.reply_pending()) {
             // Whoever cuts it off from outside goes by this.
             link.wire().phase(self.phase());
         }
@@ -1730,7 +1711,7 @@ impl<'a> Conn<'a> {
                 return Turn::Again;
             }
             // The time runs although the goodbye itself finds no room.
-            if !self.reply_pending() || self.evicted {
+            if !self.engine.reply_pending() || self.evicted {
                 let until = self.farewell(now);
                 if until.passed(now).unwrap_or(true) {
                     self.engine.close(ErrorCode::NO_ERROR);
@@ -1744,22 +1725,19 @@ impl<'a> Conn<'a> {
         link.disposition(Disposition::observed(excused));
         Turn::Wait(end)
     }
-    fn reply_pending(&self) -> bool {
-        self.engine.consumed() < self.owed || self.buffered_reply
-    }
     /// A request has work under way, or the system has not taken all replies.
     fn busy_now(&self) -> bool {
         !self.streams.is_empty()
             || self.engine.open_streams() > 0
             // What a client has asked for and does not take is not its idleness.
-            || self.reply_pending()
+            || self.engine.reply_pending()
     }
     /// Whether the client has read all that it has to, once there will be no more.
     /// Until it has, the socket must stay open: the client goes on sending, if only
     /// windows, and a system that gets anything for a closed socket answers with a
     /// reset and throws away what the client has not taken yet.
     fn confirmed(&self) -> bool {
-        self.owed <= self.engine.acknowledged()
+        self.engine.replies_confirmed()
     }
     /// How long to wait for that. One that has just been given a reply has the time
     /// that it has for any block of one.
@@ -1960,7 +1938,7 @@ impl<'a> Conn<'a> {
     }
     /// What the connection is at: a handler, if there is still one.
     fn phase(&self) -> Phase {
-        let mut phase = if self.reply_pending() {
+        let mut phase = if self.engine.reply_pending() {
             Phase::Response
         } else {
             Phase::Head
@@ -2058,7 +2036,7 @@ impl<'a> Conn<'a> {
         (self.last.is_some() || self.eof)
             && !open
             && self.engine.open_streams() == 0
-            && !self.reply_pending()
+            && !self.engine.reply_pending()
     }
     /// Nobody waits for anything, and the client has said that it leaves, or was
     /// told to. That it does is no failure then. Nor is there another one once
@@ -2102,23 +2080,19 @@ impl Stream<'_> {
             && if self.head.is_some() || self.continue_due {
                 true
             } else if self.pending() > 0 {
-                engine.connection_send_window() > 0
-                    && engine.stream_send_window(self.reply_to.stream()) > 0
+                // An invalid offer must reach send_data for its error.
+                matches!(
+                    engine.send_state(self.reply_to.stream()),
+                    SendState::Ready(_) | SendState::NoContent
+                )
             } else {
                 self.end.is_some()
             }
     }
     /// Bytes of the body, and whether that is all of it. False if the bytes are
     /// not wanted.
-    fn take(&mut self, data: &[u8], last: bool, cfg: &Config) -> bool {
+    fn take(&mut self, data: &[u8], last: bool) -> bool {
         self.complete |= last;
-        self.received += data.len() as u64;
-        let limit = cfg.exchange.limits.max_body();
-        if self.received > limit.0 {
-            let _told = self.mail.state.fail(limit.exceeded().into());
-            self.mail.stir();
-            return false;
-        }
         // It has begun by itself.
         self.expects = false;
         self.continue_due = false;

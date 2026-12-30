@@ -43,7 +43,7 @@ fn a_431_also_needs_confirmation() {
     }
     assert_eq!(reply, Some(431));
     assert!(!conn.confirmed());
-    assert_eq!(conn.owed, conn.engine.output_end());
+    assert_eq!(conn.engine.reply_end(), conn.engine.output_end());
 }
 
 fn low_list_limit() -> ServerConn {
@@ -171,8 +171,16 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
         // Synchronous work that goes on for a request that is gone.
         let busy = Arc::new(AtomicUsize::new(1));
         if full {
-            conn.max_streams = 1;
-            conn.left.push(Arc::clone(&busy));
+            let mut limits = Http2::default()
+                .try_max_concurrent_streams(1)
+                .unwrap()
+                .limits(conn.cfg.exchange.limits);
+            if !declared {
+                limits = limits.try_max_header_list_size(64).unwrap();
+            }
+            conn.engine = ServerConn::new(limits);
+            conn.left
+                .push((StreamId::new(3).unwrap(), Arc::clone(&busy)));
             digest(&mut conn, &mut crate::web::drive::memory_link());
         } else {
             digest(&mut conn, &mut Script::default());
@@ -533,7 +541,8 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
     stream.head = Some(ResponseHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
     stream.end = Some(End::Whole(Some(trailers)));
     assert!(conn.fill());
-    assert!(conn.engine.output().len() >= ENGINE_OUTPUT as usize);
+    assert!(conn.engine.output_full());
+    assert!(conn.engine.output().len() >= 128 * 1024);
     let stream = conn.streams.get(&id).unwrap();
     assert!(stream.head.is_none() && matches!(stream.end, Some(End::Whole(Some(_)))));
     conn.engine.consume_output(usize::MAX);

@@ -563,11 +563,9 @@ mod tests {
             begin(&mut wire, &request, &host).unwrap();
             let now = Reading::system();
             let mut span = WriteSpan {
-                ahead: 0,
-                head_end: wire.output().len(),
-                end: FinalByte::Producing,
-                started: false,
-                progress: Arc::new(Progress::new(connection())),
+                wire: wire.transmission((), true),
+                body: true,
+                progress: Some(Arc::new(Progress::new(connection()))),
             };
             for step in steps {
                 match step {

@@ -1292,78 +1292,6 @@ does.
 **Trailers without `TE`.** `end_body_with_trailers` writes them whether or not the request said `TE: trailers`, and the
 engine does not expose the question. Allowed, but a driver cannot see that it is making the choice.
 
-## STR-140 - `conn/mod.rs` is eight files
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-It holds, in this order: the module list with two types between its parts (`Identity`, `ClientId`),
-`Config` with some 25 setters and getters, four large configuration tests, the release rule and its test,
-probes, budgets, `Receiving`, the send API's types and errors, stream state, late streams, receive credit,
-half-stream state, the sealed role trait, `Connection`, the frame handler, flow control and sending.
-`conn/server.rs`, `client.rs` and `buffers.rs` begin with `use super::*` and reach into its private fields.
-
-Seams that the state already follows:
-
-| Module | Owns | From today |
-|---|---|---|
-| `config.rs` | `Config`, budgets, growth | `Config` and its tests |
-| `flow.rs` | `SendWindow`, `ReceiveWindow`, parked credit, growth | `recv_window`, `send_window`, `unreleased`, `windows`, `ReceiveCredit`, `credit_is_due`, `bdp` |
-| `retired.rs` | What is known of streams that are over | `recent_resets`, `reset_order`, `late_cap`, `forgotten`, `closing`, `excluded_window`, `Late`, `late_*`, `remember*`, `hold_slot`, `identity` |
-| `settings.rs` | What was announced, what is in force, what the peer said | `config` in part, `settings_unacked`, `peer`, `send_preface`, the `SETTINGS` arm |
-| `output.rs` | Bytes, positions, boundaries, unread answers, probes | `OutputQueue`, `Probes`, `write_frame`, `answer`, `count_answer` |
-| `shutdown.rs` | `State`, `cut_off`, `peer_goaway`, `is_done` | the same |
-| `exchange.rs` | One stream's two halves | `Stream`, `Half`, `answer`, `end_*` |
-| `receive.rs`, `send.rs` | Frame handling and the send API | the rest |
-
-`retired.rs` is the one I would extract first. Five fields and nine functions work together to answer "what
-may still arrive for a stream that is gone, and who pays for it", and they touch nothing else but the
-ledger.
-
-## STR-141 - The role is a type parameter used as a runtime flag
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`Connection<R: Role>` branches on `R::CLIENT` or `!R::CLIENT` at more than twenty places, and the sealed
-trait has six hooks on top. The struct carries both roles' state:
-
-- Only a server uses `closing`, `excluded_window`, `pending_priority` and `last_peer_stream`.
-- Only a client uses `next_stream`, `forgotten`, and `OutputQueue`'s `required` and `units`.
-
-The docs mark these fields "Server:" and "client's". Move them to `R::ConnState`, and turn the
-branches that are policy into methods: what completes an exchange, who pays for a peer's reset, whether a
-slot is held, whether output can be withdrawn, what `last_stream` is. A role-specific call in shared
-code then fails to compile rather than doing nothing. If that leaves the shared part thin, two connection
-types over one shared `Core` would be simpler than one generic type.
-
-## STR-142 - `Half` allows states that cannot be
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-One enum serves both directions of both roles. `AwaitingHead` only makes sense for the half that carries
-the response, `PendingConnect` only for the half that carries the request. `opening_stream` first builds a
-stream whose request half is `AwaitingHead` on a server and lets the caller overwrite it. `answered()` has to
-test both halves because it does not know which one is the response. `answer()` loops over both and skips.
-
-A stream is an exchange: a request half (`Content(left)`, `Ended`) and a response phase (`Due`, `Content`,
-`Ended`), or a tunnel with two open sides once `CONNECT` was granted. Name the halves `request` and
-`response`, and let the role say which is incoming. `answered()` becomes a look at one field, and
-`remaining`, `check` and `commit` lose their cases for impossible states.
-
-## STR-143 - One `Config` for two roles
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`connect_protocol`, `request_limits` and most of what `max_concurrent_streams` says are a server's.
-`client_stream_limit` and `max_interim` are a client's. `max_concurrent_streams` means "admission" on a
-server and "size of three budgets" on a client, documented as such. Every setter's docs carry
-"Server:", "On a client" or "A client ignores it". Split into `ServerConfig` and `ClientConfig` around a
-shared `Transport` part (windows, frame size, tables, budgets, output). The three derived budgets could
-then take an explicit "expected concurrency" instead of borrowing the admission limit.
-
-The server's `Http2` re-exports eleven of these setters, each with its own `match`. If the engine's
-configuration were split by role, `Http2` could expose the server part itself and drop the wrappers, with
-the few forced values (`auto_release`, `connect_protocol`, `max_output`) applied last.
-
 ## STR-145 - Other edges and ownership around HTTP/2
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -1393,32 +1321,6 @@ the few forced values (`auto_release`, `connect_protocol`, `max_output`) applied
   (`Conn::send`), and so must every driver. An engine call that ends the exchange would put the rule in one
   place.
 
-## STR-146 - Three enums for one event
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`Step`, `Queued` and `Event` list overlapping cases, and `next_event` has some 60 lines translating the
-first into the third. `Writable` can come from `next_writable` directly or as a `Step`. The split exists
-because a step cannot borrow the input while the connection is being changed. A single queue of owned
-events, holding positions for data and a marker for "the list just decoded", with one `lend(&self)` at the
-end, needs one internal enum. It would also remove the ordering rule ("the event of the step itself comes
-before any that it queued") and the `push_front` in `pay_for_reset`.
-
-## STR-147 - `Paid` proves less than it says
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`conn/budget.rs` promises that no branch can forget to decide what a frame costs. The type does force every
-arm to produce a `Paid`. But `Paid::by(Bound)` can be called anywhere with any reason, throws the reason
-away, and `frame_step` discards the result (`let (step, _paid) = handled`). So it is a reminder, not a
-proof, and the reason is lost to tests and diagnostics. With CON-092's table the decision is one match and most
-`Paid` values disappear. If it stays, keep the `Bound` in it so that a test can assert why a frame was free.
-
-The other budgets are outside the ledger: unread answers in `OutputQueue`, block bytes and
-continuations in `Assembler`, late sections and windows in `Late`, the excluded window in `Connection`,
-pending priorities in a map's length. One place that lists every defence with its account would make the
-question "what can a peer make us do for free?" answerable by reading one file.
-
 ## STR-148 - Tests of HTTP/2
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -1430,44 +1332,34 @@ question "what can a peer make us do for free?" answerable by reading one file.
   HTTP/2's test peers use the crate's own `frame::encode`, `Encoder` and `Decoder`, so an error made
   symmetrically in both directions is invisible, except where the RFC 7541 vectors reach. Huffman has
   property tests, and the connection has none. A small model (stream states, windows, slots, credits)
-  driven by random frame sequences is the obvious missing test, and CON-092's table would be its specification.
+  driven by random frame sequences is the obvious missing test, and the table in `conn/retired.rs` would be its specification.
 - **The peer is written several times:** `Client` and `Reader` in `conn/server/tests.rs`, the `C`/`S`
   mirror enums in `conn/client/tests.rs`, `devtools/fuzz/src/server/h2.rs`,
   `devtools/bench/src/server/load/h2.rs` and `devtools/bench/src/http_client/peer.rs`. A
   `straumr-test-http2` crate beside `straumr-test-http1` is the natural owner.
 - **Files follow the role and not the subject.** Flow control, windows, late frames, probes and shutdown are
   shared code, tested mostly in `server/tests.rs` (some 2,500 lines). Forwarding from a server to a client
-  is under `client/tests/`. After STR-140, tests should sit with `flow`, `retired` and `shutdown`, for both roles
+  is under `client/tests/`. Tests should sit with `flow`, `retired` and `shutdown`, for both roles
   where the behaviour is shared.
 - **`devtools/fuzz/src/http2.rs` repeats the private `BDP_PING` payload** as a literal in a word list and a
   seed. If the constant changes, the "grown" mark is no longer reached from that seed.
-- **The configuration test in `conn/mod.rs` reads a file of the repository's `docs/`** through five `..`.
+- **The configuration test in `conn/config.rs` reads a file of the repository's `docs/`** through five `..`.
   It works in the workspace only, and belongs in `straumr-family-tests`, where other settings are already
   compared with the docs.
 
-## STR-149 - Internal API of HTTP/2 that is there and not used
+## STR-149 - HTTP/2 settings and published API without workspace consumers
 
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
+In straumr-http-core, SettingValues holds peer settings. Local settings and the time
+they take effect are split between Config, Windows and the HPACK decoder. The
+peer's advisory max_header_list_size is stored without a send-side warning.
+Check whether callers want one. Also review the uses of enable_push,
+CompleteSection::visible_size and ConnError::is_abuse outside tests.
 
-- `SettingValues` is documented as "one side's settings: what it told the other side", and is used for the
-  peer only. This side's announced values are spread over `Config`, `Windows` and the decoder. A
-  `local: { announced, acknowledged }` pair of them would state in one place which values bind when sent
-  (windows, frame size, list size) and which when acknowledged (the HPACK table).
-- The peer's `max_header_list_size` is parsed, stored and never read. A request or response larger than the
-  peer has said it takes is sent anyway. It is advisory, but a caller could be told before the round trip.
-- The peer's `enable_push` is stored and never read.
-- `CompleteSection::visible_size` has no caller.
-- `ConnError::is_abuse` has only test callers. The client matches on `budget()`, and the server reports the
-  error whole.
-- `Event::Writable` is ignored by both production drivers (CON-090, CON-091).
-- `Config::auto_release` is used only by tests and benches. The server turns it off explicitly.
-- Tunnels and forwarding (`connect_protocol`, `RequestForm::ExtendedConnect`, `Protocol`,
-  `ServerConn::protocol`, `RequestTarget::connect`, `ReceivedRequest::forward`, `RequestMarks::received`,
-  `StatusField`'s mark) have no production caller in the workspace. The server's `const ENGINE` turns
-  extended CONNECT off, and the client refuses `CONNECT` at admission. This is published API, so that alone
-  is no fault, but a client cannot send an extended `CONNECT` at all (`forward` refuses it), so half the
-  feature is missing: the peer's `SETTINGS_ENABLE_CONNECT_PROTOCOL` is checked for being withdrawn, and
-  otherwise unused.
+The engine lends the validated extended CONNECT form on the request event.
+The web server leaves the feature off. Client forwarding still refuses extended
+CONNECT and the HTTP client declines CONNECT at admission. Decide separately
+whether to add outbound support. Lack of an in-tree caller alone says little
+about the value of published APIs such as Event::Writable and auto_release.
 
 ## STR-150 - Repeated lookups of a stream, and a vector per encoded list
 

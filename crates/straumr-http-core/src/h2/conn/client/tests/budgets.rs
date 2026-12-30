@@ -42,7 +42,9 @@ fn a_request_and_its_body_pay_for_control_frames() {
     assert_eq!(
         error_of(&mut c, &ping),
         Some(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(1, 1).get_control_budget()
+            ClientConfig::new()
+                .control_budget(1, 1)
+                .get_control_budget()
         )))
     );
 
@@ -56,7 +58,9 @@ fn a_request_and_its_body_pay_for_control_frames() {
     assert_eq!(
         error_of(&mut c, &ping),
         Some(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(1, 1).get_control_budget()
+            ClientConfig::new()
+                .control_budget(1, 1)
+                .get_control_budget()
         )))
     );
 }
@@ -119,7 +123,9 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
         assert_eq!(
             headers(&mut c, &mut enc, id, &[(b"x", b"1")], false),
             [C::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(0, 0).get_control_budget()
+                ClientConfig::new()
+                    .control_budget(0, 0)
+                    .get_control_budget()
             )))]
         );
     }
@@ -297,7 +303,7 @@ fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
         c.reset(stream, ErrorCode::CANCEL);
     }
     assert_eq!(c.recent_resets.len(), 600);
-    assert_eq!(c.forgotten, Some(ClientId(sid(599))));
+    assert_eq!(c.side.forgotten, Some(ClientId(sid(599))));
     assert!(!c.recently_reset(sid(599)));
     assert!(!c.recently_reset(sid(597)));
     assert!(c.recently_reset(sid(595)));

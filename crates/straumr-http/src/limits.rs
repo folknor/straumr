@@ -164,7 +164,7 @@ impl ClientSetting {
 #[derive(Clone, Debug)]
 pub struct ClientLimits {
     h1: h1::Limits,
-    h2: h2::conn::Config,
+    h2: h2::conn::ClientConfig,
     /// Origins a client keeps connections for. A request to one more takes the place of the
     /// origin that has not been asked for the longest, unless all of them are in use: then it is
     /// refused with [`PoolLimit::Origins`](crate::PoolLimit::Origins). At least 1.
@@ -207,7 +207,7 @@ impl ClientLimits {
     pub(crate) fn http1(&self) -> h1::Limits {
         self.h1
     }
-    pub(crate) fn http2(&self) -> h2::conn::Config {
+    pub(crate) fn http2(&self) -> h2::conn::ClientConfig {
         self.h2.message_limits(self.h1)
     }
     /// Section bytes of a response head or trailers. HTTP/1 counts wire bytes.
@@ -249,7 +249,7 @@ impl ClientLimits {
     }
     /// Size of one HTTP/2 response head, counting 32 bytes for each field
     /// beside its name and value. The range is that of
-    /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::Config::try_max_header_list_size).
+    /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::ClientConfig::try_max_header_list_size).
     /// Default: 64 KiB.
     pub fn h2_response_header_list_size(
         &mut self,
@@ -264,11 +264,7 @@ impl ClientLimits {
     /// Default: 32.
     pub fn h2_streams(&mut self, value: StreamCount) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::H2Streams;
-        self.h2 = self
-            .h2
-            .try_max_concurrent_streams(value.0)
-            .map_err(invalid)?
-            .client_stream_limit(value.0);
+        self.h2 = self.h2.try_max_concurrent_streams(value.0).map_err(invalid)?;
         Ok(())
     }
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
@@ -289,7 +285,9 @@ impl Default for ClientLimits {
     fn default() -> Self {
         let mut limits = Self {
             h1: h1::Limits::new().with_max_body(h1::BodyLimit(u64::MAX)),
-            h2: h2::conn::Config::new(),
+            h2: h2::conn::ClientConfig::new()
+                .try_max_output(u32::try_from(OUTPUT_HIGH_WATER).unwrap())
+                .unwrap(),
             origins: OriginCount::new(MAX_ORIGINS).unwrap(),
             request_fields: RequestFields(MAX_REQUEST_FIELDS),
             url_bytes: UrlBytes::new(MAX_URL_BYTES).unwrap(),

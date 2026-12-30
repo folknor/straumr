@@ -18,9 +18,8 @@ fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
     assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
     // The same with nothing left but to flush.
     conn.engine.consume_output(usize::MAX);
-    conn.flushed = false;
     assert!(matches!(conn.turn(interrupted, &mut cx), Turn::Again));
-    assert!(!conn.flushed);
+    assert!(conn.engine.flush_pending());
 }
 
 #[test]
@@ -90,7 +89,7 @@ fn h2_a_client_that_said_goodbye_may_leave_at_once() {
             client.shutdown();
         }
         answer(&mut conn, &mut link, client.output());
-        assert!(!conn.reply_pending());
+        assert!(!conn.engine.reply_pending());
         let gone = Failed::wire(io::ErrorKind::ConnectionReset.into());
         let over = conn.cut_off(&mut link, gone);
         assert_eq!(over.result.is_ok(), says_so);
@@ -120,13 +119,19 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
                 client
                     .send_request(&parts(Method::GET), AfterHeaders::End)
                     .unwrap();
-                answer(&mut conn, &mut link, client.output());
+                if owed {
+                    let mut buffered = Buffered(link);
+                    answer(&mut conn, &mut buffered, client.output());
+                    link = buffered.0;
+                } else {
+                    answer(&mut conn, &mut link, client.output());
+                }
                 conn.end_of_input();
                 if finished {
                     conn.finish(Ok(()));
                 }
                 // The system has taken the reply, but has not said that it is out.
-                conn.buffered_reply = owed;
+                assert_eq!(conn.engine.reply_pending(), owed);
                 assert!(!conn.excused(&mut link));
                 let over = conn.cut_off(&mut link, Failed::wire(error()));
                 let ended = over.result.err().map(|failed| failed.phase);
@@ -151,7 +156,7 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
         .unwrap();
     answer(&mut conn, &mut link, client.output());
     conn.end_of_input();
-    assert!(!conn.reply_pending());
+    assert!(!conn.engine.reply_pending());
     let gone = Failed::wire(io::ErrorKind::ConnectionReset.into());
     let failed = conn.cut_off(&mut link, gone).result.unwrap_err();
     assert_eq!(failed.phase, Some(Phase::Handler));
@@ -331,7 +336,7 @@ fn h2_what_was_read_comes_before_a_failed_write() {
         };
         link.give(&ask[..]);
         assert!(run(&mut lost, &mut link).is_pending());
-        assert!(lost.reply_pending());
+        assert!(lost.engine.reply_pending());
         let reset = io::ErrorKind::ConnectionReset;
         link.reads.push_back(Err(reset.into()));
         link.room = Room::Broken;
@@ -351,7 +356,7 @@ fn h2_what_was_read_comes_before_a_failed_write() {
         link.room = Room::None;
         link.give(PING);
         assert!(run(&mut idle, &mut link).is_pending());
-        assert!(!idle.engine.output().is_empty() && !idle.reply_pending());
+        assert!(!idle.engine.output().is_empty() && !idle.engine.reply_pending());
         link.give([]);
         link.room = Room::Broken;
         let over = run(&mut idle, &mut link);
@@ -378,7 +383,7 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
         Some(BodyError::Peer(HttpRule::UnexpectedEof))
     ));
     answer(&mut conn, &mut link, &[]);
-    assert!(conn.owed > OutputEnd::default() && !conn.reply_pending());
+    assert!(conn.engine.reply_end() > OutputEnd::default() && !conn.engine.reply_pending());
     assert_eq!(conn.engine.open_streams(), 0);
     let gone = Failed::wire(io::ErrorKind::BrokenPipe.into());
     assert!(conn.cut_off(&mut link, gone).result.is_ok());

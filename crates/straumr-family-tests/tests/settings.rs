@@ -218,7 +218,10 @@ fn guide_sftp() {
 
 #[test]
 fn guide_http_core() {
-    use straumr_http_core::{Limits, h2::conn::Config};
+    use straumr_http_core::{
+        Limits,
+        h2::conn::{ClientConfig, ServerConfig as Config},
+    };
     let l = Limits::new();
     let c = Config::new();
     let (resets, controls) = (c.get_reset_budget(), c.get_control_budget());
@@ -322,8 +325,8 @@ fn guide_http_core() {
                         c.get_max_continuations().to_string(),
                     ),
                     (
-                        method!(Config::max_interim),
-                        c.get_max_interim().to_string(),
+                        method!(ClientConfig::max_interim),
+                        ClientConfig::new().get_max_interim().to_string(),
                     ),
                     (
                         method!(Config::reset_budget),
@@ -353,7 +356,10 @@ fn guide_http_core() {
 /// What the last column of those two tables says of the defaults that go by another setting.
 #[test]
 fn guide_http_core_dependent_defaults() {
-    use straumr_http_core::{Limits, h2::conn::Config};
+    use straumr_http_core::{
+        Limits,
+        h2::conn::{ClientConfig, ServerConfig as Config},
+    };
     let l = Limits::new();
     let bytes = |l: Limits| {
         [
@@ -398,7 +404,9 @@ fn guide_http_core_dependent_defaults() {
     }
     assert!(list(small) < list(c) && list(c) < list(large));
     assert_eq!(
-        c.message_limits(l.with_max_interim(1)).get_max_interim(),
+        ClientConfig::new()
+            .message_limits(l.with_max_interim(1))
+            .get_max_interim(),
         16
     );
     for (size, block, continuations) in [(100, 64 << 10, 36), (1 << 20, 1 << 20, 96)] {

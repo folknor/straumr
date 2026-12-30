@@ -541,15 +541,15 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     let progress = Arc::clone(&call.pipe.progress);
     let x = s.active.values_mut().next().unwrap();
     x.head_end = Deadline::Never;
-    x.span.ahead = 0;
     let idle = s.cfg.idle_timeout.expect("finite test budget");
     assert_eq!(x.patience().end, Deadline::after(w.now, idle));
     let later = Deadline::after(w.now, idle * 2);
-    x.written(12, later);
+    s.written(12, w.now + idle);
+    let x = s.active.values().next().unwrap();
     assert_eq!(x.patience().end, later, "the write is progress");
     assert!(!progress.upload_complete());
-    assert!(x.span.end.pending().is_some());
-    x.written(1, Deadline::Never);
+    assert!(x.span.pending());
+    s.written(1, w.now + idle);
     assert!(progress.upload_complete());
     assert_eq!(progress.dispatch(), Dispatch::Sent);
 }
@@ -571,8 +571,9 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let s = &mut w.work.session;
     let n = s.wire.output().len();
     let x = s.active.values_mut().next().unwrap();
-    assert!(x.stop.stopped() && x.tail > 0);
-    x.written(n, Deadline::Never);
+    assert!(x.stop.stopped() && x.span.pending());
+    s.written(n, w.now);
+    let x = s.active.values().next().unwrap();
     assert!(!x.uploading());
     assert!(!call.pipe.progress.upload_complete());
     assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);

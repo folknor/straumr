@@ -56,7 +56,7 @@ limits.
 - **`straumr-server`:** HTTP/1.1 server and optional web layer, whose servers
   speak HTTP/2 as well. The web layer supports neither server push nor extended
   `CONNECT`. The HTTP/2 server engine of `straumr-http-core`, used by itself,
-  accepts extended `CONNECT` if `h2::conn::Config::connect_protocol` is on.
+  accepts extended `CONNECT` if `h2::conn::ServerConfig::connect_protocol` is on.
 - **`straumr-ws`:** RFC 6455 WebSocket client and server. WebSocket extensions,
   including compression (`permessage-deflate`), are not implemented.
 - **`straumr-proxy`:** proxy discovery, `NO_PROXY` matching, HTTP `CONNECT`,
@@ -288,8 +288,8 @@ defaults for the others.
   that is malformed, whose head is too large, or more than may be open at once.
   Until the client has acknowledged the server's first `SETTINGS` it need not know how many
   that is, and a request over it costs a control frame (below) and no reset.
-  Each counts once, and the `414` or `431` to a head that is too large allows no
-  more resets. The client
+  Each counts once. A `413`, `414` or `431` for an oversized declared body, target
+  or head earns no more resets. The client
   counts responses that it gives up for a fault of the server, and sends further
   requests on another connection. This is a policy, and no time gives the credit
   back: a client that does nothing wrong gets there as well if it cancels many
@@ -309,8 +309,8 @@ defaults for the others.
   and frames that were on their way when it gave up a request. Each of these has
   a bound of its own, described at `Config::control_budget`.
 - **Output** that the peer does not read is bounded in two ways. Body data and
-  field sections wait while the output is full (`max_output`), at 128 KiB on the web server
-  and 256 KiB on the client. Data has to fit. A head or trailers may begin as long as there is
+  field sections wait while the output is full (`max_output`), at 64 KiB on the web server
+  and 16 KiB on the client. Data has to fit. A head or trailers may begin as long as there is
   any room, and go over the mark once. Each such section may take up to 256 KiB, decoded and
   with the overhead of its fields. Control frames can still be queued
   then, but by default the connection ends when more than 1000 answers to the

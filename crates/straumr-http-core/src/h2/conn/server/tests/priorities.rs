@@ -141,7 +141,7 @@ fn test_pending_priority_updates_are_bounded() {
         });
     }
     run_ok(&mut conn, &c.take());
-    assert_eq!(conn.pending_priority.len(), 2);
+    assert_eq!(conn.side.pending_priority.len(), 2);
     // Opening stream 103 drops the update for 101, which can never open.
     let mut c = Client::bare();
     get_with(&mut c, 103, &[]);
@@ -149,5 +149,5 @@ fn test_pending_priority_updates_are_bounded() {
         priorities(&mut conn, &c.take()),
         [(103, pp(0, false), true)]
     );
-    assert!(conn.pending_priority.is_empty());
+    assert!(conn.side.pending_priority.is_empty());
 }

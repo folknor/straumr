@@ -189,9 +189,6 @@ pub(crate) mod web {
 
     /// Bytes to have ready for the socket at once.
     pub(crate) const OUTPUT: u32 = 64 * 1024;
-    /// What the engine may hold of a reply's bytes. Output is taken from it until there is
-    /// [`OUTPUT`], so this leaves room for a frame whenever it takes more.
-    pub(crate) const ENGINE_OUTPUT: u32 = 2 * OUTPUT;
     /// How much is kept of the uploads that came in whole before their clients have
     /// cancelled them, for the handlers that go on. The engine has given their share
     /// of the connection's window back by then, so nothing else bounds them together.

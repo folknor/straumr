@@ -9,6 +9,7 @@ use crate::{BodyLimit, FinalStatus, Method, Response, h2::conn::ClientConn, web:
 use futures_lite::future::block_on;
 use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Duration};
 use straumr_http_core::Scheme;
+use straumr_http_core::h2::conn::OutputEnd;
 use straumr_http_core::{
     Authority, OriginForm,
     h2::{
@@ -872,11 +873,11 @@ fn h2_reply_remains_busy_until_flushed() {
         while conn.hear(&cx) {
             conn.fill();
         }
-        assert!(conn.owed > OutputEnd::default());
+        assert!(conn.engine.reply_end() > OutputEnd::default());
         assert_eq!(conn.phase(), Phase::Response);
         conn.write(&mut link, &mut cx).unwrap();
         assert!(conn.engine.output().is_empty());
-        assert!(!conn.flushed);
+        assert!(conn.engine.flush_pending());
         conn.heads(&mut link, &mut cx, Reading::system()).unwrap();
         assert!(conn.idle.is_none());
         let Turn::Over(Over {
@@ -960,7 +961,7 @@ fn listener_settings_preserve_dependent_engine_defaults() {
     assert_eq!(limits.get_max_unread_answers(), 3210);
     assert!(!limits.get_auto_release());
     assert!(!limits.get_connect_protocol());
-    assert_eq!(limits.get_max_output(), 2 * crate::tuning::web::OUTPUT);
+    assert_eq!(limits.get_max_output(), crate::tuning::web::OUTPUT);
 }
 
 /// The streams that the DATA in the output is of, which is taken away.
@@ -1026,8 +1027,17 @@ fn the_urgent_go_first_and_equals_take_turns() {
     assert!(conn.fill());
     assert_eq!(served(&mut conn), [1, 3, 5, 7]);
 
-    // One that has more at once goes behind the others.
+    // Frame headers also use the 64 KiB. The fourth stream still
+    // has exactly those bytes left after the second round.
     give(&mut conn, 9, 0);
+    assert_eq!(
+        conn.streams[&StreamId::new(7).unwrap()].pending(),
+        4 * crate::h2::frame::HEADER_LEN
+    );
+    assert!(conn.fill());
+    assert_eq!(served(&mut conn), [7]);
+
+    // One that has more at once goes behind the others.
     for stream in [1, 3, 11] {
         give(&mut conn, stream, 5);
         let part = Part {

@@ -194,7 +194,7 @@ fn http2_connections_and_events_show_no_text() {
         let mut shown = Vec::new();
         let config = conn::Config::new();
         let mut client = conn::ClientConn::new(config);
-        let mut server = conn::ServerConn::new(config);
+        let mut server = conn::ServerConn::new(conn::ServerConfig::new());
         let path = format!("/reset/{mark}?key={mark}");
         let fields = [
             HeaderField::new(b"x-tenant", mark.as_bytes()),

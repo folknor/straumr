@@ -62,8 +62,7 @@ pub struct BodyLimit(pub u64);
 
 impl BodyLimit {
     /// What a body over this limit is refused with. An engine that is told
-    /// the limit does so itself. This is for a driver that judges the length on its
-    /// own, as one of HTTP/2 has to.
+    /// the limit does so itself. A driver can use this to report the same error.
     ///
     /// # Examples
     ///

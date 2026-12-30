@@ -77,3 +77,17 @@ Dual-licensed under MIT or Apache-2.0, at your option.
 The HTTP engines include adapted code from `http-net`, `parse-net`, `h2-net`,
 and `rama` (including `hyper`). See [NOTICE](NOTICE) for details and upstream
 commit attribution.
+
+## Driving HTTP/2
+
+Choose `ClientConfig` or `ServerConfig` in `h2::conn`. Ask `send_state` for
+DATA capacity and `output_full` before starting another field section.
+Call `consume_output` with the exact number of bytes the transport took.
+
+A client can keep the handle from `request_output` across a stream reset.
+It records when the first byte leaves and when the write through END_STREAM
+finishes. A server that retains work after streams close supplies those
+stream IDs to `reserve_work` before polling. The engine counts each slot
+once, even when the last response bytes also await a write.
+After the transport flushes, call `flushed` so `reply_pending` and
+`reply_timeouts` reflect what remains in the transport.

@@ -8,7 +8,7 @@ use super::*;
 const NO_MORE: [Ev; 2] = [
     Ev::ResetsSpent,
     Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-        Config::new().get_control_budget(),
+        ServerConfig::new().get_control_budget(),
     ))),
 ];
 
@@ -101,7 +101,7 @@ fn test_attack_continuation_flood() {
         [Ev::Error(ConnErrorKind::Budget(
             ConnectionBudget::Continuations {
                 stream: sid(1),
-                limit: Config::new().get_max_continuations()
+                limit: ServerConfig::new().get_max_continuations()
             }
         ))]
     );
@@ -138,7 +138,7 @@ fn test_attack_header_block_too_large() {
         [Ev::Error(ConnErrorKind::Budget(
             ConnectionBudget::BlockBytes {
                 stream: sid(1),
-                limit: Config::new().get_max_header_block()
+                limit: ServerConfig::new().get_max_header_block()
             }
         ))]
     );
@@ -207,7 +207,7 @@ fn test_attack_ping_flood() {
     assert_eq!(
         control_flood(Config::new(), &ping, 20_000),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
     assert!(
@@ -226,7 +226,7 @@ fn test_attack_settings_flood() {
     assert_eq!(
         control_flood(Config::new(), &settings, 20_000),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
     assert!(
@@ -255,7 +255,7 @@ fn test_attack_empty_data_flood() {
     assert_eq!(
         attack(Config::new()),
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
     assert!(attack(Config::new().control_budget(u32::MAX, u32::MAX)).is_empty());
@@ -282,7 +282,7 @@ fn test_attack_ping_without_reading() {
     assert_eq!(
         attack(Config::new()).0,
         [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         )))]
     );
     let no_control = Config::new().control_budget(u32::MAX, u32::MAX);
@@ -333,7 +333,7 @@ fn test_attack_stream_exhaustion_is_refused_not_queued() {
 #[test]
 fn test_abuse_errors_are_marked() {
     let e = ConnError::new(ConnErrorKind::Budget(ConnectionBudget::Control(
-        Config::new().get_control_budget(),
+        ServerConfig::new().get_control_budget(),
     )));
     assert!(e.is_abuse());
     assert_eq!(e.code(), ErrorCode::ENHANCE_YOUR_CALM);
@@ -372,7 +372,7 @@ fn test_attack_requests_without_reading() {
     assert_eq!(
         error,
         ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().get_control_budget()
+            ServerConfig::new().get_control_budget()
         ))
     );
     assert!(out < 20_000, "{out}");
@@ -407,7 +407,10 @@ fn test_attack_oversized_requests() {
 /// update, whether the client reads it or not.
 #[test]
 fn test_attack_data_without_reading() {
+    // Hold the whole workload exactly at the body cap. Only the unread
+    // answers can stop these 100 frames.
     let config = Config::new()
+        .message_limits(Limits::new().with_max_body(crate::BodyLimit(100 * 16_384)))
         .try_stream_window(65_535)
         .unwrap()
         .try_connection_window(65_535)
@@ -421,9 +424,14 @@ fn test_attack_data_without_reading() {
         run_ok(&mut conn, &c.post(1, &[]).take());
         let wire = c.data(1, &[0; 16_384], false).take();
         for _ in 0..100 {
-            if let Some(Ev::Error(e)) = run(&mut conn, &wire).last() {
+            let events = run(&mut conn, &wire);
+            if let Some(Ev::Error(e)) = events.last() {
                 return Err((*e, conn.output().len()));
             }
+            assert!(matches!(
+                &events[..],
+                [Ev::Data { stream: 1, data, end: false }] if data.len() == 16_384
+            ));
             if reads {
                 conn.consume_output(conn.output().len());
             }

@@ -1,16 +1,16 @@
 //! Positions, atomic write units, deferred DATA release and field assembly.
+use super::output::Writes;
 use super::*;
 
 #[derive(Default)]
-pub(super) struct OutputQueue {
+pub(super) struct OutputQueue<W> {
     bytes: Vec<u8>,
     head: usize,
     pub(super) consumed: OutputEnd,
-    required: OutputEnd,
-    units: VecDeque<OutputEnd>,
+    pub(super) writes: W,
     pub(super) unread_answers: BTreeSet<OutputEnd>,
 }
-impl OutputQueue {
+impl<W: Writes> OutputQueue<W> {
     pub(super) fn pending(&self) -> &[u8] {
         &self.bytes[self.head..]
     }
@@ -26,28 +26,26 @@ impl OutputQueue {
     }
 
     // A header block, including every continuation, is one write unit.
-    fn append<R: Role>(&mut self, complete: bool, encode: impl FnOnce(&mut Vec<u8>)) {
+    fn append(&mut self, complete: bool, encode: impl FnOnce(&mut Vec<u8>)) {
         encode(&mut self.bytes);
-        if R::CLIENT && complete {
-            self.units.push_back(self.end());
+        if complete {
+            self.writes.unit(self.end());
         }
     }
 
     // Even a client closing before its first write owes the entire preface,
     // including the connection window update. The SETTINGS ack covers only
     // the bytes through SETTINGS.
-    pub(super) fn preface<R: Role>(
+    pub(super) fn preface<R: Role<Writes = W>>(
         &mut self,
         params: &[Parameter],
         window: WindowSize,
     ) -> OutputEnd {
-        if R::CLIENT {
-            self.bytes.extend_from_slice(crate::H2_PREFACE);
-        }
-        self.settings::<R>(params);
+        self.bytes.extend_from_slice(R::MAGIC);
+        self.settings(params);
         let settings_end = self.end();
         if window.value() > frame::INITIAL_WINDOW_SIZE {
-            self.write_frame::<R>(
+            self.write_frame(
                 &Frame::WindowUpdate {
                     stream: FlowTarget::Connection,
                     increment: Increment::new(window.value() - frame::INITIAL_WINDOW_SIZE)
@@ -56,19 +54,18 @@ impl OutputQueue {
                 FrameSize::INITIAL,
             );
         }
-        self.units.clear();
-        self.required = self.end();
+        self.writes.preface(self.end());
         settings_end
     }
 
-    pub(super) fn settings<R: Role>(&mut self, params: &[Parameter]) {
-        self.append::<R>(true, |bytes| {
+    pub(super) fn settings(&mut self, params: &[Parameter]) {
+        self.append(true, |bytes| {
             frame::settings_frame(params, frame::DEFAULT_MAX_FRAME_SIZE, bytes)
                 .expect("internally constructed HTTP/2 frame must fit");
         });
     }
 
-    pub(super) fn write_frame<R: Role>(&mut self, f: &Frame<'_>, max_frame_size: FrameSize) {
+    pub(super) fn write_frame(&mut self, f: &Frame<'_>, max_frame_size: FrameSize) {
         // Every frame written here is well formed and under the peer's
         // maximum (16,384 at least). Dropping a frame would desynchronize state.
         let complete = !matches!(
@@ -81,24 +78,17 @@ impl OutputQueue {
                 ..
             }
         );
-        self.append::<R>(complete, |bytes| {
+        self.append(complete, |bytes| {
             frame::encode(f, max_frame_size.value(), bytes)
                 .expect("internally constructed HTTP/2 frame must fit");
         });
     }
 
-    pub(super) fn consume(&mut self, n: usize, client: bool) -> OutputEnd {
+    pub(super) fn consume(&mut self, n: usize) -> OutputEnd {
         let n = n.min(self.len());
         self.head += n;
         self.consumed.0 += n as u64;
-        if client {
-            while self.required < self.consumed {
-                self.required = self
-                    .units
-                    .pop_front()
-                    .expect("each client write has a boundary");
-            }
-        }
+        self.writes.consume(self.consumed);
         while self
             .unread_answers
             .first()
@@ -113,18 +103,18 @@ impl OutputQueue {
         self.consumed
     }
     pub(super) fn discard_unstarted(&mut self) {
-        self.units.clear();
+        let Some(required) = self.writes.withdraw() else {
+            return;
+        };
         // The required prefix is part of the pending buffer.
-        let keep = usize::try_from(self.required.0 - self.consumed.0).expect("buffered prefix");
+        let keep = usize::try_from(required.0 - self.consumed.0).expect("buffered prefix");
         self.bytes.truncate(self.head + keep);
     }
     pub(super) fn shrink(&mut self, limit: usize) {
         if self.bytes.is_empty() && self.bytes.capacity() > limit {
             self.bytes.shrink_to_fit();
         }
-        if self.units.is_empty() && self.units.capacity() * size_of::<OutputEnd>() > limit {
-            self.units = VecDeque::new();
-        }
+        self.writes.shrink(limit);
         if self.unread_answers.is_empty() && ordered::release_roots(limit) {
             self.unread_answers = BTreeSet::new();
         }

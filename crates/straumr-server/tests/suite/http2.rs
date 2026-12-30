@@ -205,12 +205,12 @@ impl Served {
         Box::new(stream)
     }
     fn client(&self) -> Client {
-        self.client_with(conn::Config::default().auto_release(true))
+        self.client_with(conn::ClientConfig::default().auto_release(true))
     }
-    fn client_with(&self, config: conn::Config) -> Client {
+    fn client_with(&self, config: conn::ClientConfig) -> Client {
         self.client_on(self.stream(&[b"h2", b"http/1.1"]), config)
     }
-    fn client_on(&self, stream: Box<dyn Stream>, config: conn::Config) -> Client {
+    fn client_on(&self, stream: Box<dyn Stream>, config: conn::ClientConfig) -> Client {
         let mut client = Client::new(stream, config);
         if self.identity.is_some() {
             client.scheme = Scheme::Https;
@@ -270,7 +270,7 @@ struct Client {
     eof: bool,
 }
 impl Client {
-    fn new(io: Box<dyn Stream>, config: conn::Config) -> Self {
+    fn new(io: Box<dyn Stream>, config: conn::ClientConfig) -> Self {
         Self {
             scheme: Scheme::Http,
             io,
@@ -451,7 +451,7 @@ impl Client {
     }
 }
 
-fn slow_client(server: &Served, config: conn::Config) -> Client {
+fn slow_client(server: &Served, config: conn::ClientConfig) -> Client {
     let socket = Peer::connect_with_buffer(server.addr, 1 << 14, patience());
     let stream = server.stream_on(socket, &[b"h2", b"http/1.1"]);
     server.client_on(stream, config.auto_release(true))
@@ -637,7 +637,7 @@ fn a_call_streams_both_ways_and_ends_with_trailers() {
             ok().header("grpc-status", "12")
         });
         let server = start(at, app);
-        let window = conn::Config::default()
+        let window = conn::ClientConfig::default()
             .try_stream_window(WINDOW)
             .unwrap()
             .auto_release(true);

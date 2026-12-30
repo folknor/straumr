@@ -18,15 +18,20 @@ use crate::fields::is_trailer_forbidden;
 /// A request head, checked and mapped.
 pub(crate) struct Mapped {
     pub(crate) head: OwnedRequestHead,
-    pub(crate) scheme: Option<Scheme>,
+    pub(super) form: Controls,
     /// Request DATA length until a successful CONNECT opens a tunnel.
     pub(crate) request_length: Option<u64>,
     /// Wire method for stream accounting.
     pub(crate) method: Kind,
-    /// An extended `CONNECT`'s `:protocol` (RFC 8441).
-    pub(crate) protocol: Option<Box<[u8]>>,
 }
-
+/// Validated pseudo-fields. The protocol borrows the same storage as
+/// the other fields when the request is lent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Controls {
+    Ordinary(Scheme),
+    Connect,
+    Extended(Scheme, crate::Span),
+}
 use crate::grammar::{HostPort, check_trimmed_value, is_tchar};
 
 /// A regular field name: a token of lowercase characters.
@@ -319,10 +324,13 @@ fn map(
     }
     Ok(Mapped {
         head,
-        scheme,
+        form: match (scheme, p.protocol) {
+            (Some(scheme), Some(protocol)) => Controls::Extended(scheme, protocol),
+            (Some(scheme), None) => Controls::Ordinary(scheme),
+            (None, _) => Controls::Connect,
+        },
         request_length: if tunnel { Some(0) } else { content_length },
         method: Kind::from_bytes(method),
-        protocol: p.protocol.map(|span| Box::from(span.get(storage))),
     })
 }
 
@@ -622,7 +630,7 @@ mod tests {
         assert_eq!(h.host(), Some("example.com"));
         assert_eq!(h.header_str("accept").unwrap(), Some("*/*"));
         assert_eq!(h.body_size(), crate::BodySize::Empty);
-        assert_eq!(m.scheme, Some(Scheme::Https));
+        assert_eq!(m.form, Controls::Ordinary(Scheme::Https));
         assert_eq!(m.method, Kind::Get);
     }
 
@@ -726,7 +734,10 @@ mod tests {
         ] {
             let mut fields = BASE;
             fields[1].1 = name;
-            assert_eq!(map(&fields, true).unwrap().scheme, Some(expected));
+            assert_eq!(
+                map(&fields, true).unwrap().form,
+                Controls::Ordinary(expected)
+            );
         }
     }
 
@@ -1009,7 +1020,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(m.scheme, None);
+        assert_eq!(m.form, Controls::Connect);
         // host alone, no :authority.
         let m = map(
             &[

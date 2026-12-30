@@ -88,7 +88,9 @@ fn every_control_frame_costs_the_same() {
             (
                 5,
                 ConnErrorKind::Budget(ConnectionBudget::Control(
-                    Config::new().control_budget(5, 1).get_control_budget()
+                    ServerConfig::new()
+                        .control_budget(5, 1)
+                        .get_control_budget()
                 ))
             ),
             "{i}"
@@ -100,7 +102,7 @@ fn every_control_frame_costs_the_same() {
         (
             1000,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().get_control_budget()
+                ServerConfig::new().get_control_budget()
             ))
         )
     );
@@ -122,7 +124,9 @@ fn the_first_goaway_is_free() {
         (
             3,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(2, 0).get_control_budget()
+                ServerConfig::new()
+                    .control_budget(2, 0)
+                    .get_control_budget()
             ))
         )
     );
@@ -152,7 +156,9 @@ fn acknowledgments_that_are_due_are_free() {
         (
             1,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(0, 0).get_control_budget()
+                ServerConfig::new()
+                    .control_budget(0, 0)
+                    .get_control_budget()
             ))
         )
     );
@@ -183,7 +189,9 @@ fn work_pays_for_control_frames() {
         let end = (
             *paid,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(5, 2).get_control_budget(),
+                ServerConfig::new()
+                    .control_budget(5, 2)
+                    .get_control_budget(),
             )),
         );
         assert_eq!(passes(&mut conn, &ping()), end, "{i}");
@@ -241,7 +249,9 @@ fn a_control_frame_without_credit_has_no_effect() {
         let mut c = Client::bare();
         run_ok(&mut conn, &c.post(1, &[]).data(1, &[0; 10], false).take());
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(0, 0).get_control_budget(),
+            ServerConfig::new()
+                .control_budget(0, 0)
+                .get_control_budget(),
         )))];
         assert_eq!(run(&mut conn, &wire), end);
         let code = ErrorCode::ENHANCE_YOUR_CALM;
@@ -434,7 +444,9 @@ fn first_flight_refusals_use_control_credit_until_the_first_ack() {
                 run(&mut conn, &c.get(5, "/").take()).last(),
                 Some(&Ev::Error(ConnErrorKind::Budget(
                     ConnectionBudget::Control(
-                        Config::new().control_budget(1, 0).get_control_budget()
+                        ServerConfig::new()
+                            .control_budget(1, 0)
+                            .get_control_budget()
                     )
                 )))
             );
@@ -491,11 +503,15 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
     // Enough of it that the connection gives credit back, but not to those.
     let late = Client::bare().data(5, &[0; 16_384], false).take();
     assert!(run(&mut conn, &late.repeat(32)).is_empty());
+    assert_eq!(
+        conn.ledger.last,
+        Some(budget::Charge::Bounded(Bound::Window))
+    );
     assert!(matches!(
         reader.read(&mut conn)[..],
         [Out::Window { stream: 0, .. }]
     ));
-    let window = conn.excluded_window.left();
+    let window = conn.side.excluded_window.left();
     assert!(conn.recv_window.left() > window);
     // It is over with the last stream, whatever is still unanswered.
     no_content(&mut conn, 3);
@@ -514,7 +530,7 @@ fn a_shutdown_and_the_end_of_reset_credit_agree_on_the_last_stream() {
         assert_eq!(conn.acknowledged(), end);
         assert!(conn.is_done());
         assert!(reader.read(&mut conn).is_empty());
-        assert_eq!(conn.excluded_window.left(), window);
+        assert_eq!(conn.side.excluded_window.left(), window);
     }
 
     let (mut conn, mut reader) = begin();
@@ -681,7 +697,8 @@ fn an_oversized_request_costs_one_reset() {
             let ended = |ev: &Ev| matches!(ev, Ev::Error(_) | Ev::ResetsSpent);
             assert!(!evs.iter().any(ended), "{i}: {evs:?}");
             assert_eq!(conn.open_streams(), 0, "{i}");
-            let unread = |conn: &ServerConn| (conn.closing.len(), conn.out.unread_answers.len());
+            let unread =
+                |conn: &ServerConn| (conn.side.closing.len(), conn.out.unread_answers.len());
             assert_eq!(unread(&conn), held, "{i}");
             conn.consume_output(usize::MAX);
             assert_eq!(unread(&conn), (0, 0), "{i}");
@@ -746,7 +763,9 @@ fn updates_beyond_the_body_sent_are_control_frames() {
         let end = (
             4 + 3,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(3, 0).get_control_budget(),
+                ServerConfig::new()
+                    .control_budget(3, 0)
+                    .get_control_budget(),
             )),
         );
         assert_eq!(passes(&mut conn, &update(stream, 1)), end);
@@ -769,7 +788,9 @@ fn updates_of_both_windows_share_their_credit() {
         let [first, second, third] = order.map(|stream| update(stream, 1));
         assert!(run(&mut conn, &[first, second].concat()).is_empty());
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(0, 0).get_control_budget(),
+            ServerConfig::new()
+                .control_budget(0, 0)
+                .get_control_budget(),
         )))];
         assert_eq!(run(&mut conn, &third), end, "{order:?}");
     }
@@ -790,7 +811,9 @@ fn nothing_follows_refused_trailers_for_free() {
         let evs = run(&mut conn, &bad(&mut c));
         assert!(matches!(evs.as_slice(), [Ev::Reset { .. }]), "{evs:?}");
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(0, 0).get_control_budget(),
+            ServerConfig::new()
+                .control_budget(0, 0)
+                .get_control_budget(),
         )))];
         assert_eq!(run(&mut conn, &frame), end);
     }
@@ -812,7 +835,9 @@ fn a_refused_goaway_is_not_the_latest() {
         (
             3,
             ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(0, 0).get_control_budget(),
+                ServerConfig::new()
+                    .control_budget(0, 0)
+                    .get_control_budget(),
             )),
         ),
         (7, ConnErrorKind::Protocol(Violation::GoAwayRaised)),
@@ -853,14 +878,16 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
         ("ended, with resets", false, vec![rst(1), rst(1)]),
     ];
     for refused in [false, true] {
-        let mut config = Config::new().control_budget(0, 0);
-        if refused {
-            // No setter takes this. It refuses the first request.
-            config.max_concurrent_streams = 0;
-        }
+        let config = Config::new()
+            .control_budget(0, 0)
+            .try_max_concurrent_streams(1)
+            .unwrap();
         for (name, open_body, frames) in &cases {
             let (mut conn, _) = open(config);
             let mut c = Client::bare();
+            if refused {
+                conn.reserve_work([sid(7)]);
+            }
             // Before that a refusal for the number of streams costs control credit.
             run_ok(
                 &mut conn,
@@ -879,7 +906,9 @@ fn what_is_still_to_come_of_a_stream_is_free_once() {
                 assert!(run(&mut conn, frame).is_empty(), "{name}, {refused}");
             }
             let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-                Config::new().control_budget(0, 0).get_control_budget(),
+                ServerConfig::new()
+                    .control_budget(0, 0)
+                    .get_control_budget(),
             )))];
             assert_eq!(run(&mut conn, last), end, "{name}, {refused}");
         }
@@ -904,7 +933,9 @@ fn a_reset_after_the_response_is_free_once() {
         run_ok(&mut conn, &rst(1));
         assert_eq!(conn.out.unread_answers.len(), usize::from(unread));
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(0, 0).get_control_budget(),
+            ServerConfig::new()
+                .control_budget(0, 0)
+                .get_control_budget(),
         )))];
         assert_eq!(run(&mut conn, &rst(1)), end);
     }
@@ -1050,7 +1081,7 @@ fn a_field_block_may_be_as_large_as_its_limits() {
         request(Config::new(), 36),
         error(ConnErrorKind::Budget(ConnectionBudget::Continuations {
             stream: sid(1),
-            limit: Config::new().get_max_continuations()
+            limit: ServerConfig::new().get_max_continuations()
         }))
     );
     assert!(fits(Config::new().try_max_header_block(size).unwrap(), 0));
@@ -1123,14 +1154,14 @@ fn response_ends_retire_in_wire_order_even_when_requests_finish_in_reverse() {
         end(&mut conn, 3);
         conn.consume_output(first - usize::from(!already_sent));
         run_ok(&mut conn, &c.data(1, b"", true).take());
-        assert_eq!(conn.closing.contains(sid(1)), !already_sent);
+        assert_eq!(conn.side.closing.contains(sid(1)), !already_sent);
         if !already_sent {
             conn.consume_output(1);
         }
-        assert!(!conn.closing.contains(sid(1)));
-        assert!(conn.closing.contains(sid(3)));
+        assert!(!conn.side.closing.contains(sid(1)));
+        assert!(conn.side.closing.contains(sid(3)));
         conn.consume_output(usize::MAX);
-        assert_eq!(conn.closing.len(), 0);
+        assert_eq!(conn.side.closing.len(), 0);
     }
 }
 
@@ -1143,16 +1174,18 @@ fn a_peer_reset_retires_both_claims_on_a_local_reset() {
         let boundary = conn.output().len();
         conn.consume_output(boundary - usize::from(!sent));
         assert!(conn.recently_reset(sid(1)));
-        assert_eq!(conn.closing.contains(sid(1)), !sent);
+        assert_eq!(conn.side.closing.contains(sid(1)), !sent);
         assert!(run(&mut conn, &rst(1)).is_empty());
         assert!(!conn.recently_reset(sid(1)));
-        assert_eq!(conn.closing.len(), 0);
+        assert_eq!(conn.side.closing.len(), 0);
         assert_eq!(conn.out.unread_answers.len(), usize::from(!sent));
         conn.consume_output(1);
         assert!(conn.out.unread_answers.is_empty());
 
         let end = [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
-            Config::new().control_budget(0, 0).get_control_budget(),
+            ServerConfig::new()
+                .control_budget(0, 0)
+                .get_control_budget(),
         )))];
         assert_eq!(run(&mut conn, &rst(1)), end);
     }

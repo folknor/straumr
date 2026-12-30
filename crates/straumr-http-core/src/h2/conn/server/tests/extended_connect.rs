@@ -111,6 +111,7 @@ fn test_extended_connect_opens_a_tunnel() {
     let mut c = Client::bare();
     let _ = c.headers(1, &WS, false);
     let mut evs = vec![];
+    let mut extended = false;
     feed_all(&mut conn, &c.take());
     while let Some(e) = conn.poll().unwrap() {
         if let Event::Request {
@@ -137,13 +138,14 @@ fn test_extended_connect_opens_a_tunnel() {
             assert_eq!(h.host(), Some("example.com"));
             assert_eq!(*scheme, Scheme::Https);
             assert_eq!(protocol.bytes(), b"websocket");
+            extended = true;
             assert!(!end_stream);
             assert_eq!(reply_to.stream().value(), 1);
         }
         evs.push(own(e));
     }
     assert_eq!(evs.len(), 1, "{evs:?}");
-    assert_eq!(conn.protocol(sid(1)), Some(&b"websocket"[..]));
+    assert!(extended);
 
     // Extended CONNECT keeps CONNECT response semantics.
     assert_eq!(
@@ -215,7 +217,7 @@ fn test_extended_connect_opens_a_tunnel() {
         end: true
     }));
     assert_eq!(conn.open_streams(), 0);
-    assert_eq!(conn.protocol(sid(1)), None);
+    assert!(conn.reply_to(sid(1)).is_none());
 }
 
 #[test]
@@ -292,7 +294,20 @@ fn test_extended_connect_rules() {
     // A plain CONNECT is unchanged with the setting on.
     let (mut conn, _) = open(config);
     let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];
-    let evs = run(&mut conn, &Client::bare().headers(1, &plain, false).take());
+    feed_all(&mut conn, &Client::bare().headers(1, &plain, false).take());
+    let event = conn.poll().unwrap().unwrap();
+    assert!(matches!(
+        &event,
+        Event::Request {
+            request: Ok(ReceivedRequest {
+                form: RequestForm::Connect { .. },
+                ..
+            }),
+            ..
+        }
+    ));
+    let evs = [own(event)];
+    assert!(conn.poll().unwrap().is_none());
     assert_eq!(
         evs,
         [Ev::Request {
@@ -301,5 +316,5 @@ fn test_extended_connect_rules() {
             end: false
         }]
     );
-    assert_eq!(conn.protocol(sid(1)), None);
+    assert!(conn.reply_to(sid(1)).is_some());
 }

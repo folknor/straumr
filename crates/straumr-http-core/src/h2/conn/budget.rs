@@ -1,24 +1,36 @@
 //! What the frames of a peer cost it.
 //!
-//! Every frame that is handled ends in a [`Paid`], and nothing outside this
-//! module can make one but by paying from an account of the [`Ledger`] or by
-//! naming what else bounds the frame. So a new branch cannot forget to decide.
-//! Each account is a [`Budget`]: credit that work earns, up to a cap, so that
-//! no history, however long and good, pays for an unlimited burst.
+//! Each handler names its payment. Control, reset and update credits
+//! are spent here. Work earns credit. Other frames consume a finite
+//! allowance recorded by the owner of that resource:
+//!
+//! - Output positions bound unanswered probes, settings and unread answers.
+//! - The assembler caps block bytes and continuations before HPACK.
+//! - The stream cap bounds pending priorities and unfinished replies.
+//! - Retired streams spend their remaining sections and window. Beyond
+//!   GOAWAY they share a single frozen connection window instead.
+//!
+//! Credits saturate so a long history cannot pay for an unlimited burst.
 
 use super::Config;
 use super::error::ConnErrorKind;
 use crate::tuning::{MAX_UPDATES, UPDATES_PER_KIB};
 
-/// Proof that what a frame costs was decided. Pay before the frame changes
-/// anything: a frame that is not paid for ends the connection, or for a reset
-/// keeps it from taking any more streams.
+/// Constructors for debits stay beside the accounts they spend.
 #[derive(Debug)]
 #[must_use]
-pub struct Paid(());
+pub(super) struct Paid(Charge);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Charge {
+    Control,
+    Reset,
+    Update,
+    Work,
+    Bounded(Bound),
+}
 
 /// What bounds a frame that no account pays for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Bound {
     /// It answers one thing this side sent, or a connection has one of it.
     Once,
@@ -32,8 +44,8 @@ pub(super) enum Bound {
 }
 
 impl Paid {
-    pub(super) const fn by(_: Bound) -> Self {
-        Self(())
+    pub(super) const fn by(bound: Bound) -> Self {
+        Self(Charge::Bounded(bound))
     }
 }
 
@@ -70,6 +82,8 @@ impl Budget {
 /// The accounts of one connection.
 #[derive(Debug)]
 pub(super) struct Ledger {
+    #[cfg(test)]
+    pub(super) last: Option<Charge>,
     resets: Budget,
     control: Budget,
     /// Window updates that answer the `DATA` sent. They can all come after the
@@ -78,8 +92,18 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
-    pub(super) const fn new(config: &Config) -> Self {
+    pub(super) fn record(&mut self, paid: &Paid) {
+        let Paid(_charge) = paid;
+        #[cfg(test)]
+        {
+            self.last = Some(*_charge);
+        }
+    }
+
+    pub(super) const fn new<P: super::config::Options>(config: &Config<P>) -> Self {
         Self {
+            #[cfg(test)]
+            last: None,
             resets: Budget::full(config.reset_burst(), config.reset_rate),
             control: Budget::full(config.control_burst(), config.control_rate),
             updates: Budget {
@@ -94,13 +118,13 @@ impl Ledger {
     /// there is no credit left for that, which is no error: see
     /// [`Connection::pay_for_reset`](super::Connection::pay_for_reset).
     pub(super) fn reset(&mut self) -> Option<Paid> {
-        self.resets.spend().then_some(Paid(()))
+        self.resets.spend().then_some(Paid(Charge::Reset))
     }
 
     /// A frame that carries no request, response or body.
     pub(super) fn control(&mut self) -> Result<Paid, ConnErrorKind> {
         if self.control.spend() {
-            Ok(Paid(()))
+            Ok(Paid(Charge::Control))
         } else {
             Err(ConnErrorKind::Budget(super::ConnectionBudget::Control(
                 super::ControlBudget {
@@ -115,7 +139,7 @@ impl Ledger {
     /// frame like others.
     pub(super) fn update(&mut self) -> Result<Paid, ConnErrorKind> {
         if self.updates.spend() {
-            Ok(Paid(()))
+            Ok(Paid(Charge::Update))
         } else {
             self.control()
         }
@@ -124,7 +148,7 @@ impl Ledger {
     /// A request, or a `DATA` frame with something in it, in either direction.
     pub(super) fn work(&mut self) -> Paid {
         self.control.earn(1);
-        Paid(())
+        Paid(Charge::Work)
     }
 
     /// A `DATA` frame sent with this many bytes.
@@ -175,7 +199,7 @@ mod tests {
     #[test]
     fn sent_data_pays_for_both_updates_of_every_kib() {
         for (bytes, updates) in [(1, 2), (1024, 2), (1025, 4), (16_384, 32), (131_072, 256)] {
-            let mut ledger = Ledger::new(&Config::new());
+            let mut ledger = Ledger::new(&super::super::ServerConfig::new());
             assert_eq!(ledger.updates.credit, 0);
             ledger.sent(bytes);
             assert_eq!(spendable(&mut ledger.updates), updates, "{bytes}");
@@ -184,7 +208,7 @@ mod tests {
 
     #[test]
     fn updates_beyond_the_bytes_sent_are_control_frames() {
-        let mut ledger = Ledger::new(&Config::new().control_budget(3, 0));
+        let mut ledger = Ledger::new(&super::super::ServerConfig::new().control_budget(3, 0));
         ledger.sent(1);
         for _ in 0..2 + 3 {
             let _paid = ledger.update().unwrap();
@@ -192,7 +216,9 @@ mod tests {
         assert_eq!(
             ledger.update().unwrap_err(),
             ConnErrorKind::Budget(crate::h2::conn::ConnectionBudget::Control(
-                Config::new().control_budget(3, 0).get_control_budget()
+                super::super::ServerConfig::new()
+                    .control_budget(3, 0)
+                    .get_control_budget()
             ))
         );
 
@@ -209,21 +235,25 @@ mod tests {
             (300, 600, 3000),
             (u32::MAX, u32::MAX, u32::MAX),
         ] {
-            let config = Config::new().try_max_concurrent_streams(cap).unwrap();
+            let config = super::super::ServerConfig::new()
+                .try_max_concurrent_streams(cap)
+                .unwrap();
             let ledger = Ledger::new(&config);
             assert_eq!(ledger.resets.credit, resets);
             assert_eq!(ledger.control.credit, others);
             assert_eq!(config.unread_limit(), others);
         }
         let set = |c: Config| c.reset_budget(1, 2).control_budget(3, 4);
-        let first = set(Config::new())
+        let first = set(super::super::ServerConfig::new())
             .try_max_unread_answers(5)
             .unwrap()
             .try_max_concurrent_streams(300)
             .unwrap();
-        let last = set(Config::new().try_max_concurrent_streams(300).unwrap())
-            .try_max_unread_answers(5)
-            .unwrap();
+        let last = set(super::super::ServerConfig::new()
+            .try_max_concurrent_streams(300)
+            .unwrap())
+        .try_max_unread_answers(5)
+        .unwrap();
         assert_eq!(first, last);
         let ledger = Ledger::new(&last);
         assert_eq!((ledger.resets.credit, ledger.resets.rate), (1, 2));

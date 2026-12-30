@@ -275,7 +275,7 @@ fn with_method(method: crate::Method, path: &str) -> RequestParts<'_> {
     }
 }
 
-fn client(config: Config) -> ClientConn {
+fn client(config: ClientConfig) -> ClientConn {
     let mut c = ClientConn::new(config);
     let mut wire = vec![];
     frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
@@ -575,7 +575,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
 
 #[test]
 fn local_admission_survives_peer_settings() {
-    let mut c = ClientConn::new(Config::new().client_stream_limit(1));
+    let mut c = ClientConn::new(ClientConfig::new().try_max_concurrent_streams(1).unwrap());
     assert_eq!(c.stream_limit(), 1);
     let _ = c.send_request(&get("/"), AfterHeaders::End).unwrap();
     for remote in [9, 0, 2] {
@@ -919,7 +919,7 @@ fn test_client_shutdown() {
 fn test_the_last_stream_identifier_is_used_and_then_no_other() {
     let mut c = ClientConn::new(Config::new());
     assert!(c.can_open(), "before the peer's settings");
-    c.next_stream = Some(ClientId::checked(StreamId::MAX));
+    c.side.next_stream = Some(ClientId::checked(StreamId::MAX));
     assert!(c.can_open());
     assert_eq!(
         c.send_request(&get("/last"), AfterHeaders::End),
@@ -1329,7 +1329,7 @@ fn test_continuation_flood_from_a_server_is_refused() {
         [C::Error(ConnErrorKind::Budget(
             ConnectionBudget::Continuations {
                 stream: sid(1),
-                limit: Config::new().get_max_continuations()
+                limit: ClientConfig::new().get_max_continuations()
             }
         ))]
     );
@@ -1337,7 +1337,7 @@ fn test_continuation_flood_from_a_server_is_refused() {
 
 #[test]
 fn test_client_never_sends_the_connect_protocol_setting() {
-    let c = ClientConn::new(Config::new().connect_protocol(true));
+    let c = ClientConn::new(ClientConfig::new());
     let out = c.output();
     let Decoded::Frame {
         frame: Frame::Settings(s),
@@ -1501,7 +1501,7 @@ fn window_credit_is_bounded_even_after_useful_work() {
         feed_all(&mut c, &wire.repeat(1001));
         assert!(
             drain_client(&mut c).contains(&C::Error(ConnErrorKind::Budget(
-                ConnectionBudget::Control(Config::new().get_control_budget())
+                ConnectionBudget::Control(ClientConfig::new().get_control_budget())
             )))
         );
     }
@@ -2092,4 +2092,83 @@ fn what_is_arriving_is_told_with_its_stream() {
     feed_all(&mut c, &[0x88]);
     assert!(matches!(drain_client(&mut c)[..], [C::Error(_)]));
     assert_eq!(c.receiving(), None);
+}
+
+#[test]
+fn request_receipts_follow_atomic_headers_even_after_reset_and_failure() {
+    for bytes in [0, 1, 2] {
+        let mut c = ClientConn::new(ClientConfig::new());
+        let prefix = c.output().len();
+        let first = c.send_request(&get("/first"), AfterHeaders::End).unwrap();
+        let end = c.output().len();
+        let receipt = c.request_output(first).unwrap();
+        c.reset(first, ErrorCode::CANCEL);
+        let second = c.send_request(&get("/second"), AfterHeaders::More).unwrap();
+        let withdrawn = c.request_output(second).unwrap();
+        c.consume_output(match bytes {
+            0 => prefix,
+            1 => prefix + 1,
+            _ => end,
+        });
+        assert_eq!(receipt.started(), bytes != 0);
+        assert_eq!(receipt.complete(), bytes == 2);
+        c.close(ErrorCode::PROTOCOL_ERROR);
+        assert_eq!(receipt.pending(), bytes == 1);
+        assert!(!withdrawn.pending());
+        assert!(!withdrawn.started());
+        c.consume_output(usize::MAX);
+        assert_eq!(receipt.complete(), bytes != 0);
+        assert!(!receipt.pending());
+        assert!(!withdrawn.started());
+        assert!(!withdrawn.complete());
+    }
+}
+
+#[test]
+fn data_room_and_wake_agree_through_the_last_header_byte() {
+    let mut c = client(ClientConfig::new().try_max_output(32).unwrap());
+    c.consume_output(usize::MAX);
+    let stream = c.send_request(&get("/"), AfterHeaders::More).unwrap();
+    c.consume_output(usize::MAX);
+    assert_eq!(c.send_state(stream), SendState::Ready(23));
+    assert_eq!(
+        c.send_data(stream, DataOffer::More(&[0; 24])),
+        Ok(SendProgress::Partial(23))
+    );
+    assert_eq!(c.send_state(stream), SendState::OutputFull);
+    c.consume_output(frame::HEADER_LEN);
+    assert_eq!(c.send_state(stream), SendState::OutputFull);
+    assert!(drain_client(&mut c).is_empty());
+    c.consume_output(1);
+    assert_eq!(c.send_state(stream), SendState::Ready(1));
+    assert_eq!(drain_client(&mut c), [C::Writable(stream.value())]);
+}
+
+#[test]
+fn data_capacity_ends_at_the_declared_length() {
+    let mut c = client(ClientConfig::new());
+    let request = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"3")],
+        ..get("/")
+    };
+    let id = c.send_request(&request, AfterHeaders::More).unwrap();
+    let out = c.request_output(id).unwrap();
+    assert_eq!(c.send_state(id), SendState::Ready(3));
+    assert_eq!(
+        c.send_data(id, DataOffer::More(b"abc")),
+        Ok(SendProgress::Taken(3))
+    );
+    assert_eq!(c.send_state(id), SendState::NoContent);
+    assert_eq!(
+        c.send_data(id, DataOffer::End(b"x")),
+        Err(SendError::LengthExceeded)
+    );
+    assert_eq!(
+        c.send_data(id, DataOffer::End(b"")),
+        Ok(SendProgress::Ended(0))
+    );
+    assert_eq!(c.send_state(id), SendState::Ended);
+    assert!(out.pending());
+    drop(c);
+    assert!(!out.pending() && !out.started() && !out.complete());
 }

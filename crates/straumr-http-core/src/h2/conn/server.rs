@@ -72,17 +72,17 @@ impl<'a> Protocol<'a> {
 impl<'a> ReceivedRequest<'a> {
     pub(super) fn new(
         head: OwnedRequestHead,
-        scheme: Option<Scheme>,
+        controls: fields::Controls,
         fields: CompleteSection<'a>,
     ) -> Self {
-        let form = match (scheme, fields.get(":protocol")) {
-            (Some(scheme), Some(protocol)) => RequestForm::ExtendedConnect {
+        let form = match controls {
+            fields::Controls::Extended(scheme, protocol) => RequestForm::ExtendedConnect {
                 head,
                 scheme,
-                protocol: Protocol(protocol),
+                protocol: Protocol(protocol.get(fields.indexed().0)),
             },
-            (Some(scheme), None) => RequestForm::Ordinary { head, scheme },
-            (None, _) => RequestForm::Connect { head },
+            fields::Controls::Ordinary(scheme) => RequestForm::Ordinary { head, scheme },
+            fields::Controls::Connect => RequestForm::Connect { head },
         };
         Self { form, fields }
     }
@@ -183,12 +183,12 @@ impl<'a> ReceivedRequest<'a> {
     }
 }
 
-/// A request whose head is over a limit, in place of the request in
-/// [`Event::Request`]. The limit is judged first, and little else of the head has
-/// been looked at.
+/// A request whose head or declared body is over a limit. This takes the
+/// place of the request in [`Event::Request`]. A head that exceeds a section
+/// limit may have been only partly checked.
 ///
 /// Answer it like any other request, with the [`status`](crate::RefusalStatus::for_request) of
-/// [`error`](Self::error), `414` or `431`, or reset it. A status below `400` is
+/// [`error`](Self::error), `413`, `414` or `431`, or reset it. A status below `400` is
 /// refused. The stream has cost the client one reset of its
 /// [`reset_budget`](Config::reset_budget) by now. Whatever becomes of it costs
 /// no other one, and its answer allows no more of them.
@@ -246,20 +246,17 @@ impl OversizedHead {
 #[derive(Debug)]
 // The public Sealed trait exposes this associated type through Role.
 pub struct ServerStream {
+    last_output_end: OutputEnd,
+    body_left: u64,
+    timeout: Option<straumr_time::Timeout>,
     priority: PriorityParams,
     request: RequestState,
 }
 
 #[derive(Debug)]
 enum RequestState {
-    Accepted {
-        method: Kind,
-        protocol: Option<Box<[u8]>>,
-    },
-    Oversized {
-        method: Option<Kind>,
-        _paid: Paid,
-    },
+    Accepted { method: Kind },
+    Oversized { method: Option<Kind>, _paid: Paid },
 }
 
 impl ServerStream {
@@ -277,6 +274,124 @@ enum Admission {
     Reject(Rejection),
 }
 impl sealed::Sealed for Server {
+    type Writes = ();
+    const LOCAL: Direction = Direction::Response;
+    type Magic = ();
+    const PREFACE: Preface<Self::Magic> = Preface::Magic(());
+    fn settings_ack(&mut self) {
+        self.initial_settings_acked = true;
+    }
+    const MAGIC: &'static [u8] = &[];
+    fn initial() -> Self {
+        Self {
+            initial_settings_acked: false,
+            closing: Ordered::new(),
+            last_peer_stream: None,
+            pending_priority: BTreeMap::new(),
+            reserved: Vec::new(),
+            replies: output::Replies::default(),
+            shutdown: None,
+            excluded_window: ReceiveWindow::new(WindowSize::new(0).unwrap()),
+        }
+    }
+    fn parameters(c: &ServerConfig, params: &mut Vec<Parameter>) {
+        params.push(Parameter::MaxConcurrentStreams(
+            c.get_max_concurrent_streams(),
+        ));
+        if c.options.connect_protocol {
+            params.push(Parameter::EnableConnectProtocol(true));
+        }
+    }
+    fn limits(limits: Limits) -> Limits {
+        limits
+    }
+    fn idle(&self, id: StreamId) -> bool {
+        self.last_peer_stream.is_none_or(|last| id > last.0)
+    }
+    fn last_peer(&self) -> Option<StreamId> {
+        self.last_peer_stream.map(ClientId::wire)
+    }
+    fn cutoff(&mut self, window: ReceiveWindow) {
+        self.excluded_window = window;
+    }
+    fn excluded(&self, state: State, stream: StreamId) -> bool {
+        state == State::Draining && Some(stream) > self.last_peer_stream.map(ClientId::wire)
+    }
+    fn excluded_data(&mut self, flow: u32) -> bool {
+        self.excluded_window.receive(flow).is_ok()
+    }
+    fn hold(&mut self, stream: StreamId, at: OutputEnd) {
+        self.closing.insert(ClientId::checked(stream), at, ());
+    }
+    fn release_slot(&mut self, stream: StreamId) -> Option<OutputEnd> {
+        self.closing.remove(stream)
+    }
+    fn consume(&mut self, through: OutputEnd) {
+        while self.closing.pop_through(through).is_some() {}
+        self.replies.consumed(through);
+    }
+    fn shrink(&mut self, limit: usize) {
+        if self.pending_priority.is_empty() && ordered::release_roots(limit) {
+            self.pending_priority = BTreeMap::new();
+        }
+        self.closing.shrink_idle_above(limit);
+        self.replies.shrink(limit);
+        if self.reserved.is_empty() && self.reserved.capacity() * size_of::<StreamId>() > limit {
+            self.reserved = Vec::new();
+        }
+    }
+    fn can_probe(_: &ServerConn) -> bool {
+        true
+    }
+    fn promised(&mut self, end: OutputEnd) {
+        self.replies.owed = end;
+    }
+    fn mark(&mut self, state: &mut ServerStream, _: &mut (), at: OutputEnd, _: bool) {
+        state.last_output_end = at;
+        self.replies.mark(at, state.timeout);
+    }
+    fn unpaid_response(state: &ServerStream) -> Option<OutputEnd> {
+        Some(state.last_output_end)
+    }
+    fn collect(open: bool) -> crate::h2::request_meta::Summary {
+        if open {
+            crate::h2::request_meta::Summary::empty()
+        } else {
+            crate::h2::request_meta::Summary::request()
+        }
+    }
+    fn over_body(state: &mut ServerStream, n: usize) -> bool {
+        if let Some(left) = state.body_left.checked_sub(n as u64) {
+            state.body_left = left;
+            false
+        } else {
+            state.body_left = 0;
+            true
+        }
+    }
+    fn accepts_push() -> bool {
+        true
+    }
+    fn shutdown(conn: &mut ServerConn) {
+        conn.write_frame(&Frame::GoAway {
+            last_stream: Some(StreamId::MAX),
+            code: ErrorCode::NO_ERROR,
+            debug: b"",
+        });
+        conn.write_frame(&Frame::Ping {
+            ack: false,
+            payload: SHUTDOWN_PING,
+        });
+        conn.side.shutdown = Some(conn.written());
+    }
+    fn announcing(&self) -> bool {
+        self.shutdown.is_some()
+    }
+    fn shutdown_ack(&mut self, through: OutputEnd) -> Option<OutputEnd> {
+        self.shutdown.take_if(|end| *end <= through)
+    }
+
+    type Options = ServerOptions;
     type StreamState = ServerStream;
     fn forbids_request_content(state: &ServerStream) -> bool {
         state.method().and_then(Kind::content_refusal).is_some()
@@ -287,15 +402,20 @@ impl sealed::Sealed for Server {
     fn untouched(_: &ServerStream) -> bool {
         false
     }
-    fn sections_due(_: &ServerStream, _: bool, _: u16) -> u32 {
+    fn sections_due(_: &ServerStream, _: bool, _: &ServerOptions) -> u32 {
         // The trailers.
         1
     }
     fn charged(stream: &ServerStream) -> bool {
         matches!(stream.request, RequestState::Oversized { .. })
     }
-    fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Handled {
-        conn.request_block(stream, end)
+    fn headers(
+        conn: &mut ServerConn,
+        overflow: crate::h2::request_meta::Summary,
+        stream: StreamId,
+        end: bool,
+    ) -> Handled {
+        conn.request_block(stream, end, &overflow)
     }
     fn priority_update(conn: &mut ServerConn, stream: StreamId, field: &[u8]) -> Handled {
         conn.update_priority(stream, field)
@@ -303,6 +423,43 @@ impl sealed::Sealed for Server {
 }
 
 impl Connection<Server> {
+    /// Work retained after a stream ended. Count a closing stream only
+    /// once even when both its last write and its handler are outstanding.
+    /// Supply the distinct stream IDs before polling for more requests.
+    pub fn reserve_work(&mut self, streams: impl IntoIterator<Item = StreamId>) {
+        self.side.reserved.clear();
+        self.side.reserved.extend(streams);
+    }
+    /// Last response or reset-budget GOAWAY the peer must read.
+    pub fn reply_end(&self) -> OutputEnd {
+        self.side.replies.owed
+    }
+    /// Whether any reply still needs a write or a flush.
+    pub fn reply_pending(&self) -> bool {
+        self.side.replies.flushed < self.side.replies.owed
+    }
+    /// The transport took bytes since the last flush.
+    pub fn flush_pending(&self) -> bool {
+        self.side.replies.flushed < self.consumed()
+    }
+    /// The transport flushed all bytes taken through consume_output.
+    pub fn flushed(&mut self) {
+        self.side.replies.flush(self.consumed());
+    }
+    /// Associate subsequent writes of this reply with the driver's timeout.
+    /// The policy follows the bytes even after the stream has closed.
+    pub fn set_reply_timeout(&mut self, stream: StreamId, limit: straumr_time::Timeout) {
+        if let Some(s) = self.streams.get_mut(&stream) {
+            s.role.timeout = Some(limit);
+        }
+    }
+    /// Write policies still in force, with adjacent equal policies combined.
+    pub fn reply_timeouts(&self) -> impl Iterator<Item = straumr_time::Timeout> + '_ {
+        self.side.replies.timeouts()
+    }
+    pub fn replies_confirmed(&self) -> bool {
+        self.side.replies.owed <= self.acknowledged()
+    }
     /// The identity needed to prepare a response while this stream is open.
     #[must_use]
     pub fn reply_to(&self, stream: StreamId) -> Option<ReplyTo> {
@@ -313,54 +470,50 @@ impl Connection<Server> {
     }
 
     fn update_priority(&mut self, prioritized: StreamId, field: &[u8]) -> Handled {
-        if !prioritized.is_client_initiated() {
-            // A server never pushes, so an even stream is wrong
-            // (RFC 9218 section 7.1).
-            return Err(ConnErrorKind::Protocol(Violation::BadStreamId {
-                stream: prioritized,
-            }));
-        }
-        let paid = self.ledger.control()?;
-        let identity = self.identity(prioritized);
-        if identity == Identity::Excluded {
+        if let Some(paid) = self.stray(prioritized, OnStream::Priority)? {
             return Ok((Step::Nothing, paid));
         }
+        let paid = self.ledger.control()?;
         let Some(priority) = PriorityParams::try_parse(field) else {
             return Ok((Step::Nothing, paid));
         };
         let id = ClientId::checked(prioritized);
         if let Some(s) = self.streams.get_mut(&id) {
             s.role.priority = priority;
-            self.events
-                .push_back(Queued::Priority(prioritized, priority));
-        } else if identity == Identity::Idle
-            && (self.pending_priority.len() < self.config.max_concurrent_streams as usize
-                || self.pending_priority.contains_key(&id))
+            self.events.push_back(Step::Priority(prioritized, priority));
+        } else if self.side.pending_priority.len()
+            < self.config.get_max_concurrent_streams() as usize
+            || self.side.pending_priority.contains_key(&id)
         {
-            let _ = self.pending_priority.insert(id, priority);
+            let _ = self.side.pending_priority.insert(id, priority);
         }
         Ok((Step::Nothing, paid))
     }
 
     /// Resets a request that never became a stream here, for the client's fault.
     fn refuse(&mut self, stream: StreamId, reason: Rejection, end_stream: bool) -> Handled {
-        self.events.push_back(Queued::Rejected { stream, reason });
         let code = StreamError::Fields(reason).code();
         // Only the first ACK proves the client knows the cap. Later window
         // increases cannot restore this allowance. A withheld ACK must
         // still leave a bound on the work of refusing requests.
-        let paid = if reason == Rejection::TooManyStreams && !self.initial_settings_acked {
+        let paid = if reason == Rejection::TooManyStreams && !self.side.initial_settings_acked {
             self.ledger.control()?
         } else {
             self.pay_for_reset()
         };
+        self.events.push_back(Step::Rejected { stream, reason });
         self.answer(&Frame::RstStream { stream, code })?;
         let window = self.windows.stream_window;
         self.remember_late(Late::unopened(stream, window, end_stream));
         Ok((Step::Nothing, paid))
     }
 
-    fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
+    fn request_block(
+        &mut self,
+        stream: StreamId,
+        end_stream: bool,
+        overflow: &crate::h2::request_meta::Summary,
+    ) -> Handled {
         let id = stream;
         if let Some(s) = self.streams.get(&id) {
             let most = self.config.get_max_header_list_size();
@@ -372,29 +525,26 @@ impl Connection<Server> {
             self.end_peer(stream);
             return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
         }
-        // Whatever came before it: no such stream was ever open or closed.
-        if !stream.is_client_initiated() {
-            return Err(ConnErrorKind::Protocol(Violation::BadStreamId { stream }));
-        }
-        let identity = self.identity(stream);
-        if identity != Identity::Idle {
-            if identity == Identity::Reset {
-                return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
-            }
-            return Err(ConnErrorKind::StreamClosed { stream });
-        }
-        self.last_peer_stream = Some(ClientId::checked(stream));
-        let pending = self.pending_priority.remove(&id);
+        self.side.last_peer_stream = Some(ClientId::checked(stream));
+        let pending = self.side.pending_priority.remove(&id);
         if self
+            .side
             .pending_priority
             .first_key_value()
             .is_some_and(|(k, _)| k.wire() <= id)
         {
             // Updates for streams that can no longer open.
-            self.pending_priority = self.pending_priority.split_off(&id);
+            self.side.pending_priority = self.side.pending_priority.split_off(&id);
         }
-        let held = self.streams.len() + self.closing.len();
-        if held >= self.config.max_concurrent_streams as usize {
+        // A late reset can release a closing slot in the same poll.
+        let extra = self
+            .side
+            .reserved
+            .iter()
+            .filter(|id| !self.side.closing.contains(**id) && !self.streams.contains_key(*id))
+            .count();
+        let held = self.streams.len() + self.side.closing.len() + extra;
+        if held >= self.config.get_max_concurrent_streams() as usize {
             return self.refuse(stream, Rejection::TooManyStreams, end_stream);
         }
         let mapped = match self.list.complete() {
@@ -402,7 +552,7 @@ impl Connection<Server> {
                 let most = self.config.get_max_header_list_size();
                 Err(fields::over_budget(
                     &self.list,
-                    &self.overflow,
+                    overflow,
                     &self.limits,
                     most,
                 ))
@@ -410,13 +560,25 @@ impl Connection<Server> {
             Some(section) => fields::map_request(
                 section,
                 end_stream,
-                self.config.connect_protocol,
-                &self.limits,
+                self.config.options.connect_protocol,
+                // Finish checking END_STREAM and CONNECT before a declared
+                // excess can turn a malformed request into an answerable one.
+                &self.limits.with_max_body(crate::BodyLimit(u64::MAX)),
             ),
         };
+        let declared = mapped.as_ref().ok().and_then(|m| m.request_length);
         let mapped = match mapped {
+            Ok(request) if declared.is_some_and(|n| n > self.limits.max_body().0) => {
+                let HttpRule::OverLimit(over) = self.limits.max_body().exceeded() else {
+                    unreachable!()
+                };
+                Admission::Answer(OversizedHead {
+                    over,
+                    method: Some(request.head.view().method()),
+                })
+            }
             Ok(request) => Admission::Accept(request),
-            Err(reason) => match OversizedHead::new(reason, &self.list, &self.overflow) {
+            Err(reason) => match OversizedHead::new(reason, &self.list, overflow) {
                 Ok(head) => Admission::Answer(head),
                 Err(reason) => Admission::Reject(reason),
             },
@@ -425,10 +587,9 @@ impl Connection<Server> {
             Admission::Accept(mapped) => (
                 RequestState::Accepted {
                     method: mapped.method,
-                    protocol: mapped.protocol,
                 },
-                Half::request(mapped.method, mapped.request_length),
-                Ok((mapped.head, mapped.scheme)),
+                mapped.request_length,
+                Ok((mapped.head, mapped.form)),
                 self.ledger.work(),
             ),
             Admission::Answer(head) => (
@@ -436,23 +597,24 @@ impl Connection<Server> {
                     method: head.method.as_ref().map(Kind::from),
                     _paid: self.pay_for_reset(),
                 },
-                Half::Content(None),
+                declared,
                 Err(head),
                 Paid::by(Bound::Stream),
             ),
             Admission::Reject(reason) => return self.refuse(stream, reason, end_stream),
         };
         let priority = pending.unwrap_or_else(|| self.field_priority());
-        let mut s = self.opening_stream(
+        let s = self.opening_stream(
             ServerStream {
+                last_output_end: OutputEnd::default(),
+                body_left: self.limits.max_body().0,
+                timeout: None,
                 priority,
                 request: state,
             },
+            receive,
             end_stream,
         );
-        if !end_stream {
-            s.receive = receive;
-        }
         let reply_to = ReplyTo {
             stream,
             method: s.role.method(),
@@ -493,13 +655,13 @@ impl Connection<Server> {
     /// Takes a section on an open stream as its trailers, or says what is
     /// wrong with that.
     fn receive_trailers(
-        s: &Stream<ServerStream>,
+        s: &Stream<Server>,
         list: &mut HeaderList,
         limits: &Limits,
         most: u32,
         end_stream: bool,
     ) -> Result<(), StreamError> {
-        if s.receive == Half::Ended {
+        if s.receiving() == Some(Body::Ended) {
             return Err(StreamError::StreamClosed);
         }
         fields::finish_trailers(
@@ -507,7 +669,7 @@ impl Connection<Server> {
             end_stream,
             most,
             fields::Trailers::Request(limits),
-            s.receive.remaining(),
+            s.receiving().and_then(Body::remaining),
         )
         .map_err(StreamError::Fields)
     }
@@ -571,16 +733,6 @@ impl Connection<Server> {
     #[must_use]
     pub fn priority(&self, stream: StreamId) -> Option<PriorityParams> {
         self.streams.get(&stream).map(|s| s.role.priority)
-    }
-
-    /// An open stream's `:protocol`, when its request was an extended
-    /// `CONNECT` (RFC 8441; [`Config::connect_protocol`]).
-    #[must_use]
-    pub fn protocol(&self, stream: StreamId) -> Option<&[u8]> {
-        match &self.streams.get(&stream)?.role.request {
-            RequestState::Accepted { protocol, .. } => protocol.as_deref(),
-            RequestState::Oversized { .. } => None,
-        }
     }
 
     /// Sends a response head (or an informational `1xx` head, which may

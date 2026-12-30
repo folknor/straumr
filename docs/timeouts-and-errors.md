@@ -105,7 +105,7 @@ that `Setting::bounds` gives.
 | `Limits::try_with_max_chunk_extension_bytes` | 16 KiB | For one message. Until it is set, no more than the header bytes. |
 | `Limits::try_with_max_interim_bytes` | 16 KiB | For one request, on HTTP/1.1. Until it is set, no more than the header bytes. |
 | `Limits::with_max_interim` | 16 | The setting, for one request. |
-| `Limits::with_max_body` | 1 MiB | The setting, on HTTP/1.1. The HTTP/2 engine leaves the length of a body to its driver. |
+| `Limits::with_max_body` | 1 MiB | HTTP/1.1 bodies and HTTP/2 request bodies, including requests without a declared length. |
 | `Limits::try_with_pipeline_depth` | 1 | The setting. |
 
 Lowering only `max_head_bytes` leaves the separate settings unchanged. Until explicitly
@@ -113,14 +113,14 @@ set, the chunk line follows a lower `max_start_line`, trailer fields follow a lo
 `max_headers`, and trailer bytes, chunk extension bytes and interim bytes follow a lower
 `max_header_bytes`. Raising those settings does not raise the dependent defaults.
 
-These are the settings of `h2::conn::Config`. `web::Http2` in `straumr-server` has setters of the
-same names for most of them. [Security](security.md#http2-negotiation-and-limits) says what each
+The shared settings of `h2::conn::Config` apply to `ServerConfig` and `ClientConfig`.
+`web::Http2` in `straumr-server` has setters of the same names for most of them. [Security](security.md#http2-negotiation-and-limits) says what each
 is for, and what the client and the servers use in place of these defaults.
 
 | HTTP/2 setting | Default | What determines it |
 | --- | --- | --- |
 | `Config::message_limits` | `Limits::new()` | Both roles apply section limits to incoming heads and trailers alongside the HPACK list size limit. |
-| `Config::try_max_concurrent_streams` | 100 | The setting. |
+| `Config::try_max_concurrent_streams` | 100 | Server admission and default budget sizing. Client admission defaults to the peer limit. |
 | `Config::try_stream_window` | 256 KiB | The setting. With `Connection::poll_at` it is where the adaptive window starts. |
 | `Config::try_connection_window` | 1 MiB | As the stream window. |
 | `Config::try_max_frame_size` | 16 KiB | The setting. |
@@ -129,7 +129,7 @@ is for, and what the client and the servers use in place of these defaults.
 | `Config::try_max_header_list_size` | 39424 B | Until it is set, as much as the request limits need. |
 | `Config::try_max_header_block` | 64 KiB | Until it is set, 64 KiB, or the header list size if that is more. |
 | `Config::max_continuations` | 36 | Until it is set, 32 and one more for each full 16 KiB of the header block. |
-| `Config::max_interim` | 16 | The setting. It does not follow the request limits. |
+| `ClientConfig::max_interim` | 16 | The setting. It does not follow the request limits. |
 | `Config::reset_budget` | 200, 4 for each response | Until it is set, two for each concurrent stream, as if there were at least 100. |
 | `Config::control_budget` | 1000, 10 for each piece of work | Until it is set, ten for each concurrent stream, as if there were at least 100. |
 | `Config::try_max_unread_answers` | 1000 | As the control budget. |

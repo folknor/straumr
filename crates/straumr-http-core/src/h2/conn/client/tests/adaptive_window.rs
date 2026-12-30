@@ -343,7 +343,7 @@ fn a_window_that_stays_carries_two_thirds_of_itself() {
     for window in [65_535, 100_000, 200_000, 300_000] {
         let mut link = Link::new(8 << 20, window);
         // As wide as it gets, so nothing grows.
-        link.client.bdp = Some(bdp::Bdp::new(crate::tuning::WIDEST_WINDOW));
+        link.client.config.growth = WindowGrowth::FIXED;
         let stream = link.open();
         link.run(1000, &[stream]);
         let came = link.run(1000, &[stream]);

@@ -7,7 +7,7 @@
 //! 2. Count the bytes received while it is out.
 //! 3. If they are more than half the window once it is acknowledged, the window
 //!    becomes twice as large as they are, or half as large again as it was if that
-//!    is more, up to [`WIDEST_WINDOW`].
+//!    is more, up to the configured ceiling.
 //!
 //! A peer that the window holds up does not always fill all of it in a sample. Some
 //! credit waits here for the next update (`credit_is_due`), and the peer can
@@ -17,7 +17,7 @@
 //!
 //! A sample can also hold more than the path carries in a round trip: what was here
 //! before the `PING` left, and what stood ahead of the answer at the peer. The window then
-//! ends wider than the path needs, and only [`WIDEST_WINDOW`] bounds it.
+//! ends wider than the path needs, and only the configured ceiling bounds it.
 //!
 //! No bandwidth is estimated, and no earlier sample speaks against growth. One that
 //! was taken when the round trip was shorter would do so for as long as the connection
@@ -27,76 +27,71 @@
 //!
 //! Every acknowledgment schedules the next sample, whether or not it grew
 //! the window, so sampling never stops after the first one (rama #1362).
-use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY, WIDEST_WINDOW};
+use super::OutputEnd;
+use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY};
 use std::time::Duration;
 use straumr_time::Reading;
 
 #[derive(Debug)]
 pub(super) struct Bdp {
-    /// The window the estimate stands at, in bytes.
-    window: u32,
+    ceiling: u32,
     /// Between samples: halves while the estimate grows, and quadruples
     /// (to [`LONGEST_SAMPLE_DELAY`]) once it holds still.
     delay: Duration,
     stable: u32,
     /// Bytes counted in the sample that is out.
     bytes: usize,
-    sent_at: Option<Reading>,
+    sample: Option<(Reading, OutputEnd)>,
     next_at: Option<Reading>,
 }
 
 use crate::tuning::STABLE_SAMPLES;
 impl Bdp {
-    pub(super) const fn new(window: u32) -> Self {
+    pub(super) const fn new(ceiling: u32) -> Self {
         Self {
-            window,
+            ceiling,
             delay: FIRST_SAMPLE_DELAY,
             stable: 0,
             bytes: 0,
-            sent_at: None,
+            sample: None,
             next_at: None,
         }
     }
 
-    /// `len` body bytes arrived at `now`. True when a `PING` should go out
-    /// to start a sample.
-    pub(super) fn data(&mut self, len: usize, now: Reading) -> bool {
+    /// Start the timer and record the write boundary together.
+    pub(super) fn data(&mut self, len: usize, now: Reading, send: impl FnOnce() -> OutputEnd) {
         if len == 0 || self.next_at.is_some_and(|at| now < at) {
-            return false;
+            return;
         }
         self.next_at = None;
         self.bytes = self.bytes.saturating_add(len);
-        if self.sent_at.is_some() {
-            return false;
+        if self.sample.is_none() {
+            self.sample = Some((now, send()));
         }
-        self.sent_at = Some(now);
-        true
     }
-
-    /// Whether a sample's `PING` is out.
-    pub(super) const fn sampling(&self) -> bool {
-        self.sent_at.is_some()
+    pub(super) fn can_ack(&self, consumed: OutputEnd) -> bool {
+        self.sample.is_some_and(|(_, at)| at <= consumed)
     }
 
     /// The sample's `PING` was acknowledged, and nobody said when. So
     /// nobody can say that the bytes came in a round trip, and the next `DATA` can
     /// begin another.
     pub(super) fn abandon(&mut self) {
-        self.sent_at = None;
+        self.sample = None;
         self.bytes = 0;
     }
 
     /// The sample's `PING` was acknowledged at `now`. A larger window to
     /// move to, if the sample earned one.
-    pub(super) fn pong(&mut self, now: Reading) -> Option<u32> {
-        let sent = self.sent_at.take()?;
+    pub(super) fn pong(&mut self, now: Reading, window: u32) -> Option<u32> {
+        let (sent, _) = self.sample.take()?;
         let bytes = std::mem::take(&mut self.bytes);
         // With both ends on one tick of the driver's clock there is no sign that the
         // bytes took a round trip and were not all here before.
         // A driver can change clocks between polls. As with an untimed
         // acknowledgement, discard the sample without adjusting the delay.
         let grown = if now.partial_cmp(&sent)?.is_gt() {
-            self.grow(bytes)
+            self.grow(bytes, window)
         } else {
             None
         };
@@ -110,14 +105,13 @@ impl Bdp {
         grown
     }
 
-    fn grow(&mut self, bytes: usize) -> Option<u32> {
+    fn grow(&self, bytes: usize, window: u32) -> Option<u32> {
         let twice = u32::try_from(bytes.saturating_mul(2)).unwrap_or(u32::MAX);
-        if self.window >= WIDEST_WINDOW || twice <= self.window {
+        if window >= self.ceiling || twice <= window {
             return None;
         }
-        let step = self.window.saturating_add(self.window.div_ceil(2));
-        self.window = twice.max(step).min(WIDEST_WINDOW);
-        Some(self.window)
+        let step = window.saturating_add(window.div_ceil(2));
+        Some(twice.max(step).min(self.ceiling))
     }
 
     fn hold(&mut self) {
@@ -134,14 +128,40 @@ impl Bdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tuning::WIDEST_WINDOW;
+    struct Receiver {
+        window: u32,
+        estimator: Bdp,
+    }
+    impl Receiver {
+        fn new(window: u32) -> Self {
+            Self {
+                window,
+                estimator: Bdp::new(WIDEST_WINDOW),
+            }
+        }
+        fn data(&mut self, n: usize, now: Reading) -> bool {
+            let mut sent = false;
+            self.estimator.data(n, now, || {
+                sent = true;
+                OutputEnd(17)
+            });
+            sent
+        }
+        fn pong(&mut self, now: Reading) -> Option<u32> {
+            let w = self.estimator.pong(now, self.window)?;
+            self.window = w;
+            Some(w)
+        }
+    }
 
     #[test]
     fn a_clock_change_discards_the_sample_and_allows_a_new_one() {
-        let mut b = Bdp::new(65_535);
+        let mut b = Receiver::new(65_535);
         let other = straumr_test_support::HandClock::new().time();
         assert!(b.data(65_535, Reading::system()));
         assert_eq!(b.pong(other), None);
-        assert!(!b.sampling());
+        assert!(!b.estimator.sample.is_some());
         assert!(b.data(48 * 1024, other));
         assert_eq!(b.pong(other + Duration::from_millis(1)), Some(96 * 1024));
     }
@@ -152,7 +172,7 @@ mod tests {
         // its own bytes.
         let t0 = Reading::system();
         let rtt = Duration::from_millis(20);
-        let mut b = Bdp::new(65_535);
+        let mut b = Receiver::new(65_535);
         assert!(b.data(16 * 1024, t0));
         assert_eq!(b.pong(t0 + rtt), None);
         let t1 = t0 + rtt + Duration::from_millis(200);
@@ -165,7 +185,7 @@ mod tests {
         // A link that delivers whatever the window allows each round trip.
         let rtt = Duration::from_millis(100);
         let mut now = Reading::system();
-        let mut b = Bdp::new(65_535);
+        let mut b = Receiver::new(65_535);
         let mut windows = vec![65_535u32];
         for _ in 0..40 {
             let window = *windows.last().unwrap_or(&65_535);
@@ -185,12 +205,12 @@ mod tests {
     #[test]
     fn one_sample_at_a_time_and_none_before_the_delay() {
         let t0 = Reading::system();
-        let mut b = Bdp::new(65_535);
+        let mut b = Receiver::new(65_535);
         assert!(b.data(10, t0));
         assert!(!b.data(10, t0), "a second ping while one is out");
-        assert!(b.sampling());
+        assert!(b.estimator.sample.is_some());
         let _ = b.pong(t0 + Duration::from_millis(10));
-        assert!(!b.sampling());
+        assert!(!b.estimator.sample.is_some());
         assert!(
             !b.data(10, t0 + Duration::from_millis(20)),
             "inside the delay"
@@ -202,7 +222,7 @@ mod tests {
     #[test]
     fn a_sample_that_took_no_time_does_not_count() {
         let now = Reading::system();
-        let mut b = Bdp::new(65_536);
+        let mut b = Receiver::new(65_536);
         assert!(b.data(65_536, now));
         assert_eq!(b.pong(now), None);
         let later = now + Duration::from_secs(1);
@@ -213,13 +233,13 @@ mod tests {
     #[test]
     fn sampling_observes_the_threshold_and_delay_cap() {
         let mut now = Reading::system();
-        let mut b = Bdp::new(65_536);
+        let mut b = Receiver::new(65_536);
         assert!(!b.data(0, now));
         let mut sample = |bytes| {
             now += LONGEST_SAMPLE_DELAY;
             assert!(b.data(bytes, now));
             now += Duration::from_millis(1);
-            (b.pong(now), b.delay)
+            (b.pong(now), b.estimator.delay)
         };
         for _ in 0..10 {
             assert_eq!(sample(32_768).0, None);
@@ -238,7 +258,7 @@ mod tests {
     #[test]
     fn a_longer_round_trip_does_not_end_the_growth() {
         let mut now = Reading::system();
-        let mut b = Bdp::new(65_535);
+        let mut b = Receiver::new(65_535);
         let mut window = 65_535;
         for trip in [10, 100, 100, 1000] {
             now += LONGEST_SAMPLE_DELAY;
@@ -264,7 +284,7 @@ mod tests {
             5 << 20,
         ] {
             let mut now = Reading::system();
-            let mut b = Bdp::new(65_535);
+            let mut b = Receiver::new(65_535);
             let mut window = 65_535u32;
             for _ in 0..40 {
                 now += LONGEST_SAMPLE_DELAY;
@@ -281,7 +301,7 @@ mod tests {
     #[test]
     fn a_slow_sample_does_not_grow_it() {
         let t0 = Reading::system();
-        let mut b = Bdp::new(1 << 20);
+        let mut b = Receiver::new(1 << 20);
         assert!(b.data(1000, t0));
         assert_eq!(b.pong(t0 + Duration::from_millis(50)), None);
         // An unsolicited acknowledgment is no sample.

@@ -377,7 +377,7 @@ fn h2_a_late_head_leaves_the_last_reply_its_time() {
     }
     let wire = client.output();
     answer(&mut conn, &mut link, &wire[..wire.len() - 1]);
-    assert!(conn.owed > OutputEnd::default() && conn.idle.is_none());
+    assert!(conn.engine.reply_end() > OutputEnd::default() && conn.idle.is_none());
 
     let now = later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
     conn.head_timeout(&mut link, &mut Context::from_waker(Waker::noop()), now);
