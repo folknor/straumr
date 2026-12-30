@@ -2963,16 +2963,11 @@ an operation changes something, and what is remembered about it, is answered by 
 - `change::Mutation` (13 variants), `Mutation::operation` and `Mutation::path`,
 - `client/prepared.rs`, one constructor per operation that pairs a call with a receipt,
 - `Client::refusal`, which lists the four operations with two operands,
-- `Display for Mutation`, which lists three of them,
+- `Display for Mutation`, which lists the four operations with two operands,
 - `Entry::history`, which lists what each variant retains,
 - `OPS` in `tests/suite/changes.rs`, a copy of the list of mutating operations.
 
-Two of these already differ. `refusal` treats `Symlink` as having two operands and attaches the
-mutation so that the error can show both, but `Display for Mutation` prints no target for it. A
-refused symlink reads `symlink /link: ...` without the second operand that was kept for that
-purpose.
-
-The pairing is also not enforced. `Client::call(calls::remove(path))` compiles, and sends a change
+The pairing is not enforced. `Client::call(calls::remove(path))` compiles, and sends a change
 that no ledger knows. Uploads do send writes past the ledger on purpose, with the checkpoint as
 the account, and nothing in the types tells the two apart.
 
@@ -2998,15 +2993,6 @@ They agree. The rule should be a constructor, `Entry::close(file, why)`, the onl
 close entry. `release` would also stop using two mechanisms for the same thing: today a read-only
 transient goes through the session's cleanup reserve and a dropped read-only `RemoteFile` goes
 through the ledger and the ordinary slots.
-
-## CON-167 - From `Fate` to `Outcome`
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`change::Fate` and `change::Outcome` differ by `Outcome::Stopped` only. The conversion is written
-three times: `Entry::outcome`, `Entry::into_report` (the refused arm again, to move instead of
-clone) and `Client::move_on` in `atomic.rs`. The third knows nothing of `Stopped`, which is right
-today. Give `Fate` one `into_outcome(self, progress: Option<WriteProgress>)`.
 
 ## CON-168 - Why did the SFTP session end?
 
@@ -3055,25 +3041,6 @@ means (`unwrap_or(UNSTATED_LIMIT)`). The rule belongs in `LimitNegotiation::effe
 returns a `Limits` full of `None` and leaves each reader to interpret that. A resolved
 `TransferLimits`, computed once after the handshake, would replace `read_chunk`, `window` and most of
 `write_ceiling`.
-
-## CON-171 - Does this handle belong to this session?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Client::check_file` compares the `Weak` of `RemoteFile::dropped_files` with the client's `Arc`.
-`Session::queue` compares the `SessionId` bound into the handle. Both return `ForeignHandle`. This
-is not one answer confirmed twice: they use different identities. The first is needed only because
-the check has to come before `begin_close` changes the permit count. Use `SessionId` in both, and
-make the queue pointer what it is, a return address.
-
-## CON-172 - How many files are open?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Client::issued` is a counter kept by hand: plus one in `open`, minus one in `begin_close`, minus
-`dropped.len()` in `adopt_dropped_files`. `RemoteFile::dropped_files: Option<Weak<..>>` is set to
-`None` to say "already accounted for". A permit owned by `RemoteFile`, moved into `DroppedFile` and
-released when the close is adopted, replaces the counter, the `Option` and the subtraction.
 
 ## CON-173 - What is a finished `Failure`, and in what order is it taken?
 

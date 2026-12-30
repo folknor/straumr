@@ -81,16 +81,7 @@ impl<T: Transport> Client<T> {
         use {Leftover as L, Publication as P};
         if let Some(atomic) = &mut self.atomic {
             if step == AtomicStep::Remove {
-                use crate::Outcome;
-                atomic.cleanup = Some(match fate {
-                    Fate::Done => Outcome::Done,
-                    Fate::Refused(code, message) => Outcome::Refused {
-                        code: *code,
-                        message: message.clone(),
-                    },
-                    Fate::Unknown => Outcome::Unknown,
-                    Fate::NotSent => Outcome::NotSent,
-                });
+                atomic.cleanup = Some(fate.clone().into_outcome(None));
             }
             if matches!(fate, Fate::Unknown) {
                 let record = atomic.record();

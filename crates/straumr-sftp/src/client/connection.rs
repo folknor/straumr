@@ -37,7 +37,7 @@ impl<T: Transport> Client<T> {
             limits: crate::LimitNegotiation::Absent,
             evidence: None,
             dropped_files: Arc::default(),
-            issued: 0,
+            file_permits: Arc::default(),
             transient: Vec::new(),
             changes: Changes::default(),
             atomic: None,

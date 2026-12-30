@@ -306,6 +306,19 @@ pub(crate) enum Fate {
     Unknown,
 }
 
+impl Fate {
+    pub(crate) fn into_outcome(self, progress: Option<WriteProgress>) -> Outcome {
+        let partial = progress.is_some_and(|p| p.confirmed != 0 && p.confirmed != p.length);
+        match self {
+            Self::Done | Self::NotSent if partial => Outcome::Stopped,
+            Self::Done => Outcome::Done,
+            Self::NotSent => Outcome::NotSent,
+            Self::Refused(code, message) => Outcome::Refused { code, message },
+            Self::Unknown => Outcome::Unknown,
+        }
+    }
+}
+
 impl From<Status> for Fate {
     fn from(status: Status) -> Self {
         Self::Refused(status.code, ForeignText::new(status.message))
@@ -334,7 +347,7 @@ pub(crate) struct DroppedFile {
 }
 
 /// Where the files of a session go when they are dropped, on any thread.
-pub(crate) type DroppedFiles = crate::locks::DroppedLock<Vec<DroppedFile>>;
+pub(crate) type DroppedFiles = crate::locks::DroppedLock<Vec<(DroppedFile, std::sync::Weak<()>)>>;
 
 /// One purpose per outstanding request. Atomic steps are accounted for
 /// by the upload record, never by a second public receipt.
@@ -450,9 +463,10 @@ impl Entry {
     }
 
     fn into_report(self) -> DroppedChange {
+        let progress = self.progress();
         let outcome = match self.state {
-            State::Final(Fate::Refused(code, message)) => Outcome::Refused { code, message },
-            _ => self.outcome(),
+            State::Final(fate) => fate.into_outcome(progress),
+            _ => Outcome::Unknown,
         };
         DroppedChange {
             id: self.id,
@@ -478,21 +492,13 @@ impl Entry {
         let State::Final(fate) = &self.state else {
             return Outcome::Unknown;
         };
-        let partial = match self.change {
-            Mutation::Write { progress, .. } => {
-                progress.confirmed != 0 && progress.confirmed != progress.length
-            }
-            _ => false,
-        };
-        match fate {
-            Fate::Done | Fate::NotSent if partial => Outcome::Stopped,
-            Fate::Done => Outcome::Done,
-            Fate::NotSent => Outcome::NotSent,
-            Fate::Refused(code, message) => Outcome::Refused {
-                code: *code,
-                message: message.clone(),
-            },
-            Fate::Unknown => Outcome::Unknown,
+        fate.clone().into_outcome(self.progress())
+    }
+
+    fn progress(&self) -> Option<WriteProgress> {
+        match self.change {
+            Mutation::Write { progress, .. } => Some(progress),
+            _ => None,
         }
     }
 

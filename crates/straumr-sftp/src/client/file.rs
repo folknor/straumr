@@ -12,23 +12,25 @@ use super::*;
 #[must_use = "dropping this file schedules it for cleanup"]
 pub struct RemoteFile {
     pub(crate) handle: Handle,
-    pub(crate) dropped_files: Option<std::sync::Weak<DroppedFiles>>,
+    pub(crate) dropped_files: std::sync::Weak<DroppedFiles>,
+    permit: Option<std::sync::Weak<()>>,
     pub(crate) path: RemotePath,
     pub(crate) options: OpenOptions,
 }
 
 impl Drop for RemoteFile {
     fn drop(&mut self) {
-        if let Some(queue) = self
-            .dropped_files
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
+        if let Some(permit) = self.permit.take()
+            && let Some(queue) = self.dropped_files.upgrade()
         {
-            queue.lock().push(DroppedFile {
-                handle: self.handle.clone(),
-                path: self.path.clone(),
-                writes: self.options.writes(),
-            });
+            queue.lock().push((
+                DroppedFile {
+                    handle: self.handle.clone(),
+                    path: self.path.clone(),
+                    writes: self.options.writes(),
+                },
+                permit,
+            ));
         }
     }
 }
@@ -63,7 +65,7 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         // Settlement above drains previously surrendered permits before
         // another open can use one. A concurrent drop stays charged until adoption.
-        if self.issued >= crate::session::MAX_OPEN_FILES {
+        if Arc::weak_count(&self.file_permits) >= crate::session::MAX_OPEN_FILES {
             return Err(Error::LimitExceeded(Limit::OpenFiles).into());
         }
         let handle = if options.changes() {
@@ -79,10 +81,10 @@ impl<T: Transport> Client<T> {
                 (op, Err(status)) => return Err(refused(op, status, path)),
             }
         };
-        self.issued += 1;
         Ok(RemoteFile {
             handle,
-            dropped_files: Some(Arc::downgrade(&self.dropped_files)),
+            dropped_files: Arc::downgrade(&self.dropped_files),
+            permit: Some(Arc::downgrade(&self.file_permits)),
             path: path.clone(),
             options,
         })
@@ -109,15 +111,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_file(&self, file: &RemoteFile) -> Result<()> {
-        if file
-            .dropped_files
-            .as_ref()
-            .is_some_and(|owner| owner.as_ptr() == Arc::as_ptr(&self.dropped_files))
-        {
-            Ok(())
-        } else {
-            Err(Error::ForeignHandle)
-        }
+        file.handle.check(self.id(), None)
     }
 
     pub(crate) async fn file_attrs(&mut self, file: &RemoteFile) -> Res<Attrs> {
@@ -151,8 +145,7 @@ impl<T: Transport> Client<T> {
     /// public call.
     pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<u64> {
         self.check_file(&file)?;
-        file.dropped_files = None;
-        self.issued -= 1;
+        file.permit = None;
         let change = Mutation::CloseFile {
             path: file.path.clone(),
         };

@@ -148,7 +148,8 @@ pub(crate) struct Client<T: Transport> {
     options: SessionOptions,
     limits: crate::LimitNegotiation,
     dropped_files: Arc<DroppedFiles>,
-    issued: usize,
+    // Each public file owns one weak reference until explicit close or adoption.
+    file_permits: Arc<()>,
     /// Handles opened by an operation for its own use.
     transient: Vec<DroppedFile>,
     /// The changes asked for, those of dropped calls and files included.
@@ -340,8 +341,7 @@ impl<T: Transport> Client<T> {
     fn adopt_dropped_files(&mut self) {
         let dropped = std::mem::take(&mut *self.dropped_files.lock());
         let usable = self.is_usable();
-        self.issued -= dropped.len();
-        for file in dropped {
+        for (file, _permit) in dropped {
             self.changes.file_dropped(file, usable);
         }
     }
