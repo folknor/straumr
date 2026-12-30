@@ -3265,26 +3265,10 @@ truly needs its own binary, so `freed` and `counting` tests stay apart.
 
 ## CON-186 - "Which threads are ours, and what are they called?"
 
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-`straumr_diagnostics::ThreadRole` owns the names, with `name()` public and `PREFIX` private.
-`straumr-test-support/src/roles.rs` has a second `ThreadRole` with three spelled-out names. More
-literals:
-
-- `"straumr-offload"` in `family-tests/tests/dialling.rs` and `straumr-http/src/tls/roots.rs`
-- `"straumr-aside"` in `straumr-proxy/src/pac/script/names/tests.rs`
-- `"straumr-lookup"` in `straumr-proxy/src/work.rs`
-- `"straumr-http-"`, `"straumr-read"` and `"straumr-stderr"` in `devtools/bench`
-
-Counting by `/proc/self/task/*/comm` is written twice, in `roles.rs` and in the bench's `procfs.rs`.
-
-A renamed role makes `count()` return 0 and `current()` false. Tests that wait for "none left" would
-pass. The module says each use must also observe a live thread, but nothing enforces it.
-
-The copy is not needed: `test-support` depends on `straumr-time`, which already depends on
-`straumr-diagnostics`. Only the `observer` *feature* has to stay optional, not the crate. Make
-`ThreadRole::thread_name()` public in diagnostics, delete the second enum, and leave one function,
-`live_threads(ThreadRole)`, in the kit.
+ThreadRole now supplies names to the builder, tests and benchmarks, and they
+share one task scan. The remaining question is how to require a positive
+observation before accepting zero. The worker and TLS tests check this today,
+but live_threads does not enforce that sequence for new callers.
 
 ## CON-187 - "How is a child process bounded, reaped and heard?"
 
@@ -3412,13 +3396,6 @@ Numbers from tests and benches cannot be compared.
 `alloc.rs` and `straumr-test-support/src/counting.rs` are two counting allocators. They answer different questions (all threads and size classes against one thread), so this is a duplicate of code and
 not of a decision. Leave it, but use one definition of whether a reallocation is an allocation: `counting.rs` counts it as one, `alloc.rs` does not. Figures from tests and benches with the
 same name do not agree.
-
-## CON-195 - Is an unreadable `/proc` a broken host or a reason to skip?
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-**`ThreadRole::count` skips** instead of failing if `/proc` cannot be read. On Linux that is
-a broken host, which elsewhere (`lacking`) fails the test. Two policies for one question.
 
 ## CON-196 - How is a scratch directory named?
 

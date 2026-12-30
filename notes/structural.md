@@ -6473,14 +6473,10 @@ instant to its interval.
 
 ## STR-333 - Outcomes of the test kit that exist only as prose
 
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-`Guard`, `Progress`, `watched`, `joined`, `eventually` and `Server` fail by panic text, and their
-own tests match on substrings. That suits a test's end. It does not suit composition: three modules
-in the kit and one in sftp each have a private `fn failure(..) -> String` that downcasts a panic
-(`clock.rs`, `guard.rs`, `thread.rs`, `straumr-sftp/tests/suite/common/peer/tests.rs`).
-The clock's `failed: Option<String>` is the same thing as state. A small `enum Hang { Work,
-ThreadEnd, Interrupt, Condition }` rendered once would do, with one `panic_text`.
+The test kit now shares panic_text. Guard, Progress, watched, joined, eventually
+and Server still communicate failures through panic messages, and the manual
+clock stores a failure as Option<String>. Decide which failures need typed
+outcomes for composition and where to render them for the test.
 
 ## STR-334 - Give the test kit a directory
 
