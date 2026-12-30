@@ -66,6 +66,11 @@ fn web_contract_forwarded_element_grammar() {
         )
     };
     for invalid in [
+        "for= 1.2.3.4",
+        "for=1.2.3.4;proto=\thttps",
+        "for=1.2.3.4;proto=h t",
+        "for=1.2.3.4 ;proto=https",
+        "for=1.2.3.4; proto=https",
         "for=\"192.0.2.1:_\"",
         "for=\"192.0.2.1:_invalid:port\"",
         "for=192.0.2.1;proto=http;Proto=https",

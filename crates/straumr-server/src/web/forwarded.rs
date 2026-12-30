@@ -1,7 +1,7 @@
 //! Client IP resolution. Choose one forwarding header per listener.
 use crate::RequestMessage;
 use std::net::{IpAddr, Ipv6Addr};
-use straumr_http_core::grammar::{is_ows, is_token, trim_ows};
+use straumr_http_core::grammar::{is_ows, is_token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forwarding {
@@ -282,19 +282,19 @@ fn for_each_pair<'e>(
 ) -> Result<(), WalkProblem> {
     let mut rest = element;
     loop {
-        let rest_trim = trim_ows(rest);
-        if rest_trim.is_empty() {
+        // RFC 7239 §4 allows OWS at comma boundaries only. RevElements strips it.
+        if rest.is_empty() {
             return Err(WalkProblem::Malformed);
         }
-        let eq = rest_trim
+        let eq = rest
             .iter()
             .position(|&b| b == b'=')
             .ok_or(WalkProblem::Malformed)?;
-        let name = &rest_trim[..eq];
+        let name = &rest[..eq];
         if !is_token(name) {
             return Err(WalkProblem::Malformed);
         }
-        let after = &rest_trim[eq + 1..];
+        let after = &rest[eq + 1..];
         let (value, tail) = if after.first() == Some(&b'"') {
             let close = after[1..]
                 .iter()
@@ -307,14 +307,13 @@ fn for_each_pair<'e>(
             (value, &after[close + 2..])
         } else {
             let end = after.iter().position(|&b| b == b';').unwrap_or(after.len());
-            let value = trim_ows(&after[..end]);
+            let value = &after[..end];
             if !is_token(value) {
                 return Err(WalkProblem::Malformed);
             }
             (value, &after[end..])
         };
         f(name, value)?;
-        let tail = trim_ows(tail);
         if tail.is_empty() {
             return Ok(());
         }

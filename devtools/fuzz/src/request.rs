@@ -524,8 +524,9 @@ fn node(text: &str) -> Option<IpAddr> {
 }
 
 /// The address in the `for` of an element. The parameters have to be sound, each of them there
-/// once and none of them empty. White space is allowed around each, and before the value of one
-/// that is no quoted text.
+/// once and none of them empty.
+/// Only the comma list permits surrounding whitespace. Each pair must match
+/// token "=" (token / quoted-string) exactly.
 fn sender(element: &[u8]) -> Option<IpAddr> {
     let mut names = BTreeSet::new();
     let (mut found, mut begin) = (None, 0);
@@ -534,13 +535,13 @@ fn sender(element: &[u8]) -> Option<IpAddr> {
         .filter(|&at| element[..at].iter().filter(|&&b| b == b'"').count() % 2 == 0)
         .collect();
     for end in ends {
-        let pair = bare(&element[begin..end]);
+        let pair = &element[begin..end];
         begin = end + 1;
         let equals = pair.iter().position(|&b| b == b'=')?;
         let (name, value) = (&pair[..equals], &pair[equals + 1..]);
         let value = match value {
             [b'"', inner @ .., b'"'] if !inner.contains(&b'"') => inner,
-            value if is_token(bare(value)) => bare(value),
+            value if is_token(value) => value,
             _ => return None,
         };
         if !is_token(name) || !names.insert(name.to_ascii_lowercase()) {
@@ -1038,10 +1039,15 @@ pub const TARGETS: &[Target] = &[
                 seed(
                     "through others",
                     choice(0, 7),
-                    b"for=1.2.3.4, For=\"[2001:db8::1]:_p\"\nby=\"a, b\" ; for=10.0.0.2, for=\"10.0.0.3:80\"",
+                    b"for=1.2.3.4, For=\"[2001:db8::1]:_p\"\nby=\"a, b\";for=10.0.0.2, for=\"10.0.0.3:80\"",
                     &["hops"],
                 ),
                 seed("too many", choice(0, 1), b"for=10.0.0.2, for=10.0.0.3", &["too many hops"]),
+                seed("before equals", choice(0, 7), b"for =1.2.3.4", &["malformed"]),
+                seed("after equals", choice(0, 7), b"for= 1.2.3.4", &["malformed"]),
+                seed("inside token", choice(0, 7), b"for=1.2.3.4;x=a\tb", &["malformed"]),
+                seed("before semicolon", choice(0, 7), b"for=1.2.3.4 ;x=a", &["malformed"]),
+                seed("after semicolon", choice(0, 7), b"for=1.2.3.4; x=a", &["malformed"]),
                 seed("a name", choice(0, 7), b"for=unknown", &["malformed"]),
                 seed("twice", choice(0, 7), b"for=192.0.2.9;for=192.0.2.9", &["malformed"]),
                 seed("a mark that a client has left open", choice(0, 7), b"for=\"x, for=192.0.2.9", &["header"]),
