@@ -1298,41 +1298,6 @@ stale. Whoever takes it over is recorded as `Dial` and gets no replay, although 
 Decide replay from a property of the connection (idle or unattended since when) and record it with
 the reservation.
 
-## CON-102 - Which failures mean that the connection went away under the request?
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-- `policy.rs::repeats`: `ConnectionClosed`, `Transport`, `Truncated`, `GoAway`, `PingTimeout`.
-- `Display for Error`, for adding the peer's `GOAWAY`: `ConnectionClosed`, `Transport`,
-  `Truncated`, `OriginTls`, `ProxyTls`, `PingTimeout`.
-- `Session::refusal`: anything becomes `ConnectionClosed` if the request had not begun.
-- `straumr-proxy` `document.rs::judge`: `Truncated`, `Transport`, `ConnectionClosed`.
-- The rustdoc of `Replay::StaleConnection`, in prose.
-
-They differ on TLS. A pooled connection that the server ends with an alert is `OriginTls` for a
-request that has begun, and is not replayed. For one still queued on the same connection it is
-`ConnectionClosed`, and is. The unit test in `policy.rs` lists `OriginTls` among the kinds that
-are not repeated, so this may be meant, but the difference then hangs on a race. The pump knows
-the fact. Record "the connection ended" in `session::Loss` and stop inferring it from kinds.
-
-## CON-103 - Did it run out of time, and whose fault is it?
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-*Time:* `ErrorKind::classification().timeout`, behind `Error::is_timeout`, counts the client's own
-limits. `straumr-proxy/src/pac/script/load.rs::ran_out` counts `TotalTimeout`, `ConnectTimeout`,
-`DialError::Silent` and `DialError::Expired`. Both can be right for their purpose, but the second
-exists because the first cannot say "the system gave up waiting".
-
-*Fault:* `HttpFailure::level` in the diagnostics treats local, socket, worker and TLS setup
-failures as this host's, but not a cancelled task. `Says::Here` in `load.rs` takes `TlsSetup` and
-all of `Local(_)`, a cancelled task included, and that choice decides whether a PAC failure is
-cached. `straumr-ws` counts only `Local(Socket)` among its connect failures and puts the other
-local ones under `Connector`.
-
-**Wanted:** one method beside the kinds, `ErrorKind::party() -> Party { Request, Host, Peer, Proxy,
-Time }`, or two if time is orthogonal, with the three consumers built on it.
-
 ## CON-105 - Content coding in the HTTP client when resuming a download
 
 In `crates/straumr-http/src/resume.rs`, a present Content-Encoding must be a
@@ -1460,17 +1425,6 @@ this family a `ConnectionAborted` without a system code is a *timeout* in disgui
 (`straumr_time::over`). Every test list accepts it as "the client left", so a server-side timeout in
 a peer is excused as a disconnect. The question should have one function in `straumr-time`, beside
 `over`, that knows this distinction. The kit's peers should use it.
-
-## CON-111 - Local failure or timeout, when both hold? (they disagree)
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-- `race.rs` (`Window::Complete`): a local failure beats `Expired`, and the documentation of `DialContext::dial` promises it.
-- `transport.rs::Target::dial`: if the error is `Local` and the deadline has passed, it is reported as `ErrorKind::ConnectTimeout` with the local error as its source.
-- `transport.rs`, `Unix::connect`: `Local` stays `ErrorKind::Local(Socket)`, whatever the time.
-- `straumr-proxy/src/connector/attempt.rs::undialled` and `accept`: `Local` stays local.
-
-The same event therefore gives `ConnectTimeout` directly, and `Local(Socket)` through a proxy or a Unix socket. It decides whether `Error::is_timeout` is true. Owner: `Error::from_dial`, given the deadline.
 
 ## CON-112 - How much of the request has the transport taken, and has any of the password left?
 
