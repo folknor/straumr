@@ -241,7 +241,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
             &limit,
             move |req| {
                 entered.send(()).unwrap();
-                match req.body.blocking().collect(BodyLimit(1 << 20)) {
+                match req.body().blocking().collect(BodyLimit(1 << 20)) {
                     Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
                     Err(error) => error.into(),
                 }

@@ -103,7 +103,7 @@ pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting}
 pub use method::{Method, MethodSet, fallback_method};
 #[cfg(feature = "client")]
 pub use out::request::{Request, Submission};
-pub use out::response::Response;
+pub use out::response::{AnswerHead, Handoff, Head, Payload, Response, Whole, Wire};
 #[cfg(feature = "client")]
 pub use parse::response::{ParsedResponse, ResponseContext, ResponseHead, parse_response_head};
 pub use parse::{
@@ -120,7 +120,9 @@ pub use raw::{
 };
 pub use scheme::{Scheme, Transport, WebScheme};
 pub use server::{PreparedResponse, Progress, ResponseSource, ServerConn, ServerEvent};
-pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};
+pub use status::{
+    AnswerStatus, FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass,
+};
 pub use write::{BodyPlan, Output, ResponseHeadRef};
 
 /// Drivers move these between threads.

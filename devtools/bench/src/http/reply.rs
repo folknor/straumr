@@ -160,7 +160,7 @@ impl Work {
         if self.fields.is_empty() {
             return true;
         }
-        let head = request.head.view();
+        let head = request.head();
         let ours = head
             .headers()
             .filter(|(name, _)| name.starts_with("x-bench-"));
@@ -171,12 +171,10 @@ impl Work {
         if !self.complete(request) {
             return Response::new(FinalStatus::BAD_REQUEST).into();
         }
-        let ok = self
-            .headers
-            .iter()
-            .fold(Response::new(FinalStatus::OK), |head, (name, value)| {
-                head.header(name, value)
-            });
+        let ok = self.headers.iter().fold(
+            straumr_server::Head::new(FinalStatus::OK),
+            |head, (name, value)| head.header(name, value),
+        );
         let content = self.content;
         let known = (!self.kind.chunked()).then_some(content.len() as u64);
         let pieces = || futures_lite::stream::iter(content.chunks(PIECE).map(io::Result::Ok));

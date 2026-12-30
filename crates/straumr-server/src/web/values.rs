@@ -21,7 +21,7 @@ use std::{
 ///     Ok::<_, NoValue>(Response::text(FinalStatus::OK, &user.0))
 /// })
 /// .layer(|mut req, next| async move {
-///     if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+///     if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
 ///         return reply;
 ///     }
 ///     req.values.insert(User("eve".into()));

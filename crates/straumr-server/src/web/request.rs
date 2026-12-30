@@ -73,8 +73,8 @@ pub(crate) struct Pending {
 impl Pending {
     pub fn attach(self, body: Body) -> Request {
         Request {
+            body: body.described(&self.head.view()),
             head: self.head,
-            body,
             info: self.info,
             threads: Some(self.threads),
             route_unknown_expectations: self.route_unknown_expectations,
@@ -140,8 +140,8 @@ impl ContextInfo {
     }
 }
 pub struct Request {
-    pub head: OwnedRequestHead,
-    pub body: Body,
+    head: OwnedRequestHead,
+    body: Body,
     info: ContextInfo,
     pub params: Params,
     /// What the layers so far have attached for those after them and for the handler,
@@ -170,12 +170,6 @@ pub(super) fn uncoded_token() -> &'static str {
     straumr_http_core::ContentCoding::Identity.token()
 }
 
-/// Whether the content that this head describes is in a coding, known here or not. `identity`
-/// is none, and neither is an empty field.
-pub(super) fn is_coded(head: &crate::RequestHead<'_>) -> bool {
-    head.header_list("content-encoding")
-        .any(|coding| !coding.eq_ignore_ascii_case(uncoded_token().as_bytes()))
-}
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
@@ -186,14 +180,89 @@ impl std::fmt::Debug for Request {
     }
 }
 impl Request {
-    /// Construct an in-process request from a validated head and decoded bytes,
-    /// such as the head of another request. [`build`](Self::build) makes one
-    /// from its parts. Nothing compares the two: a route's limit is on the
-    /// bytes, whatever length the head declares.
-    pub fn new(head: OwnedRequestHead, data: Vec<u8>) -> Self {
+    /// Construct an in-process request and reconcile framing with the supplied bytes.
+    pub fn new(head: OwnedRequestHead, data: Vec<u8>) -> Result<Self, crate::UsageError> {
         Self::with_info(head, data, ContextInfo::default())
     }
-
+    /// The current head. Changes to content go through [Self::replace_content].
+    pub fn head(&self) -> crate::RequestHead<'_> {
+        self.head.view()
+    }
+    /// The content and its declaration.
+    pub fn content(&self) -> &Body {
+        &self.body
+    }
+    /// Give the content to a reader or another owner.
+    pub fn body(self) -> Body {
+        self.body
+    }
+    /// Take the content, leaving further reads unavailable.
+    pub fn take_body(&mut self) -> Body {
+        self.body.take()
+    }
+    /// Read without detaching the content or replacing its declaration.
+    pub fn reader(&mut self) -> &mut (dyn futures_lite::AsyncRead + Send + Unpin) {
+        &mut self.body
+    }
+    pub fn watch(&mut self, watcher: impl super::BodyWatch) {
+        self.body.watch(watcher);
+    }
+    pub(super) fn set_path(&mut self, path: &str) -> Result<(), crate::UsageError> {
+        self.head.set_path(path)
+    }
+    pub(super) fn admit(
+        &mut self,
+        limit: crate::BodyLimit,
+        limits: &Arc<super::CollectionLimits>,
+    ) -> bool {
+        self.body.set_collection(limits);
+        self.body.enter(limit).is_ok()
+    }
+    pub(super) fn refuse_upload(&mut self) {
+        self.body.refuse();
+    }
+    pub(super) fn park_upload(&mut self, parked: bool) {
+        self.body.park(parked);
+    }
+    pub(super) async fn receive(
+        &mut self,
+        mode: super::body::ReadMode,
+    ) -> Result<Vec<u8>, crate::BodyError> {
+        self.body.receive(mode).await
+    }
+    /// Install decoded bytes and any remaining Content-Encoding list atomically.
+    /// The media type stays the same. A rejected header leaves the old content intact.
+    pub fn replace_content(
+        &mut self,
+        data: Vec<u8>,
+        codings: Option<&str>,
+    ) -> Result<(), crate::UsageError> {
+        self.head.set_headers(&[
+            ("content-encoding", codings.map(str::as_bytes)),
+            ("transfer-encoding", None),
+            ("content-length", Some(data.len().to_string().as_bytes())),
+        ])?;
+        self.body = Body::from(data).described(&self.head.view());
+        Ok(())
+    }
+    /// Route the same upload under a different head. The body keeps its
+    /// declaration, read position and all limits it has met.
+    pub fn replace_head(&mut self, mut head: OwnedRequestHead) -> Result<(), crate::UsageError> {
+        let old = self.head.view();
+        let mut changes = Vec::new();
+        for name in [
+            "content-encoding",
+            "content-type",
+            "transfer-encoding",
+            "content-length",
+        ] {
+            changes.push((name, None));
+            changes.extend(old.header_all(name).map(|v| (name, Some(v))));
+        }
+        head.set_headers(&changes)?;
+        self.head = head;
+        Ok(())
+    }
     /// Keep the constraint through nested calls, even on another thread.
     pub(super) fn blocking(&self) -> bool {
         self.driver.blocking
@@ -225,17 +294,30 @@ impl Request {
     }
 
     /// Construct an in-process request with an explicit connection context.
-    pub fn with_info(head: OwnedRequestHead, data: Vec<u8>, info: ContextInfo) -> Self {
-        Self {
+    pub fn with_info(
+        mut head: OwnedRequestHead,
+        data: Vec<u8>,
+        info: ContextInfo,
+    ) -> Result<Self, crate::UsageError> {
+        let len = data.len() as u64;
+        if head.view().content_length().unwrap_or(0) != len
+            || head.view().header("transfer-encoding").is_some()
+        {
+            head.set_headers(&[
+                ("transfer-encoding", None),
+                ("content-length", Some(len.to_string().as_bytes())),
+            ])?;
+        }
+        Ok(Self {
+            body: Body::from(data).described(&head.view()),
             head,
-            body: Body::from(data),
             info,
             params: Params::default(),
             values: Values::new(),
             route_unknown_expectations: false,
             threads: None,
             driver: Driver::default(),
-        }
+        })
     }
     /// What goes wrong with a request that no driver has made reaches the diagnostics
     /// alone. That it was refused is for its caller to see, in the reply.
@@ -281,8 +363,8 @@ impl Request {
     /// are. For senders that get the type wrong there is
     /// [`json_any_type`](Self::json_any_type). Content in a coding, such as gzip, is a
     /// [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding), and the body stays
-    /// as it was as well. This looks at the coding also if the body is empty, which a route
-    /// takes without [`Route::any_content_coding`](super::Route::any_content_coding).
+    /// as it was as well. This includes empty bodies, even on a route with
+    /// [`Route::any_content_coding`](super::Route::any_content_coding).
     ///
     /// Content that is no JSON, or none for a `T`, is a
     /// [`BodyError::Content`](crate::BodyError::Content), which says [which of the

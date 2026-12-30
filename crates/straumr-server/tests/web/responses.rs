@@ -31,7 +31,7 @@ fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
 fn invalid_stream_never_runs_and_fallback_respects_head() {
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::writer(Response::new(straumr_server::FinalStatus::OK), None, |_| {
+        Reply::writer(straumr_server::FinalStatus::OK, None, |_| {
             panic!("rejected producer")
         })
         .header("invalid field", "value")
@@ -50,15 +50,6 @@ fn invalid_stream_never_runs_and_fallback_respects_head() {
             }
         );
     }
-    for reply in [
-        Reply::from(Response::new(straumr_server::FinalStatus::OK).chunked()),
-        Reply::from(Response::switching_protocols("ws")),
-        Reply::upgrade(Response::text(straumr_server::FinalStatus::OK, "body"), ()),
-    ] {
-        assert_eq!(reply.response().status(), 500);
-        assert!(reply.response().closes());
-        assert!(reply.error().is_some());
-    }
 }
 
 /// Otherwise a script sees a refusal by its browser and not the status.
@@ -76,12 +67,10 @@ fn what_goes_out_in_place_of_a_reply_has_the_cors_headers() {
             Reply::upgrade(Response::switching_protocols("demo"), ())
         });
         app.route(Method::GET, "/empty", BodyLimit(0), |_| async {
-            Reply::writer(Response::new(FinalStatus::OK), Some(0), |out| {
-                out.write_all(b"x")
-            })
+            Reply::writer(FinalStatus::OK, Some(0), |out| out.write_all(b"x"))
         });
         app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
-            Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()))
+            Reply::writer(FinalStatus::OK, None, |_| Ok(()))
         });
     };
     let open = |out: &str| {
@@ -165,7 +154,7 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
         "/",
         BodyLimit(0),
         |req| async move {
-            assert!(req.head.view().has_unknown_expectation());
+            assert!(req.head().has_unknown_expectation());
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -200,7 +189,7 @@ fn web_contract_nested_miss_has_no_route_parameters() {
             inner.call(req).await
         }
     });
-    let reply = block_on(outer.call(Request::new(head(""), Vec::new())));
+    let reply = block_on(outer.call(Request::new(head(""), Vec::new()).unwrap()));
     assert_eq!(reply.response().status(), 404);
 }
 

@@ -8,8 +8,7 @@
 //!     |call| call.head.view().query() == Some("page=1")
 //!         && call.head.view().header("x-test") == Some(&b"yes"[..])
 //!         && call.body == b"download",
-//!     |_| Reply::new(Response::new(straumr_server::FinalStatus::OK))
-//!         .stream(Some(6), [b"abc".to_vec(), b"def".to_vec()])
+//!     |_| Reply::stream(straumr_server::FinalStatus::OK, Some(6), [b"abc".to_vec(), b"def".to_vec()])
 //!         .head_delay(Duration::from_millis(5))
 //!         .chunk_delay(Duration::from_millis(5))
 //!         .cut_off(4),
@@ -122,25 +121,35 @@ impl Script {
 /// A final reply and the timing or transport behavior to apply to it.
 #[must_use]
 pub struct Reply {
-    response: Response,
-    chunks: Vec<Vec<u8>>,
+    answer: Answer,
     head_delay: Duration,
     chunk_delay: Duration,
     cut_off: Option<usize>,
     reset: bool,
-    hand_off: bool,
+}
+enum Answer {
+    Whole(Response),
+    Stream(crate::Head, Option<u64>, Vec<Vec<u8>>),
+    Handoff(Response<crate::Handoff>),
 }
 
 impl Reply {
+    /// A complete response. A switch requires [Self::hand_off].
+    ///
+    /// ```compile_fail
+    /// use straumr_server::{Response, stub::Reply};
+    /// Reply::new(Response::switching_protocols("demo"));
+    /// ```
     pub fn new(response: Response) -> Self {
+        Self::answer(Answer::Whole(response))
+    }
+    fn answer(answer: Answer) -> Self {
         Self {
-            response,
-            chunks: Vec::new(),
+            answer,
             head_delay: Duration::ZERO,
             chunk_delay: Duration::ZERO,
             cut_off: None,
             reset: false,
-            hand_off: false,
         }
     }
 
@@ -166,25 +175,27 @@ impl Reply {
     }
 
     /// Compute Content-Length from all supplied chunks.
-    pub fn complete_stream(self, chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
+    pub fn complete_stream(
+        head: impl Into<crate::Head>,
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Self {
         let chunks: Vec<_> = chunks.into_iter().collect();
         let length = chunks.iter().map(|chunk| chunk.len() as u64).sum();
-        self.stream(Some(length), chunks)
+        Self::stream(head, Some(length), chunks)
     }
 
     /// Assert a length, including a deliberately incorrect one. Use
     /// `None` for chunked HTTP/1.1 (close-delimited on HTTP/1.0).
     pub fn stream(
-        mut self,
+        head: impl Into<crate::Head>,
         length: Option<u64>,
         chunks: impl IntoIterator<Item = Vec<u8>>,
     ) -> Self {
-        self.response = match length {
-            Some(length) => self.response.content_length(length),
-            None => self.response.chunked(),
-        };
-        self.chunks = chunks.into_iter().collect();
-        self
+        Self::answer(Answer::Stream(
+            head.into(),
+            length,
+            chunks.into_iter().collect(),
+        ))
     }
 
     /// Close after this many payload bytes, preserving the original framing
@@ -207,12 +218,9 @@ impl Reply {
     }
 
     /// Send a scripted 101, or a 2xx to CONNECT, and close where the other
-    /// protocol would begin: a tunnel that dies as soon as it opens. Without
-    /// this, such a response is answered 500 like any other the stub cannot
-    /// honour, and so is a response marked with it that hands nothing off.
-    pub fn hand_off(mut self) -> Self {
-        self.hand_off = true;
-        self
+    /// protocol would begin.
+    pub fn hand_off(head: Response<crate::Handoff>) -> Self {
+        Self::answer(Answer::Handoff(head))
     }
 
     fn reply(
@@ -225,19 +233,20 @@ impl Reply {
         let deadline = driver.io.write_deadline();
         let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::from);
         pause(self.head_delay)?;
-        let response = self.response;
-        let candidate = if self.hand_off == conn.would_hand_off(response.status()) {
-            Ok(response)
-        } else {
-            Err(Failed::application(
-                (if self.hand_off {
-                    crate::HandoffRefused::Unexpected
-                } else {
-                    crate::HandoffRefused::Missing
-                })
-                .into(),
-            ))
+        let (response, chunks, offered) = match self.answer {
+            Answer::Whole(response) => (response.into_wire(), Vec::new(), false),
+            Answer::Stream(head, length, chunks) => {
+                let response = match length {
+                    Some(n) => head.content_length(n),
+                    None => head.chunked(),
+                };
+                (response, chunks, false)
+            }
+            Answer::Handoff(head) => (head.into_wire(), Vec::new(), true),
         };
+        let candidate = crate::exchange::handoff(conn, response.status(), offered, false)
+            .map(|()| response)
+            .map_err(|e| Failed::application(e.into()));
         let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
@@ -253,8 +262,8 @@ impl Reply {
         }
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
-            BodyPlan::Raw(n) => vec![crate::exchange::raw_body(&response, n)?],
-            BodyPlan::Stream(_) => self.chunks.iter().map(Vec::as_slice).collect(),
+            BodyPlan::Raw(n) => vec![crate::exchange::raw_body(response.body_bytes(), n)?],
+            BodyPlan::Stream(_) => chunks.iter().map(Vec::as_slice).collect(),
             BodyPlan::None => return Ok(ControlFlow::Continue(())),
         };
         let mut remaining = self.cut_off;

@@ -138,7 +138,7 @@ impl AsyncWrite for Gone {
 fn unmeasured() -> (App, &'static [u8]) {
     let mut app = App::default();
     app.route(crate::Method::GET, "/", crate::BodyLimit(0), |_| async {
-        let response = crate::Response::new(crate::FinalStatus::OK);
+        let response = crate::FinalStatus::OK;
         crate::web::Reply::reader(response, None, &b"all of it"[..])
     });
     (app, b"GET / HTTP/1.0\r\n\r\n")
@@ -391,7 +391,7 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
 
 #[tokio::test]
 async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_disconnected() {
-    use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response, web::Reply};
+    use crate::{BodyLimit, FailureCause, FinalStatus, Method, web::Reply};
 
     struct Late(bool);
     impl futures_lite::AsyncRead for Late {
@@ -419,7 +419,7 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
         cfg.transport.connection_timeout = cfg.silence;
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), move |_| async move {
-            Reply::stream(Response::new(FinalStatus::OK), None, Late(ready))
+            Reply::stream(FinalStatus::OK, None, Late(ready))
         });
         // A look behind the request would find EOF.
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], tokio::io::sink());

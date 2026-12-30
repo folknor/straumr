@@ -58,10 +58,7 @@ impl Endpoint {
                 Action::TooLarge(upload) => Reply::too_large(upload),
                 Action::Call { handler, coding } => {
                     // A layer may have decoded the upload.
-                    if matches!(coding, CodingPolicy::Any)
-                        || req.body.is_empty()
-                        || !crate::web::is_coded(&req.head.view())
-                    {
+                    if matches!(coding, CodingPolicy::Any) || !req.content().is_coded() {
                         return handler(req, leave, offload);
                     }
                     BodyError::UnsupportedCoding.into()
@@ -127,7 +124,7 @@ impl Next {
             Err(miss) => {
                 // Nested calls may still carry the outer route's captures.
                 req.params = Params::default();
-                req.body.refuse();
+                req.refuse_upload();
                 Endpoint::Miss(miss)
             }
         };
@@ -157,7 +154,7 @@ impl Next {
         if self.blocking {
             req.restrict_to_blocking();
         }
-        let upload = Arc::clone(&req.body.state);
+        let upload = Arc::clone(&req.content().state);
         // The only way in for any body, be it the first or one that a layer has
         // put in its place. One that was let in before is so again.
         if let Endpoint::Matched {
@@ -166,15 +163,13 @@ impl Next {
             action,
             ..
         } = &mut self.endpoint
+            && !req.admit(*limit, collection)
         {
-            req.body.set_collection(collection);
-            if req.body.enter(*limit).is_err() {
-                // Logging and request taps also see this. No layer may demand an
-                // upload we refused, and whatever they pass on instead, the
-                // handler is out of reach.
-                req.body.refuse();
-                *action = Action::TooLarge(Arc::downgrade(&upload));
-            }
+            // Logging and request taps also see this. No layer may demand an
+            // upload we refused, and whatever they pass on instead, the
+            // handler is out of reach.
+            req.refuse_upload();
+            *action = Action::TooLarge(Arc::downgrade(&upload));
         }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.

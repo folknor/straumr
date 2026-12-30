@@ -121,7 +121,7 @@ fn app() -> App {
                 }
             }
             Reply::reader(
-                Response::new(straumr_server::FinalStatus::OK),
+                straumr_server::FinalStatus::OK,
                 Some(9),
                 Read::chain(&b"part"[..], Broken),
             )
@@ -136,8 +136,8 @@ fn app() -> App {
     app
 }
 
-fn switch(req: &web::Request) -> Response {
-    let h = req.head.view();
+fn switch(req: &web::Request) -> Response<straumr_server::Handoff> {
+    let h = req.head();
     let accepted = ServerHandshake::from_request(&h.method(), h.target(), h.headers());
     Response::switching_protocols("websocket").header(
         "sec-websocket-accept",

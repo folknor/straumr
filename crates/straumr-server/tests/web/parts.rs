@@ -5,7 +5,7 @@ use straumr_server::MultipartLimit as Bound;
 #[cfg(feature = "multipart")]
 fn form(data: &str, limits: multipart::Limits) -> multipart::Multipart {
     let kind = "Content-Type: multipart/form-data; boundary=\"abc\"\r\n";
-    let mut req = Request::new(head(kind), data.as_bytes().to_vec());
+    let mut req = Request::new(head(kind), data.as_bytes().to_vec()).unwrap();
     req.multipart(limits).unwrap()
 }
 /// Small fields whole, a large one as it comes, and one that nobody wants.
@@ -87,7 +87,7 @@ fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
     let mut data = bytes.into_bytes();
     let at = data.iter().position(|b| *b == 0xc3).unwrap();
     data[at] = 0xff;
-    let mut req = Request::new(head(kind), data);
+    let mut req = Request::new(head(kind), data).unwrap();
     let mut reader = req.multipart(limits).unwrap();
     let title = reader.next_blocking().unwrap().unwrap();
     for error in [
@@ -218,9 +218,9 @@ fn a_form_needs_its_type_and_a_boundary() {
         ("multipart/form-data; boundary=abc; boundary=abc", Some(400)),
     ] {
         let data = b"--abc--".to_vec();
-        let mut req = Request::new(head(&format!("Content-Type: {kind}\r\n")), data);
+        let mut req = Request::new(head(&format!("Content-Type: {kind}\r\n")), data).unwrap();
         let made = req.multipart(multipart::Limits::default());
-        assert_eq!(req.head.view().path(), "/path");
+        assert_eq!(req.head().path(), "/path");
         match (made, status) {
             (Ok(mut form), None) => assert!(form.next_blocking().unwrap().is_none(), "{kind}"),
             (Err(error), Some(status)) => {
@@ -229,7 +229,7 @@ fn a_form_needs_its_type_and_a_boundary() {
                 assert_eq!(own, status == 400, "{kind}");
                 // Nothing was read for that.
                 assert_eq!(
-                    block_on(req.body.collect(BodyLimit(7))).unwrap(),
+                    block_on(req.body().collect(BodyLimit(7))).unwrap(),
                     b"--abc--"
                 );
             }

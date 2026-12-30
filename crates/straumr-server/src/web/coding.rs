@@ -95,10 +95,7 @@ pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<
 }
 
 #[cfg(feature = "compression")]
-pub(super) fn copy_vary(
-    response: &crate::Response,
-    replacement: crate::Response,
-) -> crate::Response {
+pub(super) fn copy_vary(response: &crate::AnswerHead, replacement: super::Reply) -> super::Reply {
     response
         .header_fields()
         .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
@@ -107,7 +104,7 @@ pub(super) fn copy_vary(
 
 /// Preserve repeated lines and the spelling of existing list members.
 #[cfg(any(feature = "files", feature = "compression"))]
-pub(super) fn vary(response: crate::Response) -> crate::Response {
+pub(super) fn vary<S: Copy>(response: crate::Head<S>) -> crate::Head<S> {
     let name = "Accept-Encoding";
     if response
         .header_list("vary")
@@ -121,7 +118,7 @@ pub(super) fn vary(response: crate::Response) -> crate::Response {
 
 #[cfg(feature = "files")]
 pub(super) fn unavailable() -> super::Reply {
-    vary(crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE)).into()
+    vary(crate::Head::new(crate::FinalStatus::NOT_ACCEPTABLE)).into()
 }
 
 fn weights(h: &RequestHead<'_>) -> [Quality; ContentCoding::ALL.len()] {

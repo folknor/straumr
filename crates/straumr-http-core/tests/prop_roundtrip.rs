@@ -171,15 +171,15 @@ proptest! {
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut response = if status == 426 {
-            Response::upgrade_required("websocket")
+            straumr_http_core::Head::upgrade_required("websocket")
         } else {
-            Response::new(straumr_http_core::FinalStatus::new(status).unwrap())
+            straumr_http_core::Head::new(straumr_http_core::FinalStatus::new(status).unwrap())
         };
         for (n, v) in &headers {
             response = response.header(n, v);
         }
         let response = match &mode {
-            BodyMode::Full => response.body(body.clone()),
+            BodyMode::Full => response.body(body.clone()).into_wire(),
             BodyMode::Chunked(_) => response.chunked(),
             BodyMode::Length(_) => response.content_length(body.len() as u64),
         };
@@ -605,7 +605,7 @@ proptest! {
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
-        let BodyPlan::Stream(token) = server.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut wire).unwrap() else { panic!("expected stream") };
+        let BodyPlan::Stream(token) = server.respond(&straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(), &mut wire).unwrap() else { panic!("expected stream") };
         for piece in pieces(&body, &chunks) {
             server.send_body(token, piece, &mut wire).unwrap();
         }

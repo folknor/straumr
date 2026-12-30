@@ -60,7 +60,10 @@ fn with_head(
 
 /// Feeds `input`, reads the whole request, and answers it with `response`.
 /// Returns the bytes written and whether the connection then closed.
-fn answer(input: &[u8], response: &Response) -> Result<(Vec<u8>, bool), String> {
+fn answer(
+    input: &[u8],
+    response: &Response<impl straumr_http_core::Payload>,
+) -> Result<(Vec<u8>, bool), String> {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(input);
     loop {
@@ -521,10 +524,13 @@ const ROWS: &[Row] = &[
             let head = b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n";
             let bare = Response::new(FinalStatus::OK);
             for (response, declared) in [
-                (bare.clone(), false),
-                (Response::new(FinalStatus::NOT_FOUND), false),
-                (bare.clone().body(&b""[..]), true),
-                (bare.content_length(0), true),
+                (bare.clone().into_wire(), false),
+                (Response::new(FinalStatus::NOT_FOUND).into_wire(), false),
+                (bare.body(&b""[..]).into_wire(), true),
+                (
+                    straumr_http_core::Head::new(FinalStatus::OK).content_length(0),
+                    true,
+                ),
             ] {
                 let (out, _) = answer(head, &response)?;
                 ensure(
@@ -938,7 +944,7 @@ const ROWS: &[Row] = &[
             let mut out = Vec::new();
             let BodyPlan::Stream(token) = conn
                 .respond(
-                    &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+                    &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(),
                     &mut out,
                 )
                 .map_err(|e| format!("{e:?}"))?

@@ -312,7 +312,7 @@ impl Source {
     }
     fn reply(self) -> Reply {
         let len = self.len as u64;
-        Reply::stream(Response::new(FinalStatus::OK), Some(len), self)
+        Reply::stream(FinalStatus::OK, Some(len), self)
     }
 }
 impl AsyncRead for Source {

@@ -19,14 +19,13 @@ pub(super) trait Decoder: Sized + Send {
     const FORMAT: BodyFormat;
     fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, ContentError>;
     fn take(req: &mut Request, declaration: Declaration) -> Result<Body, BodyError> {
-        let head = req.head.view();
         match declaration {
             Declaration::Declared => {
-                media::declared(&head, Self::FORMAT)?;
+                media::declared(req.content(), Self::FORMAT)?;
             }
-            Declaration::Any => media::uncoded(&head)?,
+            Declaration::Any => media::uncoded(req.content())?,
         }
-        Ok(req.body.take())
+        Ok(req.take_body())
     }
     async fn read<T: DeserializeOwned>(
         self,

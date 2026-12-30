@@ -28,7 +28,7 @@ fn decoded_logins_are_wiped_on_success_and_failure() {
             .body("")
             .unwrap();
         let found = search(vec![user.to_vec(), password.to_vec()], || {
-            let result = headers::basic(&request.head.view());
+            let result = headers::basic(&request.head());
             if valid {
                 assert!(result.unwrap().unwrap().password_matches(password));
             } else {

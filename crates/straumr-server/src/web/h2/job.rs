@@ -6,7 +6,7 @@ use crate::{
     exchange::{BLOCK, UploadFailure, UploadState},
     failure::Failed,
     web::{
-        App, Config, Reader, Reply, ReplyBody, Request, Whose,
+        App, Config, Reader, Reply, Request, Whose,
         blocks::{Block, Blocks},
         drive::{self, Runs, Unsent, disagree},
         quiet::{self, Patience, Wait},
@@ -87,7 +87,6 @@ impl<A: Deref<Target = App>> Job<A> {
         let Some(req) = req.take() else {
             return Ok(());
         };
-        let method = req.head.view().method();
         let mut reply = app.serve(req, sync::Leave::default()).await;
         // The loss of the client is told by the connection.
         let state = Arc::clone(&mail.state);
@@ -97,7 +96,6 @@ impl<A: Deref<Target = App>> Job<A> {
             trouble.error = None;
         }
         drive::tell(whose, &mut reply);
-        reply.answers(&method);
         let mut stage = Stage::default();
         let sent = if mail.begin_reply() {
             let mut page = Page {
@@ -200,39 +198,32 @@ async fn answer(
     let mail = page.mail;
     let clocks = &page.cfg.transport.clocks;
     let date = || clocks.date();
-    let head = |reply: &Reply| ResponseHead::new(reply_to, &reply.response, date().as_ref());
+    let head = |reply: &Reply| reply.http2(reply_to, date().as_ref());
     let usage = |error: UsageError| io::Error::new(io::ErrorKind::InvalidInput, error);
-    // A stream is not a connection that anybody could take over.
-    let ready = if matches!(reply.body, ReplyBody::Upgrade(_)) {
-        Err(Unsent::Refused(Failed::application(
-            HandoffRefused::Http2.into(),
-        )))
-    } else {
-        match head(reply) {
-            Err(UsageError::InvalidState(straumr_http_core::InvalidState::Http2HandOff)) => Err(
-                Unsent::Refused(Failed::application(HandoffRefused::Http2.into())),
-            ),
-            Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
-            Ok(head) => match &mut reply.body {
-                ReplyBody::Stream(body) if head.takes_body() => {
-                    let prepare = furnish(page, whose, body, &reply.response, stage);
-                    let furnished = mail.source(pin!(prepare)).await;
-                    furnished.map(|()| head)
-                }
-                _ => Ok(head),
-            },
-        }
+    let ready = match head(reply) {
+        Err(UsageError::InvalidState(straumr_http_core::InvalidState::Http2HandOff)) => Err(
+            Unsent::Refused(Failed::application(HandoffRefused::Http2.into())),
+        ),
+        Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
+        Ok(head) => match reply.stream_mut() {
+            Some(body) if head.takes_body() => {
+                let prepare = furnish(page, whose, body, stage);
+                let furnished = mail.source(pin!(prepare)).await;
+                furnished.map(|()| head)
+            }
+            _ => Ok(head),
+        },
     };
     let head = match ready {
         Ok(head) => head,
         Err(unsent) => {
             let instead = unsent.stand_in(app, whose)?;
             *stage = Stage::default();
-            *reply = instead.into();
+            *reply = instead;
             head(reply).map_err(|error| Failed::internal(usage(error)))?
         }
     };
-    let trailers = reply.take_trailers();
+    let trailers = reply.take_trailers(head.has_body());
     if !head.has_body() {
         return page
             .publish(Part {
@@ -242,16 +233,12 @@ async fn answer(
             })
             .await;
     }
-    if !matches!(reply.body, ReplyBody::Stream(_)) {
-        let bytes = reply
-            .response
-            .take_body()
-            .ok_or_else(|| disagree(crate::DriverFault::MissingSource))?;
-        return buffered(page, head, &bytes, trailers).await;
+    if let Some(bytes) = reply.body_bytes() {
+        return buffered(page, head, bytes, trailers).await;
     }
     // On its worker before the head is out.
-    let source = match stage.start() {
-        Some(Started::Read(source)) => source,
+    let (source, announced) = match stage.start() {
+        Some((Started::Read(source), announced)) => (source, announced),
         None => return Err(disagree(crate::DriverFault::NotPrepared)),
     };
     page.publish(Part {
@@ -259,7 +246,7 @@ async fn answer(
         ..Part::default()
     })
     .await?;
-    let mut blocks = Blocks::new(source, &reply.response, trailers.is_some());
+    let mut blocks = Blocks::new(source, announced, trailers.is_some());
     loop {
         let mut block = page.mail.buffer();
         block.resize(BLOCK, 0);

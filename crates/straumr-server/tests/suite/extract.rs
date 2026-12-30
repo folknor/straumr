@@ -44,7 +44,7 @@ fn get(path: &str) -> Request {
     request.body("").unwrap()
 }
 fn text(reply: &Reply) -> &str {
-    std::str::from_utf8(reply.response().body_bytes().unwrap()).unwrap()
+    std::str::from_utf8(reply.body_bytes().unwrap()).unwrap()
 }
 
 /// What `T` is made of the captures of `pattern`, in an app of its own and through both kinds
@@ -571,7 +571,7 @@ fn parts_and_whole_requests_are_arguments() {
         (get("/layer/7"), 200, "7"),
         (get("/layer/x"), 400, ""),
     ] {
-        let at = request.head.view().path().to_owned();
+        let at = request.head().path().to_owned();
         let reply = app.call_blocking(request);
         assert_eq!(reply.response().status(), status, "{at}");
         if status == 200 {
@@ -769,7 +769,7 @@ fn synchronous_arguments_are_made_where_the_handler_runs() {
         LIMIT,
         &few,
         move |mut req, body| {
-            req.body = body.into();
+            req.replace_content(body, None).unwrap();
             collected(req)
         },
     );

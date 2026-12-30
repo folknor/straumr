@@ -22,7 +22,7 @@ fn sockets() -> App {
     app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
         let (head, connection) = match AcceptPolicy::new()
             .with_endpoint(Endpoint::Known(Transport::Plain))
-            .upgrade(&req.head.view(), req.info().connection_id())
+            .upgrade(&req.head(), req.info().connection_id())
         {
             Ok(upgrade) => upgrade.into_parts(),
             Err(refused) => return refused.response().into(),
@@ -120,7 +120,7 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
             let subscribers = std::sync::Arc::<_>::clone(&subscribers);
             let (head, connection) = match AcceptPolicy::new()
                 .with_endpoint(Endpoint::Known(Transport::Plain))
-                .upgrade(&req.head.view(), req.info().connection_id())
+                .upgrade(&req.head(), req.info().connection_id())
             {
                 Ok(upgrade) => upgrade.into_parts(),
                 Err(refused) => return refused.response().into(),
@@ -777,7 +777,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
             let (heard, goes_on) = (heard.clone(), tries.clone());
             let upgrade = AcceptPolicy::new()
                 .with_endpoint(Endpoint::Known(Transport::Plain))
-                .upgrade(&req.head.view(), req.info().connection_id())
+                .upgrade(&req.head(), req.info().connection_id())
                 .unwrap();
             let (head, connection) = upgrade.into_parts();
             Reply::takeover(head, move |mut up| {

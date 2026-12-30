@@ -14,7 +14,7 @@ use std::{
 use straumr_server::web::runtime;
 use straumr_server::{
     BodyLimit, EventSink, FailureCause, FinalStatus, ListenerEvent, Method, NonZeroDuration, Phase,
-    Response, blocking,
+    blocking,
     web::{self, App, BodyFilter, Config, ContextInfo, Reply, sse},
 };
 use straumr_test_support::{Peer, patience};
@@ -50,9 +50,6 @@ fn config(silence: Duration, heartbeat: Duration) -> Config {
     // Nothing else is to wake a thread in time for a heartbeat.
     config.transport.read_slice = NonZeroDuration::new(BEYOND).unwrap();
     config
-}
-fn ok() -> Response {
-    Response::new(FinalStatus::OK)
 }
 
 /// The body one reply had on the wire, without the chunked framing if it had
@@ -341,7 +338,7 @@ fn silence_still_ends_what_should_not_be_quiet() {
                     2 => quiet(&[EVENT]).filter_body(Swallow),
                     3 => quiet(&[]).filter_body(Nine).filter_body(Hide),
                     4 => quiet(&[]).filter_body(Nine),
-                    _ => Reply::chunks(ok(), None, stuck(&[EVENT])),
+                    _ => Reply::chunks(FinalStatus::OK, None, stuck(&[EVENT])),
                 });
             let expected = match case {
                 1 => "data: x\n",
@@ -363,7 +360,7 @@ fn a_busy_source_that_says_nothing_is_silent() {
         for case in 0..2 {
             let config = config(SHORT, Duration::from_nanos(1));
             let (body, whole, ended) = get(driver, config, move || match case {
-                0 => Reply::chunks(ok(), None, stream::repeat_with(|| Ok(""))),
+                0 => Reply::chunks(FinalStatus::OK, None, stream::repeat_with(|| Ok(""))),
                 _ => Reply::sse_chunks(stuck(&["data: x\n"])),
             });
             assert!(!whole);
@@ -445,7 +442,7 @@ fn pieces_are_held_to_their_length() {
                     "!" => Err(io::Error::other("test stream error")),
                     piece => Ok(piece.to_owned()),
                 });
-                Reply::chunks(ok(), length, stream::iter(pieces))
+                Reply::chunks(FinalStatus::OK, length, stream::iter(pieces))
             });
             assert_eq!((&*seen, how), (body, ended), "{driver:?} {length:?}");
             assert_eq!(whole, ended.is_none(), "{driver:?} {length:?}");
@@ -459,7 +456,7 @@ fn a_large_piece_goes_out_in_blocks() {
     for &driver in DRIVERS {
         let (body, whole, ended) = get(driver, Config::default(), || {
             Reply::chunks(
-                ok(),
+                FinalStatus::OK,
                 Some(100_001),
                 stream::iter([Ok(vec![b'x'; 100_000]), Ok(vec![b'y'])]),
             )

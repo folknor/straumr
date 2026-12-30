@@ -84,7 +84,7 @@ impl Reply {
     /// response has to give way to a refusal.
     pub(super) fn replace_refused(&mut self, mut reply: Self) {
         self.trouble().refusal = reply.trouble().refusal.take();
-        self.replace(reply.response);
+        self.substitute(reply);
     }
 
     /// Report before a layer can replace the reply, including when an

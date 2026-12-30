@@ -32,7 +32,7 @@ impl Log {
         let log = self.clone();
         let mut app = App::default();
         app.sync_layer(move |mut req, next| {
-            req.body.watch(log.watcher("a"));
+            req.watch(log.watcher("a"));
             next.run(req)
         });
         app
@@ -77,7 +77,7 @@ fn a_watcher_sees_what_is_read_and_when_that_is_all() {
     let mut app = log.app();
     let limit = BodyLimit(9);
     app.route(Method::POST, "/all", limit, |req| async move {
-        let body = req.body.collect(BodyLimit(9)).await?;
+        let body = req.body().collect(BodyLimit(9)).await?;
         Ok::<_, BodyError>(Response::new(FinalStatus::OK).body(body))
     });
     for (path, n) in [("/none", 0), ("/some", 2), ("/exact", 3), ("/end", 4)] {
@@ -85,7 +85,7 @@ fn a_watcher_sees_what_is_read_and_when_that_is_all() {
         app.blocking_route(Method::POST, path, limit, move |mut req| {
             let mut byte = [0];
             for _ in 0..n {
-                block_on(req.body.read(&mut byte)).unwrap();
+                block_on(req.reader().read(&mut byte)).unwrap();
             }
             // What is told of the end is told by now, and not with the drop.
             log.add("handler".into());
@@ -131,7 +131,7 @@ fn a_body_that_is_over_has_ended_or_not() {
     let log = Log::default();
     let mut app = log.app();
     app.blocking_route(Method::POST, "/", BodyLimit(2), |req| {
-        req.body
+        req.body()
             .blocking()
             .collect(BodyLimit(2))
             .map(|_| FinalStatus::OK)
@@ -164,8 +164,8 @@ fn a_body_that_is_over_has_ended_or_not() {
     let told = log.clone();
     app.blocking_route(Method::POST, "/cut", BodyLimit(2), move |mut req| {
         let mut byte = [0];
-        let first = block_on(req.body.read(&mut byte)).unwrap();
-        let second = block_on(req.body.read(&mut byte));
+        let first = block_on(req.reader().read(&mut byte)).unwrap();
+        let second = block_on(req.reader().read(&mut byte));
         // The watcher is gone with the read that failed, and not with the body.
         told.add(format!("{first} {}", second.is_err()));
         FinalStatus::OK
@@ -185,8 +185,8 @@ fn watchers_follow_the_body_wherever_it_goes() {
     inner.sync_layer(move |mut req, next| {
         let mut first = [0; 2];
         // There is no body if the limit has taken it.
-        let _read = block_on(req.body.read_exact(&mut first));
-        req.body.watch(seen.watcher("b"));
+        let _read = block_on(req.reader().read_exact(&mut first));
+        req.watch(seen.watcher("b"));
         next.run(req)
     });
     let one = Concurrency::new(1);
@@ -198,7 +198,7 @@ fn watchers_follow_the_body_wherever_it_goes() {
         inner.call_blocking(req)
     });
     let reply = app.call_blocking(post("/", "abcde"));
-    assert_eq!(reply.response().body_bytes(), Some(&b"cde"[..]));
+    assert_eq!(reply.body_bytes(), Some(&b"cde"[..]));
     let told = ["a finish", "b finish", r#"a "abcde""#, r#"b "cde""#];
     assert_eq!(log.take(), told);
     // It is known to be over the narrower limit before the layers there run.
@@ -218,7 +218,7 @@ fn watchers_go_with_a_body_that_is_decoded() {
     let seen = log.clone();
     app.blocking_route(Method::POST, "/json", BodyLimit(9), move |mut req| {
         let sum: Vec<u32> = req.json_blocking(BodyLimit(9))?;
-        req.body.watch(seen.watcher("late"));
+        req.watch(seen.watcher("late"));
         assert_eq!(sum, [1, 2]);
         Ok::<_, BodyError>(FinalStatus::OK)
     });

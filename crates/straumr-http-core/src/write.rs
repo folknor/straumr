@@ -134,7 +134,7 @@ pub enum BodyPlan {
 ///
 /// let fields: &[(&str, &[u8])] = &[("content-type", b"text/plain")];
 /// let head = ResponseHeadRef {
-///     status: straumr_http_core::FinalStatus::OK,
+///     status: straumr_http_core::FinalStatus::OK.into(),
 ///     fields,
 ///     body: OutgoingBody::Full(5),
 ///     close: false,
@@ -145,7 +145,7 @@ pub enum BodyPlan {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResponseHeadRef<'a> {
     /// The response status.
-    pub status: crate::FinalStatus,
+    pub status: crate::AnswerStatus,
     /// The fields, in order, as `(name, value)`.
     pub fields: &'a [(&'a str, &'a [u8])],
     /// How the body is supplied.
@@ -194,13 +194,13 @@ impl<'a> ResponseHeadRef<'a> {
     /// assert!(!head.close);
     /// ```
     #[must_use]
-    pub const fn new(
-        status: crate::FinalStatus,
+    pub fn new(
+        status: impl Into<crate::AnswerStatus>,
         fields: &'a [(&'a str, &'a [u8])],
         body: OutgoingBody,
     ) -> Self {
         Self {
-            status,
+            status: status.into(),
             fields,
             body,
             close: false,
@@ -314,9 +314,12 @@ mod tests {
         let request =
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
         for (response, protocols) in [
-            (Response::switching_protocols("websocket"), "websocket"),
             (
-                Response::upgrade_required("websocket, foo/2"),
+                Response::switching_protocols("websocket").into_wire(),
+                "websocket",
+            ),
+            (
+                Response::upgrade_required("websocket, foo/2").into_wire(),
                 "websocket, foo/2",
             ),
         ] {
@@ -353,7 +356,7 @@ mod tests {
         let mut conn = conn_after(upgrade_req);
         let mut out = Vec::new();
         let mut head = ResponseHeadRef::new(
-            crate::FinalStatus::SWITCHING_PROTOCOLS,
+            crate::AnswerStatus::SWITCHING_PROTOCOLS,
             &[],
             OutgoingBody::Empty,
         );
@@ -551,7 +554,10 @@ mod tests {
             conn_after(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut out = Vec::new();
         let BodyPlan::Stream(first) = conn
-            .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
+            .respond(
+                &crate::Head::new(crate::FinalStatus::OK).chunked(),
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected stream")
@@ -594,7 +600,7 @@ mod tests {
         let mut conn = conn_after(GET);
         assert!(conn.response_body_length().is_none());
         let mut out = Vec::new();
-        let response = Response::new(crate::FinalStatus::OK).content_length(3);
+        let response = crate::Head::new(crate::FinalStatus::OK).content_length(3);
         let BodyPlan::Stream(token) = conn
             .prepare_response(&response)
             .map(|prepared| prepared.commit(None, &mut out))
@@ -628,7 +634,7 @@ mod tests {
     #[test]
     fn test_body_token_rejects_replaced_and_foreign_streams() {
         fn start(conn: &mut ServerConn) -> BodyToken {
-            let response = Response::new(crate::FinalStatus::OK).content_length(1);
+            let response = crate::Head::new(crate::FinalStatus::OK).content_length(1);
             let BodyPlan::Stream(token) = conn
                 .prepare_response(&response)
                 .map(|prepared| prepared.commit(None, &mut Vec::new()))
@@ -671,7 +677,7 @@ mod tests {
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn_after(GET)
             .respond(
-                &Response::new(crate::FinalStatus::OK).chunked(),
+                &crate::Head::new(crate::FinalStatus::OK).chunked(),
                 &mut Vec::new(),
             )
             .unwrap()

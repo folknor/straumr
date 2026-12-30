@@ -7,7 +7,8 @@ use super::{
     sse, sync,
 };
 use crate::{
-    BodyError, Bytes, Method, OutgoingBody, Response, exchange::UploadState, failure::Failed,
+    BodyError, Bytes, Handoff, Head, Method, OutgoingBody, Response, exchange::UploadState,
+    failure::Failed,
 };
 use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
@@ -122,35 +123,47 @@ impl Home {
         }
     }
 }
+/// Does this body describe the representation a GET would send?
+/// Keep this through filters, even when settling an upload buffers their output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Unspecified,
+    Declared,
+}
+
 /// A source and the filters it goes through, neither of them started.
 /// [`furnish`](super::stage::furnish) takes them out of here for a driver.
 pub(crate) struct Streamed {
     pub(super) source: Source,
     /// Boxed, since few replies have one.
     pub(super) chain: Option<Box<Chain>>,
+    declared: Option<u64>,
+    // Filtering an unspecified representation tells HEAD nothing about GET.
+    origin: Origin,
 }
 impl Streamed {
-    fn new(source: Source, chain: Option<Box<Chain>>) -> Box<Self> {
-        Box::new(Self { source, chain })
+    fn new(source: Source, declared: Option<u64>, origin: Origin) -> Box<Self> {
+        Box::new(Self {
+            source,
+            chain: None,
+            declared,
+            origin,
+        })
     }
-    /// What the source itself has declared, before any filter.
-    pub(super) fn declared(&self, response: &Response) -> Option<u64> {
-        match (&self.chain, response.outgoing_body()) {
-            (Some(chain), _) => chain.source(),
-            (None, OutgoingBody::Length(n)) => Some(n),
-            (None, OutgoingBody::Full(_) | OutgoingBody::Empty | OutgoingBody::Chunked) => None,
-        }
+    pub(super) fn declared(&self) -> Option<u64> {
+        self.declared
     }
-    /// The body as a whole. The head may say less of it than is known.
-    pub(super) fn length(&self, response: &Response) -> Option<u64> {
-        match &self.chain {
-            Some(chain) => chain.output(),
-            None => self.declared(response),
-        }
+    pub(super) fn length(&self) -> Option<u64> {
+        self.chain
+            .as_ref()
+            .map_or(self.declared, |chain| chain.output())
+    }
+    // A filter that discards everything must still run before success.
+    pub(super) fn announced(&self) -> Option<u64> {
+        self.length()
+            .filter(|n| *n != 0 || self.declared == Some(0))
     }
 }
-/// Write what a reader gives as it comes. A failed read is final, see
-/// [`BodyReader`].
 fn pour(mut reader: impl io::Read, out: &mut Destination<'_>) -> io::Result<()> {
     let mut block = vec![0; super::drive::BLOCK];
     loop {
@@ -208,36 +221,44 @@ pub(crate) enum Upgrade {
     Takeover(Takeover),
     Session(Opening),
 }
-// The response owns the buffered bytes or stream length. Only the constructors
-// below set framing, so middleware cannot detach a source from its declaration.
-// The rest is boxed to keep a reply small, see `Reply`.
+// Each source owns its declaration. Filtering a promise can lose the
+// length, but can never turn it into a source of bytes.
 pub(super) enum ReplyBody {
-    Buffered,
+    Unsaid,
+    Whole(Bytes, Origin),
+    Promised(Option<u64>),
     Stream(Box<Streamed>),
     Upgrade(Box<Upgrade>),
 }
 
-/// A response and its producer or handoff disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidReply {
-    ConflictingBodies,
-    MissingProducer,
-    InvalidHandoff,
-    SwitchingStream,
-    SettledErrorTooLarge,
-}
-impl std::fmt::Display for InvalidReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ConflictingBodies => "a stream cannot replace buffered content",
-            Self::MissingProducer => "a stream or upgrade needs a producer or handoff",
-            Self::InvalidHandoff => "a handoff needs a bodyless 101 or CONNECT success",
-            Self::SettledErrorTooLarge => "filtered upload error exceeds the settlement limit",
-            Self::SwitchingStream => "a switching response cannot carry a stream",
-        })
+impl ReplyBody {
+    fn stream(&mut self) -> Option<&mut Streamed> {
+        match self {
+            Self::Stream(stream) => Some(stream),
+            _ => None,
+        }
     }
 }
-impl std::error::Error for InvalidReply where Self: Send + Sync + 'static {}
+
+/// A length supplied for HEAD or 304 cannot provide representation bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataOnly;
+impl std::fmt::Display for MetadataOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("only a representation length was supplied")
+    }
+}
+impl std::error::Error for MetadataOnly where Self: Send + Sync + 'static {}
+
+/// A filtered upload error exceeded the settlement limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledErrorTooLarge;
+impl std::fmt::Display for SettledErrorTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("filtered upload error exceeds the settlement limit")
+    }
+}
+impl std::error::Error for SettledErrorTooLarge where Self: Send + Sync + 'static {}
 
 /// What went wrong with a request, beside the reply that came of it.
 #[derive(Default)]
@@ -266,10 +287,6 @@ struct Beside {
     trouble: Trouble,
     trailers: Option<Pending>,
     values: Values,
-    /// Filters were put around a response that says nothing of a body. The
-    /// length they announce does not tell what `GET` would be sent either.
-    undeclared: bool,
-    head_only: bool,
 }
 pub(super) type Pending = Pin<Box<dyn Future<Output = io::Result<Trailers>> + Send>>;
 /// The fields of [`Reply::trailers`]. As on a [`Response`], the first field that
@@ -348,7 +365,8 @@ impl AsyncRead for Closing {
         Poll::Ready(Ok(0))
     }
 }
-/// A buffered response, a response with a producer, or a protocol handoff.
+/// A buffered response, a stream, a representation length for HEAD or 304,
+/// or a protocol handoff.
 /// Use [Self::header] to add fields without replacing the body or its framing.
 ///
 /// It is small enough for the error of a [`Result`], so a check can return its own
@@ -358,7 +376,7 @@ impl AsyncRead for Closing {
 /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Request, headers}};
 ///
 /// fn authorized(req: &Request) -> Result<(), Reply> {
-///     headers::require_bearer(&req.head.view(), b"secret")
+///     headers::require_bearer(&req.head(), b"secret")
 /// }
 /// let mut app = App::default();
 /// app.route(Method::GET, "/", BodyLimit(0), |req| async move {
@@ -367,8 +385,8 @@ impl AsyncRead for Closing {
 /// });
 /// ```
 pub struct Reply {
-    pub(super) response: Response,
-    pub(super) body: ReplyBody,
+    response: crate::AnswerHead,
+    body: ReplyBody,
     beside: Option<Box<Beside>>,
 }
 // Clippy warns of an `Err` from 128 bytes on, and all replies are moved around. A
@@ -376,25 +394,18 @@ pub struct Reply {
 const _: () = assert!(size_of::<Reply>() < 128);
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
-        if response.status().switches_protocols() {
-            return Self::invalid(InvalidReply::MissingProducer);
-        }
-        if let OutgoingBody::Length(len) = response.outgoing_body() {
-            // Only HEAD can use this metadata alone. A layer pulling the
-            // representation before dispatch finishes must also see an error.
-            let error = io::Error::new(io::ErrorKind::InvalidInput, InvalidReply::MissingProducer);
-            let source = futures_lite::stream::once(Err::<Bytes, _>(error));
-            let mut reply = Self::chunks(response, Some(len), source);
-            reply.beside().head_only = true;
-            return reply;
-        }
-        if response.body_bytes().is_none() {
-            return Self::invalid(InvalidReply::MissingProducer);
-        }
-        Self::new(response, ReplyBody::Buffered)
+        let (head, body) = response.into_parts();
+        Self::new(
+            head,
+            body.map_or(ReplyBody::Unsaid, |b| ReplyBody::Whole(b, Origin::Declared)),
+        )
     }
 }
-/// A [`Response::new`] with this status. A 101 needs a handoff and becomes a 500.
+impl From<Head> for Reply {
+    fn from(head: Head) -> Self {
+        Self::new(head.into(), ReplyBody::Unsaid)
+    }
+}
 impl From<crate::FinalStatus> for Reply {
     fn from(status: crate::FinalStatus) -> Self {
         Response::new(status).into()
@@ -455,7 +466,7 @@ impl<T: Into<Reply>, E: Into<Reply>> From<Result<T, E>> for Reply {
     }
 }
 impl Reply {
-    fn new(response: Response, body: ReplyBody) -> Self {
+    fn new(response: crate::AnswerHead, body: ReplyBody) -> Self {
         Self {
             response,
             body,
@@ -493,7 +504,7 @@ impl Reply {
     /// app.route(Method::GET, "/", BodyLimit(0), |_| async {
     ///     let body = &b"rows"[..];
     ///     let done = async { Ok(Trailers::new().field("server-timing", "db;dur=53")) };
-    ///     Reply::stream(Response::new(FinalStatus::OK), None, body).trailers(done)
+    ///     Reply::stream(FinalStatus::OK, None, body).trailers(done)
     /// });
     /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
     /// assert!(bytes.unwrap().ends_with(b"rows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));
@@ -506,32 +517,36 @@ impl Reply {
         self.beside().trailers = Some(Box::pin(trailers));
         self
     }
-    pub(super) fn take_trailers(&mut self) -> Option<Pending> {
-        self.beside.as_mut()?.trailers.take()
+    pub(super) fn take_trailers(&mut self, allowed: bool) -> Option<Pending> {
+        self.beside.as_mut()?.trailers.take().filter(|_| allowed)
     }
     #[cfg(feature = "compression")]
     pub(super) fn has_trailers(&self) -> bool {
         self.beside.as_ref().is_some_and(|b| b.trailers.is_some())
     }
-    pub(super) fn require_producer(&mut self, method: &Method) {
-        if *method != Method::HEAD && self.beside.as_ref().is_some_and(|b| b.head_only) {
-            self.replace(crate::invalid_response());
-            self.trouble().error = Some(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                InvalidReply::MissingProducer,
-            ));
-        }
+    /// Announce the size of the corresponding GET on HEAD or 304.
+    /// No reader is attached. Reading the reply locally fails with [MetadataOnly].
+    /// If the exchange requires bytes, the app returns a 500 with that same
+    /// cause in [Self::error].
+    pub fn promised(head: impl Into<Head>, length: u64) -> Self {
+        Self::new(head.into().into(), ReplyBody::Promised(Some(length)))
     }
-    /// The last thing before it is sent in answer to a request with this
-    /// method. [`Response::new`] tells `HEAD` no length that was not declared,
-    /// and neither does a layer that has filtered such a response.
-    pub(super) fn answers(&mut self, method: &Method) {
-        self.require_producer(method);
-        let undeclared = self.beside.as_ref().is_some_and(|b| b.undeclared);
-        if undeclared && *method == Method::HEAD {
-            let response = std::mem::replace(&mut self.response, crate::invalid_response());
-            self.response = response.without_body();
-            self.body = ReplyBody::Buffered;
+    pub(crate) fn for_method(&mut self, method: &Method) {
+        match &self.body {
+            ReplyBody::Promised(_) if *method != Method::HEAD && self.response.status() != 304 => {
+                self.replace(crate::invalid_response());
+                self.trouble().error =
+                    Some(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
+            }
+            ReplyBody::Whole(_, Origin::Unspecified) if *method == Method::HEAD => {
+                self.body = ReplyBody::Unsaid;
+            }
+            ReplyBody::Stream(body)
+                if body.origin == Origin::Unspecified && *method == Method::HEAD =>
+            {
+                self.body = ReplyBody::Unsaid;
+            }
+            _ => {}
         }
     }
     pub(super) fn trouble(&mut self) -> &mut Trouble {
@@ -598,7 +613,7 @@ impl Reply {
     /// // Two at once, whatever else goes on in the process.
     /// let exports = Workers::new(2, Threads::new(Duration::from_secs(60)));
     /// let export = || {
-    ///     let ok = Response::new(FinalStatus::OK);
+    ///     let ok = FinalStatus::OK;
     ///     Reply::writer(ok, None, |out| out.write_all(b"a,b\n")).with_workers(&exports)
     /// };
     /// let (mut first, second) = (export().into_blocking_reader()?, export().into_blocking_reader()?);
@@ -617,21 +632,113 @@ impl Reply {
         }
         self
     }
-    fn invalid(message: InvalidReply) -> Self {
-        let mut reply = Self::new(crate::invalid_response(), ReplyBody::Buffered);
-        reply.trouble().error = Some(io::Error::new(io::ErrorKind::InvalidInput, message));
-        reply
+    fn handoff(response: Response<Handoff>, upgrade: Upgrade) -> Self {
+        Self::new(response.into_head(), ReplyBody::Upgrade(Box::new(upgrade)))
     }
-    fn handoff(response: Response, upgrade: Upgrade) -> Self {
-        if !matches!(response.body_bytes(), Some([]))
-            || response.status().handoff_candidate().is_none()
-        {
-            return Self::invalid(InvalidReply::InvalidHandoff);
+    pub(super) fn takes_over(&self) -> bool {
+        matches!(self.body, ReplyBody::Upgrade(_))
+    }
+    pub(super) fn transfer<T>(
+        &mut self,
+        conn: &crate::ServerConn,
+        unread: bool,
+        accept: impl FnOnce(Upgrade) -> Result<T, Upgrade>,
+    ) -> Result<Option<T>, crate::HandoffRefused> {
+        crate::exchange::handoff(conn, self.response.status(), self.takes_over(), unread)?;
+        let upgrade = match std::mem::replace(&mut self.body, ReplyBody::Unsaid) {
+            ReplyBody::Upgrade(upgrade) => upgrade,
+            other => {
+                self.body = other;
+                return Ok(None);
+            }
+        };
+        match accept(*upgrade) {
+            Ok(handoff) => Ok(Some(handoff)),
+            Err(returned) => {
+                // Retain the closure until the failure has been reported.
+                self.body = ReplyBody::Upgrade(Box::new(returned));
+                Err(crate::HandoffRefused::WrongDriver)
+            }
         }
-        Self::new(response, ReplyBody::Upgrade(Box::new(upgrade)))
     }
-    /// Inspect the response, including its framing and any buffered content.
-    pub fn response(&self) -> &Response {
+    pub(super) fn http1(
+        &mut self,
+    ) -> (straumr_http_core::ResponseSource<'_>, Option<&mut Streamed>) {
+        let source = straumr_http_core::ResponseSource::built(&self.response, self.outgoing_body());
+        (source, self.body.stream())
+    }
+    pub(super) fn http2(
+        &self,
+        reply_to: crate::h2::conn::ReplyTo,
+        date: Option<&straumr_http_core::HttpDate>,
+    ) -> Result<crate::h2::conn::ResponseHead, crate::UsageError> {
+        // Even a tunnel offered on an ordinary GET must be refused.
+        if self.takes_over() {
+            return Err(crate::UsageError::InvalidState(
+                straumr_http_core::InvalidState::Http2HandOff,
+            ));
+        }
+        crate::h2::conn::ResponseHead::from_head(
+            reply_to,
+            &self.response,
+            self.outgoing_body(),
+            date,
+        )
+    }
+    pub(super) fn stream_mut(&mut self) -> Option<&mut Streamed> {
+        self.body.stream()
+    }
+    pub(super) fn close(&mut self) {
+        self.response.set_close();
+    }
+    pub(super) fn cors(mut self) -> Self {
+        self.response = super::cors::permissive_origin(self.response);
+        self
+    }
+    #[cfg(feature = "compression")]
+    pub(super) fn vary(mut self) -> Self {
+        self.response = super::coding::vary(self.response);
+        self
+    }
+    #[cfg(feature = "compression")]
+    pub(super) fn whole_mut(&mut self) -> Option<&mut Bytes> {
+        match &mut self.body {
+            ReplyBody::Whole(bytes, _) => Some(bytes),
+            _ => None,
+        }
+    }
+    pub(super) fn into_body(self) -> ReplyBody {
+        self.body
+    }
+    #[cfg(all(test, feature = "tokio"))]
+    pub(super) fn source(&self) -> Option<&Source> {
+        if let ReplyBody::Stream(body) = &self.body {
+            Some(&body.source)
+        } else {
+            None
+        }
+    }
+    /// Buffered bytes, when available.
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        match &self.body {
+            ReplyBody::Whole(bytes, _) => Some(bytes),
+            ReplyBody::Unsaid | ReplyBody::Upgrade(_) => Some(&[]),
+            ReplyBody::Promised(_) | ReplyBody::Stream(_) => None,
+        }
+    }
+    /// The declaration both HTTP engines receive.
+    pub fn outgoing_body(&self) -> OutgoingBody {
+        match &self.body {
+            ReplyBody::Unsaid | ReplyBody::Upgrade(_) => OutgoingBody::Empty,
+            ReplyBody::Whole(bytes, _) => OutgoingBody::Full(bytes.len() as u64),
+            ReplyBody::Promised(n) => n.map_or(OutgoingBody::Empty, OutgoingBody::Length),
+            ReplyBody::Stream(stream) => stream
+                .announced()
+                .map_or(OutgoingBody::Chunked, OutgoingBody::Length),
+        }
+    }
+    /// Inspect the status and fields.
+    pub fn response(&self) -> &crate::AnswerHead {
         &self.response
     }
     /// Append a response header with the same checks as [Response::header].
@@ -767,23 +874,22 @@ impl Reply {
         self.beside().trailers = None;
         self.trouble().upload = Some(failure);
         // It rules out reuse, streaming and handoff.
-        let response = std::mem::replace(&mut self.response, crate::invalid_response());
-        self.response = response.close();
+        self.response.set_close();
         self
     }
     /// Send this buffered response in its place. What is known of the request, its
     /// trouble and the values, stays. So does a request to close the connection.
     pub(super) fn replace(&mut self, response: Response) {
-        self.response = if self.response.closes() {
-            response.close()
-        } else {
-            response
-        };
-        self.body = ReplyBody::Buffered;
+        self.substitute(response.into());
+    }
+    pub(super) fn substitute(&mut self, mut replacement: Self) {
+        if self.response.closes() {
+            replacement.response.set_close();
+        }
+        self.response = replacement.response;
+        self.body = replacement.body;
         if let Some(beside) = &mut self.beside {
             beside.trailers = None;
-            beside.undeclared = false;
-            beside.head_only = false;
         }
     }
     /// It could not be made ready to be sent, by no fault of the handler's.
@@ -792,20 +898,35 @@ impl Reply {
         self.trouble().spoiled.get_or_insert(error);
         self.replace(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
     }
-    pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
-        if head.status().switches_protocols() {
-            return Self::invalid(InvalidReply::SwitchingStream);
-        }
-        if head.body_bytes().is_some_and(|bytes| !bytes.is_empty()) {
-            return Self::invalid(InvalidReply::ConflictingBodies);
-        }
-        let response = match len {
-            Some(n) => head.content_length(n),
-            None => head.chunked(),
-        };
-        Self::new(response, ReplyBody::Stream(Streamed::new(source, None)))
+    pub(super) fn body(head: impl Into<Head>, len: Option<u64>, source: Source) -> Self {
+        Self::new(
+            head.into().into(),
+            ReplyBody::Stream(Streamed::new(source, len, Origin::Declared)),
+        )
     }
-    /// Supply a head without buffered content. Nonempty content gives a 500.
+    /// A stream starts with a status or a head.
+    ///
+    /// ```compile_fail
+    /// use straumr_server::{FinalStatus, Head, web::Reply};
+    /// Reply::from(Head::new(FinalStatus::OK).chunked());
+    /// ```
+    /// ```compile_fail
+    /// use straumr_server::{Response, web::Reply};
+    /// Reply::from(Response::switching_protocols("ws"));
+    /// ```
+    /// ```compile_fail
+    /// use straumr_server::{FinalStatus, Response, web::Reply};
+    /// Reply::upgrade(Response::text(FinalStatus::OK, "body"), ());
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use straumr_server::{FinalStatus, Response, web::Reply};
+    /// Reply::writer(Response::text(FinalStatus::OK, "held"), None, |_| Ok(()));
+    /// ```
+    /// ```compile_fail
+    /// use straumr_server::{Response, web::Reply};
+    /// Reply::writer(Response::switching_protocols("chat"), None, |_| Ok(()));
+    /// ```
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
     /// source error leaves the download incomplete. HEAD never reads the source.
@@ -817,13 +938,13 @@ impl Reply {
     /// for the end of a known length: the last byte of that, or all of the last block, is held
     /// until the source has ended.
     pub fn stream(
-        head: Response,
+        head: impl Into<Head>,
         len: Option<u64>,
         reader: impl AsyncRead + Unpin + Send + 'static,
     ) -> Self {
         Self::reading(head, len, Reader::plain(reader))
     }
-    pub(super) fn reading(head: Response, len: Option<u64>, reader: Reader) -> Self {
+    pub(super) fn reading(head: impl Into<Head>, len: Option<u64>, reader: Reader) -> Self {
         Self::body(head, len, Source::Async(reader))
     }
     /// The same from a stream of pieces, of whatever has bytes: `Vec<u8>`,
@@ -843,12 +964,12 @@ impl Reply {
     ///         // This would fetch it from somewhere.
     ///         (n < 3).then(|| (Ok(format!("part {n}\n")), n + 1))
     ///     });
-    ///     Reply::chunks(Response::new(FinalStatus::OK), Some(21), pieces)
+    ///     Reply::chunks(FinalStatus::OK, Some(21), pieces)
     /// });
     /// let bytes = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default()));
     /// assert!(bytes.unwrap().ends_with(b"\r\n\r\npart 0\npart 1\npart 2\n"));
     /// ```
-    pub fn chunks<S, B>(head: Response, len: Option<u64>, stream: S) -> Self
+    pub fn chunks<S, B>(head: impl Into<Head>, len: Option<u64>, stream: S) -> Self
     where
         S: Stream<Item = io::Result<B>> + Send + 'static,
         B: AsRef<[u8]> + Send + 'static,
@@ -864,7 +985,7 @@ impl Reply {
     /// faster than they are sent.
     /// A blocking read in progress must eventually return even on cancellation.
     pub fn reader(
-        head: Response,
+        head: impl Into<Head>,
         len: Option<u64>,
         reader: impl io::Read + Send + 'static,
     ) -> Self {
@@ -908,13 +1029,13 @@ impl Reply {
     ///
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/numbers", BodyLimit(0), |_| {
-    ///     Reply::writer(Response::new(straumr_server::FinalStatus::OK), None, |out| {
+    ///     Reply::writer(straumr_server::FinalStatus::OK, None, |out| {
     ///         (0..3).try_for_each(|n| writeln!(out, "{n}"))
     ///     })
     /// });
     /// ```
     pub fn writer(
-        head: Response,
+        head: impl Into<Head>,
         len: Option<u64>,
         producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
     ) -> Self {
@@ -923,7 +1044,7 @@ impl Reply {
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
-        head: Response,
+        head: impl Into<Head>,
         len: Option<u64>,
         reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     ) -> Self {
@@ -943,7 +1064,7 @@ impl Reply {
     /// The state is dropped if the connection never comes back with it: with this reply, if
     /// another one takes its place, if a body of the request was not read to its end, and if
     /// the connection ends before the response is out.
-    pub fn upgrade(response: Response, state: impl Any + Send) -> Self {
+    pub fn upgrade(response: Response<Handoff>, state: impl Any + Send) -> Self {
         Self::handoff(response, Upgrade::State(Box::new(state)))
     }
     /// Let a closure take the connection over on [`blocking::Server`]. It runs
@@ -969,7 +1090,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -982,7 +1103,7 @@ impl Reply {
     /// });
     /// ```
     pub fn takeover(
-        response: Response,
+        response: Response<Handoff>,
         session: impl FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send + 'static,
     ) -> Self {
         Self::handoff(response, Upgrade::Takeover(Box::new(session)))
@@ -1009,7 +1130,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1027,7 +1148,7 @@ impl Reply {
     /// ```
     #[cfg(feature = "tokio")]
     pub fn takeover_tokio<F>(
-        response: Response,
+        response: Response<Handoff>,
         session: impl FnOnce(Upgraded<super::runtime::Stream>) -> F + Send + 'static,
     ) -> Self
     where
@@ -1061,7 +1182,7 @@ impl Reply {
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1086,7 +1207,7 @@ impl Reply {
     /// });
     /// ```
     pub fn session<S: blocking::Session>(
-        response: Response,
+        response: Response<Handoff>,
         open: impl FnOnce(Upgraded<blocking::Stream>, blocking::Notify) -> io::Result<S>
         + Send
         + 'static,
@@ -1127,7 +1248,7 @@ impl Reply {
     ///
     /// A 204, 205 or 304 and a handoff have no body to filter and come back
     /// unchanged. A buffered body is filtered when it is sent as well, so
-    /// [`Response::body_bytes`] finds none afterwards. The head has the length
+    /// [`Reply::body_bytes`] finds none afterwards. The head has the length
     /// that [`BodyFilter::length`] gives, or none. A filter that takes
     /// everything away announces a length of zero, which goes into the head
     /// only if the body was declared empty to begin with. Otherwise the head
@@ -1159,37 +1280,26 @@ impl Reply {
         if !self.response.status().as_status().allows_content() {
             return self;
         }
-        let (mut body, declared) = match self.body {
+        let mut body = match self.body {
             ReplyBody::Upgrade(_) => return self,
-            ReplyBody::Buffered => {
-                if self.response.outgoing_body() == OutgoingBody::Empty {
-                    self.beside().undeclared = true;
-                }
-                let bytes = self.response.take_body();
-                debug_assert!(bytes.is_some(), "it is buffered");
-                let bytes = bytes.unwrap_or_default();
+            ReplyBody::Promised(n) => {
+                self.body = ReplyBody::Promised(filter.length(n));
+                return self;
+            }
+            ReplyBody::Unsaid => {
+                Streamed::new(Source::Held(Bytes::new()), Some(0), Origin::Unspecified)
+            }
+            ReplyBody::Whole(bytes, origin) => {
                 let len = bytes.len() as u64;
-                (Streamed::new(Source::Held(bytes), None), Some(len))
+                Streamed::new(Source::Held(bytes), Some(len), origin)
             }
-            ReplyBody::Stream(body) => {
-                let declared = body.declared(&self.response);
-                (body, declared)
-            }
+            ReplyBody::Stream(body) => body,
         };
-        let chain = match &mut body.chain {
-            Some(chain) => {
-                chain.add(Box::new(filter));
-                chain
-            }
-            None => body
-                .chain
-                .insert(Box::new(Chain::new(declared, Box::new(filter)))),
-        };
-        self.response = match chain.output() {
-            Some(0) if chain.source() != Some(0) => self.response.chunked(),
-            Some(n) => self.response.content_length(n),
-            None => self.response.chunked(),
-        };
+        let declared = body.declared();
+        match &mut body.chain {
+            Some(chain) => chain.add(Box::new(filter)),
+            None => body.chain = Some(Box::new(Chain::new(declared, Box::new(filter)))),
+        }
         self.body = ReplyBody::Stream(body);
         self
     }
@@ -1197,19 +1307,18 @@ impl Reply {
     #[cfg(feature = "compression")]
     pub(super) fn length(&self) -> Option<u64> {
         match &self.body {
-            ReplyBody::Stream(body) => body.length(&self.response),
-            ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
-                self.response.body_bytes().map(|bytes| bytes.len() as u64)
-            }
+            ReplyBody::Stream(body) => body.length(),
+            ReplyBody::Promised(n) => *n,
+            _ => self.body_bytes().map(|bytes| bytes.len() as u64),
         }
     }
     /// Whether an application has made this as an answer that is complete by
     /// itself.
     pub(super) fn buffered(&self) -> bool {
         match &self.body {
-            ReplyBody::Buffered => true,
+            ReplyBody::Whole(..) | ReplyBody::Unsaid => true,
             ReplyBody::Stream(body) => matches!(body.source, Source::Held(_)),
-            ReplyBody::Upgrade(_) => false,
+            ReplyBody::Promised(_) | ReplyBody::Upgrade(_) => false,
         }
     }
     /// Run the filters of a buffered reply now. It is a buffered one again
@@ -1236,15 +1345,13 @@ impl Reply {
                 break;
             }
             if n > crate::tuning::web::SETTLED_ERROR_BYTES - bytes.len() {
-                return Err(io::Error::other(InvalidReply::SettledErrorTooLarge));
+                return Err(io::Error::other(SettledErrorTooLarge));
             }
             bytes.extend_from_slice(&block[..n]);
             // It is always ready, and may be long.
             yield_now().await;
         }
-        let response = std::mem::replace(&mut self.response, crate::invalid_response());
-        self.response = response.body(bytes);
-        self.body = ReplyBody::Buffered;
+        self.body = ReplyBody::Whole(bytes.into(), body.origin);
         Ok(())
     }
     /// Take the body out, to be read right here. This starts a synchronous
@@ -1255,6 +1362,7 @@ impl Reply {
     /// code has [`write_to`](Self::write_to) and
     /// [`into_blocking_reader`](Self::into_blocking_reader).
     ///
+    /// A [promised length](Self::promised) alone gives [MetadataOnly].
     /// Read it to the end to check the declared length. After an error the
     /// reader releases its source and further nonempty reads fail. Nothing puts
     /// heartbeats into an event stream that is read here. [`sse`](Self::sse)
@@ -1282,7 +1390,7 @@ impl Reply {
     ///         return reply;
     ///     }
     ///     match reply.into_forwarded_reader() {
-    ///         Ok(reader) => Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader),
+    ///         Ok(reader) => Reply::stream(straumr_server::FinalStatus::OK, None, reader),
     ///         Err(error) => error.into(),
     ///     }
     /// });
@@ -1300,18 +1408,24 @@ impl Reply {
         body.send_on();
         Ok(body)
     }
-    fn pull_body(mut self) -> io::Result<BodyReader> {
+    fn pull_body(self) -> io::Result<BodyReader> {
         let body = match self.body {
-            ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
-                let bytes = self.response.take_body();
-                debug_assert!(bytes.is_some(), "it is buffered, if only as nothing");
-                let bytes = bytes.unwrap_or_default();
+            ReplyBody::Unsaid | ReplyBody::Upgrade(_) => {
+                return Ok(BodyReader::new(
+                    Reader::plain(Cursor::new(Bytes::new())),
+                    None,
+                ));
+            }
+            ReplyBody::Whole(bytes, _) => {
                 return Ok(BodyReader::new(Reader::plain(Cursor::new(bytes)), None));
+            }
+            ReplyBody::Promised(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, MetadataOnly));
             }
             ReplyBody::Stream(body) => body,
         };
-        let length = body.length(&self.response);
-        let Streamed { source, chain } = *body;
+        let length = body.length();
+        let Streamed { source, chain, .. } = *body;
         let reader = match source {
             Source::Async(reader) => reader.through(chain),
             Source::Held(bytes) => Reader::held(bytes, chain),
@@ -1364,7 +1478,7 @@ impl Reply {
     /// use std::io::Write;
     /// use straumr_server::{FinalStatus, Response, web::Reply};
     ///
-    /// let reply = Reply::writer(Response::new(FinalStatus::OK), Some(6), |out| {
+    /// let reply = Reply::writer(FinalStatus::OK, Some(6), |out| {
     ///     (0..3).try_for_each(|n| writeln!(out, "{n}"))
     /// });
     /// let mut body = Vec::new();
@@ -1376,7 +1490,7 @@ impl Reply {
         let mut out = Destination(out);
         let work = match &mut self.body {
             ReplyBody::Stream(body) => {
-                let declared = body.declared(&self.response);
+                let declared = body.declared();
                 match std::mem::take(&mut body.source) {
                     Source::Work(work, home) => Some((work, home, body.chain.take(), declared)),
                     source => {
@@ -1385,7 +1499,10 @@ impl Reply {
                     }
                 }
             }
-            ReplyBody::Buffered | ReplyBody::Upgrade(_) => None,
+            ReplyBody::Whole(..)
+            | ReplyBody::Unsaid
+            | ReplyBody::Promised(_)
+            | ReplyBody::Upgrade(_) => None,
         };
         let done = if let Some((work, home, chain, declared)) = work {
             // Without an app there is no other runtime than the one here.
@@ -1410,20 +1527,4 @@ impl Reply {
             .body(serde_json::to_vec(value)?)
             .into())
     }
-}
-
-#[test]
-fn stream_rejects_buffered_content_before_starting() {
-    let head = Response::text(crate::FinalStatus::OK, "held");
-    let reply = Reply::writer(head, None, |_| panic!("conflicting producer ran"));
-    assert_eq!(reply.response().status(), 500);
-    assert_eq!(
-        reply
-            .error()
-            .unwrap()
-            .get_ref()
-            .unwrap()
-            .downcast_ref::<InvalidReply>(),
-        Some(&InvalidReply::ConflictingBodies)
-    );
 }

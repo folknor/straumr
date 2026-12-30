@@ -25,7 +25,7 @@ mod compression {
     use super::measure;
     use futures_lite::{AsyncReadExt, future::block_on};
     use straumr_http_core::{ServerConn, ServerEvent};
-    use straumr_server::{OwnedRequestHead, Response, web::Reply};
+    use straumr_server::{OwnedRequestHead, web::Reply};
 
     fn head(coding: &str) -> OwnedRequestHead {
         let mut c = ServerConn::new();
@@ -39,7 +39,7 @@ mod compression {
 
     fn compress(h: &OwnedRequestHead, data: &[u8], take: Option<usize>) -> Vec<u8> {
         let reply = Reply::stream(
-            Response::new(straumr_server::FinalStatus::OK),
+            straumr_server::FinalStatus::OK,
             Some(data.len() as u64),
             futures_lite::io::Cursor::new(data.to_vec()),
         )
@@ -108,7 +108,7 @@ mod drive {
 
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::stream(Response::new(FinalStatus::OK), Some(2), Cursor::new(b"ok"))
+            Reply::stream(FinalStatus::OK, Some(2), Cursor::new(b"ok"))
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -173,7 +173,7 @@ mod drive {
         static BODY: [u8; BLOCK] = [b'a'; BLOCK];
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::stream(Response::new(FinalStatus::OK), None, Cursor::new(&BODY))
+            Reply::stream(FinalStatus::OK, None, Cursor::new(&BODY))
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -434,7 +434,7 @@ mod drive {
         static BODY: [u8; BLOCK] = [b'a'; BLOCK];
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-            let response = Response::new(straumr_server::FinalStatus::OK);
+            let response = straumr_server::Head::new(straumr_server::FinalStatus::OK);
             Reply::stream(response, None, Cursor::new(&BODY))
         });
         let run = |n: usize| {
@@ -516,12 +516,8 @@ mod drive {
             "/echo",
             BodyLimit(1 << 20),
             |r| async move {
-                let data = r.body.collect(BodyLimit(128)).await.unwrap();
-                Reply::stream(
-                    Response::new(straumr_server::FinalStatus::OK),
-                    None,
-                    Cursor::new(data),
-                )
+                let data = r.body().collect(BodyLimit(128)).await.unwrap();
+                Reply::stream(straumr_server::FinalStatus::OK, None, Cursor::new(data))
             },
         );
         let run = |n: usize, chunk: usize| {
@@ -608,7 +604,7 @@ mod drive {
             let shared = shared.clone();
             app.route(Method::GET, "/", BodyLimit(0), move |_| {
                 let reply = Reply::from(Response::new(FinalStatus::OK).body(shared.clone()));
-                let bytes = reply.response().body_bytes().unwrap();
+                let bytes = reply.body_bytes().unwrap();
                 assert!(std::ptr::eq(bytes, &*shared));
                 std::future::ready(if filtered {
                     reply.filter_body(Same)
@@ -655,7 +651,7 @@ mod drive {
                 let mut buf = [0; PACKET + 1];
                 let (mut total, mut whole) = (0, 0);
                 loop {
-                    let n = r.body.read(&mut buf).await.unwrap();
+                    let n = r.reader().read(&mut buf).await.unwrap();
                     if n == 0 {
                         break;
                     }

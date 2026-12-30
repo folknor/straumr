@@ -1,14 +1,14 @@
 //! Media types: what a request says its body is, and what the application says of a file.
 #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
-use super::{field::unique, is_coded};
+use super::Body;
 #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
-use crate::{BodyError, BodyFormat, DeclarationError, FieldError, RequestHead};
+use crate::{BodyError, BodyFormat, DeclarationError, FieldError};
 use straumr_http_core::grammar::is_token;
 
 /// Nobody may take content in a coding for what it is before that.
 #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
-pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
-    if is_coded(head) {
+pub(super) fn uncoded(body: &Body) -> Result<(), BodyError> {
+    if body.is_coded() {
         return Err(BodyError::UnsupportedCoding);
     }
     Ok(())
@@ -20,18 +20,16 @@ pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
 /// part of it was meant, as in `application/json; charset=utf-8, text/plain`. Content in a
 /// coding is refused for that first.
 #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
-pub(super) fn declared<'a>(
-    head: &RequestHead<'a>,
-    format: BodyFormat,
-) -> Result<Vec<(&'a str, String)>, BodyError> {
-    uncoded(head)?;
+pub(super) fn declared(body: &Body, format: BodyFormat) -> Result<Vec<(&str, String)>, BodyError> {
+    uncoded(body)?;
     let refused = |reason| {
         BodyError::UnsupportedType(DeclarationError {
             requested: format,
             reason,
         })
     };
-    let field = unique(head, "content-type")
+    let field = body
+        .media_type()
         .map_err(refused)?
         .ok_or_else(|| refused(FieldError::Missing))?;
     let (kind, subtype, rest) = split(field).ok_or_else(|| refused(FieldError::Malformed))?;
@@ -132,7 +130,7 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("expected request");
         };
-        match declared(&head, format) {
+        match declared(&Body::from(Vec::new()).described(&head), format) {
             Ok(_) => false,
             Err(BodyError::UnsupportedType(named)) => {
                 assert_eq!(named.requested, format);
@@ -159,7 +157,8 @@ mod tests {
             let ServerEvent::Request(head) = conn.poll().unwrap() else {
                 panic!("request")
             };
-            let error = declared(&head, BodyFormat::Json).unwrap_err();
+            let error =
+                declared(&Body::from(Vec::new()).described(&head), BodyFormat::Json).unwrap_err();
             assert_eq!(error.status(), 415);
             assert!(!format!("{error:?} {error}").contains("sentinel"));
             assert!(
@@ -221,7 +220,7 @@ mod tests {
             panic!("expected request");
         };
         assert!(matches!(
-            declared(&head, BodyFormat::Json),
+            declared(&Body::from(Vec::new()).described(&head), BodyFormat::Json),
             Err(BodyError::UnsupportedType(DeclarationError {
                 reason: FieldError::NonText,
                 ..

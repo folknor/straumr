@@ -412,7 +412,7 @@ fn end_reply_preserves_a_buffered_answer_beside_a_waiting_source() {
     });
     app.route(Method::POST, "/", BodyLimit(0), |_| async {
         let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
-        crate::web::Reply::chunks(Response::new(FinalStatus::OK), None, quiet)
+        crate::web::Reply::chunks(FinalStatus::OK, None, quiet)
     });
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();

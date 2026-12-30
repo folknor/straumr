@@ -8,7 +8,7 @@ fn hold(app: &mut App) -> (Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
     let begun = Arc::<AtomicUsize>::default();
     let count = Arc::clone(&begun);
     app.blocking_route(Method::POST, "/hold", BodyLimit(100), move |req| {
-        let mut body = req.body.blocking();
+        let mut body = req.body().blocking();
         body.read_exact(&mut [0; 4])?;
         count.fetch_add(1, Ordering::SeqCst);
         let error = body.read(&mut [0; 4]).unwrap_err();
@@ -290,7 +290,7 @@ fn a_whole_upload_outlives_its_stream() {
                 async move {
                     let _guard = guard;
                     gate.wait_for(|go| *go).await.unwrap();
-                    let body = req.body.collect(BodyLimit(1 << 20)).await;
+                    let body = req.body().collect(BodyLimit(1 << 20)).await;
                     let same = body.as_ref().map(|body| *body == [7; SIZE]);
                     tx.send(same.map_err(Clone::clone)).unwrap();
                     body.map(|_| ok())
@@ -382,12 +382,12 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
                 let count = Arc::clone(&count);
                 async move {
                     let mut buf = [0; 4];
-                    let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                    let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
                     let first = futures_lite::future::poll_once(read).await;
                     assert!(first.is_none());
                     count.fetch_add(1, Ordering::SeqCst);
                     gate.wait_for(|go| *go).await.unwrap();
-                    let read = futures_lite::AsyncReadExt::read(&mut req.body, &mut buf);
+                    let read = futures_lite::AsyncReadExt::read(req.reader(), &mut buf);
                     let error = read.await.unwrap_err();
                     tx.send(BodyError::of(&error).unwrap().clone()).unwrap();
                     ok()
@@ -544,7 +544,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             if way == Way::Layer {
                 app.layer(|req, next| async move {
                     match next.run(req).await.into_forwarded_reader() {
-                        Ok(reader) => Reply::stream(ok(), None, reader),
+                        Ok(reader) => Reply::stream(FinalStatus::OK, None, reader),
                         Err(error) => error.into(),
                     }
                 });
@@ -553,7 +553,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
             app.route(Method::GET, "/write", BodyLimit(0), move |_| {
                 let (tx, begins) = (tx.clone(), Arc::clone(&begins));
                 let length = (way == Way::Empty).then_some(0);
-                let reply = Reply::writer(ok(), length, move |out| {
+                let reply = Reply::writer(FinalStatus::OK, length, move |out| {
                     begins.fetch_add(1, Ordering::SeqCst);
                     let block = vec![7; if end == Ends::Slow { 1 << 16 } else { 1 }];
                     let error = loop {
@@ -670,7 +670,7 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
             app.route(Method::GET, "/quiet", BodyLimit(0), move |_| {
                 let (tx, silent) = (tx.clone(), Arc::clone(&silent));
                 let flushed = flushed.clone();
-                let reply = Reply::writer(ok(), None, move |out| {
+                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
                     out.write_all(b"x")?;
                     out.flush()?;
                     flushed.send(()).unwrap();
@@ -759,7 +759,7 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
                 enters.fetch_add(1, Ordering::SeqCst);
                 async move {
                     let _guard = guard;
-                    assert!(req.body.collect(BodyLimit(4)).await.is_err());
+                    assert!(req.body().collect(BodyLimit(4)).await.is_err());
                     count.fetch_add(1, Ordering::SeqCst);
                     assert!(fate != Fate::Panics, "on purpose");
                     std::future::pending::<Response>().await
@@ -874,7 +874,7 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
         let mut app = app();
         let (tx, told) = mpsc::channel();
         app.route(Method::POST, "/both", BodyLimit(100), move |req| {
-            let mut body = req.body.blocking();
+            let mut body = req.body().blocking();
             let reader = thread::spawn(move || {
                 let error = body.read(&mut [0; 4]).unwrap_err();
                 BodyError::of(&error).unwrap().clone()
@@ -923,7 +923,7 @@ fn an_upload_that_is_cancelled_is_told_once() {
             app.route(Method::POST, "/pass", BodyLimit(100), move |req| {
                 let count = Arc::clone(&count);
                 async move {
-                    let read = req.body.collect(BodyLimit(100)).await;
+                    let read = req.body().collect(BodyLimit(100)).await;
                     count.fetch_add(1, Ordering::SeqCst);
                     read.map(|_| ok())
                 }

@@ -382,6 +382,8 @@ const ROWS: &[Row] = &[
     Row { needs: Needs::WebBody, panics: Some(Phase::Response),
         want: Want::Cut("HTTP/1.1 200 OK\ncontent-length: 3\nDATE\n\nabc"),
         ..row("a body that panics after its last byte", &["GET /full-panic HTTP/1.1\nHost: a\n\n"], "", 1) },
+    Row { needs: Needs::Collector, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("an attempted switch through a reserved header",
+        &["GET /switch HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\n"], INVALID, 1) },
     Row { needs: Needs::NoTaker, failures: &[(Phase::Response, ErrorKind::InvalidInput)], ..row("a switch without a taker",
         &["GET /switch HTTP/1.1\nHost: a\nConnection: upgrade\nUpgrade: demo\n\n"], INVALID, 1) },
 
@@ -550,7 +552,7 @@ impl Row {
             Needs::WebBody => web,
             Needs::Taker => matches!(driver, Web | Tokio) && delivery == Whole,
             Needs::Listener => matches!(driver, CallbackServer | WebServer | TokioServer),
-            Needs::NoTaker => !matches!(driver, Web | Tokio),
+            Needs::NoTaker => web && !matches!(driver, Web | Tokio),
             Needs::Together => delivery == Whole,
             Needs::Runtime => matches!(driver, Tokio | TokioServer | Memory),
             Needs::Worker => web && driver != WebServer,
@@ -759,7 +761,7 @@ impl web::BodyFilter for Never {
 }
 /// `abc` from each kind of source.
 fn abc(kind: &str) -> Reply {
-    let ok = Response::new(FinalStatus::OK);
+    let ok = straumr_server::Head::new(FinalStatus::OK);
     match kind {
         "writer" => Reply::writer(ok, Some(3), |out| {
             out.write_all(b"abc")?;
@@ -783,6 +785,7 @@ fn plain(head: &RequestHead<'_>) -> Option<Response> {
         (_, "/bare") => ok,
         (_, "/empty") => ok.body(&b""[..]),
         (_, "/outdated") => Response::upgrade_required("demo"),
+        (_, "/switch") => ok.header("upgrade", "demo"),
         (_, "/invalid") => ok.header("bad name", "x"),
         (_, "/full204") => Response::new(FinalStatus::NO_CONTENT).body(&b"x"[..]),
         (_, "/early") => Response::new(FinalStatus::FORBIDDEN).body(&b"no"[..]),
@@ -814,9 +817,6 @@ fn callback(calls: Calls) -> impl Fn(&RequestHead<'_>) -> Decision<Complete> + S
             return Decision::Respond(refusal);
         }
         calls.fetch_add(1, Ordering::SeqCst);
-        if head.path() == "/switch" {
-            return Decision::Respond(Response::switching_protocols("demo"));
-        }
         match plain(head) {
             Some(response) => Decision::Respond(response),
             None => Decision::ReadBody(|body| match body {
@@ -832,22 +832,20 @@ fn scripted(call: &stub::Call) -> stub::Reply {
     let ok = || Response::new(FinalStatus::OK);
     let parts = || [b"abc".to_vec(), b"def".to_vec()];
     match head.path() {
-        "/stream" => stub::Reply::new(ok()).stream(None, parts()),
-        "/stream6" => stub::Reply::new(ok()).stream(Some(6), parts()),
-        "/switch" => stub::Reply::new(Response::switching_protocols("demo")),
+        "/stream" => stub::Reply::stream(FinalStatus::OK, None, parts()),
+        "/stream6" => stub::Reply::stream(FinalStatus::OK, Some(6), parts()),
         _ => stub::Reply::new(plain(&head).unwrap_or_else(|| ok().body(call.body.clone()))),
     }
 }
 
 fn app(row: &Row, calls: &Calls) -> App {
-    let ok = || Response::new(FinalStatus::OK);
     let mut app = App::default();
     app.max_workers(row.max_workers);
     let tunnels = Arc::clone(calls);
     app.layer(move |req, next| {
-        let tunnel = (req.head.view().method() == Method::CONNECT).then(|| {
+        let tunnel = (req.head().method() == Method::CONNECT).then(|| {
             tunnels.fetch_add(1, Ordering::SeqCst);
-            plain(&req.head.view()).unwrap()
+            plain(&req.head()).unwrap()
         });
         async move {
             match tunnel {
@@ -872,7 +870,7 @@ fn app(row: &Row, calls: &Calls) -> App {
         "/full204",
         "/outdated",
     ] {
-        get(path, |req| plain(&req.head.view()).unwrap().into());
+        get(path, |req| plain(&req.head()).unwrap().into());
     }
     get("/switch", |_| {
         Reply::upgrade(Response::switching_protocols("demo"), ())
@@ -882,14 +880,12 @@ fn app(row: &Row, calls: &Calls) -> App {
         out.flush()?;
         out.write_all(b"def")
     }
-    get("/stream", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), None, parts)
-    });
+    get("/stream", |_| Reply::writer(FinalStatus::OK, None, parts));
     get("/stream6", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(6), parts)
+        Reply::writer(FinalStatus::OK, Some(6), parts)
     });
     get("/cut", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+        Reply::writer(FinalStatus::OK, None, |out| {
             out.write_all(b"abc")?;
             out.flush()?;
             Err(ErrorKind::Other.into())
@@ -901,23 +897,23 @@ fn app(row: &Row, calls: &Calls) -> App {
         panic!("{}", PANIC)
     }
     get("/cut-panic", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), None, panics)
+        Reply::writer(FinalStatus::OK, None, panics)
     });
     get("/full-panic", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(3), panics)
+        Reply::writer(FinalStatus::OK, Some(3), panics)
     });
     get("/full", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(3), |out| {
+        Reply::writer(FinalStatus::OK, Some(3), |out| {
             out.write_all(b"abc")?;
             out.flush()?;
             Err(ErrorKind::Other.into())
         })
     });
     get("/zero", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
+        Reply::writer(FinalStatus::OK, Some(0), |_| Ok(()))
     });
     get("/zero-writer", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |out| {
+        Reply::writer(FinalStatus::OK, Some(0), |out| {
             out.write_all(b"x")?;
             Err(ErrorKind::PermissionDenied.into())
         })
@@ -932,76 +928,60 @@ fn app(row: &Row, calls: &Calls) -> App {
                 Ok(1)
             }
         }
-        Reply::reader(
-            Response::new(FinalStatus::OK),
-            Some(0),
-            Once(false, Producer),
-        )
+        Reply::reader(FinalStatus::OK, Some(0), Once(false, Producer))
     });
     get("/reset", |_| {
         let producer = Producer;
-        Reply::writer(
-            Response::new(FinalStatus::RESET_CONTENT),
-            Some(0),
-            move |_| {
-                producer.start();
-                Ok(())
-            },
-        )
+        Reply::writer(FinalStatus::RESET_CONTENT, Some(0), move |_| {
+            producer.start();
+            Ok(())
+        })
     });
     get("/reset-lie", |_| {
         let producer = Producer;
-        Reply::writer(
-            Response::new(FinalStatus::RESET_CONTENT),
-            Some(0),
-            move |out| {
-                producer.start();
-                out.write_all(b"x")
-            },
-        )
+        Reply::writer(FinalStatus::RESET_CONTENT, Some(0), move |out| {
+            producer.start();
+            out.write_all(b"x")
+        })
     });
     get("/reset-stream", |_| {
         let producer = Producer;
-        Reply::writer(Response::new(FinalStatus::RESET_CONTENT), None, move |_| {
+        Reply::writer(FinalStatus::RESET_CONTENT, None, move |_| {
             producer.start();
             panic!("nobody gets this")
         })
     });
     get("/zero-panic", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| {
-            panic!("{}", PANIC)
-        })
+        Reply::writer(FinalStatus::OK, Some(0), |_| panic!("{}", PANIC))
     });
     get("/fail", |_| io::Error::from(ErrorKind::NotFound).into());
     get("/short", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(6), |out| {
-            out.write_all(b"abc")
-        })
+        Reply::writer(FinalStatus::OK, Some(6), |out| out.write_all(b"abc"))
     });
     get("/packed", |req| {
-        Reply::writer(Response::new(FinalStatus::OK), None, |_| {
+        Reply::writer(FinalStatus::OK, None, |_| {
             panic!("there is no worker to run this")
         })
-        .compress(&req.head.view())
+        .compress(&req.head())
     });
     get("/piped", |req| {
-        Reply::writer(Response::new(FinalStatus::OK), None, parts).compress(&req.head.view())
+        Reply::writer(FinalStatus::OK, None, parts).compress(&req.head())
     });
 
     get("/packed-invalid", |req| {
-        let head = Response::new(FinalStatus::OK).header("bad name", "x");
-        Reply::writer(head, None, |_| panic!("nobody gets this")).compress(&req.head.view())
+        let head = straumr_server::Head::new(FinalStatus::OK).header("bad name", "x");
+        Reply::writer(head, None, |_| panic!("nobody gets this")).compress(&req.head())
     });
     get("/zero-invalid", |_| {
-        let head = Response::new(FinalStatus::OK).header("bad name", "x");
+        let head = straumr_server::Head::new(FinalStatus::OK).header("bad name", "x");
         Reply::writer(head, Some(0), |_| panic!("nobody gets this"))
     });
     get("/filter", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), None, parts)
+        Reply::writer(FinalStatus::OK, None, parts)
             .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
     });
     get("/filter6", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(6), parts)
+        Reply::writer(FinalStatus::OK, Some(6), parts)
             .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
     });
     get("/filter-text", |_| {
@@ -1021,36 +1001,28 @@ fn app(row: &Row, calls: &Calls) -> App {
         Reply::from(Response::new(FinalStatus::NO_CONTENT)).filter_body(Never(false))
     });
     get("/fill", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
+        Reply::writer(FinalStatus::OK, Some(0), |_| Ok(()))
             .filter_body(Upper(Ok(b"!"), |n| n.checked_add(1)))
     });
     get("/take", |_| abc("writer").filter_body(Never(true)));
     get("/fill-lie", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |out| {
+        Reply::writer(FinalStatus::OK, Some(0), |out| {
             assert!(out.write_all(b"x").is_err());
             Ok(())
         })
         .filter_body(Upper(Ok(b"!"), |_| None))
     });
     get("/empty-lie", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(0), |_| Ok(()))
-            .filter_body(Upper(Ok(b"!"), Some))
+        Reply::writer(FinalStatus::OK, Some(0), |_| Ok(())).filter_body(Upper(Ok(b"!"), Some))
     });
     for path in ["/last-writer", "/last-reader", "/last-stream", "/last-text"] {
         get(path, |req| {
-            let kind = req
-                .head
-                .view()
-                .path()
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .to_owned();
+            let kind = req.head().path().rsplit('-').next().unwrap().to_owned();
             abc(&kind).filter_body(Upper(Err(ErrorKind::InvalidData.into()), |_| None))
         });
     }
     get("/filter-invalid", |_| {
-        let head = Response::new(FinalStatus::OK).header("bad name", "x");
+        let head = straumr_server::Head::new(FinalStatus::OK).header("bad name", "x");
         Reply::writer(head, Some(0), |_| panic!("nobody gets this")).filter_body(Never(false))
     });
     for path in [
@@ -1062,14 +1034,7 @@ fn app(row: &Row, calls: &Calls) -> App {
         // The first promises a byte more than there is. The other has given
         // all of its own by then.
         get(path, |req| {
-            let kind = req
-                .head
-                .view()
-                .path()
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .to_owned();
+            let kind = req.head().path().rsplit('-').next().unwrap().to_owned();
             abc(&kind)
                 .filter_body(Upper(Ok(b""), |n| n.checked_add(1)))
                 .filter_body(Abc(false))
@@ -1077,21 +1042,14 @@ fn app(row: &Row, calls: &Calls) -> App {
     }
     for path in ["/late-writer", "/late-reader", "/late-stream", "/late-text"] {
         get(path, |req| {
-            let kind = req
-                .head
-                .view()
-                .path()
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .to_owned();
+            let kind = req.head().path().rsplit('-').next().unwrap().to_owned();
             abc(&kind)
                 .filter_body(Abc(false))
                 .filter_body(Upper(Err(ErrorKind::InvalidData.into()), Some))
         });
     }
     get("/timer-writer", |_| {
-        Reply::writer(Response::new(FinalStatus::OK), Some(5), |out| {
+        Reply::writer(FinalStatus::OK, Some(5), |out| {
             // real-time: a timer is what needs the runtime.
             let pause = async { tokio::time::sleep(Duration::from_millis(1)).await };
             tokio::runtime::Handle::current().block_on(pause);
@@ -1124,34 +1082,34 @@ fn app(row: &Row, calls: &Calls) -> App {
         });
     };
     post("/pass", |req| {
-        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        let body = req.body().blocking().collect(BodyLimit(u64::MAX));
         body.map(|bytes| Response::new(FinalStatus::OK).body(bytes))
             .into()
     });
     post("/switch-read", |req| {
-        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        let body = req.body().blocking().collect(BodyLimit(u64::MAX));
         assert_eq!(body.unwrap(), b"x");
         Reply::upgrade(Response::switching_protocols("demo"), ())
     });
     // The driver answers for a failed upload, whatever the handler says.
     post("/echo", |req| {
-        let body = req.body.blocking().collect(BodyLimit(u64::MAX));
+        let body = req.body().blocking().collect(BodyLimit(u64::MAX));
         Response::new(FinalStatus::OK)
             .body(body.unwrap_or_default())
             .into()
     });
-    post("/early", |req| plain(&req.head.view()).unwrap().into());
+    post("/early", |req| plain(&req.head()).unwrap().into());
     post("/exact", |req| {
         let mut byte = [0];
-        req.body.blocking().read_exact(&mut byte).unwrap();
+        req.body().blocking().read_exact(&mut byte).unwrap();
         Response::new(FinalStatus::OK).body(byte.to_vec()).into()
     });
     post("/switch-early", |req| {
-        req.body.blocking().read_exact(&mut [0]).unwrap();
+        req.body().blocking().read_exact(&mut [0]).unwrap();
         Reply::upgrade(Response::switching_protocols("demo"), ())
     });
     post("/late", |req| {
-        let mut body = req.body.blocking();
+        let mut body = req.body().blocking();
         body.read_exact(&mut [0]).unwrap();
         SKEW.fetch_add(JUMPED.as_secs() + 1, Ordering::SeqCst);
         assert!(body.read(&mut [0]).is_err());
@@ -1161,8 +1119,8 @@ fn app(row: &Row, calls: &Calls) -> App {
     app.route(Method::POST, "/relay", BodyLimit(LIMIT), move |mut req| {
         relayed.fetch_add(1, Ordering::SeqCst);
         async move {
-            req.body.read_exact(&mut [0]).await.unwrap();
-            Reply::stream(ok(), Some(1), req.body.take(1))
+            req.reader().read_exact(&mut [0]).await.unwrap();
+            Reply::stream(FinalStatus::OK, Some(1), req.body().take(1))
         }
     });
     app
@@ -1729,11 +1687,7 @@ fn every_driver_serves_the_same_exchange() {
 /// A marked handoff goes out as scripted and the tunnel dies with it. A mark
 /// on a reply that opens none is a mistake in the fixture.
 fn the_stub_hands_off_only_on_purpose() {
-    let rule = Rule::scripted(
-        2,
-        |_| true,
-        |_| stub::Reply::new(Response::new(FinalStatus::OK)).hand_off(),
-    );
+    let rule = Rule::scripted(2, |_| true, |_| stub::Reply::hand_off(Response::tunnel()));
     let stub = Stub::start(vec![rule]).unwrap();
     for (request, status) in [
         ("CONNECT a:1 HTTP/1.1\nHost: a:1\n\n", "HTTP/1.1 200 OK\r\n"),

@@ -134,13 +134,13 @@ fn uploads(answer: fn(BodyError) -> Reply) -> App {
     app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
         let mut out = Vec::new();
         // As an adapter would: the error is an ordinary one then.
-        let read = futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut out).await;
+        let read = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut out).await;
         match read {
             Ok(_) => ok().into(),
             Err(error) => {
                 let body = BodyError::of(&error).expect("the body's own");
                 // It says so again.
-                let again = req.body.collect(BodyLimit(1)).await.unwrap_err();
+                let again = req.body().collect(BodyLimit(1)).await.unwrap_err();
                 assert_eq!(again.to_string(), body.to_string());
                 answer(again)
             }
@@ -223,7 +223,7 @@ fn an_upload_answers_for_itself_alone() {
         // The layer's request gets a 413, and the client a 400.
         let mut app = App::default();
         app.route(Method::POST, "/", BodyLimit(9), |req| async {
-            match req.body.collect(BodyLimit(1)).await {
+            match req.body().collect(BodyLimit(1)).await {
                 Ok(_) => Ok(ok()),
                 Err(_) => Err(io::Error::other("the handler's")),
             }
@@ -243,10 +243,10 @@ fn an_upload_answers_for_itself_alone() {
             let tx = tx.clone();
             async move {
                 let mut out = Vec::new();
-                let read = futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut out);
+                let read = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut out);
                 assert_eq!(read.await.is_err(), outer);
                 let data = vec![0; size];
-                let reply = next.run(Request::new(head("POST /"), data)).await;
+                let reply = next.run(Request::new(head("POST /"), data).unwrap()).await;
                 tx.send(reply.upload_failure().is_some()).unwrap();
                 assert_eq!(reply.response().status() == 413, inner);
                 if inner && !outer {
@@ -285,7 +285,7 @@ fn a_filter_around_a_settled_answer_is_done_before_the_head() {
                 let reply = next.run(req).await;
                 tx.send((
                     reply.error().map(io::Error::kind),
-                    reply.response().body_bytes().map(<[u8]>::to_vec),
+                    reply.body_bytes().map(<[u8]>::to_vec),
                 ))
                 .unwrap();
                 reply
@@ -352,7 +352,7 @@ fn a_late_timeout_and_a_failed_upload_are_both_known() {
     });
     app.request_timeout(SHORT);
     app.route(Method::POST, "/", BodyLimit(9), |req| async {
-        assert!(req.body.collect(BodyLimit(9)).await.is_err());
+        assert!(req.body().collect(BodyLimit(9)).await.is_err());
         std::future::pending::<Response>().await
     });
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -382,7 +382,7 @@ impl futures_lite::AsyncRead for Silent {
 #[test]
 fn a_source_that_fails_is_the_applications() {
     fn writer(end: fn() -> io::Result<()>, len: Option<u64>) -> Reply {
-        Reply::writer(ok(), len, move |out| {
+        Reply::writer(FinalStatus::OK, len, move |out| {
             out.write_all(b"abc")?;
             out.flush()?;
             end()
@@ -399,7 +399,7 @@ fn a_source_that_fails_is_the_applications() {
         // Ahead of the head, and none of this is about the connection.
         (
             || {
-                Reply::writer(ok(), Some(0), |_| {
+                Reply::writer(FinalStatus::OK, Some(0), |_| {
                     let gone = Cancelled::Forced.into();
                     Err(BodyError::Io(Arc::new(gone)).into())
                 })
@@ -409,7 +409,7 @@ fn a_source_that_fails_is_the_applications() {
         ),
         (
             || {
-                Reply::writer(ok(), Some(0), |out| {
+                Reply::writer(FinalStatus::OK, Some(0), |out| {
                     // Kept past the end of the producer.
                     let error = out.write_all(b"x").unwrap_err();
                     std::mem::forget(error);
@@ -438,13 +438,13 @@ fn a_source_that_fails_is_the_applications() {
         (
             || {
                 let cut = futures_lite::io::Cursor::new(b"abc");
-                Reply::stream(ok(), Some(4), cut)
+                Reply::stream(FinalStatus::OK, Some(4), cut)
             },
             Phase::Response,
             ErrorKind::Other,
         ),
         (
-            || Reply::stream(ok(), None, Silent),
+            || Reply::stream(FinalStatus::OK, None, Silent),
             Phase::Response,
             ErrorKind::TimedOut,
         ),
@@ -543,7 +543,7 @@ fn a_producer_does_not_hide_that_the_client_left() {
         for made in made {
             let mut app = App::default();
             app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-                let reply = Reply::writer(ok(), None, move |out| {
+                let reply = Reply::writer(FinalStatus::OK, None, move |out| {
                     made((0..1 << 16).try_for_each(|_| out.write_all(&[b'x'; 1024])))
                 });
                 if filtered {
@@ -931,7 +931,7 @@ fn what_ends_an_upload_names_its_phase() {
         let mut app = App::default();
         app.blocking_route(Method::POST, "/", BodyLimit(9), move |req| {
             entered.send(()).unwrap();
-            req.body.blocking().collect(BodyLimit(9)).map(|_| ok())
+            req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
         });
         let failed = if total != Duration::MAX {
             // The standalone driver has nobody to stop it.
@@ -986,7 +986,7 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
     inner.route(Method::GET, "/ok", BodyLimit(9), move |_| {
         let entered = entered.clone();
         async move {
-            Reply::writer(ok(), None, move |_| {
+            Reply::writer(FinalStatus::OK, None, move |_| {
                 entered.send(()).unwrap();
                 panic!("test producer panic")
             })
@@ -1008,7 +1008,7 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
         let inner = Arc::clone(&inner);
         async move {
             let head = head("GET /ok");
-            inner.call(Request::new(head, Vec::new())).await
+            inner.call(Request::new(head, Vec::new()).unwrap()).await
         }
     });
     let (events, reports) = mpsc::sync_channel(8);

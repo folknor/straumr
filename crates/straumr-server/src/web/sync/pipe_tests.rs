@@ -1,5 +1,5 @@
 use super::*;
-use crate::{FinalStatus, Response};
+use crate::FinalStatus;
 use futures_lite::AsyncReadExt;
 use std::{sync::mpsc, time::Duration};
 use straumr_test_support::watched;
@@ -82,7 +82,7 @@ fn small_pieces_gather_while_nobody_takes_them() {
         }
     }
     let (tx, asked) = mpsc::channel();
-    let reply = Reply::reader(Response::new(FinalStatus::OK), None, Pieces(tx));
+    let reply = Reply::reader(FinalStatus::OK, None, Pieces(tx));
     let mut reader = reply.into_reader().unwrap();
     for _ in 0..=BLOCK / PIECE {
         asked
@@ -189,7 +189,7 @@ fn a_pipe_keeps_every_byte_in_its_place() {
         }
     }
     for length in [None, Some(LENGTH as u64)] {
-        let reply = Reply::reader(Response::new(FinalStatus::OK), length, Count(0));
+        let reply = Reply::reader(FinalStatus::OK, length, Count(0));
         let mut reader = reply.into_reader().unwrap();
         // It is a megabyte in small pieces, in a build that checks everything.
         let out = watched(2 * straumr_test_support::patience(), move || {

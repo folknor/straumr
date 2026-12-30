@@ -38,6 +38,20 @@ pub enum HandoffRefused {
     Http2,
 }
 
+/// All HTTP/1 drivers agree on where a different protocol can begin.
+pub(crate) fn handoff(
+    conn: &ServerConn,
+    status: straumr_http_core::AnswerStatus,
+    offered: bool,
+    unread: bool,
+) -> Result<(), HandoffRefused> {
+    match (conn.would_hand_off(status), offered) {
+        (false, true) => Err(HandoffRefused::Unexpected),
+        (true, false) => Err(HandoffRefused::Missing),
+        (true, true) if unread => Err(HandoffRefused::UnreadBody),
+        _ => Ok(()),
+    }
+}
 impl std::fmt::Display for HandoffRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -134,7 +148,7 @@ impl HeadErrors {
 /// cannot be sent is the application's mistake.
 pub(crate) fn prepare<'a>(
     conn: &'a mut ServerConn,
-    response: &'a Response,
+    response: impl Into<straumr_http_core::ResponseSource<'a>>,
 ) -> Result<PreparedResponse<'a>, Failed> {
     conn.prepare_response(response)
         .map_err(|e| Failed::application(io::Error::new(io::ErrorKind::InvalidInput, e)))
@@ -160,11 +174,11 @@ pub(crate) fn instead(
 /// drivers without a policy of their own for the fallback.
 pub(crate) fn head_out(
     conn: &mut ServerConn,
-    candidate: Result<Response, Failed>,
+    candidate: Result<Response<straumr_http_core::Wire>, Failed>,
     date: Option<&HttpDate>,
     out: &mut Vec<u8>,
     report: impl FnOnce(Failed),
-) -> Result<(BodyPlan, Response), Failed> {
+) -> Result<(BodyPlan, Response<straumr_http_core::Wire>), Failed> {
     out.clear();
     let sent = candidate.and_then(|response| {
         let plan = prepare(conn, &response)?.commit(date, out);
@@ -172,15 +186,14 @@ pub(crate) fn head_out(
     });
     sent.or_else(|error| {
         report(error);
-        instead(conn, crate::invalid_response(), date, out)
+        instead(conn, crate::invalid_response(), date, out).map(|(plan, r)| (plan, r.into_wire()))
     })
 }
 
 /// A committed raw body must be present in full. A discrepancy here
 /// would otherwise leave the peer waiting for bytes on a reusable connection.
-pub(crate) fn raw_body(response: &Response, length: u64) -> Result<&[u8], Failed> {
-    response
-        .body_bytes()
+pub(crate) fn raw_body(bytes: Option<&[u8]>, length: u64) -> Result<&[u8], Failed> {
+    bytes
         .filter(|body| body.len() as u64 == length)
         .ok_or_else(|| Failed::internal(io::Error::other(crate::blocking::BufferedFinalRequired)))
 }
@@ -188,9 +201,9 @@ pub(crate) fn raw_body(response: &Response, length: u64) -> Result<&[u8], Failed
 #[test]
 fn a_raw_body_must_match_its_committed_plan() {
     let ok = || Response::new(crate::FinalStatus::OK);
-    assert!(raw_body(&ok().chunked(), 0).is_err());
-    assert!(raw_body(&ok().body("abc"), 4).is_err());
-    assert_eq!(raw_body(&ok().body("abc"), 3).unwrap(), b"abc");
+    assert!(raw_body(None, 0).is_err());
+    assert!(raw_body(ok().body("abc").body_bytes(), 4).is_err());
+    assert_eq!(raw_body(ok().body("abc").body_bytes(), 3).unwrap(), b"abc");
 }
 
 /// Sans-IO policy over ServerConn. The application can borrow a head for

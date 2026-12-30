@@ -41,7 +41,7 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const SHORT: Duration = Duration::from_millis(75);
 
 const UPGRADE: &str = "GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n";
-fn demo() -> Response {
+fn demo() -> Response<straumr_server::Handoff> {
     Response::switching_protocols("demo")
 }
 
@@ -57,7 +57,7 @@ async fn slow_reader_silence_and_truncation() {
                 async move {
                     match kind {
                         0 => Reply::tokio(
-                            Response::new(straumr_server::FinalStatus::OK),
+                            straumr_server::FinalStatus::OK,
                             None,
                             tokio::io::repeat(7),
                         ),
@@ -70,16 +70,10 @@ async fn slow_reader_silence_and_truncation() {
                             });
                             reply
                         }
-                        2 => Reply::tokio(
-                            Response::new(straumr_server::FinalStatus::OK),
-                            Some(100),
-                            &b"short"[..],
-                        ),
-                        _ => Reply::tokio(
-                            Response::new(straumr_server::FinalStatus::OK),
-                            Some(2),
-                            &b"excess"[..],
-                        ),
+                        2 => {
+                            Reply::tokio(straumr_server::FinalStatus::OK, Some(100), &b"short"[..])
+                        }
+                        _ => Reply::tokio(straumr_server::FinalStatus::OK, Some(2), &b"excess"[..]),
                     }
                 }
             });
@@ -134,7 +128,7 @@ async fn shutdown_during_upload_and_upgrade() {
             "/",
             BodyLimit(10),
             |r| async move {
-                drop(r.body.collect(BodyLimit(10)).await);
+                drop(r.body().collect(BodyLimit(10)).await);
                 Response::new(straumr_server::FinalStatus::OK)
             },
         );
@@ -368,15 +362,15 @@ async fn cancelled_demand_and_error_latch() {
                 use futures_lite::AsyncReadExt;
                 if test == 0 {
                     let mut byte = [0; 1];
-                    let read = r.body.read(&mut byte);
+                    let read = r.reader().read(&mut byte);
                     let read = paused::within(Duration::from_millis(5), read).await;
                     assert!(read.is_err());
-                    drop(r.body);
+                    drop(r.body());
                     paused::pass(SHORT * 2).await;
                     return Response::new(straumr_server::FinalStatus::FORBIDDEN);
                 }
-                assert!(r.body.read(&mut [0; 1]).await.is_err());
-                assert!(r.body.read(&mut [0; 1]).await.is_err());
+                assert!(r.reader().read(&mut [0; 1]).await.is_err());
+                assert!(r.reader().read(&mut [0; 1]).await.is_err());
                 if test == 1 {
                     return Response::new(straumr_server::FinalStatus::OK);
                 }
@@ -469,7 +463,9 @@ async fn stalled_upload_never_fakes_eof() {
                 let tx = tx.clone();
                 async move {
                     peers.start(async move {
-                        tx.send(r.body.collect(BodyLimit(100)).await).await.unwrap();
+                        tx.send(r.body().collect(BodyLimit(100)).await)
+                            .await
+                            .unwrap();
                     });
                     std::future::pending::<Response>().await
                 }
@@ -516,7 +512,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
             "/",
             BodyLimit(1024),
             |r| async move {
-                r.body.collect(BodyLimit(1024)).await.unwrap();
+                r.body().collect(BodyLimit(1024)).await.unwrap();
                 Response::new(straumr_server::FinalStatus::NO_CONTENT)
             },
         );
@@ -535,7 +531,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
                 });
                 async move {
                     Reply::tokio(
-                        Response::new(straumr_server::FinalStatus::OK).close(),
+                        straumr_server::Head::new(straumr_server::FinalStatus::OK).close(),
                         None,
                         rx,
                     )
@@ -678,7 +674,7 @@ async fn erroring_download_never_commits_the_final_block() {
             move |_| async move {
                 let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
                 Reply::reader(
-                    Response::new(straumr_server::FinalStatus::OK).close(),
+                    straumr_server::Head::new(straumr_server::FinalStatus::OK).close(),
                     len,
                     Read::chain(bytes, Failed),
                 )

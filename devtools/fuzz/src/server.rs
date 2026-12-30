@@ -485,7 +485,7 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
     let letter = locked(&own.log)[own.number].letter;
     let clock = Arc::clone(req.info().clocks.clock());
     let protocol = upgrade(&req);
-    let mut body = req.body;
+    let mut body = req.body();
     if matches!(letter, b'a' | b'd' | b'e' | b'f' | b'j' | b'l' | b'm') {
         take(&mut body, usize::MAX, &own).await?;
     }
@@ -507,14 +507,18 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
                 entry.trailers = true;
             });
             let parts = ["one", "two", "three"].map(|part| Ok(part.as_bytes().to_vec()));
-            Reply::chunks(ok(), None, Pieces::of(parts, own.ready))
+            Reply::chunks(FinalStatus::OK, None, Pieces::of(parts, own.ready))
                 .trailers(async { Ok(Trailers::new().field("x-t", "1")) })
         }
         b'e' => {
             let long = long();
             own.intend(|entry| entry.body.clone_from(&long));
             let parts: Vec<_> = long.chunks(9000).map(|part| Ok(part.to_vec())).collect();
-            Reply::chunks(ok(), Some(LONG as u64), Pieces::of(parts, own.ready))
+            Reply::chunks(
+                FinalStatus::OK,
+                Some(LONG as u64),
+                Pieces::of(parts, own.ready),
+            )
         }
         b'f' => {
             let end = clock.now() + SECOND;
@@ -537,11 +541,11 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
             });
             let parts = [Ok(b"half".to_vec()), Err(io::Error::other("the source"))];
             let length = (letter == b'l').then_some(4);
-            Reply::chunks(ok(), length, Pieces::of(parts, own.ready))
+            Reply::chunks(FinalStatus::OK, length, Pieces::of(parts, own.ready))
         }
         b'k' => {
             own.intend(|entry| entry.echo = true);
-            Reply::stream(ok(), None, body)
+            Reply::stream(FinalStatus::OK, None, body)
         }
         _ => ok().body("hello").into(),
     })
@@ -549,7 +553,7 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
 
 /// The first protocol that a 101 can name.
 fn upgrade(req: &Request) -> Option<String> {
-    let head = req.head.view();
+    let head = req.head();
     if !head.is_upgrade() {
         return None;
     }
@@ -562,7 +566,7 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) ->
     let mut app = App::default();
     let (records, seen, token) = (Arc::clone(log), Arc::clone(delivered), stop.token());
     app.layer(move |mut req: Request, next| {
-        let head = req.head.view();
+        let head = req.head();
         let connect = head.method_str() == "CONNECT";
         let entry = Entry {
             method: head.method_str().to_owned(),
@@ -590,14 +594,14 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) ->
         async move {
             let reply = if connect {
                 drop(req);
-                Reply::upgrade(Response::new(FinalStatus::OK), number)
+                Reply::upgrade(Response::tunnel(), number)
             } else {
                 next.run(req).await
             };
             let mut log = locked(&log);
             let entry = &mut log[number];
             entry.status = reply.response().status().as_u16();
-            if let Some(body) = reply.response().body_bytes() {
+            if let Some(body) = reply.body_bytes() {
                 // Of the handler, or in the place of what it has made.
                 entry.body = body.to_vec();
                 (entry.trailers, entry.fails, entry.echo) = (false, false, false);

@@ -76,6 +76,7 @@ fn request(id: u64, listener: usize) -> Request {
             ..Default::default()
         },
     )
+    .unwrap()
 }
 
 #[test]
@@ -232,7 +233,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     inner.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         let (entered, gate) = (entered.clone(), std::sync::Arc::clone(&gate));
         async move {
-            let head = Response::new(straumr_server::FinalStatus::OK);
+            let head = straumr_server::Head::new(straumr_server::FinalStatus::OK);
             Reply::writer(head, len, move |_| {
                 entered.send_blocking(()).unwrap();
                 gate.lock().unwrap().recv().unwrap();

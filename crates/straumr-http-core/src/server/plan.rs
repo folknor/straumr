@@ -20,10 +20,10 @@ impl ServerConn {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
-    /// let bad = Response::new(FinalStatus::OK).header("a b", "x").chunked();
+    /// let bad = straumr_http_core::Head::new(FinalStatus::OK).header("a b", "x").chunked();
     /// assert_eq!(conn.prepare_response(&bad).err(), Some(UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response,0)));
     ///
-    /// let stream = Response::new(FinalStatus::OK).chunked();
+    /// let stream = straumr_http_core::Head::new(FinalStatus::OK).chunked();
     /// assert!(conn.prepare_response(&stream)?.streams());
     /// // Nobody can write that body after all, so say so instead.
     /// let busy = Response::new(FinalStatus::SERVICE_UNAVAILABLE);
@@ -112,11 +112,10 @@ impl ServerConn {
         let has_date = spec.check()?;
         let version = self.response_version()?;
         let (status, body, upgrade, close) = (spec.status, spec.body, spec.upgrade, spec.close);
-        let selection = Selection::check(status, upgrade)?;
         let rules = crate::message::ResponseRules::new(self.answer_method(), status.as_status());
         let kind = rules.kind;
         let announced = rules.announce(body)?;
-        let mut persistence = self.response_persistence(kind, selection.protocol(), close)?;
+        let mut persistence = self.response_persistence(kind, upgrade, close)?;
         let framing = match announced {
             Announced::Nothing => None,
             Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
@@ -256,39 +255,6 @@ impl Delivery {
     }
 }
 
-enum Selection<'a> {
-    Ordinary,
-    Switch(&'a [u8]),
-    Advertise(&'a [u8]),
-}
-impl<'a> Selection<'a> {
-    fn check(status: crate::FinalStatus, upgrade: Option<&'a [u8]>) -> Result<Self, UsageError> {
-        match (status.as_u16(), upgrade) {
-            (101, Some(p)) => {
-                check_upgrade_protocol(p)?;
-                Ok(Self::Switch(p))
-            }
-            (426, Some(p)) => {
-                check_advertised_protocols(p)?;
-                Ok(Self::Advertise(p))
-            }
-            (101 | 426, None) => Err(UsageError::InvalidState(
-                crate::InvalidState::MissingUpgrade,
-            )),
-            (_, Some(_)) => Err(UsageError::InvalidState(
-                crate::InvalidState::UpgradeNeeds101Or426,
-            )),
-            (_, None) => Ok(Self::Ordinary),
-        }
-    }
-    fn protocol(self) -> Option<&'a [u8]> {
-        match self {
-            Self::Ordinary => None,
-            Self::Switch(p) | Self::Advertise(p) => Some(p),
-        }
-    }
-}
-
 /// A response that will be accepted, from
 /// [`ServerConn::prepare_response`]. Dropping it leaves the connection as it
 /// was, still waiting for a response.
@@ -305,6 +271,13 @@ impl PreparedResponse<'_> {
     #[must_use]
     pub fn streams(&self) -> bool {
         matches!(self.plan.delivery, Delivery::Stream(..))
+    }
+
+    /// Only a chunked stream can put trailers on this connection. An
+    /// HTTP/1.0 request turns the same source into a close-delimited stream.
+    #[must_use]
+    pub fn accepts_trailers(&self) -> bool {
+        matches!(self.plan.delivery, Delivery::Stream(_, Encoder::Chunked))
     }
 
     /// Makes this the last response of the connection, for a driver that has
@@ -344,22 +317,28 @@ impl PreparedResponse<'_> {
 /// The immutable input to response preparation. Both representations
 /// supply the same metadata. Only the storage of their fields differs.
 pub struct ResponseSource<'a> {
-    status: crate::FinalStatus,
+    status: crate::AnswerStatus,
     body: OutgoingBody,
     close: bool,
     upgrade: Option<&'a [u8]>,
     fields: Lines<'a>,
 }
 enum Lines<'a> {
-    Built(&'a Response),
-    Borrowed(&'a [(&'a str, &'a [u8])], Option<&'a str>),
+    Built(&'a crate::AnswerHead),
+    Borrowed(&'a [(&'a str, &'a [u8])]),
 }
-impl<'a> From<&'a Response> for ResponseSource<'a> {
-    fn from(r: &'a Response) -> Self {
+impl<'a, B: crate::Payload> From<&'a Response<B>> for ResponseSource<'a> {
+    fn from(r: &'a Response<B>) -> Self {
+        Self::built(r, r.outgoing_body())
+    }
+}
+impl<'a> ResponseSource<'a> {
+    /// A driver with a separate source supplies its declaration here.
+    pub fn built(r: &'a crate::AnswerHead, body: OutgoingBody) -> Self {
         Self {
             status: r.status(),
-            body: r.outgoing_body(),
-            close: r.close,
+            body,
+            close: r.closes(),
             upgrade: r.upgrade_protocol(),
             fields: Lines::Built(r),
         }
@@ -372,7 +351,7 @@ impl<'a> From<&'a ResponseHeadRef<'a>> for ResponseSource<'a> {
             body: r.body,
             close: r.close,
             upgrade: r.upgrade.map(str::as_bytes),
-            fields: Lines::Borrowed(r.fields, r.upgrade),
+            fields: Lines::Borrowed(r.fields),
         }
     }
 }
@@ -383,15 +362,9 @@ impl ResponseSource<'_> {
                 r.validate()?;
                 return Ok(r.has_date());
             }
-            Lines::Borrowed(fields, _) => fields,
+            Lines::Borrowed(fields) => fields,
         };
-        if let Some(protocol) = self.upgrade {
-            if self.status == 426 {
-                check_advertised_protocols(protocol)?;
-            } else {
-                check_upgrade_protocol(protocol)?;
-            }
-        }
+        self.status.as_status().check_upgrade(self.upgrade)?;
         let mut has_date = false;
         for (index, &(name, value)) in fields.iter().enumerate() {
             has_date |= check_response_field(name, value)
@@ -401,17 +374,13 @@ impl ResponseSource<'_> {
     }
 
     fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
-        let (fields, upgrade) = match self.fields {
-            Lines::Built(r) => return out.put(r.fields()),
-            Lines::Borrowed(fields, upgrade) => (fields, upgrade),
-        };
-        if let Some(protocol) = upgrade {
-            // The same lines, in the same place, as
-            // Response::switching_protocols and upgrade_required write.
-            for (name, value) in crate::headers::upgrade_fields(protocol) {
-                write_field(out, name, value);
-            }
+        if let Some(protocol) = self.upgrade {
+            crate::wire::write_upgrade(out, protocol);
         }
+        let fields = match self.fields {
+            Lines::Built(r) => return out.put(r.fields()),
+            Lines::Borrowed(fields) => fields,
+        };
         for &(name, value) in fields {
             write_field(out, name, value);
         }

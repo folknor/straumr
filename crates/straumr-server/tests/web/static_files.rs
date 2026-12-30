@@ -54,8 +54,6 @@ fn validators_before_ranges() {
         )
         .unwrap()
         .serve(&head(fields).view())
-        .response()
-        .clone()
     };
     for (span, status, data) in [
         ("bytes=1-3", 206, "bcd"),
@@ -72,7 +70,7 @@ fn validators_before_ranges() {
         ("bytes=0-1,2-3", 200, "abcdef"),
     ] {
         let r = get(&format!("Range: {span}\r\n"));
-        assert_eq!(r.status(), status);
+        assert_eq!(r.response().status(), status);
         assert_eq!(r.body_bytes().unwrap(), data.as_bytes());
     }
     for (cond, status) in [
@@ -83,11 +81,13 @@ fn validators_before_ranges() {
         ("Range: bytes=0-1", 200),
     ] {
         assert_eq!(
-            get(&format!("Range: bytes=2-3\r\n{cond}\r\n")).status(),
+            get(&format!("Range: bytes=2-3\r\n{cond}\r\n"))
+                .response()
+                .status(),
             status
         );
     }
-    assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
+    assert_eq!(get("Accept-Encoding: *;q=0\r\n").response().status(), 406);
 }
 
 /// What is there only compressed goes to a client that does not say what it accepts, and to none
@@ -115,8 +115,6 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
         Embedded::new("text/plain", &variants)
             .unwrap()
             .serve(&head(fields).view())
-            .response()
-            .clone()
     };
     for (stored, sent) in [
         (&[Zstd, Br, Gzip][..], "gzip"),
@@ -126,10 +124,16 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
         (&[Zstd, Br, Gzip, Identity], ""),
     ] {
         let r = get("", stored);
-        assert_eq!(r.status(), 200);
-        let coding = r.header_value("content-encoding").unwrap_or_default();
+        assert_eq!(r.response().status(), 200);
+        let coding = r
+            .response()
+            .header_value("content-encoding")
+            .unwrap_or_default();
         assert_eq!(coding, sent.as_bytes());
-        assert_eq!(r.header_value("vary"), Some(&b"Accept-Encoding"[..]));
+        assert_eq!(
+            r.response().header_value("vary"),
+            Some(&b"Accept-Encoding"[..])
+        );
     }
     for (offer, status) in [
         ("", 406),
@@ -141,19 +145,22 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
         ("*;q=0, gzip", 200),
     ] {
         let r = get(&format!("Accept-Encoding: {offer}\r\n"), &[Gzip]);
-        assert_eq!(r.status(), status, "{offer}");
+        assert_eq!(r.response().status(), status, "{offer}");
     }
 
     // The length and the tag are those of what is sent.
     let part = get("Range: bytes=1-9\r\n", &[Gzip]);
-    assert_eq!(part.status(), 206);
+    assert_eq!(part.response().status(), 206);
     assert_eq!(part.body_bytes(), Some(&b"zip"[..]));
     assert_eq!(
-        part.header_value("content-range"),
+        part.response().header_value("content-range"),
         Some(&b"bytes 1-3/4"[..])
     );
-    assert_eq!(part.header_value("etag"), Some(&b"\"g\""[..]));
-    assert_eq!(get("If-None-Match: \"g\"\r\n", &[Gzip]).status(), 304);
+    assert_eq!(part.response().header_value("etag"), Some(&b"\"g\""[..]));
+    assert_eq!(
+        get("If-None-Match: \"g\"\r\n", &[Gzip]).response().status(),
+        304
+    );
 }
 
 /// A driver clock behind the filesystem.
@@ -571,7 +578,7 @@ fn representation_selection_ignores_storage_order() {
         ] {
             let request = head(&format!("Accept-Encoding: {offers}\r\n"));
             let reply = files.serve(&request.view());
-            assert_eq!(reply.response().body_bytes(), Some(bytes.as_bytes()));
+            assert_eq!(reply.body_bytes(), Some(bytes.as_bytes()));
             assert_eq!(
                 reply.response().header_value("etag"),
                 Some(format!("\"{tag}\"").as_bytes())

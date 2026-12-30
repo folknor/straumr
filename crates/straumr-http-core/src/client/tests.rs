@@ -421,4 +421,25 @@ fn borrowed_fields_and_buffered_body_are_reserved_before_writing() {
     out.remaining += 1;
     assert_eq!(conn.send_request(input, &mut out), Ok(None));
     assert_eq!(out.bytes, wire);
+    let request = Request::get("/")
+        .upgrade("a")
+        .header("host", "a")
+        .upgrade("b/2");
+    let wire=b"GET / HTTP/1.1\r\nconnection: upgrade\r\nupgrade: a\r\nhost: a\r\nconnection: upgrade\r\nupgrade: b/2\r\n\r\n";
+    let mut conn = ClientConn::new();
+    for remaining in 0..=wire.len() {
+        let mut out = Exact {
+            remaining,
+            reserved: false,
+            bytes: Vec::new(),
+        };
+        let sent = conn.send_request(&request, &mut out);
+        if remaining < wire.len() {
+            assert_eq!(sent, Err(UsageError::HeadersTooLarge));
+            assert!(out.bytes.is_empty() && !out.reserved);
+        } else {
+            assert_eq!(sent, Ok(None));
+            assert_eq!(out.bytes, wire);
+        }
+    }
 }

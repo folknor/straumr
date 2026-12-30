@@ -2,7 +2,7 @@
 //! the connection's own or a worker, runs them in place. Anything else hands
 //! them to a worker, and what is nested in one stays there.
 use super::{
-    App, Body, Concurrency, Next, NoPlace, Reader, Reply, Request, Route, Routes, Task, Whose,
+    App, Concurrency, Next, NoPlace, Reader, Reply, Request, Route, Routes, Task, Whose,
     blocks::Owed,
     concurrency::Held,
     drive::BLOCK,
@@ -239,14 +239,14 @@ pub(crate) struct Admitted {
 }
 /// Wait for a place with an upload that nobody reads before there is one. It is parked
 /// for as long: whoever has the place may need the room that it takes up.
-async fn admitted_with(limit: &Concurrency, body: &mut Body) -> Result<Held, NoPlace> {
+async fn admitted_with(limit: &Concurrency, req: &mut Request) -> Result<Held, NoPlace> {
     let mut turn = std::pin::pin!(limit.unread());
     if let Some(done) = poll_once(turn.as_mut()).await {
         return done;
     }
-    body.park(true);
+    req.park_upload(true);
     let done = turn.await;
-    body.park(false);
+    req.park_upload(false);
     done
 }
 
@@ -579,7 +579,7 @@ impl Routes {
         self.synchronous(method, path, limit, move |workers, mut req, leave| {
             let (parallel, handler) = (parallel.clone(), Arc::clone(&handler));
             async move {
-                let held = match admitted_with(&parallel, &mut req.body).await {
+                let held = match admitted_with(&parallel, &mut req).await {
                     Ok(held) => held,
                     Err(busy) => return busy.into(),
                 };
@@ -627,7 +627,7 @@ impl Routes {
                 } else {
                     super::body::ReadMode::Async
                 };
-                let data = match req.body.receive(mode).await {
+                let data = match req.receive(mode).await {
                     Ok(data) => data,
                     Err(error) => return error.into(),
                 };
@@ -672,7 +672,7 @@ impl App {
     /// use straumr_server::{BodyLimit, Response, web::{App, Request}};
     ///
     /// fn greet(req: Request) -> io::Result<Response> {
-    ///     let name = req.body.blocking().collect(BodyLimit(64))?;
+    ///     let name = req.body().blocking().collect(BodyLimit(64))?;
     ///     Ok(Response::new(straumr_server::FinalStatus::OK).body([b"hello ", &name[..]].concat()))
     /// }
     /// let mut app = App::default();
@@ -818,7 +818,7 @@ impl App {
     ///
     /// let mut app = App::default();
     /// app.sync_layer(|req, next| {
-    ///     if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+    ///     if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
     ///         return reply;
     ///     }
     ///     next.run(req)

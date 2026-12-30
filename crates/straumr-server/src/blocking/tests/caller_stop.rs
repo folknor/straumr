@@ -122,7 +122,7 @@ fn a_stop_of_the_callers_lets_a_request_finish() {
             if !in_goodbye {
                 stops.stop();
             }
-            async { Reply::reader(Response::new(crate::FinalStatus::OK), None, &b"whole"[..]) }
+            async { Reply::reader(crate::FinalStatus::OK, None, &b"whole"[..]) }
         });
         hand::set(Instant::now());
         let (reads, output) = (Cell::new(0), Default::default());

@@ -38,7 +38,7 @@ use std::{any::type_name, fmt, io};
 ///     app.call_blocking(request.body("").unwrap())
 /// };
 /// let reply = get("/tables/a%20b/7");
-/// assert_eq!(reply.response().body_bytes(), Some(&b"7 of a b"[..]));
+/// assert_eq!(reply.body_bytes(), Some(&b"7 of a b"[..]));
 /// assert_eq!(get("/tables/a/-7").response().status(), 400);
 /// ```
 #[derive(Clone, Copy)]

@@ -32,7 +32,7 @@
 //! let request = Request::build(Method::POST, "/cards/7").header("host", "localhost");
 //! let request = request.header("content-type", "multipart/form-data; boundary=b");
 //! let reply = app.call_blocking(request.body(form).unwrap());
-//! assert_eq!(reply.response().body_bytes(), Some(&b"7 Invoice 4"[..]));
+//! assert_eq!(reply.body_bytes(), Some(&b"7 Invoice 4"[..]));
 //! ```
 //!
 //! Only the `None` of [`Multipart::next`] says that the whole form was good. Before
@@ -355,10 +355,9 @@ impl Request {
         &mut self,
         limits: Option<Limits>,
     ) -> Result<Multipart, BodyError> {
-        let limits = limits.unwrap_or_else(|| self.body.multipart_limits());
+        let limits = limits.unwrap_or_else(|| self.content().multipart_limits());
         let marker = {
-            let head = self.head.view();
-            let params = media::declared(&head, BodyFormat::Multipart)?;
+            let params = media::declared(self.content(), BodyFormat::Multipart)?;
             let mut boundaries = params
                 .iter()
                 .filter(|(key, _)| key.eq_ignore_ascii_case("boundary"));
@@ -376,7 +375,7 @@ impl Request {
             format!("\r\n--{boundary}").into_bytes()
         };
         Ok(Multipart {
-            body: self.body.take(),
+            body: self.take_body(),
             marker,
             buf: vec![],
             held: 0..0,

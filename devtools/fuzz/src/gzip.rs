@@ -254,7 +254,7 @@ fn gzip(data: &[u8], marks: &mut Marks) {
             abandoned,
         } = body;
         let source = (bytes.clone(), pieces.clone());
-        let writer = Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
+        let writer = Reply::writer(FinalStatus::OK, None, move |out| {
             let (bytes, pieces) = source;
             let mut rest = &bytes[..];
             for (len, flush) in pieces {

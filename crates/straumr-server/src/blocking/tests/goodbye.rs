@@ -209,11 +209,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     let mut app = App::default();
     for method in [crate::Method::GET, crate::Method::POST] {
         app.route(method, "/", crate::BodyLimit(9), |_| async {
-            Reply::reader(
-                Response::new(crate::FinalStatus::OK),
-                None,
-                &b"all of it"[..],
-            )
+            Reply::reader(crate::FinalStatus::OK, None, &b"all of it"[..])
         });
     }
     let mut config = Config::default();

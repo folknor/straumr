@@ -147,7 +147,6 @@ pub trait BodyWatch: Send + 'static {
 enum Source {
     Feed(Box<dyn Feed>),
     Empty,
-    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
     Taken,
     Refused,
 }
@@ -159,12 +158,12 @@ enum Source {
 /// the body and has the status for it: see [`BodyError::of`]. The methods here
 /// that read all of it return that itself.
 pub struct Body {
+    declaration: Option<Arc<Declaration>>,
     source: Source,
     /// It goes wherever the body goes, and so do the limits it has met.
     budget: BodyBudget,
     collection: Option<Arc<super::CollectionLimits>>,
-    /// All of the body, as declared or as it is there. The head beside it may
-    /// be another one's, since a layer can put the two together as it likes.
+    /// The original length, including bytes a layer already read.
     length: Option<u64>,
     pub(super) state: Arc<UploadState>,
     /// Set for good by [`blocking`](Self::blocking).
@@ -174,6 +173,45 @@ pub struct Body {
     waits: bool,
     /// Gone once there is nothing more to tell them.
     watchers: Vec<Box<dyn BodyWatch>>,
+}
+struct Declaration {
+    codings: Vec<Box<[u8]>>,
+    media: Result<Option<Box<str>>, crate::FieldError>,
+}
+impl Body {
+    pub(super) fn described(mut self, head: &crate::RequestHead<'_>) -> Self {
+        let media = super::field::unique(head, "content-type");
+        let codings: Vec<_> = head.header_all("content-encoding").map(Box::from).collect();
+        self.declaration = if media == Ok(None) && codings.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Declaration {
+                codings,
+                media: media.map(|v| v.map(Box::from)),
+            }))
+        };
+        self
+    }
+    /// Total content length, including bytes already consumed.
+    pub fn length(&self) -> Option<u64> {
+        self.length
+    }
+    /// Coding tokens in application order, including unfamiliar codings.
+    pub fn codings(&self) -> impl Iterator<Item = &[u8]> {
+        self.declaration
+            .iter()
+            .flat_map(|d| d.codings.iter())
+            .flat_map(|field| straumr_http_core::grammar::list_elements(field))
+    }
+    pub fn is_coded(&self) -> bool {
+        straumr_http_core::ContentCoding::is_coded(self.codings())
+    }
+    /// The single Content-Type field, including parameters.
+    pub fn media_type(&self) -> Result<Option<&str>, crate::FieldError> {
+        self.declaration.as_ref().map_or(Ok(None), |d| {
+            d.media.as_ref().map(|s| s.as_deref()).map_err(|e| *e)
+        })
+    }
 }
 impl Drop for Body {
     /// Nobody can ask for the rest, so nobody waits for it any longer, and a
@@ -209,6 +247,7 @@ impl Body {
             source: Source::Empty,
             budget: BodyBudget::unlimited(),
             collection: None,
+            declaration: None,
             length: Some(0),
             state,
             mode: ReadMode::Async,
@@ -223,6 +262,7 @@ impl Body {
             source: Source::Feed(source),
             budget: BodyBudget::unlimited(),
             collection: None,
+            declaration: None,
             length: state.left(),
             state,
             mode: ReadMode::Async,
@@ -252,11 +292,11 @@ impl Body {
     /// let count = Arc::clone(&received);
     /// let mut app = App::default();
     /// app.layer(move |mut req, next| {
-    ///     req.body.watch(Count(Arc::clone(&count)));
+    ///     req.watch(Count(Arc::clone(&count)));
     ///     next.run(req)
     /// });
     /// app.blocking_route(Method::POST, "/", BodyLimit(9), |req| {
-    ///     let _data = req.body.blocking().collect(BodyLimit(9))?;
+    ///     let _data = req.body().blocking().collect(BodyLimit(9))?;
     ///     Ok::<_, BodyError>(FinalStatus::NO_CONTENT)
     /// });
     /// let request = Request::build(Method::POST, "/").header("host", "localhost").body("hello")?;
@@ -319,7 +359,6 @@ impl Body {
         // Whoever polled last need not be the one who does now.
         self.stop_waiting();
         let Source::Feed(source) = &mut self.source else {
-            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             if matches!(self.source, Source::Taken) && !buf.is_empty() {
                 return Poll::Ready(Err(BodyError::Unavailable));
             }
@@ -370,13 +409,13 @@ impl Body {
     /// Take the body for whoever is to have all of it. What stays has nothing to
     /// give and says [`BodyError::Unavailable`]. Its state is another one, since
     /// dropping it must not end the upload.
-    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
     pub(super) fn take(&mut self) -> Self {
         let spent = Self {
             source: Source::Taken,
             budget: BodyBudget::unlimited(),
             collection: None,
-            length: None,
+            declaration: self.declaration.clone(),
+            length: self.length,
             state: Arc::default(),
             mode: ReadMode::Async,
             waits: false,
@@ -426,7 +465,7 @@ impl Body {
     }
     /// Whether there never was any content. One that was read is not empty, and neither is
     /// one of unknown length, which may turn out to be.
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.length == Some(0)
     }
     /// Take the body away from whoever holds it, as if they had dropped it.
@@ -434,7 +473,6 @@ impl Body {
         self.stop_waiting();
         self.state.close();
         match self.source {
-            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Source::Taken => {}
             _ => self.source = Source::Refused,
         }

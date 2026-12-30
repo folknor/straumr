@@ -2898,7 +2898,7 @@ comment in both. `Closing` in `blocking/transport.rs` shows that a blocking stre
 state machine whose calls are never pending. The same trick would let the callback server and the
 stub be a `Wire` with a collecting handler over the web driver's loop, once that loop has moved below
 `web` as `exchange::drive`. What is left of `blocking.rs` is `Decision`, `Context`, collection and
-`Final`. This is the largest rewrite proposed here, and it removes BUG-072, CON-119 and most of CON-121 by
+`Final`. This is the largest rewrite proposed here, and it removes BUG-072 and most of CON-121 by
 construction. If that is too much at once, a sans-IO `Exchange::next(..) -> Need` that also covers idle
 and resume gives most of it.
 

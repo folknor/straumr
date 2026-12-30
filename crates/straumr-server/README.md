@@ -75,7 +75,7 @@ use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server, 
 
 fn upload(req: Request) -> io::Result<Response> {
     let mut file = std::fs::File::create("upload")?;
-    let size = io::copy(&mut req.body.blocking(), &mut file)?;
+    let size = io::copy(&mut req.body().blocking(), &mut file)?;
     Ok(Response::text(straumr_server::FinalStatus::OK, &format!("{size} bytes\n")))
 }
 
@@ -83,8 +83,8 @@ fn main() -> io::Result<()> {
     let mut app = App::default();
     app.permissive_cors();
     app.sync_layer(|req, next| {
-        if req.head.view().method_str() == "PUT"
-            && let Err(reply) = headers::require_bearer(&req.head.view(), b"secret")
+        if req.head().method_str() == "PUT"
+            && let Err(reply) = headers::require_bearer(&req.head(), b"secret")
         {
             return reply;
         }
@@ -134,14 +134,20 @@ fn main() -> io::Result<()> {
 - **Uploads in a content coding:** The server decodes no request. Content that is
   compressed, or in any other `content-encoding` than `identity`, is answered with 415 and
   `accept-encoding: identity` in place of the handler, behind all layers. A layer can
-  decode it before that, if it bounds what comes out and passes on a head that fits, with
-  `OwnedRequestHead::set_headers`. For a
+  decode it before that, bound the output and call `req.replace_content(bytes, None)?`.
+  This updates framing and coding while retaining the media type. Even an empty
+  upload with a coding needs opt-in. For a
   handler that wants the bytes as they are, such as that of an object store, register the
   route with `.any_content_coding()`. `Request::json` and its kin refuse them there too.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info().listener`
   identifies which listener accepted the connection.
+- **Reply bodies** — Return `Response::text(FinalStatus::OK, "hello")` for text or
+  `Reply::reader(FinalStatus::OK, Some(size), file)` for a file. A stream with
+  headers starts with `Head::new(status).header(name, value)`. For HEAD or
+  304, `Reply::promised(status, size)` gives the length without a source.
+  `reply.response()` exposes the head and `reply.body_bytes()` the buffered bytes.
 - **Streaming, SSE, and filters:** Stream responses with `Reply::stream`,
   `Reply::chunks`, `Reply::reader`, or `Reply::writer`, and server-sent events
   with `Reply::events`, `Reply::sse`, or `Reply::sse_chunks` (async event
@@ -161,7 +167,7 @@ fn main() -> io::Result<()> {
   zstd, `Reply::compress` a single one. `Compression` has a minimum length and
   the media types that are worth it, by default all but images other than SVG,
   audio, video and what is compressed already. A reply with
-  `cache-control: no-transform`, a `content-encoding`, a `last-modified` or a digest stays as it
+  `cache-control: no-transform`, a coding other than identity, a `last-modified` or a digest stays as it
   is, and so does one with a strong `etag`, which stands for these very bytes. A single weak
   one (`W/"..."`) is no obstacle: it says that the forms are equivalent, and the compressed form
   keeps it. Say `no-transform` on pages that have a secret beside
@@ -192,7 +198,7 @@ struct Tenant(String);
 fn orders() -> Routes {
     let mut routes = Routes::default();
     routes.sync_layer(|mut req, next| {
-        if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+        if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
             return reply;
         }
         req.values.insert(Tenant("acme".into()));
@@ -240,7 +246,7 @@ assert_eq!(app.call_blocking(request.body("")?).response().status(), 401);
 - **Slashes at the end:** `/news` and `/news/` are two paths, unless
   `app.rewrite_path(|path| path.trim_end_matches('/').into())` makes them one. It comes before
   the routes and all layers, and they and the handler see the new path. There is no redirect.
-- **Bytes of an upload:** `req.body.watch(watcher)` in a layer has a `BodyWatch` see them as
+- **Bytes of an upload:** `req.watch(watcher)` in a layer has a `BodyWatch` see them as
   they are read, to count or to hash them. `Reply::filter_body` does it for replies.
 
 ### Handlers with typed arguments
@@ -413,12 +419,12 @@ own code:
 
 ```rust
 use futures_lite::{AsyncReadExt, stream};
-use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Reply, Trailers}};
+use straumr_server::{BodyLimit, FinalStatus, Method, Head, web::{App, Reply, Trailers}};
 
 let mut app = App::default();
 app.route(Method::POST, "/echo.Echo/Talk", BodyLimit(1 << 30), |req| async move {
-    let head = Response::new(FinalStatus::OK).header("content-type", "application/grpc");
-    let messages = stream::unfold(req.body, |mut body| async move {
+    let head = Head::new(FinalStatus::OK).header("content-type", "application/grpc");
+    let messages = stream::unfold(req.body(), |mut body| async move {
         let mut block = vec![0; 8192];
         match body.read(&mut block).await {
             Ok(0) => None,
@@ -485,7 +491,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
+    let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
         Ok(upgrade) => upgrade.into_parts(),
         Err(refused) => return refused.response().into(),
     };

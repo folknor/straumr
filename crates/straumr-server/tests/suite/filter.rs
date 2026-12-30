@@ -93,9 +93,9 @@ fn unknown(_: Option<u64>) -> Option<u64> {
 /// The same bytes from every kind of source.
 fn sources(len: Option<u64>, bytes: &'static [u8]) -> [Reply; 3] {
     [
-        Reply::stream(ok(), len, Cursor::new(bytes)),
-        Reply::reader(ok(), len, bytes),
-        Reply::writer(ok(), len, move |out| {
+        Reply::stream(FinalStatus::OK, len, Cursor::new(bytes)),
+        Reply::reader(FinalStatus::OK, len, bytes),
+        Reply::writer(FinalStatus::OK, len, move |out| {
             for byte in bytes {
                 out.write_all(&[*byte])?;
             }
@@ -152,7 +152,7 @@ fn what_a_filter_holds_goes_through_the_ones_after_it() {
         let all = sources(Some(3), b"abc").into_iter().chain([buffered()]);
         for reply in all {
             let reply = reply.filter_body(held(b'1')).filter_body(held(b'2'));
-            assert_eq!(reply.response().outgoing_body(), OutgoingBody::Length(5));
+            assert_eq!(reply.outgoing_body(), OutgoingBody::Length(5));
             assert_eq!(read(reply).unwrap(), b"abc12");
         }
     }
@@ -192,7 +192,7 @@ impl BodyFilter for Holds {
 #[test]
 fn a_flush_goes_through_all_filters_and_only_for_something_new() {
     let writer = || {
-        Reply::writer(ok(), None, |out| {
+        Reply::writer(FinalStatus::OK, None, |out| {
             out.flush()?;
             out.write_all(b"ab")?;
             out.flush()?;
@@ -208,10 +208,11 @@ fn a_flush_goes_through_all_filters_and_only_for_something_new() {
         let reply = writer().filter_body(silent).filter_body(holds(b'2'));
         assert_eq!(read(reply).unwrap(), b".");
         // A synchronous reader cannot say when somebody waits.
-        let reply = Reply::reader(ok(), None, &b"ab"[..]).filter_body(holds(b'1'));
+        let reply = Reply::reader(FinalStatus::OK, None, &b"ab"[..]).filter_body(holds(b'1'));
         assert_eq!(read(reply).unwrap(), b"ab1.");
         // This one never waits.
-        let reply = Reply::stream(ok(), None, Cursor::new(b"ab")).filter_body(holds(b'1'));
+        let reply =
+            Reply::stream(FinalStatus::OK, None, Cursor::new(b"ab")).filter_body(holds(b'1'));
         assert_eq!(read(reply).unwrap(), b"ab.");
     }
 }
@@ -227,7 +228,7 @@ fn a_flush_that_fails_is_the_end_of_the_body() {
     }
     for flush in [fails, panics] {
         for read in READS {
-            let reply = Reply::writer(ok(), None, |out| {
+            let reply = Reply::writer(FinalStatus::OK, None, |out| {
                 out.write_all(b"ab")?;
                 let flushed =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.flush()));
@@ -255,7 +256,7 @@ fn a_flush_that_fails_is_the_end_of_the_body() {
             flush,
             ..holds(b'1')
         };
-        let reply = Reply::chunks(ok(), None, pieces).filter_body(bad);
+        let reply = Reply::chunks(FinalStatus::OK, None, pieces).filter_body(bad);
         let mut reader = reply.into_reader().unwrap();
         let mut out = [0; 16];
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -331,7 +332,7 @@ fn a_source_that_hides_a_failure_has_failed() {
     READS.into_iter().for_each(hidden_failure);
 }
 fn hidden_failure(read: ReadAll) {
-    let reply = Reply::writer(ok(), None, |out| {
+    let reply = Reply::writer(FinalStatus::OK, None, |out| {
         assert!(out.write_all(b"abc").and_then(|()| out.flush()).is_err());
         assert!(out.write_all(b"abc").is_err());
         assert!(out.flush().is_err());
@@ -346,7 +347,7 @@ fn hidden_failure(read: ReadAll) {
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let reply = Reply::writer(ok(), None, |out| {
+    let reply = Reply::writer(FinalStatus::OK, None, |out| {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             out.write_all(b"abc")?;
             out.flush()
@@ -373,7 +374,7 @@ fn a_panic_leaves_no_output_behind() {
         panic!("test filter panic")
     };
     let (second, calls) = filter(push, done, unknown);
-    let reply = Reply::stream(ok(), None, Cursor::new(b"abc"));
+    let reply = Reply::stream(FinalStatus::OK, None, Cursor::new(b"abc"));
     let mut reader = reply
         .filter_body(first)
         .filter_body(second)
@@ -420,7 +421,7 @@ fn a_panic_lets_go_of_the_source() {
             _held: Arc::clone(&held),
             good,
         };
-        let mut reply = Reply::stream(ok(), len, source);
+        let mut reply = Reply::stream(FinalStatus::OK, len, source);
         if len.is_none() {
             let push = move |data: &[u8], out: &mut Vec<u8>| {
                 assert!(!panics, "test filter panic");
@@ -452,7 +453,7 @@ fn a_panic_below_the_filters_fails_the_body() {
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), move |_| {
             let tx = tx.clone();
-            let reply = Reply::writer(ok(), None, move |out| {
+            let reply = Reply::writer(FinalStatus::OK, None, move |out| {
                 let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if filtered {
                         out.write_all(b"x")?;
@@ -501,7 +502,7 @@ fn a_panic_below_the_filters_fails_the_body() {
 fn a_filter_sees_nothing_past_the_declared_length() {
     use straumr_server::BLOCK;
     let reply = || {
-        Reply::writer(ok(), Some(BLOCK as u64), |out| {
+        Reply::writer(FinalStatus::OK, Some(BLOCK as u64), |out| {
             out.write_all(&[b'x'; BLOCK])?;
             assert_eq!(out.write(&[])?, 0);
             assert!(out.write_all(b"y").is_err());
@@ -527,7 +528,7 @@ fn a_writer_in_place_sends_nothing_once_it_says_too_much() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), move |_| {
         let tx = tx.clone();
-        let reply = Reply::writer(ok(), Some(BLOCK as u64 + 1), move |out| {
+        let reply = Reply::writer(FinalStatus::OK, Some(BLOCK as u64 + 1), move |out| {
             out.write_all(&[b'x'; BLOCK])?;
             // It stays with that, whatever the writer makes of it.
             let failed = [
@@ -559,7 +560,7 @@ fn a_writer_on_a_worker_hears_that_it_has_said_too_much() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), move |_| {
         let tx = tx.clone();
-        let reply = Reply::writer(ok(), Some(1), move |out| {
+        let reply = Reply::writer(FinalStatus::OK, Some(1), move |out| {
             out.write_all(b"ab")?;
             // The driver finds out, and not the worker.
             out.flush()?;
@@ -622,7 +623,7 @@ fn a_silent_filter_does_not_keep_a_worker() {
                 gate: first.lock().unwrap().take(),
             };
             let reply = match kind {
-                0 => Reply::writer(ok(), None, move |out| {
+                0 => Reply::writer(FinalStatus::OK, None, move |out| {
                     loop {
                         let _one = endless.read(&mut [0])?;
                         out.write_all(b"x")?;
@@ -630,8 +631,8 @@ fn a_silent_filter_does_not_keep_a_worker() {
                     }
                 })
                 .filter_body(silent),
-                1 => Reply::reader(ok(), None, endless).filter_body(silent),
-                _ => Reply::reader(ok(), Some(1), endless),
+                1 => Reply::reader(FinalStatus::OK, None, endless).filter_body(silent),
+                _ => Reply::reader(FinalStatus::OK, Some(1), endless),
             };
             async { reply }
         });
@@ -659,7 +660,7 @@ fn a_silent_empty_body_does_not_keep_a_worker() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), move |_| {
         let tx = tx.clone();
-        let reply = Reply::writer(ok(), Some(0), move |out| {
+        let reply = Reply::writer(FinalStatus::OK, Some(0), move |out| {
             eventually("the end of the connection", || out.flush().is_err());
             tx.send(()).unwrap();
             Ok(())
@@ -694,7 +695,7 @@ fn a_head_does_not_wait_for_what_a_filter_takes_away() {
         let mut app = App::default();
         app.route(Method::GET, "/", BodyLimit(0), move |_| {
             let turn = turn.lock().unwrap().take().unwrap();
-            let reply = Reply::writer(ok(), None, move |out| {
+            let reply = Reply::writer(FinalStatus::OK, None, move |out| {
                 out.write_all(b"abc")?;
                 out.flush()?;
                 turn.recv_timeout(patience())
@@ -771,7 +772,7 @@ fn what_a_reader_gives_goes_out_before_it_is_asked_again() {
             let mut app = App::default();
             app.route(Method::GET, "/", BodyLimit(0), move |_| {
                 let turns = Turns(turn.lock().unwrap().take().unwrap(), 0);
-                let mut reply = Reply::reader(ok(), None, turns);
+                let mut reply = Reply::reader(FinalStatus::OK, None, turns);
                 if filtered {
                     reply = reply.filter_body(filter(same, done, unknown).0);
                 }
@@ -843,9 +844,10 @@ fn a_source_that_waits_after_its_last_byte_is_not_waited_for() {
             app.route(Method::GET, "/", BodyLimit(0), move |_| {
                 let turn = turn.lock().unwrap().take().unwrap();
                 let reply = if filtered {
-                    Reply::reader(ok(), None, Turns(turn, 0, 3, fails)).filter_body(Two(2))
+                    Reply::reader(FinalStatus::OK, None, Turns(turn, 0, 3, fails))
+                        .filter_body(Two(2))
                 } else {
-                    Reply::reader(ok(), Some(2), Turns(turn, 0, 2, fails))
+                    Reply::reader(FinalStatus::OK, Some(2), Turns(turn, 0, 2, fails))
                 };
                 async { reply }
             });
@@ -880,7 +882,7 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let mut app = App::default();
         let (tx, rx) = mpsc::channel();
         app.route(Method::POST, "/", BodyLimit(9), move |req| async move {
-            assert!(req.body.collect(BodyLimit(9)).await.is_err());
+            assert!(req.body().collect(BodyLimit(9)).await.is_err());
             let answer = Response::new(FinalStatus::new(422).unwrap()).body(&b"why"[..]);
             let finish = move |out: &mut Vec<u8>| {
                 if fails {
@@ -949,7 +951,7 @@ fn a_filtered_answer_to_a_failed_upload_tells_head_no_length_of_its_own() {
         };
         for route in [Method::HEAD, Method::POST] {
             app.route(route, "/", BodyLimit(9), move |req| async move {
-                assert!(req.body.collect(BodyLimit(9)).await.is_err());
+                assert!(req.body().collect(BodyLimit(9)).await.is_err());
                 let answer = Response::new(FinalStatus::new(422).unwrap());
                 let answer = if declared {
                     answer.body(&b""[..])
@@ -1000,7 +1002,7 @@ fn a_filter_starts_nothing() {
     let mut app = App::default();
     app.max_workers(1);
     app.layer(|req, next| async move {
-        let discard = req.head.view().method_str() == "DELETE";
+        let discard = req.head().method_str() == "DELETE";
         let reply = next.run(req).await;
         if discard {
             return Response::new(FinalStatus::NO_CONTENT).into();
@@ -1018,8 +1020,8 @@ fn a_filter_starts_nothing() {
     });
     for method in [Method::DELETE, Method::GET] {
         app.blocking_route(method, "/", BodyLimit(0), |req| {
-            let discard = req.head.view().method_str() == "DELETE";
-            Reply::writer(ok(), Some(3), move |out| {
+            let discard = req.head().method_str() == "DELETE";
+            Reply::writer(FinalStatus::OK, Some(3), move |out| {
                 assert!(!discard, "nobody gets this");
                 out.write_all(b"abc")
             })
@@ -1065,7 +1067,9 @@ fn web_contract_reply_reader_keeps_the_first_terminal_outcome() {
                     Ok(0)
                 }),
             };
-            let mut reader = Reply::stream(ok(), length, source).into_reader().unwrap();
+            let mut reader = Reply::stream(FinalStatus::OK, length, source)
+                .into_reader()
+                .unwrap();
             let first = block_on(reader.read(&mut [0]));
             if failed {
                 assert_eq!(first.unwrap_err().to_string(), "first failure");
@@ -1084,7 +1088,7 @@ fn filtered_upload_error_is_bounded_before_commit() {
     for extra in [0, 1] {
         let mut app = App::default();
         app.route(Method::POST, "/", BodyLimit(9), move |req| async move {
-            assert!(req.body.collect(BodyLimit(9)).await.is_err());
+            assert!(req.body().collect(BodyLimit(9)).await.is_err());
             let answer = Response::new(FinalStatus::new(422).unwrap()).body(vec![1; 1024 * 1024]);
             let tail = move |out: &mut Vec<u8>| {
                 out.resize(out.len() + extra, 2);

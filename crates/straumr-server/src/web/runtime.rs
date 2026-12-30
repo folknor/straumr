@@ -24,7 +24,7 @@
 //!     let mut app = App::default();
 //!     app.request_timeout(Duration::from_secs(15));
 //!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
-//!         let read = req.body.collect(BodyLimit(1 << 20)).await;
+//!         let read = req.body().collect(BodyLimit(1 << 20)).await;
 //!         read.map(|_| Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //!     });
 //!     let mut server = Server::new(app);

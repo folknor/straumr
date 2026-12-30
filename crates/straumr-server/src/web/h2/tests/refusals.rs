@@ -522,7 +522,7 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
         .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::web::drive::memory_link());
-    let reply = Response::new(FinalStatus::OK)
+    let reply = crate::Head::new(FinalStatus::OK)
         .header("x", vec![b'~'; 160 * 1024])
         .chunked();
     let trailers = crate::web::reply::Trailers::new()

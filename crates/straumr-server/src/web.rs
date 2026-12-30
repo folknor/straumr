@@ -27,7 +27,7 @@
 //!     let mut buf = [0u8; 8192];
 //!     let mut size = 0u64;
 //!     loop {
-//!         match request.body.read(&mut buf).await {
+//!         match request.reader().read(&mut buf).await {
 //!             Ok(0) => return Ok(Response::text(straumr_server::FinalStatus::OK, &size.to_string())),
 //!             Ok(n) => size += n as u64,
 //!             // It becomes the reply that says what was wrong.
@@ -84,8 +84,8 @@ pub use concurrency::{Concurrency, ManualQueueClock, NoPlace, Place};
 pub use filter::BodyFilter;
 pub use params::{Params, RawPath};
 pub use refusal::Refusal;
-pub use reply::{InvalidReply, Reply, Trailers};
-use reply::{Producer, Reader, ReplyBody, SyncReader, Upgrade};
+pub use reply::{MetadataOnly, Reply, SettledErrorTooLarge, Trailers};
+use reply::{Producer, Reader, SyncReader, Upgrade};
 pub use routes::{CollectionLimits, Route, Routes};
 pub mod blocking;
 pub(crate) mod drive;
@@ -131,8 +131,8 @@ mod decode;
 mod request;
 #[cfg(feature = "form")]
 use decode::query;
+use request::uncoded_token;
 pub use request::{ContextInfo, Request};
-use request::{is_coded, uncoded_token};
 
 /// Also without a server, on whose clock nobody waits otherwise.
 #[cfg(test)]

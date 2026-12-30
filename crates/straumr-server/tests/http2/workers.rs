@@ -34,7 +34,7 @@ fn only_http2_needs_a_worker_on_the_blocking_connection_thread() {
     app.route(Method::GET, "/writer", BodyLimit(0), move |_| {
         let written = called.clone();
         async move {
-            Reply::writer(ok(), Some(2), move |out| {
+            Reply::writer(FinalStatus::OK, Some(2), move |out| {
                 written.send("writer").unwrap();
                 out.write_all(b"ok")
             })
@@ -142,7 +142,7 @@ fn synchronous_handlers_of_one_connection_run_at_once() {
             ok().body(&b"met"[..])
         });
         app.route(Method::GET, "/written", BodyLimit(0), |_| async {
-            Reply::writer(ok().chunked(), None, |out| {
+            Reply::writer(FinalStatus::OK, None, |out| {
                 for _ in 0..64 {
                     out.write_all(&[1; 10_000])?;
                 }
@@ -234,7 +234,7 @@ fn a_synchronous_handler_that_was_given_up_keeps_its_place() {
         app.layer(move |req, next| {
             let (told, gave) = (Arc::clone(&told), Arc::clone(&gave));
             async move {
-                if req.head.view().path() != "/busy" {
+                if req.head().path() != "/busy" {
                     return next.run(req).await;
                 }
                 let late = std::future::poll_fn(|cx| {

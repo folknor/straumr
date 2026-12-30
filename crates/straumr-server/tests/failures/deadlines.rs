@@ -168,7 +168,7 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 config.transport.linger_timeout = Duration::ZERO;
                 let mut app = App::default();
                 app.route(Method::POST, "/", BodyLimit(9), |req| async {
-                    req.body.collect(BodyLimit(9)).await.map(|_| ok())
+                    req.body().collect(BodyLimit(9)).await.map(|_| ok())
                 });
                 let info = ContextInfo::default();
                 let events = EventSink::default();

@@ -41,7 +41,7 @@ fn compression_preserves_policy_and_existing_vary() {
         .header("vary", "Origin");
     let reply = Reply::from(response).compress(&denied.view());
     assert_eq!(reply.response().status(), 200);
-    assert_eq!(reply.response().body_bytes(), Some(&b"original"[..]));
+    assert_eq!(reply.body_bytes(), Some(&b"original"[..]));
     assert_eq!(reply.response().header_value("vary"), Some(&b"Origin"[..]));
 
     for vary in ["Origin, aCcEpT-EnCoDiNg", "*"] {
@@ -73,7 +73,7 @@ fn independent_codecs() {
         let data = b"abcdefghijk".repeat(100000);
         let mut out = vec![];
         let reply = Reply::reader(
-            Response::new(straumr_server::FinalStatus::OK),
+            straumr_server::FinalStatus::OK,
             Some(data.len() as u64),
             std::io::Cursor::new(data.clone()),
         )
@@ -161,7 +161,13 @@ fn compression_leaves_what_does_not_gain() {
     let ok = || Response::new(straumr_server::FinalStatus::OK);
     let sized = |n: usize| Reply::from(ok().body(vec![b'x'; n]));
     let typed = |kind: &[u8]| Reply::from(ok().header("content-type", kind).body(vec![b'x'; 300]));
-    let from = |len| Reply::reader(ok(), len, std::io::Cursor::new([b'x'; 9]));
+    let from = |len| {
+        Reply::reader(
+            straumr_server::FinalStatus::OK,
+            len,
+            std::io::Cursor::new([b'x'; 9]),
+        )
+    };
     for (what, reply, gains) in [
         ("a short body", sized(255), false),
         ("the shortest that gains", sized(256), true),
@@ -241,11 +247,11 @@ fn an_app_compresses_what_its_layers_have_let_through() {
         async move {
             // The client's preferences count, whatever happens to the request.
             let mut req = req;
-            req.head = head("");
+            req.replace_head(head("")).unwrap();
             let reply = next.run(req).await;
             assert_eq!(reply.response().header_value("content-encoding"), None);
             if reply.response().status() == 200 {
-                assert_eq!(reply.response().body_bytes(), Some(page.as_bytes()));
+                assert_eq!(reply.body_bytes(), Some(page.as_bytes()));
             }
             reply.header("seen", "yes")
         }
@@ -283,7 +289,7 @@ fn an_app_compresses_what_its_layers_have_let_through() {
         let Ok(straumr_http_core::ServerEvent::Request(h)) = conn.poll() else {
             panic!("request")
         };
-        app.call_blocking(Request::new(h.to_owned(), Vec::new()))
+        app.call_blocking(Request::new(h.to_owned(), Vec::new()).unwrap())
     };
     let gunzip = |reply: Reply| {
         let mut packed = Vec::new();
@@ -308,7 +314,7 @@ fn an_app_compresses_what_its_layers_have_let_through() {
     assert_eq!(gunzip(reply).1, text);
 
     let reply = ask(&app, "/private");
-    assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+    assert_eq!(reply.body_bytes(), Some(text.as_bytes()));
     let reply = ask(&app, "/missing");
     assert_eq!(reply.response().status(), 404);
     assert_eq!(reply.response().header_value("content-encoding"), None);
@@ -332,12 +338,8 @@ fn reject_bombs_before_admission() {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let mut bomb = vec![];
         let reader = std::io::Read::take(std::io::repeat(0), 4 << 20);
-        let reply = Reply::reader(
-            Response::new(straumr_server::FinalStatus::OK),
-            Some(4 << 20),
-            reader,
-        )
-        .compress(&h.view());
+        let reply = Reply::reader(straumr_server::FinalStatus::OK, Some(4 << 20), reader)
+            .compress(&h.view());
         block_on(reply.into_reader().unwrap().read_to_end(&mut bomb)).unwrap();
         assert!(bomb.len() < 65536);
         let mut req=format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: {coding}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",bomb.len()).into_bytes();
@@ -358,7 +360,7 @@ fn http10_compression_ends_at_close() {
             BodyLimit(0),
             move |req| async move {
                 let (ok, text) = (
-                    Response::new(straumr_server::FinalStatus::OK),
+                    straumr_server::Head::new(straumr_server::FinalStatus::OK),
                     "payload".repeat(40),
                 );
                 let reply = if streamed {
@@ -366,7 +368,7 @@ fn http10_compression_ends_at_close() {
                 } else {
                     ok.body(text).into()
                 };
-                reply.compress(&req.head.view())
+                reply.compress(&req.head())
             },
         );
         let wire = format!(
@@ -515,7 +517,6 @@ fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
             Ok(self.2.len())
         }
     }
-    let ok = || Response::new(FinalStatus::OK);
     for coding in ["gzip", "zstd"] {
         for kind in ["reader", "writer", "stream"] {
             for piece in [noise(5), noise(BLOCK)] {
@@ -523,8 +524,8 @@ fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
                 let (seen, turn) = mpsc::channel();
                 let mut turns = Turns(turn, 0, piece.clone());
                 let reply = match kind {
-                    "reader" => Reply::reader(ok(), None, turns),
-                    "writer" => Reply::writer(ok(), None, move |out| {
+                    "reader" => Reply::reader(FinalStatus::OK, None, turns),
+                    "writer" => Reply::writer(FinalStatus::OK, None, move |out| {
                         let mut block = vec![0; BLOCK];
                         loop {
                             let n = std::io::Read::read(&mut turns, &mut block)?;
@@ -546,7 +547,7 @@ fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
                             let piece = (given < 4).then(|| Ok(piece.clone()));
                             std::task::Poll::Ready(piece)
                         });
-                        Reply::chunks(ok(), None, pieces)
+                        Reply::chunks(FinalStatus::OK, None, pieces)
                     }
                 };
                 let h = head(&format!("Accept-Encoding: {coding}\r\n"));
@@ -579,7 +580,7 @@ fn a_compressed_stream_holds_nothing_back_while_its_source_waits() {
 #[test]
 fn a_trickle_that_never_pauses_comes_out() {
     let endless = futures_lite::stream::repeat_with(|| Ok("x"));
-    let ok = Response::new(straumr_server::FinalStatus::OK);
+    let ok = straumr_server::Head::new(straumr_server::FinalStatus::OK);
     let h = head("Accept-Encoding: gzip\r\n");
     let reply = Reply::chunks(ok, None, endless).compress(&h.view());
     let mut reader = reply.into_reader().unwrap();
@@ -670,7 +671,7 @@ fn compression_waits_for_a_client_that_asks() {
     let text = "original ".repeat(100);
     let plain = |reply: &Reply| {
         assert_eq!(reply.response().header_value("content-encoding"), None);
-        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+        assert_eq!(reply.body_bytes(), Some(text.as_bytes()));
     };
     let reply = Reply::from(Response::text(FinalStatus::OK, &text));
     plain(&reply.compress(&head("").view()));
@@ -701,7 +702,7 @@ fn web_contract_compression_respects_representation_metadata() {
             None,
             "{name}"
         );
-        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+        assert_eq!(reply.body_bytes(), Some(text.as_bytes()));
     }
 }
 
@@ -733,6 +734,6 @@ fn only_a_single_valid_weak_tag_allows_compression() {
     ] {
         let reply = Reply::from(response).compress(&h.view());
         assert_eq!(reply.response().header_value("content-encoding"), None);
-        assert_eq!(reply.response().body_bytes(), Some(text.as_bytes()));
+        assert_eq!(reply.body_bytes(), Some(text.as_bytes()));
     }
 }

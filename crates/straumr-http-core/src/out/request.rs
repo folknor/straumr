@@ -11,11 +11,8 @@ use std::fmt;
 use super::{Framing, OutBody};
 use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
-    fields::{check_request_field, check_upgrade_protocol},
-    grammar::list_elements,
-    headers::FieldLines,
-    parse::interpret::check_target,
-    redact::Hidden,
+    fields::check_request_field, grammar::Offered, grammar::list_elements, headers::FieldLines,
+    parse::interpret::check_target, redact::Hidden,
 };
 
 /// A raw Expect field can be forwarded without asking the engine to wait.
@@ -78,6 +75,8 @@ pub struct Request {
     target: String,
     pub(crate) form: Option<crate::TargetForm>,
     fields: FieldLines,
+    // Byte offsets keep the order of offers interspersed with application fields.
+    pub(crate) offers: Vec<(usize, Offered)>,
     pub(crate) generated: u32,
 
     pub(crate) body: OutBody,
@@ -138,6 +137,7 @@ impl Request {
             target: target.into(),
             form,
             fields: FieldLines::default(),
+            offers: Vec::new(),
             generated: 0,
 
             body: OutBody::Unbuffered(Framing::Empty),
@@ -546,7 +546,7 @@ impl Request {
     /// use straumr_http_core::{ClientConn, UsageError, Request};
     ///
     /// let r = Request::get("/rpc").header("host", "a").upgrade("websocket");
-    /// assert_eq!(r.header_value("upgrade"), Some(&b"websocket"[..]));
+    /// assert_eq!(r.upgrade_protocols().next(), Some("websocket"));
     ///
     /// let h2c = Request::get("/").header("host", "a").upgrade("h2c");
     /// assert_eq!(
@@ -557,15 +557,16 @@ impl Request {
     #[must_use]
     pub fn upgrade(mut self, protocol: &str) -> Self {
         if self.error.is_none() {
-            if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
-                self.error = Some(e);
-            } else {
-                let before = self.fields.count();
-                self.error = self.fields.push_upgrade(protocol).err();
-                self.generated += self.fields.count() - before;
+            match Offered::new(protocol) {
+                Ok(offer) => self.offers.push((self.fields.bytes.len(), offer)),
+                Err(e) => self.error = Some(e),
             }
         }
         self
+    }
+    /// The upgrade products in offer order, separate from application fields.
+    pub fn upgrade_protocols(&self) -> impl Iterator<Item = &str> {
+        self.offers.iter().map(|(_, offer)| offer.text())
     }
 
     /// The method text.
@@ -829,9 +830,7 @@ mod tests {
         );
         let request = Request::get("/").upgrade("websocket/13");
         assert_eq!(request.error(), None);
-        assert_eq!(
-            request.fields(),
-            b"connection: upgrade\r\nupgrade: websocket/13\r\n"
-        );
+        assert_eq!(request.upgrade_protocols().next(), Some("websocket/13"));
+        assert!(request.fields().is_empty());
     }
 }

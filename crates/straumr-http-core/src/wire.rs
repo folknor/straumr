@@ -200,6 +200,11 @@ pub(crate) fn push_last_chunk_with_trailers<O: Output + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn write_upgrade(out: &mut (impl Output + ?Sized), protocol: &[u8]) {
+    write_field(out, "connection", b"upgrade");
+    write_field(out, "upgrade", protocol);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

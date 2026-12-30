@@ -38,7 +38,7 @@ impl Request {
     /// let mut app = App::default();
     /// app.blocking_route(Method::POST, "/greet/:name", BodyLimit(64), |req| {
     ///     let name = req.param("name").and_then(|name| name.decode()).unwrap_or_default();
-    ///     let greeting = req.body.blocking().collect(BodyLimit(64))?;
+    ///     let greeting = req.body().blocking().collect(BodyLimit(64))?;
     ///     std::io::Result::Ok(straumr_server::Response::text(
     ///         straumr_server::FinalStatus::OK,
     ///         &format!("{} {name}", String::from_utf8_lossy(&greeting)),
@@ -93,8 +93,7 @@ impl RequestBuilder {
     ///
     /// The head is written out and read by the parser that the servers use. So
     /// it is refused if a server would not take it from a connection, and no
-    /// name, value or target can add anything to it. For a head that says
-    /// something else than the body there is [`Request::new`].
+    /// name, value or target can add anything to it.
     ///
     /// # Errors
     ///
@@ -119,7 +118,7 @@ impl RequestBuilder {
         }
         let fields = self.fields.iter().map(|(name, value)| (&**name, &**value));
         OwnedRequestHead::build(&self.method, &self.target, fields, &self.limits)
-            .map(|head| Request::with_info(head, body, self.info))
             .map_err(UsageError::InvalidRequest)
+            .and_then(|head| Request::with_info(head, body, self.info))
     }
 }

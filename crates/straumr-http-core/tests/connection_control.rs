@@ -52,7 +52,7 @@ fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
         .respond(
-            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(),
             &mut out,
         )
         .unwrap()
@@ -104,7 +104,7 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
 /// client waits for. A head alone needs no such end.
 #[test]
 fn test_server_says_that_the_end_of_the_connection_ends_the_body() {
-    let unmeasured = Response::new(straumr_http_core::FinalStatus::OK).chunked();
+    let unmeasured = straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked();
     let until_close = Persistence::CloseAfter(CloseReason::UntilClose);
     for asked in ["", "Connection: close\r\n", "Connection: keep-alive\r\n"] {
         for (method, version, ends) in [
@@ -151,7 +151,7 @@ fn test_server_requests_served_counts_completed_responses() {
     at_request_end(&mut conn);
     let BodyPlan::Stream(token) = conn
         .respond(
-            &Response::new(straumr_http_core::FinalStatus::OK).content_length(1),
+            &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).content_length(1),
             &mut out,
         )
         .unwrap()
@@ -201,7 +201,7 @@ fn test_server_progress_follows_each_phase() {
     ));
     let BodyPlan::Stream(token) = conn
         .respond(
-            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(),
             &mut out,
         )
         .unwrap()
@@ -786,22 +786,22 @@ fn both_engines_agree_on_handoff_and_leave_the_new_protocol_untouched() {
     for (request, response, expected) in [
         (
             Request::get("/").upgrade("chat"),
-            Response::switching_protocols("chat"),
+            Response::switching_protocols("chat").into_wire(),
             HandOff::Upgrade,
         ),
         (
             Request::new(straumr_http_core::Method::CONNECT, "a:443"),
-            Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT).into_wire(),
             HandOff::Tunnel,
         ),
         (
             Request::new(straumr_http_core::Method::CONNECT, "a:443"),
-            Response::new(straumr_http_core::FinalStatus::RESET_CONTENT),
+            Response::new(straumr_http_core::FinalStatus::RESET_CONTENT).into_wire(),
             HandOff::Tunnel,
         ),
         (
             Request::new(straumr_http_core::Method::CONNECT, "a:443"),
-            Response::new(straumr_http_core::FinalStatus::new(299).unwrap()),
+            Response::new(straumr_http_core::FinalStatus::new(299).unwrap()).into_wire(),
             HandOff::Tunnel,
         ),
     ] {
@@ -870,7 +870,7 @@ fn http10_head_needs_no_close_to_delimit_an_unknown_length() {
     assert_eq!(conn.feed(wire), wire.len());
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    let response = Response::new(straumr_http_core::FinalStatus::OK).chunked();
+    let response = straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked();
     assert_eq!(conn.respond(&response, &mut out), Ok(BodyPlan::None));
     assert_eq!(out, b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(h)) if h.path() == "/next"));

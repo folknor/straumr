@@ -20,7 +20,7 @@ fn head() -> OwnedRequestHead {
     let request = Request::build(Method::GET, "/")
         .header("host", "a")
         .header("accept-encoding", "gzip");
-    request.body("").unwrap().head
+    request.body("").unwrap().head().to_owned()
 }
 type Seen = (std::thread::ThreadId, Option<tokio::runtime::Id>);
 fn seen() -> Seen {
@@ -42,7 +42,7 @@ fn a_reused_worker_enters_the_runtime_of_each_request_and_keeps_none() {
         while threads.started() != 0 && threads.idle() == 0 {
             std::thread::yield_now();
         }
-        let mut req = Request::new(head(), Vec::new());
+        let mut req = Request::new(head(), Vec::new()).unwrap();
         req.set_threads(threads.clone());
         req
     };
@@ -69,7 +69,7 @@ fn a_body_runs_where_its_request_was_called() {
     let mut app = App::default();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
         let tx = tx.clone();
-        Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
+        Reply::writer(FinalStatus::OK, None, move |out| {
             tx.send(seen().1).unwrap();
             out.write_all(b"x")
         })
@@ -84,7 +84,7 @@ fn a_body_runs_where_its_request_was_called() {
             #[cfg(feature = "compression")]
             (true, true),
         ] {
-            let call = app.call(Request::new(head(), Vec::new()));
+            let call = app.call(Request::new(head(), Vec::new()).unwrap());
             let reply = match called {
                 Some(rt) => rt.block_on(call),
                 None => block_on(call),
@@ -141,7 +141,7 @@ fn a_missing_worker_is_recognised_through_a_pipe() {
         (io::ErrorKind::WouldBlock.into(), 500),
         (io::Error::new(io::ErrorKind::Interrupted, "x"), 500),
     ] {
-        let reply = Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+        let reply = Reply::writer(FinalStatus::OK, None, |out| {
             out.write_all(b"x")?;
             out.flush()?;
             Err(error)
@@ -157,7 +157,7 @@ fn a_missing_worker_is_recognised_through_a_pipe() {
         let again = block_on(reader.read(&mut [0])).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::UnexpectedEof);
     }
-    let reply = Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()));
+    let reply = Reply::writer(FinalStatus::OK, None, |_| Ok(()));
     let mut reader = reply.into_reader().unwrap();
     for _ in 0..2 {
         assert_eq!(block_on(reader.read(&mut [0])).unwrap(), 0);
@@ -176,7 +176,7 @@ fn a_panic_in_a_body_reaches_its_reader() {
         let mut app = App::default();
         app.max_workers(1);
         app.route(Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::writer(Response::new(FinalStatus::OK), None, |out| {
+            Reply::writer(FinalStatus::OK, None, |out| {
                 out.write_all(&[b'x'; 3 * BLOCK])?;
                 out.flush()?;
                 std::panic::panic_any("test producer panic")
@@ -184,7 +184,7 @@ fn a_panic_in_a_body_reaches_its_reader() {
         });
         for _ in 0..2 {
             let reply = maybe_compress(
-                block_on(app.call(Request::new(head(), Vec::new()))),
+                block_on(app.call(Request::new(head(), Vec::new()).unwrap())),
                 compress,
             );
             let mut reader = reply.into_reader().unwrap();
@@ -236,14 +236,14 @@ fn a_replaced_request_stays_on_the_threads_of_its_call() {
         let set = chosen.clone();
         let mut app = App::default();
         app.layer(move |_, next| {
-            let mut req = Request::new(head(), Vec::new());
+            let mut req = Request::new(head(), Vec::new()).unwrap();
             req.threads.clone_from(&set);
             next.run(req)
         });
         app.blocking_route(Method::GET, "/", BodyLimit(0), |_| {
-            Reply::writer(Response::new(FinalStatus::OK), None, |_| Ok(()))
+            Reply::writer(FinalStatus::OK, None, |_| Ok(()))
         });
-        let mut req = Request::new(head(), Vec::new());
+        let mut req = Request::new(head(), Vec::new()).unwrap();
         req.set_threads(ours.clone());
         let reply = block_on(app.call(req));
         let runs = claimed(&reply).workers.threads.clone();
@@ -315,7 +315,7 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
 #[test]
 fn a_body_runs_on_the_workers_it_is_given() {
     let made = |tx: mpsc::Sender<Option<tokio::runtime::Id>>| {
-        Reply::writer(Response::new(FinalStatus::OK), None, move |out| {
+        Reply::writer(FinalStatus::OK, None, move |out| {
             tx.send(seen().1).unwrap();
             out.write_all(b"x")
         })
@@ -361,7 +361,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
     let (given, own) = (one.clone(), tx.clone());
     app.route(Method::GET, "/", BodyLimit(0), move |req| {
         let reply = made(own.clone());
-        let chosen = req.head.view().header("x-own").is_some();
+        let chosen = req.head().header("x-own").is_some();
         let reply = if chosen {
             reply.with_workers(&given)
         } else {
@@ -410,7 +410,7 @@ fn leave_to_block_ends_with_the_call_that_gave_it() {
         Response::new(FinalStatus::OK)
     });
     let ran_on = runtime().block_on(async {
-        app.call_blocking(Request::new(head(), Vec::new()));
+        app.call_blocking(Request::new(head(), Vec::new()).unwrap());
         loop {
             tokio::task::yield_now().await;
             if let Ok(thread) = rx.try_recv() {
@@ -431,13 +431,11 @@ fn another_app_is_called_under_its_own_limit() {
         Response::new(FinalStatus::OK)
     });
     inner.route(Method::POST, "/", BodyLimit(0), |_| async {
-        Reply::writer(Response::new(FinalStatus::OK), None, |_| {
-            panic!("no worker")
-        })
+        Reply::writer(FinalStatus::OK, None, |_| panic!("no worker"))
     });
     let inner = Arc::new(inner);
     let mut outer = App::default();
-    outer.sync_layer(move |req, _| match req.head.view().header("x-lend") {
+    outer.sync_layer(move |req, _| match req.head().header("x-lend") {
         Some(_) => inner.call_blocking(req),
         None => block_on(inner.call(req)),
     });
@@ -478,9 +476,9 @@ fn a_route_slot_is_taken_when_the_handler_is_due() {
     app.sync_route(Method::GET, "/", BodyLimit(0), &Concurrency::new(1), |_| {
         Response::new(FinalStatus::OK)
     });
-    let mut held = Box::pin(app.call(Request::new(head(), Vec::new())));
+    let mut held = Box::pin(app.call(Request::new(head(), Vec::new()).unwrap()));
     assert!(block_on(futures_lite::future::poll_once(&mut held)).is_none());
-    let reply = app.call_blocking(Request::new(head(), Vec::new()));
+    let reply = app.call_blocking(Request::new(head(), Vec::new()).unwrap());
     assert_eq!(reply.response().status(), 200);
 }
 
@@ -490,11 +488,10 @@ fn compression_after_the_call_keeps_the_worker_limit() {
     let mut app = App::default();
     app.max_workers(0);
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::writer(Response::new(FinalStatus::OK), None, |_| {
-            panic!("no worker")
-        })
+        Reply::writer(FinalStatus::OK, None, |_| panic!("no worker"))
     });
-    let reply = block_on(app.call(Request::new(head(), Vec::new()))).compress(&head().view());
+    let reply =
+        block_on(app.call(Request::new(head(), Vec::new()).unwrap())).compress(&head().view());
     let error = reply.into_reader().err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 }
@@ -502,8 +499,8 @@ fn compression_after_the_call_keeps_the_worker_limit() {
 /// Where the synchronous body of a reply runs, which an app has said.
 fn claimed(reply: &Reply) -> &Offload {
     use crate::web::reply::{Home, Source};
-    match &reply.body {
-        crate::web::ReplyBody::Stream(body) => match &body.source {
+    match reply.source() {
+        Some(source) => match source {
             Source::Work(_, Home::App(offload)) => offload,
             _ => panic!("no app has claimed it"),
         },
@@ -558,6 +555,6 @@ fn moved_handler_keeps_the_runtime_of_the_request() {
         tx.send(seen().1).unwrap();
         Response::new(FinalStatus::OK)
     });
-    a.block_on(app.call(Request::new(head(), Vec::new())));
+    a.block_on(app.call(Request::new(head(), Vec::new()).unwrap()));
     assert_eq!(rx.try_recv().unwrap(), Some(a.handle().id()));
 }

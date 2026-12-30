@@ -59,11 +59,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
         // For the third request there is a thread again, and the only
         // place under the limit has to be free for it.
         later.set_barren(req.param("nth").unwrap().as_str() == "1");
-        async {
-            Reply::writer(Response::new(FinalStatus::OK), Some(2), |out| {
-                out.write_all(b"ok")
-            })
-        }
+        async { Reply::writer(FinalStatus::OK, Some(2), |out| out.write_all(b"ok")) }
     });
     let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
     let gets = [1, 1, 2, 1].map(get).concat();
@@ -118,7 +114,7 @@ fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
         let mut app = App::default();
         app.route(Method::POST, "/", BodyLimit(9), move |mut req| async move {
             if wanted {
-                drop(req.body.read(&mut [0; 9]).await);
+                drop(futures_lite::AsyncReadExt::read(req.reader(), &mut [0; 9]).await);
             } else {
                 drop(req);
             }
@@ -208,7 +204,9 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
             on_disconnect: OnDisconnect::Ignore,
             ahead: Ahead::default(),
         };
-        let ReplyBody::Stream(body) = Reply::sse(Slow(takes.into_iter())).body else {
+        let crate::web::reply::ReplyBody::Stream(body) =
+            Reply::sse(Slow(takes.into_iter())).into_body()
+        else {
             unreachable!("just made")
         };
         let reply::Source::Async(mut source) = body.source else {
@@ -283,7 +281,7 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
     let (tx, mut reads) = tokio::sync::mpsc::unbounded_channel();
     let also = tx.clone();
     app.blocking_route(Method::POST, "/sync", BodyLimit(u64::MAX), move |req| {
-        let n = io::Read::read(&mut req.body.blocking(), &mut vec![0; 2 * MOST]);
+        let n = io::Read::read(&mut req.body().blocking(), &mut vec![0; 2 * MOST]);
         tx.send(n.unwrap()).unwrap();
         FinalStatus::OK
     });
@@ -294,8 +292,12 @@ async fn a_synchronous_reader_gets_what_has_arrived_in_one_go() {
         move |mut req| {
             let also = also.clone();
             async move {
-                also.send(req.body.read(&mut vec![0; 2 * MOST]).await.unwrap())
-                    .unwrap();
+                also.send(
+                    futures_lite::AsyncReadExt::read(req.reader(), &mut vec![0; 2 * MOST])
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
                 FinalStatus::OK
             }
         },
@@ -331,7 +333,7 @@ async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
         let mut app = App::default();
         app.blocking_route(Method::POST, "/", BodyLimit(u64::MAX), |req| {
             // It would have been content with this.
-            drop(io::Read::read(&mut req.body.blocking(), &mut [0; 9]));
+            drop(io::Read::read(&mut req.body().blocking(), &mut [0; 9]));
             FinalStatus::OK
         });
         let past = Arc::<std::sync::atomic::AtomicUsize>::default();
@@ -419,4 +421,18 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
         ));
         assert!(events.try_recv().is_err());
     }
+}
+
+#[test]
+fn only_the_wire_plan_can_promise_room_for_trailers() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Reply::stream(FinalStatus::OK, None, &b"rows"[..])
+            .trailers(async { panic!("no room for trailers") })
+    });
+    let wire = block_on(app.exchange(b"GET / HTTP/1.0\r\n\r\n", Config::default())).unwrap();
+    assert!(wire.ends_with(b"\r\n\r\nrows"));
+    let wire =
+        block_on(app.exchange(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n", Config::default())).unwrap();
+    assert!(wire.ends_with(b"\r\n\r\n"));
 }

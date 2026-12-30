@@ -8,7 +8,7 @@ use std::fmt;
 
 /// How an outgoing message's body is supplied.
 // In two steps, since a `Bytes` has room to tell itself from one other variant
-// and no more. The size of straumr-server's `Reply` depends on it.
+// and no more.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum OutBody {
     /// The whole body, sent with `content-length`.

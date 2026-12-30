@@ -649,7 +649,7 @@ fn a_half_close_under_end_reply_leaves_each_handler_its_answer() {
                         return Reply::from(Response::text(FinalStatus::OK, "done"));
                     }
                     let quiet = futures_lite::stream::pending::<io::Result<Vec<u8>>>();
-                    Reply::chunks(ok(), None, quiet)
+                    Reply::chunks(FinalStatus::OK, None, quiet)
                 }
             });
         }

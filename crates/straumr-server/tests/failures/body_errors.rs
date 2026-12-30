@@ -78,7 +78,7 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
     );
     // Its kind says nothing about the client.
     app.route(Method::POST, "/own", BodyLimit(1 << 20), |req| async {
-        req.body.collect(BodyLimit(CAP)).await?;
+        req.body().collect(BodyLimit(CAP)).await?;
         Err::<Response, _>(io::Error::new(ErrorKind::InvalidData, "a broken database"))
     });
     app

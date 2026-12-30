@@ -178,7 +178,7 @@ impl App {
 
 #[test]
 fn memory_exchange_bounds_all_wire_output() {
-    use crate::{BodyLimit, FinalStatus, Method, Response};
+    use crate::{BodyLimit, FinalStatus, Method};
     let app = App::default();
     let request = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(2);
     let mut bytes = Vec::new();
@@ -194,11 +194,7 @@ fn memory_exchange_bounds_all_wire_output() {
     assert!(block_on(app.exchange_bounded(&request, Config::default(), limit - 1)).is_err());
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Reply::stream(
-            Response::new(FinalStatus::OK),
-            None,
-            futures_lite::io::repeat(1),
-        )
+        Reply::stream(FinalStatus::OK, None, futures_lite::io::repeat(1))
     });
     assert!(block_on(app.exchange_bounded(&request, Config::default(), 4096)).is_err());
 }

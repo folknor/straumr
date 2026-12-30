@@ -6,7 +6,7 @@ use super::{
     coding::{ranked, unavailable},
     conditional::{self, ByteRange, Plan},
 };
-use crate::{Method, MethodSet, RequestHead, Response};
+use crate::{Head, Method, MethodSet, RequestHead};
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::ContentCoding;
@@ -23,12 +23,12 @@ fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
 }
 
 enum Delivery {
-    Empty(Response),
-    Whole(Response, u64),
-    Partial(Response, ByteRange),
+    Empty(Head),
+    Whole(Head, u64),
+    Partial(Head, ByteRange),
 }
 impl Delivery {
-    fn send(self, body: impl FnOnce(Response, u64, u64) -> Reply) -> Reply {
+    fn send(self, body: impl FnOnce(Head, u64, u64) -> Reply) -> Reply {
         match self {
             Self::Empty(r) => r.into(),
             Self::Whole(r, len) => body(r, 0, len),
@@ -57,7 +57,7 @@ impl Meta<'_> {
             .filter(|&s| s <= HttpDate::MAX_SECONDS);
         let modified = m.map(HttpDate::from_unix_seconds);
         let response = |code| {
-            let mut r = super::coding::vary(Response::new(code)).header("etag", self.tag);
+            let mut r = super::coding::vary(Head::new(code)).header("etag", self.tag);
             if let Some(d) = &modified {
                 r = r.header("last-modified", d.as_str());
             }

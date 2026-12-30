@@ -102,8 +102,8 @@ fn direct_router_oauth_json_form() {
         },
     );
     let kind = "Content-Type: application/x-www-form-urlencoded\r\n";
-    let resp = block_on(app.call(Request::new(head(kind), b"x=a+b".to_vec())));
-    assert_eq!(resp.response().body_bytes().unwrap(), br#"{"x":"a b"}"#);
+    let resp = block_on(app.call(Request::new(head(kind), b"x=a+b".to_vec()).unwrap()));
+    assert_eq!(resp.body_bytes().unwrap(), br#"{"x":"a b"}"#);
 }
 /// What was not declared as such is left alone, and what was read is gone.
 #[cfg(all(feature = "json", feature = "form"))]
@@ -114,7 +114,7 @@ fn a_body_is_read_as_what_the_head_says() {
     const ALL: BodyLimit = BodyLimit(100);
     let request = |kind: &str| {
         let fields = format!("Content-Type: {kind}\r\n");
-        Request::new(head(&fields), br#"{"x":"3"}"#.to_vec())
+        Request::new(head(&fields), br#"{"x":"3"}"#.to_vec()).unwrap()
     };
     let unsupported = |error: BodyError, format| {
         assert_eq!(error.status(), 415);
@@ -143,7 +143,7 @@ fn a_body_is_read_as_what_the_head_says() {
         // It was the application that asked twice, and no empty document.
         let again = json(&mut req).unwrap_err();
         assert!(matches!(again, BodyError::Unavailable), "{again:?}");
-        assert!(block_on(req.body.collect(ALL)).is_err());
+        assert!(block_on(req.body().collect(ALL)).is_err());
 
         let mut req = request("text/plain");
         assert!(unsupported(json(&mut req).unwrap_err(), BodyFormat::Json));
@@ -158,7 +158,7 @@ fn a_body_is_read_as_what_the_head_says() {
     let mut req = request("application/json");
     drop(req.json::<Fields>(ALL));
     assert_eq!(block_on(req.json::<Fields>(ALL)).unwrap()["x"], "3");
-    let mut req = Request::new(req.head, Vec::new());
+    let mut req = Request::new(req.head().to_owned(), Vec::new()).unwrap();
     let mut app = App::default();
     let (tx, rx) = std::sync::mpsc::channel();
     app.route(
@@ -216,18 +216,15 @@ fn a_bare_status_is_a_reply() {
     }
     let reply = Reply::from(FinalStatus::NOT_FOUND);
     assert!(reply.error().is_none());
-    assert_eq!(*reply.response(), Response::from(RefusalStatus::NOT_FOUND));
-    // Nobody is there to take the connection over.
-    let reply = Reply::from(FinalStatus::SWITCHING_PROTOCOLS);
-    assert_eq!(reply.response().status(), 500);
-    assert!(reply.error().is_some());
+    assert_eq!(reply.response(), &*Response::from(RefusalStatus::NOT_FOUND));
+    assert!(FinalStatus::new(101).is_none());
 }
 #[cfg(feature = "form")]
 #[test]
 fn a_query_that_does_not_fit_is_not_quoted() {
     // An enum, whose parser says which variant it does not know.
     type Choices = std::collections::HashMap<String, Result<String, String>>;
-    let req = Request::new(head(""), Vec::new());
+    let req = Request::new(head(""), Vec::new()).unwrap();
     let error = req.query::<Choices>().unwrap_err();
     assert_eq!(error.format(), straumr_server::Format::Query);
     assert!(!format!("{error:?} {error}").contains("a+b"));
@@ -242,7 +239,7 @@ fn direct_call_checks_buffered_length_before_dispatch() {
         |_| async { Response::new(straumr_server::FinalStatus::NO_CONTENT) },
     );
     for (data, status) in [("abc", 204), ("abcd", 413)] {
-        let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec())));
+        let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec()).unwrap()));
         assert_eq!(reply.response().status(), status);
     }
 }

@@ -14,7 +14,7 @@ use crate::common::{Args, Markers, Outcome, Report};
 use std::sync::Arc;
 use std::time::Duration;
 use straumr_server::web::{App, Reply};
-use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+use straumr_server::{BodyLimit, FinalStatus, Method};
 
 /// Bytes a closure writes at a time.
 const PIECE: usize = 4096;
@@ -29,7 +29,7 @@ enum Kind {
 
 impl Kind {
     fn reply(self, content: &'static [u8]) -> Reply {
-        let ok = Response::new(FinalStatus::OK);
+        let ok = straumr_server::Head::new(FinalStatus::OK);
         match self {
             Self::Buffered => ok.body(content).into(),
             Self::Stream => Reply::stream(ok, None, content),

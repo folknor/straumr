@@ -14,7 +14,7 @@
 //! heartbeat was first, the byte order mark that the source may begin with is
 //! left out: it has a meaning only at the very start.
 use super::{Reader, Reply, chunks::Chunks};
-use crate::Response;
+use crate::Head;
 use futures_lite::{AsyncRead, Stream, io::Cursor};
 use std::{
     io,
@@ -175,8 +175,8 @@ impl Reply {
 }
 pub(super) const MEDIA_TYPE: &str = "text/event-stream";
 
-fn event_stream() -> Response {
-    Response::new(crate::FinalStatus::OK)
+fn event_stream() -> Head {
+    Head::new(crate::FinalStatus::OK)
         .header("content-type", MEDIA_TYPE)
         .header("cache-control", "no-cache, no-transform")
         .header("x-accel-buffering", "no")

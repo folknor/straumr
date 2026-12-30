@@ -7,7 +7,7 @@ fn streaming_and_admission() {
     let mut app = App::default();
     app.permissive_cors();
     app.layer(|r, next| async move {
-        if r.head.view().method_str() == "POST" && r.head.view().path() == "/deny" {
+        if r.head().method_str() == "POST" && r.head().path() == "/deny" {
             return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
         }
         let reply = next.run(r).await;
@@ -18,12 +18,8 @@ fn streaming_and_admission() {
         "/:a",
         BodyLimit(4),
         |r| async move {
-            let data = r.body.collect(BodyLimit(4)).await.unwrap_or_default();
-            Reply::stream(
-                Response::new(straumr_server::FinalStatus::OK),
-                None,
-                Cursor::new(data),
-            )
+            let data = r.body().collect(BodyLimit(4)).await.unwrap_or_default();
+            Reply::stream(straumr_server::FinalStatus::OK, None, Cursor::new(data))
         },
     );
     app.route(
@@ -130,7 +126,7 @@ fn escaped_body_cannot_read_another_request() {
         "/",
         BodyLimit(100),
         move |req| {
-            tx.send(req.body).unwrap();
+            tx.send(req.body()).unwrap();
             async { Response::new(straumr_server::FinalStatus::FORBIDDEN) }
         },
     );
@@ -149,7 +145,7 @@ fn handoff_needs_both_state_and_driver_support() {
         app.layer(move |_, _| async move {
             let r = Response::new(straumr_server::FinalStatus::OK);
             if state {
-                Reply::upgrade(r, ())
+                Reply::upgrade(Response::tunnel(), ())
             } else {
                 r.into()
             }
@@ -275,16 +271,10 @@ fn synchronous_response_sources_share_the_apps_worker_limit() {
         straumr_server::Method::GET,
         "/path",
         BodyLimit(0),
-        |_| async {
-            Reply::reader(
-                Response::new(straumr_server::FinalStatus::OK),
-                Some(1),
-                Cursor::new(b"x"),
-            )
-        },
+        |_| async { Reply::reader(straumr_server::FinalStatus::OK, Some(1), Cursor::new(b"x")) },
     );
     block_on(async {
-        let reply = app.call(Request::new(head(""), Vec::new())).await;
+        let reply = app.call(Request::new(head(""), Vec::new()).unwrap()).await;
         let error = reply.into_reader().err().unwrap();
         assert!(error.get_ref().unwrap().is::<NoWorker>());
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

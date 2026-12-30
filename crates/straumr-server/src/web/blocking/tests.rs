@@ -162,7 +162,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
         let mut app = App::default();
         let (tx, heard) = std::sync::mpsc::channel();
         app.route(Method::POST, "/", BodyLimit(1), move |req| {
-            let read = req.body.blocking().read(&mut [0]).unwrap_err();
+            let read = req.body().blocking().read(&mut [0]).unwrap_err();
             tx.send(matches!(BodyError::of(&read), Some(BodyError::Invariant)))
                 .unwrap();
             assert!(!panics, "on purpose");
@@ -187,7 +187,12 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             threads: &Threads::shared(),
             cfg: &cfg,
         }
-        .prepare(req.head, &crate::web::Whose::default(), None, true);
+        .prepare(
+            req.head().to_owned(),
+            &crate::web::Whose::default(),
+            None,
+            true,
+        );
         // The application has it on another thread.
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let cell = ParkCell::default();

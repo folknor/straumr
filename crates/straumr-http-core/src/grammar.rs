@@ -599,6 +599,23 @@ pub(crate) enum Selection {
     Receive,
 }
 
+/// A checked product token that outlives its builder.
+#[cfg(feature = "client")]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Offered(Box<str>);
+#[cfg(feature = "client")]
+impl Offered {
+    pub(crate) fn new(text: &str) -> Result<Self, crate::UsageError> {
+        Protocol::parse(text.as_bytes())?;
+        Ok(Self(text.into()))
+    }
+    pub(crate) fn token(&self) -> Protocol<'_> {
+        Protocol(self.0.as_bytes())
+    }
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+}
 impl<'a> Protocol<'a> {
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, crate::UsageError> {
         if !is_protocol(bytes) {

@@ -13,7 +13,7 @@ use super::{
     reply::{self, Home, Reader, Source, Streamed, SyncReader},
     sync,
 };
-use crate::{Bytes, FailureCause, Response, failure::Failed};
+use crate::{Bytes, FailureCause, failure::Failed};
 use std::io;
 
 /// A body that is read, until its end.
@@ -54,7 +54,7 @@ pub(super) enum Started<'a, I> {
 /// it goes where it has run, before its outcome is told.
 pub(super) struct Stage<I> {
     furnished: bool,
-    prepared: Option<Prepared<I>>,
+    prepared: Option<(Prepared<I>, Option<u64>)>,
     running: Option<Running<I>>,
 }
 impl<I> Default for Stage<I> {
@@ -68,8 +68,9 @@ impl<I> Default for Stage<I> {
 }
 impl<I> Stage<I> {
     /// Start what was furnished. None if there is nothing, or it was started before.
-    pub fn start(&mut self) -> Option<Started<'_, I>> {
-        let running = match self.prepared.take()? {
+    pub fn start(&mut self) -> Option<(Started<'_, I>, Option<u64>)> {
+        let (prepared, announced) = self.prepared.take()?;
+        let running = match prepared {
             Prepared::Read(running) => running,
             Prepared::Reserved {
                 admitted,
@@ -77,9 +78,11 @@ impl<I> Stage<I> {
                 chain,
                 length,
             } => Running::Worker(sync::pipe(work, chain, length, admitted)),
-            Prepared::Push(may, work, chain) => return Some(Started::Push(may, work, chain)),
+            Prepared::Push(may, work, chain) => {
+                return Some((Started::Push(may, work, chain), announced));
+            }
         };
-        Some(Started::Read(self.running.insert(running)))
+        Some((Started::Read(self.running.insert(running)), announced))
     }
 }
 
@@ -99,7 +102,6 @@ pub(super) async fn furnish<W: Runs>(
     w: &mut W,
     whose: &Whose,
     body: &mut Streamed,
-    response: &Response,
     stage: &mut Stage<W::Inline>,
 ) -> Result<(), Unsent> {
     if std::mem::replace(&mut stage.furnished, true) {
@@ -108,7 +110,10 @@ pub(super) async fn furnish<W: Runs>(
             crate::DriverFault::RepeatedPreparation,
         )));
     }
-    let (declared, length) = (body.declared(response), body.length(response));
+    // Taking the filter chain also takes its length calculation. Keep
+    // the wire promise with the source that now has to fulfill it.
+    let announced = body.announced();
+    let (declared, length) = (body.declared(), body.length());
     let mut ready = match std::mem::take(&mut body.source) {
         Source::Held(bytes) => Ready::Held(bytes),
         Source::Async(reader) => Ready::Async(reader),
@@ -126,7 +131,7 @@ pub(super) async fn furnish<W: Runs>(
     };
     if declared == Some(0) {
         // For length zero the head itself completes the download.
-        let whole = Owed::of(response).is_done();
+        let whole = length == Some(0);
         let checked = check_empty(w, ready, &mut body.chain, whole, stage).await;
         checked.map_err(|failed| match failed.cause {
             FailureCause::Application | FailureCause::Internal | FailureCause::Invariant => {
@@ -136,26 +141,29 @@ pub(super) async fn furnish<W: Runs>(
         })?;
         if let Some(checked) = stage.running.take() {
             // All of it has been read. It stays until the head is out.
-            stage.prepared = Some(Prepared::Read(checked));
+            stage.prepared = Some((Prepared::Read(checked), announced));
             return Ok(());
         }
         ready = Ready::Held(Bytes::new());
     }
     let chain = body.chain.take();
-    stage.prepared = Some(match ready {
-        Ready::Held(bytes) => Prepared::Read(Running::Held(Reader::held(bytes, chain))),
-        Ready::Async(reader) => Prepared::Read(Running::Reader(reader.through(chain))),
-        Ready::Inline(may, Work::Read(reader)) if chain.is_none() => {
-            Prepared::Read(Running::InPlace(may, reader))
-        }
-        Ready::Inline(may, work) => Prepared::Push(may, work, chain),
-        Ready::Reserved(admitted, work) => Prepared::Reserved {
-            admitted,
-            work,
-            chain,
-            length,
+    stage.prepared = Some((
+        match ready {
+            Ready::Held(bytes) => Prepared::Read(Running::Held(Reader::held(bytes, chain))),
+            Ready::Async(reader) => Prepared::Read(Running::Reader(reader.through(chain))),
+            Ready::Inline(may, Work::Read(reader)) if chain.is_none() => {
+                Prepared::Read(Running::InPlace(may, reader))
+            }
+            Ready::Inline(may, work) => Prepared::Push(may, work, chain),
+            Ready::Reserved(admitted, work) => Prepared::Reserved {
+                admitted,
+                work,
+                chain,
+                length,
+            },
         },
-    });
+        announced,
+    ));
     Ok(())
 }
 
@@ -231,7 +239,7 @@ mod tests {
     use super::*;
     use crate::{
         FinalStatus,
-        web::{Reply, ReplyBody, Threads, Workers},
+        web::{Reply, Threads, Workers},
     };
     use futures_lite::future::block_on;
     use std::convert::Infallible;
@@ -249,11 +257,11 @@ mod tests {
         }
     }
 
-    fn stream(reply: &mut Reply) -> (&mut Streamed, &Response) {
-        let ReplyBody::Stream(body) = &mut reply.body else {
+    fn stream(reply: &mut Reply) -> &mut Streamed {
+        let Some(body) = reply.stream_mut() else {
             panic!("it is a stream");
         };
-        (body, &reply.response)
+        body
     }
 
     /// No worker of its own choice, which no limit of the app's would hold.
@@ -262,15 +270,15 @@ mod tests {
         let workers = Workers::new(1, Threads::default());
         let (tx, dropped) = std::sync::mpsc::channel();
         let asks = Asks(workers.clone(), tx);
-        let mut reply = Reply::writer(Response::new(FinalStatus::OK), None, move |_| {
+        let mut reply = Reply::writer(FinalStatus::OK, None, move |_| {
             drop(asks);
             Ok(())
         })
         .with_workers(&workers);
         let mut stage = Stage::default();
-        let (body, response) = stream(&mut reply);
+        let body = stream(&mut reply);
         let whose = Whose::default();
-        let refused = block_on(furnish(&mut Never, &whose, body, response, &mut stage));
+        let refused = block_on(furnish(&mut Never, &whose, body, &mut stage));
         let Err(Unsent::Refused(failed)) = refused else {
             panic!("it was taken");
         };
@@ -287,7 +295,7 @@ mod tests {
         let workers = Workers::new(1, Threads::default());
         let (tx, dropped) = std::sync::mpsc::channel();
         let asks = Asks(workers.clone(), tx);
-        let mut reply = Reply::writer(Response::new(FinalStatus::OK), None, move |_| {
+        let mut reply = Reply::writer(FinalStatus::OK, None, move |_| {
             drop(asks);
             Ok(())
         });
@@ -297,9 +305,9 @@ mod tests {
             ambient: sync::Ambient::default(),
         });
         let mut stage = Stage::default();
-        let (body, response) = stream(&mut reply);
+        let body = stream(&mut reply);
         let whose = Whose::default();
-        let furnished = block_on(furnish(&mut Never, &whose, body, response, &mut stage));
+        let furnished = block_on(furnish(&mut Never, &whose, body, &mut stage));
         assert!(furnished.is_ok());
         assert!(workers.permits.permit().is_none());
         drop(stage);
@@ -323,13 +331,13 @@ mod tests {
             }
         }
         let finished = std::sync::Arc::default();
-        let ok = Response::new(FinalStatus::OK);
+        let ok = FinalStatus::OK;
         let mut reply = Reply::stream(ok, Some(0), &b""[..])
             .filter_body(Same(std::sync::Arc::clone(&finished)));
         let mut stage = Stage::default();
-        let (body, response) = stream(&mut reply);
+        let body = stream(&mut reply);
         let whose = Whose::default();
-        let furnished = block_on(furnish(&mut Never, &whose, body, response, &mut stage));
+        let furnished = block_on(furnish(&mut Never, &whose, body, &mut stage));
         assert!(furnished.is_ok());
         assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(std::sync::Arc::strong_count(&finished), 2);
@@ -341,15 +349,11 @@ mod tests {
 
     #[test]
     fn a_body_is_furnished_once() {
-        let mut reply = Reply::stream(Response::new(FinalStatus::OK), None, &b"a"[..]);
+        let mut reply = Reply::stream(FinalStatus::OK, None, &b"a"[..]);
         let mut stage = Stage::default();
-        let (body, response) = stream(&mut reply);
+        let body = stream(&mut reply);
         let whose = Whose::default();
-        let mut furnish = || {
-            block_on(super::furnish(
-                &mut Never, &whose, body, response, &mut stage,
-            ))
-        };
+        let mut furnish = || block_on(super::furnish(&mut Never, &whose, body, &mut stage));
         assert!(furnish().is_ok());
         assert!(matches!(furnish(), Err(Unsent::Refused(_))));
         assert!(stage.start().is_some(), "the first one stays");
@@ -357,11 +361,11 @@ mod tests {
 
     #[test]
     fn a_body_starts_once() {
-        let mut reply = Reply::stream(Response::new(FinalStatus::OK), None, &b"a"[..]);
+        let mut reply = Reply::stream(FinalStatus::OK, None, &b"a"[..]);
         let mut stage = Stage::default();
-        let (body, response) = stream(&mut reply);
+        let body = stream(&mut reply);
         let whose = Whose::default();
-        let furnished = block_on(furnish(&mut Never, &whose, body, response, &mut stage));
+        let furnished = block_on(furnish(&mut Never, &whose, body, &mut stage));
         assert!(furnished.is_ok());
         assert!(stage.start().is_some());
         assert!(stage.start().is_none());

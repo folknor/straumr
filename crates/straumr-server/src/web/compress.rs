@@ -1,4 +1,4 @@
-use super::{App, Reply, ReplyBody, coding::Preferences, filter::BodyFilter};
+use super::{App, Reply, coding::Preferences, filter::BodyFilter};
 use crate::RequestHead;
 use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
@@ -201,8 +201,8 @@ impl Reply {
     /// alone that have a secret beside something reflected from the request.
     /// [`App::compress`] does this for all replies of an app.
     ///
-    /// A reply stays as it is, whatever the client accepts, if it has a
-    /// `content-encoding` or a `content-range`, is a `text/event-stream`, says
+    /// A reply stays as it is, whatever the client accepts, if it has a content coding
+    /// other than identity or a `content-range`, is a `text/event-stream`, says
     /// `cache-control: no-transform`, or has a digest or `last-modified`.
     /// An `etag` permits compression only when it is a single valid weak tag.
     /// Pending [trailers](Self::trailers) may carry validators or digests,
@@ -227,8 +227,10 @@ impl Reply {
     }
 
     pub(super) fn compress_for(mut self, accepts: Preferences, options: &Compression) -> Self {
-        let r = &self.response;
-        if r.status() != 200 || r.header_value("content-encoding").is_some() {
+        let r = self.response();
+        if r.status() != 200
+            || straumr_http_core::ContentCoding::is_coded(r.header_list("content-encoding"))
+        {
             return self;
         }
         // Content-Type is one media type. Only what is before the first
@@ -245,7 +247,7 @@ impl Reply {
             tags.next().is_none()
                 && EntityTag::parse(trim_ows(value)).is_some_and(|tag| !tag.strong_eq(tag))
         });
-        let allowed = !matches!(self.body, ReplyBody::Upgrade(_))
+        let allowed = !self.takes_over()
             && !self.has_trailers()
             && allows_encoding
             && [
@@ -265,7 +267,7 @@ impl Reply {
         if !allowed {
             return self;
         }
-        self.response = super::coding::vary(self.response);
+        self = self.vary();
         if accepts.accept(ContentCoding::Identity)
             && (self.length().is_some_and(|n| n < options.min_length)
                 || media_type.is_some_and(|kind| !(options.worth_compressing)(&kind)))
@@ -276,9 +278,9 @@ impl Reply {
             Some(Offer::Encode(setup)) => setup,
             Some(Offer::Identity) => return self,
             None => {
-                self.replace(super::coding::copy_vary(
-                    &self.response,
-                    crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE),
+                self.substitute(super::coding::copy_vary(
+                    self.response(),
+                    crate::FinalStatus::NOT_ACCEPTABLE.into(),
                 ));
                 return self;
             }
@@ -287,8 +289,10 @@ impl Reply {
             Ok(lease) => lease,
             Err(_) if accepts.accept(ContentCoding::Identity) => return self,
             Err(reason) => {
-                let mut refusal = Self::from(super::Refusal::from(reason));
-                refusal.response = super::coding::copy_vary(&self.response, refusal.response);
+                let refusal = super::coding::copy_vary(
+                    self.response(),
+                    Self::from(super::Refusal::from(reason)),
+                );
                 self.replace_refused(refusal);
                 return self;
             }
@@ -296,14 +300,11 @@ impl Reply {
         let coding = setup.coding().token();
         // An explicit empty body has a known encoded length too. A bare
         // Response::new must still tell HEAD nothing about the length of GET.
-        let small = match (self.response.outgoing_body(), self.response.body_bytes()) {
-            (crate::OutgoingBody::Full(_), Some(body))
-                if body.len() <= crate::tuning::EAGER_COMPRESSION =>
-            {
-                body
-            }
+        let small = match self.whole_mut() {
+            Some(body) if body.len() <= crate::tuning::EAGER_COMPRESSION => body,
             _ => {
                 return self
+                    .without_header("content-encoding")
                     .header("content-encoding", coding)
                     .filter_body(Encoder::new(setup, lease));
             }
@@ -314,8 +315,10 @@ impl Reply {
                 if packed.len() + header >= small.len() && accepts.accept(ContentCoding::Identity) {
                     return self;
                 }
-                self = self.header("content-encoding", coding);
-                self.response = self.response.body(packed);
+                *small = packed.into();
+                self = self
+                    .without_header("content-encoding")
+                    .header("content-encoding", coding);
             }
             Err(error) => self.spoil(error),
         }
@@ -372,6 +375,29 @@ mod tests {
     }
 
     #[test]
+    fn compression_replaces_all_identity_fields() {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        for size in [12, crate::tuning::EAGER_COMPRESSION + 1] {
+            let response = crate::Response::new(crate::FinalStatus::OK)
+                .header("content-encoding", "IDENTITY, identity")
+                .header("content-encoding", "")
+                .body(vec![1; size]);
+            let reply = Reply::from(response).compress(&head);
+            assert!(
+                reply
+                    .response()
+                    .header_all("content-encoding")
+                    .eq([b"gzip".as_slice()])
+            );
+        }
+    }
+
+    #[test]
     fn an_explicit_empty_body_keeps_its_encoded_length_for_head() {
         let mut conn = ServerConn::new();
         let wire = b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
@@ -381,14 +407,11 @@ mod tests {
         };
         let ok = crate::Response::new(crate::FinalStatus::OK);
         let mut empty = Reply::from(ok.clone().body("")).compress(&head);
-        empty.answers(&crate::Method::HEAD);
-        assert_eq!(
-            empty.response().outgoing_body(),
-            crate::OutgoingBody::Full(20)
-        );
+        empty.for_method(&crate::Method::HEAD);
+        assert_eq!(empty.outgoing_body(), crate::OutgoingBody::Full(20));
         let mut bare = Reply::from(ok).compress(&head);
-        bare.answers(&crate::Method::HEAD);
-        assert_eq!(bare.response().outgoing_body(), crate::OutgoingBody::Empty);
+        bare.for_method(&crate::Method::HEAD);
+        assert_eq!(bare.outgoing_body(), crate::OutgoingBody::Empty);
     }
 
     #[test]
@@ -399,12 +422,12 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        let ok = crate::Response::new(crate::FinalStatus::OK);
+        let ok = crate::FinalStatus::OK;
         let mut reply = Reply::stream(ok, None, Cursor::new(b"abc"))
             .trailers(async { Ok(crate::web::Trailers::new().field("etag", "\"plain\"")) })
             .compress(&head);
         assert!(reply.response().header_value("content-encoding").is_none());
-        let trailers = reply.take_trailers().unwrap();
+        let trailers = reply.take_trailers(true).unwrap();
         let mut bytes = Vec::new();
         reply.write_to(&mut bytes).unwrap();
         assert_eq!(bytes, b"abc");
@@ -423,7 +446,7 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        let response = crate::Response::new(crate::FinalStatus::OK)
+        let response = crate::Head::new(crate::FinalStatus::OK)
             .header("Cache-Control", r#"example="x,no-transform,y""#);
         let denied = Reply::from(
             response

@@ -44,9 +44,9 @@ pub use clock::Clocks;
 use std::time::Duration;
 pub use straumr_base::WithCauses;
 pub use straumr_http_core::{
-    BodyFraming, BodyLimit, Bytes, FinalStatus, InvalidLimit, LimitKind, Limits, Method, OverLimit,
-    OwnedRequestHead, PeerError, RefusalStatus, RequestHead, Response, Setting, UsageError,
-    Version,
+    AnswerHead, BodyFraming, BodyLimit, Bytes, FinalStatus, Handoff, Head, InvalidLimit, LimitKind,
+    Limits, Method, OverLimit, OwnedRequestHead, PeerError, RefusalStatus, RequestHead, Response,
+    Setting, UsageError, Version,
 };
 use straumr_http_core::{
     BodyPlan, HttpDate, MethodSet, PreparedResponse, Progress, ServerConn, ServerEvent,

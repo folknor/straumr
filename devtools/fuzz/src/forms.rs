@@ -622,7 +622,7 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
     let _route = app.route(Method::POST, "/", BodyLimit(u64::MAX), move |mut req| {
         let (watch, out) = (watch.clone(), Arc::clone(&out));
         async move {
-            req.body.watch(watch);
+            req.watch(watch);
             let form = req.multipart(setup.limits())?;
             let seen = read(form, setup, false).await;
             let before = out.lock().expect("nobody panicked").replace(seen);
@@ -714,7 +714,7 @@ fn form(data: &[u8], marks: &mut Marks) {
         Err(error) => {
             assert!(!is_boundary(boundary), "{boundary:?}");
             assert_eq!(End::of(&error), End::Malformed);
-            let left = block_on(request.body.collect(BodyLimit(u64::MAX)));
+            let left = block_on(request.body().collect(BodyLimit(u64::MAX)));
             assert_eq!(left.expect("nobody has read it"), body);
             marks.reached("refused boundary");
             return;

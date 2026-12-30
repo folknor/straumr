@@ -47,13 +47,13 @@ fn a_built_request_declares_the_body_it_has() {
         (Method::POST, "abc", BodyFraming::Length(3), Some(3)),
     ] {
         let request = build(method, body);
-        let head = request.head.view();
+        let head = request.head();
         assert_eq!(head.framing(), framing);
         assert_eq!(head.content_length(), declared);
         assert_eq!((head.path(), head.query()), ("/a", Some("b=c")));
         let values: Vec<_> = head.header_all("x").collect();
         assert_eq!(values, [b"1", b"2"]);
-        let bytes = request.body.blocking().collect(BodyLimit(3)).unwrap();
+        let bytes = request.body().blocking().collect(BodyLimit(3)).unwrap();
         assert_eq!(bytes, body.as_bytes());
     }
 }
@@ -138,7 +138,7 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
 fn the_length_of_a_built_request_is_up_to_the_route() {
     let mut app = App::default();
     app.blocking_route(Method::POST, "/", BodyLimit(3 << 20), |req| {
-        req.body
+        req.body()
             .blocking()
             .collect(BodyLimit(3 << 20))
             .map(|_| ok())
@@ -183,9 +183,11 @@ fn a_synchronous_body_is_written_on_the_thread_that_asks() {
             app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
                 let mut here = Here(tx.clone(), false);
                 let reply = if reads {
-                    Reply::reader(ok(), Some(1), here)
+                    Reply::reader(FinalStatus::OK, Some(1), here)
                 } else {
-                    Reply::writer(ok(), Some(1), move |out| io::copy(&mut here, out).map(drop))
+                    Reply::writer(FinalStatus::OK, Some(1), move |out| {
+                        io::copy(&mut here, out).map(drop)
+                    })
                 };
                 if filtered {
                     reply.filter_body(Same)
@@ -236,9 +238,9 @@ fn sources() -> [Reply; 5] {
     [
         ok().body(bytes()).into(),
         Reply::from(ok().body(bytes())).filter_body(Same),
-        Reply::stream(ok(), Some(3), bytes()),
-        Reply::reader(ok(), Some(3), bytes()),
-        Reply::writer(ok(), None, |out| out.write_all(b"abc")),
+        Reply::stream(FinalStatus::OK, Some(3), bytes()),
+        Reply::reader(FinalStatus::OK, Some(3), bytes()),
+        Reply::writer(FinalStatus::OK, None, |out| out.write_all(b"abc")),
     ]
 }
 #[test]
@@ -289,7 +291,7 @@ fn a_destination_can_stop_an_endless_body() {
     }
     let told = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&told);
-    let hides = Reply::writer(ok(), None, move |out| {
+    let hides = Reply::writer(FinalStatus::OK, None, move |out| {
         while out.write_all(&[0; 999]).is_ok() {}
         assert!(out.flush().is_err());
         count.fetch_add(1, Ordering::Relaxed);
@@ -297,8 +299,8 @@ fn a_destination_can_stop_an_endless_body() {
     });
     for reply in [
         hides,
-        Reply::reader(ok(), None, io::repeat(0)),
-        Reply::stream(ok(), None, futures_lite::io::repeat(0)),
+        Reply::reader(FinalStatus::OK, None, io::repeat(0)),
+        Reply::stream(FinalStatus::OK, None, futures_lite::io::repeat(0)),
     ] {
         let error = reply.write_to(&mut Cap(100_000)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::FileTooLarge);
@@ -354,9 +356,9 @@ fn what_a_source_gives_is_flushed_before_it_goes_on() {
             let mut out = Flushed::default();
             let mut turns = Turns(out.clone(), 0);
             let reply = match kind {
-                0 => Reply::stream(ok(), None, turns),
-                1 => Reply::reader(ok(), None, turns),
-                _ => Reply::writer(ok(), None, move |out| {
+                0 => Reply::stream(FinalStatus::OK, None, turns),
+                1 => Reply::reader(FinalStatus::OK, None, turns),
+                _ => Reply::writer(FinalStatus::OK, None, move |out| {
                     while turns.next(&mut [0]) > 0 {
                         out.write_all(b"x")?;
                         out.flush()?;
@@ -392,7 +394,7 @@ fn no_asynchronous_source_is_asked_again_after_an_error() {
     for kind in [ErrorKind::Interrupted, ErrorKind::WouldBlock] {
         for get in [write, pull] {
             for filtered in [false, true] {
-                let mut reply = Reply::stream(ok(), None, Once(Some(kind)));
+                let mut reply = Reply::stream(FinalStatus::OK, None, Once(Some(kind)));
                 if filtered {
                     reply = reply.filter_body(Same);
                 }
@@ -415,10 +417,10 @@ fn a_body_declared_empty_is_checked_and_its_filters_are_finished() {
         }
     }
     for get in [write, pull] {
-        let empty = || Reply::reader(ok(), Some(0), io::empty());
+        let empty = || Reply::reader(FinalStatus::OK, Some(0), io::empty());
         assert_eq!(get(empty()).unwrap(), b"");
         assert_eq!(get(empty().filter_body(More)).unwrap(), b"end");
-        let extra = Reply::reader(ok(), Some(0), &b"x"[..]);
+        let extra = Reply::reader(FinalStatus::OK, Some(0), &b"x"[..]);
         let error = get(extra).unwrap_err();
         let cause = error.get_ref().and_then(|e| e.downcast_ref());
         assert_eq!(
@@ -435,7 +437,7 @@ fn a_body_declared_empty_is_checked_and_its_filters_are_finished() {
 #[test]
 fn a_blocking_reader_gives_what_there_is() {
     let (go, turn) = mpsc::channel::<()>();
-    let reply = Reply::writer(ok(), None, move |out| {
+    let reply = Reply::writer(FinalStatus::OK, None, move |out| {
         for n in 0..3 {
             write!(out, "{n}")?;
             out.flush()?;
@@ -465,7 +467,9 @@ fn an_upgrade_has_no_body_and_is_not_taken_over() {
 
 #[test]
 fn a_panic_of_a_body_comes_out_where_it_is_written() {
-    let reply = Reply::writer(ok(), None, |_| std::panic::panic_any("test producer panic"));
+    let reply = Reply::writer(FinalStatus::OK, None, |_| {
+        std::panic::panic_any("test producer panic")
+    });
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(reply)));
     let payload = caught.unwrap_err();
     assert_eq!(payload.downcast_ref(), Some(&"test producer panic"));

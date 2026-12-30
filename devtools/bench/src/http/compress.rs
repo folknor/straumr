@@ -19,7 +19,7 @@
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::io::{self, Write};
 use straumr_server::web::{App, Compression, Reply, Request};
-use straumr_server::{BodyLimit, FinalStatus, Method, Response};
+use straumr_server::{BodyLimit, FinalStatus, Method};
 
 /// What a streamed body comes in.
 const PIECE: usize = 4 * 1024;
@@ -107,7 +107,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     app.compress(options);
     let from = source.clone();
     app.blocking_route(Method::GET, "/", BodyLimit(0), move |_| {
-        let head = Response::new(FinalStatus::OK).header("content-type", media_type);
+        let head = straumr_server::Head::new(FinalStatus::OK).header("content-type", media_type);
         match from.as_str() {
             "stream" => {
                 let pieces = body.chunks(PIECE).map(io::Result::Ok);

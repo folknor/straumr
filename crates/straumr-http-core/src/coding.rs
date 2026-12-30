@@ -31,6 +31,14 @@ macro_rules! codings {
 }
 codings!(Zstd=>"zstd",Br=>"br",Gzip=>"gzip"|"x-gzip",Identity=>"identity");
 
+impl ContentCoding {
+    /// Whether a field list contains any transformation, including an unknown one.
+    /// Pass the elements of all Content-Encoding lines in order.
+    pub fn is_coded<'a>(mut elements: impl Iterator<Item = &'a [u8]>) -> bool {
+        elements.any(|element| !element.eq_ignore_ascii_case(Self::Identity.token().as_bytes()))
+    }
+}
+
 #[test]
 fn every_coding_round_trips_at_its_index() {
     for (i, c) in ContentCoding::ALL.into_iter().enumerate() {

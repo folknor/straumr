@@ -10,9 +10,13 @@ fn collection_cap_only_tightens_the_remaining_route_budget() {
         BodyLimit(3),
         |mut req| async move {
             let mut first = [0];
-            req.body.read_exact(&mut first).await.unwrap();
+            req.reader().read_exact(&mut first).await.unwrap();
             let limit = if first[0] == b'a' { 1 } else { u64::MAX };
-            let bytes = req.body.collect(BodyLimit(limit)).await.unwrap_or_default();
+            let bytes = req
+                .body()
+                .collect(BodyLimit(limit))
+                .await
+                .unwrap_or_default();
             Response::new(straumr_server::FinalStatus::OK).body(bytes)
         },
     );
@@ -35,7 +39,7 @@ fn nested(outer: &[(u64, usize)], innermost: u64) -> App {
     let mut app = App::default();
     let post = straumr_server::Method::POST;
     app.route(post, "/", BodyLimit(innermost), |req| async {
-        let rest = req.body.collect(BodyLimit(u64::MAX)).await?;
+        let rest = req.body().collect(BodyLimit(u64::MAX)).await?;
         let ok = straumr_server::FinalStatus::OK;
         Ok::<_, straumr_server::BodyError>(Response::text(ok, &rest.len().to_string()))
     });
@@ -46,7 +50,7 @@ fn nested(outer: &[(u64, usize)], innermost: u64) -> App {
             let inner = Arc::clone(&inner);
             async move {
                 let mut taken = vec![0; takes];
-                futures_lite::AsyncReadExt::read_exact(&mut req.body, &mut taken).await?;
+                futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
                 Ok::<_, std::io::Error>(inner.call(req).await)
             }
         });
@@ -120,7 +124,7 @@ fn a_refused_upload_is_refused_everywhere() {
             let second = Arc::clone(&second);
             async move {
                 let mut taken = vec![0; takes];
-                futures_lite::AsyncReadExt::read_exact(&mut req.body, &mut taken).await?;
+                futures_lite::AsyncReadExt::read_exact(req.reader(), &mut taken).await?;
                 Ok::<_, std::io::Error>(second.call(req).await)
             }
         });
@@ -151,9 +155,9 @@ fn the_length_of_a_body_is_not_what_the_head_says() {
         Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let inner = Arc::new(inner);
-    let stale = Request::new(head("Content-Length: 100\r\n"), vec![0; 9]);
+    let stale = Request::new(head("Content-Length: 100\r\n"), vec![0; 9]).unwrap();
     assert_eq!(block_on(inner.call(stale)).response().status(), 204);
-    let more = Request::new(head("Content-Length: 1\r\n"), vec![0; 10]);
+    let more = Request::new(head("Content-Length: 1\r\n"), vec![0; 10]).unwrap();
     assert_eq!(block_on(inner.call(more)).response().status(), 413);
 
     let mut app = App::default();
@@ -161,8 +165,8 @@ fn the_length_of_a_body_is_not_what_the_head_says() {
     app.route(post, "/", BodyLimit(20), move |req| {
         let inner = Arc::clone(&inner);
         async move {
-            let mut moved = Request::new(head(""), Vec::new());
-            moved.body = req.body;
+            let mut moved = req;
+            moved.replace_head(head("")).unwrap();
             inner.call(moved).await
         }
     });
@@ -192,7 +196,7 @@ fn a_route_gets_no_body_over_its_limit_from_a_layer_either() {
     ] {
         for sync in [false, true] {
             let mut app = App::default();
-            let made = |size| Request::new(head(""), vec![0; size]);
+            let made = |size| Request::new(head(""), vec![0; size]).unwrap();
             if sync {
                 app.sync_layer(move |_, next| next.run(made(first)));
             } else {
@@ -201,7 +205,7 @@ fn a_route_gets_no_body_over_its_limit_from_a_layer_either() {
             app.layer(move |req, next| next.run(second.map_or(req, made)));
             app.layer(move |mut req, next| async move {
                 let mut data = Vec::new();
-                let done = futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut data).await;
+                let done = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut data).await;
                 assert_eq!(done.ok(), read);
                 next.run(req).await
             });
@@ -231,7 +235,7 @@ fn web_contract_route_limit_keeps_the_probe_byte_private() {
         let mut out = [0; 4];
         let mut used = 0;
         loop {
-            match futures_lite::AsyncReadExt::read(&mut req.body, &mut out[used..]).await {
+            match futures_lite::AsyncReadExt::read(req.reader(), &mut out[used..]).await {
                 Ok(0) => panic!("expected an upload error"),
                 Ok(n) => used += n,
                 Err(error) => {

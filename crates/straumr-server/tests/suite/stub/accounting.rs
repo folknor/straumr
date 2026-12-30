@@ -181,10 +181,7 @@ fn stub_finish_reports_a_bad_stream_length_without_a_drop_panic() {
     let stub = Stub::start(vec![Rule::scripted(
         1,
         |_| true,
-        |_| {
-            Reply::new(Response::new(straumr_server::FinalStatus::OK))
-                .stream(Some(5), [b"abc".to_vec()])
-        },
+        |_| Reply::stream(straumr_server::FinalStatus::OK, Some(5), [b"abc".to_vec()]),
     )])
     .unwrap();
     let mut client = connect(stub.addr);

@@ -215,6 +215,10 @@ mod tests {
             }
             assert_eq!(
                 crate::FinalStatus::new(code).is_some(),
+                (200..=599).contains(&code)
+            );
+            assert_eq!(
+                crate::AnswerStatus::new(code).is_some(),
                 code == 101 || (200..=599).contains(&code)
             );
             assert_eq!(

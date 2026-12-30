@@ -89,7 +89,7 @@ fn ok() -> Response {
     Response::new(FinalStatus::OK)
 }
 fn written() -> Reply {
-    Reply::writer(ok(), None, |out| out.write_all(b"ok"))
+    Reply::writer(FinalStatus::OK, None, |out| out.write_all(b"ok"))
 }
 fn nested() -> Request {
     let request = Request::build(Method::GET, "/place").header("host", "a");

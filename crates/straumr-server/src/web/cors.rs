@@ -45,7 +45,7 @@ pub(super) fn preflight(h: &RequestHead<'_>) -> Option<super::Reply> {
 /// `response` open to every origin. A proxied reply may already carry its
 /// own policy, and browsers refuse a final response that names more than one
 /// origin, so that policy is replaced rather than added to.
-pub(super) fn permissive_origin(response: Response) -> Response {
+pub(super) fn permissive_origin(response: crate::AnswerHead) -> crate::AnswerHead {
     response
         .without_header("access-control-allow-origin")
         .without_header("access-control-expose-headers")

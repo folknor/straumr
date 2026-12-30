@@ -38,7 +38,7 @@ fn is_refused(reply: &Reply) -> bool {
 }
 /// With the same bytes as the answer.
 fn echo(req: Request) -> Result<Response, BodyError> {
-    let body = req.body.blocking().collect(LIMIT)?;
+    let body = req.body().blocking().collect(LIMIT)?;
     Ok(Response::new(FinalStatus::OK).body(body))
 }
 
@@ -66,12 +66,15 @@ fn only_content_in_a_coding_is_refused() {
             let reply = ask(b"abc");
             assert_eq!(is_refused(&reply), coded, "{method} {codings:?}");
             assert_eq!(status(&reply), if coded { 415 } else { 200 });
-            // There is nothing that could be in one.
-            assert_eq!(status(&ask(b"")), 200, "{method} {codings:?}");
+            assert_eq!(
+                status(&ask(b"")),
+                if coded { 415 } else { 200 },
+                "{method} {codings:?}"
+            );
         }
         let reply = app.call_blocking(request(Method::POST, "/any", codings, b"abc"));
         assert_eq!(status(&reply), 200, "{codings:?}");
-        assert_eq!(reply.response().body_bytes(), Some(&b"abc"[..]));
+        assert_eq!(reply.body_bytes(), Some(&b"abc"[..]));
     }
 }
 
@@ -83,7 +86,7 @@ fn the_coding_is_the_last_thing_to_be_judged() {
         let ran = Arc::clone(&ran);
         move |req: Request, next: SyncNext| -> Reply {
             ran.lock().unwrap().push(name);
-            if req.head.view().header("x-stop").is_some() {
+            if req.head().header("x-stop").is_some() {
                 return FinalStatus::UNAUTHORIZED.into();
             }
             next.run(req)
@@ -99,7 +102,7 @@ fn the_coding_is_the_last_thing_to_be_judged() {
     let seen = pass("app");
     app.sync_layer(move |req, next| {
         // A check of the app is not what this is about.
-        if req.head.view().header("x-stop").is_some() {
+        if req.head().header("x-stop").is_some() {
             return next.run(req);
         }
         seen(req, next)
@@ -127,7 +130,7 @@ fn the_coding_is_the_last_thing_to_be_judged() {
             415,
             &["app", "route"],
         ),
-        ("POST /other", "", 200, &["app", "other"]),
+        ("POST /other", "", 415, &["app", "other"]),
     ] {
         let expect = if fields.contains("Expect") {
             ""
@@ -149,13 +152,47 @@ fn the_coding_is_the_last_thing_to_be_judged() {
 
 /// For the handler. What it gets is judged as it is then, and held to the same limit.
 #[test]
+fn content_moves_with_its_declaration_and_replacement_is_atomic() {
+    let mut req = Request::build(Method::POST, "/")
+        .header("host", "a")
+        .header("content-type", "text/plain")
+        .header("content-encoding", "gzip, zstd")
+        .body("abc")
+        .unwrap();
+    let head = request(Method::POST, "/next", &["identity"], b"different")
+        .head()
+        .to_owned();
+    req.replace_head(head).unwrap();
+    assert!(
+        req.replace_content(b"changed".to_vec(), Some("bad\r\nfield"))
+            .is_err()
+    );
+    assert_eq!(req.head().content_length(), Some(3));
+    assert_eq!(
+        req.head().header("content-encoding"),
+        Some(b"gzip, zstd".as_slice())
+    );
+    let body = req.take_body();
+    assert!(body.codings().eq([b"gzip".as_slice(), b"zstd"]));
+    assert_eq!(body.length(), Some(3));
+    assert_eq!(body.media_type().unwrap(), Some("text/plain"));
+    assert_eq!(body.blocking().collect(LIMIT).unwrap(), b"abc");
+    req.replace_content(b"plain".to_vec(), None).unwrap();
+    assert_eq!(req.head().content_length(), Some(5));
+    assert!(req.head().header("content-encoding").is_none());
+    assert_eq!(req.content().length(), Some(5));
+    assert_eq!(req.content().media_type().unwrap(), Some("text/plain"));
+    assert!(!req.content().is_coded());
+}
+
+#[test]
 fn a_layer_can_decode() {
     for (left, size, code) in [
         (None, 8, 200),
         (None, 9, 413),
         (Some("gzip"), 8, 415),
-        // Nothing was decoded into nothing.
-        (Some("gzip"), 0, 200),
+        // Even an empty representation is declared coded.
+        (Some("gzip"), 0, 415),
     ] {
         let mut app = App::default();
         app.blocking_route(Method::POST, "/", LIMIT, move |_| {
@@ -166,14 +203,7 @@ fn a_layer_can_decode() {
             FinalStatus::OK
         })
         .sync_layer(move |mut req, next| {
-            let length = size.to_string();
-            let changes = [
-                ("content-encoding", left.map(str::as_bytes)),
-                ("transfer-encoding", None),
-                ("content-length", Some(length.as_bytes())),
-            ];
-            req.head.set_headers(&changes).unwrap();
-            req.body = vec![b'x'; size].into();
+            req.replace_content(vec![b'x'; size], left).unwrap();
             next.run(req)
         });
         let reply = app.call_blocking(request(Method::POST, "/", &["gzip, zstd"], b"abc"));
@@ -183,18 +213,13 @@ fn a_layer_can_decode() {
     // A request without a host is one of HTTP/1.0, and stays that.
     let mut app = App::default();
     app.blocking_route(Method::POST, "/", LIMIT, |req| {
-        let head = req.head.view();
+        let head = req.head();
         assert_eq!((head.version(), head.host()), (Version::Http10, None));
         assert_eq!(head.content_length(), Some(5));
         echo(req)
     })
     .sync_layer(|mut req, next| {
-        let changes = [
-            ("content-encoding", None),
-            ("content-length", Some(&b"5"[..])),
-        ];
-        req.head.set_headers(&changes).unwrap();
-        req.body = b"plain".to_vec().into();
+        req.replace_content(b"plain".to_vec(), None).unwrap();
         next.run(req)
     });
     let wire = b"POST / HTTP/1.0\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc";
@@ -207,7 +232,7 @@ fn a_layer_can_decode() {
     app.route(Method::POST, "/", LIMIT, |_| async { FinalStatus::OK })
         .layer(|mut req, next| async move {
             let mut read = Vec::new();
-            futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut read)
+            futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut read)
                 .await
                 .unwrap();
             assert_eq!(read, b"abc");
@@ -227,7 +252,7 @@ fn a_body_over_the_limit_stays_a_413() {
             unreachable!("the first body was over the limit")
         })
         .sync_layer(|mut req, next| {
-            req.body = b"abc".to_vec().into();
+            req.replace_content(b"abc".to_vec(), None).unwrap();
             next.run(req)
         });
         let reply = app.call_blocking(request(Method::POST, "/", coding, &[0; 9]));
@@ -259,7 +284,7 @@ fn an_app_that_is_called_has_its_own_say() {
             assert_eq!(is_refused(&reply), !taken, "{open} {path}");
             if taken {
                 assert_eq!(status(&reply), 200);
-                assert_eq!(reply.response().body_bytes(), Some(&b"abc"[..]));
+                assert_eq!(reply.body_bytes(), Some(&b"abc"[..]));
             }
         }
     }
@@ -335,13 +360,10 @@ fn no_reader_takes_a_coding_for_the_content() {
                 let refused = read(&mut req).unwrap_err();
                 assert!(matches!(refused, BodyError::UnsupportedCoding), "{at}");
                 // It is all there still, for whoever knows what it is.
-                assert_eq!(req.body.blocking().collect(LIMIT).unwrap(), body);
+                assert_eq!(req.body().blocking().collect(LIMIT).unwrap(), body);
                 FinalStatus::NO_CONTENT
             });
-            // An empty one gets there without it.
-            if !body.is_empty() {
-                route.any_content_coding();
-            }
+            route.any_content_coding();
             let reply = app.call_blocking(request(Method::POST, "/", &["gzip"], body));
             assert_eq!(status(&reply), 204, "{at}");
         }

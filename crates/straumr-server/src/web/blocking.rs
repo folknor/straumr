@@ -34,7 +34,7 @@
 //!
 //! fn store(req: Request) -> io::Result<Response> {
 //!     let mut file = std::fs::File::create("upload")?;
-//!     io::copy(&mut req.body.blocking(), &mut file)?;
+//!     io::copy(&mut req.body().blocking(), &mut file)?;
 //!     Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //! }
 //!

@@ -67,8 +67,11 @@ fn streamed_and_cut_off_responses() {
                     && call.body == b"data"
             },
             move |_| {
-                let reply = Reply::new(Response::new(straumr_server::FinalStatus::OK))
-                    .stream(length, [b"abc".to_vec(), b"def".to_vec()]);
+                let reply = Reply::stream(
+                    straumr_server::FinalStatus::OK,
+                    length,
+                    [b"abc".to_vec(), b"def".to_vec()],
+                );
                 match cut {
                     Some(n) => reply.cut_off(n),
                     None => reply,
@@ -101,11 +104,14 @@ fn reset_instead_of_a_fin() {
             |_| true,
             move |_| match cut {
                 None => Reply::disconnect().reset(),
-                Some(n) => Reply::new(Response::new(straumr_server::FinalStatus::OK))
-                    .stream(Some(6), [b"abcdef".to_vec()])
-                    .cut_off(n)
-                    .reset()
-                    .into(),
+                Some(n) => Reply::stream(
+                    straumr_server::FinalStatus::OK,
+                    Some(6),
+                    [b"abcdef".to_vec()],
+                )
+                .cut_off(n)
+                .reset()
+                .into(),
             },
         )])
         .unwrap();
@@ -154,8 +160,7 @@ fn delays_head_and_each_chunk() {
         1,
         |_| true,
         move |_| {
-            Reply::new(Response::new(straumr_server::FinalStatus::OK))
-                .complete_stream([vec![b'a'], vec![b'b']])
+            Reply::complete_stream(straumr_server::FinalStatus::OK, [vec![b'a'], vec![b'b']])
                 .head_delay(head)
                 .chunk_delay(chunk)
         },
@@ -224,11 +229,11 @@ fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
             2,
             |call| call.body == b"ok",
             |call| {
-                let mut response = Response::new(straumr_server::FinalStatus::OK);
+                let mut response = straumr_server::Head::new(straumr_server::FinalStatus::OK);
                 if call.head.view().path() == "/bad" {
                     response = response.header("content-length", "7");
                 }
-                Reply::new(response).stream(None, [b"payload".to_vec()])
+                Reply::stream(response, None, [b"payload".to_vec()])
             },
         )],
         Config {

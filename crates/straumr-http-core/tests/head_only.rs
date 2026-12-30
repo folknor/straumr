@@ -57,12 +57,12 @@ fn after(
     )
 }
 
-fn response(status: u16, body: &[u8], kind: u8) -> Response {
-    let r = Response::new(straumr_http_core::FinalStatus::new(status).unwrap())
+fn response(status: u16, body: &[u8], kind: u8) -> Response<straumr_http_core::Wire> {
+    let r = straumr_http_core::Head::new(straumr_http_core::FinalStatus::new(status).unwrap())
         .header("x-kind", "test");
     match kind {
-        0 => r.body(body.to_vec()),
-        1 => r.body(body.to_vec()).close(),
+        0 => r.body(body.to_vec()).into_wire(),
+        1 => r.body(body.to_vec()).close().into_wire(),
         2 => r.chunked(),
         _ => r.content_length(body.len() as u64),
     }
@@ -180,8 +180,8 @@ fn test_head_only_plans() {
 
     // HEAD with a streamed body: framing announced, nothing to produce.
     for r in [
-        Response::new(straumr_http_core::FinalStatus::OK).chunked(),
-        Response::new(straumr_http_core::FinalStatus::OK).content_length(7),
+        straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(),
+        straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).content_length(7),
     ] {
         let mut conn = ready(REQUESTS[1]);
         assert_eq!(
@@ -212,7 +212,9 @@ fn test_head_only_plans() {
     }
     assert!(matches!(
         ready(REQUESTS[0])
-            .prepare_response(&Response::new(straumr_http_core::FinalStatus::OK).chunked())
+            .prepare_response(
+                &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked()
+            )
             .map(|prepared| prepared.commit(None, &mut Vec::new())),
         Ok(BodyPlan::Stream(_))
     ));
@@ -262,10 +264,19 @@ fn test_abandoned_preparation_changes_nothing() {
     const UPGRADE: &[u8] =
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n";
     for (request, given_up) in [
-        (REQUESTS[0], Response::new(FinalStatus::OK).chunked()),
-        (REQUESTS[0], Response::new(FinalStatus::OK).close()),
-        (REQUESTS[3], Response::new(FinalStatus::OK).chunked()),
-        (UPGRADE, Response::switching_protocols("x")),
+        (
+            REQUESTS[0],
+            straumr_http_core::Head::new(FinalStatus::OK).chunked(),
+        ),
+        (
+            REQUESTS[0],
+            Response::new(FinalStatus::OK).close().into_wire(),
+        ),
+        (
+            REQUESTS[3],
+            straumr_http_core::Head::new(FinalStatus::OK).chunked(),
+        ),
+        (UPGRADE, Response::switching_protocols("x").into_wire()),
     ] {
         let mut conn = ready(request);
         drop(conn.prepare_response(&given_up).unwrap());

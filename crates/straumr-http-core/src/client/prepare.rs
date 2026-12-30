@@ -1,13 +1,23 @@
 //! Validate request framing, pipeline admission and upgrade selections.
 use super::*;
 /// The validated protocols offered by the outstanding request.
-#[derive(Debug, Default)]
-pub(super) struct UpgradeOffer(Vec<Box<[u8]>>);
+#[derive(Default)]
+pub(super) struct UpgradeOffer(Vec<crate::grammar::Offered>);
+impl std::fmt::Debug for UpgradeOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("UpgradeOffer").field(&self.0.len()).finish()
+    }
+}
 
 impl UpgradeOffer {
     pub(super) fn from_request(request: &Request) -> Self {
-        // Only Request::upgrade can add these fields, and it validates each token.
-        Self(request.header_list("upgrade").map(Box::from).collect())
+        Self(
+            request
+                .offers
+                .iter()
+                .map(|(_, offer)| offer.clone())
+                .collect(),
+        )
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -38,7 +48,7 @@ impl UpgradeOffer {
             let offered = self
                 .0
                 .iter()
-                .filter_map(|o| Protocol::parse(o).ok())
+                .map(crate::grammar::Offered::token)
                 .any(|offer| chosen.answers(offer, Selection::Receive));
             if !offered {
                 return Err(crate::UpgradeRefusal::NotOffered);
@@ -59,6 +69,10 @@ impl crate::Submission<'_> {
         request.validate()?;
         let mut facts = request.facts;
         let mut size = request.fields().len();
+        for product in request.upgrade_protocols() {
+            size = field_layout(size, "connection".len(), "upgrade".len(), usize::MAX)?.1;
+            size = field_layout(size, "upgrade".len(), product.len(), usize::MAX)?.1;
+        }
         for (group, section, offset) in [
             (self.fields, request.section(), request.field_count()),
             (
@@ -180,7 +194,13 @@ impl ClientConn {
             request.method().as_str().as_bytes(),
             request.target().as_bytes(),
         );
-        out.put(request.fields());
+        let mut start = 0;
+        for (at, offer) in &request.offers {
+            out.put(&request.fields()[start..*at]);
+            crate::wire::write_upgrade(out, offer.text().as_bytes());
+            start = *at;
+        }
+        out.put(&request.fields()[start..]);
         for f in fields {
             write_field(out, f.name, f.value);
         }

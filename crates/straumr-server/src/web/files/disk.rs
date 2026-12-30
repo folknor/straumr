@@ -287,7 +287,7 @@ impl Directory {
     ) -> Reply {
         match self.find(h, raw, mime, now) {
             Ok(Some(reply)) => reply,
-            Ok(None) => Response::new(crate::FinalStatus::NOT_FOUND).into(),
+            Ok(None) => crate::FinalStatus::NOT_FOUND.into(),
             Err(error) => error.into(),
         }
     }

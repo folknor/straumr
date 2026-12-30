@@ -17,7 +17,7 @@ use crate::{
     },
     exchange::{
         Exchange, Head, HeadFailure, Input, ReadFailure, ReadOrigin, UploadNeed, UploadPump,
-        UploadState, UploadStep, Waiting, instead, prepare,
+        UploadState, UploadStep, Waiting, prepare,
     },
     failure::{Failed, departed},
     goodbye::Goodbye,
@@ -1130,22 +1130,22 @@ pub(super) enum Unsent {
 }
 impl Unsent {
     /// What the client gets in the place of the reply, if there is one.
-    pub(super) fn stand_in(self, app: &App, whose: &Whose) -> Result<crate::Response, Failed> {
+    pub(super) fn stand_in(self, app: &App, whose: &Whose) -> Result<Reply, Failed> {
         let response = match self {
             Self::Gone(failed) => return Err(failed),
             Self::Refused(failed) => {
                 whose.failure(Phase::Response, whose.break_off(failed));
-                crate::invalid_response()
+                Reply::from(crate::invalid_response())
             }
             Self::Busy(none) => {
                 let reply = Reply::from(none);
                 reply.report_refusal(whose);
-                reply.response
+                reply
             }
         };
         // What the discarded reply had of these headers does not count: an
         // invalid one has lost every header that came after its error.
-        Ok(app.decorate(response.into()).response)
+        Ok(app.decorate(response))
     }
 }
 
@@ -1177,14 +1177,13 @@ async fn commit<W: Wire>(
     reply: &mut Reply,
     stage: &mut Stage<W::Inline>,
     out: &mut Vec<u8>,
-) -> Result<BodyPlan, Unsent> {
-    let mut prepared = prepare(c, &reply.response).map_err(Unsent::Refused)?;
-    // A response without content never runs its producer and needs no worker.
-    if prepared.streams() {
-        let ReplyBody::Stream(body) = &mut reply.body else {
-            return Err(Unsent::Refused(disagree(crate::DriverFault::MissingSource)));
-        };
-        furnish(w, site.whose, body, &reply.response, stage).await?;
+) -> Result<(BodyPlan, Option<reply::Pending>), Unsent> {
+    let (source, stream) = reply.http1();
+    let mut prepared = prepare(c, source).map_err(Unsent::Refused)?;
+    if prepared.streams()
+        && let Some(body) = stream
+    {
+        furnish(w, site.whose, body, stage).await?;
     }
     out.clear();
     let date = site.cfg.transport.clocks.date();
@@ -1193,7 +1192,9 @@ async fn commit<W: Wire>(
     if w.woken() || lost(w) {
         prepared.close();
     }
-    Ok(prepared.commit(date.as_ref(), out))
+    let allowed = prepared.accepts_trailers();
+    let plan = prepared.commit(date.as_ref(), out);
+    Ok((plan, reply.take_trailers(allowed)))
 }
 /// The engine and the reply have each their own idea of what is sent, by a fault of this
 /// server's own.
@@ -1368,29 +1369,12 @@ async fn answer<W: Wire>(
     // CONNECT success depends on the request method. The wire must also
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
-    let tunnel = c.would_hand_off(reply.response.status());
-    use crate::HandoffRefused;
-    let refusal = match std::mem::replace(&mut reply.body, ReplyBody::Buffered) {
-        ReplyBody::Upgrade(upgrade) if tunnel && !unread => match w.takes(*upgrade) {
-            Ok(handoff) => {
-                outgoing.handoff = Some(handoff);
-                None
-            }
-            Err(upgrade) => {
-                reply.body = ReplyBody::Upgrade(Box::new(upgrade));
-                Some(HandoffRefused::WrongDriver)
-            }
-        },
-        body => {
-            let reason = match (&body, tunnel) {
-                (ReplyBody::Upgrade(_), false) => Some(HandoffRefused::Unexpected),
-                (ReplyBody::Upgrade(_), true) => Some(HandoffRefused::UnreadBody),
-                (_, true) => Some(HandoffRefused::Missing),
-                (_, false) => None,
-            };
-            reply.body = body;
-            reason
+    let refusal = match reply.transfer(c, unread, |upgrade| w.takes(upgrade)) {
+        Ok(handoff) => {
+            outgoing.handoff = handoff;
+            None
         }
+        Err(reason) => Some(reason),
     };
     let clocks = &cfg.transport.clocks;
     stock(&mut bufs.wire, &SPARE_WIRE);
@@ -1400,24 +1384,25 @@ async fn answer<W: Wire>(
     } else {
         commit(w, c, site, reply, &mut outgoing.stage, out).await
     };
-    let plan = match sent {
+    let (plan, trailers) = match sent {
         Ok(plan) => plan,
         Err(unsent) => {
-            let response = unsent.stand_in(app, whose)?;
-            let date = clocks.date();
-            let last = w.woken() || lost(w);
-            let response = if last { response.close() } else { response };
-            let (plan, response) = instead(c, response, date.as_ref(), out)?;
+            let mut replacement = unsent.stand_in(app, whose)?;
+            if w.woken() || lost(w) {
+                replacement.close();
+            }
+            let (source, _) = replacement.http1();
+            out.clear();
+            let plan = prepare(c, source)
+                .map_err(|failed| Failed::internal(failed.into_error()))?
+                .commit(clocks.date().as_ref(), out);
             *outgoing = Outgoing::default();
-            *reply = Reply::from(response);
-            plan
+            *reply = replacement;
+            (plan, None)
         }
     };
-    // Nothing but a chunked body has room for them here.
-    let chunked = reply.response.outgoing_body() == crate::OutgoingBody::Chunked;
-    let trailers = reply.take_trailers().filter(|_| chunked);
     let rest = match plan {
-        BodyPlan::Raw(n) => with_head(out, crate::exchange::raw_body(&reply.response, n)?),
+        BodyPlan::Raw(n) => with_head(out, crate::exchange::raw_body(reply.body_bytes(), n)?),
         _ => &[],
     };
     send(w, cfg, out).await?;
@@ -1430,14 +1415,16 @@ async fn answer<W: Wire>(
         }
         BodyPlan::Stream(token) => {
             let started = outgoing.stage.start();
-            match started.ok_or_else(|| disagree(crate::DriverFault::MissingBody))? {
+            let (started, announced) =
+                started.ok_or_else(|| disagree(crate::DriverFault::NotPrepared))?;
+            match started {
                 Started::Push(_, work, chain) => {
                     let mut sink = Sink {
                         w: &mut *w,
                         c: &mut *c,
                         token,
                         cfg,
-                        owed: Owed::of(&reply.response),
+                        owed: Owed::new(announced),
                         buf: Vec::new(),
                         out: Vec::new(),
                         outcome: Outcome::Open,
@@ -1450,7 +1437,7 @@ async fn answer<W: Wire>(
                     stock(buf, &SPARE_BLOCK);
                     buf.resize(BLOCK, 0);
                     // Those of a chunked body have none to wait for with the last block.
-                    let mut blocks = Blocks::new(source, &reply.response, false);
+                    let mut blocks = Blocks::new(source, announced, false);
                     loop {
                         let (n, last) = match blocks.next(w, buf).await? {
                             Block::More(n) => (n.get(), false),
@@ -1782,7 +1769,6 @@ fn request<W: Wire>(
 ) -> impl Future<Output = Result<Done<W>, Failed>> {
     let Site { app, cfg, .. } = site;
     let framing = head.view().framing();
-    let method = head.view().method();
     let connection = request::Connection { info, threads, cfg };
     let (state, whose) = connection.start(framing, request::Mode::Sequential, site.whose);
     let req = connection.prepare(head, &whose, None, W::BLOCKING);
@@ -1812,7 +1798,6 @@ fn request<W: Wire>(
             reply
         };
         tell(&whose, &mut reply);
-        reply.answers(&method);
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(&mut w);
         let unread = Exchange::before_reply(

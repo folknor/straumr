@@ -1308,17 +1308,19 @@ impl<'a> Conn<'a> {
         stream.mail.let_go();
         let _started = stream.mail.begin_reply();
         let response = self.cfg.exchange.head_errors.refusal(error);
-        let response = self.app.decorate(response.into()).response;
         self.refusal_head(stream, response);
     }
 
-    fn refusal_head(&self, stream: &mut Stream<'_>, mut response: crate::Response) {
+    fn refusal_head(&self, stream: &mut Stream<'_>, response: crate::Response) {
         let date = self.cfg.transport.clocks.date();
-        let head = ResponseHead::new(stream.reply_to, &response, date.as_ref());
+        let reply = self.app.decorate(response.into());
+        let head = reply.http2(stream.reply_to, date.as_ref());
         match head {
             Ok(head) => {
-                if head.has_body() {
-                    stream.block = response.take_body().unwrap_or_default().into();
+                if head.has_body()
+                    && let super::reply::ReplyBody::Whole(bytes, _) = reply.into_body()
+                {
+                    stream.block = bytes.into();
                 }
                 stream.head = Some(head);
                 stream.end = Some(End::Whole(None));

@@ -18,7 +18,7 @@ use super::{
     quiet::Joining,
     stage::Running,
 };
-use crate::{OutgoingBody, Response, UsageError, failure::Failed};
+use crate::{UsageError, failure::Failed};
 use futures_lite::AsyncRead;
 use std::{future::poll_fn, io, num::NonZeroUsize, pin::Pin, task::Poll};
 use straumr_http_core::BodyLength;
@@ -31,14 +31,6 @@ impl Owed {
 
     pub fn new(length: Option<u64>) -> Self {
         Self(length.map(BodyLength::new))
-    }
-    /// What the head promises. A filter may have announced more than that: see
-    /// [`Reply::filter_body`](super::Reply::filter_body).
-    pub fn of(response: &Response) -> Self {
-        Self::new(match response.outgoing_body() {
-            OutgoingBody::Length(n) => Some(n),
-            OutgoingBody::Full(_) | OutgoingBody::Empty | OutgoingBody::Chunked => None,
-        })
     }
     pub fn is_known(self) -> bool {
         self.0.is_some()
@@ -124,8 +116,8 @@ impl<'a, I> Blocks<'a, I> {
     /// A body with a length of zero in its head was read to its end before that went out,
     /// and is not read again. Say whether the last block has to wait for more than the end of
     /// the source, for its trailers that is.
-    pub fn new(source: &'a mut Running<I>, response: &Response, follows: bool) -> Self {
-        let owed = Owed::of(response);
+    pub fn new(source: &'a mut Running<I>, length: Option<u64>, follows: bool) -> Self {
+        let owed = Owed::new(length);
         Self {
             source,
             owed,
@@ -377,13 +369,8 @@ mod tests {
             // That was seen to before the head went out.
             (Some(0), vec![], vec![Block::End(0)], None, vec![]),
         ] {
-            let response = Response::new(crate::FinalStatus::OK);
-            let response = match length {
-                Some(n) => response.content_length(n),
-                None => response.chunked(),
-            };
             let mut source = Running::Reader(Reader::plain(Steps(steps.into())));
-            let mut body = Blocks::new(&mut source, &response, false);
+            let mut body = Blocks::new(&mut source, length, false);
             let mut runs = Reads::default();
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             for block in blocks {
@@ -434,13 +421,8 @@ mod tests {
                 self.0.clone()
             }
         }
-        let response = Response::new(crate::FinalStatus::OK);
-        let response = match length {
-            Some(n) => response.content_length(n as u64),
-            None => response.chunked(),
-        };
         let mut source = Running::Reader(Reader::plain(source));
-        let mut body = Blocks::new(&mut source, &response, follows);
+        let mut body = Blocks::new(&mut source, length.map(|n| n as u64), follows);
         let (mut runs, mut buf) = (Plain(clock), vec![0; BLOCK]);
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut all = Vec::new();
@@ -654,8 +636,8 @@ mod tests {
         for second in [Poll::Ready(Ok(1)), Poll::Pending] {
             let mut runs = Limited(hand::now() + SILENCE);
             let mut source = Running::Reader(Reader::plain(Late(Some(second), false)));
-            let response = Response::new(crate::FinalStatus::OK).chunked();
-            let mut body = Blocks::new(&mut source, &response, false);
+            let length = None;
+            let mut body = Blocks::new(&mut source, length, false);
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             assert_eq!(
                 next().map_err(Failed::into_error).unwrap(),

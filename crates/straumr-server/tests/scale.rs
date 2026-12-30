@@ -112,7 +112,7 @@ async fn scale_stream() {
             let mut buf = vec![0; 32768];
             let mut total = 0;
             loop {
-                let n = req.body.read(&mut buf).await.unwrap();
+                let n = req.reader().read(&mut buf).await.unwrap();
                 if n == 0 {
                     break;
                 }
@@ -121,7 +121,7 @@ async fn scale_stream() {
             }
             assert_eq!(total, N);
             Reply::reader(
-                Response::new(straumr_server::FinalStatus::OK),
+                straumr_server::FinalStatus::OK,
                 Some(N),
                 std::io::Read::take(std::io::repeat(17), N),
             )

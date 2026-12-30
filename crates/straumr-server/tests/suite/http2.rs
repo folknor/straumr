@@ -479,7 +479,7 @@ fn echo(body: Body) -> impl futures_lite::Stream<Item = io::Result<Vec<u8>>> + S
 fn app() -> App {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-        let head = req.head.view();
+        let head = req.head();
         let host = head.header("host").unwrap().to_vec();
         ok().body(host)
     });
@@ -487,7 +487,7 @@ fn app() -> App {
         Method::POST,
         "/collect",
         BodyLimit(1 << 24),
-        |req| match req.body.blocking().collect(BodyLimit(1 << 24)) {
+        |req| match req.body().blocking().collect(BodyLimit(1 << 24)) {
             Ok(body) => Reply::from(ok().body(body.len().to_string().into_bytes())),
             Err(error) => error.into(),
         },
@@ -497,7 +497,7 @@ fn app() -> App {
         "/echo",
         BodyLimit(1 << 24),
         |req| async move {
-            Reply::chunks(ok().chunked(), None, echo(req.body))
+            Reply::chunks(FinalStatus::OK, None, echo(req.body()))
                 .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
         },
     );
@@ -805,7 +805,7 @@ fn a_body_that_is_too_large_is_refused() {
     everywhere(|at| {
         let mut app = app();
         app.route(Method::POST, "/small", BodyLimit(1000), |req| async move {
-            match req.body.collect(BodyLimit(1000)).await {
+            match req.body().collect(BodyLimit(1000)).await {
                 Ok(_) => Reply::from(ok()),
                 Err(error) => error.into(),
             }
@@ -906,7 +906,7 @@ fn a_panic_ends_one_request_and_a_broken_reply_too() {
             ok()
         });
         app.route(Method::GET, "/short", BodyLimit(0), |_| async {
-            Reply::stream(ok(), Some(9), &b"part"[..])
+            Reply::stream(FinalStatus::OK, Some(9), &b"part"[..])
         });
         app.route(Method::GET, "/switch", BodyLimit(0), |_| async {
             Reply::upgrade(Response::switching_protocols("websocket"), ())
@@ -1032,7 +1032,7 @@ fn a_quiet_event_stream_has_heartbeats_and_a_silent_source_ends() {
             ))
         });
         app.route(Method::GET, "/silent", BodyLimit(0), |_| async {
-            Reply::stream(ok(), None, Never)
+            Reply::stream(FinalStatus::OK, None, Never)
         });
         let server = start_with(at, app, |setup| {
             setup.config.silence = MOMENT * 2;
@@ -1090,7 +1090,7 @@ fn trailers_reach_a_client_of_http1() {
     everywhere(|at| {
         let mut app = app();
         app.route(Method::GET, "/counted", BodyLimit(0), |_| async {
-            Reply::stream(ok(), None, &b"abc"[..])
+            Reply::stream(FinalStatus::OK, None, &b"abc"[..])
                 .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) })
         });
         let server = start(at, app);
@@ -1222,7 +1222,7 @@ fn a_writer_panic_before_the_head_ends_only_its_stream() {
     everywhere(|at| {
         let mut app = app();
         app.route(Method::GET, "/writer", BodyLimit(0), |_| async {
-            Reply::writer(ok(), Some(0), |_| panic!("empty writer"))
+            Reply::writer(FinalStatus::OK, Some(0), |_| panic!("empty writer"))
         });
         let server = start(at, app);
         let mut client = server.client();
@@ -1270,8 +1270,8 @@ fn a_watcher_sees_an_upload_that_goes_on_beside_its_reply() {
         let mut app = app();
         app.rewrite_path(|path| path.trim_end_matches('/').into());
         app.layer(move |mut req, next| {
-            assert_ne!(req.head.view().path(), "/echo/");
-            req.body.watch(Count(Vec::new(), false, tx.clone()));
+            assert_ne!(req.head().path(), "/echo/");
+            req.watch(Count(Vec::new(), false, tx.clone()));
             next.run(req)
         });
         let server = start(at, app);

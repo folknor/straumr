@@ -522,17 +522,18 @@ fn the_payload_of_a_shared_error_does_not_speak_for_another() {
 #[cfg(feature = "web")]
 #[test]
 fn reply_faults_keep_their_reason_in_listener_diagnostics() {
-    use crate::web::{InvalidReply, Reply};
-    let reply = Reply::from(crate::FinalStatus::SWITCHING_PROTOCOLS);
+    use crate::web::{MetadataOnly, Reply};
+    let mut reply = Reply::promised(crate::FinalStatus::OK, 5);
+    reply.for_method(&crate::Method::GET);
     let error = reply.error().unwrap();
     let reason = error
         .get_ref()
         .unwrap()
-        .downcast_ref::<InvalidReply>()
+        .downcast_ref::<MetadataOnly>()
         .unwrap();
-    assert_eq!(*reason, InvalidReply::MissingProducer);
+    assert_eq!(*reason, MetadataOnly);
     let ended = Failed::application(io::Error::other(*reason)).ended(Phase::Response);
-    assert!(format!("{ended:?}").contains("MissingProducer"));
+    assert!(format!("{ended:?}").contains("MetadataOnly"));
     #[cfg(feature = "compression")]
     {
         use crate::web::{EncoderOperation, ZstdStalled};

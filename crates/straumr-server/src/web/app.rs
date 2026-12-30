@@ -1,5 +1,5 @@
 use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
-use crate::{BodyLimit, OwnedRequestHead, Response, UsageError, router::is_path};
+use crate::{BodyLimit, Response, UsageError, router::is_path};
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
 #[test]
@@ -11,7 +11,7 @@ fn nested_cors_respects_existing_variation() {
             .header("vary", "Accept-Encoding")
             .header("Vary", existing);
         let reply = app.decorate(app.decorate(response.into()));
-        let fields: Vec<_> = reply.response.header_list("vary").collect();
+        let fields: Vec<_> = reply.response().header_list("vary").collect();
         let mut expected = vec![b"Accept-Encoding".as_slice()];
         expected.extend(existing.split(", ").map(str::as_bytes));
         assert_eq!(fields, expected);
@@ -134,7 +134,7 @@ impl App {
     ///
     /// let mut app = App::default();
     /// app.layer(|req, next| async move {
-    ///     let method = req.head.view().method_str().to_owned();
+    ///     let method = req.head().method_str().to_owned();
     ///     let reply = next.run(req).await;
     ///     println!("{method} {}", reply.response().status());
     ///     reply
@@ -195,8 +195,8 @@ impl App {
         self.rewrites.push(Box::new(rewrite));
     }
     /// All of it or nothing.
-    fn rewrite(&self, head: &mut OwnedRequestHead) -> Result<(), RewriteError> {
-        let view = head.view();
+    fn rewrite(&self, req: &mut Request) -> Result<(), RewriteError> {
+        let view = req.head();
         if self.rewrites.is_empty() || !view.target_form().has_path() {
             return Ok(());
         }
@@ -219,7 +219,7 @@ impl App {
             return Ok(());
         }
         let path = path.into_owned();
-        head.set_path(&path).map_err(|cause| RewriteError {
+        req.set_path(&path).map_err(|cause| RewriteError {
             step: self.rewrites.len() - 1,
             cause,
         })
@@ -244,9 +244,8 @@ impl App {
     /// Content in a coding, such as gzip, is answered with 415 in place of the handler,
     /// unless the route has [`Route::any_content_coding`].
     ///
-    /// A body knows the length that it came with. The `content-length` that a
-    /// handler finds in the head may be that of another one, after a layer or in a
-    /// request made by hand, and need not be within the limit.
+    /// [`Request::content`] carries its total length, codings and media type.
+    /// [`Request::replace_content`] changes the bytes and their declaration together.
     ///
     /// The handler returns whatever turns into a [`Reply`]: that itself, a
     /// [`Response`], a bare [`FinalStatus`](crate::FinalStatus), or a [`Result`] of one
@@ -340,8 +339,8 @@ impl App {
         leave: sync::Leave,
     ) -> impl Future<Output = Reply> + Send {
         async move {
-            let rewritten = self.rewrite(&mut req.head);
-            let head = req.head.view();
+            let rewritten = self.rewrite(&mut req);
+            let head = req.head();
             let refusal = if let Err(error) = rewritten {
                 Some(Miss::Path(error))
             } else {
@@ -354,7 +353,7 @@ impl App {
                 .compression
                 .as_ref()
                 .map(|options| (super::coding::Preferences::of(&head), options));
-            let upload = Arc::clone(&req.body.state);
+            let upload = Arc::clone(&req.content().state);
             if refusal.is_none()
                 && self.cors
                 && let Some(reply) = cors::preflight(&head)
@@ -385,8 +384,7 @@ impl App {
                 },
                 &mut req,
             );
-            let mut reply = next.run(req).await;
-            reply.require_producer(&method);
+            let reply = next.run(req).await;
             // Everything below, and the driver after it, goes by the upload as it is
             // now, whoever still holds the body.
             let failure = upload.answer();
@@ -403,17 +401,19 @@ impl App {
             if let Some(whose) = reporter {
                 reply.report_refusal(&whose);
             }
+            let mut reply = reply;
+            reply.for_method(&method);
             self.decorate(reply)
         }
     }
-    pub(super) fn decorate(&self, mut reply: Reply) -> Reply {
+    pub(super) fn decorate(&self, reply: Reply) -> Reply {
         if self.cors {
-            reply.response = cors::permissive_origin(reply.response);
+            return reply.cors();
         }
         reply
     }
     fn dispatch(&self, req: &Request) -> Result<Matched, Miss> {
-        let head = req.head.view();
+        let head = req.head();
         let matched = self
             .routes
             .table
@@ -427,13 +427,13 @@ impl App {
 }
 
 #[test]
-fn declared_length_alone_answers_only_head() {
+fn a_promise_alone_cannot_supply_get() {
     use crate::{FinalStatus, Method};
     use futures_lite::future::block_on;
 
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        Response::new(FinalStatus::OK).content_length(37)
+        Reply::promised(FinalStatus::OK, 37)
     });
     for (method, status) in [(Method::HEAD, 200), (Method::GET, 500)] {
         let request = Request::build(method, "/")
@@ -443,13 +443,75 @@ fn declared_length_alone_answers_only_head() {
         let reply = block_on(app.call(request));
         assert_eq!(reply.response().status(), status);
         if status == 200 {
-            assert_eq!(
-                reply.response().outgoing_body(),
-                crate::OutgoingBody::Length(37)
-            );
+            assert_eq!(reply.outgoing_body(), crate::OutgoingBody::Length(37));
             assert!(reply.error().is_none());
         } else {
             assert!(reply.error().is_some());
         }
+    }
+}
+
+#[test]
+fn a_promise_has_no_source_even_if_a_filter_forgets_its_length() {
+    use crate::{
+        FinalStatus, Method, OutgoingBody,
+        web::{BodyFilter, MetadataOnly},
+    };
+    struct Unknown;
+    impl BodyFilter for Unknown {
+        fn push(&mut self, _: &[u8], _: &mut Vec<u8>) -> std::io::Result<()> {
+            panic!("no source")
+        }
+        fn finish(&mut self, _: &mut Vec<u8>) -> std::io::Result<()> {
+            panic!("no source")
+        }
+    }
+    let mut cached = Reply::promised(FinalStatus::NOT_MODIFIED, 37);
+    cached.for_method(&Method::GET);
+    assert_eq!(cached.outgoing_body(), OutgoingBody::Length(37));
+    assert!(cached.body_bytes().is_none());
+    let error = cached.write_to(&mut Vec::new()).unwrap_err();
+    assert!(error.get_ref().unwrap().is::<MetadataOnly>());
+    for method in [Method::GET, Method::HEAD] {
+        let mut reply = Reply::promised(FinalStatus::OK, 37).filter_body(Unknown);
+        reply.for_method(&method);
+        if method == Method::HEAD {
+            assert_eq!(reply.outgoing_body(), OutgoingBody::Empty);
+            assert!(reply.body_bytes().is_none());
+        } else {
+            assert_eq!(reply.response().status(), 500);
+            assert!(
+                reply
+                    .error()
+                    .unwrap()
+                    .get_ref()
+                    .unwrap()
+                    .is::<MetadataOnly>()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_promised_length_ends_at_the_head() {
+    use crate::{FinalStatus, Method, web::Config};
+    use futures_lite::future::block_on;
+    for (method, status) in [
+        ("GET", FinalStatus::NOT_MODIFIED),
+        ("HEAD", FinalStatus::OK),
+    ] {
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), move |_| async move {
+            Reply::promised(status, 37)
+        });
+        let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let wire = block_on(app.exchange(request.as_bytes(), Config::default())).unwrap();
+        let wire = std::str::from_utf8(&wire).unwrap();
+        assert!(
+            wire.starts_with(&format!("HTTP/1.1 {} ", status.as_u16())),
+            "{wire}"
+        );
+        assert!(wire.contains("\r\ncontent-length: 37\r\n"), "{wire}");
+        assert!(wire.ends_with("\r\n\r\n"), "{wire}");
     }
 }

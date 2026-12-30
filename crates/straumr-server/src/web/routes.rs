@@ -86,7 +86,7 @@ impl CollectionLimits {
 ///
 /// fn key(key: &'static str) -> impl Fn(Request, SyncNext) -> Reply {
 ///     move |req, next| {
-///         if let Err(reply) = headers::require_bearer(&req.head.view(), key.as_bytes()) {
+///         if let Err(reply) = headers::require_bearer(&req.head(), key.as_bytes()) {
 ///             return reply;
 ///         }
 ///         next.run(req)
@@ -128,8 +128,7 @@ impl Route {
     /// Without this it never sees such content, and need not look at that header. The server
     /// decodes nothing, so a [`BodyError::UnsupportedCoding`](crate::BodyError::UnsupportedCoding)
     /// stands in for the handler, a 415 with `accept-encoding: identity`. The coding
-    /// `identity` means none, and a body that is known to be empty from the start is taken
-    /// in any. One of unknown length is not, and neither is one that a layer has read.
+    /// `identity` means none. This check includes an empty body.
     ///
     /// With this, `Request::json`, `Request::form`, `Request::multipart` and the like still
     /// refuse such content, since they would take the encoded bytes for the content.
@@ -139,13 +138,8 @@ impl Route {
     ///
     /// let mut app = App::default();
     /// let store = |req: Request| {
-    ///     let _codings: Vec<_> = req
-    ///         .head
-    ///         .view()
-    ///         .header_list("content-encoding")
-    ///         .map(<[u8]>::to_vec)
-    ///         .collect();
-    ///     let _bytes = req.body.blocking().collect(BodyLimit(1024))?;
+    ///     let _codings: Vec<_> = req.content().codings().map(<[u8]>::to_vec).collect();
+    ///     let _bytes = req.body().blocking().collect(BodyLimit(1024))?;
     ///     Ok::<_, BodyError>(FinalStatus::CREATED)
     /// };
     /// app.blocking_route(Method::PUT, "/plain", BodyLimit(1024), store);
@@ -161,9 +155,7 @@ impl Route {
     /// ```
     ///
     /// What counts is the request that the last layer passes on, so a layer can decode the
-    /// content for the handler. The head has to describe the new body then, with the codings
-    /// that are left, if any, and [`OwnedRequestHead::set_headers`](crate::OwnedRequestHead::set_headers)
-    /// makes it do that. The limit of the route holds for what the layer reads and again
+    /// content for the handler with [`Request::replace_content`]. The route limit applies again
     /// for the new body, but not for what is made in between: the layer has to bound its
     /// output while it makes it. An app
     /// that is given the request with [`App::call`](super::App::call) goes by its own routes.
@@ -180,23 +172,18 @@ impl Route {
     ///
     /// let mut app = App::default();
     /// app.blocking_route(Method::PUT, "/", LIMIT, |req| {
-    ///     assert_eq!(req.head.view().content_length(), Some(5));
-    ///     assert_eq!(req.body.blocking().collect(LIMIT)?, b"plain");
+    ///     assert_eq!(req.head().content_length(), Some(5));
+    ///     assert_eq!(req.body().blocking().collect(LIMIT)?, b"plain");
     ///     Ok::<_, BodyError>(FinalStatus::CREATED)
     /// })
     /// .sync_layer(|req, next| {
     ///     let decoded = |mut req: Request| -> std::io::Result<Request> {
-    ///         let coded = req.body.blocking().collect(LIMIT)?;
+    ///         let coded = req.take_body().blocking().collect(LIMIT)?;
     ///         let plain = decode(&coded, 1024)?;
-    ///         req.head.set_headers(&[
-    ///             ("content-encoding", None),
-    ///             ("transfer-encoding", None),
-    ///             ("content-length", Some(plain.len().to_string().as_bytes())),
-    ///         ])?;
-    ///         req.body = plain.into();
+    ///         req.replace_content(plain, None)?;
     ///         Ok(req)
     ///     };
-    ///     if req.head.view().header("content-encoding") != Some(&b"gzip"[..]) {
+    ///     if req.head().header("content-encoding") != Some(&b"gzip"[..]) {
     ///         return next.run(req);
     ///     }
     ///     match decoded(req) {
@@ -265,7 +252,7 @@ impl Route {
 /// fn attachments() -> Routes {
 ///     let mut routes = Routes::default();
 ///     routes.sync_layer(|req, next| {
-///         if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+///         if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
 ///             return reply;
 ///         }
 ///         next.run(req)

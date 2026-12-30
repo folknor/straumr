@@ -101,7 +101,6 @@ impl Stage {
 pub(super) struct Chain {
     first: Stage,
     stages: Vec<Stage>,
-    source: Option<u64>,
     /// What the last filter announced. The head may say less, see
     /// [`Reply::filter_body`](super::Reply::filter_body).
     output: Option<u64>,
@@ -121,7 +120,6 @@ impl Chain {
                 dirty: false,
             },
             stages: Vec::new(),
-            source,
             output,
             owed: Owed::new(output),
             failed: None,
@@ -137,10 +135,6 @@ impl Chain {
             owed,
             dirty: false,
         });
-    }
-    /// The length declared for the source itself.
-    pub fn source(&self) -> Option<u64> {
-        self.source
     }
     pub fn output(&self) -> Option<u64> {
         self.output

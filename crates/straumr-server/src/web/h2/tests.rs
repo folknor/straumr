@@ -34,7 +34,7 @@ impl Input {
 fn an_exchange_in_memory_speaks_what_the_input_does() {
     let mut app = App::default();
     app.route(Method::GET, "/a", BodyLimit(0), |req| async move {
-        let host = req.head.view().header("host").unwrap().to_vec();
+        let host = req.head().header("host").unwrap().to_vec();
         Response::new(FinalStatus::OK).body(host)
     });
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -114,7 +114,7 @@ fn memory_sources_ignore_silence_on_both_protocols() {
     }
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        crate::web::Reply::stream(Response::new(FinalStatus::OK), Some(1), Delayed(0))
+        crate::web::Reply::stream(FinalStatus::OK, Some(1), Delayed(0))
     });
     let mut cfg = clocked();
     cfg.silence = Duration::ZERO;
@@ -716,7 +716,7 @@ fn served(conn: &mut Conn<'_>) -> Vec<u32> {
 fn the_urgent_go_first_and_equals_take_turns() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
-        let head = Response::new(FinalStatus::OK);
+        let head = FinalStatus::OK;
         crate::web::Reply::chunks(
             head,
             None,
@@ -787,7 +787,7 @@ fn a_connection_that_waits_has_no_block_for_input() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         let pieces = futures_lite::stream::pending::<io::Result<&[u8]>>();
-        crate::web::Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
+        crate::web::Reply::chunks(FinalStatus::OK, None, pieces)
     });
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());

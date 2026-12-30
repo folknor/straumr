@@ -49,7 +49,7 @@
 //! let mut app = App::default();
 //! app.route(Method::PUT, "/goods/:id", BodyLimit(1 << 16), typed(&shop, rename))
 //!     .layer(|mut req, next| async move {
-//!         if let Err(reply) = headers::require_bearer(&req.head.view(), b"secret") {
+//!         if let Err(reply) = headers::require_bearer(&req.head(), b"secret") {
 //!             return reply;
 //!         }
 //!         req.values.insert(Claims { user: "eve".into() });
@@ -62,7 +62,7 @@
 //!     app.call_blocking(request.header("authorization", "Bearer secret").body(body).unwrap())
 //! };
 //! let reply = put("/goods/0", "\"chai\"");
-//! assert_eq!(reply.response().body_bytes(), Some(&b"\"eve calls tea chai\""[..]));
+//! assert_eq!(reply.body_bytes(), Some(&b"\"eve calls tea chai\""[..]));
 //! assert_eq!(put("/goods/0", "7").response().status(), 409);
 //! assert_eq!(put("/goods/0", "\"").response().status(), 400);
 //! assert_eq!(put("/goods/tea", "\"chai\"").response().status(), 400);
@@ -123,7 +123,7 @@
 //! let few = Concurrency::new(4).queue(64, Duration::from_secs(10));
 //! let mut app = App::default();
 //! app.collected_route(Method::POST, "/sum", BodyLimit(1 << 20), &few, move |mut req, body| {
-//!     req.body = body.into();
+//!     req.replace_content(body,None).unwrap();
 //!     sum(req)
 //! });
 //! # }
@@ -461,7 +461,7 @@ impl<S: Sync> FromRequest<S> for Request {
 impl<S: Sync> FromRequest<S> for Body {
     type Rejection = Infallible;
     async fn from_request(req: Request, _: &S) -> Result<Self, Infallible> {
-        Ok(req.body)
+        Ok(req.body())
     }
 }
 

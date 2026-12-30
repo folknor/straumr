@@ -113,7 +113,7 @@ fn a_refused_handoff_says_why() {
             let mut app = App::default();
             // No route has a `CONNECT`.
             app.layer(|req, next| async {
-                if req.head.view().method() == Method::CONNECT {
+                if req.head().method() == Method::CONNECT {
                     return ok().into();
                 }
                 next.run(req).await
@@ -306,17 +306,17 @@ fn waiting(marks: &Marks) -> App {
         next.run(req)
     });
     app.route(Method::POST, "/async", BodyLimit(9), |req| async {
-        req.body.collect(BodyLimit(9)).await.map(|_| ok())
+        req.body().collect(BodyLimit(9)).await.map(|_| ok())
     });
     app.blocking_route(Method::POST, "/sync", BodyLimit(9), |req| {
-        req.body.blocking().collect(BodyLimit(9)).map(|_| ok())
+        req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
     });
     // It has got what it asked for, and asks for no more.
     let own = marks.clone();
     app.route(Method::POST, "/work", BodyLimit(9), move |mut req| {
         let own = own.clone();
         async move {
-            req.body.read_exact(&mut [0; 4]).await.unwrap();
+            req.reader().read_exact(&mut [0; 4]).await.unwrap();
             own.mark(Mark::Handler);
             future::pending::<Response>().await
         }
@@ -327,7 +327,7 @@ fn waiting(marks: &Marks) -> App {
         let own = own.clone();
         async move {
             assert!(
-                future::poll_once(req.body.read(&mut [0; 9]))
+                future::poll_once(req.reader().read(&mut [0; 9]))
                     .await
                     .is_none()
             );
@@ -342,7 +342,7 @@ fn waiting(marks: &Marks) -> App {
         let own = own.clone();
         async move {
             let read = async {
-                drop(req.body.collect(BodyLimit(9)).await);
+                drop(req.body().collect(BodyLimit(9)).await);
                 ok()
             };
             let panics = async {

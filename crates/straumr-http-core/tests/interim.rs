@@ -105,7 +105,7 @@ fn test_server_send_informational_refusals() {
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     conn.respond(
-        &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+        &straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(),
         &mut out,
     )
     .unwrap();

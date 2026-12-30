@@ -66,7 +66,7 @@ async fn early_websocket_frame() {
         "/",
         BodyLimit(0),
         |r| async move {
-            let h = r.head.view();
+            let h = r.head();
             let req =
                 straumr_ws::ServerHandshake::from_request(&h.method(), h.target(), h.headers())
                     .unwrap();

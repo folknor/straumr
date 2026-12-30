@@ -35,7 +35,7 @@ fn app() -> App {
         "/callback",
         BodyLimit(0),
         |req| async move {
-            assert_eq!(req.head.view().query(), Some("code=x&state=y"));
+            assert_eq!(req.head().query(), Some("code=x&state=y"));
             Response::text(straumr_server::FinalStatus::OK, "done")
         },
     );
@@ -46,9 +46,9 @@ fn app() -> App {
         &straumr_server::web::Concurrency::new(2),
         |req| {
             let mut data = Vec::new();
-            req.body.blocking().read_to_end(&mut data).unwrap();
+            req.body().blocking().read_to_end(&mut data).unwrap();
             Reply::reader(
-                Response::new(straumr_server::FinalStatus::OK),
+                straumr_server::FinalStatus::OK,
                 None,
                 std::io::Cursor::new(data),
             )
@@ -132,7 +132,7 @@ fn websocket() {
         "/",
         BodyLimit(0),
         |req| async move {
-            let h = req.head.view();
+            let h = req.head();
             let accepted =
                 ServerHandshake::from_request(&h.method(), h.target(), h.headers()).unwrap();
             Reply::upgrade(

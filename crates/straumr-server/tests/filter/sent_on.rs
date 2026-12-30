@@ -8,7 +8,7 @@ const HTTP2: &[u8] =
 
 /// Writes two bytes at a time until that fails, and tells of the error.
 fn writer(len: Option<u64>, told: mpsc::Sender<io::Error>) -> Reply {
-    Reply::writer(ok(), len, move |out| {
+    Reply::writer(FinalStatus::OK, len, move |out| {
         let error = loop {
             if let Err(error) = out.write_all(b"ab").and_then(|()| out.flush()) {
                 break error;
@@ -30,7 +30,7 @@ fn taken(reply: Reply) -> impl AsyncRead + Unpin + Send + 'static {
     reply.into_forwarded_reader().unwrap()
 }
 fn stream(reply: Reply) -> Reply {
-    Reply::stream(ok(), None, taken(reply))
+    Reply::stream(FinalStatus::OK, None, taken(reply))
 }
 
 /// The driver finds that a filter has failed or that there is too much, or has it from a
@@ -49,7 +49,7 @@ fn a_writer_hears_why_a_body_has_failed_that_was_sent_on() {
         }),
         ("too much", Some(1), stream),
         ("boxed", Some(1), |reply| {
-            Reply::stream(ok(), None, Box::new(taken(reply)))
+            Reply::stream(FinalStatus::OK, None, Box::new(taken(reply)))
         }),
         ("too much for events", Some(1), |reply| {
             Reply::sse(taken(reply))

@@ -117,14 +117,14 @@ proptest! {
             prop_assert!(!(200..=599).contains(&status) && status != 101);
             return Ok(());
         };
-        let mut response = Response::new(status);
+        let mut response = straumr_http_core::Head::new(status);
         for (n, v) in &fields {
             response = response.header(n, v);
         }
-        response = match &body {
-            Body::None { as_full: false } => response,
-            Body::None { as_full: true } => response.body(&b""[..]),
-            Body::Full(b) => response.body(b.clone()),
+        let mut response = match &body {
+            Body::None { as_full: false } => Response::from(response).into_wire(),
+            Body::None { as_full: true } => response.body(&b""[..]).into_wire(),
+            Body::Full(b) => response.body(b.clone()).into_wire(),
             Body::Length(b) => response.content_length(b.len() as u64),
             Body::Chunked(_) => response.chunked(),
         };
@@ -133,7 +133,7 @@ proptest! {
         }
         let borrowed: Vec<(&str, &[u8])> = fields.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
         let head = ResponseHeadRef {
-            status,
+            status:status.into(),
             fields: &borrowed,
             body: match &body {
                 Body::None { as_full: false } => OutgoingBody::Empty,
@@ -199,7 +199,7 @@ proptest! {
         }
         let borrowed: Vec<(&str, &[u8])> = fields.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
         let head = ResponseHeadRef {
-            status: straumr_http_core::FinalStatus::SWITCHING_PROTOCOLS,
+            status: straumr_http_core::AnswerStatus::SWITCHING_PROTOCOLS,
             fields: &borrowed,
             body: OutgoingBody::Empty,
             close: false,

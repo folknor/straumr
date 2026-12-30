@@ -47,18 +47,18 @@ fn app() -> App {
         "/echo",
         BodyLimit(PAYLOAD.len() as u64),
         |request| async move {
-            assert_eq!(request.head.view().content_length(), None);
+            assert_eq!(request.head().content_length(), None);
             assert_eq!(
-                request.head.view().header_str("transfer-encoding").unwrap(),
+                request.head().header_str("transfer-encoding").unwrap(),
                 Some("chunked")
             );
             let data = request
-                .body
+                .body()
                 .collect(BodyLimit(PAYLOAD.len() as u64))
                 .await
                 .unwrap();
             Reply::reader(
-                Response::new(straumr_http_core::FinalStatus::OK),
+                straumr_http_core::FinalStatus::OK,
                 None,
                 io::Cursor::new(data),
             )
@@ -69,7 +69,7 @@ fn app() -> App {
         "/ws",
         BodyLimit(0),
         |req| async move {
-            match ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info().connection_id()) {
+            match ws::AcceptPolicy::new().upgrade(&req.head(), req.info().connection_id()) {
                 Ok(upgrade) => {
                     let (response, state) = upgrade.into_state();
                     Reply::upgrade(response, state)
@@ -388,7 +388,7 @@ mod asynchronous {
             let method = straumr_http_core::Method::GET;
             app.route(method, "/echo", BodyLimit(0), |req| async move {
                 let accepted =
-                    ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info().connection_id());
+                    ws::AcceptPolicy::new().upgrade(&req.head(), req.info().connection_id());
                 let (response, connection) = accepted.unwrap().into_parts();
                 Reply::takeover_tokio(response, |up| async move {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
@@ -490,7 +490,7 @@ fn client_consumes_server_framing() {
             assert!(matches!(server.poll().unwrap(), ServerEvent::Request(_)));
             assert!(matches!(server.poll().unwrap(), ServerEvent::RequestEnd));
             let mut bytes = Vec::new();
-            let response = Response::new(FinalStatus::OK);
+            let response = straumr_http_core::Head::new(FinalStatus::OK);
             if head {
                 assert_eq!(
                     server.respond(&response.content_length(7), &mut bytes),

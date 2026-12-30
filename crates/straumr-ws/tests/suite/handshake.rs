@@ -915,15 +915,16 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
         .with_limits(straumr_ws::Limits::new().with_max_message(8192));
     let (response, connection) = policy.upgrade(&request, None).unwrap().into_state();
     assert_eq!(response.status(), 101);
-    assert_eq!(
-        response.header_fields().collect::<Vec<_>>(),
-        [
-            (&b"connection"[..], &b"upgrade"[..]),
-            (b"upgrade", b"websocket"),
-            (b"sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
-            (b"sec-websocket-protocol", b"superchat"),
-        ]
-    );
+    assert_eq!(response.upgrade_protocol(), Some(b"websocket".as_slice()));
+    let mut server = straumr_http_core::ServerConn::new();
+    assert_eq!(server.feed(RFC_REQUEST), RFC_REQUEST.len());
+    while !matches!(
+        server.poll().unwrap(),
+        straumr_http_core::ServerEvent::RequestEnd
+    ) {}
+    let mut wire = Vec::new();
+    server.respond(&response, &mut wire).unwrap();
+    assert_eq!(wire,b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-protocol: superchat\r\n\r\n");
     let recovered = Upgrade::recover(Box::new(connection)).unwrap();
     assert_eq!(recovered.limits().max_message(), 8192);
     let wrong = Upgrade::recover(Box::new(straumr_ws::Connection::server())).unwrap_err();

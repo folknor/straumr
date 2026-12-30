@@ -38,22 +38,140 @@ use std::fmt;
 /// assert_eq!(asset.header_value("content-type"), Some(&b"text/css"[..]));
 /// ```
 #[derive(Clone, PartialEq, Eq)]
-pub struct Response<S = crate::FinalStatus> {
-    status: S,
-    fields: FieldLines,
-    pub(crate) body: OutBody,
-    pub(crate) close: bool,
-    /// Boxed, since few have one and responses are moved around.
-    error: Option<Box<UsageError>>,
+pub struct Response<B = Whole> {
+    head: AnswerHead,
+    body: B,
 }
 
+/// No declaration, or all the bytes, including an explicit empty body.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Whole(Option<Bytes>);
+
+/// A switch or a successful CONNECT. Only a handoff can carry this marker.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Handoff;
+
+/// A message for a sans-IO driver supplying the rest of the bytes itself.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Wire(OutBody);
+
+/// Status and application fields, without a body or framing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Head<S = crate::FinalStatus> {
+    status: S,
+    fields: FieldLines,
+    close: bool,
+    extra: Option<Box<Extra>>,
+}
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Extra {
+    protocol: Option<Box<str>>,
+    error: Option<UsageError>,
+}
+
+impl<B> std::ops::Deref for Response<B> {
+    type Target = AnswerHead;
+    fn deref(&self) -> &AnswerHead {
+        &self.head
+    }
+}
+impl<B> Response<B> {
+    #[must_use]
+    pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        self.head = self.head.header(name, value);
+        self
+    }
+    #[must_use]
+    pub fn without_header(mut self, name: &str) -> Self {
+        self.head = self.head.without_header(name);
+        self
+    }
+    #[must_use]
+    pub fn close(mut self) -> Self {
+        self.head.close = true;
+        self
+    }
+}
+impl Response<Handoff> {
+    /// The handshake without its marker, for a driver that owns the takeover.
+    pub fn into_head(self) -> AnswerHead {
+        self.head
+    }
+}
+impl From<crate::FinalStatus> for Head {
+    fn from(status: crate::FinalStatus) -> Self {
+        Self::new(status)
+    }
+}
+/// A head for either a final response or a protocol switch.
+pub type AnswerHead = Head<crate::AnswerStatus>;
+impl AnswerHead {
+    /// Prevent reuse for another HTTP exchange.
+    pub fn set_close(&mut self) {
+        self.close = true;
+    }
+}
+impl From<Head> for AnswerHead {
+    fn from(h: Head) -> Self {
+        Self {
+            status: h.status.into(),
+            fields: h.fields,
+            close: h.close,
+            extra: h.extra,
+        }
+    }
+}
+impl Head {
+    pub fn new(status: crate::FinalStatus) -> Self {
+        Self::empty(status)
+    }
+    /// A successful CONNECT may hand off the connection with any 2xx status.
+    pub fn tunnel(self) -> Option<Response<Handoff>> {
+        let head = AnswerHead::from(self);
+        (head.status.handoff_candidate() == Some(crate::HandOff::Tunnel)).then_some(Response {
+            head,
+            body: Handoff,
+        })
+    }
+    pub fn body(self, bytes: impl Into<Bytes>) -> Response {
+        Response {
+            head: self.into(),
+            body: Whole(Some(bytes.into())),
+        }
+    }
+    pub fn close(mut self) -> Self {
+        self.close = true;
+        self
+    }
+}
+impl From<Head> for Response {
+    fn from(head: Head) -> Self {
+        Self {
+            head: head.into(),
+            body: Whole::default(),
+        }
+    }
+}
+impl Response {
+    /// Split a buffered answer without losing the distinction between absent and empty.
+    pub fn into_parts(self) -> (AnswerHead, Option<Bytes>) {
+        (self.head, self.body.0)
+    }
+    /// Hand a CONNECT tunnel to a driver.
+    pub fn tunnel() -> Response<Handoff> {
+        Response {
+            head: Head::new(crate::FinalStatus::OK).into(),
+            body: Handoff,
+        }
+    }
+}
 impl Response {
     /// A response with this status, no extra headers, and no body.
     ///
     /// The client is told `content-length: 0`, but not in answer to `HEAD`:
     /// nothing was said here of what `GET` would be sent, and a wrong length
     /// is worse than none (RFC 9110 section 8.6). A handler for `HEAD` that
-    /// knows it says so with [`content_length`](Self::content_length), and so
+    /// knows it says so with [`content_length`](Head::content_length), and so
     /// does an empty [`body`](Self::body) for a length of zero. A `205` is
     /// always empty, and says that to `HEAD` too.
     ///
@@ -65,7 +183,7 @@ impl Response {
     /// ```
     #[must_use]
     pub fn new(status: crate::FinalStatus) -> Self {
-        Self::empty(status)
+        Head::new(status).into()
     }
 
     /// A fields-only interim response.
@@ -82,8 +200,12 @@ impl Response {
     /// use straumr_http_core::{Response,InterimStatus};
     /// Response::informational(InterimStatus::EARLY_HINTS).close();
     /// ```
-    pub fn informational(status: crate::InterimStatus) -> Response<crate::InterimStatus> {
-        Response::empty(status)
+    /// ```compile_fail
+    /// use straumr_http_core::{Response, InterimStatus};
+    /// Response::informational(InterimStatus::EARLY_HINTS).set_close();
+    /// ```
+    pub fn informational(status: crate::InterimStatus) -> Head<crate::InterimStatus> {
+        Head::empty(status)
     }
 }
 
@@ -100,14 +222,13 @@ impl From<crate::RefusalStatus> for Response {
     }
 }
 
-impl<S: Copy> Response<S> {
+impl<S: Copy> Head<S> {
     fn empty(status: S) -> Self {
         Self {
             status,
             fields: FieldLines::default(),
-            body: OutBody::Unbuffered(Framing::Empty),
+            extra: None,
             close: false,
-            error: None,
         }
     }
 }
@@ -130,7 +251,7 @@ impl Response {
 
     /// The response a server sends after [`ServerConn::poll`](crate::ServerConn::poll)
     /// returned a parse error: the status from [`PeerError::status`], a short `text/plain` body with the error's
-    /// one-line description, and [`close`](Self::close). The text is static
+    /// one-line description, and [`close`](Head::close). The text is static
     /// and never includes the bytes that were refused.
     ///
     /// # Examples
@@ -176,16 +297,17 @@ impl Response {
     /// let r = straumr_http_core::Response::switching_protocols("websocket")
     ///     .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     /// assert_eq!(r.status(), 101);
-    /// assert_eq!(r.header_value("upgrade"), Some(&b"websocket"[..]));
+    /// assert_eq!(r.upgrade_protocol(), Some(&b"websocket"[..]));
     /// ```
     #[must_use]
-    pub fn switching_protocols(protocol: &str) -> Self {
-        let mut r = Self::new(crate::FinalStatus::SWITCHING_PROTOCOLS);
-        r.error = check_upgrade_protocol(protocol.as_bytes())
-            .and_then(|()| r.fields.push_upgrade(protocol))
-            .err()
-            .map(Box::new);
-        r
+    pub fn switching_protocols(protocol: &str) -> Response<Handoff> {
+        let mut r = Head::empty(crate::AnswerStatus::SWITCHING_PROTOCOLS);
+        r.protocol(protocol, check_upgrade_protocol);
+
+        Response {
+            head: r,
+            body: Handoff,
+        }
     }
 
     /// A `426 Upgrade Required` response: the request is refused over this
@@ -219,16 +341,26 @@ impl Response {
     /// ```
     #[must_use]
     pub fn upgrade_required(protocols: &str) -> Self {
-        let mut r = Self::new(crate::FinalStatus::UPGRADE_REQUIRED);
-        r.error = check_advertised_protocols(protocols.as_bytes())
-            .and_then(|()| r.fields.push_upgrade(protocols))
-            .err()
-            .map(Box::new);
+        Head::upgrade_required(protocols).into()
+    }
+}
+impl Head {
+    pub fn upgrade_required(protocols: &str) -> Self {
+        let mut r = Head::new(crate::FinalStatus::UPGRADE_REQUIRED);
+        r.protocol(protocols, check_advertised_protocols);
+
         r
     }
 }
 
-impl<S: Copy> Response<S> {
+impl<S: Copy> Head<S> {
+    fn protocol(&mut self, text: &str, validate: fn(&[u8]) -> Result<(), UsageError>) {
+        let extra = self.extra.get_or_insert_default();
+        match validate(text.as_bytes()) {
+            Ok(()) => extra.protocol = Some(text.into()),
+            Err(e) => extra.error = Some(e),
+        }
+    }
     /// Adds a header field. The name must be a token and the value may not
     /// contain control characters other than tab, nor leading or trailing
     /// whitespace. The framing and hop-by-hop fields (`content-length`,
@@ -250,20 +382,13 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
-        if self.error.is_none() {
+        if self.error().is_none() {
             let value = value.as_ref();
             let added =
                 check_response_field(name, value).and_then(|_| self.fields.push(name, value));
             if let Err(error) = added {
-                self.error = Some(Box::new(error.at(
-                    crate::FieldSection::Response,
-                    self.fields.count() as usize
-                        - if self.upgrade_protocol().is_some() {
-                            2
-                        } else {
-                            0
-                        },
-                )));
+                self.extra.get_or_insert_default().error =
+                    Some(error.at(crate::FieldSection::Response, self.fields.count() as usize));
             }
         }
         self
@@ -281,12 +406,22 @@ impl<S: Copy> Response<S> {
         if let Some(e) = self.error() {
             return Err(e);
         }
-        if matches!(self.status.into().as_u16(), 101 | 426) && self.upgrade_protocol().is_none() {
-            return Err(UsageError::InvalidState(
+        self.status.into().check_upgrade(self.upgrade_protocol())
+    }
+}
+impl crate::Status {
+    pub(crate) fn check_upgrade(self, upgrade: Option<&[u8]>) -> Result<(), UsageError> {
+        match (self.as_u16(), upgrade) {
+            (101, Some(p)) => check_upgrade_protocol(p),
+            (426, Some(p)) => check_advertised_protocols(p),
+            (101 | 426, None) => Err(UsageError::InvalidState(
                 crate::InvalidState::MissingUpgrade,
-            ));
+            )),
+            (_, Some(_)) => Err(UsageError::InvalidState(
+                crate::InvalidState::UpgradeNeeds101Or426,
+            )),
+            (_, None) => Ok(()),
         }
-        Ok(())
     }
 }
 impl Response {
@@ -325,10 +460,11 @@ impl Response {
     /// ```
     #[must_use]
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {
-        self.body = OutBody::Full(body.into());
+        self.body = Whole(Some(body.into()));
         self
     }
-
+}
+impl Head {
     /// Streams the body with chunked encoding: after
     /// [`ServerConn::respond`](crate::ServerConn::respond) returns
     /// [`BodyPlan::Stream`](crate::BodyPlan::Stream), send data with
@@ -340,13 +476,15 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked();
+    /// let r = straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked();
     /// assert_eq!(r.body_bytes(), None);
     /// ```
     #[must_use]
-    pub fn chunked(mut self) -> Self {
-        self.body = OutBody::Unbuffered(Framing::Chunked);
-        self
+    pub fn chunked(self) -> Response<Wire> {
+        Response {
+            head: self.into(),
+            body: Wire(OutBody::Unbuffered(Framing::Chunked)),
+        }
     }
 
     /// On HEAD or 304 this declares the length a corresponding 200 GET
@@ -357,15 +495,18 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).content_length(1 << 20);
+    /// let r = straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).content_length(1 << 20);
     /// assert_eq!(r.body_bytes(), None);
     /// ```
     #[must_use]
-    pub fn content_length(mut self, len: u64) -> Self {
-        self.body = OutBody::Unbuffered(Framing::Length(len));
-        self
+    pub fn content_length(self, len: u64) -> Response<Wire> {
+        Response {
+            head: self.into(),
+            body: Wire(OutBody::Unbuffered(Framing::Length(len))),
+        }
     }
-
+}
+impl Response {
     /// Takes back whatever was said of a body, as in a new response.
     ///
     /// # Examples
@@ -379,26 +520,10 @@ impl Response {
     /// ```
     #[must_use]
     pub fn without_body(mut self) -> Self {
-        self.body = OutBody::Unbuffered(Framing::Empty);
+        self.body = Whole::default();
         self
     }
 
-    /// Closes the connection after this response, unless it is a `101` or a
-    /// 2xx to `CONNECT`, which hand the connection over.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::SERVICE_UNAVAILABLE).close();
-    /// assert!(r.closes());
-    /// ```
-    #[must_use]
-    pub fn close(mut self) -> Self {
-        self.close = true;
-        self
-    }
-}
-impl<S: Copy> Response<S> {
     /// Resets the response to `Response::new(status)` while keeping the
     /// allocation of its field storage, so one `Response` per connection
     /// can be reused without allocating for every request. The body is
@@ -417,14 +542,15 @@ impl<S: Copy> Response<S> {
     /// r = r.header("x-request", "2"); // reuses the field storage
     /// assert_eq!(r.header_value("x-request"), Some(&b"2"[..]));
     /// ```
-    pub fn clear(&mut self, status: S) {
-        self.status = status;
-        self.fields.clear();
-        self.body = OutBody::Unbuffered(Framing::Empty);
-        self.close = false;
-        self.error = None;
+    pub fn clear(&mut self, status: crate::FinalStatus) {
+        self.head.status = status.into();
+        self.head.fields.clear();
+        self.head.extra = None;
+        self.body = Whole::default();
+        self.head.close = false;
     }
-
+}
+impl<S: Copy> Head<S> {
     /// The status code.
     ///
     /// # Examples
@@ -437,7 +563,7 @@ impl<S: Copy> Response<S> {
         self.status
     }
 
-    /// Whether [`close`](Self::close) was requested.
+    /// Whether [`close`](Head::close) was requested.
     ///
     /// # Examples
     ///
@@ -449,22 +575,8 @@ impl<S: Copy> Response<S> {
         self.close
     }
 
-    /// The full body, or `None` for a streamed one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).body_bytes(), Some(&[][..]));
-    /// ```
-    #[must_use]
-    pub fn body_bytes(&self) -> Option<&[u8]> {
-        self.body.bytes()
-    }
-
     /// The value of the first header named `name` added to this response
-    /// (ASCII case-insensitive), including the `upgrade` of
-    /// [`switching_protocols`](Response::switching_protocols) and
-    /// [`upgrade_required`](Response::upgrade_required).
+    /// (ASCII case-insensitive). Generated fields are separate.
     ///
     /// # Examples
     ///
@@ -491,9 +603,7 @@ impl<S: Copy> Response<S> {
     }
 
     /// Every header field added to this response, as `(name, value)` in
-    /// the order they were added, the `connection` and `upgrade` of
-    /// [`switching_protocols`](Response::switching_protocols) and
-    /// [`upgrade_required`](Response::upgrade_required) included.
+    /// the order they were added.
     ///
     /// # Examples
     ///
@@ -532,59 +642,17 @@ impl<S: Copy> Response<S> {
             crate::fields::Role::of(name.as_bytes()),
             crate::fields::Role::Connection | crate::fields::Role::Upgrade
         ) {
-            self.fields.remove_upgrade();
+            if let Some(extra) = &mut self.extra {
+                extra.protocol = None;
+            }
         } else {
             self.fields.remove(name);
         }
         self
     }
 
-    /// How the body will be sent: [`OutgoingBody::Empty`] if nothing was said
-    /// of one, [`OutgoingBody::Full`] with the length of a body set with
-    /// [`body`](Self::body), [`OutgoingBody::Length`] for
-    /// [`content_length`](Self::content_length), [`OutgoingBody::Chunked`]
-    /// for [`chunked`](Self::chunked).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{OutgoingBody, Response};
-    ///
-    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).outgoing_body(), OutgoingBody::Empty);
-    /// assert_eq!(Response::text(straumr_http_core::FinalStatus::OK, "hi").outgoing_body(), OutgoingBody::Full(2));
-    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).content_length(9).outgoing_body(), OutgoingBody::Length(9));
-    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).chunked().outgoing_body(), OutgoingBody::Chunked);
-    /// ```
-    #[inline]
-    #[must_use]
-    pub fn outgoing_body(&self) -> OutgoingBody {
-        self.body.outgoing()
-    }
-
-    /// Takes a full body out of the response, leaving it without one, so that
-    /// a filter can stream it some other way; `None` for a streamed body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut r = straumr_http_core::Response::text(straumr_http_core::FinalStatus::OK, "hi");
-    /// assert_eq!(r.take_body().as_deref(), Some(&b"hi"[..]));
-    /// assert_eq!(r.body_bytes(), Some(&[][..]));
-    /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked().take_body(), None);
-    /// ```
-    pub fn take_body(&mut self) -> Option<Bytes> {
-        match std::mem::replace(&mut self.body, OutBody::Unbuffered(Framing::Empty)) {
-            OutBody::Full(b) => Some(b),
-            OutBody::Unbuffered(Framing::Empty) => Some(Bytes::new()),
-            streamed @ OutBody::Unbuffered(Framing::Length(_) | Framing::Chunked) => {
-                self.body = streamed;
-                None
-            }
-        }
-    }
-
     pub(crate) fn error(&self) -> Option<UsageError> {
-        self.error.as_deref().copied()
+        self.extra.as_ref()?.error
     }
 
     pub(crate) fn fields(&self) -> &[u8] {
@@ -594,8 +662,8 @@ impl<S: Copy> Response<S> {
     /// The protocol a `101` built with `switching_protocols` switches to, or
     /// those a `426` built with `upgrade_required` names. Nothing else can add
     /// the field, since [`header`](Self::header) refuses it.
-    pub(crate) fn upgrade_protocol(&self) -> Option<&[u8]> {
-        self.header_value("upgrade")
+    pub fn upgrade_protocol(&self) -> Option<&[u8]> {
+        self.extra.as_ref()?.protocol.as_deref().map(str::as_bytes)
     }
 
     /// Whether the response brings its own `date`.
@@ -606,14 +674,95 @@ impl<S: Copy> Response<S> {
 
 /// Shows the status, the names of the fields, the lengths of the values and of
 /// the body, and flags.
-impl<S: fmt::Debug> fmt::Debug for Response<S> {
+impl<S: fmt::Debug> fmt::Debug for Head<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
             .field("status", &self.status)
             .field("fields", &self.fields)
-            .field("body", &self.body)
             .field("close", &self.close)
-            .field("error", &self.error)
+            .field("error", &self.extra.as_ref().and_then(|e| e.error))
+            .finish()
+    }
+}
+
+/// The payloads the HTTP engines can send.
+pub trait Payload: private::Sealed {
+    #[doc(hidden)]
+    fn outgoing(&self) -> OutgoingBody;
+    #[doc(hidden)]
+    fn bytes(&self) -> Option<&[u8]>;
+    #[doc(hidden)]
+    fn wire(self) -> Wire;
+}
+mod private {
+    pub trait Sealed {}
+}
+impl private::Sealed for Whole {}
+impl private::Sealed for Handoff {}
+impl private::Sealed for Wire {}
+impl Payload for Whole {
+    fn outgoing(&self) -> OutgoingBody {
+        self.0
+            .as_ref()
+            .map_or(OutgoingBody::Empty, |b| OutgoingBody::Full(b.len() as u64))
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        Some(self.0.as_deref().unwrap_or_default())
+    }
+    fn wire(self) -> Wire {
+        Wire(
+            self.0
+                .map_or(OutBody::Unbuffered(Framing::Empty), OutBody::Full),
+        )
+    }
+}
+impl Payload for Handoff {
+    fn outgoing(&self) -> OutgoingBody {
+        OutgoingBody::Empty
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        Some(&[])
+    }
+    fn wire(self) -> Wire {
+        Wire(OutBody::Unbuffered(Framing::Empty))
+    }
+}
+impl Payload for Wire {
+    fn outgoing(&self) -> OutgoingBody {
+        self.0.outgoing()
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        self.0.bytes()
+    }
+    fn wire(self) -> Wire {
+        self
+    }
+}
+impl<B: Payload> Response<B> {
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        self.body.bytes()
+    }
+    pub fn outgoing_body(&self) -> OutgoingBody {
+        self.body.outgoing()
+    }
+    /// Erase the payload type at the boundary of a sans-IO driver.
+    pub fn into_wire(self) -> Response<Wire> {
+        Response {
+            head: self.head,
+            body: self.body.wire(),
+        }
+    }
+}
+impl Response {
+    pub fn take_body(&mut self) -> Bytes {
+        self.body.0.take().unwrap_or_default()
+    }
+}
+impl<B: Payload> fmt::Debug for Response<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("head", &self.head)
+            .field("body", &self.outgoing_body())
             .finish()
     }
 }
@@ -622,6 +771,20 @@ impl<S: fmt::Debug> fmt::Debug for Response<S> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn only_successful_final_heads_can_become_tunnels() {
+        for code in 200..=599 {
+            let head = Head::new(crate::FinalStatus::new(code).unwrap()).header("x", "kept");
+            let tunnel = head.tunnel();
+            assert_eq!(tunnel.is_some(), code < 300);
+            if let Some(tunnel) = tunnel {
+                assert_eq!(tunnel.status(), code);
+                assert_eq!(tunnel.header_value("x"), Some(b"kept".as_slice()));
+                assert_eq!(tunnel.outgoing_body(), OutgoingBody::Empty);
+            }
+        }
+    }
 
     #[test]
     fn test_response_refuses_reserved_and_invalid_headers() {
@@ -718,8 +881,8 @@ mod tests {
         for list in ["websocket", "foo/2, websocket/13", "a,b"] {
             let r = Response::upgrade_required(list);
             assert_eq!((r.status().as_u16(), r.error()), (426, None), "{list}");
-            assert_eq!(r.header_value("upgrade"), Some(list.as_bytes()));
-            assert_eq!(r.header_value("connection"), Some(&b"upgrade"[..]));
+            assert_eq!(r.upgrade_protocol(), Some(list.as_bytes()));
+            assert_eq!(r.header_value("connection"), None);
         }
         for (list, error) in [
             ("", UsageError::InvalidHeaderValue),
@@ -775,7 +938,7 @@ mod tests {
     #[test]
     fn test_field_lookup_and_debug() {
         let r = Response::switching_protocols("websocket").header("x", "");
-        assert_eq!(r.header_value("connection"), Some(&b"upgrade"[..]));
+        assert_eq!(r.header_value("connection"), None);
         assert_eq!(r.header_value("x"), Some(&b""[..]));
         assert!(format!("{r:?}").contains("Response"));
         assert_eq!(

@@ -8,10 +8,6 @@ use crate::{
 };
 use std::{fmt, slice};
 
-pub(crate) fn upgrade_fields(protocol: &str) -> [(&'static str, &[u8]); 2] {
-    [("connection", b"upgrade"), ("upgrade", protocol.as_bytes())]
-}
-
 /// A complete head with a start line and final CRLF. Its offsets are
 /// relative to the beginning of the start line.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -66,29 +62,6 @@ impl FieldLines {
         write_field(&mut self.bytes, name, value);
         self.fields.push(field);
         Ok(())
-    }
-
-    /// Adds `connection: upgrade` and the `upgrade` that it names, or neither: one
-    /// alone would say something else.
-    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), UsageError> {
-        self.upgrade_with_limit(protocol, usize::MAX)
-    }
-
-    fn upgrade_with_limit(&mut self, protocol: &str, limit: usize) -> Result<(), UsageError> {
-        let (bytes, fields) = (self.bytes.len(), self.fields.len());
-        upgrade_fields(protocol)
-            .into_iter()
-            .try_for_each(|(name, value)| self.push_with_limit(name, value, limit))
-            .inspect_err(|_| {
-                self.bytes.truncate(bytes);
-                self.fields.truncate(fields);
-            })
-    }
-
-    /// Takes back all that [`push_upgrade`](Self::push_upgrade) added.
-    pub(crate) fn remove_upgrade(&mut self) {
-        self.remove("connection");
-        self.remove("upgrade");
     }
 
     pub(crate) fn remove(&mut self, name: &str) {
@@ -417,24 +390,6 @@ mod tests {
         );
         assert_eq!(block.bytes, b"x: 1\r\n");
         assert_eq!(block.iter().len(), 1);
-    }
-
-    #[test]
-    fn an_upgrade_is_both_fields_or_neither() {
-        const PAIR: &[u8] = b"connection: upgrade\r\nupgrade: a\r\n";
-        let mut block = FieldLines::default();
-        block.push("x", b"1").unwrap();
-        let before = block.clone();
-        for limit in 0..before.bytes.len() + PAIR.len() {
-            let refused = block.upgrade_with_limit("a", limit);
-            assert_eq!(refused, Err(UsageError::HeadersTooLarge), "{limit}");
-            assert!(block == before, "{limit}");
-        }
-        let whole = before.bytes.len() + PAIR.len();
-        block.upgrade_with_limit("a", whole).unwrap();
-        assert_eq!(block.bytes, [&before.bytes, PAIR].concat());
-        block.remove_upgrade();
-        assert!(block == before);
     }
 
     fn check(list: ListElements<'_, '_>) {

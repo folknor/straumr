@@ -203,6 +203,12 @@ impl Default for Config {
 }
 
 /// Answer at the head or hand body collection to the driver.
+/// The callback driver has no takeover to pair with a switch.
+///
+/// ```compile_fail
+/// use straumr_server::{Response, blocking::Decision};
+/// let _: Decision = Decision::Respond(Response::switching_protocols("demo"));
+/// ```
 pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
     /// Send a final response immediately, closing if the body is unread.
     Respond(Response),
@@ -429,22 +435,15 @@ impl Driver {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = if conn.would_hand_off(response.status()) {
-            Err(Failed::application(crate::HandoffRefused::Missing.into()))
-        } else if response.body_bytes().is_none() {
-            Err(Failed::application(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                BufferedFinalRequired,
-            )))
-        } else {
-            Ok(response)
-        };
+        let candidate = crate::exchange::handoff(conn, response.status(), false, false)
+            .map(|()| response.into_wire())
+            .map_err(|e| Failed::application(e.into()));
         let (plan, response) = head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
             self.io.failure(Phase::Response, failed);
         })?;
         let mut body = match plan {
             crate::BodyPlan::None => &[][..],
-            crate::BodyPlan::Raw(n) => crate::exchange::raw_body(&response, n)?,
+            crate::BodyPlan::Raw(n) => crate::exchange::raw_body(response.body_bytes(), n)?,
             crate::BodyPlan::Stream(_) => {
                 return Err(Failed::internal(io::Error::other(BufferedFinalRequired)));
             }

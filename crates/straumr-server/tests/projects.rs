@@ -24,7 +24,7 @@ async fn shared_receiver_on_two_listeners() {
     app.layer(|req, next| async move {
         assert!(matches!(req.info().peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
         assert_ne!(req.info().id, 0);
-        assert!(headers::require_bearer(&req.head.view(), b"test").is_ok());
+        assert!(headers::require_bearer(&req.head(), b"test").is_ok());
         next.run(req).await
     });
     app.route(
@@ -96,10 +96,7 @@ async fn portal_over_unix() {
         "/assets/*path",
         BodyLimit(0),
         |req| async move {
-            assert_eq!(
-                headers::cookie(&req.head.view(), "sid"),
-                Ok(Some("example"))
-            );
+            assert_eq!(headers::cookie(&req.head(), "sid"), Ok(Some("example")));
             assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
             files::Embedded::new(
                 "text/html",
@@ -110,7 +107,7 @@ async fn portal_over_unix() {
                 }],
             )
             .unwrap()
-            .serve(&req.head.view())
+            .serve(&req.head())
         },
     );
     app.route(

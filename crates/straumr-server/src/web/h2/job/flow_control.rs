@@ -103,7 +103,9 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         mail: &mail,
         cfg: &cfg,
     };
-    let ReplyBody::Stream(body) = Reply::sse(sse::Unfinished::default()).body else {
+    let crate::web::reply::ReplyBody::Stream(body) =
+        Reply::sse(sse::Unfinished::default()).into_body()
+    else {
         unreachable!("just made")
     };
     let crate::web::reply::Source::Async(mut source) = body.source else {
@@ -131,7 +133,7 @@ fn the_last_block_waits_for_the_source_and_the_trailers() {
     ] {
         let pieces = [Ok(&b"ab"[..]), Ok(b"c")].into_iter().chain(after);
         let pieces = futures_lite::stream::iter(pieces);
-        let reply = Reply::chunks(Response::new(FinalStatus::OK), Some(3), pieces)
+        let reply = Reply::chunks(FinalStatus::OK, Some(3), pieces)
             .trailers(async { Ok(Trailers::new().field("grpc-status", trailers?)) });
         let (done, mut parts) = sent(reply);
         assert_eq!(done.is_ok(), whole);
@@ -165,7 +167,7 @@ fn blocked_producer(disconnect: bool) {
         let n = count.fetch_add(1, Ordering::Relaxed);
         Poll::Ready((n == 0).then(|| Ok(vec![1; BLOCK])))
     });
-    let mut reply = Reply::chunks(Response::new(FinalStatus::OK), None, pieces)
+    let mut reply = Reply::chunks(FinalStatus::OK, None, pieces)
         .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
     let clock = crate::clock::system();
     let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
@@ -220,11 +222,10 @@ fn what_ends_a_joined_block_waits_for_flow_control() {
         let end = fails.then(|| Err(io::ErrorKind::InvalidData.into()));
         let pieces = [Ok(&b"ab"[..]), Ok(b"cd")].into_iter().chain(end);
         let pieces = futures_lite::stream::iter(pieces);
-        let mut reply =
-            Reply::chunks(Response::new(FinalStatus::OK), None, pieces).trailers(async move {
-                count.fetch_add(1, Ordering::Relaxed);
-                Ok(Trailers::new().field("grpc-status", "0"))
-            });
+        let mut reply = Reply::chunks(FinalStatus::OK, None, pieces).trailers(async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Trailers::new().field("grpc-status", "0"))
+        });
         let clock = crate::clock::system();
         let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
         let pace = std::time::Duration::MAX;

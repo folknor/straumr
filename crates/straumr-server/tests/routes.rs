@@ -33,7 +33,7 @@ impl Log {
         let log = self.clone();
         move |req, next| {
             log.add(key);
-            if let Err(reply) = headers::require_bearer(&req.head.view(), key.as_bytes()) {
+            if let Err(reply) = headers::require_bearer(&req.head(), key.as_bytes()) {
                 return reply;
             }
             next.run(req)
@@ -143,7 +143,7 @@ fn nested_sets_check_from_the_outside_in() {
         let log = log.clone();
         move |req: Request, next: SyncNext| -> Reply {
             log.add(name);
-            if req.head.view().header(name).is_none() {
+            if req.head().header(name).is_none() {
                 return Response::new(FinalStatus::FORBIDDEN).into();
             }
             next.run(req)
@@ -388,7 +388,7 @@ fn a_body_over_the_limit_meets_all_the_layers_and_no_handler() {
     let made = log.pass("larger");
     set.blocking_route(Method::POST, "/made", BodyLimit(3), log.handler("handler"))
         .sync_layer(move |mut req, next| {
-            req.body = vec![0; 4].into();
+            req.replace_content(vec![0; 4], None).unwrap();
             made(req, next)
         });
     let mut app = App::default();
@@ -450,14 +450,14 @@ fn a_rewritten_path_is_the_only_one() {
     set.blocking_route(Method::GET, "/", NONE, log.handler("root"));
     set.blocking_route(Method::GET, "/x/:id", NONE, |req| {
         assert_eq!(req.param("id").unwrap().as_str(), "a%2f");
-        Response::text(FinalStatus::OK, req.head.view().target())
+        Response::text(FinalStatus::OK, req.head().target())
     });
     let mut app = App::default();
     app.rewrite_path(trim);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let paths = Arc::clone(&seen);
     app.sync_layer(move |req, next| {
-        let path = req.head.view().path().to_owned();
+        let path = req.head().path().to_owned();
         paths.lock().unwrap().push(path);
         next.run(req)
     });
@@ -465,7 +465,7 @@ fn a_rewritten_path_is_the_only_one() {
     app.blocking_route(Method::GET, "/", NONE, log.handler("top"));
     app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
     app.blocking_route(Method::POST, "/up", BodyLimit(9), |req| {
-        let body = req.body.blocking().collect(BodyLimit(9))?;
+        let body = req.body().blocking().collect(BodyLimit(9))?;
         Ok::<_, straumr_server::BodyError>(Response::new(FinalStatus::OK).body(body))
     });
     let last = || seen.lock().unwrap().pop().unwrap();
@@ -489,7 +489,7 @@ fn a_rewritten_path_is_the_only_one() {
         assert_eq!(log.take(), [ran, ran].concat(), "{line}");
     }
     let reply = ask(&app, "GET /in/x/a%2f/?q=/", "key");
-    assert_eq!(reply.response().body_bytes(), Some(&b"/in/x/a%2f?q=/"[..]));
+    assert_eq!(reply.body_bytes(), Some(&b"/in/x/a%2f?q=/"[..]));
     // There is no redirect, so the body is there.
     let wire = b"POST /up/ HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
     let out = block_on(app.exchange(wire, straumr_server::web::Config::default())).unwrap();
@@ -541,7 +541,7 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         app.rewrite_path(move |_| to.into());
         app.rewrite_path(|_| unreachable!("the last one was none"));
         app.sync_layer(|req, next| {
-            assert_eq!(req.head.view().target(), "/a?q");
+            assert_eq!(req.head().target(), "/a?q");
             let reply = next.run(req);
             let error = reply.error().unwrap();
             assert!(error.to_string().contains("rewrite_path"));
@@ -557,7 +557,7 @@ fn a_path_that_is_rewritten_into_none_is_a_500() {
         app.blocking_route(Method::GET, "/*rest", NONE, log.handler("rest"));
         let reply = ask(&app, "GET /a?q", "");
         assert_eq!(reply.response().status(), 500, "{to}");
-        assert_eq!(reply.response().body_bytes(), Some(&b""[..]));
+        assert_eq!(reply.body_bytes(), Some(&b""[..]));
         assert!(log.take().is_empty());
         let preflight = Request::build(Method::OPTIONS, "/a?q")
             .header("host", "a")
@@ -667,7 +667,7 @@ fn values_go_from_a_layer_to_the_handler_and_back() {
         let missing: &NoValue = error.downcast_ref().unwrap();
         assert!(missing.type_name().ends_with("Tenant"), "{missing}");
         // Nothing of it goes out.
-        assert_eq!(reply.response().body_bytes(), Some(&b""[..]));
+        assert_eq!(reply.body_bytes(), Some(&b""[..]));
     }
 }
 
@@ -703,7 +703,7 @@ fn the_values_of_a_reply_outlive_its_response() {
     let mut app = App::default();
     app.route(Method::POST, "/", BodyLimit(2), |mut req| async move {
         // It hides the failure of the upload.
-        let _failed = futures_lite::AsyncReadExt::read_to_end(&mut req.body, &mut Vec::new()).await;
+        let _failed = futures_lite::AsyncReadExt::read_to_end(req.reader(), &mut Vec::new()).await;
         Reply::from(Response::new(FinalStatus::OK)).with_value(Mark("full"))
     });
     let seen = Arc::new(Mutex::new(None));
@@ -738,7 +738,7 @@ fn a_406_keeps_what_is_known_and_drops_the_body() {
     let mut app = App::default();
     app.compress(straumr_server::web::Compression::default());
     app.blocking_route(Method::GET, "/", NONE, move |_| {
-        let head = Response::new(FinalStatus::OK).header("vary", "x");
+        let head = straumr_server::Head::new(FinalStatus::OK).header("vary", "x");
         Reply::reader(head, None, Held(Arc::clone(&held))).with_value(Mark("full"))
     });
     let request = Request::build(Method::GET, "/")

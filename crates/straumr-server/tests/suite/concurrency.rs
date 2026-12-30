@@ -150,7 +150,7 @@ trait Over {
 impl Over for Request {
     async fn body_is_over(&mut self) -> bool {
         use futures_lite::AsyncReadExt;
-        matches!(self.body.read(&mut [0; 4]).await, Ok(0))
+        matches!(self.reader().read(&mut [0; 4]).await, Ok(0))
     }
 }
 
@@ -251,7 +251,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
         drop(place);
         let reply = waits.await;
         assert_eq!(reply.response().status(), 200);
-        assert_eq!(reply.response().body_bytes(), Some(&b"abc"[..]));
+        assert_eq!(reply.body_bytes(), Some(&b"abc"[..]));
     });
 }
 
@@ -405,7 +405,7 @@ fn an_async_wait_goes_on_when_it_is_woken() {
         }
     });
     app.blocking_route(Method::POST, "/", BodyLimit(9), |req: Request| {
-        let body = req.body.blocking().collect(BodyLimit(9)).unwrap();
+        let body = req.body().blocking().collect(BodyLimit(9)).unwrap();
         Response::new(FinalStatus::OK).body(body)
     });
     let server = Running::start(Server::new(app));

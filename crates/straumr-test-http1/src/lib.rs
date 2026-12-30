@@ -154,8 +154,8 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
             Ok(ServerEvent::RequestEnd) => {
                 events.push(Ev::End);
                 let response = match &upgrade_to {
-                    Some(protocol) => Response::switching_protocols(protocol),
-                    None => Response::new(straumr_http_core::FinalStatus::OK),
+                    Some(protocol) => Response::switching_protocols(protocol).into_wire(),
+                    None => Response::new(straumr_http_core::FinalStatus::OK).into_wire(),
                 };
                 conn.respond(&response, &mut out).expect("respond");
             }
@@ -260,8 +260,8 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
             Ok(ServerEvent::RequestEnd) => {
                 seen.push(Seen::End(input.len() - conn.remaining_input().len()));
                 let response = match &offer {
-                    Some(protocol) => Response::switching_protocols(protocol),
-                    None => Response::new(straumr_http_core::FinalStatus::OK),
+                    Some(protocol) => Response::switching_protocols(protocol).into_wire(),
+                    None => Response::new(straumr_http_core::FinalStatus::OK).into_wire(),
                 };
                 conn.respond(&response, &mut Vec::new()).expect("respond");
             }

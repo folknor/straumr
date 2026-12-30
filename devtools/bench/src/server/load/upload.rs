@@ -38,7 +38,7 @@ pub async fn read(mut req: Request) -> io::Result<Response> {
     let mut buf = vec![0; BUF];
     let mut total = 0;
     loop {
-        match req.body.read(&mut buf).await? {
+        match req.reader().read(&mut buf).await? {
             0 => return Ok(count(total)),
             n => total += n,
         }
@@ -46,7 +46,7 @@ pub async fn read(mut req: Request) -> io::Result<Response> {
 }
 
 pub fn read_sync(req: Request) -> io::Result<Response> {
-    let mut body = req.body.blocking();
+    let mut body = req.body().blocking();
     let mut buf = vec![0; BUF];
     let mut total = 0;
     loop {

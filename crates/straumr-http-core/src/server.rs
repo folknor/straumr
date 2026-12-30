@@ -5,7 +5,7 @@ use crate::{
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Received, TrailerMode},
     buffer::Buffer,
-    fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
+    fields::check_response_field,
     memchr::find_byte,
     message::{Announced, OutgoingBody},
     method::Kind,
@@ -335,7 +335,7 @@ fn check_interim(version: Version, phase: ResponsePhase) -> Result<(), UsageErro
 
 impl ServerConn {
     /// Whether a streamed response declared with
-    /// [`Response::content_length`] has had every byte of its body sent, so
+    /// [`crate::Head::content_length`] has had every byte of its body sent, so
     /// that only [`end_body`](Self::end_body) is left.
     #[must_use]
     pub fn length_reached(&self) -> bool {
@@ -752,8 +752,8 @@ impl ServerConn {
     /// assert!(!conn.would_hand_off(FinalStatus::FORBIDDEN));
     /// ```
     #[must_use]
-    pub fn would_hand_off(&self, status: crate::FinalStatus) -> bool {
-        let kind = response_kind(self.answer_method(), status.as_status());
+    pub fn would_hand_off(&self, status: impl Into<crate::AnswerStatus>) -> bool {
+        let kind = response_kind(self.answer_method(), status.into().as_status());
         matches!(kind, ResponseKind::HandOff(_))
     }
 
@@ -783,8 +783,8 @@ impl ServerConn {
     /// The returned [`BodyPlan`] says what is left: [`BodyPlan::None`] when
     /// `out` holds the whole response (a full body, or any answer without
     /// content: `HEAD`, 1xx, 204, 304, an upgrade), and [`BodyPlan::Stream`]
-    /// for a streamed body ([`Response::chunked`],
-    /// [`Response::content_length`]) that still has content to send. Pass
+    /// for a streamed body ([`crate::Head::chunked`],
+    /// [`crate::Head::content_length`]) that still has content to send. Pass
     /// its token to [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
     /// For `HEAD` the framing fields of the body are written but the plan is
     /// `None`, and body calls are refused. A response that says nothing of a
@@ -799,7 +799,7 @@ impl ServerConn {
     /// - the first error recorded by the [`Response`] builder;
     /// - [`UsageError::BodyNotAllowed`] for a body on 1xx, 204, 304, 101, or a
     ///   2xx to `CONNECT`, and for a 205 declared as anything but empty (a
-    ///   [`Response::content_length`] of zero is), chunked included;
+    ///   [`crate::Head::content_length`] of zero is), chunked included;
     /// - [`UsageError::UpgradeNotOffered`] for a 101 whose protocol the
     ///   request's `Upgrade` field did not offer;
     /// - [`UsageError::InvalidState`] when there is no request to answer, a
@@ -823,7 +823,7 @@ impl ServerConn {
     /// ```
     pub fn respond(
         &mut self,
-        response: &Response,
+        response: &Response<impl crate::Payload>,
         out: &mut (impl Output + ?Sized),
     ) -> Result<BodyPlan, UsageError> {
         let plan = self.prepare_response(response)?.commit(None, out);
@@ -866,7 +866,7 @@ impl ServerConn {
     /// ```
     pub fn send_informational(
         &mut self,
-        interim: &Response<crate::InterimStatus>,
+        interim: &crate::Head<crate::InterimStatus>,
         out: &mut (impl Output + ?Sized),
     ) -> Result<(), UsageError> {
         if let Some(e) = interim.error() {
@@ -988,7 +988,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"cd");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut Vec::new()).unwrap();
+    /// let plan = conn.respond(&straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(), &mut Vec::new()).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// assert_eq!(conn.progress(), Progress::WritingBody);
     /// conn.end_body(token, &mut Vec::new()).unwrap();
@@ -1305,7 +1305,7 @@ impl ServerConn {
     /// # Errors
     ///
     /// [`UsageError::BodyOverrun`] past the declared
-    /// [`Response::content_length`], or [`UsageError::InvalidState`] when
+    /// [`crate::Head::content_length`], or [`UsageError::InvalidState`] when
     /// `token` does not identify the active stream.
     ///
     /// # Examples
@@ -1317,7 +1317,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET /log HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out).unwrap();
+    /// let plan = conn.respond(&straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"line 1\n", &mut out).unwrap();
     /// conn.end_body(token, &mut out).unwrap();
@@ -1349,7 +1349,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).content_length(3), &mut out).unwrap();
+    /// let plan = conn.respond(&straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).content_length(3), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"ab", &mut out).unwrap();
     /// assert_eq!(conn.end_body(token, &mut out), Err(UsageError::BodyIncomplete{remaining:1}));
@@ -1379,7 +1379,7 @@ impl ServerConn {
     /// modifiers, response control, content handling: `content-length`,
     /// `host`, `authorization`, `set-cookie`, `content-type`, `date`, and
     /// others of those kinds). [`UsageError::TrailerNotAllowed`] for a body declared with
-    /// [`Response::content_length`]; the field errors of
+    /// [`crate::Head::content_length`]; the field errors of
     /// [`Response::header`]; [`UsageError::BodyIncomplete`] and
     /// [`UsageError::InvalidState`] as for [`end_body`](Self::end_body).
     ///
@@ -1392,7 +1392,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET /data HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out)?;
+    /// let plan = conn.respond(&straumr_http_core::Head::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out)?;
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(

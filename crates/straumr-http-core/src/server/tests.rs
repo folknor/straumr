@@ -72,7 +72,7 @@ fn test_early_streamed_response_asks_for_no_input() {
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
             .respond(
-                &Response::new(crate::FinalStatus::CONTENT_TOO_LARGE).content_length(2),
+                &crate::Head::new(crate::FinalStatus::CONTENT_TOO_LARGE).content_length(2),
                 &mut out,
             )
             .unwrap()
@@ -115,7 +115,10 @@ fn test_streamed_response_before_the_last_chunk_abandons_the_body() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Body(b"x"))));
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
+        .respond(
+            &crate::Head::new(crate::FinalStatus::OK).chunked(),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")
@@ -142,7 +145,10 @@ fn test_streamed_response_after_the_body_still_reports_the_request_end() {
         }
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
-            .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
+            .respond(
+                &crate::Head::new(crate::FinalStatus::OK).chunked(),
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected stream")
@@ -162,7 +168,7 @@ fn test_streamed_error_response_is_awaited_before_closing() {
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
         .respond(
-            &Response::new(crate::FinalStatus::BAD_REQUEST).chunked(),
+            &crate::Head::new(crate::FinalStatus::BAD_REQUEST).chunked(),
             &mut out,
         )
         .unwrap()
@@ -399,7 +405,7 @@ fn streamed_error_response_observes_the_request_version() {
         }
         assert_eq!(conn.poll().unwrap_err(), error);
         let mut out = Vec::new();
-        let response = Response::new(crate::FinalStatus::BAD_REQUEST).chunked();
+        let response = crate::Head::new(crate::FinalStatus::BAD_REQUEST).chunked();
         let BodyPlan::Stream(token) = conn.respond(&response, &mut out).unwrap() else {
             panic!("expected a streamed error response");
         };
@@ -493,7 +499,10 @@ fn test_http10_keep_alive_and_chunked_fallback() {
     assert_eq!(events(&mut conn), vec!["req /", "end"]);
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
+        .respond(
+            &crate::Head::new(crate::FinalStatus::OK).chunked(),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")

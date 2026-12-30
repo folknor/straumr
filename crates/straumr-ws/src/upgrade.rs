@@ -11,7 +11,7 @@ use crate::{AcceptPolicy, Connection, ConnectionId, Decision, RequestRefusal, Se
 /// policy that authorized it. Constructed by [`AcceptPolicy::upgrade`].
 #[derive(Debug)]
 pub struct Upgrade {
-    response: Response,
+    response: Response<straumr_http_core::Handoff>,
     connection: Connection,
 }
 
@@ -32,20 +32,14 @@ impl AcceptPolicy {
     ///
     /// ```
     /// use straumr_http_core::{RequestHead, Response};
-    /// use straumr_ws::{AcceptPolicy, Connection, ConnectionId, Endpoint, Transport};
+    /// use straumr_ws::{AcceptPolicy, ConnectionId, Endpoint, Transport, Upgrade};
     ///
     /// fn route(
     ///     head: &RequestHead<'_>,
     ///     connection: Option<ConnectionId>,
-    /// ) -> (Response, Option<Connection>) {
+    /// ) -> Result<Upgrade, Response> {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     match policy.upgrade(head, connection) {
-    ///         Ok(upgrade) => {
-    ///             let (response, connection) = upgrade.into_parts();
-    ///             (response, Some(connection))
-    ///         }
-    ///         Err(refused) => (refused.response(), None),
-    ///     }
+    ///     policy.upgrade(head, connection).map_err(|refused| refused.response())
     /// }
     /// ```
     pub fn upgrade(
@@ -63,7 +57,7 @@ impl AcceptPolicy {
 }
 
 impl Decision<'_> {
-    fn response(&self) -> Response {
+    fn response(&self) -> Response<straumr_http_core::Handoff> {
         // The HTTP writer reserves both hop-by-hop fields and supplies
         // them itself. Only the WebSocket fields belong in its header list.
         let mut response = Response::switching_protocols(fields::WEBSOCKET);
@@ -122,7 +116,7 @@ impl Upgrade {
     /// Pass these two values directly to straumr-server's `Reply::upgrade`.
     /// The opaque state can only be recovered with [`Self::recover`].
     #[must_use]
-    pub fn into_state(self) -> (Response, impl Any + Send) {
+    pub fn into_state(self) -> (Response<straumr_http_core::Handoff>, impl Any + Send) {
         (self.response, AcceptedState(self.connection))
     }
 
@@ -131,7 +125,7 @@ impl Upgrade {
     ///
     /// See [`AcceptPolicy::upgrade`] for an example.
     #[must_use]
-    pub fn into_parts(self) -> (Response, Connection) {
+    pub fn into_parts(self) -> (Response<straumr_http_core::Handoff>, Connection) {
         (self.response, self.connection)
     }
 
@@ -159,7 +153,7 @@ mod tests {
     fn raw_and_http_responses_agree() {
         use straumr_http_core::{Response, ServerConn, ServerEvent};
 
-        fn compare(raw: &[u8], response: &Response) {
+        fn compare(raw: &[u8], response: &Response<impl straumr_http_core::Payload>) {
             let mut conn = ServerConn::new();
             let head =
                 b"GET / HTTP/1.1\r\nHost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";

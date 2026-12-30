@@ -215,7 +215,7 @@ mod tests {
     }
 
     fn events(polls: Vec<(u32, Poll<io::Result<usize>>)>) -> Reader {
-        let ReplyBody::Stream(body) = Reply::sse(Slow(polls.into_iter())).body else {
+        let ReplyBody::Stream(body) = Reply::sse(Slow(polls.into_iter())).into_body() else {
             unreachable!("just made")
         };
         let Source::Async(reader) = body.source else {

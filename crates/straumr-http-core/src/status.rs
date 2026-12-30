@@ -117,11 +117,22 @@ macro_rules! subset {
         display_code!($name);
     };
 }
-subset!(FinalStatus, 101 | 200..=599);
+subset!(FinalStatus, 200..=599);
+subset!(AnswerStatus, 101 | 200..=599);
+impl From<FinalStatus> for AnswerStatus {
+    fn from(status: FinalStatus) -> Self {
+        Self(status.0)
+    }
+}
+impl PartialEq<FinalStatus> for AnswerStatus {
+    fn eq(&self, other: &FinalStatus) -> bool {
+        self.0 == other.0
+    }
+}
 subset!(InterimStatus, 102..=199);
 subset!(RefusalStatus, 400..=599);
 
-impl FinalStatus {
+impl AnswerStatus {
     /// A candidate still needs the actual request and protocol checked.
     pub const fn handoff_candidate(self) -> Option<HandOff> {
         self.0.handoff_candidate()
@@ -138,7 +149,8 @@ fn disposition_and_content_cover_all_statuses() {
         let kind = status.response_to(&crate::Method::GET);
         assert_eq!(kind.is_interim(), matches!(code, 100 | 102..=199));
         assert_eq!(kind == ResponseKind::Continue, code == 100);
-        if let Some(f) = FinalStatus::new(code) {
+        assert_eq!(FinalStatus::new(code).is_some(), code >= 200);
+        if let Some(f) = AnswerStatus::new(code) {
             assert_eq!(f.switches_protocols(), code == 101);
             assert_eq!(
                 f.handoff_candidate().is_some(),
@@ -196,7 +208,7 @@ macro_rules! registry {
 
 registry! {
     (100, CONTINUE, "Continue", ),
-    (101, SWITCHING_PROTOCOLS, "Switching Protocols", FinalStatus),
+    (101, SWITCHING_PROTOCOLS, "Switching Protocols", AnswerStatus),
     (102, PROCESSING, "Processing", InterimStatus),
     (103, EARLY_HINTS, "Early Hints", InterimStatus),
     (104, UPLOAD_RESUMPTION_SUPPORTED, "Upload Resumption Supported", InterimStatus),

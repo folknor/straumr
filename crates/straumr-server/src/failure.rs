@@ -987,8 +987,6 @@ pub(crate) fn settle<T>(read: Transfer<T>, called_back: impl FnOnce() -> bool) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverFault {
     MissingTrailers,
-    MissingSource,
-    MissingBody,
     HandoffMismatch,
     RepeatedPreparation,
     ResumedAfterFailure,
@@ -1004,8 +1002,6 @@ impl fmt::Display for DriverFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::MissingTrailers => "trailer future ended without a result",
-            Self::MissingSource => "a reply declares a body it has not",
-            Self::MissingBody => "the engine waits for a body",
             Self::HandoffMismatch => "a handoff that only one side knows of",
             Self::RepeatedPreparation => "a body is furnished once",
             Self::ResumedAfterFailure => "a body goes on after its failure",
@@ -1192,7 +1188,9 @@ ours! {
         #[cfg(feature = "web")]
         crate::web::NoValue,
         #[cfg(feature = "web")]
-        crate::web::InvalidReply,
+        crate::web::MetadataOnly,
+        #[cfg(feature = "web")]
+        crate::web::SettledErrorTooLarge,
         #[cfg(feature = "web")]
         crate::web::sse::InvalidField,
         #[cfg(feature = "web")]

@@ -47,7 +47,17 @@ impl ResponseHead {
     /// send a body with: see [`ServerConn::send_headers`].
     pub fn new(
         reply_to: ReplyTo,
-        response: &Response,
+        response: &Response<impl crate::Payload>,
+        date: Option<&HttpDate>,
+    ) -> Result<Self, UsageError> {
+        Self::from_head(reply_to, response, response.outgoing_body(), date)
+    }
+
+    /// Prepare a driver-owned source under the same rules as a complete message.
+    pub fn from_head(
+        reply_to: ReplyTo,
+        response: &crate::AnswerHead,
+        body: crate::OutgoingBody,
         date: Option<&HttpDate>,
     ) -> Result<Self, UsageError> {
         let method = reply_to.method;
@@ -60,7 +70,7 @@ impl ResponseHead {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
         response.validate()?;
-        let declared = rules.announce(response.outgoing_body())?;
+        let declared = rules.announce(body)?;
         let announced = if method.is_some() {
             declared
         } else {
@@ -79,14 +89,6 @@ impl ResponseHead {
             fields.push("date", date.as_bytes())?;
         }
         for (name, value) in own {
-            // HTTP/2 has neither. No other field has to go with them: `connection`
-            // says `upgrade` here and can name nothing else.
-            if matches!(
-                crate::fields::Role::of(name),
-                crate::fields::Role::Connection | crate::fields::Role::Upgrade
-            ) {
-                continue;
-            }
             let name = std::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
             fields.push(name, value)?;
         }
@@ -165,19 +167,19 @@ mod tests {
     /// has a body on one has it on the other, and a length is declared alike.
     #[test]
     fn test_it_agrees_with_http_1() {
-        let bodies: [fn(Response) -> Response; 7] = [
-            |r| r,
-            |r| r.body(&b""[..]),
-            |r| r.body(&b"abc"[..]),
+        let bodies: [fn(crate::Head) -> Response<crate::Wire>; 7] = [
+            |r| Response::from(r).into_wire(),
+            |r| r.body(&b""[..]).into_wire(),
+            |r| r.body(&b"abc"[..]).into_wire(),
             |r| r.content_length(0),
             |r| r.content_length(3),
-            Response::chunked,
-            |r| r.header("connection", "close"),
+            crate::Head::chunked,
+            |r| Response::from(r.header("connection", "close")).into_wire(),
         ];
         for method in [Method::GET, Method::HEAD, Method::POST] {
             for code in 200..=599 {
                 for body in bodies {
-                    let response = body(Response::new(FinalStatus::new(code).unwrap()));
+                    let response = body(crate::Head::new(FinalStatus::new(code).unwrap()));
                     let undeclared = Response::new(FinalStatus::new(code).unwrap());
                     let head = ResponseHead::new(token(&method), &response, Some(&date()));
                     let mut one = crate::ServerConn::new();
@@ -199,7 +201,7 @@ mod tests {
                                 .find_map(|line| line.strip_prefix("content-length: "));
                             assert_eq!(length.as_ref().map(|(_, n)| &n[..]), said, "{code}");
                             // To HEAD zero has to be declared, or known of 205.
-                            if method == Method::HEAD && response == undeclared {
+                            if method == Method::HEAD && response == undeclared.into_wire() {
                                 let reset = (code == 205).then_some("0");
                                 assert_eq!(said, reset, "{code}");
                             }
@@ -271,10 +273,10 @@ mod tests {
 
         let before = conn.output().to_vec();
         for response in [
-            Response::new(FinalStatus::NO_CONTENT),
-            Response::new(FinalStatus::OK),
-            Response::new(FinalStatus::OK).chunked(),
-            Response::text(FinalStatus::OK, "page"),
+            Response::new(FinalStatus::NO_CONTENT).into_wire(),
+            Response::new(FinalStatus::OK).into_wire(),
+            crate::Head::new(FinalStatus::OK).chunked(),
+            Response::text(FinalStatus::OK, "page").into_wire(),
         ] {
             assert!(ResponseHead::new(wire_reply, &response, Some(&date())).is_err());
             let head = ResponseHead::new(token(&method), &response, Some(&date())).unwrap();
@@ -294,10 +296,10 @@ mod tests {
     fn a_response_to_an_unknown_method_is_a_head_alone() {
         let too_large = FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE;
         for response in [
-            Response::new(too_large),
-            Response::text(too_large, "detail"),
-            Response::new(too_large).body(&b""[..]),
-            Response::new(too_large).chunked(),
+            Response::new(too_large).into_wire(),
+            Response::text(too_large, "detail").into_wire(),
+            Response::new(too_large).body(&b""[..]).into_wire(),
+            crate::Head::new(too_large).chunked(),
         ] {
             let response = response.header("X-A", "1");
             let head = ResponseHead::new(unknown(), &response, Some(&date())).unwrap();
@@ -324,8 +326,11 @@ mod tests {
         assert_eq!(names, ["content-length", "date", "x-a"]);
         for (method, response) in [
             (Method::GET, Response::switching_protocols("websocket")),
-            (Method::GET, Response::new(FinalStatus::SWITCHING_PROTOCOLS)),
-            (Method::CONNECT, Response::new(FinalStatus::OK)),
+            (
+                Method::GET,
+                Response::switching_protocols("a").without_header("upgrade"),
+            ),
+            (Method::CONNECT, Response::tunnel()),
         ] {
             let refused = ResponseHead::new(token(&method), &response, Some(&date())).unwrap_err();
             assert_eq!(
@@ -348,7 +353,7 @@ mod tests {
 
     #[test]
     fn names_are_lowercased_and_nothing_else_changes() {
-        let response = Response::new(FinalStatus::OK)
+        let response = crate::Head::new(FinalStatus::OK)
             .header("Set-Cookie", "A=B")
             .header("x-low", b"\xffX")
             .header("SET-cookie", "")

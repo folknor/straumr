@@ -35,6 +35,19 @@ conn.respond(&Response::text(FinalStatus::OK, "ok"), &mut out)?;
 # Ok::<(), std::io::Error>(())
 ```
 
+## Sending a response
+
+A `Head` holds a final status and application fields. Add all the bytes with
+`head.body(bytes)`, or supply them after the head with `head.content_length(n)`
+or `head.chunked()`. The latter two are for drivers that handle the body plan.
+On HEAD and 304 a declared length describes the representation alone.
+Both engines check the declaration against the request method and status.
+
+Use `Response::switching_protocols(product)` for a 101 and
+`Response::tunnel()` for a successful CONNECT. A 426 advertises protocols
+with `Response::upgrade_required(products)`. Inspect products with
+`upgrade_protocol()`. Only the HTTP/1 writer generates the paired fields.
+
 ## License and acknowledgements
 
 Dual-licensed under MIT or Apache-2.0, at your option.

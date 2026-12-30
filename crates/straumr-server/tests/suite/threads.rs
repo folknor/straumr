@@ -36,7 +36,7 @@ fn get(path: &str) -> Vec<u8> {
 #[test]
 fn plain_handlers_layers_and_errors() {
     fn echo(req: Request) -> io::Result<Response> {
-        let data = req.body.blocking().collect(BodyLimit(1 << 20))?;
+        let data = req.body().blocking().collect(BodyLimit(1 << 20))?;
         Ok(Response::new(straumr_server::FinalStatus::OK).body(data))
     }
     let mut app = App::default();
@@ -237,7 +237,7 @@ fn shutdown_with_requests_in_flight() {
         "/upload",
         BodyLimit(10),
         |req| -> io::Result<Response> {
-            let data = req.body.blocking().collect(BodyLimit(10))?;
+            let data = req.body().blocking().collect(BodyLimit(10))?;
             Ok(Response::new(straumr_server::FinalStatus::OK).body(data))
         },
     );
@@ -332,7 +332,7 @@ fn drain_ends_on_time() {
     );
     app.blocking_route(straumr_server::Method::POST, "/", BodyLimit(10), |req| {
         // A cancelled read must end `read_to_end`, not spin in it.
-        let error = req.body.blocking().read_to_end(&mut Vec::new());
+        let error = req.body().blocking().read_to_end(&mut Vec::new());
         assert_eq!(error.unwrap_err().kind(), ErrorKind::ConnectionAborted);
         Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
@@ -374,18 +374,14 @@ fn slow_clients() {
         BodyLimit(1 << 20),
         move |req| {
             entered.send(()).unwrap();
-            let result = req.body.blocking().collect(BodyLimit(1 << 20));
+            let result = req.body().blocking().collect(BodyLimit(1 << 20));
             tx.send(result.as_ref().err().map(BodyError::io_kind))
                 .unwrap();
             result.map(|data| Response::new(straumr_server::FinalStatus::OK).body(data))
         },
     );
     app.blocking_route(straumr_server::Method::GET, "/large", BodyLimit(0), |_| {
-        Reply::reader(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            io::repeat(7),
-        )
+        Reply::reader(straumr_server::FinalStatus::OK, None, io::repeat(7))
     });
     let (events, failures) = mpsc::sync_channel(16);
     let mut server = Server::new(app).with_events(events);
@@ -522,54 +518,38 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
 fn producers() -> App {
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/lines", BodyLimit(0), |_| {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            |out| {
-                writeln!(out, "one")?;
-                out.flush()?;
-                out.flush()?;
-                writeln!(out, "two")
-            },
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, None, |out| {
+            writeln!(out, "one")?;
+            out.flush()?;
+            out.flush()?;
+            writeln!(out, "two")
+        })
     });
     for (path, len) in [("/exact", 40_000), ("/short", 40_001), ("/long", 39_999)] {
         app.blocking_route(straumr_server::Method::GET, path, BodyLimit(0), move |_| {
-            Reply::writer(
-                Response::new(straumr_server::FinalStatus::OK),
-                Some(len),
-                |out| out.write_all(&[b'x'; 40_000]),
-            )
+            Reply::writer(straumr_server::FinalStatus::OK, Some(len), |out| {
+                out.write_all(&[b'x'; 40_000])
+            })
         });
     }
     app.blocking_route(straumr_server::Method::GET, "/late", BodyLimit(0), |_| {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            Some(3),
-            |out| {
-                out.write_all(b"abc")?;
-                out.flush()?;
-                Err(ErrorKind::Other.into())
-            },
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, Some(3), |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
     });
     app.blocking_route(straumr_server::Method::GET, "/failed", BodyLimit(0), |_| {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            |out| {
-                out.write_all(b"abc")?;
-                out.flush()?;
-                Err(ErrorKind::Other.into())
-            },
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, None, |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
     });
     app.blocking_route(straumr_server::Method::GET, "/zero", BodyLimit(0), |_| {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            Some(0),
-            |out| out.write_all(b"x"),
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, Some(0), |out| {
+            out.write_all(b"x")
+        })
     });
     app
 }
@@ -664,7 +644,7 @@ fn a_body_does_not_outlive_its_handler() {
         "/",
         BodyLimit(100),
         move |req| {
-            let mut body = req.body.blocking();
+            let mut body = req.body().blocking();
             tx.send(thread::spawn(move || body.read(&mut [0; 8])))
                 .unwrap();
             waits.lock().unwrap().recv_timeout(patience()).unwrap();
@@ -711,7 +691,7 @@ fn one_worker_serves_nested_synchronous_calls() {
         BodyLimit(10),
         |req| -> io::Result<Response> {
             Ok(Response::new(straumr_server::FinalStatus::OK)
-                .body(req.body.blocking().collect(BodyLimit(10))?))
+                .body(req.body().blocking().collect(BodyLimit(10))?))
         },
     );
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
@@ -755,11 +735,9 @@ fn limited_routes_share_the_app_offload_budget() {
 #[test]
 fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
     fn writer() -> Reply {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            |out| out.write_all(b"escaped"),
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, None, |out| {
+            out.write_all(b"escaped")
+        })
     }
     let mut app = App::default();
     app.layer(|req, next| async move {
@@ -768,16 +746,14 @@ fn a_layer_that_wraps_a_body_stays_under_the_worker_limit() {
             return reply;
         }
         match reply.into_forwarded_reader() {
-            Ok(reader) => {
-                Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, reader)
-            }
+            Ok(reader) => Reply::stream(straumr_server::FinalStatus::OK, None, reader),
             Err(error) => error.into(),
         }
     });
     // What a layer makes in place of the handler is no different, also where
     // there is no handler.
     app.layer(|req, next| async move {
-        if req.head.view().target() == "/body" {
+        if req.head().target() == "/body" {
             return next.run(req).await;
         }
         writer()
@@ -814,15 +790,11 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
     let (tx, rx) = mpsc::channel();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
         let (tx, handler) = (tx.clone(), thread::current().id());
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            move |out| {
-                tx.send(handler == thread::current().id()).unwrap();
-                out.write_all(b"in place")
-            },
-        )
-        .compress(&req.head.view())
+        Reply::writer(straumr_server::FinalStatus::OK, None, move |out| {
+            tx.send(handler == thread::current().id()).unwrap();
+            out.write_all(b"in place")
+        })
+        .compress(&req.head())
     });
     let server = Running::start(Server::new(app));
     let reply = server.ask(b"HEAD / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n");
@@ -876,16 +848,12 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
     let gate = std::sync::Mutex::new(Some(gate));
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
         let gate = gate.lock().unwrap().take().unwrap();
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            None,
-            move |_| {
-                // Not for ever, should the budget not end it.
-                let _released = gate.recv_timeout(patience());
-                Ok(())
-            },
-        )
-        .compress(&req.head.view())
+        Reply::writer(straumr_server::FinalStatus::OK, None, move |_| {
+            // Not for ever, should the budget not end it.
+            let _released = gate.recv_timeout(patience());
+            Ok(())
+        })
+        .compress(&req.head())
     });
     let listener = TcpListener::loopback();
     let mut peer = TcpStream::connect_timeout(
@@ -919,30 +887,22 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
 fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/full", BodyLimit(0), |_| {
-        Reply::writer(
-            Response::new(straumr_server::FinalStatus::OK),
-            Some(16_384),
-            |out| {
-                out.write_all(&[b'x'; 16_384])?;
-                assert_eq!(out.write(&[])?, 0);
-                out.flush()?;
-                Err(ErrorKind::Other.into())
-            },
-        )
+        Reply::writer(straumr_server::FinalStatus::OK, Some(16_384), |out| {
+            out.write_all(&[b'x'; 16_384])?;
+            assert_eq!(out.write(&[])?, 0);
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
     });
     app.blocking_route(
         straumr_server::Method::GET,
         "/ignored",
         BodyLimit(0),
         |_| {
-            Reply::writer(
-                Response::new(straumr_server::FinalStatus::OK),
-                Some(0),
-                |out| {
-                    assert!(out.write_all(b"x").is_err());
-                    Ok(())
-                },
-            )
+            Reply::writer(straumr_server::FinalStatus::OK, Some(0), |out| {
+                assert!(out.write_all(b"x").is_err());
+                Ok(())
+            })
         },
     );
     let server = Running::start(Server::new(app));
@@ -957,7 +917,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     use straumr_server::{Cancelled, FailureCause};
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::POST, "/", BodyLimit(1), |req| {
-        let error = req.body.blocking().collect(BodyLimit(1)).unwrap_err();
+        let error = req.body().blocking().collect(BodyLimit(1)).unwrap_err();
         assert_eq!(error.io_kind(), ErrorKind::TimedOut);
         Response::new(straumr_server::FinalStatus::BAD_REQUEST)
     });
@@ -1035,7 +995,7 @@ fn the_blocking_server_needs_no_worker_whatever_thread_it_is_on() {
         BodyLimit(10),
         |req| -> io::Result<Response> {
             Ok(Response::new(straumr_server::FinalStatus::OK)
-                .body(req.body.blocking().collect(BodyLimit(10))?))
+                .body(req.body().blocking().collect(BodyLimit(10))?))
         },
     );
     let server = Running::start(Server::new(app));
@@ -1077,7 +1037,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
     for (silence, total) in [(SHORT, Duration::MAX), (BEYOND, SHORT)] {
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
-            Reply::stream(Response::new(straumr_server::FinalStatus::OK), None, Silent)
+            Reply::stream(straumr_server::FinalStatus::OK, None, Silent)
         });
         let listener = TcpListener::loopback();
         let mut peer = TcpStream::connect_timeout(
