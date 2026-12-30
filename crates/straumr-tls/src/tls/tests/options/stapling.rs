@@ -40,7 +40,7 @@ fn an_unreadable_stapled_crl_is_refused() {
         .enumerate()
     {
         use crate::tls::{CrlLimits, CrlRefreshError};
-        let inspected = crate::x509::CertificateRevocationList::from_der(der.clone()).unwrap();
+        let inspected = crate::x509::CrlInspection::from_der(der.clone()).unwrap();
         let cause = inspected.check_admission().unwrap_err();
         assert!(matches!(
             (index, &cause),

@@ -63,6 +63,7 @@ pub fn validity() -> Validity {
         Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date"),
         Time::utc_checked(2044, 1, 1, 0, 0, 0).expect("valid fixture date"),
     )
+    .unwrap()
 }
 
 pub struct Keys {
@@ -162,7 +163,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         GeneralName::Ip([0x20; 16].into()),
         GeneralName::Email("a@fuzz.example".into()),
         GeneralName::Uri("https://fuzz.example/".into()),
-        GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
+        GeneralName::DirectoryName(ca_certificate.subject()),
     ])
     .unwrap();
     let own = PolicyOid::from(OidBuf::from_arcs(&[2, 999, 1]).unwrap());
@@ -187,7 +188,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     };
     let precertificate = server(ct_poison());
     let data = reconstruct_precert_tbs(&precertificate).unwrap();
-    let issuer = ca_certificate.spki_der().unwrap();
+    let issuer = ca_certificate.spki_der();
     let vouched = sct(|sct| sct.signed_data_for_precert(issuer, &data).unwrap());
     let leaf = server(sct_list(&parse_sct_list(&framed(&framed(&vouched))).unwrap()).unwrap());
 
@@ -202,7 +203,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
             excluded: &straumr_tls::x509::Subtree::from_names(&[
                 dns("no.fuzz.example"),
                 GeneralName::Uri(".fuzz.example".into()),
-                GeneralName::DirectoryName(ca_certificate.subject().unwrap()),
+                GeneralName::DirectoryName(ca_certificate.subject()),
             ]),
         })
         .unwrap(),
@@ -313,7 +314,7 @@ pub fn requests() -> [CertificationRequest; 3] {
             GeneralName::Ip([192, 0, 2, 1].into()),
             GeneralName::Email("a@fuzz.example".into()),
             GeneralName::Uri("https://fuzz.example/".into()),
-            GeneralName::DirectoryName(CERTIFICATES.ca.subject().unwrap()),
+            GeneralName::DirectoryName(CERTIFICATES.ca.subject()),
         ])
         .unwrap(),
         // The CA does not go by these.
@@ -329,7 +330,7 @@ pub fn requests() -> [CertificationRequest; 3] {
 
 /// A list of the CA with nobody on it, and one with several.
 pub fn crls() -> [CertificateRevocationList; 2] {
-    let issuer = CERTIFICATES.ca.subject().unwrap();
+    let issuer = CERTIFICATES.ca.subject();
     let builder = |number| {
         CrlBuilder::new(
             &issuer,

@@ -32,6 +32,10 @@ pub(crate) struct Envelope<'a> {
     pub tbs: &'a [u8],
     pub algorithm: AlgorithmIdentifier<'a>,
     pub signature: &'a [u8],
+    // The enclosing sequence ends at the end of the input, including
+    // BasicOCSPResponse which is the last OCTET STRING in the response.
+    after_tbs: usize,
+    after_signature: usize,
 }
 
 impl<'a> Envelope<'a> {
@@ -40,6 +44,7 @@ impl<'a> Envelope<'a> {
     pub(crate) fn read(fields: &mut Reader<'a>) -> Result<Self, Error> {
         let tbs = fields.read_element()?.encoded();
         Reader::only_sequence(tbs)?;
+        let after_tbs = fields.remaining().len();
         let algorithm = AlgorithmIdentifier::read(fields)?;
         // A whole number of octets, as every algorithm here has it.
         let signature = fields.read_bit_string()?;
@@ -47,7 +52,18 @@ impl<'a> Envelope<'a> {
             tbs,
             algorithm,
             signature,
+            after_tbs,
+            after_signature: fields.remaining().len(),
         })
+    }
+
+    pub(super) fn tbs_range(self, end: usize) -> Range<usize> {
+        let end = end - self.after_tbs;
+        end - self.tbs.len()..end
+    }
+    fn signature_range(self, end: usize) -> Range<usize> {
+        let end = end - self.after_signature;
+        end - self.signature.len()..end
     }
 
     /// Reads a structure that has nothing else and is all there is in `der`.
@@ -59,6 +75,11 @@ impl<'a> Envelope<'a> {
         let envelope = Self::read(&mut fields)?;
         fields.finish()?;
         Ok(envelope)
+    }
+
+    /// RFC 5280 requires equality including the parameters in both signed structures.
+    pub(super) fn agrees(inner: AlgorithmIdentifier<'_>, outer: AlgorithmIdentifier<'_>) -> bool {
+        inner == outer
     }
 
     /// Refuses one without a signature.
@@ -75,6 +96,9 @@ impl<'a> Envelope<'a> {
 pub(crate) struct Signed<'a>(Envelope<'a>);
 
 impl<'a> Signed<'a> {
+    pub(super) fn envelope(self) -> Envelope<'a> {
+        self.0
+    }
     /// The SEQUENCE that the signature is over, with tag and length.
     pub(crate) fn tbs(self) -> &'a [u8] {
         self.0.tbs
@@ -98,29 +122,39 @@ impl<'a> Signed<'a> {
 /// A [`Signed`] for whoever keeps the DER it was read out of: where the parts lie in that,
 /// and the algorithm, read once.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct KeptSignature(KeptEnvelope);
-
+pub(crate) struct KeptSignature {
+    der: Arc<Vec<u8>>,
+    tbs: Range<usize>,
+    signature: Range<usize>,
+    algorithm: KeptAlgorithm,
+}
 impl KeptSignature {
-    pub(crate) fn of(whole: &Arc<Vec<u8>>, signed: Signed<'_>) -> Self {
-        Self(KeptEnvelope::of(whole, signed.0))
+    pub(crate) fn of(whole: &Arc<Vec<u8>>, signed: Signed<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            der: Arc::clone(whole),
+            tbs: signed.0.tbs_range(whole.len()),
+            signature: signed.0.signature_range(whole.len()),
+            algorithm: signed.algorithm()?.keep(),
+        })
     }
-
     pub(crate) fn algorithm_oid(&self) -> Oid<'_> {
-        self.0.algorithm_oid()
+        self.algorithm().oid()
     }
-
-    pub(crate) fn algorithm(&self) -> Result<SignatureAlgorithmIdentifier<'_>, Error> {
-        self.0.algorithm()
+    pub(crate) fn algorithm(&self) -> SignatureAlgorithmIdentifier<'_> {
+        self.algorithm.get()
     }
-
     pub(crate) fn evidence(&self) -> Evidence<'_> {
-        self.0.evidence()
+        Evidence {
+            algorithm: Ok(self.algorithm()),
+            tbs: &self.der[self.tbs.clone()],
+            signature: &self.der[self.signature.clone()],
+        }
     }
     pub(crate) fn der(&self) -> &[u8] {
-        &self.0.der
+        &self.der
     }
     pub(crate) fn into_der(self) -> Vec<u8> {
-        Arc::unwrap_or_clone(self.0.der)
+        Arc::unwrap_or_clone(self.der)
     }
 }
 
@@ -138,8 +172,8 @@ impl KeptEnvelope {
     pub(super) fn of(whole: &Arc<Vec<u8>>, envelope: Envelope<'_>) -> Self {
         Self {
             der: Arc::clone(whole),
-            tbs: place(whole, envelope.tbs),
-            signature: place(whole, envelope.signature),
+            tbs: envelope.tbs_range(whole.len()),
+            signature: envelope.signature_range(whole.len()),
             algorithm: SignatureAlgorithmIdentifier::read(&envelope.algorithm)
                 .map(SignatureAlgorithmIdentifier::keep)
                 .map_err(|error| (envelope.algorithm.oid().into(), error)),
@@ -172,7 +206,10 @@ impl KeptEnvelope {
         Ok(self.evidence())
     }
 
-    fn evidence(&self) -> Evidence<'_> {
+    pub(super) fn der(&self) -> &[u8] {
+        &self.der
+    }
+    pub(super) fn evidence(&self) -> Evidence<'_> {
         let whole = &self.der;
         Evidence {
             algorithm: self.algorithm(),
@@ -180,29 +217,6 @@ impl KeptEnvelope {
             signature: &whole[self.signature.clone()],
         }
     }
-}
-
-/// Where `part` lies in `whole`, which it was read out of.
-pub(crate) fn place(whole: &[u8], part: &[u8]) -> Range<usize> {
-    checked_range(&Reader::new(whole), part).expect("located field in this document")
-}
-
-fn checked_range(reader: &Reader<'_>, part: &[u8]) -> Option<Range<usize>> {
-    if part.is_empty() {
-        return Some(0..0);
-    }
-    let whole = reader.remaining();
-    let start = part.as_ptr().addr().checked_sub(whole.as_ptr().addr())?;
-    let range = start..start.checked_add(part.len())?;
-    core::ptr::eq(whole.get(range.clone())?, part).then_some(range)
-}
-
-#[test]
-fn equal_bytes_in_another_document_are_not_a_location() {
-    let data = alloc::vec![1, 2, 1, 2];
-    let other = data.clone();
-    assert_eq!(checked_range(&Reader::new(&data), &data[2..]), Some(2..4));
-    assert_eq!(checked_range(&Reader::new(&data), &other[2..]), None);
 }
 
 /// A signature with what it is over. Certificates, requests, CRLs and OCSP responses are all
@@ -238,6 +252,27 @@ impl<'a> Signed<'a> {
     }
 }
 impl<'a> SignatureInput<'a> {
+    pub(super) fn stored(
+        algorithm: SignatureAlgorithmIdentifier<'a>,
+        tbs: &'a [u8],
+        signature: &'a [u8],
+    ) -> Self {
+        Self {
+            algorithm,
+            tbs,
+            signature,
+        }
+    }
+    pub(super) fn signature(self) -> &'a [u8] {
+        self.signature
+    }
+    pub(super) fn evidence(self) -> Evidence<'a> {
+        Evidence {
+            algorithm: Ok(self.algorithm),
+            tbs: self.tbs,
+            signature: self.signature,
+        }
+    }
     pub(crate) fn algorithm(self) -> SignatureAlgorithmIdentifier<'a> {
         self.algorithm
     }

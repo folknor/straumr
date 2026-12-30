@@ -37,11 +37,10 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Range;
 
 use super::extension::{ExtensionRef, Extensions};
 use super::fault::{ExtensionsField, NameField, NameRule, TimeField};
-use super::signed::{Envelope, KeptSignature, Signed, place};
+use super::signed::{Envelope, KeptEnvelope, Signed};
 use super::time::read_time;
 use super::{
     CertSigner, CrlNumber, Error, Fault, Name, SerialNumber, SignatureAlgId, Time, ToName,
@@ -198,13 +197,28 @@ pub struct RevokedCertificate {
 }
 
 /// A signed DER list with checked structure and unique revoked serials.
-/// Inspection preserves absent or invalid numbers and defers decoding the
-/// signature parameters. Use [Self::check_admission] before configuration.
+/// Signature parameters and any number are decoded at construction.
+/// Configuration also requires a number, checked by [Self::check_admission].
 /// Cloning shares the DER.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CertificateRevocationList(Arc<Listed>);
+pub struct CertificateRevocationList {
+    inspection: CrlInspection,
+    algorithm: super::KeptAlgorithm,
+    number: Option<CrlNumber>,
+}
+
+/// A peer staple requests coverage even when unusable. Its refusal must
+/// survive until the path is known, without making it a usable list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CrlInspection(Arc<Listed>);
 
 impl core::fmt::Debug for CertificateRevocationList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.inspection.fmt(f)
+    }
+}
+
+impl core::fmt::Debug for CrlInspection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CertificateRevocationList")
             .field("der_len", &self.0.signed.der().len())
@@ -218,10 +232,9 @@ struct Listed {
     issuer: Name,
     this_update: Time,
     next_update: Option<Time>,
-    signed: KeptSignature,
+    signed: KeptEnvelope,
     number: Result<Option<CrlNumber>, Error>,
-    /// Where in `der` the contents of `revokedCertificates` lie.
-    entries: Range<usize>,
+    entries: Vec<RevokedCertificate>,
     /// Where each listed serial's magnitude lies in `der`, sorted by the
     /// magnitude's bytes, so a lookup is a binary search.
     serials: SerialIndex,
@@ -235,35 +248,35 @@ use build::{crl_reason_extension, encode_tbs_cert_list};
 /// A list that ends before it begins is never current, so it could neither revoke
 /// anything nor say that something is not revoked.
 fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Error> {
-    if this_update.current_through(next_update, this_update) {
+    if super::time::Window::crl(this_update, next_update)
+        .check(&this_update.unix_seconds())
+        .is_ok()
+    {
         Ok(())
     } else {
         Err(Error::Malformed(Fault::CrlWindow))
     }
 }
 
-/// The prefix key in SortedSerial preserves lexicographic order, so searches
-/// compare the original magnitudes without recomputing that key.
+/// Positions in wire order, sorted by serial for binary search.
 #[derive(PartialEq, Eq)]
-struct SerialIndex(Vec<Range<usize>>);
-
+struct SerialIndex(Vec<usize>);
 impl SerialIndex {
     fn len(&self) -> usize {
         self.0.len()
     }
-    fn new(der: &[u8], serials: Vec<SortedSerial<'_>>) -> Result<Self, Error> {
-        Ok(Self(
-            sort_distinct(serials)?
-                .iter()
-                .map(|serial| place(der, serial.magnitude))
-                .collect(),
-        ))
+    fn new(entries: &[RevokedCertificate]) -> Result<Self, Error> {
+        let mut positions: Vec<_> = (0..entries.len()).collect();
+        let key = |i: &usize| SortedSerial::new(entries[*i].serial.magnitude());
+        positions.sort_unstable_by_key(key);
+        if positions.windows(2).any(|p| key(&p[0]) == key(&p[1])) {
+            return Err(Error::Malformed(Fault::CrlDuplicateSerial));
+        }
+        Ok(Self(positions))
     }
-
-    fn contains(&self, der: &[u8], serial: &SerialNumber) -> bool {
-        let magnitude = serial.magnitude();
+    fn contains(&self, entries: &[RevokedCertificate], serial: &SerialNumber) -> bool {
         self.0
-            .binary_search_by(|range| der[range.clone()].cmp(magnitude))
+            .binary_search_by(|&i| entries[i].serial.magnitude().cmp(serial.magnitude()))
             .is_ok()
     }
 }
@@ -315,10 +328,7 @@ struct Frame<'a> {
     issuer: Name,
     this_update: Time,
     next_update: Option<Time>,
-    /// The contents of `revokedCertificates`, empty if there is none.
-    entries: &'a [u8],
-    /// The serial numbers of the entries, in their order.
-    serials: Vec<SortedSerial<'a>>,
+    entries: Vec<RevokedCertificate>,
     number: Result<Option<CrlNumber>, Error>,
 }
 
@@ -333,7 +343,7 @@ impl<'a> Frame<'a> {
         }
         // RFC 5280 §5.1.1.2: both MUST be the same, parameters included. Which of them is
         // weak would otherwise be up to whoever changed the one that is not signed.
-        if AlgorithmIdentifier::read(&mut seq)? != signed.raw_algorithm() {
+        if !Envelope::agrees(AlgorithmIdentifier::read(&mut seq)?, signed.raw_algorithm()) {
             return Err(CrlError::AlgorithmMismatch);
         }
         // Whoever has the list goes by its issuer to say which certificates it is about.
@@ -358,18 +368,23 @@ impl<'a> Frame<'a> {
         } else {
             &[]
         };
-        let mut serials = Vec::new();
+
         let mut has_extensions = false;
         let mut rest = Reader::new(entries);
+        let mut entries = Vec::new();
         while !rest.is_empty() {
-            let index = serials.len();
+            let index = entries.len();
             budget.admit(0, index + 1)?;
             let entry = Entry::read(&mut rest, index).map_err(|e| match e {
                 CrlError::Invalid(cause) => CrlError::Entry(index, cause),
                 other => other,
             })?;
             has_extensions |= entry.has_extensions;
-            serials.push(SortedSerial::new(entry.serial.magnitude()));
+            entries.push(RevokedCertificate {
+                serial: SerialNumber::from_der_integer(entry.serial),
+                revocation_date: entry.revocation_date,
+                reason: entry.reason,
+            });
         }
         let extensions = Extensions::read_last_field(ExtensionsField::Crl, seq, 0)?;
         has_extensions |= !extensions.is_empty();
@@ -384,7 +399,6 @@ impl<'a> Frame<'a> {
             this_update,
             next_update,
             entries,
-            serials,
             number: read_crl_extensions(&extensions)?,
         })
     }
@@ -447,10 +461,6 @@ impl<'a> Entry<'a> {
             reason,
             has_extensions,
         })
-    }
-
-    fn read_again(list: &mut Reader<'a>) -> Self {
-        Self::read(list, 0).expect("every entry is read when the CRL is made")
     }
 }
 
@@ -527,7 +537,7 @@ fn read_number(value: &[u8]) -> Result<CrlNumber, Error> {
     Ok(CrlNumber::from_der_integer(n))
 }
 
-impl CertificateRevocationList {
+impl CrlInspection {
     /// Reads all of a CRL. It is refused, as a certificate would be, for anything that is
     /// not strict DER or left over, for an extension that is there twice, and for more extensions than
     /// [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows in one list. So it is if
@@ -564,20 +574,19 @@ impl CertificateRevocationList {
             this_update,
             next_update,
             entries,
-            serials,
             number,
         } = Frame::read(&der, budget)?;
-        let serials = SerialIndex::new(&der, serials)?;
+        let serials = SerialIndex::new(&entries)?;
         let listed = Listed {
             issuer,
             this_update,
             next_update,
-            signed: KeptSignature::of(&der, signed),
+            signed: KeptEnvelope::of(&der, signed.envelope()),
             number,
-            entries: place(&der, entries),
+            entries,
             serials,
         };
-        Ok(CertificateRevocationList(Arc::new(listed)))
+        Ok(Self(Arc::new(listed)))
     }
 
     /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
@@ -688,28 +697,94 @@ impl CertificateRevocationList {
         self.0.number.as_ref().map(Option::as_ref).map_err(|e| *e)
     }
 
-    /// The `revokedCertificates` entries, in the order the CRL lists them;
-    /// empty if the field is absent. This decodes them all, and
-    /// [`contains_serial`](Self::contains_serial) does without.
-    pub fn entries(&self) -> Vec<RevokedCertificate> {
-        let mut out = Vec::with_capacity(self.0.serials.len());
-        let mut rest = Reader::new(&self.0.signed.der()[self.0.entries.clone()]);
-        while !rest.is_empty() {
-            let entry = Entry::read_again(&mut rest);
-            out.push(RevokedCertificate {
-                serial: SerialNumber::from_der_integer(entry.serial),
-                revocation_date: entry.revocation_date,
-                reason: entry.reason,
-            });
-        }
-        out
+    pub fn entries(&self) -> &[RevokedCertificate] {
+        &self.0.entries
     }
 
     /// Checks whether the CRL lists this serial number.
     pub fn contains_serial(&self, serial: &SerialNumber) -> bool {
-        self.0.serials.contains(self.0.signed.der(), serial)
+        self.0.serials.contains(&self.0.entries, serial)
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+impl CrlInspection {
+    pub fn into_list(self) -> Result<CertificateRevocationList, CrlError> {
+        let algorithm = self
+            .signature_algorithm()
+            .map_err(CrlError::InvalidAlgorithm)?
+            .keep();
+        let number = self.0.number.clone().map_err(CrlError::InvalidNumber)?;
+        Ok(CertificateRevocationList {
+            inspection: self,
+            algorithm,
+            number,
+        })
+    }
+}
+
+impl CertificateRevocationList {
+    pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
+        CrlInspection::from_der(der)?.into_list()
+    }
+    pub fn from_der_with_budget(
+        der: Vec<u8>,
+        budget: super::ParseBudget,
+    ) -> Result<Self, CrlError> {
+        CrlInspection::from_der_with_budget(der, budget)?.into_list()
+    }
+    pub fn from_pem(pem: &str) -> Result<Self, CrlError> {
+        CrlInspection::from_pem(pem)?.into_list()
+    }
+    pub fn from_pem_with_budget(pem: &str, budget: super::ParseBudget) -> Result<Self, CrlError> {
+        CrlInspection::from_pem_with_budget(pem, budget)?.into_list()
+    }
+    pub(crate) fn inspected(&self) -> &CrlInspection {
+        &self.inspection
+    }
+    pub fn to_der(&self) -> &[u8] {
+        self.inspection.to_der()
+    }
+    pub fn to_pem(&self) -> String {
+        self.inspection.to_pem()
+    }
+    pub fn issuer(&self) -> &Name {
+        self.inspection.issuer()
+    }
+    pub fn this_update(&self) -> Time {
+        self.inspection.this_update()
+    }
+    pub fn next_update(&self) -> Option<Time> {
+        self.inspection.next_update()
+    }
+    pub fn signature_algorithm(&self) -> super::SignatureAlgorithmIdentifier<'_> {
+        self.algorithm.get()
+    }
+    pub fn signature_algorithm_oid(&self) -> Oid<'_> {
+        self.signature_algorithm().oid()
+    }
+    pub fn verify_signature_with(&self, key: &AnyPublicKey) -> Result<(), Error> {
+        self.inspection.verify_signature_with(key)
+    }
+    pub fn verify_signature_with_policy(
+        &self,
+        key: &AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<(), super::Unverified> {
+        self.inspection.verify_signature_with_policy(key, policy)
+    }
+    pub fn check_admission(&self) -> Result<(), CrlError> {
+        self.crl_number().ok_or(CrlError::MissingNumber).map(drop)
+    }
+    pub fn crl_number(&self) -> Option<&CrlNumber> {
+        self.number.as_ref()
+    }
+    pub fn entries(&self) -> &[RevokedCertificate] {
+        self.inspection.entries()
+    }
+    pub fn contains_serial(&self, serial: &SerialNumber) -> bool {
+        self.inspection.contains_serial(serial)
+    }
+}

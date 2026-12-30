@@ -132,8 +132,7 @@ fn mozilla_bundle() {
             continue;
         }
         // Its name can be the very thing that is not understood.
-        let name =
-            crate::x509::Certificate::from_der(root.der.to_vec()).and_then(|cert| cert.subject());
+        let name = crate::x509::Certificate::from_der(root.der.to_vec()).map(|cert| cert.subject());
         unexpected.push(format!("{name:?} {print}: {why}"));
     }
     assert!(unexpected.is_empty(), "not loaded: {unexpected:#?}");

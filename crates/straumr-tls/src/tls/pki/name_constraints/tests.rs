@@ -8,7 +8,7 @@ use crate::tls::pki::{
 use crate::tls::pki::{identity::dns_name_matches, is_self_signed};
 use crate::tls::refusal::expect::*;
 use crate::x509::oid;
-use crate::x509::{Certificate, DistinguishedName, Time};
+use crate::x509::{Certificate, CertificateInspection, DistinguishedName, Time};
 
 mod directory;
 mod dns_and_ip;
@@ -39,7 +39,11 @@ fn build_nc_chain(
     leaf_subject: &dyn crate::x509::ToName,
     leaf_sans: &[crate::x509::GeneralName],
     leaf_extra: &[crate::x509::Extension],
-) -> (Certificate, Certificate, Certificate) {
+) -> (
+    CertificateInspection,
+    CertificateInspection,
+    CertificateInspection,
+) {
     use crate::x509::{
         CertSigner, Extension, KeyUsageBits,
         extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
@@ -113,10 +117,14 @@ fn build_nc_chain(
 }
 
 /// Verifies `[leaf, int]` anchored at `root` under the modern policy.
-fn verify_nc_chain(root: &Certificate, int: &Certificate, leaf: &Certificate) -> Result<(), Error> {
+fn verify_nc_chain(
+    root: &impl AsRef<[u8]>,
+    int: &impl AsRef<[u8]>,
+    leaf: &impl AsRef<[u8]>,
+) -> Result<(), Error> {
     let mut store = RootCertStore::new();
     store
-        .add_der(root.to_der())
+        .add_der(root.as_ref())
         .map_err(|_| Error::from(Fault::from(Reason::Malformed(None))))?;
     let now = Time::fixture();
     Verifier::new(
@@ -126,7 +134,7 @@ fn verify_nc_chain(root: &Certificate, int: &Certificate, leaf: &Certificate) ->
         &policy(),
         ChainPurpose::Server,
     )
-    .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])
+    .verify(&[leaf.as_ref().to_vec(), int.as_ref().to_vec()])
     .map(|_| ())
     .map_err(Into::into)
 }
@@ -640,8 +648,8 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                 let refused = critical.then(unsupported);
 
                 let (root, int, leaf) = build(None, None, core::slice::from_ref(&odd));
-                let read = Certificate::parse_der(leaf.to_der()).unwrap();
-                assert_eq!(read.subject_alt_names().unwrap(), ["host.example"]);
+                let read = Certificate::from_der((leaf.to_der()).to_vec()).unwrap();
+                assert_eq!(read.subject_alt_names(), ["host.example"]);
                 let verdict = verify_nc_chain(&root, &int, &leaf);
                 let expected = refused
                     .clone()
@@ -659,7 +667,7 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                     assert_eq!(reason, refused);
                 }
                 // A pin is refused as it is installed.
-                let added = |cert: &Certificate| {
+                let added = |cert: &CertificateInspection| {
                     let added = RootCertStore::new().add_der(cert.to_der());
                     added.err()
                 };

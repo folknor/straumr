@@ -1,6 +1,6 @@
 //! TLS reference identities and SAN matching.
 
-use crate::ident::{DnsName, ReferenceName, strip_trailing_dot};
+use crate::ident::{DnsName, PresentedDns, ReferenceName};
 use crate::x509::cert::SubjectAltNames;
 
 use super::error::{CertificateReason, Fault};
@@ -27,53 +27,32 @@ impl SubjectAltNames<'_> {
     }
 }
 
-pub(super) struct PresentedDns<'a>(&'a str);
-
-impl<'a> PresentedDns<'a> {
-    pub(super) fn new(name: &'a str) -> Self {
-        Self(strip_trailing_dot(name))
-    }
-
-    pub(super) fn wildcard_suffix(&self) -> Option<&'a str> {
-        self.0.strip_prefix("*.")
-    }
-}
-
 /// Whether one of the dNSNames `patterns` of a certificate is for `host`, whatever the case of
 /// its letters. A pattern may have a wildcard for the leftmost label (`*.example.com` matches
 /// `a.example.com` but not `example.com` or `a.b.example.com`), and one trailing dot
-/// ([`strip_trailing_dot`]).
+/// (ignored).
 ///
 /// Of a pattern nothing else needs to be asked, as `host` is a normalized name: it has no
 /// empty label, no trailing dot and no look of an address, and what equals it has
 /// none either. An address belongs in the iPAddress names and is matched there.
-fn dns_names_match(patterns: &[&str], host: &DnsName) -> bool {
-    let name = host.as_str();
-    let rest = name.split_once('.').map(|(_, rest)| rest);
+fn dns_names_match(patterns: &[PresentedDns<&'_ str>], host: &DnsName) -> bool {
     let mut wildcards_refused = false;
     patterns.iter().any(|pattern| {
-        let pattern = PresentedDns::new(pattern);
-        // RFC 6125 §6.4.3: the wildcard is all of the leftmost label (`f*.example.com` is
-        // none) and covers exactly one.
-        let Some(suffix) = pattern.wildcard_suffix() else {
-            return pattern.0.eq_ignore_ascii_case(name);
-        };
-        let Some(rest) = rest.filter(|rest| rest.eq_ignore_ascii_case(suffix)) else {
-            return false;
-        };
-        // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
-        // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
-        // must not be a public suffix either, which catches the children
-        // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`),
-        // and not an exception to one: the public suffix of
-        // `city.kawasaki.jp` is `kawasaki.jp`, the wildcard's remainder.
-        // Together these are Chromium's rule: the host's registry, ICANN
-        // section only, must be shorter than the wildcard's remainder.
-        //
-        // That remainder is always `rest`, so the answer is the same for every wildcard, and
-        // a certificate with many of them has the list searched once.
-        wildcards_refused = wildcards_refused || registry_suffix(host).len() >= rest.len();
-        !wildcards_refused
+        pattern.matches(host, |rest| {
+            // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
+            // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
+            // must not be a public suffix either, which catches the children
+            // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`),
+            // and not an exception to one: the public suffix of
+            // `city.kawasaki.jp` is `kawasaki.jp`, the wildcard's remainder.
+            // Together these are Chromium's rule: the host's registry, ICANN
+            // section only, must be shorter than the wildcard's remainder.
+            //
+            // That remainder is always `rest`, so the answer is the same for every wildcard, and
+            // a certificate with many of them has the list searched once.
+            wildcards_refused = wildcards_refused || registry_suffix(host).len() >= rest.len();
+            !wildcards_refused
+        })
     })
 }
 
@@ -81,7 +60,7 @@ fn dns_names_match(patterns: &[&str], host: &DnsName) -> bool {
 #[cfg(test)]
 pub(super) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     matches!(ReferenceName::parse(host), Ok(ReferenceName::Dns(host))
-        if dns_names_match(&[pattern], &host))
+        if PresentedDns::parse(pattern).is_ok_and(|p|dns_names_match(&[p], &host)))
 }
 
 #[cfg(test)]
@@ -107,7 +86,7 @@ mod tests {
             &["example.com", "*.svc.example.com"],
         )
         .unwrap();
-        let names = san_cert.sans().unwrap();
+        let names = san_cert.sans();
         for host in ["example.com", "api.svc.example.com"] {
             names
                 .verify_hostname(&ReferenceName::parse(host).unwrap())
@@ -140,7 +119,6 @@ mod tests {
             assert_eq!(
                 cn_cert
                     .sans()
-                    .unwrap()
                     .verify_hostname(&ReferenceName::parse(host).unwrap()),
                 Err(Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))),
                 "{host}"
@@ -180,20 +158,17 @@ mod tests {
         // The misleading CN must NOT authenticate the hostname.
         assert!(
             cert.sans()
-                .unwrap()
                 .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
                 .is_err()
         );
         // The iPAddress SAN still works for the IP-literal reference identifier.
         cert.sans()
-            .unwrap()
             .verify_hostname(&ReferenceName::parse("203.0.113.5").unwrap())
             .unwrap();
         // The same address as a mapped one is of another family.
         for other in ["203.0.113.6", "::ffff:203.0.113.5"] {
             let refused = cert
                 .sans()
-                .unwrap()
                 .verify_hostname(&ReferenceName::parse(other).unwrap())
                 .unwrap_err();
             assert_eq!(
@@ -220,7 +195,6 @@ mod tests {
         assert!(
             email_cert
                 .sans()
-                .unwrap()
                 .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
                 .is_err()
         );
@@ -287,11 +261,9 @@ mod tests {
         )
         .unwrap();
         cert.sans()
-            .unwrap()
             .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
             .unwrap();
         cert.sans()
-            .unwrap()
             .verify_hostname(&ReferenceName::parse("8.0.0.1").unwrap())
             .unwrap();
         for bad in ["010.0.0.1", "+10.0.0.1", "10.0.0.01", "::ffff:010.0.0.1"] {
@@ -371,7 +343,17 @@ mod tests {
             (&["*.com", "other.com", "*.example.com", "*.com"], false),
             (&[], false),
         ] {
-            assert_eq!(dns_names_match(patterns, &host), expected, "{patterns:?}");
+            assert_eq!(
+                dns_names_match(
+                    &patterns
+                        .iter()
+                        .map(|s| PresentedDns::parse(s).unwrap())
+                        .collect::<alloc::vec::Vec<_>>(),
+                    &host
+                ),
+                expected,
+                "{patterns:?}"
+            );
         }
     }
 
@@ -407,7 +389,6 @@ mod tests {
         assert!(
             cn_leaf
                 .sans()
-                .unwrap()
                 .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
                 .is_err()
         );

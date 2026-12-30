@@ -18,8 +18,6 @@ use crate::tls::opts::EngineIdentity;
 use crate::tls::{
     Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
 };
-#[cfg(test)]
-use crate::x509::Certificate;
 use crate::x509::Error as X509Error;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -191,7 +189,7 @@ fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     let Some(leaf) = chain.first() else {
         return LeafRsaForm::Other;
     };
-    let Ok(cert) = Certificate::from_der(leaf.clone()) else {
+    let Ok(cert) = crate::x509::CertificateInspection::from_der(leaf.clone()) else {
         return LeafRsaForm::Other;
     };
     // Only the key's form is read, so a small (legacy) RSA key is classified

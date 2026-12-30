@@ -19,7 +19,7 @@ const SETS: [(ParameterSet, AlgorithmId); 3] = [
 ];
 
 fn validity() -> Validity {
-    Validity::new(Time::from_unix(1), Time::from_unix(1000))
+    Validity::new(Time::from_unix(1), Time::from_unix(1000)).unwrap()
 }
 
 fn rng() -> FixtureDrbg<straumr_crypto::hash::Sha256> {
@@ -164,7 +164,7 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
                 .unwrap();
         cert.verify_signature_with(&AnyPublicKey::MlDsa(key.public_key().clone()))
             .unwrap();
-        assert_eq!(cert.subject_alt_names().unwrap(), ["host.test"]);
+        assert_eq!(cert.subject_alt_names(), ["host.test"]);
     }
 }
 
@@ -178,19 +178,16 @@ fn loopback_identities_are_for_a_time_that_comes() {
             panic!("nothing is drawn");
         }
     }
-    let never = Validity::new(Time::from_unix(2), Time::from_unix(1));
     let set = ParameterSet::MlDsa44;
-    let refused = Certificate::loopback_server_with_rng(&never, &[], &mut Untouched);
+    let never = || Validity::new(Time::from_unix(2), Time::from_unix(1));
     assert!(matches!(
-        refused,
+        never().and_then(|v| Certificate::loopback_server_with_rng(&v, &[], &mut Untouched)),
         Err(Error::Malformed(Fault::ValidityOrder))
     ));
-    let refused = Certificate::loopback_mldsa_with_rng(set, &never, &[], &mut Untouched);
     assert!(matches!(
-        refused,
+        never().and_then(|v| Certificate::loopback_mldsa_with_rng(set, &v, &[], &mut Untouched)),
         Err(Error::Malformed(Fault::ValidityOrder))
     ));
-
     let extras = ["host.test", "::1", "127.0.0.1"];
     for names in [&[][..], &extras[..]] {
         let (ec, _) =
@@ -198,9 +195,9 @@ fn loopback_identities_are_for_a_time_that_comes() {
         let (ml, _) =
             Certificate::loopback_mldsa_with_rng(set, &validity(), names, &mut rng()).unwrap();
         for cert in [ec, ml] {
-            let parsed = Certificate::parse_der(cert.to_der()).unwrap();
+            let parsed = Certificate::from_der((cert.to_der()).to_vec()).unwrap();
             assert_eq!(
-                parsed.subject().unwrap(),
+                parsed.subject(),
                 DistinguishedName::common_name("127.0.0.1")
                     .to_name()
                     .unwrap()
@@ -209,7 +206,7 @@ fn loopback_identities_are_for_a_time_that_comes() {
             if !names.is_empty() {
                 ips.push("::1".parse().unwrap());
             }
-            assert_eq!(parsed.subject_alt_ips().unwrap(), ips);
+            assert_eq!(parsed.subject_alt_ips(), ips);
         }
     }
 }
@@ -391,8 +388,6 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     let leaf_key = crate::test_util::p384_key(b"usage leaf");
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("host.test");
-    let now = Time::from_unix(100);
-    let policy = SignaturePolicy::private().permit(AlgorithmId::MlDsa44);
     // More unused bits than an octet has.
     let unreadable = Extension {
         oid: oid::KEY_USAGE.into(),
@@ -423,27 +418,19 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
             Certificate::issue_with_extensions(&issuer, &ca, &ee, &public, &validity(), 2, &[])
                 .unwrap();
 
-        let response = OcspResponseBuilder::good(&leaf, &root, now, None).unwrap();
-        let response = response.sign(&issuer).unwrap();
-        let status = response.check_for_cert_with_options(
-            &leaf,
-            &root,
-            &OcspCheckOptions::new(&policy, &now),
+        assert_eq!(
+            Certificate::from_der(root.to_der().to_vec()),
+            Err(Error::Malformed(Fault::KeyUsageBits))
         );
-        let chain = [&leaf, &root].map(|cert| cert.to_der().to_vec()).to_vec();
+        let chain = vec![leaf.to_der().to_vec(), root.to_der().to_vec()];
         let identity = Identity::new(chain, SigningKey::Ecdsa(leaf_key.clone())).err();
         if judged {
-            assert_eq!(
-                status,
-                Err(OcspCheckError::X509(Error::Malformed(Fault::KeyUsageBits)))
-            );
             let fault = ConfigError::IdentityCertificate {
                 index: crate::tls::IdentityIndex(1),
                 cause: Error::Malformed(Fault::KeyUsageBits),
             };
             assert_eq!(identity, Some(fault));
         } else {
-            assert_eq!(status, Ok(OcspCertStatus::Good));
             assert_eq!(identity, None);
         }
     }

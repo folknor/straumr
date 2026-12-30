@@ -148,7 +148,6 @@ impl Authority {
         let identifier = self
             .cert
             .subject_key_identifier()
-            .map_err(failed("key identifier"))?
             .ok_or("an authority has a key identifier")?;
         Ok(extension::authority_key_identifier(&identifier))
     }
@@ -171,7 +170,8 @@ impl Authority {
             extension::crl_distribution_points(&["http://pki.bench.example/crls/root.crl"])
                 .map_err(failed("fixture extension"))?,
         ];
-        let validity = Validity::new(time(2023, 9, 1), time(2033, 9, 1));
+        let validity =
+            Validity::new(time(2023, 9, 1), time(2033, 9, 1)).map_err(failed("validity"))?;
         let cert = self
             .key
             .issue(&self.name, &name, &public, &validity, serial, &extensions)?;
@@ -212,7 +212,7 @@ impl Authority {
             &self.name,
             &subject,
             &public,
-            &Validity::new(time(2026, 4, 20), time(2026, 7, 19)),
+            &Validity::new(time(2026, 4, 20), time(2026, 7, 19)).map_err(failed("validity"))?,
             serial,
             &extensions,
         )
@@ -241,7 +241,7 @@ impl Authority {
             &self.name,
             &name("Straumr Bench OCSP Responder 41"),
             &public,
-            &Validity::new(time(2026, 5, 20), time(2026, 6, 19)),
+            &Validity::new(time(2026, 5, 20), time(2026, 6, 19)).map_err(failed("validity"))?,
             serial,
             &extensions,
         )
@@ -341,7 +341,7 @@ fn authorities(kind: Web, rng: &mut Drbg) -> Result<(Authority, Authority), Fail
         Web::P384 => (ec(CurveId::P384, rng)?, ec(CurveId::P384, rng)?),
         Web::Rsa => (rsa(4096, rng)?, rsa(3072, rng)?),
     };
-    let validity = Validity::new(time(2015, 6, 4), time(2040, 6, 4));
+    let validity = Validity::new(time(2015, 6, 4), time(2040, 6, 4)).map_err(failed("validity"))?;
     let root = Authority::root(
         "Straumr Bench Global Root G2",
         root_key,
@@ -499,7 +499,8 @@ fn roots_fixture(dir: &Path) -> Result<u64, Failure> {
             2 => rsa(2048, &mut rng)?,
             _ => ec(CurveId::P384, &mut rng)?,
         };
-        let validity = Validity::new(time(2012, 3, 1), time(2037, 3, 1));
+        let validity =
+            Validity::new(time(2012, 3, 1), time(2037, 3, 1)).map_err(failed("validity"))?;
         let common = format!("Straumr Bench Root Certification Authority {i:03}");
         let serial = 0x0100_0000 + i as u64;
         let root = Authority::root(&common, key, serial, &validity)?;
@@ -509,7 +510,8 @@ fn roots_fixture(dir: &Path) -> Result<u64, Failure> {
         }
     }
     for (common, key, serial) in renewed {
-        let validity = Validity::new(time(2022, 3, 1), time(2047, 3, 1));
+        let validity =
+            Validity::new(time(2022, 3, 1), time(2047, 3, 1)).map_err(failed("validity"))?;
         let root = Authority::root(&common, key, serial + 0x0100_0000, &validity)?;
         text.push_str(&root.cert.to_pem());
     }

@@ -201,12 +201,12 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     args.finish()?;
 
     let read = |e| format!("template: {e:?}");
-    let template = Certificate::parse_der(&template).map_err(read)?;
-    let issuer = template.issuer().map_err(read)?;
-    let subject = template.subject().map_err(read)?;
-    let subject_key = template.subject_public_key().map_err(read)?;
-    let validity = template.validity().map_err(read)?;
-    let extensions = template.extensions().map_err(read)?;
+    let template = Certificate::from_der(template.clone()).map_err(read)?;
+    let issuer = template.issuer();
+    let subject = template.subject();
+    let subject_key = template.decoded_key().clone();
+    let validity = template.validity();
+    let extensions = template.extensions();
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
     let algorithm = match &key {
         AnyPrivateKey::Rsa(_) => SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),

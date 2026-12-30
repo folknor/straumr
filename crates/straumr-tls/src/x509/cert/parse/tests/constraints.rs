@@ -124,7 +124,7 @@ fn an_excluded_mapped_network_prevents_anchor_admission() {
     let cert = forge_cert_with_version_and_exts(2, &[ca, excluded]);
     let error = ConstraintList::Excluded.breaks(ConstraintRule::MappedAddress);
     assert_eq!(cert.name_constraints(), Err(error));
-    assert_eq!(Certificate::parse_der(cert.to_der()), Err(error));
+    assert_eq!(Certificate::from_der((cert.to_der()).to_vec()), Err(error));
     let mut roots = RootCertStore::new();
     assert_eq!(
         roots.add_der(cert.to_der()),

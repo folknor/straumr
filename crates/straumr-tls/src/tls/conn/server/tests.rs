@@ -752,7 +752,8 @@ fn tls13_mtls_rejects_expired_client_cert() {
     let validity = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2020, 12, 31, 23, 59, 59),
-    );
+    )
+    .unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &name,

@@ -391,8 +391,8 @@ fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
         ("a_b.example", "a\u{ff3f}b.example"),
     ] {
         assert_eq!(
-            ReferenceName::parse(host),
-            ReferenceName::parse(excluded),
+            crate::ident::ReferenceName::parse(host),
+            crate::ident::ReferenceName::parse(excluded),
             "{host}"
         );
         assert_eq!(

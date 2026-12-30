@@ -35,11 +35,11 @@ use super::{
 };
 use crate::tls::pki::profile::CaRole;
 pub(in crate::tls) use crate::tls::pki::profile::ChainPurpose;
-use crate::x509::cert::{CaConstraints, CertFields, ParsedCert, ValidityCheck};
+use crate::x509::cert::{CaConstraints, CertFields, CertificateRef, ValidityCheck};
 use crate::{
     signature_registry::{SignaturePolicy, SignatureRefusal},
     tls::pki::Trust,
-    x509::{CaStatus, Certificate, NameConstraints, Time},
+    x509::{CaStatus, NameConstraints, Time},
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_diagnostics::{CrlRejection, TlsCrl};
@@ -788,10 +788,10 @@ impl Verifier<'_> {
 
     fn candidate<'d>(
         &self,
-        parsed: ParsedCert<'d>,
+        parsed: CertificateRef<'d>,
         id: CandidateId,
     ) -> Result<Candidate<'d>, CertificateReason> {
-        let ParsedCert {
+        let CertificateRef {
             fields: cert, key, ..
         } = parsed;
         let key = IssuerKey::new(key);
@@ -848,7 +848,7 @@ impl Verifier<'_> {
                     // even when strict decoding failed. Only the name is a
                     // hint. Neither the certificate nor its verdict enters
                     // the pool of candidates.
-                    if let Ok(c) = Certificate::from_der(der.clone())
+                    if let Ok(c) = crate::x509::CertificateInspection::from_der(der.clone())
                         && let Ok(name) = c.subject_der()
                     {
                         rejected.push((name.owned(), index, e));
@@ -1142,7 +1142,7 @@ impl Verifier<'_> {
                 }
             })?;
         check_revocation(
-            &child.cert,
+            (child.cert.issuer(), &child.cert.serial),
             child.id.position(),
             &issuer,
             &self.rules,

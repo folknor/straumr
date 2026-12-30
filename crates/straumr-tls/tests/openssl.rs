@@ -719,7 +719,7 @@ fn openssl_staples_for_the_whole_chain() {
     let middle_name = DistinguishedName::common_name("stapling middle");
     let leaf_name = DistinguishedName::common_name("localhost");
     let validity = support::dates::validity();
-    let until = validity.not_after;
+    let until = validity.not_after();
     let root = Certificate::self_signed_general(
         &root_signer,
         &root_name,

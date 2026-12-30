@@ -60,7 +60,7 @@ use straumr_crypto::rsa::RsaPrivateKey;
 ///     prepared.sign_with_rng(&signer, &mut source)
 /// }
 /// # let hour = Validity::new(
-/// #     straumr_tls::x509::Time::from_unix(0), straumr_tls::x509::Time::from_unix(3600));
+/// #     straumr_tls::x509::Time::from_unix(0), straumr_tls::x509::Time::from_unix(3600)).unwrap();
 /// # assert!(root(&straumr_crypto::rng::OsRng, &hour).is_ok());
 /// ```
 #[non_exhaustive]
@@ -354,7 +354,7 @@ mod tests {
                 Some(expected)
             );
             assert_eq!(
-                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before, None)
+                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before(), None)
                     .unwrap()
                     .prepare(algorithm)
                     .unwrap()
@@ -363,7 +363,7 @@ mod tests {
                 Some(expected)
             );
             assert_eq!(
-                CrlBuilder::new(&name, 1.into(), validity.not_before, validity.not_after)
+                CrlBuilder::new(&name, 1.into(), validity.not_before(), validity.not_after())
                     .unwrap()
                     .prepare(
                         algorithm,

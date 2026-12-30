@@ -879,7 +879,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            let subject = cert.subject_public_key().unwrap();
+            let subject = cert.decoded_key().clone();
             // The subject key the certificate carries is the signer's key.
             assert_eq!(
                 subject.to_spki_der(),
@@ -888,7 +888,7 @@ mod tests {
             );
             cert.verify_signature_with(&subject)
                 .unwrap_or_else(|e| panic!("{id}: {e:?}"));
-            let alg = cert.signature_algorithm().unwrap();
+            let alg = cert.signature_algorithm();
             let algo = resolve(&subject, &alg)
                 .unwrap_or_else(|| panic!("{id}: signature algorithm not in registry"));
             assert_eq!(algo, *id);

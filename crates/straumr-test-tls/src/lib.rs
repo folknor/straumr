@@ -28,6 +28,7 @@ pub fn between(dates: UnixValidity) -> Validity {
         Time::from_unix(dates.from()),
         Time::from_unix(dates.until()),
     )
+    .unwrap()
 }
 
 /// A certificate that signed itself, with its key. Each one is new.
@@ -102,7 +103,7 @@ fn the_dates_are_what_they_are_called() {
     let begins = Time::utc_checked(2024, 1, 1, 0, 0, 0).expect("valid fixture date");
     let ends = Time::utc_checked(2049, 12, 31, 0, 0, 0).expect("valid fixture date");
     assert_eq!(
-        (validity().not_before, validity().not_after),
+        (validity().not_before(), validity().not_after()),
         (begins, ends)
     );
 }

@@ -761,10 +761,13 @@ fn an_expired_intermediate_is_named() {
         .to_der()
         .to_vec()
     };
-    let old = middle(&Validity::new(
-        Time::utc(2020, 1, 1, 0, 0, 0),
-        Time::utc(2021, 1, 1, 0, 0, 0),
-    ));
+    let old = middle(
+        &Validity::new(
+            Time::utc(2020, 1, 1, 0, 0, 0),
+            Time::utc(2021, 1, 1, 0, 0, 0),
+        )
+        .unwrap(),
+    );
     let leaf_key = ecdsa_key(b"refusal-below");
     let leaf = Certificate::issue_general(
         &CertSigner::Ecdsa(&key),

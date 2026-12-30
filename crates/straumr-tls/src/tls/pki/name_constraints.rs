@@ -1,10 +1,13 @@
 //! RFC 5280 name constraint evaluation on the selected path.
 use super::error::{CertificateReason, NameForm};
-use crate::ident::{ComparableHost, ReferenceName, UriAuthority, strip_trailing_dot};
+use crate::ident::{ComparableHost, Mailbox, PresentedDns, UriAuthority};
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFields};
+use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, cert::CertFields};
+#[cfg(test)]
+use crate::x509::{NameValue, name::canonical::*};
 use alloc::{string::String, vec::Vec};
+#[cfg(test)]
 use straumr_crypto::der::Oid;
 
 use crate::tls::pki::profile::ChainPurpose;
@@ -18,7 +21,7 @@ struct Names<'a> {
 
 impl<'a> Names<'a> {
     fn select(cert: &'a CertFields<'a>, leaf: Option<ChainPurpose>) -> Self {
-        let legacy_server = leaf == Some(ChainPurpose::Server) && cert.san.count == 0;
+        let legacy_server = leaf == Some(ChainPurpose::Server) && !cert.san.present();
         Self {
             cert,
             legacy_server,
@@ -38,7 +41,7 @@ impl<'a> Names<'a> {
     // Charge the subject even when empty, all SANs including unhandled
     // forms, and every selected CN before filtering for DNS syntax.
     fn cost(&self) -> usize {
-        self.cert.san.count + 1 + self.candidates.len() + self.fallback.len()
+        self.cert.san.len() + 1 + self.candidates.len() + self.fallback.len()
     }
 }
 
@@ -87,7 +90,7 @@ pub(super) fn check_names(
 ///     constraint of this form, permitted or excluded, a URI without a host
 ///     name must be refused (§4.2.1.10, [`uri_names_host`]).
 ///   * directoryName - the subject DN (unless empty) plus every SAN
-///     directoryName entry, matched by RDN prefix ([`in_directory`]).
+///     directoryName entry, matched by RDN prefix (`CanonicalName::is_within`).
 ///   * otherName / x400Address / ediPartyName / registeredID - forms this
 ///     crate cannot match. When some in-scope CA declares a subtree of such a
 ///     form *and* `cert` presents a SAN entry of that form, the certificate
@@ -131,7 +134,7 @@ fn enforce_constraints_on_cert(
     let common_names: Vec<_> = candidates
         .iter()
         .map(String::as_str)
-        .filter(|cn| cn_is_plausible_dns_name(cn))
+        .filter_map(|cn| crate::x509::cert::dns_san_name(cn.as_bytes()).ok())
         .collect();
     let dns = san.dns.iter().copied().chain(common_names.iter().copied());
     // RFC 5280 §4.2.1.10 falls back to all subject emailAddress attributes
@@ -146,11 +149,11 @@ fn enforce_constraints_on_cert(
     let dir_names = core::cell::OnceCell::new();
     let directories = || {
         dir_names.get_or_init(|| {
-            (!cert.subject_der().is_empty())
-                .then_some(cert.subject_der())
+            (!cert.subject().is_empty())
+                .then_some(cert.subject())
                 .into_iter()
-                .chain(san.directory.iter().copied())
-                .map(|name| dn_rdns(name.as_bytes()))
+                .chain(san.directory.iter())
+                .map(crate::x509::Name::canonical)
                 .collect::<Vec<_>>()
         })
     };
@@ -170,7 +173,7 @@ fn enforce_constraints_on_cert(
 
     // A wildcard SAN authorises every host under its suffix, so an excluded
     // subtree that falls anywhere inside that span must count as a match.
-    // Comparing literally (`dns_in_subtree("*.example.com",
+    // Comparing literally (`dns_matches("*.example.com",
     // "secure.example.com")` is false, because "*" is just a label) let the
     // standard "delegate example.com but not secure.example.com" pattern be
     // defeated: a leaf with `SAN = *.example.com` passed both the permitted
@@ -180,17 +183,15 @@ fn enforce_constraints_on_cert(
     // The permitted-subtree direction below needs no such treatment: a
     // wildcard is permitted only when its literal suffix already sits inside
     // a permitted base, which is the conservative answer.
-    let excluded_dns_hit = |name: &str, base: &DnsSubtree| {
+    let excluded_dns_hit = |name: PresentedDns<&'_ str>, base: &DnsSubtree| {
         matches!(base, DnsSubtree::Invalid)
-            || dns_in_subtree(name, base)
-            || super::identity::PresentedDns::new(name)
-                .wildcard_suffix()
-                .is_some_and(|apex| match base {
-                    DnsSubtree::Any | DnsSubtree::Invalid => true,
-                    DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
-                        domain_or_below(domain, apex)
-                    }
-                })
+            || dns_matches(name, base)
+            || match base {
+                DnsSubtree::Any | DnsSubtree::Invalid => true,
+                DnsSubtree::Domain(domain) | DnsSubtree::Subdomains(domain) => {
+                    name.wildcard_covers(domain)
+                }
+            }
     };
 
     for nc in active {
@@ -209,14 +210,7 @@ fn enforce_constraints_on_cert(
             mail.get_or_init(|| {
                 emails
                     .clone()
-                    .map(|e| {
-                        let (local, host) = e.rsplit_once('@')?;
-                        if local.is_empty() || local.contains('@') || !host.is_ascii() {
-                            return None;
-                        }
-                        ReferenceName::parse(host).ok()?;
-                        Some((local, host))
-                    })
+                    .map(Mailbox::parse)
                     .collect::<Option<Vec<_>>>()
             })
             .as_deref()
@@ -264,10 +258,10 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if ex.directory.iter().any(|base| {
-            let base = dn_rdns(base.to_der());
+            let base = base.canonical();
             directories()
                 .iter()
-                .any(|name| in_directory(name, &base, true))
+                .any(|name| name.is_within(&base).unwrap_or(true))
         }) {
             return Err(CertificateReason::NameConstraint(NameForm::Directory));
         }
@@ -279,7 +273,7 @@ fn enforce_constraints_on_cert(
         if !pm.dns.is_empty()
             && !dns
                 .clone()
-                .all(|n| pm.dns.iter().any(|b| dns_in_subtree(n, b)))
+                .all(|n| pm.dns.iter().any(|b| dns_matches(n, b)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Dns));
         }
@@ -294,7 +288,7 @@ fn enforce_constraints_on_cert(
             && !emails
                 .iter()
                 .copied()
-                .all(|n| pm.email.iter().any(|b| email_in_subtree(n, b)))
+                .all(|n| pm.email.iter().any(|b| email_matches(n, b)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Email));
         }
@@ -306,11 +300,16 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Uri));
         }
         if !pm.directory.is_empty() {
-            let bases: Vec<_> = pm.directory.iter().map(|b| dn_rdns(b.to_der())).collect();
-            if !directories()
+            let bases: Vec<_> = pm
+                .directory
                 .iter()
-                .all(|name| bases.iter().any(|base| in_directory(name, base, false)))
-            {
+                .map(crate::x509::Name::canonical)
+                .collect();
+            if !directories().iter().all(|name| {
+                bases
+                    .iter()
+                    .any(|base| name.is_within(base).unwrap_or(false))
+            }) {
                 return Err(CertificateReason::NameConstraint(NameForm::Directory));
             }
         }
@@ -328,25 +327,14 @@ fn enforce_constraints_on_cert(
 ///
 /// Case-insensitive compare per RFC 4343 §2. A single trailing dot (the
 /// fully-qualified "root" form, `host.example.com.`) is stripped from both
-/// sides first - see [`strip_trailing_dot`].
-fn dns_in_subtree(name: &str, base: &DnsSubtree) -> bool {
-    let name = strip_trailing_dot(name);
+/// sides first - see in the host constructor.
+fn dns_matches(name: PresentedDns<&'_ str>, base: &DnsSubtree) -> bool {
     match base {
         DnsSubtree::Any => true,
-        DnsSubtree::Domain(domain) => domain_or_below(name, domain),
-        DnsSubtree::Subdomains(suffix) => ends_with_ascii(name, suffix),
+        DnsSubtree::Domain(domain) => name.within(domain),
+        DnsSubtree::Subdomains(suffix) => name.has_suffix(suffix),
         DnsSubtree::Invalid => false,
     }
-}
-
-fn ends_with_ascii(name: &str, suffix: &str) -> bool {
-    name.len() >= suffix.len()
-        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
-}
-
-fn domain_or_below(name: &str, domain: &str) -> bool {
-    ends_with_ascii(name, domain)
-        && (name.len() == domain.len() || name.as_bytes()[name.len() - domain.len() - 1] == b'.')
 }
 
 /// True if `host` (the domain part of a mailbox, or the host component of a
@@ -358,15 +346,12 @@ fn domain_or_below(name: &str, domain: &str) -> bool {
 /// Unlike dNSName subtrees, a host-form constraint without a leading dot
 /// names one host, not a domain. Case-insensitive (RFC 4343 §2). A single
 /// trailing dot (the fully-qualified form) is stripped from both sides first
-/// ([`strip_trailing_dot`]), so `a@victim.example.` cannot escape an
+/// (in the host constructor), so `a@victim.example.` cannot escape an
 /// excluded `victim.example`.
-fn host_in_subtree(host: &str, base: &HostSubtree) -> bool {
-    let host = strip_trailing_dot(host);
+fn host_matches(host: ComparableHost<'_>, base: &HostSubtree) -> bool {
     match base {
-        HostSubtree::Exact(name) => host.eq_ignore_ascii_case(name),
-        HostSubtree::Subdomains(suffix) => {
-            host.len() > suffix.len() && ends_with_ascii(host, suffix)
-        }
+        HostSubtree::Exact(name) => host.equals(name),
+        HostSubtree::Subdomains(suffix) => host.below(suffix),
         HostSubtree::Invalid => false,
     }
 }
@@ -377,22 +362,28 @@ fn host_in_subtree(host: &str, base: &HostSubtree) -> bool {
 /// case-insensitively and the local part verbatim, as RFC 5321 §2.4 leaves
 /// local-part case to the receiving host; a single trailing dot on either
 /// domain is ignored) or a host / leading-dot domain
-/// applied to the mailbox's domain part ([`host_in_subtree`]). A name
+/// applied to the mailbox's domain part ([`host_matches`]). A name
 /// without an `@` has no domain part and matches no subtree.
-fn email_in_subtree((local, domain): (&str, &str), base: &EmailSubtree) -> bool {
+fn email_matches(
+    Mailbox {
+        local,
+        host: domain,
+    }: Mailbox<'_>,
+    base: &EmailSubtree,
+) -> bool {
     match base {
         EmailSubtree::Mailbox {
             local: user,
             domain: host,
-        } => local == user && strip_trailing_dot(domain).eq_ignore_ascii_case(host),
-        EmailSubtree::Host(base) => host_in_subtree(domain, base),
+        } => local == user && domain.equals(host),
+        EmailSubtree::Host(base) => host_matches(domain, base),
     }
 }
 
 /// Whether `mailbox` falls within the `excluded` rfc822Name subtree `base`,
 /// which excludes every mailbox if it cannot be read.
-fn email_excluded_hit(mailbox: (&str, &str), base: &EmailSubtree) -> bool {
-    matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_in_subtree(mailbox, base)
+fn email_excluded_hit(mailbox: Mailbox<'_>, base: &EmailSubtree) -> bool {
+    matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_matches(mailbox, base)
 }
 
 /// The host that `uri` names, for either reading of a `\` in its authority. RFC 5280 §4.2.1.10:
@@ -409,17 +400,17 @@ type UriHosts<'a> = [ComparableHost<'a>; 2];
 /// Both interpretations must name comparable hosts. Escaped separators
 /// could otherwise hide a name from excluded subtrees.
 fn uri_names_host(uri: &str) -> Option<UriHosts<'_>> {
-    let read = |mode| ComparableHost::parse(strip_trailing_dot(uri_host(uri, mode)?));
+    let read = |mode| ComparableHost::parse(uri_host(uri, mode)?);
     Some([read(true)?, read(false)?])
 }
 
 /// True if the host component of `uri` falls within the URI subtree `base`
-/// (a host or leading-dot domain, [`host_in_subtree`]). A URI with no host
+/// (a host or leading-dot domain, [`host_matches`]). A URI with no host
 /// name component ([`uri_host`]) matches no subtree. Used for `permitted`
 /// subtrees, so it fails closed: when a `\` makes the host ambiguous, both
 /// readings must fall within `base`.
 fn uri_in_subtree(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
-    uri.iter().all(|host| host_in_subtree(host.0, base))
+    uri.iter().all(|host| host_matches(*host, base))
 }
 
 /// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
@@ -428,250 +419,27 @@ fn uri_in_subtree(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
 /// two readings coincide and this is [`uri_in_subtree`]. A `base` that cannot
 /// be read excludes every URI.
 fn uri_excluded_hit(uri: &UriHosts<'_>, base: &HostSubtree) -> bool {
-    matches!(base, HostSubtree::Invalid) || uri.iter().any(|host| host_in_subtree(host.0, base))
-}
-
-/// A prepared attribute. An undefined comparison still requires equal OIDs.
-struct Attribute<'a> {
-    oid: Oid<'a>,
-    /// The value as encoded, the whole element.
-    der: &'a [u8],
-    value: Option<NameValue<'a>>,
-}
-
-type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
-
-/// Splits a DER `Name` TLV into its RDNs, each as the list of its
-/// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
-/// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
-fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
-    use straumr_crypto::der::{Reader, tag};
-    let mut reader = Reader::new(name_der);
-    let mut out = Vec::new();
-    crate::x509::walk_attributes(
-        crate::x509::fault::NameField::Name,
-        &mut reader,
-        |seq| Ok(Reader::new(seq.read_tlv(tag::SET)?)),
-        |rdn, ty, der| {
-            if out.len() == rdn {
-                out.push(Vec::new());
-            }
-            // Framed already, so what fails here is a tag number that no known type has.
-            let value = straumr_crypto::der::Reader::new(der)
-                .read_element()
-                .map(straumr_crypto::der::DerElement::parts);
-            let value = value.ok().and_then(|(t, v)| NameValue::decode(ty, t, v));
-            out[rdn].push(Attribute {
-                oid: ty,
-                der,
-                value: match value {
-                    Some(NameValue::Text(s)) => normalize_dir_string(&s).map(NameValue::Text),
-                    Some(bits @ NameValue::Bits(_)) => Some(bits),
-                    None => None,
-                },
-            });
-            Ok(())
-        },
-    )
-    .ok()?;
-    reader.finish().ok()?;
-    Some(out)
-}
-
-/// The same bytes for two DER `Name`s exactly if RFC 5280 §7.1 makes them one
-/// name: the same RDNs in the same order, each with the same attributes in any
-/// order, whatever string type, case and spacing their values are written in.
-/// A value that cannot be compared stands for its own encoding alone, and so do
-/// bytes that are no `Name`.
-pub(super) fn name_key(name_der: &[u8]) -> Vec<u8> {
-    use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
-    let Some(rdns) = dn_rdns(name_der) else {
-        return name_der.to_vec();
-    };
-    let mut key = Vec::with_capacity(name_der.len());
-    for rdn in &rdns {
-        let mut attributes: Vec<Vec<u8>> = rdn
-            .iter()
-            .map(|attribute| {
-                let value = match &attribute.value {
-                    Some(NameValue::Text(text)) => encode_string(tag::UTF8_STRING, text),
-                    Some(NameValue::Bits(_)) | None => attribute.der.to_vec(),
-                };
-                encode_sequence(&[encode_oid(attribute.oid), value].concat())
-            })
-            .collect();
-        attributes.sort_unstable();
-        key.extend_from_slice(&encode_tlv(tag::SET, &attributes.concat()));
-    }
-    encode_sequence(&key)
-}
-
-/// The form in which two spellings of one value are the same string: RFC 5280
-/// §7.1 with the string preparation of RFC 4518 §2 for caseIgnoreMatch, by the
-/// Unicode version of the tables and not the 3.2 that the RFC was written for.
-/// Characters that are not assigned, private, or stand for one that was lost
-/// give `None`, since nobody can say what they equal.
-fn normalize_dir_string(s: &str) -> Option<String> {
-    use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
-    use icu_properties::{
-        CodePointMapData, CodePointSetData,
-        props::{DefaultIgnorableCodePoint, GeneralCategory as Category},
-    };
-    let category = CodePointMapData::<Category>::new();
-    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
-
-    let mut mapped = String::with_capacity(s.len());
-    for c in s.chars() {
-        match (category.get(c), c) {
-            (Category::Unassigned | Category::PrivateUse, _) | (_, '\u{fffd}') => return None,
-            // §2.2 makes a space of every separator, tabs and line ends
-            // included, and drops the other control characters and what has
-            // no glyph, and by name U+1806 and U+FFFC.
-            (
-                Category::SpaceSeparator | Category::LineSeparator | Category::ParagraphSeparator,
-                _,
-            )
-            | (_, '\t'..='\r' | '\u{85}') => mapped.push(' '),
-            (Category::Control | Category::Format, _) | (_, '\u{1806}' | '\u{fffc}') => {}
-            // A filler takes the place of a Hangul letter and is not seen.
-            // The RFC does not drop it, and nobody would see it left.
-            (Category::OtherLetter, c) if ignorable.contains(c) => return None,
-            (_, c) if ignorable.contains(c) => {}
-            (_, c) => mapped.push(c),
-        }
-    }
-
-    // Folding can undo a normalization and the other way around, so both are
-    // done twice (Unicode §3.13, compatibility caseless match).
-    let nfkc = ComposingNormalizerBorrowed::new_nfkc();
-    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize_iter(mapped.chars());
-    let folded: String = nfkc.normalize_iter(fold_case(decomposed)).collect();
-    let mut chars = nfkc.normalize_iter(fold_case(folded.chars())).peekable();
-
-    let mut out = String::with_capacity(folded.len());
-    let mut space = false;
-    while let Some(c) = chars.next() {
-        // For equality the common outer padding can be omitted and
-        // each internal run represented by one separator (§2.6.1). A space
-        // that carries a combining mark belongs to the text.
-        let padding = c == ' '
-            && !chars.peek().is_some_and(|&next| {
-                matches!(
-                    category.get(next),
-                    Category::NonspacingMark | Category::SpacingMark | Category::EnclosingMark
-                )
-            });
-        if padding {
-            space = !out.is_empty();
-        } else {
-            if space {
-                out.push(' ');
-                space = false;
-            }
-            out.push(c);
-        }
-    }
-    Some(out)
-}
-
-/// Full case folding, by the case mappings of the standard library: down, up
-/// and down again takes every spelling to one form (`ẞ`, `ß` and `SS` to `ss`).
-/// The dotless i has its capital in common with the other one and is still
-/// another letter, which Unicode does not fold.
-fn fold_case(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
-    chars.flat_map(char::to_lowercase).flat_map(|c| {
-        let kept = (c == '\u{131}').then_some(c);
-        let folded = kept
-            .is_none()
-            .then(|| c.to_uppercase().flat_map(char::to_lowercase));
-        kept.into_iter().chain(folded.into_iter().flatten())
-    })
-}
-
-/// Upper bound on the attributes of one RDN that [`rdn_matches`] pairs up;
-/// a larger RDN is treated as undecodable.
-const MAX_RDN_ATTRS: usize = super::VERIFY_LIMITS.rdn_attributes;
-
-/// Whether two RDNs (sets of `AttributeTypeAndValue`) match: same number of
-/// attributes and a one-to-one pairing of matching attributes, irrespective
-/// of order (an RDN is a SET).
-///
-/// A value that could not be prepared matches none, or with `fail_closed`
-/// any of its attribute type. Equal values can be paired off first in any
-/// order: whoever takes one of them takes nothing from the others. So there
-/// is nothing to try out, which a CA could make expensive.
-fn rdn_matches(name: &[Attribute<'_>], base: &[Attribute<'_>], fail_closed: bool) -> bool {
-    fn count(attributes: &[&Attribute<'_>], oid: Oid<'_>, known: bool) -> usize {
-        let of_type = attributes.iter().filter(|a| a.oid == oid);
-        of_type.filter(|a| a.value.is_some() == known).count()
-    }
-    if name.len() != base.len() {
-        return false;
-    }
-    // Multi-valued RDNs are rare and tiny.
-    if name.len() > MAX_RDN_ATTRS {
-        return fail_closed;
-    }
-    let mut bases: Vec<&Attribute<'_>> = base.iter().collect();
-    let mut names: Vec<&Attribute<'_>> = Vec::new();
-    for attribute in name {
-        let equal = bases.iter().position(|b| {
-            b.oid == attribute.oid && attribute.value.is_some() && b.value == attribute.value
-        });
-        match equal {
-            Some(at) => {
-                bases.swap_remove(at);
-            }
-            None => names.push(attribute),
-        }
-    }
-    if !fail_closed {
-        return names.is_empty();
-    }
-    // What is left differs in every known value, so each of those needs a
-    // partner on the other side that is not known. With as many of the type on
-    // both sides, enough for one side is enough for the other.
-    names.iter().all(|a| {
-        let (known, unknown) = (count(&names, a.oid, true), count(&names, a.oid, false));
-        let partners = count(&bases, a.oid, false);
-        known + unknown == count(&bases, a.oid, true) + partners && known <= partners
-    })
-}
-
-/// True if the distinguished name `name` (a DER `Name` TLV) falls within
-/// the directoryName subtree `base` (likewise): RFC 5280 §4.2.1.10 - the
-/// subtree's RDN sequence is a prefix of the name's. RDNs are compared per
-/// RFC 5280 §7.1 / RFC 4518: attribute types exactly, values
-/// decoded from whichever string type carries them (PrintableString,
-/// UTF8String, IA5String, TeletexString as Latin-1, BMPString,
-/// UniversalString), case-folded and whitespace-normalized
-/// ([`normalize_dir_string`]), so an encoding or case difference can no
-/// longer slip a name past an `excluded` subtree. The bits of an
-/// `x500UniqueIdentifier` are compared as they are. A different RDN order is
-/// a non-match. An empty subtree is a prefix of every name.
-///
-/// `fail_closed` selects how bytes that cannot be decoded are treated:
-/// `true` (excluded subtrees) counts them as a match and `false` (permitted
-/// subtrees) as a non-match, so either way a name the validator cannot
-/// read is refused rather than admitted.
-fn in_directory(name: &Directory<'_>, base: &Directory<'_>, fail_closed: bool) -> bool {
-    match (name, base) {
-        (Some(n), Some(b)) => {
-            b.len() <= n.len() && n.iter().zip(b).all(|(x, y)| rdn_matches(x, y, fail_closed))
-        }
-        _ => fail_closed,
-    }
-}
-
-#[cfg(test)]
-fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
-    in_directory(&dn_rdns(name), &dn_rdns(base), fail_closed)
+    matches!(base, HostSubtree::Invalid) || uri.iter().any(|host| host_matches(*host, base))
 }
 
 /// A legacy CN that constraints must cover, never an authenticated identity.
+#[cfg(test)]
 pub(super) fn cn_is_plausible_dns_name(cn: &str) -> bool {
     crate::x509::cert::dns_san_name(cn.as_bytes()).is_ok()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn dns_in_subtree(name: &str, base: &DnsSubtree) -> bool {
+    PresentedDns::parse(name).is_ok_and(|n| dns_matches(n, base))
+}
+#[cfg(test)]
+fn host_in_subtree(name: &str, base: &HostSubtree) -> bool {
+    ComparableHost::parse(name).is_some_and(|n| host_matches(n, base))
+}
+#[cfg(test)]
+fn email_in_subtree((local, host): (&str, &str), base: &EmailSubtree) -> bool {
+    ComparableHost::parse(host).is_some_and(|host| email_matches(Mailbox { local, host }, base))
+}

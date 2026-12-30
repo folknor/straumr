@@ -342,7 +342,7 @@ fn new_crls_count_for_clients_that_come_later() {
         x509::{CertSigner, Certificate, CrlBuilder, DistinguishedName},
     };
     let validity = straumr_test_tls::validity();
-    let (from, until) = (validity.not_before, validity.not_after);
+    let (from, until) = (validity.not_before(), validity.not_after());
     let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (ca_key, client_key) = (key(), key());
     let ca_signer = CertSigner::Ecdsa(&ca_key);

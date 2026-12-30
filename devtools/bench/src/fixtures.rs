@@ -290,7 +290,7 @@ fn time(year: u64, month: u8, day: u8) -> Time {
 
 /// The validity of every PKI fixture certificate, around [`VERIFY_AT`].
 fn pki_validity() -> Validity {
-    Validity::new(time(2025, 1, 1), time(2045, 1, 1))
+    Validity::new(time(2025, 1, 1), time(2045, 1, 1)).unwrap()
 }
 
 fn ca_key_usage() -> Extension {
@@ -591,7 +591,7 @@ fn crl_covered_fixture(dir: &Path) -> Result<u64, Failure> {
 /// A root and a `localhost` leaf with its PKCS#8 key, and a root of its own for the
 /// certificate that a client has for the same key, all valid 2020 to 2100.
 fn tls_fixture(dir: &Path, kind: Kind) -> Result<u64, Failure> {
-    let validity = Validity::new(time(2020, 1, 1), time(2100, 1, 1));
+    let validity = Validity::new(time(2020, 1, 1), time(2100, 1, 1)).map_err(failed("validity"))?;
     let mut keys = Keys::new(&format!("straumr-bench/tls/{}", kind.name()), kind);
     let (root_ca, root_cert) = root("bench tls root", keys.draw()?, &validity, 1)?;
     let leaf_key = keys.draw()?;

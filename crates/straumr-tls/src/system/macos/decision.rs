@@ -466,7 +466,7 @@ mod tests {
     fn pins_apply_only_to_the_exact_leaf_within_its_validity() {
         use crate::x509::Validity;
         let extras = [true, false].map(|issues| Extra {
-            validity: Validity::new(Time::from_unix(10), Time::from_unix(20)),
+            validity: Validity::new(Time::from_unix(10), Time::from_unix(20)).unwrap(),
             ..stand_in(u8::from(issues), issues)
         });
         let select = |leaf, now, status| {

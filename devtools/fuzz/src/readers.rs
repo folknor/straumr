@@ -111,7 +111,32 @@ const READERS: &[(&str, Evidence)] = &[
         Through("Certificate::from_pem"),
     ),
     ("Certificate::from_pem", Mark("x509", "read")),
-    ("Certificate::parse_der", Mark("x509", "read")),
+    ("CertificateInspection::from_der", Mark("x509", "read")),
+    (
+        "CertificateInspection::from_der_with_budget",
+        Through("CertificateInspection::from_der"),
+    ),
+    ("CertificateInspection::from_pem", Mark("x509", "read")),
+    (
+        "CertificateInspection::from_pem_with_budget",
+        Through("CertificateInspection::from_pem"),
+    ),
+    (
+        "CrlInspection::from_der",
+        Through("CertificateRevocationList::from_der"),
+    ),
+    (
+        "CrlInspection::from_der_with_budget",
+        Through("CertificateRevocationList::from_der_with_budget"),
+    ),
+    (
+        "CrlInspection::from_pem",
+        Through("CertificateRevocationList::from_pem"),
+    ),
+    (
+        "CrlInspection::from_pem_with_budget",
+        Through("CertificateRevocationList::from_pem_with_budget"),
+    ),
     ("Name::from_der", Mark("x509", "read")),
     ("NameRef::from_der", Mark("x509", "read")),
     ("SpkiRef::from_der", Mark("x509", "read")),

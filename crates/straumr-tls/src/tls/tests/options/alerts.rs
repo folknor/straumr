@@ -11,11 +11,13 @@ fn client_verification_failures_send_matching_alerts() {
     let expired = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let not_yet = Validity::new(
         Time::utc(2031, 1, 1, 0, 0, 0),
         Time::utc(2040, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let (good, good_key) = ca.issue(b"alert-leaf", HOST, 77, &validity());
     let (old, old_key) = ca.issue(b"alert-leaf-old", HOST, 78, &expired);
     let (young, young_key) = ca.issue(b"alert-leaf-young", HOST, 79, &not_yet);
@@ -134,7 +136,8 @@ fn hostname_exemption_forgives_the_name_alone() {
     let expired = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let (leaf, key) = ca.issue(b"exempt-leaf", OTHER, 90, &validity());
     let (old, old_key) = ca.issue(b"exempt-old", OTHER, 91, &expired);
     let staple = |revoked: bool| ca.ocsp(&leaf, revoked);
@@ -267,7 +270,8 @@ fn server_client_auth_failures_send_matching_alerts() {
     let expired = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let (server_leaf, server_key) = ca.issue(b"mtls-alert-server", HOST, 2, &validity());
     let (client_leaf, client_key) =
         ca.issue(b"mtls-alert-client", "client.example", 3, &validity());

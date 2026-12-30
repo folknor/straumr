@@ -7,7 +7,6 @@
 use straumr_crypto::{
     der::{Reader, encode_bit_string, encode_context, encode_octet_string, encode_sequence, tag},
     ec::EcdsaPrivateKey,
-    keys::AnyPublicKey,
     rsa::RsaPolicy,
 };
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
@@ -177,39 +176,72 @@ fn certificates() -> Vec<Seed> {
     ]
 }
 
-/// A certificate, which is read bit by bit when it is asked, and all at once.
+/// Compare independent inspection with complete decoding, including refusals.
 pub fn certificate(data: &[u8], marks: &mut Marks) {
-    let Ok(cert) = Certificate::from_der(data.to_vec()) else {
-        assert!(Certificate::parse_der(data).is_err());
+    use straumr_tls::x509::CertificateInspection;
+    let all = Certificate::from_der(data.to_vec());
+    let Ok(view) = CertificateInspection::from_der(data.to_vec()) else {
+        assert!(all.is_err());
         return;
     };
-    assert_eq!(Certificate::from_pem(&cert.to_pem()).as_ref(), Ok(&cert));
-    drop((cert.subject_public_key(), cert.subject_key_identifier()));
-    drop((cert.serial_number(), cert.signature_algorithm_oid()));
-    let all = Certificate::parse_der(data);
-    match &all {
-        Ok(all) => {
-            assert_eq!(*all, cert);
-            read_all(&cert);
-            marks.reached("read");
+    assert_eq!(
+        CertificateInspection::from_pem(&view.to_pem()).as_ref(),
+        Ok(&view)
+    );
+    let inspected = accessors(&view);
+    let mut roots = RootCertStore::new();
+    let added = roots.add_der(data);
+    let again = roots.add_pem(&view.to_pem());
+    match &added {
+        Ok(admission) => {
+            assert_eq!(*admission, Admission::Inserted);
+            assert_eq!(again, Ok(Admission::AlreadyGranted));
         }
-        Err(_) => {
-            let _some = accessors(&cert);
-        }
+        Err(_) => assert_eq!(again, added),
     }
-
+    assert_eq!(added.is_ok(), roots.add_all_pem(&view.to_pem()).is_ok());
+    assert_eq!(roots.len(), usize::from(added.is_ok()));
+    if added.is_ok() {
+        assert!(all.is_ok());
+        marks.reached("anchor");
+    }
+    let Ok(cert) = all else { return };
+    assert_eq!(inspected, Ok(()));
+    assert_eq!(Certificate::from_pem(&cert.to_pem()).as_ref(), Ok(&cert));
+    assert_eq!(view.to_der(), cert.to_der());
+    macro_rules! agree {
+        ($($field:ident)*) => { $(assert_eq!(view.$field(), Ok(cert.$field()));)* };
+    }
+    agree!(
+        serial_number issuer subject spki_der signature_algorithm signature_algorithm_oid
+        has_subject_alt_name subject_alt_names subject_alt_ips subject_alt_emails subject_alt_uris
+        subject_alt_directory_names ca_status key_usage extended_key_usages name_constraints
+        certificate_policies policy_mappings policy_constraints inhibit_any_policy extensions
+        embedded_scts subject_key_identifier
+    );
+    assert_eq!(
+        view.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
+            .unwrap()
+            .to_spki_der(),
+        cert.decoded_key().to_spki_der()
+    );
+    read_all(&cert);
+    marks.reached("read");
     let issuer = &CERTIFICATES.ca;
     if cert
         .verify_signature_with(&fixtures::public(&KEYS.ca))
         .is_ok()
     {
-        assert!(cert.signature_algorithm().is_ok());
+        assert_eq!(
+            cert.signature_algorithm().oid(),
+            cert.signature_algorithm_oid()
+        );
         marks.reached("verified");
     }
     if let Ok(rebuilt) = reconstruct_precert_tbs(&cert) {
         without_transparency(&cert, rebuilt.as_bytes(), marks);
     }
-    if let Ok(Some(list)) = cert.embedded_scts() {
+    if let Some(list) = cert.embedded_scts() {
         let results =
             verify_embedded_scts(&cert, issuer, std::slice::from_ref(&*LOG), &fixtures::now());
         marks.reached("scts");
@@ -221,27 +253,12 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
             }
         }
     }
-
-    let mut roots = RootCertStore::new();
-    let added = roots.add_der(data);
-    let again = roots.add_pem(&cert.to_pem());
-    match &added {
-        Ok(admission) => {
-            assert_eq!(*admission, Admission::Inserted);
-            assert_eq!(again, Ok(Admission::AlreadyGranted));
-        }
-        Err(_) => assert_eq!(again, added),
-    }
-    assert_eq!(added.is_ok(), roots.add_all_pem(&cert.to_pem()).is_ok());
-    assert_eq!(roots.len(), usize::from(added.is_ok()));
-    if added.is_ok() {
-        assert!(all.is_ok());
-        marks.reached("anchor");
-    }
 }
 
-/// Asks for everything that [`Certificate::parse_der`] has looked at.
-fn accessors(cert: &Certificate) -> Result<(), straumr_tls::x509::Error> {
+/// Asks for everything that [`Certificate::from_der`] has looked at.
+fn accessors(
+    cert: &straumr_tls::x509::CertificateInspection,
+) -> Result<(), straumr_tls::x509::Error> {
     let mut first = Ok(());
     let mut keep = |result: Result<(), _>| {
         if first.is_ok() {
@@ -268,13 +285,12 @@ fn accessors(cert: &Certificate) -> Result<(), straumr_tls::x509::Error> {
 /// What reads as a certificate gives out all that was read, with names that can be listed
 /// and read again.
 fn read_all(cert: &Certificate) {
-    assert_eq!(accessors(cert), Ok(()));
-    let spki = cert.spki_der().unwrap();
+    let spki = cert.spki_der();
     assert_eq!(
         straumr_tls::x509::SpkiRef::from_der(spki.as_bytes()),
         Ok(spki)
     );
-    for name in [cert.issuer(), cert.subject()].into_iter().flatten() {
+    for name in [cert.issuer(), cert.subject()] {
         for attribute in name.attributes() {
             drop((attribute.value(), attribute.oid().to_string()));
         }
@@ -395,7 +411,7 @@ fn request(data: &[u8], marks: &mut Marks) {
     let issued = verified.as_ref().map_err(|e| *e).and_then(|proof| {
         Certificate::issue_from_csr(
             &CertSigner::Ecdsa(&KEYS.ca),
-            &CERTIFICATES.ca.subject().unwrap(),
+            &CERTIFICATES.ca.subject(),
             proof
                 .review(straumr_tls::x509::DeclaredRole::EndEntity)?
                 .authorize(|_| true)
@@ -405,28 +421,28 @@ fn request(data: &[u8], marks: &mut Marks) {
         )
     });
     if verified.is_ok() {
-        assert!(key.is_ok() && request.signature_algorithm().is_ok());
+        assert!(
+            key.is_some()
+                && request.signature_algorithm().oid() == request.signature_algorithm_oid()
+        );
         marks.reached("verified");
     }
-    if names.as_ref().is_ok_and(|names| !names.is_empty()) {
+    if names.as_ref().is_some_and(|names| !names.is_empty()) {
         marks.reached("names");
     }
-    let Ok(key) = key else {
+    let Some(key) = key else {
         assert!(issued.is_err());
         return;
     };
     marks.reached("key");
 
     let Ok(issued) = issued else { return };
-    assert!(verified.is_ok() && names.is_ok());
+    assert!(verified.is_ok() && names.is_some());
     // The subject, the key and the names are the requester's, and nothing else is.
-    assert!(Certificate::parse_der(issued.to_der()).is_ok());
+    assert!(Certificate::from_der((issued.to_der()).to_vec()).is_ok());
     let ca = fixtures::public(&KEYS.ca);
     assert_eq!(issued.verify_signature_with(&ca), Ok(()));
-    assert_eq!(
-        issued.spki_der().map(straumr_tls::x509::SpkiRef::as_bytes),
-        Ok(&key.to_spki_der()[..])
-    );
+    assert_eq!(issued.spki_der().as_bytes(), &key.to_spki_der()[..]);
     let mut expected = vec![extension::basic_constraints(
         straumr_tls::x509::DeclaredRole::EndEntity,
     )];
@@ -440,8 +456,8 @@ fn request(data: &[u8], marks: &mut Marks) {
                 ..names.clone()
             }),
     );
-    assert_eq!(issued.extensions(), Ok(expected));
-    assert_eq!(issued.subject().as_ref(), Ok(subject));
+    assert_eq!(issued.extensions(), expected);
+    assert_eq!(&issued.subject(), subject);
     marks.reached("issued");
 }
 
@@ -507,7 +523,7 @@ fn crl(data: &[u8], marks: &mut Marks) {
     let _ = (list.this_update(), list.next_update());
     marks.reached("read");
     let entries = list.entries();
-    for entry in &entries {
+    for entry in entries {
         assert!(list.contains_serial(&entry.serial));
         marks.reached("entries");
     }
@@ -516,12 +532,15 @@ fn crl(data: &[u8], marks: &mut Marks) {
         list.contains_serial(&one),
         entries.iter().any(|entry| entry.serial == one)
     );
-    if let Ok(Some(_)) = list.crl_number() {
+    if list.crl_number().is_some() {
         marks.reached("number");
     }
     let verified = list.verify_signature_with(&fixtures::public(&KEYS.ca));
     if verified.is_ok() {
-        assert!(list.signature_algorithm().is_ok());
+        assert_eq!(
+            list.signature_algorithm().oid(),
+            list.signature_algorithm_oid()
+        );
         marks.reached("verified");
     }
 }
@@ -560,13 +579,17 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
         OcspResponse::from_pem(&response.to_pem()).as_ref(),
         Ok(&response)
     );
-    drop((response.nonce(), response.delegated_responder_cert()));
+    let _ = (
+        response.nonce(),
+        response.delegated_responder_cert(),
+        response.responder_certificate_error(),
+    );
 
     let (leaf, ca) = (&CERTIFICATES.leaf, &CERTIFICATES.ca);
     let (policy, now) = (SignaturePolicy::modern(), fixtures::now());
     let options = OcspCheckOptions::new(&policy, &now);
-    let name = ca.subject().unwrap();
-    let issuer = (name.encoded(), ca.spki_der().unwrap());
+    let name = ca.subject();
+    let issuer = (name.encoded(), ca.spki_der());
     let checked = response.check_for_cert_with_issuer_info(leaf, issuer.0, issuer.1, &options);
     assert_eq!(
         checked
@@ -582,23 +605,23 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
                 .as_ref()
                 .map(straumr_tls::x509::VerifiedStaple::status)
         );
-        assert_eq!(response.nonce(), Ok(Some(fixtures::NONCE)));
+        assert_eq!(response.nonce(), Some(fixtures::NONCE));
         marks.reached("nonce");
     }
     let Ok(staple) = checked else { return };
     // Somebody in charge has signed a row about it.
-    assert!(response.responses_for(leaf, ca).unwrap().next().is_some());
+    assert!(response.responses_for(leaf, ca).next().is_some());
     let key = match staple.signer() {
-        OcspSigner::Issuer => ca.subject_public_key(),
+        OcspSigner::Issuer => ca.decoded_key(),
         OcspSigner::Delegated(cert) => {
-            let key: Result<AnyPublicKey, _> = cert.subject_public_key();
-            let issuer = ca.subject_public_key().unwrap();
+            let key = cert.decoded_key();
+            let issuer = ca.decoded_key().clone();
             assert_eq!(cert.verify_signature_with(&issuer), Ok(()));
             marks.reached("delegated");
             key
         }
     };
-    assert_eq!(response.verify_signature_with(&key.unwrap()), Ok(()));
+    assert_eq!(response.verify_signature_with(key), Ok(()));
     match staple.status() {
         OcspCertStatus::Good => marks.reached("good"),
         OcspCertStatus::Revoked { .. } => marks.reached("revoked"),

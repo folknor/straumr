@@ -220,7 +220,7 @@ fn build_anchor_nc_chain(
     root_nc: Option<crate::x509::Extension>,
     int_san: &str,
     leaf_san: &str,
-) -> (Certificate, Certificate, Certificate) {
+) -> (CertificateInspection, Certificate, Certificate) {
     use crate::x509::{
         CertSigner, Extension, GeneralName, KeyUsageBits,
         extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
@@ -739,7 +739,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         .unwrap()],
     );
     let rollover = issue(4, &ca, &[]);
-    assert!(rollover.is_self_issued().unwrap());
+    assert!(rollover.is_self_issued());
     assert!(!is_self_signed(
         &Certificate::decode_checked(rollover.to_der()).unwrap(),
         &policy()

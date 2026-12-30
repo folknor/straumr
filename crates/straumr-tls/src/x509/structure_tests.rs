@@ -4,8 +4,8 @@
 
 use super::fault::{ExtensionsField, ExtensionsRule, TimeField};
 use super::{
-    Certificate, CertificateRevocationList, CertificationRequest, CrlError, DistinguishedName,
-    Error, Fault, OcspError, OcspResponse, ParseLimit, Time, Validity, oid,
+    Certificate, CertificationRequest, CrlError, DistinguishedName, Error, Fault, OcspError,
+    OcspResponse, ParseLimit, Time, Validity, oid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -96,7 +96,7 @@ impl Object {
         );
         let fields = match self.kind {
             Kind::Certificate => {
-                let validity = Validity::new(at(1), at(2)).to_der().unwrap();
+                let validity = Validity::new(at(1), at(2)).unwrap().to_der().unwrap();
                 let serial = encode_integer(&[1]);
                 [
                     version, &serial, inner, &name, &validity, &name, &key, field,
@@ -153,17 +153,16 @@ impl Object {
         )
     }
 
-    /// Reads all of it. A certificate is the only one that can exist with a fault: the readers of
-    /// all of it have to agree on that, and on one in the last field so does whoever asks for
-    /// an extension.
+    /// Compare structural refusals even when a fixture has an unsupported key.
+    /// A strict certificate must also refuse each structural fault.
     fn read(&self) -> Result<(), Error> {
         let der = self.to_der();
         match self.kind {
             Kind::Certificate => {
-                let cert = Certificate::from_der(der.clone())?;
+                let cert = crate::x509::CertificateInspection::from_der(der.clone())?;
                 let read = cert.check_well_formed();
                 if let Err(error) = read {
-                    assert_eq!(Certificate::parse_der(&der).err(), Some(error));
+                    assert_eq!(Certificate::from_der(der.clone()).err(), Some(error));
                 }
                 if !self.field.is_empty() {
                     assert_eq!(cert.extensions().err(), read.err());
@@ -173,15 +172,17 @@ impl Object {
                 read
             }
             Kind::Request => CertificationRequest::from_der(der).map(drop),
-            Kind::Crl => CertificateRevocationList::from_der(der)
-                .map(drop)
-                .map_err(|error| match error {
-                    CrlError::Entry(0, error)
-                    | CrlError::Invalid(error)
-                    | CrlError::Issuer(error) => error,
-                    CrlError::AlgorithmMismatch => Error::Malformed(Fault::SignatureAlgorithms),
-                    error => panic!("{error:?}"),
-                }),
+            Kind::Crl => {
+                super::CrlInspection::from_der(der)
+                    .map(drop)
+                    .map_err(|error| match error {
+                        CrlError::Entry(0, error)
+                        | CrlError::Invalid(error)
+                        | CrlError::Issuer(error) => error,
+                        CrlError::AlgorithmMismatch => Error::Malformed(Fault::SignatureAlgorithms),
+                        error => panic!("{error:?}"),
+                    })
+            }
             Kind::Response => OcspResponse::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
@@ -459,7 +460,13 @@ fn an_envelope_is_the_same_everywhere() {
             &[0x9f, 0x81, 1, 0],
         ] {
             let read = both(&algorithm(parameters));
-            assert_eq!(read, Ok(()), "{kind:?} {parameters:02x?}");
+            let expected =
+                if matches!(kind, Kind::Request | Kind::Response) && !parameters.is_empty() {
+                    Err(Error::Der(straumr_crypto::der::Error::TrailingData))
+                } else {
+                    Ok(())
+                };
+            assert_eq!(read, expected, "{kind:?} {parameters:02x?}");
         }
         for bad in [
             algorithm(&[null.clone(), null.clone()].concat()),
@@ -478,6 +485,9 @@ fn an_envelope_is_the_same_everywhere() {
             });
             let expected = match kind {
                 Kind::Certificate | Kind::Crl => Err(Error::Malformed(Fault::SignatureAlgorithms)),
+                Kind::Request | Kind::Response if !outer.is_empty() => {
+                    Err(Error::Der(straumr_crypto::der::Error::TrailingData))
+                }
                 Kind::Request | Kind::Response => Ok(()),
             };
             assert_eq!(mixed, expected, "{kind:?}");
@@ -619,14 +629,14 @@ fn an_unsigned_certificate_can_be_inspected_and_not_verified() {
     let mut object = Place::Certificate.with(&list, &[]);
     object.signature = encode_bit_string(&[]);
     let der = object.to_der();
-    let cert = Certificate::from_der(der.clone()).unwrap();
+    let cert = crate::x509::CertificateInspection::from_der(der.clone()).unwrap();
     let name = DistinguishedName::common_name("structure")
         .to_name()
         .unwrap();
     assert_eq!(cert.subject(), Ok(name.clone()));
     assert_eq!(cert.issuer(), Ok(name));
     assert_eq!(cert.extensions().unwrap().len(), 1);
-    assert_eq!(cert.validity().unwrap().not_after, at(2));
+    assert_eq!(cert.validity().unwrap().not_after(), at(2));
     assert_eq!(cert.signature_algorithm_oid().unwrap(), private(1));
     let key = crate::test_util::rsa_test_key_a();
     let key = straumr_crypto::keys::AnyPublicKey::Rsa(key.public_key().clone());
@@ -639,7 +649,7 @@ fn an_unsigned_certificate_can_be_inspected_and_not_verified() {
         Err(Error::Malformed(Fault::EmptySignature))
     );
     assert_eq!(
-        Certificate::parse_der(&der),
+        Certificate::from_der(der.clone()),
         Err(Error::Malformed(Fault::EmptySignature))
     );
 }
@@ -662,14 +672,16 @@ fn a_precertificate_has_everything_but_the_scts() {
                     field: [before, &list].concat(),
                     ..Object::new(Kind::Certificate)
                 };
-                Certificate::from_der(object.to_der()).unwrap()
+                crate::x509::CertificateInspection::from_der(object.to_der()).unwrap()
             };
             let expected = with(&[&kept]);
             for cert in [with(&[&scts, &kept]), with(&[&kept, &scts]), with(&[&kept])] {
                 assert_eq!(
-                    super::sct::reconstruct_precert_tbs(&cert)
-                        .unwrap()
-                        .as_bytes(),
+                    {
+                        let (fields, list) = cert.split_at_extensions().unwrap();
+                        super::sct::rebuild(fields, list.iter())
+                    }
+                    .as_bytes(),
                     expected.tbs_der().unwrap()
                 );
             }

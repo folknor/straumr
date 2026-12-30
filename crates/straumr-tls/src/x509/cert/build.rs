@@ -51,8 +51,12 @@ pub(in crate::x509) fn names_from_strings(
     for (index, host) in names.into_iter().enumerate() {
         crate::x509::ParseLimit::Hosts.check(index + 1)?;
         let host = host.as_ref();
-        let wildcard = matches!(mode, HostInput::Patterns) && host.starts_with("*.");
-        let value = if wildcard { &host[2..] } else { host };
+        let pattern = match mode {
+            HostInput::Patterns => crate::ident::PresentedDns::split_pattern(host),
+            _ => None,
+        };
+        let wildcard = pattern.is_some();
+        let value = pattern.unwrap_or(host);
         let name = ReferenceName::parse(value).map_err(|_| Error::Malformed(Fault::HostName))?;
         if !seen.insert((wildcard, name.clone())) {
             continue;
@@ -180,9 +184,6 @@ struct SigningWindow(Vec<u8>);
 impl SigningWindow {
     fn new(validity: &Validity) -> Result<Self, Error> {
         let bytes = validity.to_der()?;
-        if !validity.is_ordered() {
-            return Err(Error::Malformed(Fault::ValidityOrder));
-        }
         Ok(Self(bytes))
     }
 }
@@ -202,7 +203,7 @@ struct TbsInput<'a> {
     issuer: crate::x509::NameRef<'a>,
     subject: crate::x509::NameRef<'a>,
     validity: &'a SigningWindow,
-    spki: crate::x509::SpkiRef<'a>,
+    spki: &'a [u8],
     algorithm: &'a [u8],
     extensions: &'a [Extension],
 }
@@ -214,7 +215,7 @@ impl Issuance<'_> {
             issuer: self.issuer.encoded(),
             subject: self.subject.encoded(),
             validity: &self.validity,
-            spki: crate::x509::EncodedSpki(&self.key.to_spki_der()),
+            spki: &self.key.to_spki_der(),
             algorithm,
             extensions: self.extensions,
         })
@@ -239,7 +240,7 @@ pub(crate) fn build_tbs_raw(
         issuer: crate::x509::EncodedName(issuer_der),
         subject: crate::x509::EncodedName(subject_der),
         validity: &SigningWindow(validity.to_der()?),
-        spki: crate::x509::EncodedSpki(spki_der),
+        spki: spki_der,
         algorithm: sig_algid,
         extensions,
     }))
@@ -264,7 +265,7 @@ fn encode_tbs(input: TbsInput<'_>) -> Vec<u8> {
     body.extend_from_slice(issuer.as_bytes());
     body.extend_from_slice(&validity.0);
     body.extend_from_slice(subject.as_bytes());
-    body.extend_from_slice(spki.as_bytes());
+    body.extend_from_slice(spki);
     // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX)` - a
     // present-but-empty extensions block is malformed (and the parser
     // rejects it), so omit the OPTIONAL `[3]` field entirely when the
@@ -386,7 +387,7 @@ impl PreparedCertificate {
             &self.algorithm.algorithm_identifier(),
             signature,
         ));
-        Certificate::assembled(der)
+        Certificate::from_der(der)
     }
 
     /// The certificate with the signature of the signer whose algorithm this has.
@@ -407,7 +408,7 @@ impl Certificate {
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
-    ) -> Self {
+    ) -> crate::x509::CertificateInspection {
         let algorithm = signer.algorithm_identifier();
         let tbs = build_tbs_raw(
             serial,
@@ -420,7 +421,10 @@ impl Certificate {
         )
         .unwrap();
         let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
-        Self::from_der(encode_sequence(&[tbs, algorithm, signature].concat())).unwrap()
+        crate::x509::CertificateInspection::from_der(encode_sequence(
+            &[tbs, algorithm, signature].concat(),
+        ))
+        .unwrap()
     }
 
     /// Issues a certificate for `subject_key`, signed by `issuer_key` under

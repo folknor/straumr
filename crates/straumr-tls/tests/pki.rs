@@ -161,18 +161,18 @@ fn pki_ps256_and_thumbprints() {
         .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
         .unwrap();
     for cert in [own, own_pss] {
-        assert!(cert.subject_public_key_matches(&public).unwrap());
-        let verifier = Ps256Verifier::new(cert.subject_public_key().unwrap()).unwrap();
+        assert!(cert.subject_public_key_matches(&public));
+        let verifier = Ps256Verifier::new(cert.decoded_key().clone()).unwrap();
         verifier.verify(b"header.assertion", &signature).unwrap();
         assert!(verifier.verify(b"other", &signature).is_err());
     }
     let (cert, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
-    assert!(!cert.subject_public_key_matches(&public).unwrap());
-    assert!(Ps256Verifier::new(cert.subject_public_key().unwrap()).is_err());
-    let parsed = Certificate::parse_der(cert.to_der()).unwrap();
+    assert!(!cert.subject_public_key_matches(&public));
+    assert!(Ps256Verifier::new(cert.decoded_key().clone()).is_err());
+    let parsed = Certificate::from_der((cert.to_der()).to_vec()).unwrap();
     assert_eq!(parsed.sha1_thumbprint().as_bytes(), &sha1(cert.to_der()));
     assert_eq!(*parsed.fingerprint().as_bytes(), sha256(cert.to_der()));
-    assert!(Certificate::parse_der(&[0x30, 0]).is_err());
+    assert!(Certificate::from_der([0x30, 0].to_vec()).is_err());
 }
 
 /// OpenSSL tests the primes and every component of the keys we generate, the CRT
@@ -538,8 +538,8 @@ fn pki_alternate_paths_and_mutations() {
             "case {case}, byte {index}, bit {bit}"
         );
         chain[0][index] = leaf[index];
-        assert!(Certificate::parse_der(&leaf[..index]).is_err());
-        drop(Certificate::parse_der(&random[..n % random.len()]));
+        assert!(Certificate::from_der(leaf[..index].to_vec()).is_err());
+        drop(Certificate::from_der(random[..n % random.len()].to_vec()));
     }
 }
 
@@ -648,14 +648,8 @@ fn pki_public_hosts() {
         };
         // The same chain on its own, at the time the handshake judged it.
         let chain = tls.connection().peer_certificates().unwrap();
-        let leaf = Certificate::parse_der(chain.leaf()).unwrap();
-        let past = leaf
-            .validity()
-            .unwrap()
-            .not_after
-            .to_unix_checked()
-            .unwrap()
-            + 1;
+        let leaf = Certificate::from_der((chain.leaf()).to_vec()).unwrap();
+        let past = leaf.validity().not_after().to_unix_checked().unwrap() + 1;
         let check = |policy: &CertificatePolicy, name, time: &Time| {
             let name = ReferenceName::parse(name).unwrap();
             policy

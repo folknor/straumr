@@ -406,63 +406,6 @@ belongs on the types. The question whether a PSS restriction counts should stay 
 `Limit` has the highest severity, so free refusals can mask the real reason. `Admitted` is the type that
 makes the CRL order right, and `verify_cert_against_issuer` hides it inside.
 
-## CON-034 - "Can this crate act on this certificate extension?"
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-| Site | Its answer |
-|---|---|
-| `Contents::extension` in `x509/cert/parse/checked.rs` | `Processing::Understood` or `Unsupported` for each `Kind` |
-| `CaRole::recognizes_critical` in `tls/pki/profile.rs` | a table of role by `Kind` |
-| `codec` constants in `x509/cert/parse.rs` | which kinds have a decoder |
-| `Certificate::name_constraints` and its siblings | which kinds can be asked for |
-| `check_leaf_profile` in `tls/pki/verify.rs` | which are for CAs only |
-
-A critical extension passes only if the first two agree. `SubjectKey`, `AuthorityKey`, `DistributionPoints`, `Sct`
-and `Poison` are listed as unsupported in both. Teaching the crate one of them means finding both, and forgetting one
-fails closed but silently. They agree today. The test `critical_certificate_extensions_by_role` in `x509/mod.rs`
-is a third copy of the table.
-
-Owner: one row per `Kind`, with the decoder, the roles in which it can be processed, and the criticality that the RFC
-fixes, for the writer. `CriticalExtension` should carry the `Kind` and not the OID. `Processing` is then only what it is
-needed for: something inside a known extension that we do not know.
-
-## CON-038 - "Do two names mean the same?"
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-Three relations exist, and each site picks one by calling a function on bytes:
-
-- Same encoding: `same_name` in `cert/parse.rs`, `==` on `Name`, `check_responder`, the search, `shown.rs`.
-- Same by RFC 5280 section 7.1: `name_key` in `tls/pki/name_constraints.rs`, used by `CrlStore`.
-- Prefix, with a direction in which to fail: `in_directory` in the same file.
-
-The choice of relation is right in each case and explained there. What is misplaced is the owner. String preparation,
-`dn_rdns`, `name_key` and `rdn_matches` are properties of an X.500 name, and `ValueKind` in `x509/name.rs` even defines
-what can be read by what can be compared ("a value is read only if it is known when two are equal"). The two files have
-to agree on that and nothing says so to the compiler. See this entry.
-
-From `tls/pki/name_constraints.rs` (710 lines) to `x509/name/`: `normalize_dir_string`, `fold_case`, `dn_rdns`,
-`name_key`, `rdn_matches`, as `CanonicalName` with `of(&NameRef)`, `==`, and `is_within(base) -> Yes | No | Unknown`.
-Whether `Unknown` admits or refuses stays with the constraints. `CrlStore` keys its index with it and no longer imports
-from the constraints module.
-
-This also closes the reason for exporting `walk_attributes`, `EMPTY_NAME`, `NameValue::decode` and `NameField` from
-`x509`. `dn_rdns` reads SETs without asking for DER order and can return `None` for bytes that are no name. Every name
-that production code passes to it has already been read strictly, so that leniency serves only tests, and with
-`NameRef` the outer `Option` goes away.
-
-Likewise `dns_san_name`, which `cn_is_plausible_dns_name` borrows, belongs with the host names in `ident.rs`.
-
-## CON-039 - "Do the inner and the outer algorithm agree?"
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Frame::read_tbs` and `Fields::keep` (certificates, `Fault::SignatureAlgorithms`), `Frame::read` in `crl.rs`
-(`CrlError::AlgorithmMismatch`), `Parts::algorithm` in `partial.rs` (`None`, and then reported as an unsupported
-algorithm). The last compares encoded bytes and the others the parsed identifier, which is the same under strict DER.
-The rule belongs into `Envelope`: `signed_with_inner(inner) -> Result<Signed>`, for the structures that have an inner one.
-
 ## CON-040 - "Is this signature too weak?"
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -471,31 +414,6 @@ The rule belongs into `Envelope`: `signed_with_inner(inner) -> Result<Signed>`, 
 permit. `Identity::checked` uses the first and does not ask the policy, so an endpoint whose policy permits SHA-1 cannot
 present a chain that it would accept from a peer. The documentation of `Identity` says that it "is held to what the
 policy permits the *peer*". Possibly wanted, but then the exception should be stated there.
-
-## CON-041 - Is now inside this window, and may undated evidence vouch?
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Window::contains` was made for this. `Validity::check`, `Validity::is_ordered` and the second half of `check_current`
-(which works out again why the window did not hold) do it by hand. `Time::current_through` uses it. The ends differ on
-purpose: a certificate and a CRL are good through their last second, an OCSP response is not. That difference is only
-visible in the bodies. `Window::check -> Result<(), Early | Late>` with constructors named after the document would show
-it. Also, `check_current` and `Sct::verify` refuse dates before 1970 because they want unsigned seconds, while `Time` is
-signed so that such dates work.
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-| | CRL (`check_revocation`) | OCSP (`check_current` in `x509/ocsp/verify.rs`) |
-|---|---|---|
-| at exactly `nextUpdate` | current (`Time::current_through`, inclusive) | stale (`Bound::Excluded`) |
-| without `nextUpdate` | revokes, never vouches | vouches for 24 hours |
-
-Both are documented, each in its own file. Nothing puts them side by side, and the difference at the last second is
-not explained. `Window` (`x509/time.rs`) is the shared mechanism, and the policy should be next to it: one
-`EvidenceWindow` with a rule for undated evidence per kind.
-
-The question is asked a third time for the server's own configuration (`StapledCrl::is_dated` in
-`ServerIdentity::stapled_crl`).
 
 ## CON-042 - The vocabulary of X.509 faults is written several times
 

@@ -1,6 +1,6 @@
 //! Key identities shared by trust stores, path validation and revocation.
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{AdmissionFailure, Admitted, CertificateRevocationList};
+use crate::x509::{AdmissionFailure, Admitted, CrlInspection};
 use straumr_crypto::keys::AnyPublicKey;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl AdmittedCrl<'_> {
 impl IssuerKey {
     pub(super) fn admit_crl<'a>(
         &'a self,
-        crl: &'a CertificateRevocationList,
+        crl: &'a CrlInspection,
         policy: &SignaturePolicy,
     ) -> Result<AdmittedCrl<'a>, AdmissionFailure> {
         Ok(AdmittedCrl {

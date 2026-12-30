@@ -194,7 +194,7 @@ fn a_crl_counts_by_its_number() {
         let mut signature = signer.sign(&tbs).unwrap();
         signature[9] ^= u8::from(spoiled);
         let der = encode_sequence(&[tbs, algorithm, encode_bit_string(&signature)].concat());
-        CertificateRevocationList::from_der(der).unwrap()
+        crate::x509::CrlInspection::from_der(der).unwrap()
     };
     let verify = |crl: &CertificateRevocationList, chain: &[Vec<u8>]| {
         let mut crls = CrlStore::new();
@@ -213,16 +213,13 @@ fn a_crl_counts_by_its_number() {
     let mut wide = [0xab; 21];
     wide[20] = 1;
     let number = encode_integer(&wide);
-    let good = list(Some(&number), false);
-    assert_eq!(
-        good.crl_number(),
-        Ok(Some(&CrlNumber::from_magnitude(&wide)))
-    );
-    assert_eq!(good.crl_number().unwrap().unwrap().magnitude(), wide);
+    let good = list(Some(&number), false).into_list().unwrap();
+    assert_eq!(good.crl_number(), Some(&CrlNumber::from_magnitude(&wide)));
+    assert_eq!(good.crl_number().unwrap().magnitude(), wide);
     assert_eq!(verify(&good, &unlisted), (None, vec![]));
     let revoked = Some(Fault::at(Reason::Revoked, crate::tls::ChainIndex(0)));
     assert_eq!(verify(&good, &listed), (revoked, vec![]));
-    let forged = list(Some(&number), true);
+    let forged = list(Some(&number), true).into_list().unwrap();
     let skipped = vec![CrlRejection::InvalidSignature];
     assert_eq!(
         verify(&forged, &unlisted),
@@ -280,7 +277,10 @@ fn a_crl_counts_by_its_number() {
         });
         let refused = cause;
         let mut crls = CrlStore::new();
-        assert_eq!(crls.add(crl.clone()), Err(refused.clone()));
+        assert_eq!(
+            crl.clone().into_list().and_then(|list| crls.add(list)),
+            Err(refused.clone())
+        );
         assert_eq!(crls.add_der(crl.to_der().to_vec()), Err(refused.clone()));
         assert_eq!(crls.add_pem(&crl.to_pem()), Err(refused.clone()));
         let bundle = crls.add_all_pem(&crl.to_pem()).unwrap_err();
@@ -317,7 +317,10 @@ fn a_crl_counts_by_its_number() {
             report.skipped,
             [(crate::tls::PemBlockIndex(1), refused.clone())]
         );
-        assert_eq!(crls.add(crl), Err(refused));
+        assert_eq!(
+            crl.into_list().and_then(|list| crls.add(list)),
+            Err(refused)
+        );
         assert!(crls.iter().eq([&clean]));
         let policy = policy();
         Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server)
@@ -1045,7 +1048,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                 };
                 let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
                 let said = check_revocation(
-                    &leaf,
+                    (leaf.issuer(), &leaf.serial),
                     Some(straumr_diagnostics::ChainIndex(0)),
                     &view,
                     &rules,

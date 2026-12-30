@@ -37,7 +37,8 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
     let expired = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let good = ca.issue(b"policy-leaf", HOST, 60, &validity());
     let old = ca.issue(b"policy-old", HOST, 61, &expired);
     let other = ca.issue(b"policy-other", "other.example", 62, &validity());

@@ -78,19 +78,17 @@ impl core::fmt::Debug for DnsSubtree {
     }
 }
 
-/// Whether a constraint, its trailing dot stripped, is a host or a domain.
-fn is_domain(value: &str) -> bool {
-    crate::ident::is_plain_host(value.strip_prefix('.').unwrap_or(value))
-}
+use crate::ident::ComparableHost;
 
 impl From<&str> for DnsSubtree {
     fn from(value: &str) -> Self {
-        let value = crate::ident::strip_trailing_dot(value);
         if value.is_empty() {
-            Self::Any
-        } else if !is_domain(value) {
-            Self::Invalid
-        } else if value.starts_with('.') {
+            return Self::Any;
+        }
+        let Some(value) = ComparableHost::constraint(value) else {
+            return Self::Invalid;
+        };
+        if value.starts_with('.') {
             Self::Subdomains(value.into())
         } else {
             Self::Domain(value.into())
@@ -118,10 +116,10 @@ impl core::fmt::Debug for HostSubtree {
 
 impl From<&str> for HostSubtree {
     fn from(value: &str) -> Self {
-        let value = crate::ident::strip_trailing_dot(value);
-        if !is_domain(value) {
-            Self::Invalid
-        } else if value.starts_with('.') {
+        let Some(value) = ComparableHost::constraint(value) else {
+            return Self::Invalid;
+        };
+        if value.starts_with('.') {
             Self::Subdomains(value.into())
         } else {
             Self::Exact(value.into())
@@ -148,13 +146,15 @@ impl From<&str> for EmailSubtree {
         let Some((local, domain)) = value.rsplit_once('@') else {
             return Self::Host(value.into());
         };
-        let domain = crate::ident::strip_trailing_dot(domain);
-        if local.is_empty() || local.contains('@') || !crate::ident::is_plain_host(domain) {
+        let Some(domain) = ComparableHost::parse(domain) else {
+            return Self::Host(HostSubtree::Invalid);
+        };
+        if local.is_empty() || local.contains('@') {
             return Self::Host(HostSubtree::Invalid);
         }
         Self::Mailbox {
             local: local.into(),
-            domain: domain.into(),
+            domain: domain.text().into(),
         }
     }
 }

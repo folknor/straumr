@@ -26,11 +26,23 @@ macro_rules! field {
     };
 }
 field!(EncodedName, NameRef, "An encoded X.509 Name.");
-field!(
-    EncodedSpki,
-    SpkiRef,
-    "SubjectPublicKeyInfo with the original encoding of its key."
-);
+/// A framed SubjectPublicKeyInfo, including the position of its key bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EncodedSpki<T> {
+    der: T,
+    start: usize,
+}
+pub type SpkiRef<'a> = EncodedSpki<&'a [u8]>;
+
+impl EncodedSpki<Vec<u8>> {
+    pub(crate) fn borrow(&self) -> SpkiRef<'_> {
+        EncodedSpki {
+            der: &self.der,
+            start: self.start,
+        }
+    }
+}
+
 impl<'a> NameRef<'a> {
     pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
         Name::from_der(der)?;
@@ -47,11 +59,26 @@ impl Name {
 }
 impl<'a> SpkiRef<'a> {
     pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
-        straumr_crypto::keys::SubjectPublicKeyInfo::from_der(der)?;
-        Ok(EncodedSpki(der))
+        let bits = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(der)?.key();
+        Ok(Self::framed(der, bits.len()))
     }
-    pub fn key_bits(self) -> Result<&'a [u8], Error> {
-        Ok(straumr_crypto::keys::SubjectPublicKeyInfo::from_der(self.0)?.key())
+    pub(super) fn framed(der: &'a [u8], length: usize) -> Self {
+        Self {
+            der,
+            start: der.len() - length,
+        }
+    }
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.der
+    }
+    pub(crate) fn owned(self) -> EncodedSpki<Vec<u8>> {
+        EncodedSpki {
+            der: self.der.to_vec(),
+            start: self.start,
+        }
+    }
+    pub fn key_bits(self) -> &'a [u8] {
+        &self.der[self.start..]
     }
     pub fn fingerprint(self) -> crate::SpkiSha256 {
         self.into()

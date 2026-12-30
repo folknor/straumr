@@ -58,19 +58,19 @@ fn subject_public_key_matches_across_rsa_forms() {
     );
     let b_rsa = AnyPublicKey::Rsa(key_b.public_key().clone());
     for cert in [&pss_cert, &rsa_cert] {
-        assert!(cert.subject_public_key_matches(&a_rsa).unwrap());
-        assert!(!cert.subject_public_key_matches(&b_rsa).unwrap());
+        assert!(cert.subject_public_key_matches(&a_rsa));
+        assert!(!cert.subject_public_key_matches(&b_rsa));
     }
     // An `rsaEncryption` certificate matches any PSS form of its key.
-    assert!(rsa_cert.subject_public_key_matches(&a_pss).unwrap());
+    assert!(rsa_cert.subject_public_key_matches(&a_pss));
     // Two PSS forms of the same key with different restrictions are
     // compared as canonical SPKIs and differ.
     let a_pss256 = AnyPublicKey::RsaPss(
         key_a.public_key().clone(),
         PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256),
     );
-    assert!(pss_cert.subject_public_key_matches(&a_pss256).unwrap());
-    assert!(!pss_cert.subject_public_key_matches(&a_pss).unwrap());
+    assert!(pss_cert.subject_public_key_matches(&a_pss256));
+    assert!(!pss_cert.subject_public_key_matches(&a_pss));
 }
 
 /// `subject_public_key_matches` is a canonical-SPKI comparison: the
@@ -92,15 +92,8 @@ fn subject_public_key_matches_distinguishes_keys() {
         &["match.example"],
     )
     .unwrap();
-    assert!(
-        cert.subject_public_key_matches(&AnyPublicKey::Ecdsa(key_a.public_key()))
-            .unwrap()
-    );
-    assert!(
-        !cert
-            .subject_public_key_matches(&AnyPublicKey::Ecdsa(key_b.public_key()))
-            .unwrap()
-    );
+    assert!(cert.subject_public_key_matches(&AnyPublicKey::Ecdsa(key_a.public_key())));
+    assert!(!cert.subject_public_key_matches(&AnyPublicKey::Ecdsa(key_b.public_key())));
 }
 
 /// `spki_der()` returns the certificate's on-the-wire
@@ -130,18 +123,21 @@ tvee2FY=\n\
     ];
 
     let cert = Certificate::from_pem(CERT_PEM).unwrap();
-    let ski = cert.subject_key_identifier().unwrap().unwrap();
-    let key = cert.subject_public_key().unwrap();
+    let ski = cert.subject_key_identifier().unwrap();
+    let key = cert.decoded_key().clone();
     assert_eq!(
         crate::x509::extension::subject_key_identifier(
             &crate::x509::KeyIdentifier::of(&key).unwrap()
         ),
         crate::x509::extension::subject_key_identifier(&ski)
     );
-    let spki = cert.spki_der().unwrap().as_bytes();
+    let spki = cert.spki_der().as_bytes();
     // It is a well-formed SPKI TLV (SEQUENCE) that re-parses to the key.
     assert_eq!(spki[0], 0x30, "spki_der starts with the SEQUENCE tag");
-    assert!(cert.subject_public_key().is_ok());
+    assert_eq!(
+        AnyPublicKey::from_spki_der(spki).unwrap().to_spki_der(),
+        cert.decoded_key().to_spki_der()
+    );
     // The authoritative interop check: SHA-256 of the on-wire SPKI equals
     // the OpenSSL/curl public-key pin, proving byte-exact agreement.
     assert_eq!(
@@ -189,23 +185,21 @@ fn self_signed_roundtrip_and_verify() {
     )
     .unwrap();
 
-    let strict = Certificate::parse_der(cert.to_der()).unwrap();
-    let lazy = Certificate::from_der(cert.to_der().to_vec()).unwrap();
-    STRUCTURE_READS.set(0);
-    strict.clone().check_well_formed().unwrap();
-    assert_eq!(STRUCTURE_READS.get(), 0);
-    lazy.check_well_formed().unwrap();
-    assert_eq!(STRUCTURE_READS.get(), 1);
+    STRICT_READS.set(0);
+    let strict = Certificate::from_der(cert.to_der().to_vec()).unwrap();
+    assert_eq!(strict.clone().subject(), cert.subject());
+    assert_eq!(strict.extensions(), cert.extensions());
+    assert_eq!(STRICT_READS.get(), 1);
 
     // Structure round-trips through PEM.
     let pem = cert.to_pem();
     assert_eq!(Certificate::from_pem(&pem).unwrap(), cert);
 
     // Fields parse back.
-    assert_eq!(cert.subject().unwrap(), name.to_name().unwrap());
-    assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
-    let parsed_key = cert.subject_public_key().unwrap();
-    assert!(cert.subject_public_key_matches(&rsa_any(&key)).unwrap());
+    assert_eq!(cert.subject(), name.to_name().unwrap());
+    assert_eq!(cert.issuer(), name.to_name().unwrap());
+    let parsed_key = cert.decoded_key().clone();
+    assert!(cert.subject_public_key_matches(&rsa_any(&key)));
 
     // The self-signature verifies with the embedded key.
     cert.verify_signature_with(&parsed_key).unwrap();
@@ -233,8 +227,8 @@ fn ca_signs_leaf() {
     )
     .unwrap();
 
-    assert_eq!(leaf.subject().unwrap(), leaf_name.to_name().unwrap());
-    assert_eq!(leaf.issuer().unwrap(), ca_name.to_name().unwrap());
+    assert_eq!(leaf.subject(), leaf_name.to_name().unwrap());
+    assert_eq!(leaf.issuer(), ca_name.to_name().unwrap());
     // Verifies under the CA key, not under the leaf's own key.
     leaf.verify_signature_with(&rsa_any(&ca_key)).unwrap();
     assert!(leaf.verify_signature_with(&rsa_any(&leaf_key)).is_err());
@@ -278,13 +272,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
 fn parse_and_verify_openssl_ec_cert() {
     let cert = Certificate::from_pem(OPENSSL_EC_CERT).unwrap();
     assert_eq!(
-        cert.subject().unwrap(),
+        cert.subject(),
         // The fixture predates the rename; its signed subject is fixed.
         DistinguishedName::common_name("purecrypto ec test")
             .to_name()
             .unwrap()
     );
-    let key = cert.subject_public_key().unwrap();
+    let key = cert.decoded_key().clone();
     assert!(matches!(key, straumr_crypto::keys::AnyPublicKey::Ecdsa(_)));
     // Self-signed: verifies under its own embedded key.
     cert.verify_signature_with(&key).unwrap();
@@ -309,13 +303,13 @@ fn ec_self_signed_general() {
     )
     .unwrap();
 
-    assert_eq!(cert.subject().unwrap(), name.to_name().unwrap());
-    assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
+    assert_eq!(cert.subject(), name.to_name().unwrap());
+    assert_eq!(cert.issuer(), name.to_name().unwrap());
     // The ecdsa-with-SHA256 self-signature verifies under the embedded key.
-    let key = cert.subject_public_key().unwrap();
+    let key = cert.decoded_key().clone();
     assert!(matches!(key, straumr_crypto::keys::AnyPublicKey::Ecdsa(_)));
     cert.verify_signature_with(&key).unwrap();
-    cert.check_well_formed().unwrap();
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
 }
 
 // RFC 5280 §4.1.1.2: the public verify entry point must reject
@@ -353,7 +347,7 @@ fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
         straumr_crypto::der::Parameters::Null,
     );
     let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
-    let cert = Certificate::from_der(der).unwrap();
+    let cert = CertificateInspection::from_der(der).unwrap();
 
     // The cert embeds its own (signing) key, so verify against that.
     let pub_key = cert.subject_public_key().unwrap();
@@ -396,7 +390,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         extensions: Vec<Extension>,
         signature: Vec<u8>,
     }
-    fn build(f: &Fields) -> Certificate {
+    fn build(f: &Fields) -> CertificateInspection {
         let mut tbs = [
             encode_context::<0>(&encode_integer(&[2])),
             encode_tlv(tag::INTEGER, &f.serial),
@@ -412,7 +406,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         }
         let tbs = encode_sequence(&tbs);
         let der = encode_sequence(&[tbs, f.algorithm.clone(), f.signature.clone()].concat());
-        Certificate::from_der(der).unwrap()
+        CertificateInspection::from_der(der).unwrap()
     }
     let algorithm = |parameters: &[u8]| {
         encode_sequence(
@@ -450,7 +444,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         ],
         ..base.clone()
     };
-    Certificate::parse_der(build(&known).to_der()).unwrap();
+    Certificate::from_der((build(&known).to_der()).to_vec()).unwrap();
     let check = |change: &dyn Fn(&mut Fields)| {
         let (mut fields, mut known) = (base.clone(), known.clone());
         change(&mut fields);
@@ -458,7 +452,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         let checked = build(&fields).check_well_formed();
         if checked.is_err() {
             // Nothing but this change can be the reason.
-            let strict = Certificate::parse_der(build(&known).to_der());
+            let strict = Certificate::from_der((build(&known).to_der()).to_vec());
             assert_eq!(strict.err(), checked.err());
         }
         checked
@@ -472,7 +466,8 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     }
     // One moment of validity is one.
     assert_eq!(
-        check(&|f| f.validity.not_before = f.validity.not_after),
+        check(&|f| f.validity =
+            Validity::new(f.validity.not_after(), f.validity.not_after()).unwrap()),
         Ok(())
     );
 
@@ -516,7 +511,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
         assert!(check(&|f| f.spki = spki.clone()).is_err(), "{spki:02x?}");
     }
     assert_eq!(
-        check(&|f| core::mem::swap(&mut f.validity.not_before, &mut f.validity.not_after)),
+        check(&|f| f.validity = f.validity.reversed_fixture()),
         Err(Error::Malformed(Fault::ValidityOrder))
     );
     assert_eq!(
@@ -607,25 +602,21 @@ fn well_formed_does_not_ask_who_can_verify_it() {
         )
         .unwrap();
         let der = [tbs, algorithm.clone(), encode_bit_string(&[1])].concat();
-        Certificate::from_der(encode_sequence(&der)).unwrap()
+        CertificateInspection::from_der(encode_sequence(&der)).unwrap()
     };
     let cert = build(&validity());
     assert_eq!(cert.check_well_formed(), Ok(()));
     assert_eq!(
-        Certificate::parse_der(cert.to_der()),
+        Certificate::from_der((cert.to_der()).to_vec()),
         Err(Error::UnsupportedAlgorithm)
     );
-    let Validity {
-        not_before,
-        not_after,
-    } = validity();
-    let cert = build(&Validity::new(not_after, not_before));
+    let cert = build(&validity().reversed_fixture());
     assert_eq!(
         cert.check_well_formed(),
         Err(Error::Malformed(Fault::ValidityOrder))
     );
     assert_eq!(
-        Certificate::parse_der(cert.to_der()),
+        Certificate::from_der((cert.to_der()).to_vec()),
         Err(Error::Malformed(Fault::ValidityOrder))
     );
 }
@@ -641,12 +632,12 @@ fn validity_and_well_formed() {
         crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
-    cert.check_well_formed().unwrap();
-    let v = cert.validity().unwrap();
-    assert_eq!(v.not_before, Time::utc(2024, 1, 1, 0, 0, 0));
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
+    let v = cert.validity();
+    assert_eq!(v.not_before(), Time::utc(2024, 1, 1, 0, 0, 0));
     assert!(v.accepts(&Time::utc(2026, 5, 26, 0, 0, 0)));
     // No SAN extension on a plain self-signed cert.
-    assert!(cert.subject_alt_names().unwrap().is_empty());
+    assert!(cert.subject_alt_names().is_empty());
 }
 
 #[test]
@@ -661,9 +652,9 @@ fn subject_alt_name_roundtrip() {
         &["example.com", "*.example.com", "localhost"],
     )
     .unwrap();
-    cert.check_well_formed().unwrap();
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
     assert_eq!(
-        cert.subject_alt_names().unwrap(),
+        cert.subject_alt_names(),
         ["example.com", "*.example.com", "localhost"]
     );
 }
@@ -686,8 +677,8 @@ fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
         &["ec.example"],
     )
     .unwrap();
-    cert.check_well_formed().unwrap();
-    assert_eq!(cert.subject_alt_names().unwrap(), ["ec.example"]);
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
+    assert_eq!(cert.subject_alt_names(), ["ec.example"]);
 
     let x = AnyPrivateKey::X25519(X25519PrivateKey::try_generate(&mut rng).unwrap());
     assert!(matches!(
@@ -793,25 +784,25 @@ fn issue_with_extensions_round_trip() {
     ];
     let cert =
         Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &exts).unwrap();
-    cert.check_well_formed().unwrap();
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
 
     // CA status accessor reflects what we encoded.
-    let bc = cert.ca_status().unwrap();
+    let bc = cert.ca_status();
     assert_eq!(bc, CaStatus::Ca { path_len: Some(0) });
     // key_usage accessor sees the same wire mask.
-    let ku = cert.key_usage().unwrap();
+    let ku = cert.key_usage();
     assert_eq!(
         ku,
         KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN)
     );
     // EKU survives.
-    let eku = cert.extended_key_usages().unwrap();
+    let eku = cert.extended_key_usages();
     assert_eq!(
         eku,
         ExtendedKeyUsage::Present(vec![KeyPurpose::SERVER_AUTH])
     );
     // extensions() lists all three.
-    let all = cert.extensions().unwrap();
+    let all = cert.extensions();
     assert_eq!(all.len(), 3);
     assert_eq!(all[0].oid, oid::BASIC_CONSTRAINTS);
     assert_eq!(all[1].oid, oid::KEY_USAGE);
@@ -820,27 +811,27 @@ fn issue_with_extensions_round_trip() {
     // the exact signed slices, including the SPKI encoding.
     let parsed = Certificate::decode_checked(cert.to_der()).unwrap();
     let fields = parsed.fields;
-    assert!(core::ptr::eq(fields.signed.tbs(), cert.tbs_der().unwrap()));
+    assert!(core::ptr::eq(fields.signed.tbs(), cert.tbs_der()));
     assert!(core::ptr::eq(
         fields.spki_der().as_bytes(),
-        cert.spki_der().unwrap().as_bytes()
+        cert.spki_der().as_bytes()
     ));
     assert!(core::ptr::eq(
         fields.subject_der().as_bytes(),
-        cert.subject_der().unwrap().as_bytes()
+        cert.subject_der().as_bytes()
     ));
     assert!(core::ptr::eq(
         fields.issuer_der().as_bytes(),
-        cert.issuer_der().unwrap().as_bytes()
+        cert.issuer_der().as_bytes()
     ));
-    assert_eq!(fields.serial, cert.serial_number().unwrap());
+    assert_eq!(fields.serial, cert.serial_number());
     assert_eq!(fields.usage, ku);
     assert_eq!(fields.constraints.status, bc);
     assert_eq!(fields.constraints.eku, eku);
-    let critical: Vec<_> = fields.critical.iter().map(|e| e.id).collect();
-    assert_eq!(critical, cert.critical_extension_oids().unwrap());
+    let critical: Vec<_> = fields.critical.iter().map(|e| e.kind.oid()).collect();
+    assert_eq!(critical, cert.critical_extension_oids());
     assert!(fields.self_issued());
-    let strict = crate::x509::StrictCertificate::read(cert.to_der()).unwrap();
+    let strict = crate::x509::CertificateRef::read(cert.to_der()).unwrap();
     assert_eq!(strict.issuer_der(), strict.subject_der());
     assert!(strict.is_self_issued());
     assert!(core::ptr::eq(
@@ -849,7 +840,7 @@ fn issue_with_extensions_round_trip() {
     ));
     fields.signed.verify(&parsed.key).unwrap();
     // Self-signature still verifies under the embedded key.
-    let pk = cert.subject_public_key().unwrap();
+    let pk = cert.decoded_key().clone();
     cert.verify_signature_with(&pk).unwrap();
 }
 
@@ -928,7 +919,7 @@ fn key_usage_rejects_invalid_unused_bits() {
     let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
-        Certificate::parse_der(cert.to_der()).unwrap_err()
+        Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
     );
     assert!(matches!(
         cert.key_usage(),
@@ -963,7 +954,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
     let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
-        Certificate::parse_der(cert.to_der()).unwrap_err()
+        Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
     );
     assert!(matches!(
         cert.key_usage(),
@@ -980,7 +971,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
     let cert =
         Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]).unwrap();
     assert_eq!(
-        cert.key_usage().unwrap(),
+        cert.key_usage(),
         KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE)
     );
 }
@@ -988,8 +979,8 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
 #[test]
 fn parse_and_verify_openssl_p384_cert() {
     let cert = Certificate::from_pem(OPENSSL_P384_CERT).unwrap();
-    cert.check_well_formed().unwrap();
-    let key = cert.subject_public_key().unwrap();
+    assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
+    let key = cert.decoded_key().clone();
     match &key {
         straumr_crypto::keys::AnyPublicKey::Ecdsa(k) => {
             assert_eq!(k.curve(), straumr_crypto::ec::CurveId::P384);
@@ -1040,7 +1031,7 @@ fn cert_rejects_intra_sequence_trailing_bytes() {
     // The outer SEQUENCE wrapper is well-formed, so from_der accepts -
     // but ANY accessor now fails, because all of them read the envelope to
     // its end.
-    let tampered = Certificate::from_der(tampered_der).unwrap();
+    let tampered = CertificateInspection::from_der(tampered_der).unwrap();
     assert!(tampered.subject().is_err());
     assert!(tampered.signature_algorithm_oid().is_err());
 }
@@ -1169,7 +1160,7 @@ fn empty_size_constrained_extension_bodies_are_rejected() {
 /// `[3] EXPLICIT extensions` block, signs it with the issuer key, and
 /// returns the resulting [`Certificate`]. Used by the v1/v2-extensions
 /// regression tests below.
-fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> Certificate {
+fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> CertificateInspection {
     forge_cert_with_splices(version, &[], exts, &[])
 }
 
@@ -1234,7 +1225,11 @@ fn v3_cert_with_extensions_is_accepted() {
     assert_eq!(bc, CaStatus::Ca { path_len: None });
 }
 
-fn forge_v3_cert_with_splices(before: &[u8], exts: &[Extension], after: &[u8]) -> Certificate {
+fn forge_v3_cert_with_splices(
+    before: &[u8],
+    exts: &[Extension],
+    after: &[u8],
+) -> CertificateInspection {
     forge_cert_with_splices(2, before, exts, after)
 }
 
@@ -1248,7 +1243,7 @@ fn forge_cert_with_splices(
     before: &[u8],
     exts: &[Extension],
     after: &[u8],
-) -> Certificate {
+) -> CertificateInspection {
     use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
 
     let key = rsa_test_key_a();
@@ -1276,7 +1271,7 @@ fn forge_cert_with_splices(
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
     let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-    Certificate::owned(der)
+    CertificateInspection::owned(der)
 }
 
 // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.
@@ -1357,8 +1352,8 @@ fn an_identifier_of_any_size_is_like_any_other() {
             .unwrap()
         };
         let cert = certificate(false);
-        assert_eq!(cert.extensions().unwrap()[1].oid, *id);
-        let usages = cert.extended_key_usages().unwrap();
+        assert_eq!(cert.extensions()[1].oid, *id);
+        let usages = cert.extended_key_usages();
         for other in &ids {
             assert_eq!(
                 usages.contains(&KeyPurpose::from(other.clone())),
@@ -1478,7 +1473,7 @@ fn basic_constraints_rejects_explicit_default_false() {
     let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
-        Certificate::parse_der(cert.to_der()).unwrap_err()
+        Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
     );
     assert!(matches!(
         cert.ca_status(),
@@ -1495,7 +1490,7 @@ fn basic_constraints_rejects_explicit_default_false() {
         )],
     )
     .unwrap();
-    assert_eq!(cert.ca_status().unwrap(), CaStatus::EndEntity);
+    assert_eq!(cert.ca_status(), CaStatus::EndEntity);
 }
 
 /// An `Extension` whose `critical` is an explicit `BOOLEAN FALSE`
@@ -1609,17 +1604,22 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         "../../../../testdata/rsa512_selfsigned_cert.pem"
     ))
     .unwrap();
-    assert!(cert.subject_public_key().is_err());
+    assert!(
+        CertificateInspection::from_der(cert.to_der().to_vec())
+            .unwrap()
+            .subject_public_key()
+            .is_err()
+    );
     let legacy = &straumr_crypto::rsa::RsaPolicy::LEGACY;
-    let key = cert.subject_public_key_with_rsa_policy(legacy).unwrap();
+    let key = cert.decoded_key().clone();
     match &key {
         AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),
         _ => panic!("expected an RSA key"),
     }
-    let spki = cert.spki_der().unwrap().as_bytes();
+    let spki = cert.spki_der().as_bytes();
     assert!(AnyPublicKey::from_spki_der(spki).is_err());
     assert!(AnyPublicKey::from_spki_der_with_rsa_policy(spki, legacy).is_ok());
-    assert!(cert.subject_public_key_matches(&key).unwrap());
+    assert!(cert.subject_public_key_matches(&key));
 
     for policy in [
         SignaturePolicy::modern(),
@@ -1665,7 +1665,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap()
-    .subject_public_key()
-    .unwrap();
+    .decoded_key()
+    .clone();
     assert!(cert.verify_signature_with_policy(&other, &legacy).is_err());
 }

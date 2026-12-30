@@ -590,7 +590,7 @@ fn rfc8448_certificate_verify() {
 
     // Server key from the Certificate message (cert DER at offset 51..483).
     let cert = Certificate::from_der(flight[51..483].to_vec()).unwrap();
-    let key = cert.subject_public_key().unwrap();
+    let key = cert.decoded_key().clone();
 
     // Transcript-Hash(ClientHello .. Certificate): CH || SH || EE || Cert,
     // where EE||Cert is flight[0..485].

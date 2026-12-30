@@ -1,6 +1,7 @@
 //! X.509 names (`Name`, an RDNSequence).
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::fault::{NameField, NameRule, PartyNameRule};
@@ -24,7 +25,30 @@ use straumr_crypto::der::{
 /// To write a new one from its common parts, use [`DistinguishedName`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Name {
-    der: Vec<u8>,
+    der: Arc<[u8]>,
+    attributes: Arc<[AttributeIndex]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AttributeIndex {
+    rdn: usize,
+    oid: straumr_crypto::der::OidBuf,
+    kind: ValueKind,
+    start: usize,
+    body: usize,
+    end: usize,
+}
+
+impl AttributeIndex {
+    fn get<'a>(&'a self, der: &'a [u8]) -> NameAttribute<'a> {
+        NameAttribute {
+            oid: self.oid.as_oid(),
+            kind: self.kind,
+            tag: der[self.start],
+            contents: &der[self.body..self.end],
+            value_der: &der[self.start..self.end],
+        }
+    }
 }
 
 impl Name {
@@ -36,14 +60,23 @@ impl Name {
     /// [`from_der`](Self::from_der) for whoever knows where the name stands.
     pub(crate) fn from_field(field: NameField, der: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(der);
-        Self::skip(field, &mut reader)?;
+        let mut attributes = Vec::new();
+        walk(field, &mut reader, |rdn, end, a| {
+            attributes.push(AttributeIndex {
+                rdn,
+                end,
+                oid: a.oid.into(),
+                kind: a.kind,
+                start: end - a.value_der.len(),
+                body: end - a.contents.len(),
+            });
+            Ok(())
+        })?;
         reader.finish()?;
-        Ok(Self::from_checked_der(der))
-    }
-
-    /// An entire Name TLV already checked by `skip`.
-    pub(super) fn from_checked_der(der: &[u8]) -> Self {
-        Self { der: der.to_vec() }
+        Ok(Self {
+            der: der.into(),
+            attributes: attributes.into(),
+        })
     }
 
     /// Reads the `Name` that comes next in `reader`.
@@ -54,7 +87,7 @@ impl Name {
     /// Reads past one `Name` with the checks of [`Self::from_der`], for whoever
     /// only has to refuse a malformed one.
     pub(crate) fn skip(field: NameField, reader: &mut Reader<'_>) -> Result<(), Error> {
-        walk(field, reader, |_, _| Ok(()))
+        walk(field, reader, |_, _, _| Ok(()))
     }
 
     /// The DER encoding.
@@ -64,7 +97,7 @@ impl Name {
 
     /// Whether it has no attributes at all.
     pub fn is_empty(&self) -> bool {
-        self.der == EMPTY_NAME
+        self.der.as_ref() == EMPTY_NAME
     }
 
     /// Refuses, for whoever signs, a name that has attributes and is blank in all
@@ -82,27 +115,16 @@ impl Name {
     /// Its relative distinguished names in order, each with all of its
     /// attributes. Nearly always that is one.
     pub fn rdns(&self) -> impl Iterator<Item = Vec<NameAttribute<'_>>> {
-        let mut rdns: Vec<Vec<NameAttribute<'_>>> = Vec::new();
-        walk(
-            NameField::Name,
-            &mut Reader::new(&self.der),
-            |rdn, attribute| {
-                if rdn == rdns.len() {
-                    rdns.push(Vec::new());
-                }
-                rdns[rdn].push(attribute);
-                Ok(())
-            },
-        )
-        .expect("a name is read when it is made");
-        rdns.into_iter()
+        self.attributes
+            .chunk_by(|a, b| a.rdn == b.rdn)
+            .map(|rdn| rdn.iter().map(|a| a.get(&self.der)).collect())
     }
 
     /// Every attribute in order, whichever relative distinguished name it is
     /// in; [`rdns`](Self::rdns) keeps them apart. A type can come more than
     /// once, and whoever authorizes the name authorizes all of them.
     pub fn attributes(&self) -> impl Iterator<Item = NameAttribute<'_>> {
-        self.rdns().flatten()
+        self.attributes.iter().map(|a| a.get(&self.der))
     }
 }
 
@@ -320,13 +342,31 @@ impl DistinguishedName {
     }
 }
 
-/// Every common name of the subject that comes next in `reader`, and every
-/// `emailAddress` in it: a name constraint applies to all of them.
-pub(crate) fn read_subject(reader: &mut Reader<'_>) -> Result<(Vec<String>, Vec<String>), Error> {
+impl Name {
+    /// All common names and email addresses participate in constraints.
+    pub(crate) fn identities(&self) -> (Vec<String>, Vec<String>) {
+        let mut names = Vec::new();
+        let mut emails = Vec::new();
+        for attribute in self.attributes() {
+            let destination = match attribute.oid {
+                oid::COMMON_NAME => &mut names,
+                oid::EMAIL_ADDRESS => &mut emails,
+                _ => continue,
+            };
+            if let NameValue::Text(value) = attribute.value() {
+                destination.push(value);
+            }
+        }
+        (names, emails)
+    }
+}
+
+#[cfg(test)]
+fn read_subject(reader: &mut Reader<'_>) -> Result<(Vec<String>, Vec<String>), Error> {
     let field = NameField::Subject;
     let mut common_names = Vec::new();
     let mut emails = Vec::new();
-    walk(field, reader, |_, attribute| {
+    walk(field, reader, |_, _, attribute| {
         let text = || {
             decode_directory_string(attribute.tag, attribute.contents)
                 .map_err(|fault| field.breaks(fault.in_name()))
@@ -348,7 +388,7 @@ pub(crate) fn walk_attributes<'a>(
     field: NameField,
     reader: &mut Reader<'a>,
     read_set: impl Fn(&mut Reader<'a>) -> Result<Reader<'a>, straumr_crypto::der::Error>,
-    mut visit: impl FnMut(usize, Oid<'a>, &'a [u8]) -> Result<(), Error>,
+    mut visit: impl FnMut(usize, usize, Oid<'a>, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut seq = reader.read_sequence()?;
     let mut rdn = 0;
@@ -368,7 +408,7 @@ pub(crate) fn walk_attributes<'a>(
             let value_der = atv.read_unknown()?.encoded();
             // Strict DER: exactly `SEQUENCE { type, value }`.
             atv.finish()?;
-            visit(rdn, oid, value_der)?;
+            visit(rdn, set.position(), oid, value_der)?;
         }
         rdn += 1;
     }
@@ -391,36 +431,42 @@ pub(crate) fn walk_attributes<'a>(
 fn walk<'a>(
     field: NameField,
     reader: &mut Reader<'a>,
-    mut f: impl FnMut(usize, NameAttribute<'a>) -> Result<(), Error>,
+    mut f: impl FnMut(usize, usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut unsupported = false;
-    walk_attributes(field, reader, Reader::read_set_of, |rdn, oid, value_der| {
-        let kind = match ValueKind::of(oid, value_der[0]) {
-            Err(NoValue::Unsupported) => {
-                unsupported = true;
-                return Ok(());
+    walk_attributes(
+        field,
+        reader,
+        Reader::read_set_of,
+        |rdn, end, oid, value_der| {
+            let kind = match ValueKind::of(oid, value_der[0]) {
+                Err(NoValue::Unsupported) => {
+                    unsupported = true;
+                    return Ok(());
+                }
+                Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
+                Ok(kind) => kind,
+            };
+            let (tag, contents) = Reader::new(value_der).read_element()?.parts();
+            match kind {
+                ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
+                ValueKind::Bits if is_canonical_bit_string(contents) => {}
+                ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
             }
-            Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
-            Ok(kind) => kind,
-        };
-        let (tag, contents) = Reader::new(value_der).read_element()?.parts();
-        match kind {
-            ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
-            ValueKind::Bits if is_canonical_bit_string(contents) => {}
-            ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
-        }
-        f(
-            rdn,
-            NameAttribute {
-                oid,
-                kind,
-                tag,
-                contents,
-                value_der,
-            },
-        )?;
-        Ok(())
-    })?;
+            f(
+                rdn,
+                end,
+                NameAttribute {
+                    oid,
+                    kind,
+                    tag,
+                    contents,
+                    value_der,
+                },
+            )?;
+            Ok(())
+        },
+    )?;
     if unsupported {
         return Err(Error::UnsupportedName);
     }
@@ -458,7 +504,7 @@ fn check_text(tag: u8, value: &[u8]) -> Result<(), NameRule> {
 /// for which DER has one encoding. Some issuers put a string there, which
 /// is text then. Of any other type it is not known, and passing over the
 /// value could miss a CRL.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ValueKind {
     Text,
     Bits,
@@ -522,6 +568,7 @@ impl core::fmt::Debug for NameValue<'_> {
 
 impl<'a> NameValue<'a> {
     /// The value of an attribute of this type, if it can be read.
+    #[cfg(test)]
     pub(crate) fn decode(oid: Oid<'_>, tag: u8, value: &'a [u8]) -> Option<Self> {
         Self::read(ValueKind::of(oid, tag).ok()?, tag, value).ok()
     }
@@ -655,3 +702,5 @@ fn rdn(attr_oid: Oid<'_>, value_tag: u8, value: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod canonical;

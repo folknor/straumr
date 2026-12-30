@@ -263,7 +263,11 @@ fn rejects_inner_outer_algid_mismatch() {
     .unwrap();
     let sig = key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
     let der = encode_sequence(&[tbs, outer, encode_bit_string(&sig)].concat());
-    let mismatched = Certificate::from_der(der).unwrap();
+    assert_eq!(
+        Certificate::from_der(der.clone()).unwrap_err(),
+        crate::x509::Error::Malformed(crate::x509::Fault::SignatureAlgorithms)
+    );
+    let mismatched = crate::x509::CertificateInspection::from_der(der).unwrap();
 
     let mut store = RootCertStore::new();
     assert!(store.add_der(mismatched.to_der()).is_err());
@@ -363,10 +367,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
         &[],
     )
     .unwrap();
-    assert!(matches!(
-        root.subject_public_key().unwrap(),
-        AnyPublicKey::Rsa(_)
-    ));
+    assert!(matches!(root.decoded_key().clone(), AnyPublicKey::Rsa(_)));
     let int = Certificate::issue_general(
         &CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha384),
         crate::x509::Issue {
@@ -479,13 +480,10 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     // The CA certifies itself as a PSS-restricted key, and the
     // certificate's own signature is `id-RSASSA-PSS`.
     assert!(matches!(
-        root.subject_public_key().unwrap(),
+        root.decoded_key().clone(),
         AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256)
     ));
-    assert_eq!(
-        root.signature_algorithm_oid().unwrap(),
-        algorithm_oid::ID_RSASSA_PSS
-    );
+    assert_eq!(root.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
     let int = Certificate::issue_general(
         &ca_signer,
         crate::x509::Issue {

@@ -367,7 +367,8 @@ fn signed_entries_check_their_wire_lengths() {
     let entry = vec![0; 1 << 24];
     assert_eq!(
         sct.signed_data_for_precert(
-            crate::x509::EncodedSpki(b"issuer"),
+            crate::x509::SpkiRef::from_der(&AnyPublicKey::Ecdsa(log.sk.public_key()).to_spki_der())
+                .unwrap(),
             &PrecertTbs(entry.clone())
         ),
         Err(Error::Malformed(Fault::SctPrecertificateLength))
@@ -413,18 +414,18 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
         .unwrap()
     };
     let without = issue(&kept);
-    kept.insert(2, empty_extension());
+    kept.insert(2, versioned_extension());
     kept.insert(0, extension::ct_poison());
     let rebuilt = reconstruct_precert_tbs(&issue(&kept)).unwrap();
-    assert_eq!(rebuilt.as_bytes(), without.tbs_der().unwrap());
+    assert_eq!(rebuilt.as_bytes(), without.tbs_der());
 
     // Without another extension there is no list at all, and none to begin with is no
     // reason to refuse.
     let bare = issue(&[]);
-    let (list, poison) = (empty_extension(), extension::ct_poison());
+    let (list, poison) = (versioned_extension(), extension::ct_poison());
     for only in [&[][..], &[list], &[poison]] {
         let rebuilt = reconstruct_precert_tbs(&issue(only)).unwrap();
-        assert_eq!(rebuilt.as_bytes(), bare.tbs_der().unwrap(), "{only:?}");
+        assert_eq!(rebuilt.as_bytes(), bare.tbs_der(), "{only:?}");
     }
 }
 
@@ -441,7 +442,7 @@ fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
     )
     .unwrap();
     assert!(reconstruct_precert_tbs(&good).is_ok());
-    let mut fields = Reader::only_sequence(good.tbs_der().unwrap()).unwrap();
+    let mut fields = Reader::only_sequence(good.tbs_der()).unwrap();
     let mut tbs = Vec::new();
     while fields.peek_tag() != Some(0xa3) {
         tbs.extend_from_slice(fields.read_element().unwrap().encoded());
@@ -451,9 +452,9 @@ fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
     outer.read_element().unwrap().encoded();
     let tbs = straumr_crypto::der::encode_sequence(&tbs);
     let der = [&tbs[..], outer.remaining()].concat();
-    let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der)).unwrap();
+    let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der));
     assert_eq!(
-        reconstruct_precert_tbs(&bad),
+        bad.and_then(|c| reconstruct_precert_tbs(&c)),
         Err(Error::Malformed(Fault::Extensions(
             ExtensionsField::Certificate,
             ExtensionsRule::Duplicate
@@ -532,7 +533,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
 #[test]
 fn duplicate_log_id_counts_once() {
     let (issuer, _leaf) = issue_issuer_and_leaf();
-    let issuer_spki = issuer.spki_der().unwrap();
+    let issuer_spki = issuer.spki_der();
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
     let ts = SIGNED_MS;
@@ -664,7 +665,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     let (issuer, leaf) = issue_issuer_and_leaf();
     let nothing = verify_embedded_scts(&leaf, &issuer, &[], &Time::from_unix(0)).unwrap();
     assert!(nothing.results.is_empty() && nothing.logs.is_empty());
-    let issuer_spki = issuer.spki_der().unwrap();
+    let issuer_spki = issuer.spki_der();
     // The reconstructed precert TBS is the leaf's TBS with poison + SCT
     // removed. The leaf has neither yet, so reconstruction returns its TBS.
     let tbs = reconstruct_precert_tbs(&leaf).unwrap();
@@ -759,7 +760,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
             extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::ct_poison(),
             extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
-            empty_extension(),
+            versioned_extension(),
         ],
     )
     .unwrap();
@@ -778,7 +779,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
     )
     .unwrap();
     let rebuilt = reconstruct_precert_tbs(&with_both).unwrap();
-    assert_eq!(rebuilt.as_bytes(), without.tbs_der().unwrap());
+    assert_eq!(rebuilt.as_bytes(), without.tbs_der());
 }
 
 fn encode_v1(scts: &[Sct]) -> Result<Vec<u8>, Error> {
@@ -786,8 +787,19 @@ fn encode_v1(scts: &[Sct]) -> Result<Vec<u8>, Error> {
         scts.iter().cloned().map(ListedSct::V1).collect::<Vec<_>>(),
     )?)
 }
-fn empty_extension() -> crate::x509::Extension {
-    let mut ext = extension::sct_list(&parse_sct_list(&[0, 3, 0, 1, 1]).unwrap()).unwrap();
-    ext.value = straumr_crypto::der::encode_octet_string(&[0, 0]);
+fn versioned_extension() -> crate::x509::Extension {
+    let ext = extension::sct_list(&parse_sct_list(&[0, 3, 0, 1, 1]).unwrap()).unwrap();
+    let mut empty = ext.clone();
+    empty.value = straumr_crypto::der::encode_octet_string(&[0, 0]);
+    assert_eq!(
+        Certificate::self_signed_with_extensions(
+            &CertSigner::Rsa(&rsa_test_key_a()),
+            &DistinguishedName::common_name("x"),
+            &validity(),
+            1,
+            &[empty]
+        ),
+        Err(Error::Malformed(Fault::EmptySctList))
+    );
     ext
 }

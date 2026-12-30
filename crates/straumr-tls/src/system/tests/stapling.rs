@@ -157,7 +157,7 @@ fn revoked_by(position: crate::tls::ChainIndex, entry: crate::tls::OcspIndex) ->
 fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
     Certificate::issue_with_extensions(
         &CertSigner::Ecdsa(&pki.issuer),
-        &pki.middle.subject().unwrap(),
+        &pki.middle.subject(),
         &Name::common_name("responder"),
         &CertSigner::Ecdsa(key).public_key(),
         valid,
@@ -274,8 +274,10 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let now = wall();
     let odd_time = |cert: &Certificate| {
         let der = patched(cert.to_der(), b"240101000000Z", b"24010100000xZ");
-        let read = Certificate::from_der(der.clone()).unwrap();
-        assert!(read.spki_der().is_err());
+        assert!(Certificate::from_der(der.clone()).is_err());
+        let read = crate::x509::CertificateInspection::from_der(der.clone()).unwrap();
+        assert!(read.validity().is_err());
+        assert_eq!(read.spki_der().unwrap(), cert.spki_der());
         der
     };
     let (leaf_der, root) = (leaf.to_der().to_vec(), pki.root.to_der().to_vec());

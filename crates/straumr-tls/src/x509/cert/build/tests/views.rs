@@ -48,7 +48,7 @@ fn critical_values_survive_assembly_and_inspection() {
             let signature = signer.sign(prepared.tbs()).unwrap();
             let assembled = prepared.finish(&signature).unwrap();
             assert_eq!(assembled, local.unwrap());
-            assembled
+            crate::x509::CertificateInspection::from_der(assembled.to_der().to_vec()).unwrap()
         } else {
             let error = local.unwrap_err();
             assert_eq!(prepared.err(), Some(error));
@@ -62,7 +62,10 @@ fn critical_values_survive_assembly_and_inspection() {
                 7,
                 &extensions,
             );
-            assert_eq!(Certificate::parse_der(cert.to_der()).unwrap_err(), error);
+            assert_eq!(
+                Certificate::from_der((cert.to_der()).to_vec()).unwrap_err(),
+                error
+            );
             cert
         };
         let der = assembled.to_der();
@@ -77,11 +80,11 @@ fn critical_values_survive_assembly_and_inspection() {
         assembled.check_well_formed().unwrap();
         let strict = Certificate::decode_checked(der);
         assert_eq!(strict.is_ok(), readable);
-        assert_eq!(Certificate::parse_der(der).is_ok(), readable);
+        assert_eq!(Certificate::from_der((der).to_vec()).is_ok(), readable);
         if readable {
             let parsed = strict.unwrap();
             assert_eq!(parsed.fields.critical.len(), 1);
-            assert_eq!(parsed.fields.critical[0].id, id);
+            assert_eq!(parsed.fields.critical[0].kind.oid(), id);
             assert_eq!(parsed.fields.common_names, ["one"]);
             // OU and CN have the same encoded width. This only changes the
             // attribute type. Signature verification must see the edit.

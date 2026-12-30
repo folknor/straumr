@@ -187,29 +187,58 @@ fn two_digits(n: i128) -> [u8; 2] {
 
 /// A time window with an inclusive start and an explicit upper bound.
 pub(crate) struct Window<T> {
-    pub(crate) start: T,
-    pub(crate) end: Bound<T>,
+    start: T,
+    end: Bound<T>,
 }
 
 impl<T: Ord> Window<T> {
-    pub(crate) fn contains(&self, now: &T) -> bool {
-        &self.start <= now
-            && match &self.end {
-                Bound::Included(end) => now <= end,
-                Bound::Excluded(end) => now < end,
-                Bound::Unbounded => true,
-            }
+    pub(crate) fn check(&self, now: &T) -> Result<(), ValidityError> {
+        if now < &self.start {
+            return Err(ValidityError::NotYetValid);
+        }
+        match &self.end {
+            Bound::Included(end) if now > end => Err(ValidityError::Expired),
+            Bound::Excluded(end) if now >= end => Err(ValidityError::Expired),
+            _ => Ok(()),
+        }
     }
 }
 
-impl Time {
-    /// Compare calendar times through an optional inclusive end.
-    pub(crate) fn current_through(&self, end: Option<&Self>, now: &Self) -> bool {
-        Window {
-            start: self.seconds,
+#[derive(Clone, Copy)]
+pub(super) enum MissingNextUpdate {
+    AtMostSeconds(u64),
+    Unbounded,
+}
+
+// Certificate validity and CRLs include the last second. An undated CRL
+// can revoke, but cannot vouch for a missing serial (see Expiry). RFC 6960
+// requires OCSP nextUpdate to be later than now. Without it the caller
+// supplies an inclusive maximum age, 24 hours by default.
+impl Window<i128> {
+    fn certificate(validity: &Validity) -> Self {
+        Self {
+            start: validity.not_before.seconds,
+            end: Bound::Included(validity.not_after.seconds),
+        }
+    }
+    pub(crate) fn crl(start: &Time, end: Option<&Time>) -> Self {
+        Self {
+            start: start.seconds,
             end: end.map_or(Bound::Unbounded, |t| Bound::Included(t.seconds)),
         }
-        .contains(&now.seconds)
+    }
+}
+
+impl Window<u64> {
+    pub(super) fn ocsp(start: u64, next: Option<u64>, age: MissingNextUpdate) -> Self {
+        let end = match (next, age) {
+            (Some(next), _) => Bound::Excluded(next),
+            (None, MissingNextUpdate::AtMostSeconds(limit)) => {
+                Bound::Included(start.saturating_add(limit))
+            }
+            (None, MissingNextUpdate::Unbounded) => Bound::Unbounded,
+        };
+        Self { start, end }
     }
 }
 
@@ -217,9 +246,9 @@ impl Time {
 #[derive(Clone, Debug)]
 pub struct Validity {
     /// Not valid before this time.
-    pub not_before: Time,
+    not_before: Time,
     /// Not valid after this time.
-    pub not_after: Time,
+    not_after: Time,
 }
 
 /// Which bound excludes the evaluation time.
@@ -234,30 +263,39 @@ pub enum ValidityError {
 impl Validity {
     /// Check both inclusive bounds and distinguish early from late.
     pub fn check(&self, now: &Time) -> Result<(), ValidityError> {
-        if now.seconds < self.not_before.seconds {
-            Err(ValidityError::NotYetValid)
-        } else if now.seconds > self.not_after.seconds {
-            Err(ValidityError::Expired)
-        } else {
-            Ok(())
-        }
+        Window::certificate(self).check(&now.seconds)
     }
 
-    /// Creates a validity period.
-    pub fn new(not_before: Time, not_after: Time) -> Self {
-        Validity {
+    /// Creates an inclusive period, rejecting an inverted range.
+    pub fn new(not_before: Time, not_after: Time) -> Result<Self, Error> {
+        let validity = Self {
             not_before,
             not_after,
+        };
+        validity
+            .check(&not_before)
+            .map_err(|_| Error::Malformed(super::Fault::ValidityOrder))?;
+        Ok(validity)
+    }
+
+    pub fn not_before(&self) -> Time {
+        self.not_before
+    }
+    pub fn not_after(&self) -> Time {
+        self.not_after
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reversed_fixture(&self) -> Self {
+        Self {
+            not_before: self.not_after,
+            not_after: self.not_before,
         }
     }
 
     /// Whether `now` falls within `[not_before, not_after]` (inclusive).
     pub fn accepts(&self, now: &Time) -> bool {
         self.check(now).is_ok()
-    }
-
-    pub(crate) fn is_ordered(&self) -> bool {
-        self.not_before.seconds <= self.not_after.seconds
     }
 
     pub(crate) fn to_der(&self) -> Result<Vec<u8>, Error> {
@@ -271,6 +309,10 @@ impl Validity {
     }
 
     pub(crate) fn decode(reader: &mut Reader) -> Result<Self, Error> {
+        Self::decode_for_issuer(reader, false)
+    }
+
+    pub(super) fn decode_for_issuer(reader: &mut Reader, empty: bool) -> Result<Self, Error> {
         let mut seq = reader.read_sequence()?;
         let not_before = read_time(TimeField::NotBefore, &mut seq)?;
         let not_after = read_time(TimeField::NotAfter, &mut seq)?;
@@ -278,10 +320,10 @@ impl Validity {
         // Times. Trailing bytes inside it would otherwise be silently ignored,
         // letting two parsers disagree about what was signed.
         seq.finish()?;
-        Ok(Validity {
-            not_before,
-            not_after,
-        })
+        if empty {
+            return Err(super::fault::NameField::Issuer.breaks(super::fault::NameRule::Empty));
+        }
+        Self::new(not_before, not_after)
     }
 }
 
@@ -333,14 +375,14 @@ mod tests {
         };
 
         for window in [&closed, &exclusive, &unbounded] {
-            assert!(!window.contains(&9));
-            assert!(window.contains(&10));
-            assert!(window.contains(&19));
+            assert!(!window.check(&9).is_ok());
+            assert!(window.check(&10).is_ok());
+            assert!(window.check(&19).is_ok());
         }
-        assert!(closed.contains(&20));
-        assert!(!closed.contains(&21));
-        assert!(!exclusive.contains(&20));
-        assert!(unbounded.contains(&21));
+        assert!(closed.check(&20).is_ok());
+        assert!(!closed.check(&21).is_ok());
+        assert!(!exclusive.check(&20).is_ok());
+        assert!(unbounded.check(&21).is_ok());
     }
 
     #[test]
@@ -447,7 +489,8 @@ mod tests {
         let v = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         assert!(v.accepts(&Time::utc(2026, 5, 26, 12, 0, 0)));
         assert!(v.accepts(&Time::utc(2024, 1, 1, 0, 0, 0))); // boundary
         assert!(v.accepts(&Time::utc(2034, 1, 1, 0, 0, 0))); // boundary
@@ -502,7 +545,8 @@ mod tests {
         let v = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2080, 1, 1, 0, 0, 0),
-        );
+        )
+        .unwrap();
         let der = v.to_der().unwrap();
         let parsed = Validity::decode(&mut Reader::new(&der)).unwrap();
         assert_eq!(parsed.not_before.to_string(), "20240101000000Z");
@@ -615,8 +659,8 @@ mod tests {
         let late = Time::from_unix(Time::LAST_UTC_SECOND + 1);
         let early = Time::from_unix(0);
         for (validity, field) in [
-            (Validity::new(late, late), TimeField::NotBefore),
-            (Validity::new(early, late), TimeField::NotAfter),
+            (Validity::new(late, late).unwrap(), TimeField::NotBefore),
+            (Validity::new(early, late).unwrap(), TimeField::NotAfter),
         ] {
             assert_eq!(validity.to_der(), Err(field.breaks(Year)));
         }
@@ -630,7 +674,8 @@ mod tests {
         let v = Validity::new(
             Time::from_repr(b"240101000000Z").unwrap(),
             Time::from_repr(b"490101000000Z").unwrap(),
-        );
+        )
+        .unwrap();
         assert!(v.accepts(&Time::utc(2030, 6, 1, 0, 0, 0)));
         // A GeneralizedTime instant compares correctly against UTCTime bounds.
         assert!(v.accepts(&Time::from_repr(b"20300601000000Z").unwrap()));
@@ -737,14 +782,14 @@ mod tests {
         let cert = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("epoch"),
-            &Validity::new(before(50), Time::from_unix(10)),
+            &Validity::new(before(50), Time::from_unix(10)).unwrap(),
             1,
             crate::x509::DeclaredRole::EndEntity,
             &[],
         )
         .unwrap();
         let read = Certificate::decode_checked(cert.to_der()).unwrap();
-        for validity in [read.fields.validity, cert.validity().unwrap()] {
+        for validity in [read.fields.validity, cert.validity()] {
             for (now, valid) in [
                 (before(49), false),
                 (before(50), true),

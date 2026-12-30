@@ -121,7 +121,7 @@ static ML_DSA: LazyLock<Parties> = LazyLock::new(|| {
         basic_constraints(DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
-    let name = CERTIFICATES.ca.subject().unwrap();
+    let name = CERTIFICATES.ca.subject();
     Parties {
         client: issued(&ca, true, key(ParameterSet::MlDsa44, 3)),
         server: issued(&ca, false, key(ParameterSet::MlDsa65, 5)),
@@ -163,7 +163,7 @@ fn signed(
     extensions: &[Extension],
 ) -> Vec<u8> {
     let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz certificates", b"fixture").unwrap();
-    let issuer = CERTIFICATES.ca.subject().unwrap();
+    let issuer = CERTIFICATES.ca.subject();
     let prepared = Certificate::prepare(
         ca.algorithm(),
         &issuer,

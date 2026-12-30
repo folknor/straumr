@@ -1,8 +1,6 @@
 //! Which certificate statements can authorize which roles.
-use crate::x509::{
-    CaStatus, ExtendedKeyUsage, KeyPurpose, KeyUsage, UnsupportedExtension, cert, extension::Kind,
-};
-use straumr_crypto::der::Oid;
+use crate::x509::{CaStatus, ExtendedKeyUsage, KeyPurpose, KeyUsage, UnsupportedExtension, cert};
+
 /// The TLS authentication purpose applies to every issuer on the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChainPurpose {
@@ -68,27 +66,6 @@ impl CaStatus {
     }
 }
 impl CaRole {
-    pub(crate) fn recognizes_critical(self, id: Oid<'_>) -> bool {
-        let (anchor, intermediate, leaf, responder) = match Kind::of(id) {
-            Kind::Basic | Kind::Usage | Kind::Extended | Kind::San => (true, true, true, true),
-            Kind::Names | Kind::Constraints | Kind::InhibitAny => (true, true, true, false),
-            Kind::Policies | Kind::Mappings => (false, true, true, false),
-            Kind::NoCheck => (false, false, false, true),
-            Kind::SubjectKey
-            | Kind::AuthorityKey
-            | Kind::DistributionPoints
-            | Kind::Sct
-            | Kind::Poison
-            | Kind::Unknown(_) => (false, false, false, false),
-        };
-        match self {
-            Self::Anchor => anchor,
-            Self::Intermediate => intermediate,
-            Self::Leaf => leaf,
-            Self::OcspResponder => responder,
-        }
-    }
-
     /// Refuses a critical extension that cannot be processed: one that nobody here knows, or
     /// not in this role, or one with something in it that nobody here knows, such as a policy
     /// qualifier or an `otherName`. RFC 5280 §4.2 asks this of whoever relies on the
@@ -100,8 +77,8 @@ impl CaRole {
     ) -> Result<(), UnsupportedExtension> {
         for extension in &cert.critical {
             let understood = extension.processing == cert::Processing::Understood;
-            if !understood || !self.recognizes_critical(extension.id) {
-                return Err(extension.id.into());
+            if !understood || !extension.kind.permits(self) {
+                return Err(extension.kind.oid().into());
             }
         }
         Ok(())

@@ -444,7 +444,7 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let mut by_cert = both.clone();
     by_cert.distrust_cert_sha256(crate::CertSha256::of_der(&ca.der()));
     let mut by_key = both.clone();
-    by_key.distrust_spki_sha256(ca.cert.spki_der().unwrap().fingerprint());
+    by_key.distrust_spki_sha256(ca.cert.spki_der().fingerprint());
     let staple = ca.says(&leaf, Says::Good).unwrap();
     for v in [ProtocolVersion::TLSv1_2, V13] {
         for (name, chain, key, roots, asks) in [
@@ -933,7 +933,7 @@ fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
     let mut outer = outer.read_sequence().unwrap();
     let mut fields = outer.read_sequence().unwrap();
     let algorithm = outer.read_element().unwrap().encoded();
-    let spki = ca.cert.spki_der().unwrap().as_bytes();
+    let spki = ca.cert.spki_der().as_bytes();
     let mut parts = Reader::new(spki);
     let key_type = parts
         .read_sequence()
@@ -953,7 +953,7 @@ fn compressed(issuer: &Ca, ca: &Ca) -> Certificate {
     let tbs = encode_sequence(&tbs);
     let signature = CertSigner::Ecdsa(&issuer.key).sign(&tbs).unwrap();
     let der = encode_sequence(&[&tbs, algorithm, &encode_bit_string(&signature)].concat());
-    Certificate::parse_der(&der).unwrap()
+    Certificate::from_der(der.clone()).unwrap()
 }
 
 /// Two certificates for one key can spell it differently. Either verifies the

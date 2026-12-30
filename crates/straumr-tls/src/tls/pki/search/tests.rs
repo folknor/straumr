@@ -1,5 +1,6 @@
 use super::*;
 use crate::signature_registry::Use;
+use crate::x509::Certificate;
 use crate::{
     test_util::{rsa_test_key_a, rsa_test_key_b},
     tls::pki::test_support::{now, validity},
@@ -121,7 +122,7 @@ fn signature_cache_preserves_refusal_and_budget() {
     .unwrap();
     let key = IssuerKey::new(
         SignaturePolicy::modern()
-            .key_from_spki(Use::Chain, cert.spki_der().unwrap().as_bytes())
+            .key_from_spki(Use::Chain, cert.spki_der().as_bytes())
             .unwrap(),
     );
     let roots = RootCertStore::new();

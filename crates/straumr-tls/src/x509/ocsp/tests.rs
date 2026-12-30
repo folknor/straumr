@@ -90,10 +90,10 @@ fn pss_signed_response_verifies_under_its_parameters() {
         .unwrap();
         assert_eq!(resp.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
         assert_eq!(
-            resp.signature_algorithm().unwrap().pss_params(),
+            resp.signature_algorithm().pss_params(),
             Some(&PssParams::for_hash(hash))
         );
-        let issuer_pub = issuer.subject_public_key().unwrap();
+        let issuer_pub = issuer.decoded_key().clone();
         assert!(matches!(issuer_pub, AnyPublicKey::Rsa(_)));
         resp.verify_signature_with(&issuer_pub).unwrap();
         resp.verify_signature_with_policy(&issuer_pub, &SignaturePolicy::modern())
@@ -141,7 +141,7 @@ fn good_roundtrip_and_verify() {
     assert_eq!(from_pem, resp);
 
     // Locates the row + reports Good.
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Good);
     // OCSP carries GeneralizedTime (the 15-byte `YYYYMMDDHHMMSSZ` form);
     // `Time::utc` builds the 13-byte UTCTime repr. Same instant, different
@@ -176,10 +176,10 @@ fn issuer_name_hash_is_over_full_name_tlv() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
 
     // The full Name TLV (what subject_der returns) is the conformant input.
-    let full_name_tlv = issuer.subject_der().unwrap().as_bytes();
+    let full_name_tlv = issuer.subject_der().as_bytes();
     let expected = sha1(full_name_tlv).to_vec();
     assert_eq!(single.id.issuer_name_hash, expected);
 
@@ -210,7 +210,7 @@ fn revoked_with_reason_roundtrip() {
     .sign(&signer)
     .unwrap();
 
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     match &single.status {
         OcspCertStatus::Revoked {
             revocation_time,
@@ -246,7 +246,7 @@ fn unknown_status_decodes() {
     .sign(&signer)
     .unwrap();
 
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Unknown);
 }
 
@@ -263,7 +263,7 @@ fn responder_id_by_name() {
 
     resp.verify_signature_with(&signer.public_key()).unwrap();
     // And the row matches the same way.
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     assert_eq!(single.status, OcspCertStatus::Good);
 }
 
@@ -330,8 +330,8 @@ fn responses_for_serial_magnitude() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
-    let issuer_name = leaf.issuer_der().unwrap().as_bytes();
-    let bits = issuer.subject_public_key_bits().unwrap();
+    let issuer_name = leaf.issuer_der().as_bytes();
+    let bits = issuer.subject_public_key_bits();
     let revoked = OcspCertStatus::Revoked {
         revocation_time: from,
         reason: None,
@@ -406,21 +406,21 @@ fn responses_for_serial_magnitude() {
         issuer_name,
         &subject,
         &validity(),
-        leaf.spki_der().unwrap().as_bytes(),
+        leaf.spki_der().as_bytes(),
         &algorithm,
         &[],
     )
     .unwrap();
     let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
     let leaf = encode_sequence(&[tbs, algorithm, signature].concat());
-    let leaf = Certificate::parse_der(&leaf).unwrap();
+    let leaf = Certificate::from_der(leaf.clone()).unwrap();
     let mine = |status| row(&[&[0][..], &own].concat(), status);
     let wider = |status| row(&[&[1][..], &own].concat(), status);
     for (own, other) in [(&good, &revoked), (&revoked, &good)] {
         for rows in [[mine(own), wider(other)], [wider(other), mine(own)]] {
             let response = respond(&rows).unwrap();
             assert_eq!(response.responses().len(), 2);
-            let found = response.responses_for(&leaf, &issuer).unwrap().next();
+            let found = response.responses_for(&leaf, &issuer).next();
             assert_eq!(&found.unwrap().status, own);
             let status = response.check_for_cert(&leaf, &issuer, &from);
             assert_eq!(status.as_ref(), Ok(own));
@@ -493,7 +493,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
             .unwrap()
             .responder_id_by_name();
         let tbs = response.build_tbs_response_data().unwrap();
-        let own = encode_context::<1>(by.subject_der().unwrap().as_bytes());
+        let own = encode_context::<1>(by.subject_der().as_bytes());
         assert!(tbs.windows(own.len()).any(|bytes| bytes == own));
         let response = response.sign(&signer).unwrap();
         // The name the certificate uses is one of its issuer too.
@@ -511,7 +511,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
         }
     }
     let hash = |issuer| {
-        let request = OcspRequestBuilder::new(&leaf, issuer).unwrap();
+        let request = OcspRequestBuilder::new(&leaf, issuer);
         request.build().unwrap().to_der().to_vec()
     };
     assert_eq!(hash(&issuer), hash(&renamed));
@@ -544,7 +544,7 @@ fn every_matching_row_counts() {
             .to_vec()
     };
     let respond = |rows: &[Vec<u8>]| {
-        let named = sha1(issuer.subject_public_key_bits().unwrap());
+        let named = sha1(issuer.subject_public_key_bits());
         let mut data = encode_context::<2>(&encode_octet_string(&named));
         data.extend_from_slice(&from.to_generalized_time(TimeField::Time).unwrap());
         data.extend_from_slice(&encode_sequence(&rows.concat()));
@@ -597,7 +597,7 @@ fn every_matching_row_counts() {
             let response = respond(&rows);
             let expected_count = rows.iter().filter(|row| **row != other).count();
             assert_eq!(
-                response.responses_for(&leaf, &issuer).unwrap().count(),
+                response.responses_for(&leaf, &issuer).count(),
                 expected_count
             );
             let status = response.check_for_cert(&leaf, &issuer, &now);
@@ -784,7 +784,7 @@ fn ext(id: Oid<'_>, critical: bool) -> Extension {
 }
 
 #[test]
-fn scts_belong_to_the_row_and_are_read_on_demand() {
+fn scts_are_checked_when_reading_the_row() {
     use crate::x509::ListedSct;
 
     let mut list = ext(
@@ -793,7 +793,7 @@ fn scts_belong_to_the_row_and_are_read_on_demand() {
     );
     list.value = encode_octet_string(&[0, 3, 0, 1, 42]);
     let response = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
-    let entries = response.responses()[0].sct_list().unwrap().unwrap();
+    let entries = response.responses()[0].sct_list().unwrap();
     assert!(matches!(
         &entries[..],
         [ListedSct::Unsupported { version, .. }] if version.get()==42
@@ -801,13 +801,12 @@ fn scts_belong_to_the_row_and_are_read_on_demand() {
 
     let misplaced =
         handmade_response(&[ext(oid::SCT_LIST, false)], core::slice::from_ref(&list)).unwrap();
-    assert!(misplaced.responses()[0].sct_list().unwrap().is_none());
+    assert!(misplaced.responses()[0].sct_list().is_none());
 
     list.value = encode_octet_string(&[0, 0]);
-    let response = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
     assert_eq!(
-        response.responses()[0].sct_list().unwrap_err(),
-        Error::Malformed(Fault::EmptySctList)
+        handmade_response(core::slice::from_ref(&list), &[]),
+        Err(OcspError::Row(0, Error::Malformed(Fault::EmptySctList)))
     );
     list.critical = true;
     assert_eq!(
@@ -865,8 +864,8 @@ fn non_critical_and_nonce_extensions_accepted() {
     assert_eq!(nonce_ok.unwrap().responses().len(), 1);
 }
 
-/// A nonce that is critical can be read, or there is no response. One that is not is
-/// for whoever goes by it. Beside a single status there is no nonce.
+/// Every response nonce has to decode, regardless of criticality.
+/// A nonce beside one status is not the response nonce.
 #[test]
 fn a_nonce_is_read_where_it_counts() {
     let nonce = |critical, value: &[u8]| Extension {
@@ -886,15 +885,11 @@ fn a_nonce_is_read_where_it_counts() {
     ] {
         for critical in [false, true] {
             let response = handmade_response(&[], &[nonce(critical, &value)]);
-            assert_eq!(
-                response.is_ok(),
-                bytes.is_some() || !critical,
-                "{value:02x?}"
-            );
+            assert_eq!(response.is_ok(), bytes.is_some(), "{value:02x?}");
             match response {
                 Ok(response) => {
-                    let read = response.nonce().map(|nonce| nonce.unwrap().len());
-                    assert_eq!(read.ok(), bytes, "{value:02x?}");
+                    let read = response.nonce().map(<[u8]>::len);
+                    assert_eq!(read, bytes, "{value:02x?}");
                 }
                 Err(error) => assert!(matches!(error, OcspError::Invalid(_)), "{error:?}"),
             }
@@ -905,7 +900,7 @@ fn a_nonce_is_read_where_it_counts() {
                 let refused = OcspError::UnsupportedSingleExtension(0, nonce);
                 assert_eq!(beside, Err(refused));
             } else {
-                assert_eq!(beside.unwrap().nonce(), Ok(None));
+                assert_eq!(beside.unwrap().nonce(), None);
             }
         }
     }
@@ -962,7 +957,7 @@ fn the_name_of_a_responder_is_a_name() {
     let rdns = Reader::only_sequence(&foreign).unwrap().remaining();
     let hiding = encode_sequence(&[rdns, &encode_tlv(tag::SET, &[])].concat());
     for fine in [
-        issuer.subject_der().unwrap().as_bytes(),
+        issuer.subject_der().as_bytes(),
         &foreign,
         &with(private, &[0x9f, 0x1f, 1, 0]),
     ] {
@@ -1268,9 +1263,7 @@ fn a_response_has_a_body_if_it_is_successful_and_then_alone() {
     }
 }
 
-/// Nothing is wrong with a response that has no row, but that it says nothing about any
-/// certificate. One that has a nonce that cannot be read is good for whoever asked for
-/// none.
+/// A missing row is a matching failure. A malformed nonce fails at admission.
 #[test]
 fn what_a_check_misses_is_told_as_that() {
     let (issuer, leaf, key) = issuer_and_leaf();
@@ -1291,9 +1284,8 @@ fn what_a_check_misses_is_told_as_that() {
             certs: Vec::new(),
         }
         .finish(&signature)
-        .unwrap()
     };
-    let empty = respond(&encode_sequence(&[]), &[]);
+    let empty = respond(&encode_sequence(&[]), &[]).unwrap();
     assert!(empty.responses().is_empty());
     assert_eq!(
         empty.check_for_cert(&leaf, &issuer, &at),
@@ -1307,16 +1299,7 @@ fn what_a_check_misses_is_told_as_that() {
     };
     let extensions = extension::encode_extensions(&[damaged]);
     let damaged = respond(rows, &encode_context::<1>(&extensions));
-    assert_eq!(
-        damaged.check_for_cert(&leaf, &issuer, &at),
-        Ok(OcspCertStatus::Good)
-    );
-    assert_eq!(
-        damaged.check_for_cert_with_nonce(&leaf, &issuer, &at, b"asked"),
-        Err(OcspCheckError::InvalidNonce(Error::Malformed(
-            Fault::ResponseNonceLength
-        )))
-    );
+    assert_eq!(damaged, Err(Error::Malformed(Fault::ResponseNonceLength)));
 }
 
 /// A policy that has no use for a key or a signature refuses it as that. An algorithm that
@@ -1333,7 +1316,7 @@ fn who_cannot_check_a_signature_says_why() {
         Err(OcspCheckError::KeyPolicy)
     );
 
-    let public = issuer.subject_public_key().unwrap();
+    let public = issuer.decoded_key().clone();
     let unknown = OcspResponse::from_der(PreparedOcsp::encode(
         good().build_tbs_response_data().unwrap(),
         &algorithm_identifier(OID_ARCHIVE_CUTOFF, straumr_crypto::der::Parameters::Absent),
@@ -1360,7 +1343,7 @@ fn next_update_optional() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     assert!(single.next_update.is_none());
 }
 
@@ -1373,7 +1356,7 @@ fn sha256_certid_path() {
         .hash_algorithm(OcspHash::Sha256)
         .sign(&signer)
         .unwrap();
-    let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
+    let single = resp.responses_for(&leaf, &issuer).next().unwrap();
     assert_eq!(single.id.hash_alg_oid, algorithm_oid::ID_SHA256);
     // 32-byte SHA-256 outputs.
     assert_eq!(single.id.issuer_name_hash.len(), 32);
@@ -1510,12 +1493,12 @@ fn check_for_cert_rejects_staple_signature_outside_policy() {
     ));
     // The direct policy-aware verifier rejects it for the same reason...
     assert!(matches!(
-        resp.verify_signature_with_policy(&issuer.subject_public_key().unwrap(), &none),
+        resp.verify_signature_with_policy(&issuer.decoded_key().clone(), &none),
         Err(OcspCheckError::SignaturePolicy)
     ));
     // ...while the policy-free verifier still accepts the (valid) signature,
     // proving the rejection is the policy gate, not a broken signature.
-    resp.verify_signature_with(&issuer.subject_public_key().unwrap())
+    resp.verify_signature_with(&issuer.decoded_key().clone())
         .unwrap();
     // And under the default modern() policy (which permits rsa-pkcs1-sha256)
     // the same response validates Good.

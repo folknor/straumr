@@ -74,8 +74,8 @@ impl Aging {
 /// Both ends belong to it, as for whoever verifies it.
 fn stage(validity: &Validity, now: u64) -> Option<(Warning, i128, i128)> {
     use straumr_tls::x509::{Time, ValidityError};
-    let not_before = validity.not_before.unix_seconds();
-    let not_after = validity.not_after.unix_seconds();
+    let not_before = validity.not_before().unix_seconds();
+    let not_after = validity.not_after().unix_seconds();
     let stage = match validity.check(&Time::from_unix(now)) {
         Err(ValidityError::Expired) => Warning::Expired,
         Err(ValidityError::NotYetValid) => Warning::Early,
@@ -109,8 +109,8 @@ mod tests {
         )
         .unwrap();
         let v = id.0.validity();
-        assert_eq!(v.not_before.to_unix_checked().unwrap(), now - BACKDATE);
-        assert_eq!(v.not_after.to_unix_checked().unwrap(), now + LIFETIME);
+        assert_eq!(v.not_before().to_unix_checked().unwrap(), now - BACKDATE);
+        assert_eq!(v.not_after().to_unix_checked().unwrap(), now + LIFETIME);
         assert_eq!(WARNING_DIVISOR, 10);
         assert!(
             include_str!("../../../../docs/timeouts-and-errors.md")
@@ -123,7 +123,7 @@ mod tests {
     }
 
     fn aging(from: u64, to: u64) -> Aging {
-        Aging::of(Validity::new(Time::from_unix(from), Time::from_unix(to)))
+        Aging::of(Validity::new(Time::from_unix(from), Time::from_unix(to)).unwrap())
     }
 
     fn stages(aging: &Aging, times: &[u64]) -> Vec<Option<Stage>> {
@@ -158,7 +158,7 @@ mod tests {
     fn pre_epoch_dates_count_towards_the_whole_interval() {
         let start = Time::utc_checked(1969, 12, 31, 23, 58, 20).unwrap();
         let end = Time::utc_checked(1969, 12, 31, 23, 59, 59).unwrap();
-        let past = Aging::of(Validity::new(start, end));
+        let past = Aging::of(Validity::new(start, end).unwrap());
         assert!(matches!(
             past.news(0),
             Some(Event::ServerIdentityAges {
@@ -168,7 +168,7 @@ mod tests {
                 ..
             })
         ));
-        let across = Aging::of(Validity::new(start, Time::from_unix(100)));
+        let across = Aging::of(Validity::new(start, Time::from_unix(100)).unwrap());
         assert_eq!(stages(&across, &[80, 85]), [None, Some(Stage::Ending)]);
     }
 

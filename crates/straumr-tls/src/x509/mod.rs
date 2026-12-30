@@ -40,7 +40,7 @@ pub mod fault;
 pub(crate) mod limits;
 pub use limits::ParseBudget;
 mod encoded;
-mod name;
+pub(crate) mod name;
 mod name_constraints;
 pub mod ocsp;
 pub mod oid;
@@ -55,40 +55,41 @@ pub use signed::Unverified;
 pub(crate) use signed::{AdmissionFailure, Admitted, Exhausted, SignatureBudget};
 mod signer;
 mod time;
+pub(crate) use time::Window;
 
 /// Strictly decoded fields and subject key borrowing the original bytes.
 /// This does not establish trust or verify the issuer signature.
-pub struct StrictCertificate<'a>(cert::ParsedCert<'a>);
+pub use cert::CertificateRef;
 
-impl<'a> StrictCertificate<'a> {
+impl<'a> CertificateRef<'a> {
     pub fn read(der: &'a [u8]) -> Result<Self, Error> {
         ParseBudget::STANDARD.admit(der.len(), 0)?;
-        Certificate::decode_checked(der).map(Self)
+        Certificate::decode_checked(der)
     }
     pub fn public_key(&self) -> &straumr_crypto::keys::AnyPublicKey {
-        &self.0.key
+        &self.key
     }
     pub fn is_self_issued(&self) -> bool {
-        self.0.fields.self_issued()
+        self.fields.self_issued()
     }
     pub fn issuer_der(&self) -> NameRef<'a> {
-        self.0.fields.issuer_der()
+        self.fields.issuer_der()
     }
     pub fn subject_der(&self) -> NameRef<'a> {
-        self.0.fields.subject_der()
+        self.fields.subject_der()
     }
     pub fn validity(&self) -> &Validity {
-        &self.0.fields.validity
+        &self.fields.validity
     }
     pub fn serial_number(&self) -> &SerialNumber {
-        &self.0.fields.serial
+        &self.fields.serial
     }
 }
 
 pub(super) use cert::HostInput;
-pub use cert::{CaStatus, Certificate, Issue, PreparedCertificate};
+pub use cert::{CaStatus, Certificate, CertificateInspection, Issue, PreparedCertificate};
 pub use crl::{
-    CertificateRevocationList, CrlBuilder, CrlError, PreparedCrl, RevocationReason,
+    CertificateRevocationList, CrlBuilder, CrlError, CrlInspection, PreparedCrl, RevocationReason,
     RevokedCertificate,
 };
 pub use csr::{
@@ -100,7 +101,7 @@ pub use extension::{
 };
 pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
-pub(crate) use name::{EMPTY_NAME, check_directory_string, read_subject, walk_attributes};
+pub(crate) use name::{EMPTY_NAME, check_directory_string};
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,
@@ -447,11 +448,11 @@ mod error_tests {
                 ]
                 .concat(),
             );
-            let validity = Validity::new(Time::from_unix(1), Time::from_unix(2));
+            let validity = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
             let tbs = build_tbs_raw(1, &name, &name, &validity, &spki, &algorithm, &[]).unwrap();
             let signature = encode_bit_string(&[1]);
             let der = encode_sequence(&[tbs, algorithm.clone(), signature].concat());
-            Certificate::from_der(der).unwrap()
+            crate::x509::CertificateInspection::from_der(der).unwrap()
         };
         let whole = with_key_of(set.public_key_len());
         whole.subject_public_key().unwrap();
@@ -515,7 +516,7 @@ mod profile_tests {
             (oid::CT_POISON, [false; 4]),
         ] {
             assert_eq!(
-                profiles.map(|profile| profile.recognizes_critical(id)),
+                profiles.map(|profile| super::cert::Kind::of(id).permits(profile)),
                 expected,
                 "{id:?}"
             );

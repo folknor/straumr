@@ -87,8 +87,8 @@ fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
     for serial in [0, 2] {
         let middle = Certificate::fixture_with_extensions(
             &CertSigner::Ecdsa(&pki.ca),
-            &pki.root.subject().unwrap(),
-            &pki.middle.subject().unwrap(),
+            &pki.root.subject(),
+            &pki.middle.subject(),
             &CertSigner::Ecdsa(&pki.issuer).public_key(),
             &validity(),
             serial,
@@ -97,6 +97,7 @@ fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
                 key_usage(Ku::KEY_CERT_SIGN).unwrap(),
             ],
         );
+        let middle = Certificate::from_der(middle.to_der().to_vec()).unwrap();
         let path = [&leaf, &middle, &pki.root];
         let judged = judge_both(&path[..2], &[], &path, &any);
         let expected = if serial == 0 {
@@ -152,7 +153,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let any = IssuerPolicy::accept_p256();
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
-    let issuer = pki.middle.subject().unwrap();
+    let issuer = pki.middle.subject();
     // The intermediate once more, by its own key.
     let detour = |serial, more: Extension| {
         Certificate::self_signed_with_extensions(
@@ -395,7 +396,7 @@ fn a_supplied_pin_asks_for_good_staples() {
 fn a_supplied_root_that_did_not_sign_itself() {
     let any = IssuerPolicy::accept_p256();
     let pki = Pki::new();
-    let name = pki.root.subject().unwrap();
+    let name = pki.root.subject();
     let by_another_key = |more: &[Extension]| {
         let usage = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
         let mut extensions = vec![

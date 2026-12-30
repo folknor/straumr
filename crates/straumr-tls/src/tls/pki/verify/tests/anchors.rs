@@ -125,7 +125,8 @@ fn ignores_expired_root_supplied_above_anchor() {
         &Validity::new(
             Time::utc(2020, 1, 1, 0, 0, 0),
             Time::utc(2021, 1, 1, 0, 0, 0),
-        ),
+        )
+        .unwrap(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
     )
@@ -588,7 +589,8 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &Validity::new(
             Time::utc(2025, 6, 1, 0, 0, 0),
             Time::utc(2060, 1, 1, 0, 0, 0),
-        ),
+        )
+        .unwrap(),
         15,
         &leaf_exts("pinned.example"),
     )
@@ -648,13 +650,11 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     .unwrap();
     pinned_cn_other
         .sans()
-        .unwrap()
         .verify_hostname(&crate::tls::ReferenceName::parse("pinned.example").unwrap())
         .unwrap();
     assert!(
         pinned_cn_other
             .sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
             .is_err()
     );
@@ -674,7 +674,6 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     assert!(
         san_dropped
             .sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
             .is_err()
     );
@@ -752,7 +751,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     );
     // Strip the `[0] version` field (v3) to get the same body as v1.
     let v1 = {
-        let tbs = bare.tbs_der().unwrap();
+        let tbs = bare.tbs_der();
         let hdr = match tbs[1] {
             l if l < 0x80 => 2,
             0x81 => 3,
@@ -773,7 +772,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         );
         Certificate::from_der(der).unwrap()
     };
-    assert_eq!(v1.version(), Ok(1));
+    assert_eq!(v1.version(), 1);
     assert_eq!(check(&v1, alloc::vec![victim.to_der().to_vec()]), Ok(()));
     assert_eq!(
         check(

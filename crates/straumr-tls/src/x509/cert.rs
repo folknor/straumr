@@ -14,18 +14,19 @@ pub use build::{Issue, PreparedCertificate};
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub(super) use build::{check_extensions, names_from_strings};
+pub use parse::CertificateRef;
 #[cfg(test)]
 pub(crate) use parse::STRICT_READS;
 pub(super) use parse::parse_general_names;
 pub(crate) use parse::{
-    AdmissionError, CaConstraints, CertFields, ParsedCert, PeerError, PeerRole, Policies,
-    PolicyLimits, Processing, SubjectAltNames, ValidityCheck, certifies, dns_san_name,
+    AdmissionError, CaConstraints, CertFields, Kind, PeerError, PeerRole, Policies, PolicyLimits,
+    Processing, SubjectAltNames, ValidityCheck, certifies, dns_san_name,
 };
 
-/// Owned certificate DER. Inspection is lazy so even an unsigned certificate
-/// can be inspected as far as its fields are readable.
+/// A potentially malformed or unsigned document. Each field
+/// can be inspected independently of unrelated faults.
 #[derive(Clone)]
-pub struct Certificate {
+pub struct CertificateInspection {
     document: alloc::sync::Arc<Document>,
 }
 
@@ -37,7 +38,7 @@ struct Document {
     well_formed: std::sync::OnceLock<Result<(), super::Error>>,
 }
 
-impl Certificate {
+impl CertificateInspection {
     fn owned(der: Vec<u8>) -> Self {
         Self {
             document: alloc::sync::Arc::new(Document {
@@ -48,6 +49,25 @@ impl Certificate {
         }
     }
 }
+
+impl PartialEq for CertificateInspection {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_der() == other.to_der()
+    }
+}
+impl Eq for CertificateInspection {}
+
+impl core::fmt::Debug for CertificateInspection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CertificateInspection")
+            .field("der_len", &self.to_der().len())
+            .finish()
+    }
+}
+
+/// A fully decoded certificate. Trust, key policy and signature verification are separate.
+#[derive(Clone)]
+pub struct Certificate(alloc::sync::Arc<parse::Decoded>);
 
 impl PartialEq for Certificate {
     fn eq(&self, other: &Self) -> bool {
@@ -106,5 +126,16 @@ impl CaStatus {
     pub(super) fn needs_subject(self, usage: KeyUsage) -> bool {
         use super::KeyUsageBit::{CrlSign, KeyCertSign};
         matches!(self, Self::Ca { .. }) || usage.is_set(KeyCertSign) || usage.is_set(CrlSign)
+    }
+}
+
+impl AsRef<[u8]> for Certificate {
+    fn as_ref(&self) -> &[u8] {
+        self.to_der()
+    }
+}
+impl AsRef<[u8]> for CertificateInspection {
+    fn as_ref(&self) -> &[u8] {
+        self.to_der()
     }
 }

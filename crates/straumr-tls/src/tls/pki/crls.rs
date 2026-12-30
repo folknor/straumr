@@ -32,13 +32,15 @@
 //! (`tls::pki::revocation::check_revocation`).
 
 use super::error::CertificateReason;
-use super::name_constraints::name_key;
+
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_diagnostics::{CrlRejection, TlsCrl};
 
-use crate::x509::{CertificateRevocationList, CrlError, KeyUsage, KeyUsageBit, ParseBudget, Time};
+use crate::x509::{
+    CertificateRevocationList, CrlError, CrlInspection, KeyUsage, KeyUsageBit, ParseBudget, Time,
+};
 
 /// A set of CRLs against which peer certificate chains may be checked.
 ///
@@ -59,7 +61,7 @@ pub struct CrlStore {
 #[derive(Clone, Default)]
 struct Entries {
     crls: Vec<AdmittedList>,
-    /// Indices into `crls` by the [`name_key`] of the issuer, in insertion order.
+    /// Indices into `crls` by the canonical name of the issuer, in insertion order.
     by_issuer: BTreeMap<IssuerName, Vec<straumr_diagnostics::CrlIndex>>,
 }
 
@@ -71,15 +73,15 @@ pub(super) enum Expiry {
 }
 
 impl Expiry {
-    fn admit(crl: &CertificateRevocationList) -> Result<Self, CrlError> {
+    fn admit(crl: &CrlInspection) -> Result<Self, CrlError> {
         crl.check_admission()?;
         Ok(crl.next_update().map_or(Self::RevokesOnly, Self::Until))
     }
 }
 
 #[derive(Clone)]
-struct IndexedList<A> {
-    crl: CertificateRevocationList,
+struct IndexedList<A, C = CertificateRevocationList> {
+    crl: C,
     issuer: IssuerName,
     admission: A,
 }
@@ -87,16 +89,16 @@ struct IndexedList<A> {
 /// Comparison key for CRL issuers after directory name preparation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct IssuerName(Vec<u8>);
-impl From<crate::x509::NameRef<'_>> for IssuerName {
-    fn from(name: crate::x509::NameRef<'_>) -> Self {
-        Self(name_key(name.as_bytes()))
+impl From<&crate::x509::Name> for IssuerName {
+    fn from(name: &crate::x509::Name) -> Self {
+        Self(name.canonical_key())
     }
 }
 
 impl IndexedList<Result<Expiry, CrlError>> {
     fn inspect(crl: CertificateRevocationList) -> Self {
-        let admission = Expiry::admit(&crl);
-        let issuer = IssuerName::from(crl.issuer().encoded());
+        let admission = Expiry::admit(crl.inspected());
+        let issuer = IssuerName::from(crl.issuer());
         Self {
             crl,
             issuer,
@@ -117,12 +119,16 @@ type AdmittedList = IndexedList<Expiry>;
 
 /// A peer can send a structurally readable list that requests coverage
 /// but cannot decide it. Keep its refusal for the matching issuer's diagnostics.
-pub(crate) struct StapledCrl(IndexedList<Result<Expiry, CrlError>>);
+pub(crate) struct StapledCrl(IndexedList<Result<Expiry, CrlError>, CrlInspection>);
 
 impl StapledCrl {
     pub(crate) fn from_der(der: &[u8]) -> Result<Self, CrlError> {
-        let crl = CertificateRevocationList::from_der(der.to_vec())?;
-        Ok(Self(IndexedList::inspect(crl)))
+        let crl = CrlInspection::from_der(der.to_vec())?;
+        Ok(Self(IndexedList {
+            issuer: IssuerName::from(crl.issuer()),
+            admission: Expiry::admit(&crl),
+            crl,
+        }))
     }
 
     /// A server must be able to vouch for unlisted serials as well.
@@ -147,11 +153,7 @@ pub(super) struct Lists<'a> {
 }
 
 /// With each list, how the diagnostics name it, which is also what tells it from the others.
-type NamedCrl<'a> = (
-    TlsCrl,
-    &'a CertificateRevocationList,
-    Result<Expiry, CrlRejection>,
-);
+type NamedCrl<'a> = (TlsCrl, &'a CrlInspection, Result<Expiry, CrlRejection>);
 
 pub(super) enum Coverage<I> {
     NotRequested,
@@ -169,7 +171,8 @@ impl<'a> Lists<'a> {
     /// The same with what the server stapled. Identical DER counts once, as a configured list.
     pub(super) fn with_stapled(self, stapled: Option<&'a StapledCrl>) -> Self {
         Self {
-            stapled: stapled.filter(|stored| !self.configured.has(&stored.0)),
+            stapled: stapled
+                .filter(|stored| !self.configured.has(&stored.0.issuer, stored.0.crl.to_der())),
             ..self
         }
     }
@@ -183,7 +186,7 @@ impl<'a> Lists<'a> {
     /// keyUsage forbids cRLSign the requested status is undetermined.
     pub(super) fn coverage(
         self,
-        name_der: crate::x509::NameRef<'_>,
+        name_der: &crate::x509::Name,
         usage: KeyUsage,
     ) -> Result<Coverage<impl Iterator<Item = NamedCrl<'a>> + use<'a>>, CertificateReason> {
         let Self {
@@ -207,7 +210,11 @@ impl<'a> Lists<'a> {
         }
         let own = own.into_iter().flatten().map(|&index| {
             let stored = &configured.entries.crls[index.0];
-            (TlsCrl::Configured(index), &stored.crl, Ok(stored.admission))
+            (
+                TlsCrl::Configured(index),
+                stored.crl.inspected(),
+                Ok(stored.admission),
+            )
         });
         let stapled = stapled.map(|stored| {
             let admission = stored
@@ -385,7 +392,7 @@ impl CrlStore {
 
     fn insert(&mut self, crl: CertificateRevocationList) -> Result<(), CrlError> {
         let stored = IndexedList::inspect(crl).admitted()?;
-        if !self.has(&stored) {
+        if !self.has(&stored.issuer, stored.crl.to_der()) {
             self.push(stored);
         }
         Ok(())
@@ -420,16 +427,11 @@ impl CrlStore {
     /// comparison mostly ends at the length or at the first bytes that differ. An index
     /// would only pay with very many lists of one issuer, and those are a burden to every
     /// verification, which goes through them for each certificate of that issuer.
-    fn has<A>(&self, stored: &IndexedList<A>) -> bool {
-        let same_issuer = self
-            .entries
-            .by_issuer
-            .get(&stored.issuer)
-            .into_iter()
-            .flatten();
+    fn has(&self, issuer: &IssuerName, der: &[u8]) -> bool {
+        let same_issuer = self.entries.by_issuer.get(issuer).into_iter().flatten();
         same_issuer
             .map(|&index| &self.entries.crls[index.0].crl)
-            .any(|crl| crl.to_der() == stored.crl.to_der())
+            .any(|crl| crl.to_der() == der)
     }
 
     /// Adds one that is not there.
@@ -604,7 +606,7 @@ mod tests {
         let dn_der = dn.to_der();
         let Coverage::Lists(lists) = Lists::of(&store)
             .coverage(
-                crate::x509::NameRef::from_der(&dn_der).unwrap(),
+                &crate::x509::Name::from_der(&dn_der).unwrap(),
                 KeyUsage::Absent,
             )
             .unwrap()
@@ -623,13 +625,13 @@ mod tests {
 
         let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
         assert!(matches!(
-            Lists::of(&store).coverage(crate::x509::NameRef::from_der(&dn_der).unwrap(), forbidden),
+            Lists::of(&store).coverage(&crate::x509::Name::from_der(&dn_der).unwrap(), forbidden),
             Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign))
         ));
         // A usage restriction is irrelevant without a matching list.
         let other = DistinguishedName::common_name("nope").to_der();
         assert!(matches!(
-            Lists::of(&store).coverage(crate::x509::NameRef::from_der(&other).unwrap(), forbidden),
+            Lists::of(&store).coverage(&crate::x509::Name::from_der(&other).unwrap(), forbidden),
             Ok(Coverage::NotRequested)
         ));
     }
@@ -663,7 +665,7 @@ mod tests {
             let mut model = BTreeMap::<_, Vec<_>>::new();
             for (index, list) in store.iter().enumerate() {
                 model
-                    .entry(IssuerName::from(list.issuer().encoded()))
+                    .entry(IssuerName::from(list.issuer()))
                     .or_default()
                     .push(straumr_diagnostics::CrlIndex(index));
             }
@@ -695,7 +697,7 @@ mod tests {
             let lists = Lists::of(&store).with_stapled(Some(&staple));
             let found = match lists
                 .coverage(
-                    crate::x509::NameRef::from_der(&ours.to_der()).unwrap(),
+                    &crate::x509::Name::from_der(&ours.to_der()).unwrap(),
                     KeyUsage::Absent,
                 )
                 .unwrap()
@@ -703,12 +705,18 @@ mod tests {
                 Coverage::NotRequested => Vec::new(),
                 Coverage::Lists(found) => found.map(|(id, list, _)| (id, list)).collect(),
             };
-            assert!(found == expected, "{found:?}");
+            assert!(
+                found
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|(id, list)| (*id, list.inspected()))),
+                "{found:?}"
+            );
             // Whoever may not sign lists is at fault only if there is one.
             let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
             let refused = lists
                 .coverage(
-                    crate::x509::NameRef::from_der(&ours.to_der()).unwrap(),
+                    &crate::x509::Name::from_der(&ours.to_der()).unwrap(),
                     forbidden,
                 )
                 .is_err();
@@ -748,7 +756,7 @@ mod tests {
             let name = encode_sequence(&rdn);
             let found = Lists::of(&store)
                 .coverage(
-                    crate::x509::NameRef::from_der(&name).unwrap(),
+                    &crate::x509::Name::from_der(&name).unwrap(),
                     KeyUsage::Absent,
                 )
                 .unwrap();
@@ -778,12 +786,15 @@ mod tests {
         for i in positions {
             der[i + algorithm.len() - 2] = straumr_crypto::der::tag::OCTET_STRING;
         }
-        let inspected = CertificateRevocationList::from_der(der.clone()).unwrap();
+        let inspected = CrlInspection::from_der(der.clone()).unwrap();
         let cause = inspected.check_admission().unwrap_err();
         assert!(matches!(cause, CrlError::InvalidAlgorithm(_)));
         let mut store = CrlStore::new();
         store.add(list.clone()).unwrap();
-        assert_eq!(store.add(inspected), Err(cause.clone()));
+        assert_eq!(
+            inspected.into_list().and_then(|list| store.add(list)),
+            Err(cause.clone())
+        );
         assert_eq!(store.add_der(der), Err(cause));
         assert!(store.iter().eq([&list]));
     }

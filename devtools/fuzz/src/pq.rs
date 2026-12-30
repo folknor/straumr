@@ -220,11 +220,11 @@ fn der(data: &[u8], marks: &mut Marks) {
             assert_eq!(input, key.to_spki_der());
             marks.reached("public");
         }
-        if let Ok(cert) = Certificate::parse_der(input) {
+        if let Ok(cert) = Certificate::from_der((input).to_vec()) {
             let key = SigningKey::MlDsa(fixture.key.clone());
             if Identity::new(vec![cert.to_der().to_vec()], key).is_ok() {
                 let own = AnyPublicKey::MlDsa(fixture.key.public_key().clone());
-                assert_eq!(cert.subject_public_key_matches(&own), Ok(true));
+                assert!(cert.subject_public_key_matches(&own));
                 marks.reached("identity");
             }
         }

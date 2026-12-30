@@ -1,7 +1,6 @@
 //! Application-facing certificate helpers.
 use super::{
-    CertSigner, Certificate, DistinguishedName, Error, Fault, KeyUsageBits, Validity, extension,
-    oid,
+    CertSigner, Certificate, DistinguishedName, Error, KeyUsageBits, Validity, extension, oid,
 };
 use alloc::{string::ToString, vec, vec::Vec};
 use core::net::Ipv4Addr;
@@ -49,7 +48,7 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut impl CryptoRng,
     ) -> Result<(Self, EcdsaPrivateKey), Error> {
-        let (name, extensions) = loopback_profile(validity, extra_names)?;
+        let (name, extensions) = loopback_profile(extra_names)?;
         let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::Ecdsa(&key);
         let cert = Self::prepare(
@@ -83,7 +82,7 @@ impl Certificate {
         extra_names: &[&str],
         rng: &mut impl CryptoRng,
     ) -> Result<(Self, PrivateKey), Error> {
-        let (name, extensions) = loopback_profile(validity, extra_names)?;
+        let (name, extensions) = loopback_profile(extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::MlDsa(&key);
         let prepared = Self::prepare(
@@ -106,13 +105,8 @@ fn serial(rng: &mut impl CryptoRng) -> Result<u64, Error> {
 }
 
 fn loopback_profile(
-    validity: &Validity,
     extra_names: &[&str],
 ) -> Result<(DistinguishedName, Vec<super::Extension>), Error> {
-    // Before anything is drawn for it. It is refused on issuing in any case.
-    if !validity.is_ordered() {
-        return Err(Error::Malformed(Fault::ValidityOrder));
-    }
     let address = Ipv4Addr::LOCALHOST.to_string();
     let hosts = core::iter::once(address.as_str()).chain(extra_names.iter().copied());
     let names = super::cert::names_from_strings(hosts, crate::x509::HostInput::Concrete)?;

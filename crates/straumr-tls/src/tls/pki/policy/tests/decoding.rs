@@ -67,7 +67,7 @@ fn policy_extension_entry_caps() {
         );
         // Issuance refuses what a strict reader does.
         let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, exts);
-        let read = Certificate::parse_der(cert.to_der());
+        let read = Certificate::from_der((cert.to_der()).to_vec());
         assert_eq!(issued.err(), read.err());
         cert
     };

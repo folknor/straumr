@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use straumr_crypto::{
     der::{Oid, Reader, integer_magnitude, tag},
     keys::AnyPublicKey,
-    rsa::RsaPolicy,
 };
 use straumr_tls::{
     signature_registry::{SignaturePolicy, Use},
@@ -181,20 +180,20 @@ pub struct Read {
 
 impl Read {
     pub fn new(der: &[u8]) -> Option<Self> {
-        let cert = Certificate::parse_der(der).ok()?;
+        let cert = Certificate::from_der((der).to_vec()).ok()?;
         let [(_, data), ..] = inside(der)[..] else {
             panic!("a certificate has fields");
         };
         // [0] with the version is missing in the first, and has 1 in the second.
         let old = !matches!(elements(data)[0], (t, [.., 2]) if t == tag::context::<0>());
-        let issuer = cert.issuer().expect("it was read").to_der().to_vec();
-        let subject = cert.subject().expect("it was read").to_der().to_vec();
+        let issuer = cert.issuer().to_der().to_vec();
+        let subject = cert.subject().to_der().to_vec();
         let mut read = Self {
             der: der.to_vec(),
             self_issued: issuer == subject,
             issuer,
             subject,
-            extensions: cert.extensions().expect("it was read"),
+            extensions: cert.extensions(),
             ca: false,
             path_len: None,
             old,
@@ -209,9 +208,7 @@ impl Read {
             explicit: None,
             no_mapping: None,
             no_any: None,
-            key: cert
-                .subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
-                .expect("it was read"),
+            key: cert.decoded_key().clone(),
             cert,
         };
         for extension in read.extensions.clone() {
@@ -340,12 +337,12 @@ impl Read {
 
     /// What is asked of every certificate that the peer sends.
     fn sound(&self, usage: Use, now: &Time) -> Verdict {
-        let positive = self.cert.serial_number().is_ok_and(|n| n.is_positive());
-        let valid = self.cert.validity().expect("it was read");
+        let positive = self.cert.serial_number().is_positive();
+        let valid = self.cert.validity();
         // `None` is before 1970.
         let now = now.to_unix_checked();
-        let current =
-            valid.not_before.to_unix_checked() <= now && now <= valid.not_after.to_unix_checked();
+        let current = valid.not_before().to_unix_checked() <= now
+            && now <= valid.not_after().to_unix_checked();
         let admitted = SignaturePolicy::modern()
             .admit_key(usage, &self.key)
             .is_ok();

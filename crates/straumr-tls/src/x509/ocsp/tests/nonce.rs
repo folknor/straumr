@@ -18,7 +18,7 @@ fn nonce_round_trips_through_builder_and_response() {
         .sign(&signer)
         .unwrap();
     // The accessor returns exactly the bytes the builder embedded.
-    let got = resp.nonce().unwrap().unwrap();
+    let got = resp.nonce().unwrap();
     assert_eq!(got, nonce);
     // Signature still verifies - the nonce extension is part of tbsResponseData.
     resp.verify_signature_with(&signer.public_key()).unwrap();
@@ -32,7 +32,7 @@ fn response_without_nonce_returns_none() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    assert!(resp.nonce().unwrap().is_none());
+    assert!(resp.nonce().is_none());
 }
 
 #[test]
@@ -102,7 +102,6 @@ fn request_builder_round_trips_nonce() {
     let (issuer, leaf, _) = issuer_and_leaf();
     let nonce = &[0x42; 128];
     let req = OcspRequestBuilder::new(&leaf, &issuer)
-        .unwrap()
         .nonce(nonce)
         .unwrap()
         .build()
@@ -146,9 +145,7 @@ fn request_builder_rejects_oversize_nonce() {
     let (issuer, leaf, _) = issuer_and_leaf();
     // RFC 9654 §2.1 caps the nonce at 128 octets.
     let too_long = [0u8; 129];
-    let r = OcspRequestBuilder::new(&leaf, &issuer)
-        .unwrap()
-        .nonce(&too_long);
+    let r = OcspRequestBuilder::new(&leaf, &issuer).nonce(&too_long);
     assert!(matches!(
         r,
         Err(Error::Malformed(Fault::RequestNonceLength))
@@ -158,9 +155,7 @@ fn request_builder_rejects_oversize_nonce() {
 #[test]
 fn request_builder_rejects_short_nonce() {
     let (issuer, leaf, _) = issuer_and_leaf();
-    let r = OcspRequestBuilder::new(&leaf, &issuer)
-        .unwrap()
-        .nonce(&[0; 31]);
+    let r = OcspRequestBuilder::new(&leaf, &issuer).nonce(&[0; 31]);
     assert!(matches!(
         r,
         Err(Error::Malformed(Fault::RequestNonceLength))
@@ -177,7 +172,7 @@ fn nonce_limits_depend_on_direction() {
         Err(Error::Malformed(Fault::ResponseNonceLength))
     ));
     assert!(response.nonce(&[0]).is_ok());
-    let request = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+    let request = OcspRequestBuilder::new(&leaf, &issuer);
     assert!(request.nonce(&[0; 32]).is_ok());
 }
 
@@ -199,7 +194,6 @@ fn random_nonce_is_present_and_correct_length() {
     let (issuer, leaf, _) = issuer_and_leaf();
     let mut rng = crate::test_util::drbg(b"ocsp-nonce", b"n");
     let req = OcspRequestBuilder::new(&leaf, &issuer)
-        .unwrap()
         .random_nonce(&mut rng)
         .unwrap()
         .build()
@@ -222,7 +216,7 @@ fn random_nonce_reports_a_partial_draw() {
     }
 
     let (issuer, leaf, _) = issuer_and_leaf();
-    let builder = OcspRequestBuilder::new(&leaf, &issuer).unwrap();
+    let builder = OcspRequestBuilder::new(&leaf, &issuer);
     assert_eq!(
         builder.random_nonce(&mut Interrupted).unwrap_err(),
         Error::Entropy(RngError::Unavailable)

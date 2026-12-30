@@ -126,7 +126,7 @@ impl ReferenceName {
 /// on `secure.example.com` while still matching a hostname check for
 /// `secure.example.com.`. A bare `"."` (the root) is left alone - stripping it
 /// would produce the empty name.
-pub(crate) fn strip_trailing_dot(name: &str) -> &str {
+fn strip_trailing_dot(name: &str) -> &str {
     match name.strip_suffix('.') {
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => name,
@@ -178,16 +178,43 @@ pub(crate) fn has_empty_dns_label(s: &str) -> bool {
 /// wildcard, a URL, a letter outside ASCII) may denote a host that a comparison
 /// of the text does not find. A trailing dot is for the caller to strip.
 pub(crate) fn is_plain_host(s: &str) -> bool {
-    ComparableHost::parse(s).is_some()
+    ComparableHost::labels(s).is_some()
 }
 
 /// ASCII labels ready for literal comparison. This makes no claim about
 /// DNS lengths or hyphens at label boundaries, unlike a reference name.
 #[derive(Clone, Copy)]
-pub(crate) struct ComparableHost<'a>(pub(crate) &'a str);
+pub(crate) struct ComparableHost<'a>(&'a str);
+
+fn ends_with_ascii(name: &str, suffix: &str) -> bool {
+    name.len() >= suffix.len()
+        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn domain_or_below(name: &str, domain: &str) -> bool {
+    ends_with_ascii(name, domain)
+        && (name.len() == domain.len() || name.as_bytes()[name.len() - domain.len() - 1] == b'.')
+}
 
 impl<'a> ComparableHost<'a> {
+    pub(crate) fn equals(self, name: &str) -> bool {
+        self.0.eq_ignore_ascii_case(name)
+    }
+    pub(crate) fn below(self, suffix: &str) -> bool {
+        self.0.len() > suffix.len() && ends_with_ascii(self.0, suffix)
+    }
+    pub(crate) fn text(self) -> &'a str {
+        self.0
+    }
     pub(crate) fn parse(s: &'a str) -> Option<Self> {
+        Self::labels(strip_trailing_dot(s))
+    }
+    /// A constraint can also be a suffix including the label separator.
+    pub(crate) fn constraint(s: &'a str) -> Option<&'a str> {
+        let value = strip_trailing_dot(s);
+        Self::labels(value.strip_prefix('.').unwrap_or(value)).map(|_| value)
+    }
+    fn labels(s: &'a str) -> Option<Self> {
         s.split('.')
             .all(|label| !label.is_empty() && label.bytes().all(label_byte))
             .then_some(Self(s))
@@ -314,5 +341,101 @@ fn debug_omits_payloads() {
     for host in ["private.example", "192.0.2.34"] {
         let name = ReferenceName::parse(host).unwrap();
         assert!(!alloc::format!("{name:?} {name:#?}").contains(host));
+    }
+}
+
+/// Preserve the wire spelling for display. All matching uses the normalized form.
+#[derive(Clone, Copy)]
+pub(crate) struct PresentedDns<T> {
+    encoded: T,
+    len: usize,
+    wildcard: bool,
+}
+
+impl PresentedDns<String> {
+    pub(crate) fn borrow(&self) -> PresentedDns<&str> {
+        PresentedDns {
+            encoded: &self.encoded,
+            len: self.len,
+            wildcard: self.wildcard,
+        }
+    }
+}
+
+impl<'a> PresentedDns<&'a str> {
+    pub(crate) fn owned(self) -> PresentedDns<String> {
+        PresentedDns {
+            encoded: self.encoded.into(),
+            len: self.len,
+            wildcard: self.wildcard,
+        }
+    }
+    pub(crate) fn split_pattern(host: &str) -> Option<&str> {
+        host.strip_prefix("*.")
+    }
+    pub(crate) fn parse(encoded: &'a str) -> Result<Self, crate::x509::Error> {
+        use crate::x509::{Error, Fault};
+        if looks_like_ip_literal(encoded) {
+            return Err(Error::Malformed(Fault::DnsNameIsAddress));
+        }
+        if has_empty_dns_label(encoded) {
+            return Err(Error::Malformed(Fault::DnsNameLabel));
+        }
+        let normalized = strip_trailing_dot(encoded);
+        Ok(Self {
+            encoded,
+            len: normalized.len(),
+            wildcard: Self::split_pattern(normalized).is_some(),
+        })
+    }
+    pub(crate) fn encoded(self) -> &'a str {
+        self.encoded
+    }
+    fn normalized(self) -> &'a str {
+        &self.encoded[..self.len]
+    }
+    fn wildcard_suffix(self) -> Option<&'a str> {
+        self.wildcard.then(|| &self.normalized()[2..])
+    }
+    pub(crate) fn can_issue(self) -> bool {
+        is_plain_host(self.wildcard_suffix().unwrap_or(self.normalized()))
+    }
+    pub(crate) fn matches(self, host: &DnsName, allowed: impl FnOnce(&str) -> bool) -> bool {
+        let name = host.as_str();
+        match self.wildcard_suffix() {
+            None => self.normalized().eq_ignore_ascii_case(name),
+            Some(suffix) => name
+                .split_once('.')
+                .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(suffix) && allowed(rest)),
+        }
+    }
+    pub(crate) fn within(self, domain: &str) -> bool {
+        domain_or_below(self.normalized(), domain)
+    }
+    pub(crate) fn has_suffix(self, suffix: &str) -> bool {
+        ends_with_ascii(self.normalized(), suffix)
+    }
+    pub(crate) fn wildcard_covers(self, domain: &str) -> bool {
+        self.wildcard_suffix()
+            .is_some_and(|apex| domain_or_below(domain, apex))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mailbox<'a> {
+    pub(crate) local: &'a str,
+    pub(crate) host: ComparableHost<'a>,
+}
+impl<'a> Mailbox<'a> {
+    pub(crate) fn parse(value: &'a str) -> Option<Self> {
+        let (local, host) = value.rsplit_once('@')?;
+        if local.is_empty() || local.contains('@') || !host.is_ascii() {
+            return None;
+        }
+        ReferenceName::parse(host).ok()?;
+        Some(Self {
+            local,
+            host: ComparableHost::parse(host)?,
+        })
     }
 }

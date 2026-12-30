@@ -63,7 +63,7 @@ fn failed(error: impl Debug) -> Failure {
 /// The strict decode, of all that a path search needs, the key included. It
 /// copies the DER into the certificate it returns. Counts nothing.
 fn decode(der: &[u8]) -> Result<usize, Failure> {
-    let certificate = Certificate::parse_der(der).map_err(failed)?;
+    let certificate = Certificate::from_der((der).to_vec()).map_err(failed)?;
     Ok(black_box(&certificate).to_der().len())
 }
 
@@ -71,18 +71,18 @@ fn decode(der: &[u8]) -> Result<usize, Failure> {
 /// Counts the extensions.
 fn read(der: &[u8]) -> Result<usize, Failure> {
     let cert = Certificate::from_der(der.to_vec()).map_err(failed)?;
-    black_box(cert.serial_number().map_err(failed)?);
-    black_box(cert.issuer().map_err(failed)?);
-    black_box(cert.subject().map_err(failed)?);
-    black_box(cert.validity().map_err(failed)?);
-    black_box(cert.signature_algorithm().map_err(failed)?);
-    black_box(cert.subject_alt_names().map_err(failed)?);
-    black_box(cert.ca_status().map_err(failed)?);
-    black_box(cert.key_usage().map_err(failed)?);
-    black_box(cert.extended_key_usages().map_err(failed)?);
-    black_box(cert.subject_key_identifier().map_err(failed)?);
-    black_box(cert.certificate_policies().map_err(failed)?);
-    Ok(black_box(cert.extensions().map_err(failed)?).len())
+    black_box(cert.serial_number());
+    black_box(cert.issuer());
+    black_box(cert.subject());
+    black_box(cert.validity());
+    black_box(cert.signature_algorithm());
+    black_box(cert.subject_alt_names());
+    black_box(cert.ca_status());
+    black_box(cert.key_usage());
+    black_box(cert.extended_key_usages());
+    black_box(cert.subject_key_identifier());
+    black_box(cert.certificate_policies());
+    Ok(black_box(cert.extensions()).len())
 }
 
 /// Counts the entries.
@@ -99,7 +99,7 @@ fn ocsp(der: &[u8]) -> Result<usize, Failure> {
 
 fn read_response(response: &OcspResponse) -> Result<usize, Failure> {
     black_box(response.produced_at());
-    black_box(response.signature_algorithm().map_err(failed)?);
+    black_box(response.signature_algorithm());
     Ok(black_box(response.responses()).len())
 }
 
@@ -108,8 +108,7 @@ fn ocsp_delegated(der: &[u8]) -> Result<usize, Failure> {
     let response = OcspResponse::from_der(der.to_vec()).map_err(failed)?;
     let responder = response
         .delegated_responder_cert()
-        .map_err(failed)?
         .ok_or("the response has no certificate")?;
-    decode(responder.to_der())?;
+    core::hint::black_box(responder.decoded_key());
     read_response(&response)
 }

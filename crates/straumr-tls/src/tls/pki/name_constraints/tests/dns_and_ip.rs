@@ -109,7 +109,6 @@ fn name_constraints_cn_ignored_when_ip_only_san_present() {
     // ...and the CN it carries authenticates nothing.
     assert!(
         leaf.sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("host.bad.example").unwrap())
             .is_err()
     );
@@ -190,14 +189,12 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
     // The trailing-dot SAN still names the excluded host...
     assert_eq!(
         leaf.sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com.").unwrap()),
         Ok(()),
         "trailing-dot reference identifier matches the trailing-dot SAN"
     );
     assert_eq!(
         leaf.sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com").unwrap()),
         Ok(()),
         "and the same host without the dot"
@@ -574,7 +571,6 @@ fn permitted_cn_does_not_authenticate_a_host() {
     let (root, int, leaf) = build_chain_with_nc(nc, "host.good.example", &leaf_sans);
     assert!(
         leaf.sans()
-            .unwrap()
             .verify_hostname(&crate::tls::ReferenceName::parse("host.good.example").unwrap())
             .is_err()
     );

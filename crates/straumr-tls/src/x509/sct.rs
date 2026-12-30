@@ -62,7 +62,7 @@ const LOG_KEYS: RsaPolicy = RsaPolicy {
 
 /// An entry of a `SignedCertificateTimestampList`. RFC 6962 §3.3 wraps each one by
 /// itself, so that a client can pass over those that are newer than it is.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ListedSct {
     /// One of version 1.
@@ -119,7 +119,7 @@ enum Entry<'a> {
 /// One parsed Signed Certificate Timestamp of version 1 (RFC 6962 §3.2). The
 /// `digitally-signed` blob is kept in its TLS-serialized parts so verification
 /// can reconstruct the exact bytes the log signed.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Sct {
     /// `LogID`: the SHA-256 of the issuing log's `SubjectPublicKeyInfo`.
@@ -206,7 +206,7 @@ impl CtLog {
             return Err(CtLogError::Unfit);
         }
         Ok(CtLog {
-            id: LogId(*super::EncodedSpki(spki_der).fingerprint().as_bytes()),
+            id: LogId(straumr_crypto::hash::sha256(spki_der)),
             key,
         })
     }
@@ -280,7 +280,7 @@ impl CheckedScts {
 }
 
 /// A nonempty list of at most [MAX_SCTS] entries, including unknown versions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SctList(Vec<ListedSct>);
 
 impl TryFrom<Vec<ListedSct>> for SctList {
@@ -589,11 +589,15 @@ fn wire_len(len: usize, too_long: Fault) -> Result<[u8; 2], Error> {
 /// certificate that the other readers refuse for its names, its validity or the structure of
 /// its extensions is refused here as well.
 pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<PrecertTbs, Error> {
+    let (fields, extensions) = cert.split_at_extensions();
+    Ok(rebuild(fields, extensions.iter()))
+}
+pub(super) fn rebuild<'a>(
+    fields: &[u8],
+    extensions: impl Iterator<Item = super::extension::ExtensionRef<'a>>,
+) -> PrecertTbs {
     use straumr_crypto::der::{encode_context, encode_sequence};
-
-    let (fields, extensions) = cert.split_at_extensions()?;
     let kept: Vec<u8> = extensions
-        .iter()
         .filter(|extension| ![oid::CT_POISON, oid::SCT_LIST].contains(&extension.id))
         .flat_map(|extension| extension.der)
         .copied()
@@ -604,7 +608,7 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<PrecertTbs, Error> 
     if !kept.is_empty() {
         rebuilt.extend_from_slice(&encode_context::<3>(&encode_sequence(&kept)));
     }
-    Ok(PrecertTbs(encode_sequence(&rebuilt)))
+    PrecertTbs(encode_sequence(&rebuilt))
 }
 
 /// Verifies the **embedded** SCTs of `cert` (the leaf) against `logs` at the time
@@ -621,14 +625,14 @@ pub fn verify_embedded_scts(
     logs: &[CtLog],
     now: &Time,
 ) -> Result<CheckedScts, Error> {
-    let Some(scts) = cert.embedded_scts()? else {
+    let Some(scts) = cert.embedded_scts() else {
         return Ok(CheckedScts {
             results: Vec::new(),
             logs: Vec::new(),
         });
     };
 
-    let issuer_spki = issuer.spki_der()?;
+    let issuer_spki = issuer.spki_der();
     let tbs = reconstruct_precert_tbs(cert)?;
     Ok(check_all(&scts, |sct| {
         sct.verify(

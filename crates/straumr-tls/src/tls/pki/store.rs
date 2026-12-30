@@ -3,7 +3,7 @@
 use super::error::{CertificateReason, StoreError};
 use super::keys::IssuerKey;
 use crate::tls::pki::profile::CaRole;
-use crate::x509::cert::{CaConstraints, ParsedCert};
+use crate::x509::cert::{CaConstraints, CertificateRef};
 use crate::x509::{Certificate, KeyUsage, NameConstraints};
 use crate::{CertSha256, SpkiSha256};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -97,10 +97,10 @@ impl<'a> RootInput<'a> {
     pub(crate) fn anchor<T, E: From<StoreError>>(
         self,
         origin: Origin,
-        inspect: impl FnOnce(&ParsedCert<'_>) -> Result<T, E>,
+        inspect: impl FnOnce(&CertificateRef<'_>) -> Result<T, E>,
     ) -> Result<(TrustAnchor, T), E> {
         use crate::x509::cert::AdmissionError;
-        let parsed = ParsedCert::anchor(self.der).map_err(|error| match error {
+        let parsed = CertificateRef::anchor(self.der).map_err(|error| match error {
             AdmissionError::Forbidden(bit) => StoreError::ForbiddenKeyUsage(bit),
             error => StoreError::Certificate(error.x509()),
         })?;
@@ -147,11 +147,11 @@ impl TrustAnchor {
     /// Verification applies the active signature policy before using it.
     ///
     fn new(
-        parsed: ParsedCert<'_>,
+        parsed: CertificateRef<'_>,
         cert_sha256: CertSha256,
         imposed: Option<NameConstraints>,
     ) -> Result<Self, StoreError> {
-        let ParsedCert {
+        let CertificateRef {
             fields: cert, key, ..
         } = parsed;
         CaRole::Anchor
@@ -300,7 +300,8 @@ impl RootCertStore {
 
     /// Adds a PEM root with the same trust and outcome as [`Self::add_der`].
     pub fn add_pem(&mut self, pem: &str) -> Result<Admission, StoreError> {
-        let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
+        let cert =
+            crate::x509::CertificateInspection::from_pem(pem).map_err(StoreError::Certificate)?;
         self.add_der(cert.to_der())
     }
 
@@ -669,7 +670,7 @@ mod tests {
         // The same name and key are another root.
         assert_eq!(reads(&mut || add(&mut store, &renewed)), 1);
         assert_eq!((shared.len(), store.len()), (1, 2));
-        let subject = first.subject_der().unwrap();
+        let subject = first.subject_der();
         assert_eq!(store.anchors_with_subject(subject).count(), 2);
         for snapshot in [&store, &shared] {
             let entries = &snapshot.anchors;
@@ -699,7 +700,7 @@ mod tests {
             for der in [&[0x30, 0][..], &[0x30, 1]] {
                 assert_eq!(
                     store.is_distrusted(der).unwrap_err(),
-                    Certificate::parse_der(der).unwrap_err()
+                    Certificate::from_der((der).to_vec()).unwrap_err()
                 );
             }
             store.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));

@@ -29,7 +29,7 @@ use crate::tls::config::NameCheck;
 use crate::tls::pki::profile::CaRole;
 use crate::tls::{CertificateError, Error, ReferenceName};
 use crate::x509::cert::{AdmissionError, PeerError, PeerRole, ValidityCheck};
-use crate::x509::cert::{CertFields, ParsedCert};
+use crate::x509::cert::{CertFields, CertificateRef};
 use crate::x509::{CaStatus, KeyUsageBit, Time};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
@@ -205,7 +205,7 @@ pub(super) fn verify_cert_against_issuer(
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
-pub(crate) fn is_self_signed(cert: &ParsedCert<'_>, policy: &SignaturePolicy) -> bool {
+pub(crate) fn is_self_signed(cert: &CertificateRef<'_>, policy: &SignaturePolicy) -> bool {
     cert.fields.self_issued()
         && policy.admit_key(Use::Chain, &cert.key).is_ok()
         && verify_cert_against_issuer(&cert.fields, &cert.key, policy).is_ok()
@@ -224,10 +224,7 @@ fn check_leaf_profile(
 ) -> Result<LeafKind, CertificateReason> {
     let ca = cert.constraints.status;
     let usage = cert.usage;
-    if cert.constraints.names.is_some()
-        || !cert.policies.mappings.is_empty()
-        || cert.policies.limits.any.is_some()
-    {
+    if cert.ca_only {
         return Err(CertificateReason::CaExtensionOnLeaf);
     }
     let role = CaRole::Leaf;
@@ -256,7 +253,7 @@ fn check_leaf_profile(
 
 /// A leaf after its intrinsic checks. Only a path can establish an exact pin.
 pub(crate) struct JudgedLeaf<'a> {
-    pub(super) parsed: ParsedCert<'a>,
+    pub(super) parsed: CertificateRef<'a>,
     pub(super) kind: LeafKind,
 }
 
@@ -352,8 +349,8 @@ pub(crate) fn supplied_path(
 pub(crate) fn decode_peer<'a>(
     der: &'a [u8],
     role: PeerRole<'_>,
-) -> Result<ParsedCert<'a>, CertificateReason> {
-    let parsed = ParsedCert::peer(der, role).map_err(|error| match error {
+) -> Result<CertificateRef<'a>, CertificateReason> {
+    let parsed = CertificateRef::peer(der, role).map_err(|error| match error {
         PeerError::Read(AdmissionError::Fields(error)) => CertificateReason::of_fields(error),
         PeerError::Read(AdmissionError::Key(error)) => CertificateReason::of_key(error),
         PeerError::Read(AdmissionError::Forbidden(bit)) => {

@@ -4,8 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
-use super::{CaStatus, Certificate, Version};
-use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
+use super::{CaStatus, Certificate, CertificateInspection, Version};
+use crate::ident::PresentedDns;
 use crate::x509::extension::{
     ExtendedKeyUsage, Extension, Extensions, KeyUsage, PolicyConstraints, PolicyCounters,
     PolicyMapping, admit_policy, certificate_count, parse_ca_status, parse_key_usage,
@@ -14,9 +14,8 @@ use crate::x509::fault::{ExtensionsField, NameField, NameRule, PartyNameField, T
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
 use crate::x509::signed::{Envelope, Signed};
 use crate::x509::{
-    EncodedName, EncodedSpki, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints,
-    NameRef, PolicyOid, SerialNumber, SignatureAlgorithmIdentifier, SpkiRef, Validity,
-    check_directory_string, oid,
+    EncodedName, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints, NameRef, PolicyOid,
+    SerialNumber, SignatureAlgorithmIdentifier, SpkiRef, Validity, check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
@@ -31,66 +30,25 @@ std::thread_local! {
 
 mod checked;
 mod inspection;
-use crate::x509::extension::Kind;
+mod owned;
+pub use checked::CertificateRef;
 use checked::Frame;
+pub(crate) use checked::Kind;
 #[cfg(test)]
 pub(crate) use checked::STRICT_READS;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
-    AdmissionError, CaConstraints, CertFields, ParsedCert, PeerError, PeerRole, Policies,
-    PolicyLimits, Processing, SubjectAltNames, ValidityCheck,
+    AdmissionError, CaConstraints, CertFields, PeerError, PeerRole, Policies, PolicyLimits,
+    Processing, SubjectAltNames, ValidityCheck,
 };
 use inspection::IndexedExtensions;
+pub(super) use owned::Decoded;
 
-const SUBJECT_KEY: Codec<crate::x509::KeyIdentifier> = Codec {
-    kind: Kind::SubjectKey,
-    decode: |value| {
-        let mut reader = Reader::new(value);
-        let identifier = reader.read_octet_string()?;
-        reader.finish()?;
-        crate::x509::KeyIdentifier::from_bytes(identifier)
-    },
-};
-const SCT: Codec<crate::x509::SctList> = Codec {
-    kind: Kind::Sct,
-    decode: crate::x509::sct::sct_list_from_extension,
-};
-const BASIC_CONSTRAINTS: Codec<CaStatus> = Codec {
-    kind: Kind::Basic,
-    decode: parse_ca_status,
-};
-const KEY_USAGE: Codec<KeyUsage> = Codec {
-    kind: Kind::Usage,
-    decode: parse_key_usage,
-};
-const EXT_KEY_USAGE: Codec<ExtendedKeyUsage> = Codec {
-    kind: Kind::Extended,
-    decode: parse_extended_key_usages,
-};
-const NAME_CONSTRAINTS: Codec<NameConstraints> = Codec {
-    kind: Kind::Names,
-    decode: parse_name_constraints,
-};
-const CERTIFICATE_POLICIES: Codec<(Vec<PolicyOid>, Processing)> = Codec {
-    kind: Kind::Policies,
-    decode: parse_certificate_policies,
-};
-const POLICY_MAPPINGS: Codec<Vec<PolicyMapping>> = Codec {
-    kind: Kind::Mappings,
-    decode: parse_policy_mappings,
-};
-const POLICY_CONSTRAINTS: Codec<PolicyConstraints> = Codec {
-    kind: Kind::Constraints,
-    decode: parse_policy_constraints,
-};
-const INHIBIT_ANY_POLICY: Codec<u32> = Codec {
-    kind: Kind::InhibitAny,
-    decode: parse_inhibit_any_policy,
-};
-
-struct Codec<T> {
-    kind: Kind<'static>,
-    decode: fn(&[u8]) -> Result<T, Error>,
+fn parse_subject_key_identifier(value: &[u8]) -> Result<crate::x509::KeyIdentifier, Error> {
+    let mut reader = Reader::new(value);
+    let identifier = reader.read_octet_string()?;
+    reader.finish()?;
+    crate::x509::KeyIdentifier::from_bytes(identifier)
 }
 
 pub(super) use inspection::Inspection;
@@ -111,8 +69,9 @@ pub(crate) struct Located<'a, V, A> {
     pub(crate) issuer: NameRef<'a>,
     validity: &'a [u8],
     pub(crate) subject: NameRef<'a>,
-    pub(crate) spki: SpkiRef<'a>,
+    pub(crate) spki: &'a [u8],
     fields: &'a [u8],
+    issuer_at: usize,
     pub(crate) rest: Reader<'a>,
 }
 
@@ -128,10 +87,11 @@ impl<'a, V, A> Located<'a, V, A> {
             version: version(&mut seq)?,
             serial: serial(&mut seq)?,
             algorithm: algorithm(&mut seq)?,
+            issuer_at: seq.position(),
             issuer: EncodedName(seq.read_element()?.encoded()),
             validity: seq.read_element()?.encoded(),
             subject: EncodedName(seq.read_element()?.encoded()),
-            spki: EncodedSpki(seq.read_element()?.encoded()),
+            spki: seq.read_element()?.encoded(),
             rest: seq,
         })
     }
@@ -159,18 +119,15 @@ impl Version {
     }
 }
 
-fn check_issuer(der: &[u8]) -> Result<(), Error> {
-    Name::skip(NameField::Issuer, &mut Reader::new(der))
+/// Relative to the first byte of the encoded TBSCertificate.
+#[derive(Clone, Copy)]
+struct Locations {
+    issuer: usize,
+    validity: usize,
+    subject: usize,
+    spki_end: usize,
+    fields_len: usize,
 }
-fn read_dates(issuer: Result<(), Error>, der: &[u8]) -> Result<Validity, Error> {
-    issuer?;
-    Validity::decode(&mut Reader::new(der))
-}
-fn check_subject(dates: Result<Validity, Error>, der: &[u8]) -> Result<(), Error> {
-    dates?;
-    Name::skip(NameField::Subject, &mut Reader::new(der))
-}
-
 impl<'a> Tbs<'a> {
     fn read(der: &'a [u8]) -> Result<Self, Error> {
         Self::locate(
@@ -179,6 +136,16 @@ impl<'a> Tbs<'a> {
             |seq| Ok(seq.read_integer_body()?),
             |seq| Ok(AlgorithmIdentifier::read(seq)?),
         )
+    }
+
+    fn locations(&self) -> Locations {
+        Locations {
+            issuer: self.issuer_at,
+            validity: self.issuer_at + self.issuer.as_bytes().len(),
+            subject: self.issuer_at + self.issuer.as_bytes().len() + self.validity.len(),
+            spki_end: self.rest.position(),
+            fields_len: self.fields.len(),
+        }
     }
 
     /// A serial number is not negative and has a magnitude of at most 20 octets.
@@ -191,7 +158,7 @@ impl<'a> Tbs<'a> {
     }
 
     fn validity(&self) -> Result<Validity, Error> {
-        read_dates(check_issuer(self.issuer.as_bytes()), self.validity)
+        Validity::decode_for_issuer(&mut Reader::new(self.validity), self.issuer.is_empty())
     }
 
     /// The bytes before the extensions, and the extensions.
@@ -237,21 +204,17 @@ impl<'a> Tbs<'a> {
         }
         Ok((before, extensions))
     }
-
-    fn extensions(&self) -> Result<Extensions<'a>, Error> {
-        Ok(Self::split_at_extensions(self.version, self.fields, self.rest.clone())?.1)
-    }
 }
 
-impl Certificate {
+impl CertificateInspection {
     /// Wraps existing certificate DER (validating only that it is a single
     /// SEQUENCE with no trailing bytes). Rejecting trailing junk is
     /// important so `to_der()` returns the same bytes a hash of the cert
     /// would commit to - two implementations parsing the same blob agree.
     /// This checks only the envelope. [`check_well_formed`](Self::check_well_formed) reads
-    /// the rest whatever algorithms it uses, and [`parse_der`](Self::parse_der) looks closer
+    /// the rest whatever algorithms it uses, and [`Certificate::from_der`] looks closer
     /// still.
-    pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
+    pub fn from_der(der: Vec<u8>) -> Result<CertificateInspection, Error> {
         Self::from_der_with_budget(der, crate::x509::ParseBudget::STANDARD)
     }
 
@@ -262,29 +225,7 @@ impl Certificate {
     ) -> Result<Self, Error> {
         budget.admit(der.len(), 0)?;
         Reader::only_sequence(&der)?;
-        Ok(Certificate::owned(der))
-    }
-
-    /// Reads the whole certificate before returning: what
-    /// [`check_well_formed`](Self::check_well_formed) does, and besides the subject's key,
-    /// the parameters of the signature algorithm and the contents of the extensions that
-    /// path validation goes by. So it refuses a certificate over the algorithm of its issuer.
-    ///
-    /// That it can be read does not mean that this crate verifies such signatures, nor that
-    /// [`subject_public_key`](Self::subject_public_key) admits an RSA key of that size.
-    /// One with a critical extension that this crate does not know is read, and so is one that
-    /// has something in a critical extension that it does not know, such as a policy
-    /// qualifier or an `otherName`. Path validation refuses both.
-    /// This does not establish trust, check dates against a clock or verify a signature.
-    pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
-        crate::x509::StrictCertificate::read(der)?;
-        let cert = Self::owned(der.to_vec());
-        // The strict frame and SAN checks include every structural check.
-        assert!(
-            cert.document.well_formed.set(Ok(())).is_ok(),
-            "fresh certificate"
-        );
-        Ok(cert)
+        Ok(CertificateInspection::owned(der))
     }
 
     /// SHA-256 fingerprint over the original DER.
@@ -292,15 +233,10 @@ impl Certificate {
         crate::CertSha256::of_der(self.to_der())
     }
 
-    /// Legacy SHA-1 identifier for JWT x5t. Use SHA-256 for trust decisions.
-    pub fn sha1_thumbprint(&self) -> crate::CertSha1 {
-        self.into()
-    }
-
     /// Parses a PEM `CERTIFICATE` document. The decoded body goes through the
-    /// same structural check as [`Certificate::from_der`]: a single SEQUENCE
+    /// same structural check as [`CertificateInspection::from_der`]: a single SEQUENCE
     /// with no trailing bytes.
-    pub fn from_pem(pem: &str) -> Result<Certificate, Error> {
+    pub fn from_pem(pem: &str) -> Result<CertificateInspection, Error> {
         Self::from_pem_with_budget(pem, crate::x509::ParseBudget::STANDARD)
     }
 
@@ -455,7 +391,7 @@ impl Certificate {
     /// directly for public-key pinning (e.g. curl/OpenSSL
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
     pub fn spki_der(&self) -> Result<SpkiRef<'_>, Error> {
-        self.tbs()?.spki_der().map(EncodedSpki)
+        SpkiRef::from_der(self.tbs()?.spki_der()?)
     }
 
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
@@ -465,23 +401,12 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        self.spki_der()?.key_bits()
-    }
-
-    /// The subject and the key bits of a certificate that is only looked at, as
-    /// [`subject_der`](Self::subject_der) and
-    /// [`subject_public_key_bits`](Self::subject_public_key_bits) give them, without a copy of
-    /// it. It says nothing about whether the rest of the certificate is in order, and there may
-    /// even be no signature.
-    pub(crate) fn subject_and_key_bits(der: &[u8]) -> Result<(NameRef<'_>, &[u8]), Error> {
-        let tbs = Tbs::read(Envelope::from_der(der)?.tbs)?;
-        check_subject(tbs.validity(), tbs.subject.as_bytes())?;
-        Ok((tbs.subject, tbs.spki.key_bits()?))
+        Ok(self.spki_der()?.key_bits())
     }
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<crate::x509::KeyIdentifier>, Error> {
-        self.read_extension(&SUBJECT_KEY)
+        Ok(self.read_extension(Kind::SubjectKey)?.ski)
     }
 
     /// Verifies the certificate signature against `issuer`, dispatching on the
@@ -567,7 +492,7 @@ impl Certificate {
     pub fn subject_alt_names(&self) -> Result<Vec<String>, Error> {
         self.alt_names(|form, value| {
             let dns = (form == Form::Dns).then(|| dns_san_name(value));
-            Ok(dns.transpose()?.map(String::from))
+            Ok(dns.transpose()?.map(|n| String::from(n.encoded())))
         })
     }
 
@@ -596,7 +521,7 @@ impl Certificate {
     /// Whether the certificate carries a `subjectAltName` extension at all -
     /// regardless of which `GeneralName` variants it holds.
     ///
-    /// An IP-only SAN gives an empty [`Certificate::subject_alt_names`]
+    /// An IP-only SAN gives an empty [`CertificateInspection::subject_alt_names`]
     /// list but this method still returns true. TLS hostname verification
     /// requires a matching DNS or IP SAN regardless of the common name.
     pub fn has_subject_alt_name(&self) -> Result<bool, Error> {
@@ -651,7 +576,7 @@ impl Certificate {
     pub fn subject_alt_directory_names(&self) -> Result<Vec<Name>, Error> {
         self.alt_names(|form, value| {
             let name = (form == Form::Directory).then(|| directory_san_name(value));
-            Ok(name.transpose()?.map(Name::from_checked_der))
+            name.transpose()
         })
     }
 
@@ -670,7 +595,7 @@ impl Certificate {
     /// Path length limits above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
-        let stated = self.read_extension(&BASIC_CONSTRAINTS)?;
+        let stated = self.read_extension(Kind::Basic)?.status;
         match stated {
             Some(status) => Ok(status),
             None => Ok(self.tbs()?.version.unstated()),
@@ -684,7 +609,7 @@ impl Certificate {
     /// `NameSubtrees::unsupported_forms` so the chain validator can fail
     /// closed when a subordinate certificate presents a name of that form.
     pub fn name_constraints(&self) -> Result<Option<NameConstraints>, Error> {
-        self.read_extension(&NAME_CONSTRAINTS)
+        Ok(self.read_extension(Kind::Names)?.names)
     }
 
     /// Returns the `policyIdentifier` OIDs from the `certificatePolicies`
@@ -699,8 +624,8 @@ impl Certificate {
     /// A list of more entries than [`crate::x509::ParseLimit::CertificatePolicies`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
-        self.read_extension(&CERTIFICATE_POLICIES)
-            .map(|read| read.map(|(oids, _)| oids))
+        let oids = self.read_extension(Kind::Policies)?.policies.oids;
+        Ok((!oids.is_empty()).then_some(oids))
     }
 
     /// Returns the `policyMappings` extension (RFC 5280 §4.2.1.5) as a list of
@@ -713,7 +638,8 @@ impl Certificate {
     /// A list of more pairs than [`crate::x509::ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn policy_mappings(&self) -> Result<Option<Vec<PolicyMapping>>, Error> {
-        self.read_extension(&POLICY_MAPPINGS)
+        let mappings = self.read_extension(Kind::Mappings)?.policies.mappings;
+        Ok((!mappings.is_empty()).then_some(mappings))
     }
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
@@ -723,7 +649,7 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn policy_constraints(&self) -> Result<Option<PolicyConstraints>, Error> {
-        self.read_extension(&POLICY_CONSTRAINTS)
+        Ok(self.read_extension(Kind::Constraints)?.counters)
     }
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
@@ -731,12 +657,12 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
-        self.read_extension(&INHIBIT_ANY_POLICY)
+        Ok(self.read_extension(Kind::InhibitAny)?.policies.limits.any)
     }
 
     /// Parses the embedded SCT list, including entries of unknown versions.
     pub fn embedded_scts(&self) -> Result<Option<crate::x509::SctList>, Error> {
-        self.read_extension(&SCT)
+        Ok(self.read_extension(Kind::Sct)?.scts)
     }
 
     /// Returns the raw DER `TBSCertificate` element (tag-length-value) - the
@@ -744,12 +670,6 @@ impl Certificate {
     #[cfg(test)]
     pub(crate) fn tbs_der(&self) -> Result<&[u8], Error> {
         Ok(self.inspection()?.envelope.tbs())
-    }
-
-    /// The number that people use: 1, 2 or 3.
-    #[cfg(test)]
-    pub(crate) fn version(&self) -> Result<u8, Error> {
-        Ok(self.tbs()?.version as u8 + 1)
     }
 
     /// The parts of the `TBSCertificate` that a precertificate has in common with it: the
@@ -760,14 +680,12 @@ impl Certificate {
 
     /// Returns the certificate's declared key usages, if the extension is present.
     pub fn key_usage(&self) -> Result<KeyUsage, Error> {
-        let usage = self.read_extension(&KEY_USAGE)?;
-        Ok(usage.unwrap_or_default())
+        Ok(self.read_extension(Kind::Usage)?.usage)
     }
 
     /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
     pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
-        let usages = self.read_extension(&EXT_KEY_USAGE)?;
-        Ok(usages.unwrap_or_default())
+        Ok(self.read_extension(Kind::Extended)?.eku)
     }
 
     /// Returns every v3 extension carried by this certificate, in order,
@@ -798,18 +716,12 @@ impl Certificate {
 
     /// What `read` makes of the value of the extension `id`, or `None` if there is no such
     /// extension.
-    fn read_extension<T>(&self, codec: &Codec<T>) -> Result<Option<T>, Error> {
-        self.checked_extensions()?
-            .get(codec.kind.oid())
-            .map(|extension| (codec.decode)(extension.value))
-            .transpose()
-    }
-
-    /// Reads what was just assembled for its frame alone. Its `TBSCertificate` has
-    /// passed [`check_tbs_for_signing`] before.
-    pub(super) fn assembled(der: Vec<u8>) -> Result<Self, Error> {
-        Frame::read(&der)?;
-        Ok(Self::owned(der))
+    fn read_extension(&self, kind: Kind<'static>) -> Result<checked::Contents<'_>, Error> {
+        let mut out = checked::Contents::default();
+        if let Some(extension) = self.checked_extensions()?.get(kind.oid()) {
+            out.extension(extension)?;
+        }
+        Ok(out)
     }
 
     /// Checks all of the certificate that can be judged whatever algorithms it
@@ -831,7 +743,7 @@ impl Certificate {
     /// than it takes, and nothing about whether the certificate is sound. Entries of
     /// a `subjectAltName` in forms it does not know are no matter here.
     ///
-    /// Whatever [`parse_der`](Self::parse_der) accepts passes here too. That one looks
+    /// Whatever [`Certificate::from_der`](Certificate::from_der) accepts passes here too. That one looks
     /// closer, at the key, the parameters of the signature and the contents of the
     /// extensions that path validation goes by. So only that one refuses an authority whose
     /// empty subject has a critical `subjectAltName` in its place. Neither verifies the signature.
@@ -1021,20 +933,13 @@ fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
 ///   or into a log line that splits on `\n`;
 /// * NOT be an IP literal in disguise, which a name matcher could take for the
 ///   address. The cheapest way to prevent that is at parse time: dNSName entries shaped like an IPv4
-///   address `inet_aton` accepts ([`looks_like_ip_literal`]) or containing
+///   address `inet_aton` accepts (`looks_like_ip_literal`) or containing
 ///   a colon (any IPv6 form) are rejected here so they can never reach the
 ///   hostname matcher. IPs belong in the iPAddress (`[7]`) slot - see
 ///   [`Certificate::subject_alt_ips`];
-/// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
-pub(crate) fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
-    let s = ia5_san_name(TextName::Dns, value)?;
-    if looks_like_ip_literal(s) {
-        return Err(Error::Malformed(Fault::DnsNameIsAddress));
-    }
-    if has_empty_dns_label(s) {
-        return Err(Error::Malformed(Fault::DnsNameLabel));
-    }
-    Ok(s)
+/// * have no empty label (`has_empty_dns_label`): `a..b`, `.a`, `a..`.
+pub(crate) fn dns_san_name(value: &[u8]) -> Result<PresentedDns<&'_ str>, Error> {
+    PresentedDns::parse(ia5_san_name(TextName::Dns, value)?)
 }
 
 struct FramedName<'a> {
@@ -1043,11 +948,11 @@ struct FramedName<'a> {
 }
 
 enum DecodedName<'a> {
-    Dns(&'a str),
+    Dns(PresentedDns<&'a str>),
     Ip(IpAddr),
     Email(&'a str),
     Uri(&'a str),
-    Directory(&'a [u8]),
+    Directory(Name),
     Unsupported,
 }
 
@@ -1076,13 +981,11 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
     let mut out = Vec::new();
     walk_general_names(der, |entry| {
         out.push(match entry.decode()? {
-            DecodedName::Dns(name) => GeneralName::Dns(name.into()),
+            DecodedName::Dns(name) => GeneralName::Dns(name.encoded().into()),
             DecodedName::Ip(ip) => GeneralName::Ip(ip),
             DecodedName::Email(name) => GeneralName::Email(name.into()),
             DecodedName::Uri(name) => GeneralName::Uri(name.into()),
-            DecodedName::Directory(name) => {
-                GeneralName::DirectoryName(Name::from_checked_der(name))
-            }
+            DecodedName::Directory(name) => GeneralName::DirectoryName(name),
             DecodedName::Unsupported => return Err(Error::UnsupportedName),
         });
         Ok(())
@@ -1201,7 +1104,7 @@ fn ia5_san_name(form: TextName, value: &[u8]) -> Result<&str, Error> {
 /// The `Name` TLV in a directoryName entry, `[4]` EXPLICIT. As a constraint an
 /// empty name stands for every name. As an entry it names nobody, and RFC 5280
 /// §4.2.1.6 allows none.
-fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
+fn directory_san_name(value: &[u8]) -> Result<Name, Error> {
     // The framing first: a name that is not supported must not hide what comes
     // after it.
     let mut reader = Reader::new(value);
@@ -1210,8 +1113,7 @@ fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
     if EncodedName(name).is_empty() {
         return Err(NameField::AltName.breaks(NameRule::Empty));
     }
-    Name::skip(NameField::AltName, &mut Reader::new(name))?;
-    Ok(name)
+    Name::from_field(NameField::AltName, name)
 }
 
 /// A mapped IPv6 SAN can match an IPv4 endpoint while escaping an

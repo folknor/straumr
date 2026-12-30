@@ -2,7 +2,7 @@
 
 pub(crate) mod limits;
 pub(crate) mod profile;
-use limits::VERIFY_LIMITS;
+pub(crate) use limits::VERIFY_LIMITS;
 
 /// A nonempty TLS certificate list in presentation order, leaf first.
 /// Entries are the original DER bytes. Construction asserts no trust or path

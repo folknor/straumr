@@ -9,9 +9,11 @@ use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
 #[cfg(test)]
+use crate::x509::Certificate;
+#[cfg(test)]
 use crate::x509::Fault;
-use crate::x509::cert::{ParsedCert, certifies};
-use crate::x509::{Certificate, KeyUsageBit, OcspResponse};
+use crate::x509::cert::{CertificateRef, certifies};
+use crate::x509::{KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
@@ -146,9 +148,14 @@ pub struct Identity {
 
 // Check the algorithm identifiers even for links that ShownChain cannot
 // verify. An omitted issuer does not hide the algorithm of its signature.
-fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error> {
+fn chain_member_in_tls12(
+    cert: &crate::x509::CertificateInspection,
+) -> Result<bool, crate::x509::Error> {
     use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
+    cert.issuer()?;
+    cert.validity()?;
+    cert.subject()?;
     let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?.as_bytes())?;
     let subject = spki.algorithm().oid();
     Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
@@ -292,26 +299,39 @@ impl Identity {
         let chain = CertChain::new(chain).ok_or(IdentityProblem::MissingChain)?;
 
         let mut tls12_exclusion = None;
-        // The one strict reading. What it refuses above the leaf is no fault by itself, so
-        // each certificate is also asked for just what is judged of it here.
+        // Inspect only failed reads. An unsupported issuer above the leaf
+        // can still be sent if it passes the independent identity checks.
         let mut read = read_chain(chain.as_slice());
         let shown = ShownChain::of(&read).map_err(IdentityProblem::Chain)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let index = IdentityIndex(index);
-            let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
-            if let Err(error) = strict {
-                error
-                    .check_identity(&certificate)
-                    .map_err(unreadable(index))?;
-            }
+            let (eligible, broken) = match strict {
+                Ok(cert) => {
+                    use straumr_crypto::mldsa::ParameterSet;
+                    let signature = cert.fields.signed.algorithm().oid();
+                    let allowed = ParameterSet::from_oid(signature).is_none()
+                        && !matches!(cert.key, straumr_crypto::keys::AnyPublicKey::MlDsa(_));
+                    (Ok(allowed), cert.fields.broken_hash)
+                }
+                Err(error) => {
+                    let certificate = crate::x509::CertificateInspection::from_der(der.clone())
+                        .map_err(unreadable(index))?;
+                    error
+                        .check_identity(&certificate)
+                        .map_err(unreadable(index))?;
+                    (
+                        chain_member_in_tls12(&certificate),
+                        certificate.signed_with_broken_hash(),
+                    )
+                }
+            };
             if tls12_exclusion.is_none() {
-                tls12_exclusion = match chain_member_in_tls12(&certificate) {
+                tls12_exclusion = match eligible {
                     Ok(true) => None,
                     Ok(false) => Some(IdentityExclusion::Chain { index }),
                     Err(_) => Some(IdentityExclusion::Unreadable { index }),
                 };
             }
-            let broken = certificate.signed_with_broken_hash();
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
                 return Err(IdentityProblem::Certificate {
                     index,
@@ -320,7 +340,7 @@ impl Identity {
             }
         }
         // There is a leaf. The others have been judged before it, whatever is wrong with it.
-        let ParsedCert {
+        let CertificateRef {
             key: leaf, fields, ..
         } = read
             .swap_remove(0)
@@ -368,8 +388,8 @@ impl Identity {
     fn test_validity(chain: &[Vec<u8>]) -> crate::x509::Validity {
         use crate::x509::{Time, Validity};
         Certificate::from_der(chain[0].clone())
-            .and_then(|cert| cert.validity())
-            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)))
+            .map(|cert| cert.validity())
+            .unwrap_or_else(|_| Validity::new(Time::from_unix(0), Time::from_unix(0)).unwrap())
     }
 
     /// The leaf's validity as read when this identity was checked. The owner
@@ -776,7 +796,7 @@ mod tests {
         algorithm: &[u8],
         sign: impl Fn(&[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
-        let validity = Validity::new(Time::from_unix(1), Time::from_unix(2));
+        let validity = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
         let name = DistinguishedName::common_name("assembled").to_der();
         let tbs = build_tbs_raw(1, &name, &name, &validity, spki, algorithm, extensions).unwrap();
         let signature = encode_bit_string(&sign(&tbs));
@@ -871,7 +891,7 @@ mod tests {
 
         let spki = AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
         let odd = assembled(&spki, &[unreadable(oid::EXT_KEY_USAGE)], &ecdsa, nothing);
-        let cause = Certificate::parse_der(&odd).unwrap_err();
+        let cause = Certificate::from_der(odd.clone()).unwrap_err();
         assert_eq!(of(&[&good, &odd]).err(), None);
         assert_eq!(of(&[&odd]).err(), fault(0, cause));
         assert_eq!(of(&[&odd, &good]).err(), fault(0, cause));
@@ -953,7 +973,7 @@ mod tests {
             &DistinguishedName::common_name("ca"),
             &DistinguishedName::new(),
             &AnyPublicKey::Ecdsa(key.public_key()),
-            &Validity::new(Time::from_unix(1), Time::from_unix(2)),
+            &Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap(),
             1,
             &[names],
         );
@@ -966,7 +986,7 @@ mod tests {
     fn an_identity_can_have_a_small_key() {
         let small = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
         let small = Certificate::from_pem(small).unwrap();
-        let spki = small.spki_der().unwrap().as_bytes().to_vec();
+        let spki = small.spki_der().as_bytes().to_vec();
         let small = small.to_der().to_vec();
         let device = |spki| Arc::new(Device(Some(spki)));
         Identity::with_signer(vec![small.clone()], device(spki.clone())).unwrap();

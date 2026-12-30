@@ -142,33 +142,33 @@ pub(super) fn check_staple(
             CandidateSigner::Issuer => None,
             CandidateSigner::Delegate(cert) => Some(cert.index),
         };
-        let mut read = None;
+
         work.authenticate_staple(staple.entry, candidate, issuer.key.digest(), |charge| {
-            read = authenticate(response, signer, &pair.authority, &opts, charge)?;
+            authenticate(response, signer, &pair.authority, &opts, charge)?;
             Ok(())
         })?;
         let CandidateSigner::Delegate(embedded) = signer else {
             return Ok::<(), CertificateReason>(());
         };
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
-        // The memo has the verdict alone, so after an answer from there it is read again.
-        let parsed = match read {
-            Some(parsed) => parsed,
-            None => {
-                crate::x509::ocsp::verify::read_responder(embedded.der, opts.now).map_err(check)?
-            }
-        };
-        let responder = parsed.fields;
+        let responder = embedded.checked(opts.now).map_err(check)?;
         rules
             .roots
             .check_distrust(
-                responder.der,
+                responder.to_der(),
                 responder.spki_der(),
-                &super::keys::IssuerKey::new(parsed.key),
+                &super::keys::IssuerKey::new(responder.decoded_key().clone()),
             )
             .map_err(refused)?;
-        if !responder.ocsp_nocheck {
-            check_revocation(&responder, None, issuer, rules, work).map_err(|fault| {
+        if !responder.ocsp_nocheck() {
+            check_revocation(
+                (&responder.issuer(), &responder.serial_number()),
+                None,
+                issuer,
+                rules,
+                work,
+            )
+            .map_err(|fault| {
                 match fault.reason {
                     // Of the whole search, and no word about the responder.
                     limit @ CertificateReason::Limit(_) => limit,
@@ -200,7 +200,7 @@ pub(super) fn check_staple(
 /// `position` is where the peer sent `cert`. An issuer that may not sign CRLs is
 /// at fault itself, and `cert` for the rest.
 pub(super) fn check_revocation(
-    cert: &CertFields<'_>,
+    (issuer_name, serial): (&crate::x509::Name, &crate::x509::SerialNumber),
     position: Option<crate::tls::ChainIndex>,
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
@@ -208,7 +208,7 @@ pub(super) fn check_revocation(
 ) -> Result<bool, Fault> {
     let Coverage::Lists(candidates) = rules
         .crls
-        .coverage(cert.issuer_der(), issuer.usage)
+        .coverage(issuer_name, issuer.usage)
         .map_err(|reason| Fault::at(reason, issuer.position))?
     else {
         return Ok(false);
@@ -247,7 +247,10 @@ pub(super) fn check_revocation(
             }
         };
         let this_update = crl.this_update();
-        if !this_update.current_through(next_update.as_ref(), rules.time) {
+        if crate::x509::Window::crl(&this_update, next_update.as_ref())
+            .check(&rules.time.unix_seconds())
+            .is_err()
+        {
             skipped(work, CrlRejection::OutsideValidity);
             continue;
         }
@@ -257,7 +260,7 @@ pub(super) fn check_revocation(
         }
         // A list whose entries cannot be read is never constructed, so the
         // lookup has no failure to fold into RevocationUndetermined.
-        if crl.contains_serial(&cert.serial) {
+        if crl.contains_serial(serial) {
             return Err(Fault::at(CertificateReason::Revoked, position));
         }
         if next_update.is_none() {

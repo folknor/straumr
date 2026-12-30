@@ -144,14 +144,14 @@ fn path(data: &[u8], marks: &mut Marks) {
 /// The leaf of `chain` below so many copies of the authority after it, the last of them below
 /// the anchor, which `der` begins with.
 fn ladder(rungs: u8, der: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
-    let read = |der: &[u8]| Certificate::parse_der(der).ok();
+    let read = |der: &[u8]| Certificate::from_der((der).to_vec()).ok();
     let anchor = read(split(der).first()?)?;
     let [leaf, authority, ..] = chain else {
         return None;
     };
     let (leaf, authority) = (read(leaf)?, read(authority)?);
-    let extensions = authority.extensions().ok()?;
-    let (mut signer, mut above) = (key_of(&anchor)?, anchor.subject().ok()?);
+    let extensions = authority.extensions();
+    let (mut signer, mut above) = (key_of(&anchor)?, anchor.subject());
     let mut made = Vec::new();
     for rung in 1..=rungs {
         let name = DistinguishedName::common_name(&format!("Rung {rung}"));
@@ -170,11 +170,11 @@ fn ladder(rungs: u8, der: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
     let leaf = Certificate::issue_with_extensions(
         &CertSigner::Ecdsa(signer),
         &above,
-        &leaf.subject().ok()?,
+        &leaf.subject(),
         &fixtures::public(&KEYS.leaf),
         &fixtures::validity(),
         99,
-        &leaf.extensions().ok()?,
+        &leaf.extensions(),
     );
     made.push(leaf.ok()?.to_der().to_vec());
     made.reverse();
@@ -186,7 +186,7 @@ fn key_of(cert: &Certificate) -> Option<&'static EcdsaPrivateKey> {
     let keys = &*KEYS;
     [&keys.ca, &keys.responder, &keys.leaf, &keys.log]
         .into_iter()
-        .find(|key| cert.subject_public_key_matches(&fixtures::public(key)) == Ok(true))
+        .find(|key| cert.subject_public_key_matches(&fixtures::public(key)))
 }
 
 /// Changes the DER of the certificates or an extension of one. Seven times in eight, each is
@@ -207,11 +207,11 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
         .iter()
         .filter_map(|der| {
             let cert = Certificate::from_der(der.clone()).ok()?;
-            Some((cert.subject().ok()?, key_of(&cert)?))
+            Some((cert.subject(), key_of(&cert)?))
         })
         .collect();
     for der in &mut certs {
-        let issuer = Certificate::from_der(der.clone()).and_then(|cert| cert.issuer());
+        let issuer = Certificate::from_der(der.clone()).map(|cert| cert.issuer());
         if let Ok(issuer) = issuer
             && signs
         {
@@ -233,7 +233,7 @@ fn change_extension(der: &mut Vec<u8>, rng: &mut Rng) -> bool {
     let read = |i: usize| Certificate::from_der(certs.get(i)?.clone()).ok();
     let mut changed = || {
         let (cert, by) = (read(at)?, read(by)?);
-        let mut extensions = cert.extensions().ok()?;
+        let mut extensions = cert.extensions();
         if rng.below(6) == 0 && !extensions.is_empty() {
             drop(extensions.remove(rng.below(extensions.len())));
         } else {
@@ -252,11 +252,11 @@ fn change_extension(der: &mut Vec<u8>, rng: &mut Rng) -> bool {
         // Whoever signs in the end is found by the name.
         let new = Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&KEYS.ca),
-            &issuer.ok()?,
-            &cert.subject().ok()?,
-            &cert.subject_public_key().ok()?,
+            &issuer,
+            &cert.subject(),
+            cert.decoded_key(),
             &fixtures::validity(),
-            cert.serial_number().ok()?,
+            cert.serial_number(),
             &extensions,
         );
         Some(new.ok()?.to_der().to_vec())

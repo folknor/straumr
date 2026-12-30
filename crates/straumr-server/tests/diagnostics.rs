@@ -275,7 +275,7 @@ fn an_acceptor_says_that_its_certificate_ages() {
     // For a hundred days.
     let identity = |from: u64| {
         let end = from + 100 * DAY;
-        let validity = Validity::new(Time::from_unix(from), Time::from_unix(end));
+        let validity = Validity::new(Time::from_unix(from), Time::from_unix(end)).unwrap();
         let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
         let identity = Identity::from_pem(&cert.to_pem(), &key.to_pkcs8_pem()).unwrap();
         (identity, end)

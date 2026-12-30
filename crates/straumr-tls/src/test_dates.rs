@@ -4,7 +4,7 @@ use straumr_test_support::{EXPIRED, VALID_FROM, VALID_UNTIL};
 
 /// From 2024 to the end of 2049.
 pub(crate) fn validity() -> Validity {
-    Validity::new(Time::from_unix(VALID_FROM), Time::from_unix(VALID_UNTIL))
+    Validity::new(Time::from_unix(VALID_FROM), Time::from_unix(VALID_UNTIL)).unwrap()
 }
 
 /// The first second after [`validity`].

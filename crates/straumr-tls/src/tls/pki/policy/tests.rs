@@ -299,11 +299,8 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
     for critical in [false, true] {
         let odd = policies(unknown, &high, critical);
         let chain = build_chain(&[], core::slice::from_ref(&odd));
-        let leaf = Certificate::parse_der(&chain[0]).unwrap();
-        assert_eq!(
-            leaf.certificate_policies(),
-            Ok(Some(vec![POLICY_A.clone()]))
-        );
+        let leaf = Certificate::from_der(chain[0].clone()).unwrap();
+        assert_eq!(leaf.certificate_policies(), Some(vec![POLICY_A.clone()]));
         for check in [NameCheck::Required, NameCheck::Exempt] {
             let refused = platform_leaf(
                 &chain[0],

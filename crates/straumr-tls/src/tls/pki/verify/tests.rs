@@ -428,7 +428,7 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
         let tbs = encode_sequence(&body);
         let signature = encode_bit_string(&signer.sign(&tbs).unwrap());
         let der = encode_sequence(&[tbs, algorithm, signature].concat());
-        assert_eq!(Certificate::from_der(der.clone()).unwrap().version(), Ok(1));
+        assert_eq!(Certificate::from_der(der.clone()).unwrap().version(), 1);
         der
     };
     let root_der = Certificate::self_signed_general(
@@ -685,7 +685,8 @@ fn rejects_expired_certificate() {
     let past = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let cert = Certificate::self_signed(
         &ca_key,
         &name,
@@ -834,10 +835,7 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
     verify_chain_now(&store, &chain).unwrap();
     let leaf = Certificate::from_der(chain[0].clone()).unwrap();
     let int = Certificate::from_der(chain[1].clone()).unwrap();
-    let root = store
-        .anchors_with_subject(int.issuer_der().unwrap())
-        .next()
-        .unwrap();
+    let root = store.anchors_with_subject(int.issuer_der()).next().unwrap();
     let root_spki_hash = root.spki_der.borrow().fingerprint();
 
     let with = |f: &dyn Fn(&mut RootCertStore)| {
@@ -850,7 +848,7 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
         (
             "intermediate key",
             with(&|s| {
-                s.distrust_spki_sha256(int.spki_der().unwrap().fingerprint());
+                s.distrust_spki_sha256(int.spki_der().fingerprint());
             }),
             Fault::at(candidate.clone(), crate::tls::ChainIndex(1)),
         ),
@@ -862,7 +860,7 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
         (
             "leaf key",
             with(&|s| {
-                s.distrust_spki_sha256(leaf.spki_der().unwrap().fingerprint());
+                s.distrust_spki_sha256(leaf.spki_der().fingerprint());
             }),
             Fault::at(Reason::Distrusted, crate::tls::ChainIndex(0)),
         ),
@@ -899,12 +897,9 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
 fn distrust_ec_key_in_either_point_encoding() {
     use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
     let (store, chain) = build_chain_with_int_eku(&[]);
-    let leaf = Certificate::parse_der(&chain[0]).unwrap();
-    let int = Certificate::parse_der(&chain[1]).unwrap();
-    let root = store
-        .anchors_with_subject(int.issuer_der().unwrap())
-        .next()
-        .unwrap();
+    let leaf = Certificate::from_der(chain[0].clone()).unwrap();
+    let int = Certificate::from_der(chain[1].clone()).unwrap();
+    let root = store.anchors_with_subject(int.issuer_der()).next().unwrap();
     let compressed = |spki: &[u8]| {
         let mut seq = Reader::new(spki).read_sequence().unwrap();
         let alg = seq.read_element().unwrap().encoded();
@@ -916,11 +911,11 @@ fn distrust_ec_key_in_either_point_encoding() {
     };
     for (spki, fault) in [
         (
-            leaf.spki_der().unwrap(),
+            leaf.spki_der(),
             Fault::at(Reason::Distrusted, crate::tls::ChainIndex(0)),
         ),
         (
-            int.spki_der().unwrap(),
+            int.spki_der(),
             Fault::at(
                 Reason::RejectedIssuerCandidate(Reason::Distrusted.into()),
                 crate::tls::ChainIndex(1),
@@ -938,7 +933,7 @@ fn distrust_ec_key_in_either_point_encoding() {
         assert_eq!(listed.has_issuer(), spki != root.spki_der.borrow());
         assert_eq!(
             listed.is_distrusted(&chain[0]).unwrap(),
-            spki == leaf.spki_der().unwrap()
+            spki == leaf.spki_der()
         );
     }
     // The reverse direction, with a valid compressed self-signed leaf.

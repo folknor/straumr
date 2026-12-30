@@ -163,10 +163,10 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     for cert in [&allowed, &restricted] {
         let view = IssuerView {
             fingerprint: crate::CertSha256::of_der(&[0; 32]),
-            name: cert.subject_der().unwrap(),
-            spki: cert.spki_der().unwrap(),
+            name: cert.subject_der(),
+            spki: cert.spki_der(),
             key: &issuer,
-            usage: cert.key_usage().unwrap(),
+            usage: cert.key_usage(),
             position: None,
         };
         let verdict = check_staple(&staple, &leaf, &view, &rules, &mut work);
@@ -560,7 +560,7 @@ fn distrusted_delegated_responder_is_refused() {
     run(&by_cert, &direct).unwrap();
 
     let mut by_key = p.store.clone();
-    by_key.distrust_spki_sha256(responder.spki_der().unwrap().fingerprint());
+    by_key.distrust_spki_sha256(responder.spki_der().fingerprint());
     assert_eq!(
         why(run(&by_key, &delegated)),
         why_err(stapled(
@@ -594,7 +594,7 @@ fn a_staple_spends_the_allowance_of_the_search() {
     let p = pki();
     let policy = SignaturePolicy::modern();
     let root = CertSigner::Rsa(&p.root_key);
-    let name = p.root.subject().unwrap();
+    let name = p.root.subject();
     let responder = Certificate::issue_with_extensions(
         &root,
         &name,

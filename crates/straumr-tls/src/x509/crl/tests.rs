@@ -151,7 +151,7 @@ fn pss_signed_crl_verifies_under_its_parameters() {
         let signer = CertSigner::RsaPss(&key, hash);
         let crl = build().sign_with_rng(&signer, &mut signing_rng()).unwrap();
         let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(hash));
-        assert_eq!(crl.signature_algorithm().unwrap(), want);
+        assert_eq!(crl.signature_algorithm(), want);
         assert_eq!(crl.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
         // The PSS-restricted issuer key the signer certifies, and the
         // plain `rsaEncryption` form of the same key.
@@ -1275,7 +1275,7 @@ fn accepts_known_noncritical_crl_extensions() {
     let crl = CertificateRevocationList::from_der(der).expect("known exts accepted");
     // And the parsed CRL still behaves normally.
     assert!(crl.entries().is_empty());
-    assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x2a)));
+    assert_eq!(crl.crl_number(), Some(&CrlNumber::from(0x2a)));
 }
 
 #[test]
@@ -1298,7 +1298,7 @@ fn wide_numbers_and_external_serials() {
     let mut builder = make(next.clone()).unwrap();
     builder.revoke(serial.clone(), Time::from_unix(1), None);
     let list = builder.sign_with_rng(&signer, &mut signing_rng()).unwrap();
-    assert_eq!(list.crl_number(), Ok(Some(&next)));
+    assert_eq!(list.crl_number(), Some(&next));
     assert!(list.contains_serial(&serial));
     assert_eq!(list.entries()[0].serial, serial);
     let wide = CrlNumber::from_magnitude(&[0xff; 20]).successor();
@@ -1346,7 +1346,7 @@ fn builder_emits_crl_number() {
         // Re-parse from DER and verify.
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
         parsed.verify_signature_with(&signer.public_key()).unwrap();
-        assert_eq!(parsed.crl_number().unwrap().unwrap().magnitude(), magnitude);
+        assert_eq!(parsed.crl_number().unwrap().magnitude(), magnitude);
         assert!(parsed.contains_serial(&SerialNumber::from_magnitude(&[0x07])));
         assert_eq!(parsed.entries().len(), 1);
     }
@@ -1370,7 +1370,7 @@ fn builder_emits_crl_number() {
         .unwrap();
     let crl = prepared.finish(&sig).unwrap();
     let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
-    assert_eq!(parsed.crl_number().unwrap(), Some(&CrlNumber::from(0x05)));
+    assert_eq!(parsed.crl_number(), Some(&CrlNumber::from(0x05)));
 
     // An explicitly supplied first number survives local signing.
     let crl = CrlBuilder::new(
@@ -1382,7 +1382,7 @@ fn builder_emits_crl_number() {
     .unwrap()
     .sign_with_rng(&signer, &mut signing_rng())
     .unwrap();
-    assert_eq!(crl.crl_number().unwrap(), Some(&CrlNumber::from(0x01)));
+    assert_eq!(crl.crl_number(), Some(&CrlNumber::from(0x01)));
 }
 
 #[test]

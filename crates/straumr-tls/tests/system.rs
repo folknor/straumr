@@ -31,7 +31,8 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let valid = Validity::new(
         Time::from_unix(dates.from()),
         Time::from_unix(dates.until()),
-    );
+    )
+    .unwrap();
     let (cert, key) = Certificate::loopback_server(&valid, &["localhost"]).unwrap();
     let key = SigningKey::Ecdsa(key);
     let der = cert.to_der().to_vec();

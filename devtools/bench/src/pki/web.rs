@@ -45,12 +45,11 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     let count = args.u64("count")?;
     args.finish()?;
 
-    let issuer = Certificate::parse_der(&intermediate).map_err(|e| format!("issuer: {e:?}"))?;
-    let issuer_key = issuer
-        .subject_public_key()
-        .map_err(|e| format!("issuer: {e:?}"))?;
-    let names = Certificate::parse_der(&leaf)
-        .and_then(|leaf| leaf.subject_alt_names())
+    let issuer =
+        Certificate::from_der(intermediate.clone()).map_err(|e| format!("issuer: {e:?}"))?;
+    let issuer_key = issuer.decoded_key().clone();
+    let names = Certificate::from_der(leaf.clone())
+        .map(|leaf| leaf.subject_alt_names())
         .map_err(|e| format!("leaf: {e:?}"))?
         .len();
     if names != names_few && names != names_many {

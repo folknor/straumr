@@ -256,7 +256,8 @@ impl Identity {
         let validity = Validity::new(
             Time::from_unix(now.saturating_sub(BACKDATE)),
             Time::from_unix(expires),
-        );
+        )
+        .map_err(io::Error::other)?;
         let (cert, key) = Certificate::loopback_server_with_rng(&validity, names, rng)
             .inspect_err(|error| {
                 if matches!(error, straumr_tls::x509::Error::Entropy(_)) {

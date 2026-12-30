@@ -55,7 +55,7 @@ fn delegated_responder_cert_extraction() {
     });
     let responder_cert = Certificate::issue_with_extensions(
         &issuer_signer,
-        &issuer.subject().unwrap(),
+        &issuer.subject(),
         &responder_dn,
         &responder_pub,
         &validity(),
@@ -74,13 +74,13 @@ fn delegated_responder_cert_extraction() {
             .unwrap();
     let bad = vec![0x30, 0];
     // A SEQUENCE is all that `from_der` asks for: the subject is what fails.
-    let unreadable = Certificate::from_der(bad.clone()).unwrap();
+    let unreadable = crate::x509::CertificateInspection::from_der(bad.clone()).unwrap();
     let expected = unreadable.subject_der().unwrap_err();
     prepared.certs = vec![bad];
     let signature = signer.sign(prepared.tbs()).unwrap();
     let resp = prepared.finish(&signature).unwrap();
     assert_eq!(
-        resp.delegated_responder_cert().err(),
+        resp.responder_certificate_error(),
         Some(OcspCheckError::Embedded(
             crate::x509::ocsp::EmbeddedIndex(0),
             expected
@@ -94,14 +94,16 @@ fn delegated_responder_cert_extraction() {
         .sign(&CertSigner::Ecdsa(&responder_key))
         .unwrap();
 
-    // Extract the embedded cert.
-    let extracted = resp.delegated_responder_cert().unwrap().unwrap();
+    // The first read retains the delegate, including its original wire bytes.
+    let before = crate::x509::cert::STRICT_READS.get();
+    let resp = OcspResponse::from_der(resp.to_der().to_vec()).unwrap();
+    assert_eq!(crate::x509::cert::STRICT_READS.get(), before + 1);
+    let extracted = resp.delegated_responder_cert().unwrap();
     assert_eq!(extracted.to_der(), responder_cert.to_der());
 
     // The OCSP signature verifies under the responder's public key, not
     // the issuer's.
-    resp.verify_signature_with(&extracted.subject_public_key().unwrap())
-        .unwrap();
+    resp.verify_signature_with(extracted.decoded_key()).unwrap();
     // It does NOT verify under the issuer's key - different signing key.
     assert!(
         resp.verify_signature_with(&issuer_signer.public_key())
@@ -112,7 +114,13 @@ fn delegated_responder_cert_extraction() {
     // and carries id-kp-OCSPSigning in its EKU.
     let issuer_pub = issuer_signer.public_key();
     extracted.verify_signature_with(&issuer_pub).unwrap();
-    let ekus = extracted.extended_key_usages().unwrap();
+    let cloned = resp.clone();
+    assert!(core::ptr::eq(
+        cloned.delegated_responder_cert().unwrap().to_der(),
+        extracted.to_der()
+    ));
+    assert_eq!(crate::x509::cert::STRICT_READS.get(), before + 1);
+    let ekus = extracted.extended_key_usages();
     assert!(ekus.contains(&KeyPurpose::OCSP_SIGNING));
 }
 
@@ -168,7 +176,7 @@ fn delegated_with_serial(
     ];
     let responder_cert = Certificate::fixture_with_extensions(
         &issuer_signer,
-        &issuer.subject().unwrap(),
+        &issuer.subject(),
         &responder_dn,
         &responder_pub,
         responder_validity,
@@ -199,17 +207,17 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
     let check = |response: &OcspResponse| {
         response.check_for_cert_with_issuer_info(
             &leaf,
-            issuer.subject_der().unwrap(),
-            issuer.spki_der().unwrap(),
+            issuer.subject_der(),
+            issuer.spki_der(),
             &OcspCheckOptions::new(&policy, &now),
         )
     };
     assert!(direct.check_for_cert(&leaf, &issuer, &now).is_ok());
     assert_eq!(check(&direct).unwrap().signer(), &OcspSigner::Issuer);
     for (name, usage, accepted) in [
-        (issuer.subject().unwrap(), Ku::NON_REPUDIATION, true),
-        (issuer.subject().unwrap(), Ku::DIGITAL_SIGNATURE, true),
-        (issuer.subject().unwrap(), Ku::KEY_ENCIPHERMENT, false),
+        (issuer.subject(), Ku::NON_REPUDIATION, true),
+        (issuer.subject(), Ku::DIGITAL_SIGNATURE, true),
+        (issuer.subject(), Ku::KEY_ENCIPHERMENT, false),
         (
             DistinguishedName::common_name("another CA")
                 .to_name()
@@ -277,7 +285,7 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
     ];
     let responder_cert = Certificate::issue_with_extensions(
         &issuer_signer,
-        &issuer.subject().unwrap(),
+        &issuer.subject(),
         &responder_dn,
         &responder_pub,
         &validity(),
@@ -335,7 +343,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
     ];
     let responder_cert = Certificate::issue_with_extensions(
         &issuer_signer,
-        &issuer.subject().unwrap(),
+        &issuer.subject(),
         &responder_dn,
         &responder_pub,
         &validity(),
@@ -374,7 +382,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
     ];
     let responder_cert = Certificate::issue_with_extensions(
         &issuer_signer,
-        &issuer.subject().unwrap(),
+        &issuer.subject(),
         &responder_dn,
         &responder_pub,
         &validity(),
@@ -404,7 +412,8 @@ fn check_for_cert_rejects_expired_delegated_responder() {
     let expired = Validity::new(
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
-    );
+    )
+    .unwrap();
     let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &expired);
     let now = Time::utc(2026, 6, 1, 0, 0, 0);
     assert!(matches!(

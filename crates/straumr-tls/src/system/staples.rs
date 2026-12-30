@@ -59,7 +59,7 @@ fn paired<'a>(cert: &'a [u8], issuer: &'a [u8], policy: &SignaturePolicy) -> Opt
         cert.serial()?,
         cert.issuer,
         issuer.subject,
-        issuer.spki,
+        crate::x509::SpkiRef::from_der(issuer.spki).ok()?,
         policy,
         || issuer.usage(),
     )

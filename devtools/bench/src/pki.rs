@@ -173,7 +173,7 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let entries = crl_entries(&crl, &crl_path)?;
     let listed = CertificateRevocationList::from_der(crl.clone())
         .and_then(|list| {
-            let serial = Certificate::from_der(leaf.clone())?.serial_number()?;
+            let serial = Certificate::from_der(leaf.clone())?.serial_number();
             Ok(list.contains_serial(&serial))
         })
         .map_err(|e| format!("{}: {e:?}", leaf_path.display()))?;

@@ -155,6 +155,7 @@ impl SmallCode {
 /// A cursor that reads DER values from a borrowed byte slice.
 #[derive(Clone)]
 pub struct Reader<'a> {
+    end: usize,
     data: &'a [u8],
 }
 
@@ -169,7 +170,16 @@ impl<'a> Reader<'a> {
     /// Creates a reader over `data`.
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
-        Reader { data }
+        Reader {
+            end: data.len(),
+            data,
+        }
+    }
+
+    /// Offset of the next octet in the original input. A nested SEQUENCE or SET OF
+    /// keeps its parent's coordinates, including the enclosing headers.
+    pub fn position(&self) -> usize {
+        self.end - self.data.len()
     }
 
     /// Opens the sole SEQUENCE and rejects trailing data outside it.
@@ -285,7 +295,10 @@ impl<'a> Reader<'a> {
             }
             previous = current;
         }
-        Ok(Self::new(bytes))
+        Ok(Self {
+            data: bytes,
+            end: self.position(),
+        })
     }
 
     /// Reads exactly the codes supported by encode_enumerated.
@@ -318,7 +331,11 @@ impl<'a> Reader<'a> {
     /// Reads a `SEQUENCE`, returning a sub-reader over its contents.
     #[inline]
     pub fn read_sequence(&mut self) -> Result<Reader<'a>, Error> {
-        Ok(Reader::new(self.read_tlv(tag::SEQUENCE)?))
+        let data = self.read_tlv(tag::SEQUENCE)?;
+        Ok(Reader {
+            data,
+            end: self.position(),
+        })
     }
 
     /// Reads an `INTEGER`, returning its raw (big-endian, possibly
@@ -943,4 +960,16 @@ mod tests {
         );
         assert_eq!(Reader::new(&ok).read_element().unwrap().encoded(), &ok[..]);
     }
+}
+
+#[test]
+fn nested_sequence_positions_include_headers() {
+    let bytes = [0x30, 7, 0x30, 3, 2, 1, 4, 5, 0];
+    let mut seq = Reader::only_sequence(&bytes).unwrap();
+    assert_eq!(seq.position(), 2);
+    let mut inner = seq.read_sequence().unwrap();
+    assert_eq!(inner.position(), 4);
+    assert_eq!(inner.read_integer_body().unwrap(), [4]);
+    assert_eq!(inner.position(), 7);
+    assert_eq!(seq.position(), 7);
 }

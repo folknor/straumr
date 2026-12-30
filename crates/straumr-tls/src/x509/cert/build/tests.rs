@@ -9,7 +9,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
     let key = crate::test_util::p384_key(b"serial");
     let signer = CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("issuer");
-    let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000));
+    let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000)).unwrap();
     let issue = |serial| {
         Certificate::self_signed_general(
             &signer,
@@ -23,7 +23,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
     for bytes in [&[0x80; 16][..], &[0xff; 19], &[0x7f; 20]] {
         let number = SerialNumber::from_magnitude(bytes);
         let cert = issue(number.clone()).unwrap();
-        assert_eq!(cert.serial_number(), Ok(number));
+        assert_eq!(cert.serial_number(), number);
         cert.verify_signature_with(&signer.public_key()).unwrap();
     }
     for (bytes, fault) in [
@@ -70,10 +70,10 @@ fn an_authority_has_a_subject() {
         )
         .unwrap();
         let der = [tbs, algorithm, encode_bit_string(&[1])].concat();
-        let cert = Certificate::from_der(encode_sequence(&der)).unwrap();
+        let cert = crate::x509::CertificateInspection::from_der(encode_sequence(&der)).unwrap();
         // It leaves out what extensions say.
         assert_eq!(cert.check_well_formed(), Ok(()));
-        Certificate::parse_der(cert.to_der()).map(|_| ())
+        Certificate::from_der((cert.to_der()).to_vec()).map(|_| ())
     };
     let issue = |subject: &DistinguishedName, extensions: &[Extension]| {
         Certificate::issue_with_extensions(&signer, &ca, subject, &public, &validity, 1, extensions)
@@ -216,7 +216,7 @@ fn a_san_names_somebody() {
         )
         .unwrap();
         let der = [tbs, algorithm, encode_bit_string(&[1])].concat();
-        Certificate::parse_der(&encode_sequence(&der)).map(|_| ())
+        Certificate::from_der(encode_sequence(&der)).map(|_| ())
     };
 
     let host = || Dns("host.example".into());
@@ -292,7 +292,11 @@ fn a_san_names_somebody() {
     for (entry, expected) in unread.into_iter().chain([unread_value]) {
         for is_critical in [false, true] {
             let san = raw(is_critical, core::slice::from_ref(&entry));
-            assert!(issue(core::slice::from_ref(&san)).is_ok(), "{entry:02x?}");
+            assert_eq!(
+                issue(core::slice::from_ref(&san)).map(drop),
+                expected,
+                "{entry:02x?}"
+            );
             assert_eq!(read(&san), expected, "{entry:02x?}");
             // It hides nothing that is wrong on either side of it.
             let bad = Dns(String::new()).to_der();
@@ -503,7 +507,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
             &signer, issuer, subject, &public, &validity, serial, exts,
         );
         assert_eq!(prepared.is_ok(), issued.is_ok());
-        issued.map(|cert| Certificate::parse_der(cert.to_der()).unwrap())
+        issued.map(|cert| Certificate::from_der((cert.to_der()).to_vec()).unwrap())
     };
     let (empty, cn) = (DistinguishedName::new(), DistinguishedName::common_name);
     let (ca, leaf) = (cn("ca"), cn("leaf"));
@@ -563,9 +567,9 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
     )
     .unwrap();
     let der = encode_sequence(&[tbs, algorithm, encode_bit_string(&[1])].concat());
-    let read = Certificate::parse_der(&der).unwrap();
-    assert_eq!(read.check_well_formed(), Ok(()));
-    assert_eq!(read.subject().unwrap(), blank);
+    let read = Certificate::from_der(der.clone()).unwrap();
+    assert_eq!(read.to_der(), der);
+    assert_eq!(read.subject(), blank);
 }
 
 /// What an extension holds is the caller's affair, and nothing else becomes it over an
@@ -654,12 +658,16 @@ fn an_unreadable_extension_hides_nothing() {
     ] {
         let sound = Order {
             issuer: DistinguishedName::common_name("ca"),
-            validity: Validity::new(at(2024), at(2034)),
+            validity: Validity::new(at(2024), at(2034)).unwrap(),
             public: signer.public_key(),
             serial: 1,
             extensions: alloc::vec![extension],
         };
-        let instant = Validity::new(at(2024), at(2024));
+        assert!(matches!(
+            Validity::new(at(2034), at(2024)),
+            Err(Error::Malformed(Fault::ValidityOrder))
+        ));
+        let instant = Validity::new(at(2024), at(2024)).unwrap();
         let cap = crate::x509::ParseLimit::Extensions.max();
         let most = filled(sound.extensions.clone(), cap);
         for order in [
@@ -679,21 +687,29 @@ fn an_unreadable_extension_hides_nothing() {
         ] {
             let issued = issue(&order);
             assert_eq!(issued.is_ok(), readable);
-            let cert = issued.unwrap_or_else(|error| {
-                let fixture = Certificate::fixture_with_extensions(
-                    &signer,
-                    &order.issuer,
-                    &subject,
-                    &order.public,
-                    &order.validity,
-                    order.serial,
-                    &order.extensions,
-                );
-                assert_eq!(Certificate::parse_der(fixture.to_der()).unwrap_err(), error);
-                fixture
-            });
+            let cert = issued
+                .map(|c| crate::x509::CertificateInspection::from_der(c.to_der().to_vec()).unwrap())
+                .unwrap_or_else(|error| {
+                    let fixture = Certificate::fixture_with_extensions(
+                        &signer,
+                        &order.issuer,
+                        &subject,
+                        &order.public,
+                        &order.validity,
+                        order.serial,
+                        &order.extensions,
+                    );
+                    assert_eq!(
+                        Certificate::from_der((fixture.to_der()).to_vec()).unwrap_err(),
+                        error
+                    );
+                    fixture
+                });
             assert_eq!(cert.check_well_formed(), Ok(()));
-            assert_eq!(Certificate::parse_der(cert.to_der()).is_ok(), readable);
+            assert_eq!(
+                Certificate::from_der((cert.to_der()).to_vec()).is_ok(),
+                readable
+            );
         }
 
         let twice = [&sound.extensions[..], &sound.extensions].concat();
@@ -701,13 +717,6 @@ fn an_unreadable_extension_hides_nothing() {
         // The repeated one is the last of them, beyond where the count is over.
         let both = [&too_many[..], &too_many[cap..]].concat();
         for (order, expected) in [
-            (
-                Order {
-                    validity: Validity::new(at(2034), at(2024)),
-                    ..sound.clone()
-                },
-                Error::Malformed(Fault::ValidityOrder),
-            ),
             (
                 Order {
                     extensions: too_many,
@@ -812,7 +821,7 @@ fn what_a_ca_issues_has_its_exact_name() {
     let public = holder.public_key();
     let from = Time::utc(2024, 1, 1, 0, 0, 0);
     let until = Time::utc(2034, 1, 1, 0, 0, 0);
-    let validity = Validity::new(from, until);
+    let validity = Validity::new(from, until).unwrap();
     let written = Name::from_der(&der).unwrap();
     let root = Certificate::self_signed_general(
         &ca,
@@ -832,11 +841,11 @@ fn what_a_ca_issues_has_its_exact_name() {
     )
     .unwrap();
     for cert in [&root, &extended] {
-        assert_eq!(cert.subject_der().unwrap().as_bytes(), der);
-        assert_eq!(cert.issuer_der().unwrap().as_bytes(), der);
+        assert_eq!(cert.subject_der().as_bytes(), der);
+        assert_eq!(cert.issuer_der().as_bytes(), der);
     }
 
-    let name = root.subject().unwrap();
+    let name = root.subject();
     let host = DistinguishedName::common_name("host.example");
     let sans = ["host.example"];
     let extensions = legacy_extensions(false, &sans);
@@ -887,7 +896,7 @@ fn what_a_ca_issues_has_its_exact_name() {
     let policy = CertificatePolicy::new(roots);
     let now = Time::utc(2027, 1, 1, 0, 0, 0);
     for (cert, serial) in issued.iter().zip(2..) {
-        assert_eq!(cert.issuer().unwrap(), name);
+        assert_eq!(cert.issuer(), name);
         let chain = [cert.to_der().to_vec()];
         policy.verify_server_path(&chain, &now).unwrap();
 
@@ -917,9 +926,9 @@ fn what_a_ca_issues_has_its_exact_name() {
     ];
     let cert = Certificate::issue_with_extensions(&ca, &host, &name, &public, &validity, 5, &exts)
         .unwrap();
-    assert_eq!(cert.subject().unwrap(), name);
+    assert_eq!(cert.subject(), name);
     assert_eq!(
-        cert.subject_alt_directory_names().unwrap(),
+        cert.subject_alt_directory_names(),
         core::slice::from_ref(&name)
     );
 
@@ -1067,9 +1076,9 @@ fn a_san_in_place_of_the_subject_is_critical() {
             )
             .unwrap(),
         ] {
-            let cert = Certificate::parse_der(cert.to_der()).unwrap();
-            assert_eq!(cert.subject_alt_names().unwrap(), ["host.example"]);
-            let extensions = cert.extensions().unwrap();
+            let cert = Certificate::from_der((cert.to_der()).to_vec()).unwrap();
+            assert_eq!(cert.subject_alt_names(), ["host.example"]);
+            let extensions = cert.extensions();
             let san = extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME);
             assert_eq!(san.unwrap().critical, critical);
         }

@@ -337,7 +337,7 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
             critical,
             value: [b"\n", good.as_bytes()].concat(),
         };
-        let valid = Validity::new(Time::from_unix(1), Time::from_unix(2));
+        let valid = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
         let name = DistinguishedName::common_name("nested");
         let signer = CertSigner::Ecdsa(&key);
         Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &[comment])

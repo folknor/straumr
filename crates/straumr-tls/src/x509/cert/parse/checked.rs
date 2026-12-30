@@ -5,7 +5,6 @@ use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::pki::profile::CaRole;
 use crate::x509::extension::ExtensionRef;
 use crate::x509::fault::ExtensionsRule;
-use crate::x509::read_subject;
 use crate::x509::{KeyUsageBit, Time, UnsupportedExtension, ValidityError};
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -15,10 +14,11 @@ std::thread_local! {
     pub(crate) static STRICT_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+/// Strictly decoded fields and subject key borrowing the original bytes.
 #[derive(Debug)]
-pub(crate) struct ParsedCert<'a> {
-    pub key: AnyPublicKey,
-    pub fields: CertFields<'a>,
+pub struct CertificateRef<'a> {
+    pub(crate) key: AnyPublicKey,
+    pub(crate) fields: CertFields<'a>,
     _checked: (),
 }
 
@@ -45,10 +45,9 @@ pub(crate) enum PeerRole<'a> {
     Unchecked(&'a SignaturePolicy),
     Leaf(&'a SignaturePolicy, ValidityCheck<'a>),
     Intermediate(&'a SignaturePolicy, ValidityCheck<'a>),
-    Responder(&'a Time),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionError {
     Fields(Error),
     Key(Error),
@@ -66,7 +65,7 @@ impl AdmissionError {
     /// An identity may carry an issuer whose algorithm we do not know.
     /// An actual violation is final. If decoding failed earlier, still
     /// enforce the rules on every field we can read.
-    pub(crate) fn check_identity(self, cert: &Certificate) -> Result<(), Error> {
+    pub(crate) fn check_identity(self, cert: &CertificateInspection) -> Result<(), Error> {
         match self {
             Self::Forbidden(_) | Self::Serial => Err(self.x509()),
             Self::Fields(_) | Self::Key(_) => {
@@ -110,7 +109,7 @@ fn check_usage(usage: KeyUsage, key: &AnyPublicKey) -> Result<(), AdmissionError
     }
 }
 
-impl<'a> ParsedCert<'a> {
+impl<'a> CertificateRef<'a> {
     pub(crate) fn anchor(der: &'a [u8]) -> Result<Self, AdmissionError> {
         Self::admit(der, CertificateUse::Anchor)
     }
@@ -121,6 +120,9 @@ impl<'a> ParsedCert<'a> {
 
     fn admit(der: &'a [u8], purpose: CertificateUse) -> Result<Self, AdmissionError> {
         let fields = Certificate::decode_fields(der).map_err(AdmissionError::Fields)?;
+        Self::with_key(fields, purpose)
+    }
+    fn with_key(fields: CertFields<'a>, purpose: CertificateUse) -> Result<Self, AdmissionError> {
         let key = fields.subject_key().map_err(AdmissionError::Key)?;
         check_usage(fields.usage, &key)?;
         purpose.check_serial(&fields.serial)?;
@@ -145,12 +147,6 @@ impl<'a> ParsedCert<'a> {
                 Some((Use::Chain, policy)),
                 Some(CaRole::Intermediate),
                 Some(time),
-            ),
-            // The signature on the response must pass policy under this key.
-            Responder(now) => (
-                None,
-                Some(CaRole::OcspResponder),
-                Some(ValidityCheck::At(now)),
             ),
         };
         if let Some((usage, policy)) = usage {
@@ -182,6 +178,7 @@ pub(crate) struct CertFields<'a> {
     names: Names<'a>,
     pub validity: Validity,
 
+    pub(super) decoded_names: (Name, Name),
     pub common_names: Vec<String>,
     pub subject_emails: Vec<String>,
     spki: SpkiRef<'a>,
@@ -191,6 +188,17 @@ pub(crate) struct CertFields<'a> {
     pub san: SubjectAltNames<'a>,
     pub critical: Vec<CriticalExtension<'a>>,
     pub ocsp_nocheck: bool,
+    pub ca_only: bool,
+    pub(super) ski: Option<crate::x509::KeyIdentifier>,
+    pub(super) scts: Option<crate::x509::SctList>,
+    pub(super) counters: Option<PolicyConstraints>,
+    pub(super) extensions: Extensions<'a>,
+    pub(super) locations: Locations,
+    pub(super) tbs: core::ops::Range<usize>,
+    pub(super) prefix: &'a [u8],
+    pub(super) bits: &'a [u8],
+    pub(super) version: Version,
+    pub(crate) broken_hash: Result<bool, Error>,
 }
 
 /// Constructed only after the two Name elements have been validated.
@@ -200,6 +208,12 @@ struct Names<'a> {
 }
 
 impl<'a> CertFields<'a> {
+    pub(crate) fn issuer(&self) -> &Name {
+        &self.decoded_names.0
+    }
+    pub(crate) fn subject(&self) -> &Name {
+        &self.decoded_names.1
+    }
     pub(crate) fn issuer_der(&self) -> NameRef<'a> {
         self.names.issuer
     }
@@ -221,7 +235,7 @@ impl core::fmt::Debug for CertFields<'_> {
 }
 
 /// What a certificate says whatever algorithms it uses. [`Frame::read`] is the one
-/// place for the rules about that, for [`Certificate::check_well_formed`], for
+/// place for the rules about that, for [`CertificateInspection::check_well_formed`], for
 /// strict decoding, and by its half [`Frame::read_tbs`] for what is to be signed.
 pub(super) struct Frame<'a> {
     version: Version,
@@ -229,10 +243,14 @@ pub(super) struct Frame<'a> {
     issuer: NameRef<'a>,
     validity: Validity,
     subject: NameRef<'a>,
+    decoded_names: (Name, Name),
     common_names: Vec<String>,
     subject_emails: Vec<String>,
     spki: SpkiRef<'a>,
     pub(super) extensions: Extensions<'a>,
+    locations: Locations,
+    prefix: &'a [u8],
+    bits: &'a [u8],
 }
 
 impl<'a> Frame<'a> {
@@ -269,22 +287,29 @@ impl<'a> Frame<'a> {
     fn read_tbs(tbs: &'a [u8], algorithm: &AlgorithmIdentifier<'_>) -> Result<Self, Error> {
         let tbs = Tbs::read(tbs)?;
         let serial = tbs.serial()?;
-        if tbs.algorithm != *algorithm {
+        if !Envelope::agrees(tbs.algorithm, *algorithm) {
             return Err(Error::Malformed(Fault::SignatureAlgorithms));
         }
+        let issuer = Name::from_field(NameField::Issuer, tbs.issuer.as_bytes())?;
         let validity = tbs.validity()?;
-        if tbs.issuer.is_empty() {
-            return Err(NameField::Issuer.breaks(NameRule::Empty));
-        }
-        if !validity.is_ordered() {
-            return Err(Error::Malformed(Fault::ValidityOrder));
-        }
-        let (common_names, subject_emails) =
-            read_subject(&mut Reader::new(tbs.subject.as_bytes()))?;
-        if tbs.spki.key_bits()?.is_empty() {
+        let subject = Name::from_field(NameField::Subject, tbs.subject.as_bytes())?;
+        let spki = SpkiRef::from_der(tbs.spki)?;
+        Self::finish(tbs, serial, validity, (issuer, subject), spki)
+    }
+    fn finish(
+        tbs: Tbs<'a>,
+        serial: SerialNumber,
+        validity: Validity,
+        decoded_names: (Name, Name),
+        spki: SpkiRef<'a>,
+    ) -> Result<Self, Error> {
+        let bits = spki.key_bits();
+        if bits.is_empty() {
             return Err(Error::Malformed(Fault::EmptyPublicKey));
         }
-        let extensions = tbs.extensions()?;
+        let (common_names, subject_emails) = decoded_names.1.identities();
+        let locations = tbs.locations();
+        let (prefix, extensions) = Tbs::split_at_extensions(tbs.version, tbs.fields, tbs.rest)?;
         if tbs.subject.is_empty() {
             let names = extensions.get(Kind::San.oid());
             if !names.is_some_and(|names| names.critical) {
@@ -297,9 +322,13 @@ impl<'a> Frame<'a> {
             issuer: tbs.issuer,
             validity,
             subject: tbs.subject,
+            decoded_names,
             common_names,
             subject_emails,
-            spki: tbs.spki,
+            spki,
+            prefix,
+            bits,
+            locations,
             extensions,
         })
     }
@@ -325,10 +354,7 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     // A relying party's role is not an issuance profile. Private critical
     // extensions and the deliberate poison of a precertificate remain possible.
     for extension in contents.critical {
-        if matches!(
-            Kind::of(extension.id),
-            Kind::SubjectKey | Kind::AuthorityKey
-        ) {
+        if matches!(extension.kind.criticality(), Criticality::Never) {
             return Err(ExtensionsField::Certificate.breaks(ExtensionsRule::Critical));
         }
     }
@@ -364,22 +390,26 @@ pub(crate) enum Processing {
 /// An extension that is marked critical. `CaRole::check_critical_extensions` judges it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CriticalExtension<'a> {
-    pub id: Oid<'a>,
+    pub kind: Kind<'a>,
     pub processing: Processing,
 }
 
 /// The contents of the extensions this crate knows.
 #[derive(Default)]
-struct Contents<'a> {
+pub(super) struct Contents<'a> {
     /// `None` without basicConstraints. What that means depends on the version.
-    status: Option<CaStatus>,
-    usage: KeyUsage,
-    eku: ExtendedKeyUsage,
-    names: Option<NameConstraints>,
-    policies: Policies,
-    san: SubjectAltNames<'a>,
-    critical: Vec<CriticalExtension<'a>>,
-    ocsp_nocheck: bool,
+    pub(super) status: Option<CaStatus>,
+    pub(super) usage: KeyUsage,
+    pub(super) eku: ExtendedKeyUsage,
+    pub(super) names: Option<NameConstraints>,
+    pub(super) policies: Policies,
+    pub(super) san: SubjectAltNames<'a>,
+    pub(super) critical: Vec<CriticalExtension<'a>>,
+    pub(super) ocsp_nocheck: bool,
+    pub(super) ca_only: bool,
+    pub(super) ski: Option<crate::x509::KeyIdentifier>,
+    pub(super) scts: Option<crate::x509::SctList>,
+    pub(super) counters: Option<PolicyConstraints>,
 }
 
 #[derive(Clone, Debug)]
@@ -405,13 +435,13 @@ pub(crate) struct Policies {
 
 #[derive(Default)]
 pub(crate) struct SubjectAltNames<'a> {
-    pub count: usize,
+    pub(super) count: Option<core::num::NonZeroUsize>,
     pub forms: GeneralNameForms,
-    pub dns: Vec<&'a str>,
+    pub dns: Vec<PresentedDns<&'a str>>,
     pub ips: Vec<IpAddr>,
     pub emails: Vec<&'a str>,
     pub uris: Vec<&'a str>,
-    pub directory: Vec<NameRef<'a>>,
+    pub directory: Vec<Name>,
 }
 
 impl core::fmt::Debug for SubjectAltNames<'_> {
@@ -421,17 +451,24 @@ impl core::fmt::Debug for SubjectAltNames<'_> {
 }
 
 impl<'a> SubjectAltNames<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.count.map_or(0, core::num::NonZeroUsize::get)
+    }
+    pub(crate) fn present(&self) -> bool {
+        self.count.is_some()
+    }
+
     fn decode(&mut self, der: &'a [u8]) -> Result<Processing, Error> {
         let mut all = Processing::Understood;
         walk_general_names(der, |entry| {
-            self.count += 1;
+            self.count = core::num::NonZeroUsize::new(self.len() + 1);
             self.forms.insert(entry.form);
             match entry.decode()? {
                 DecodedName::Dns(name) => self.dns.push(name),
                 DecodedName::Ip(ip) => self.ips.push(ip),
                 DecodedName::Email(name) => self.emails.push(name),
                 DecodedName::Uri(name) => self.uris.push(name),
-                DecodedName::Directory(name) => self.directory.push(EncodedName(name)),
+                DecodedName::Directory(name) => self.directory.push(name),
                 DecodedName::Unsupported => all = Processing::Unsupported,
             }
             Ok(())
@@ -445,8 +482,14 @@ impl<'a> SubjectAltNames<'a> {
     /// with an attribute it does not support.
     pub(in crate::x509) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
         let checked = walk_general_names(der, |entry| {
-            if let DecodedName::Directory(name) = entry.decode()? {
-                Name::from_checked_der(name).check_for_signing(NameField::AltName)?;
+            match entry.decode()? {
+                DecodedName::Directory(name) => {
+                    name.check_for_signing(NameField::AltName)?;
+                }
+                DecodedName::Dns(name) if !name.can_issue() => {
+                    return Err(Error::Malformed(Fault::HostName));
+                }
+                _ => {}
             }
             Ok(())
         });
@@ -459,7 +502,7 @@ impl<'a> SubjectAltNames<'a> {
 
 impl<'a> CertFields<'a> {
     /// The caller applies its active key policy after structural decoding.
-    pub(crate) fn subject_key(&self) -> Result<AnyPublicKey, Error> {
+    fn subject_key(&self) -> Result<AnyPublicKey, Error> {
         read_subject_key(self.spki_der())
     }
 
@@ -468,91 +511,130 @@ impl<'a> CertFields<'a> {
     pub(crate) fn verify_signature_with(&self, issuer: &AnyPublicKey) -> Result<(), Error> {
         self.signed.verify(issuer)
     }
+}
 
-    pub(crate) fn into_certificate(self) -> Certificate {
-        Certificate::owned(self.der.to_vec())
+#[derive(Clone, Copy)]
+enum Criticality {
+    Critical,
+    Ordinary,
+    Never,
+}
+
+/// One decision for decoding, writing and processing a certificate extension.
+/// A decoder can further refuse processing for an unknown qualifier or name.
+macro_rules! registry {
+    ($out:ident, $value:ident; $($kind:ident $id:ident $critical:ident $ca:literal [$($role:ident),*] $decode:block)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Kind<'a> { $($kind,)+ Unknown(Oid<'a>) }
+        impl<'a> Kind<'a> {
+            #[deny(unreachable_patterns)]
+            pub(crate) fn of(id: Oid<'a>) -> Self {
+                match id { $(oid::$id =>  Self::$kind,)+ id => Self::Unknown(id) }
+            }
+            pub(crate) const fn oid(self) -> Oid<'a> {
+                match self { $(Self::$kind => oid::$id,)+ Self::Unknown(id) => id }
+            }
+            fn criticality(self) -> Criticality {
+                match self { $(Self::$kind => Criticality::$critical,)+ Self::Unknown(_) => Criticality::Ordinary }
+            }
+            pub(crate) fn write_critical(self) -> bool { matches!(self.criticality(), Criticality::Critical) }
+            pub(crate) fn permits(self, role: CaRole) -> bool {
+                match self { $(Self::$kind => [$(CaRole::$role),*].contains(&role),)+ Self::Unknown(_) => false }
+            }
+            fn decode(self, $out: &mut Contents<'a>, $value: &'a [u8]) -> Result<Processing, Error> {
+                match self {
+                    $(Self::$kind => { $out.ca_only |= $ca; $decode },)+
+                    Self::Unknown(_) => Ok(Processing::Understood)
+                }
+            }
+        }
+        #[test]
+        fn certificate_identifiers_round_trip() {
+            $(assert_eq!(Kind::of(Kind::$kind.oid()), Kind::$kind);)+
+            let unknown = oid::CRL_NUMBER;
+            assert_eq!(Kind::of(unknown),Kind::Unknown(unknown));
+            assert_eq!(Kind::of(unknown).oid(),unknown);
+        }
     }
 }
 
+use Processing::Understood;
+registry! { out, value;
+    Basic BASIC_CONSTRAINTS Critical false [Anchor, Intermediate, Leaf, OcspResponder] {
+        out.status = Some(parse_ca_status(value)?);
+        Ok(Understood)
+    }
+    Usage KEY_USAGE Critical false [Anchor, Intermediate, Leaf, OcspResponder] {
+        out.usage = parse_key_usage(value)?;
+        Ok(Understood)
+    }
+    Extended EXT_KEY_USAGE Ordinary false [Anchor, Intermediate, Leaf, OcspResponder] {
+        out.eku = parse_extended_key_usages(value)?;
+        Ok(Understood)
+    }
+    San SUBJECT_ALT_NAME Ordinary false [Anchor, Intermediate, Leaf, OcspResponder] {
+        out.san.decode(value)
+    }
+    Names NAME_CONSTRAINTS Critical true [Anchor, Intermediate, Leaf] {
+        out.names = Some(parse_name_constraints(value)?);
+        Ok(Understood)
+    }
+    Policies CERTIFICATE_POLICIES Ordinary false [Intermediate, Leaf] {
+        let (oids, processing) = parse_certificate_policies(value)?;
+        out.policies.oids = oids;
+        Ok(processing)
+    }
+    Mappings POLICY_MAPPINGS Critical true [Intermediate, Leaf] {
+        out.policies.mappings = parse_policy_mappings(value)?;
+        Ok(Understood)
+    }
+    Constraints POLICY_CONSTRAINTS Critical false [Anchor, Intermediate, Leaf] {
+        let constraints = parse_policy_constraints(value)?;
+        let counters = constraints.counters();
+        out.policies.limits.explicit = counters.require_explicit;
+        out.policies.limits.mapping = counters.inhibit_mapping;
+        out.counters = Some(constraints);
+        Ok(Understood)
+    }
+    InhibitAny INHIBIT_ANY_POLICY Critical true [Anchor, Intermediate, Leaf] {
+        out.policies.limits.any = Some(parse_inhibit_any_policy(value)?);
+        Ok(Understood)
+    }
+    NoCheck ID_PKIX_OCSP_NOCHECK Ordinary false [OcspResponder] {
+        out.ocsp_nocheck = value == [5, 0];
+        Ok(if out.ocsp_nocheck {
+            Understood
+        } else {
+            Processing::Unsupported
+        })
+    }
+    SubjectKey SUBJECT_KEY_IDENTIFIER Never false [] {
+        out.ski = Some(parse_subject_key_identifier(value)?);
+        Ok(Understood)
+    }
+    AuthorityKey AUTHORITY_KEY_IDENTIFIER Never false [] { Ok(Understood) }
+    DistributionPoints CRL_DISTRIBUTION_POINTS Ordinary false [] { Ok(Understood) }
+    Sct SCT_LIST Ordinary false [] {
+        out.scts = Some(crate::x509::sct::sct_list_from_extension(value)?);
+        Ok(Understood)
+    }
+    Poison CT_POISON Critical false [] { Ok(Understood) }
+}
+
 impl<'a> Contents<'a> {
-    fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
-        let value = extension.value;
-        // Each arm says whether all of it can be acted on, so that nothing is passed over
-        // in a critical one without a word.
-        let processing = match Kind::of(extension.id) {
-            Kind::Basic => {
-                self.status = Some((BASIC_CONSTRAINTS.decode)(value)?);
-                Processing::Understood
-            }
-            Kind::Usage => {
-                self.usage = (KEY_USAGE.decode)(value)?;
-                Processing::Understood
-            }
-            Kind::Extended => {
-                self.eku = (EXT_KEY_USAGE.decode)(value)?;
-                Processing::Understood
-            }
-            // A constraint on a form that cannot be matched is met too: path validation
-            // refuses every certificate below that has a name of that form.
-            Kind::Names => {
-                self.names = Some((NAME_CONSTRAINTS.decode)(value)?);
-                Processing::Understood
-            }
-            Kind::Policies => {
-                let processing;
-                (self.policies.oids, processing) = (CERTIFICATE_POLICIES.decode)(value)?;
-                processing
-            }
-            Kind::Mappings => {
-                self.policies.mappings = (POLICY_MAPPINGS.decode)(value)?;
-                Processing::Understood
-            }
-            Kind::Constraints => {
-                let counters = (POLICY_CONSTRAINTS.decode)(value)?.counters();
-                self.policies.limits.explicit = counters.require_explicit;
-                self.policies.limits.mapping = counters.inhibit_mapping;
-                Processing::Understood
-            }
-            Kind::InhibitAny => {
-                self.policies.limits.any = Some((INHIBIT_ANY_POLICY.decode)(value)?);
-                Processing::Understood
-            }
-            Kind::San => self.san.decode(value)?,
-            // Only a DER NULL exempts a responder from CRL checks.
-            Kind::NoCheck if value == [5, 0] => {
-                self.ocsp_nocheck = true;
-                Processing::Understood
-            }
-            Kind::NoCheck
-            | Kind::SubjectKey
-            | Kind::AuthorityKey
-            | Kind::DistributionPoints
-            | Kind::Sct
-            | Kind::Poison
-            | Kind::Unknown(_) => Processing::Unsupported,
-        };
+    pub(super) fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
+        let kind = Kind::of(extension.id);
+        let processing = kind.decode(self, extension.value)?;
         if extension.critical {
-            self.critical.push(CriticalExtension {
-                id: extension.id,
-                processing,
-            });
+            self.critical.push(CriticalExtension { kind, processing });
         }
         Ok(())
     }
 }
 
 impl Certificate {
-    #[cfg(test)]
-    pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
-        let mut san = SubjectAltNames::default();
-        if let Some(names) = self.checked_extensions()?.get(Kind::San.oid()) {
-            san.decode(names.value)?;
-        }
-        Ok(san)
-    }
-
-    pub(crate) fn decode_checked(der: &[u8]) -> Result<ParsedCert<'_>, Error> {
-        ParsedCert::admit(der, CertificateUse::Inspection).map_err(AdmissionError::x509)
+    pub(crate) fn decode_checked(der: &[u8]) -> Result<CertificateRef<'_>, Error> {
+        CertificateRef::admit(der, CertificateUse::Inspection).map_err(AdmissionError::x509)
     }
 
     /// Everything but the subject's key, which can fail for other reasons.
@@ -560,6 +642,13 @@ impl Certificate {
         #[cfg(test)]
         STRICT_READS.set(STRICT_READS.get() + 1);
         let (frame, signed) = Frame::read(der)?;
+        Self::complete(der, frame, signed)
+    }
+    fn complete<'a>(
+        der: &'a [u8],
+        frame: Frame<'a>,
+        signed: Signed<'a>,
+    ) -> Result<CertFields<'a>, Error> {
         let (contents, status) = frame.contents(|_, error| Err(error))?;
         Ok(CertFields {
             der,
@@ -570,6 +659,7 @@ impl Certificate {
                 subject: frame.subject,
             },
             validity: frame.validity,
+            decoded_names: frame.decoded_names,
             common_names: frame.common_names,
             subject_emails: frame.subject_emails,
             spki: frame.spki,
@@ -583,6 +673,50 @@ impl Certificate {
             san: contents.san,
             critical: contents.critical,
             ocsp_nocheck: contents.ocsp_nocheck,
+            ca_only: contents.ca_only,
+            ski: contents.ski,
+            scts: contents.scts,
+            counters: contents.counters,
+            tbs: signed.envelope().tbs_range(der.len()),
+            locations: frame.locations,
+            extensions: frame.extensions,
+            prefix: frame.prefix,
+            bits: frame.bits,
+            version: frame.version,
+            broken_hash: crate::x509::sigalg::uses_broken_hash(&signed.raw_algorithm()),
         })
+    }
+}
+
+impl CertificateInspection {
+    /// An unrelated embedded certificate is never a verification key. Inspect
+    /// the name and key bits before spending work on extensions and key import.
+    pub(in crate::x509) fn candidate<'a>(
+        der: &'a [u8],
+        named: impl FnOnce(NameRef<'a>, &'a [u8]) -> bool,
+    ) -> Result<Option<Result<CertificateRef<'a>, AdmissionError>>, Error> {
+        let envelope = Envelope::from_der(der)?;
+        let tbs = Tbs::read(envelope.tbs)?;
+        let issuer = Name::from_field(NameField::Issuer, tbs.issuer.as_bytes())?;
+        let validity = tbs.validity()?;
+        let subject = Name::from_field(NameField::Subject, tbs.subject.as_bytes())?;
+        let spki = SpkiRef::from_der(tbs.spki)?;
+        if !named(tbs.subject, spki.key_bits()) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        STRICT_READS.set(STRICT_READS.get() + 1);
+        let fields = || {
+            let signed = envelope.signed()?;
+            let serial = tbs.serial()?;
+            if !Envelope::agrees(tbs.algorithm, envelope.algorithm) {
+                return Err(Error::Malformed(Fault::SignatureAlgorithms));
+            }
+            let frame = Frame::finish(tbs, serial, validity, (issuer, subject), spki)?;
+            Certificate::complete(der, frame, signed)
+        };
+        Ok(Some(fields().map_err(AdmissionError::Fields).and_then(
+            |f| CertificateRef::with_key(f, CertificateUse::Inspection),
+        )))
     }
 }

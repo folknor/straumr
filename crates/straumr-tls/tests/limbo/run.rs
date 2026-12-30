@@ -163,11 +163,9 @@ impl Request<'_> {
 
 /// Whether the certificate has each of these addresses.
 fn certified(leaf: &[u8], mails: &[String]) -> Result<(), String> {
-    let leaf = Certificate::parse_der(leaf)
+    let leaf = Certificate::from_der((leaf).to_vec())
         .map_err(|error| format!("the certificate it accepted is then refused: {error:?}"))?;
-    let found = leaf
-        .subject_alt_emails()
-        .map_err(|error| format!("its mail addresses cannot be read: {error:?}"))?;
+    let found = leaf.subject_alt_emails();
     let missing: Vec<_> = mails.iter().filter(|mail| !found.contains(mail)).collect();
     if missing.is_empty() {
         Ok(())

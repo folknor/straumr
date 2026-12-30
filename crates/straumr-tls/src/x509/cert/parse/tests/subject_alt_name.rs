@@ -78,13 +78,13 @@ fn san_dns_parser_rejects_inet_aton_forms_and_empty_labels() {
         let der = san_with_dns(bad);
         assert!(parse_general_names(&der).is_err(), "should reject {bad:?}");
     }
-    assert!(!super::looks_like_ip_literal("1password.com"));
-    assert!(!super::looks_like_ip_literal("123.example"));
-    assert!(!super::looks_like_ip_literal("example.com."));
-    assert!(!super::looks_like_ip_literal("0xg"));
-    assert!(!super::has_empty_dns_label("example.com."));
-    assert!(super::has_empty_dns_label("example.com.."));
-    assert!(super::has_empty_dns_label(""));
+    assert!(!crate::ident::looks_like_ip_literal("1password.com"));
+    assert!(!crate::ident::looks_like_ip_literal("123.example"));
+    assert!(!crate::ident::looks_like_ip_literal("example.com."));
+    assert!(!crate::ident::looks_like_ip_literal("0xg"));
+    assert!(!crate::ident::has_empty_dns_label("example.com."));
+    assert!(crate::ident::has_empty_dns_label("example.com.."));
+    assert!(crate::ident::has_empty_dns_label(""));
 }
 
 #[test]
@@ -212,9 +212,12 @@ fn subject_alt_name_accessors_by_form() {
         .unwrap()
         .fields
         .san;
-    assert_eq!(san.count, 5);
+    assert_eq!(san.len(), 5);
     assert_eq!(san.forms, cert.subject_alt_name_forms().unwrap());
-    assert_eq!(san.dns, cert.subject_alt_names().unwrap());
+    assert_eq!(
+        san.dns.iter().map(|n| n.encoded()).collect::<Vec<_>>(),
+        cert.subject_alt_names().unwrap()
+    );
     assert_eq!(san.ips, cert.subject_alt_ips().unwrap());
     assert_eq!(san.emails, cert.subject_alt_emails().unwrap());
     assert_eq!(san.uris, cert.subject_alt_uris().unwrap());
@@ -222,7 +225,7 @@ fn subject_alt_name_accessors_by_form() {
     assert!(
         san.directory
             .iter()
-            .copied()
+            .map(Name::encoded)
             .eq(directory.iter().map(Name::encoded))
     );
     // No SAN at all: empty everything, zero mask.

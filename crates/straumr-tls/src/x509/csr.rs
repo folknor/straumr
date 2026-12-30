@@ -8,12 +8,11 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ops::Range;
 
 use super::cert::{check_extensions, names_from_strings, parse_general_names};
 use super::extension::{self, Extension, Extensions, GeneralName};
 use super::fault::{ExtensionsField, NameField};
-use super::signed::{Envelope, KeptSignature, Signed, place};
+use super::signed::{Envelope, KeptSignature, Signed};
 use super::{CertSigner, Error, Fault, Name, ToName, oid};
 #[cfg(test)]
 use straumr_crypto::der::encode_bit_string;
@@ -28,16 +27,22 @@ const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 
 /// A signed, DER-encoded PKCS#10 certification request. Its structure is read once, all of
 /// it, when the value is made: one with a fault in that never exists.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CertificationRequest {
     signed: KeptSignature,
     subject: Name,
-    /// Where in `der` the `SubjectPublicKeyInfo` element lies.
-    spki: Range<usize>,
+    key: Option<AnyPublicKey>,
+    names: Option<Vec<GeneralName>>,
     /// What is asked for in the `extensionRequest`.
     extensions: Vec<Extension>,
 }
 
+impl PartialEq for CertificationRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_der() == other.to_der()
+    }
+}
+impl Eq for CertificationRequest {}
 impl core::fmt::Debug for CertificationRequest {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CertificationRequest")
@@ -205,7 +210,7 @@ fn sign(
 #[derive(Debug)]
 pub struct VerifiedRequest<'a> {
     request: &'a CertificationRequest,
-    key: AnyPublicKey,
+    key: &'a AnyPublicKey,
 }
 
 /// The exact proposed grant. The requester's other extensions are ignored.
@@ -249,8 +254,12 @@ impl<'a> VerifiedRequest<'a> {
     pub fn review(&self, role: super::DeclaredRole) -> Result<RequestReview<'_>, Error> {
         Ok(RequestReview {
             subject: self.request.subject(),
-            key: &self.key,
-            names: self.request.requested_alt_names()?,
+            key: self.key,
+            names: self
+                .request
+                .requested_alt_names()
+                .ok_or(Error::UnsupportedName)?
+                .to_vec(),
             role,
         })
     }
@@ -262,7 +271,7 @@ impl<'a> VerifiedRequest<'a> {
 
     /// The key that verified the request.
     pub fn public_key(&self) -> &AnyPublicKey {
-        &self.key
+        self.key
     }
 }
 
@@ -386,10 +395,25 @@ impl CertificationRequest {
             extensions,
         } = Frame::read(&der)?;
         budget.admit(0, extensions.iter().count())?;
+        let key = match AnyPublicKey::from_spki_der(spki.as_bytes()).map_err(Error::from) {
+            Ok(key) => Some(key),
+            Err(Error::UnsupportedAlgorithm) => None,
+            Err(error) => return Err(error),
+        };
+        let names = match extensions
+            .get(oid::SUBJECT_ALT_NAME)
+            .map(|ext| parse_general_names(ext.value))
+            .transpose()
+        {
+            Ok(names) => Some(names.unwrap_or_default()),
+            Err(Error::UnsupportedName) => None,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
-            signed: KeptSignature::of(&der, signed),
+            signed: KeptSignature::of(&der, signed)?,
             subject,
-            spki: place(&der, spki.as_bytes()),
+            key,
+            names,
             extensions: extensions.iter().map(Extension::from).collect(),
         })
     }
@@ -426,31 +450,15 @@ impl CertificationRequest {
         &self.subject
     }
 
-    /// The requested public key. It fails for one of a kind or a size that this crate does
-    /// not read.
-    pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
-        Ok(AnyPublicKey::from_spki_der(
-            &self.signed.der()[self.spki.clone()],
-        )?)
+    /// An unknown key algorithm can be inspected but cannot prove possession.
+    pub fn public_key(&self) -> Option<&AnyPublicKey> {
+        self.key.as_ref()
     }
 
-    /// Every name requested as a `subjectAltName`, of whatever form and in order,
-    /// or an empty list without that extension. Issuance copies all of them, so
-    /// whoever authorizes the request goes through the whole list.
-    ///
-    /// It is [`Error::UnsupportedName`] if there is an entry that [`GeneralName`]
-    /// cannot express, such as an `otherName`, whether or not the extension is
-    /// critical. [`extension_requests`](Self::extension_requests) gives the
-    /// encoded value then.
-    pub fn requested_alt_names(&self) -> Result<Vec<GeneralName>, Error> {
-        let names = self.extensions.iter();
-        let names =
-            names.filter(|extension| extension.oid == crate::x509::extension::Kind::San.oid());
-        // There is one at most.
-        names
-            .map(|names| parse_general_names(&names.value))
-            .next()
-            .unwrap_or(Ok(Vec::new()))
+    /// All requested names in order. An unsupported form makes the whole list
+    /// unavailable for authorization. The encoded request remains inspectable.
+    pub fn requested_alt_names(&self) -> Option<&[GeneralName]> {
+        self.names.as_deref()
     }
 
     /// Returns every v3 extension this CSR requests via its
@@ -469,7 +477,7 @@ impl CertificationRequest {
     /// The request's `signatureAlgorithm` - OID plus the parameters that
     /// select the verifier (the `RSASSA-PSS-params` of an `id-RSASSA-PSS`
     /// signature, RFC 4055 §3.1).
-    pub fn signature_algorithm(&self) -> Result<super::SignatureAlgorithmIdentifier<'_>, Error> {
+    pub fn signature_algorithm(&self) -> super::SignatureAlgorithmIdentifier<'_> {
         self.signed.algorithm()
     }
 
@@ -479,8 +487,8 @@ impl CertificationRequest {
     /// imposes no further strength policy on the signature algorithm. A caller
     /// must separately decide which keys and algorithms to trust.
     pub fn verify_self_signed(&self) -> Result<VerifiedRequest<'_>, Error> {
-        let key = self.public_key()?;
-        self.signed.evidence().verify(&key)?;
+        let key = self.public_key().ok_or(Error::UnsupportedAlgorithm)?;
+        self.signed.evidence().verify(key)?;
         Ok(VerifiedRequest { request: self, key })
     }
 }
@@ -831,7 +839,7 @@ mod tests {
             let csr =
                 CertificationRequest::create_with_extensions(&signer, &subject, exts).unwrap();
             assert_eq!(csr.requested_alt_names().unwrap(), names);
-            let extensions = issue(&signer, &csr).unwrap().extensions().unwrap();
+            let extensions = issue(&signer, &csr).unwrap().extensions();
             let issued = extensions.iter().find(|e| e.oid == san.oid).unwrap();
             assert_eq!(issued.value, san.value);
             assert_eq!(issued.critical, critical);
@@ -896,8 +904,17 @@ mod tests {
                 &mut crate::test_util::drbg(b"csr", b"sign"),
             )
             .unwrap();
-            let csr = CertificationRequest::from_der(der).unwrap();
-            assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
+            let csr = CertificationRequest::from_der(der);
+            if let Some(expected) = read.filter(|e| *e != Error::UnsupportedName) {
+                assert_eq!(csr.unwrap_err(), expected, "{ext:02x?}");
+                continue;
+            }
+            let csr = csr.unwrap();
+            assert_eq!(
+                csr.requested_alt_names().is_none(),
+                read.is_some(),
+                "{ext:02x?}"
+            );
             assert_eq!(
                 issue(&signer, &csr).err(),
                 Some(read.unwrap_or(Error::Malformed(Fault::Name(
@@ -1121,7 +1138,7 @@ mod tests {
         let csr = CertificationRequest::from_der(encode_sequence(&der.concat())).unwrap();
         assert_eq!(*csr.subject(), name);
         assert_eq!(csr.signature_algorithm_oid(), unknown);
-        assert_eq!(csr.public_key().err(), Some(Error::UnsupportedAlgorithm));
+        assert!(csr.public_key().is_none());
         assert_eq!(
             csr.verify_self_signed().unwrap_err(),
             Error::UnsupportedAlgorithm
@@ -1166,12 +1183,12 @@ mod tests {
                 straumr_crypto::algorithm_oid::ID_RSASSA_PSS
             );
             assert_eq!(
-                csr.signature_algorithm().unwrap().pss_params(),
+                csr.signature_algorithm().pss_params(),
                 Some(&PssParams::for_hash(hash))
             );
             assert!(matches!(
                 csr.public_key().unwrap(),
-                AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(hash)
+                AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(hash)
             ));
             csr.verify_self_signed().unwrap();
             let mut der = csr.to_der().to_vec();
@@ -1199,7 +1216,7 @@ mod tests {
             .unwrap();
             cert.verify_signature_with(&ca_signer.public_key()).unwrap();
             assert!(matches!(
-                cert.subject_public_key().unwrap(),
+                cert.decoded_key().clone(),
                 AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(hash)
             ));
         }
@@ -1262,7 +1279,7 @@ mod tests {
             7,
         )
         .unwrap();
-        assert_eq!(cert.subject_der().unwrap().as_bytes(), subject);
+        assert_eq!(cert.subject_der().as_bytes(), subject);
         // Whoever authorizes the request sees all three.
         let requested = request.subject();
         let listed: Vec<_> = requested.attributes().map(|a| a.value()).collect();
@@ -1318,13 +1335,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            cert.subject().unwrap(),
+            cert.subject(),
             DistinguishedName::common_name("leaf.example")
                 .to_name()
                 .unwrap()
         );
-        assert_eq!(cert.issuer().unwrap(), ca_name.to_name().unwrap());
-        assert_eq!(cert.subject_alt_names().unwrap(), ["leaf.example"]);
+        assert_eq!(cert.issuer(), ca_name.to_name().unwrap());
+        assert_eq!(cert.subject_alt_names(), ["leaf.example"]);
         // The cert verifies under the CA's public key.
         cert.verify_signature_with(&ca_signer.public_key()).unwrap();
     }

@@ -7,11 +7,11 @@ struct CertId {
 }
 
 impl CertId {
-    fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
-        Ok(Self {
-            target: Target::from_certificates(leaf, issuer)?.into_owned(),
+    fn new(leaf: &Certificate, issuer: &Certificate) -> Self {
+        Self {
+            target: Target::from_certificates(leaf, issuer).into_owned(),
             hash: OcspHash::Sha1,
-        })
+        }
     }
 
     fn to_der(&self) -> Vec<u8> {
@@ -127,12 +127,12 @@ impl OcspResponseBuilder {
         )
         .map_err(|_| Error::Malformed(Fault::OcspWindow))?;
         Ok(OcspResponseBuilder {
-            id: CertId::new(leaf, issuer)?,
+            id: CertId::new(leaf, issuer),
             status,
             this_update,
             next_update,
             produced_at: None,
-            issuer_subject_tlv: issuer.subject_der()?.owned(),
+            issuer_subject_tlv: issuer.subject_der().owned(),
             naming: ResponderNaming::Key,
             responder: None,
             #[cfg(test)]
@@ -273,10 +273,15 @@ impl OcspResponseBuilder {
         let responder = self
             .responder
             .as_ref()
-            .map(|der| Certificate::from_der(der.clone()))
+            .map(|der| crate::x509::CertificateInspection::from_der(der.clone()))
             .transpose()?;
         let (name, key_bits) = match &responder {
-            Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
+            Some(cert) => {
+                cert.validity()?;
+                cert.issuer()?;
+                cert.subject()?;
+                (cert.subject_der()?, cert.subject_public_key_bits()?)
+            }
             None => (self.issuer_subject_tlv.borrow(), &self.id.target.key.0[..]),
         };
         let responder_id = match self.naming {
@@ -456,11 +461,11 @@ impl OcspRequestBuilder {
     /// Starts a builder for a `(leaf, issuer)` pair. Defaults to SHA-1 for
     /// the CertID hash (the RFC 6960 §4.3 baseline; most responders accept
     /// SHA-256 too but SHA-1 maximises interop).
-    pub fn new(leaf: &Certificate, issuer: &Certificate) -> Result<Self, Error> {
-        Ok(OcspRequestBuilder {
-            id: CertId::new(leaf, issuer)?,
+    pub fn new(leaf: &Certificate, issuer: &Certificate) -> Self {
+        OcspRequestBuilder {
+            id: CertId::new(leaf, issuer),
             nonce: None,
-        })
+        }
     }
 
     /// Switches the CertID hash algorithm. Accepted: `id-sha1`, `id-sha256`,

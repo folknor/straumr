@@ -24,7 +24,7 @@ pub(crate) struct Parts<'a> {
     /// This and the next two as encoded.
     pub(crate) issuer: super::NameRef<'a>,
     pub(crate) subject: super::NameRef<'a>,
-    pub(crate) spki: super::SpkiRef<'a>,
+    pub(crate) spki: &'a [u8],
     /// What comes after the key.
     rest: Reader<'a>,
 }
@@ -82,14 +82,16 @@ impl<'a> Parts<'a> {
 
     /// The key, if it may sign certificates by `policy`.
     pub(crate) fn key(&self, policy: &SignaturePolicy) -> Option<AnyPublicKey> {
-        policy.key_from_spki(Use::Chain, self.spki.as_bytes()).ok()
+        policy.key_from_spki(Use::Chain, self.spki).ok()
     }
 
     pub(crate) fn algorithm(&self) -> Option<SignatureAlgorithmIdentifier<'a>> {
         let [inner, outer] = self.algorithms;
-        if inner != outer {
+        use straumr_crypto::der::AlgorithmIdentifier;
+        let outer = AlgorithmIdentifier::from_der(outer).ok()?;
+        if !super::signed::Envelope::agrees(AlgorithmIdentifier::from_der(inner).ok()?, outer) {
             return None;
         }
-        SignatureAlgorithmIdentifier::from_der(outer).ok()
+        SignatureAlgorithmIdentifier::read(&outer).ok()
     }
 }

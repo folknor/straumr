@@ -27,7 +27,7 @@ fn tbs_certificate_is_parsed_to_the_end() {
             )) | Error::Der(straumr_crypto::der::Error::TrailingData))
         )
     }
-    let assert_malformed = |cert: &Certificate, what: &str| {
+    let assert_malformed = |cert: &CertificateInspection, what: &str| {
         assert!(
             structural(&Certificate::decode_checked(cert.to_der())),
             "{what}"
@@ -170,7 +170,7 @@ fn serial_with_21_octet_magnitude_is_rejected() {
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
     let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-    let cert = Certificate::owned(der);
+    let cert = CertificateInspection::owned(der);
     assert!(matches!(
         cert.serial_number(),
         Err(Error::Malformed(Fault::SerialTooLong))
@@ -208,7 +208,7 @@ fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
     let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-    let cert = Certificate::owned(der);
+    let cert = CertificateInspection::owned(der);
     let serial = cert.serial_number().unwrap();
     assert_eq!(serial.magnitude(), serial_body);
 }
@@ -247,7 +247,7 @@ fn negative_serial_is_rejected() {
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
     let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
-    let cert = Certificate::owned(der);
+    let cert = CertificateInspection::owned(der);
     assert!(cert.serial_number().is_err());
 }
 
@@ -259,10 +259,10 @@ fn inspection_order_does_not_hide_readable_fields() {
         straumr_crypto::der::Parameters::Null,
     );
     let der = encode_sequence(&[encode_sequence(&[]), algorithm, encode_bit_string(&[1])].concat());
-    let broken = Certificate::from_der(der.clone()).unwrap();
+    let broken = CertificateInspection::from_der(der.clone()).unwrap();
     assert!(broken.subject().is_err());
     assert!(broken.check_well_formed().is_err());
-    let fresh = Certificate::from_der(der).unwrap();
+    let fresh = CertificateInspection::from_der(der).unwrap();
     assert_eq!(broken, fresh);
     assert_eq!(
         broken.signature_algorithm_oid(),
@@ -277,7 +277,7 @@ fn inspection_order_does_not_hide_readable_fields() {
     let ext = extension::basic_constraints(crate::x509::DeclaredRole::EndEntity);
     for entries in [vec![ext.clone()], vec![ext.clone(), ext]] {
         let cert = forge_cert_with_version_and_exts(2, &entries);
-        let other = Certificate::from_der(cert.to_der().to_vec()).unwrap();
+        let other = CertificateInspection::from_der(cert.to_der().to_vec()).unwrap();
         assert!(cert.document.inspection.get().is_none());
         let early = cert.clone();
         assert!(core::ptr::eq(cert.to_der(), early.to_der()));
@@ -426,7 +426,7 @@ fn first_refusals(
         encode_sequence(&[tbs, algorithm, signature].concat())
     };
 
-    type Look = fn(&Certificate) -> Result<(), Error>;
+    type Look = fn(&CertificateInspection) -> Result<(), Error>;
     const LOOKS: [Look; 7] = [
         |cert| cert.serial_number().map(drop),
         |cert| cert.issuer().map(drop),
@@ -437,7 +437,7 @@ fn first_refusals(
         |cert| cert.signature_algorithm_oid().map(drop),
     ];
     // What each fault hides, by the place in `LOOKS`.
-    let hidden: [&[usize]; 7] = [&[0], &[], &[1, 2, 3, 4], &[2, 3, 4], &[3, 4], &[5], &[]];
+    let hidden: [&[usize]; 7] = [&[0], &[], &[1], &[2], &[3], &[5], &[]];
 
     let judge = |present: &[usize]| {
         let der = build(&|fault| present.contains(&fault));
@@ -445,7 +445,7 @@ fn first_refusals(
         let refusal = first.map(|fault| faults[fault]);
         // Structure alone has nothing to say of the last two.
         let framing = refusal.filter(|_| first < Some(PARAMETERS));
-        let cert = || Certificate::from_der(der.clone()).unwrap();
+        let cert = || CertificateInspection::from_der(der.clone()).unwrap();
         let (forwards, backwards, untouched) = (cert(), cert(), cert());
         let there = LOOKS.map(|look| look(&forwards));
         let mut back = LOOKS;
@@ -460,7 +460,7 @@ fn first_refusals(
         }
         for cert in [&forwards, &backwards, &untouched] {
             assert_eq!(cert.check_well_formed().err(), framing, "{present:?}");
-            let strict = Certificate::parse_der(cert.to_der()).err();
+            let strict = Certificate::from_der((cert.to_der()).to_vec()).err();
             assert_eq!(strict, refusal, "{present:?}");
             let mut roots = RootCertStore::new();
             let trusted = roots.add_der(cert.to_der()).err();
@@ -483,7 +483,8 @@ fn first_refusals(
     let modern = crate::signature_registry::SignaturePolicy::modern();
     let nothing = crate::signature_registry::SignaturePolicy::empty();
     let verify = |present: &[usize], by: &AnyPublicKey, policy| {
-        let cert = Certificate::from_der(build(&|fault| present.contains(&fault))).unwrap();
+        let cert =
+            CertificateInspection::from_der(build(&|fault| present.contains(&fault))).unwrap();
         let inspected = cert.serial_number();
         assert_eq!(inspected.is_err(), present.contains(&SERIAL));
         cert.verify_signature_with_policy(by, policy)
@@ -533,8 +534,8 @@ fn an_empty_issuer_comes_between_the_dates_and_their_order() {
         ];
         let signature = encode_bit_string(&[1]);
         let der = [encode_sequence(&tbs.concat()), algorithm.clone(), signature].concat();
-        let cert = Certificate::from_der(encode_sequence(&der)).unwrap();
-        let strict = Certificate::parse_der(cert.to_der()).err();
+        let cert = CertificateInspection::from_der(encode_sequence(&der)).unwrap();
+        let strict = Certificate::from_der((cert.to_der()).to_vec()).err();
         assert_eq!(cert.check_well_formed().err(), strict);
         strict
     };

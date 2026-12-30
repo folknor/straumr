@@ -581,38 +581,13 @@ line encoded, with `expect` in `keys/pss.rs`, three times in `keys/pbes2/wire.rs
 - `Codec::fixed()` has an `unreachable!` and `check_fixed` returns `Malformed` for codecs with variable parameters.
   Split the enum into fixed and variable codecs and neither exists.
 
-## STR-048 - Host names from certificates, and name constraints
+## STR-048 - Host patterns and constraint inputs for issuance
 
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`dns_san_name` checks an entry and returns `&str`. It is carried as `Vec<&str>`, `Vec<String>` and
-`GeneralName::Dns(String)`. The doc of `strip_trailing_dot` says "every DNS comparison in this module normalizes it
-away first", and tells of the constraint that was escaped when one did not. That is now kept by hand in
-`pki/identity.rs`, in `pki/name_constraints.rs` (four times), in `x509/name_constraints.rs` (three times) and in the
-predicates themselves.
-
-`PresentedDnsName<'a>` should be what `dns_san_name` returns: no trailing dot, not address-like, no empty label,
-wildcard known (`Exact | Wildcard { suffix }`), and comparisons that ignore case as its only comparisons. The encoded
-form stays available for whoever needs the bytes. `ComparableHost` is nearly that for URIs, but its field is
-`pub(crate)`, so the check in `parse` can be stepped around. Mailboxes travel as `(&str, &str)` and need the same.
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `Issue::dns_names: &[&str]` and the same argument of six constructors also take IP addresses and wildcards.
-  `CertificationRequest::create` too. They are host patterns.
-- `GeneralName::{Dns, Email, Uri}(String)` are plain strings. `subject_alt_name` checks the encoded result, so a bad
-  value lives until then, and a space or `*.*.com` as a DNS name is signed.
-- Whether a name is a wildcard is worked out from the text in `names_from_strings` (`starts_with("*.")`, `&host[2..]`)
-  and again in `PresentedDns::wildcard_suffix` (`tls/pki/identity.rs`), which the excluded-subtree check also uses.
-- There are two vocabularies for one constraint: `Subtree` (strings, for writing) and `DnsSubtree`, `EmailSubtree`,
-  `HostSubtree`, `IpSubtree` (typed, for reading). The writer converts to the reading types only to see whether the
-  result is `Invalid`.
-
-Proposed: `CertifiedHost { Exact(DnsName), Wildcard(DnsName), Ip(CertifiedIp) }` in `ident.rs`, where `CertifiedIp`
-cannot be mapped, used by issuance and matching alike. For constraints, one set of subtree types with `TryFrom<&str>`
-that cannot be invalid, and on the reading side `Base<T> { Known(T), Unintelligible }`. The rule "unintelligible permits
-nothing and excludes everything" is then written once, and today's `Invalid` arms and the mapped network of BUG-011 fall
-under it.
+Certificate matching and constraint checking now use checked host representations. The issuance API still accepts
+strings in `Issue::dns_names`, CSR constructors and `GeneralName`. Some accept IP addresses and wildcards too.
+Consider typed pattern inputs for issuance, with distinct concrete hosts and networks, and a shared representation
+for writing constraints and reading intelligible bases. Preserve the fail-closed treatment of unintelligible bases
+on input and the separate checks on what the issuer may sign.
 
 ## STR-049 - Smaller axes of keys and algorithms
 
@@ -655,10 +630,8 @@ under it.
 - **`UnsupportedAlgorithm`** means: unknown OID; key kind and algorithm do not go together; an X25519 key was asked to
   sign; the signer is not the one the document was prepared for; PSS parameters are absent. The comment on
   `Unverified` says that the error alone does not tell.
-- **Typed to untyped and back.** `SignatureRefusal` becomes `Error` becomes `OcspCheckError` in `authenticate`
-  (`OcspCheckError::from(Error::from(refusal))`), where `From<Error>` calls itself "the one place that tells a refusal by
-  the policy from what cannot be used by anybody". `AdmissionFailure` is flattened into `Unverified::Unchecked(Error)`
-  in the same way. `platform_staples::of_check` then has to match `X509(Error::UnsupportedAlgorithm)`.
+- Signature policy refusals pass directly to OCSP during delegation. The general verification path still folds
+  `AdmissionFailure` into `Unverified::Unchecked(Error)`. Platform diagnostics have to classify it again.
 - **`Malformed(Fault)`** covers both "the peer sent this" and "you asked to issue this". `HostName`,
   `WildcardAddress`, `SerialZero`, `SerialTooWide`, `CrlNumberTooWide`, the distribution point rules, `BlankPart`,
   `Blank` and the SCT length rules can only be the caller's. They are nevertheless in the vocabulary of what a
@@ -680,22 +653,14 @@ Proposed: `ReadError { rule or limit, place }`, `IssueError` (caller input, entr
   repeats it. A `CertificateCount` would carry it. `PolicyCounters`, `PolicyConstraints` and `PolicyLimits` are three
   shapes of the same numbers.
 
-## STR-056 - X.509 states that callers have to ask for
+## STR-056 - Explicit proof of OCSP status, issuer usage and signer choice
 
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
+OCSP status and verified staples are must-use. Some check variants still return only status and discard signer
+information. Consider a uniform verified staple with a method requiring Good. The issuer-info variant relies on
+the caller to establish issuer key usage. Consider making that assertion explicit in the argument type.
 
-- **`OcspCertStatus` as the success value.** `check_for_cert` returns `Ok(Revoked)`. The example in the documentation
-  of `OcspCheckOptions` calls `.unwrap()` and drops the status. None of these is `#[must_use]`. At the least return
-  `VerifiedStaple` from all variants (three of four throw away who signed), and give it `require_good()`.
-- **The issuer's key usage in OCSP.** `check_for_cert_with_issuer_info` asks in prose that the caller "establish the
-  issuer's key usage independently" and then uses `Usage::Established`. A parameter that is either
-  `IssuerUsage::Certificate(KeyUsage)` or `IssuerUsage::VouchedForByCaller` says where it came from.
-- **`Validity`** has public fields and may be inverted. That it is ordered is asked in `SigningWindow::new`,
-  `loopback_profile` and `Frame::read_tbs`. `Validity::new -> Result` with private fields leaves only the reader.
-- **`SubjectAltNames::count == 0`** stands for "no SAN extension" in `Names::select` (`tls/pki/name_constraints.rs`).
-  It holds only because the reader refuses an empty list. `CertFields::san` should be an `Option`.
-- **`Prepared*::finish(&[u8])` and `CertSigner::sign_with_rng -> Vec<u8>`.** The signature loses its algorithm, and the
-  comment says that nobody checks that the document was prepared for this signer.
+Prepared document finish methods accept raw signature bytes and rely on the caller to use the intended signer.
+A signature carrying its algorithm could make this contract explicit.
 
 ## STR-057 - `x509` and `signature_registry` are outside the panic lints
 
@@ -706,44 +671,6 @@ Proposed: `ReadError { rule or limit, place }`, `IssueError` (caller input, entr
 peer's bytes and are not covered. `x509` has non-test `expect`, `assert!` and `unreachable!` in `cert/parse.rs`,
 `cert/parse/inspection.rs`, `name.rs`, `crl.rs`, `signed.rs`, `serial.rs`, `time.rs`, `extension.rs` and
 `ocsp/build.rs`. I found none that a peer can reach. The types below remove most of them.
-
-## STR-058 - Two certificate types in place of one lazy one
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`Certificate::from_der` checks that the bytes are one SEQUENCE. Everything after that follows from this choice:
-
-- About thirty public accessors return `Result`, and `crl.rs`, `csr.rs` and `ocsp.rs` do not have that problem. The
-  comment on `CertificationRequest` states the principle: "one with a fault in that never exists".
-- Errors are threaded to keep their order: `read_dates(issuer: Result<(), Error>, der)`,
-  `check_subject(dates: Result<Validity, Error>, der)`, four `OnceLock<Result<..>>` in `Fields`, and `Located::locate`
-  with three closures.
-- `subject_public_key` fails because of an unreadable date, since `spki_der` asks for names and validity first.
-- The same certificate has these views: `Certificate`, `StrictCertificate`, `ParsedCert`, `CertFields`, `Frame`, `Tbs`,
-  `Located`, `Inspection` with `Fields`, `Parts`, and `subject_and_key_bits`.
-- Three reference-counted handles to the same bytes are kept per certificate (`Document`, `Fields`, `KeptEnvelope`), and `place` recovers
-  offsets by comparing pointers.
-- `Identity::checked` reads each certificate strictly, then again leniently with a copy of the DER.
-
-Two uses are real: a certificate that this crate relies on or issued, and one that somebody wants to look at however
-broken it is. Make them two types.
-
-- **`Certificate`**: read once, completely, at construction, like the other three documents. Shared DER, ranges,
-  infallible accessors, the key already parsed. A borrowed `CertificateRef<'a>` takes the place of `StrictCertificate`,
-  `ParsedCert` and `CertFields`, and the path search uses that. `check_well_formed` and `parse_der` are gone.
-- **`CertificateInspection<'a>`**: finds the fields and answers each question by itself, `Result` per field, with no
-  dependence of one on another. It also serves `partial::Parts`, `subject_and_key_bits`, the hint of a subject for a
-  rejected issuer, unsigned certificates of RFC 9925, and whoever displays certificates.
-
-The tolerance that is needed above the leaf of an identity ("what a strict reader minds is no fault above the leaf") is
-exactly the second type.
-
-One thing has to be decided and not lost: `check_well_formed` lets a certificate with an unknown key or signature
-algorithm pass, and `parse_der` does not. In the new `Certificate` the key should be a
-`SubjectKey { Known(AnyPublicKey), Unknown(SpkiRef) }`, as the CSR does by deferring it.
-
-`straumr-crypto`'s `Reader` should report positions, so that ranges are read and not reconstructed. That removes
-`place`, `checked_range` and their `expect`.
 
 ## STR-059 - Move responder authorization and the budget out of `x509`
 
@@ -894,26 +821,17 @@ parents and hides what they depend on.
 - `x509/cert/parse/tests.rs`, `tests/tbs.rs`, `cert/build/tests.rs`, `extension/tests.rs`, `mldsa_tests.rs` and
   `x509/mod.rs` test path validation (`CaRole`, `RootCertStore`, `CertificatePolicy`, `Identity`). They are here because
   the fixtures are, and hold the wrong-way edge in place. Move them to `tls/pki` or to `crates/straumr-tls/tests`.
-- `structure_tests.rs` puts the same faults into all four documents and is the best test of the design. It has to
-  special-case the certificate ("the only one that can exist with a fault"), and map three spellings of an algorithm
-  mismatch. After STR-058, CON-039 and STR-050 those cases go away.
+- `structure_tests.rs` compares structural errors across four documents. Keep the checks on damaged inputs
+  separate from assertions about strict admission when reorganizing these fixtures.
 - `build_tbs_raw` and `legacy_extensions` are test helpers in production files, used from `tls/`. With `PreparedOcsp`
   built from its fields in tests, they show the need for one unchecked assembler for all four documents, in a test module.
-- `STRICT_READS` and `STRUCTURE_READS` are counters in production code that tests use to see that nobody reads twice.
-  With STR-058 there is nothing to count.
 
-## STR-065 - Costs in reading X.509 documents
+## STR-065 - Measure resident storage for large X.509 lists
 
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-None of these is measured.
-
-- `OcspSingleResponse` allocates two vectors, an OID and possibly a serial for each row, for up to 262,144 rows, though
-  almost always one row matters. The CRL reader keeps ranges and decodes on demand. The same would do here.
-- `SerialIndex` keeps a `Range<usize>` (16 bytes) per entry. An offset of 32 bits and a length fit in 8, which halves
-  what is resident for a large CRL.
-- `VerifiedStaple` with a delegated signer copies the whole certificate (`into_certificate`). Shared DER avoids it.
-- `Name::rdns` builds nested vectors for each call, and `check_for_signing` and `attributes` go through it.
+Measure memory at the document limits. An OCSP row owns its hash vectors, OID and serial. CRLs now retain
+decoded entries with a sorted index of entry positions. Measure the effect of keeping variable-length fields
+as ranges into shared DER and of compacting the index, keeping all validation at admission and lookups infallible.
+Name attributes retain an OID and offsets per attribute. Include very large names in the measurements.
 
 ## STR-072 - Smaller axes of trust
 

@@ -231,7 +231,7 @@ mod tests {
 
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
-        let validity = Validity::new(Time::from_unix(0), Time::from_unix(9));
+        let validity = Validity::new(Time::from_unix(0), Time::from_unix(9)).unwrap();
         let cert = Certificate::self_signed_general(
             signer,
             &name,
@@ -283,7 +283,7 @@ mod tests {
         let named = |kind: Oid<'_>| {
             straumr_crypto::der::algorithm_identifier(kind, straumr_crypto::der::Parameters::Absent)
         };
-        let spki = Parts::of(&certs[0]).unwrap().spki.as_bytes();
+        let spki = Parts::of(&certs[0]).unwrap().spki;
         let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
             let old = bare(versioned, &good, &good, spki);

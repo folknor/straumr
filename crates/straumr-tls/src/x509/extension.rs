@@ -20,60 +20,7 @@ use straumr_crypto::der::{
 use straumr_crypto::hash::{Digest, Sha1};
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
 
-// The certificate vocabulary is separate from those of OCSP and CRLs.
-// Keep even opaque known kinds here so adding one requires a role decision.
-macro_rules! certificate_kinds {
-    ($($kind:ident => $id:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Kind<'a> {
-            $($kind,)+
-            Unknown(Oid<'a>),
-        }
-
-        impl<'a> Kind<'a> {
-            #[deny(unreachable_patterns)]
-            pub(crate) fn of(id: Oid<'a>) -> Self {
-                match id {
-                    $(oid::$id => Self::$kind,)+
-                    other => Self::Unknown(other),
-                }
-            }
-
-            pub(crate) const fn oid(self) -> Oid<'a> {
-                match self {
-                    $(Self::$kind => oid::$id,)+
-                    Self::Unknown(id) => id,
-                }
-            }
-        }
-
-        #[test]
-        fn certificate_identifiers_round_trip() {
-            $(assert_eq!(Kind::of(Kind::$kind.oid()), Kind::$kind);)+
-            let unknown = oid::CRL_NUMBER;
-            assert_eq!(Kind::of(unknown), Kind::Unknown(unknown));
-            assert_eq!(Kind::of(unknown).oid(), unknown);
-        }
-    };
-}
-
-certificate_kinds! {
-    Basic => BASIC_CONSTRAINTS,
-    Usage => KEY_USAGE,
-    Extended => EXT_KEY_USAGE,
-    San => SUBJECT_ALT_NAME,
-    SubjectKey => SUBJECT_KEY_IDENTIFIER,
-    AuthorityKey => AUTHORITY_KEY_IDENTIFIER,
-    Names => NAME_CONSTRAINTS,
-    Policies => CERTIFICATE_POLICIES,
-    Mappings => POLICY_MAPPINGS,
-    Constraints => POLICY_CONSTRAINTS,
-    InhibitAny => INHIBIT_ANY_POLICY,
-    DistributionPoints => CRL_DISTRIBUTION_POINTS,
-    Sct => SCT_LIST,
-    Poison => CT_POISON,
-    NoCheck => ID_PKIX_OCSP_NOCHECK,
-}
+pub(crate) use super::cert::Kind;
 
 /// One X.509 v3 extension: oid + critical bit + DER-encoded inner value.
 ///
@@ -454,7 +401,7 @@ pub fn basic_constraints(role: DeclaredRole) -> Extension {
     }
     Extension {
         oid: OidBuf::from_static(Kind::Basic.oid()),
-        critical: true,
+        critical: Kind::Basic.write_critical(),
         value: encode_sequence(&body),
     }
 }
@@ -474,7 +421,7 @@ pub fn key_usage(bits: KeyUsageBits) -> Result<Extension, Error> {
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Usage.oid()),
-        critical: true,
+        critical: Kind::Usage.write_critical(),
         value: bits.to_der(),
     })
 }
@@ -495,7 +442,7 @@ pub fn extended_key_usage(oids: &[Oid<'_>]) -> Result<Extension, Error> {
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Extended.oid()),
-        critical: false,
+        critical: Kind::Extended.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -516,7 +463,7 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Result<Extension, Error> {
     super::cert::SubjectAltNames::check_for_signing(&value)?;
     Ok(Extension {
         oid: OidBuf::from_static(Kind::San.oid()),
-        critical: false,
+        critical: Kind::San.write_critical(),
         value,
     })
 }
@@ -550,7 +497,7 @@ impl KeyIdentifier {
 pub fn subject_key_identifier(ski: &KeyIdentifier) -> Extension {
     Extension {
         oid: OidBuf::from_static(Kind::SubjectKey.oid()),
-        critical: false,
+        critical: Kind::SubjectKey.write_critical(),
         value: encode_octet_string(ski.as_bytes()),
     }
 }
@@ -563,7 +510,7 @@ pub fn authority_key_identifier(issuer_ski: &KeyIdentifier) -> Extension {
     let ki = encode_tlv(tag::context_primitive::<0>(), issuer_ski.as_bytes());
     Extension {
         oid: OidBuf::from_static(Kind::AuthorityKey.oid()),
-        critical: false,
+        critical: Kind::AuthorityKey.write_critical(),
         value: encode_sequence(&ki),
     }
 }
@@ -605,7 +552,7 @@ impl Subtree {
 /// port that is no number. A leading dot would make a suffix of the host. The URI then goes
 /// through the ordinary check of a base as it is, and its colon fails there.
 fn uri_dns_host(uri: &str) -> Option<&str> {
-    use crate::ident::{UriAuthority, is_plain_host, strip_trailing_dot};
+    use crate::ident::{ComparableHost, UriAuthority};
     if !uri.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
     }
@@ -616,8 +563,8 @@ fn uri_dns_host(uri: &str) -> Option<&str> {
     } = UriAuthority::parse(uri, false)?;
     let ambiguous = userinfo.is_some_and(|text| text.contains(['\\', '@']));
     let numeric = port.is_none_or(|port| port.bytes().all(|b| b.is_ascii_digit()));
-    let host = strip_trailing_dot(host);
-    (!ambiguous && numeric && is_plain_host(host)).then_some(host)
+    let host = ComparableHost::parse(host)?;
+    (!ambiguous && numeric).then_some(host.text())
 }
 
 #[derive(Default)]
@@ -650,7 +597,7 @@ pub fn name_constraints(
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Names.oid()),
-        critical: true,
+        critical: Kind::Names.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -730,7 +677,7 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Policies.oid()),
-        critical: false,
+        critical: Kind::Policies.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -795,7 +742,7 @@ pub fn policy_mappings(pairs: &[Mapping<'_>]) -> Result<Extension, Error> {
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Mappings.oid()),
-        critical: true,
+        critical: Kind::Mappings.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -877,7 +824,7 @@ pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> 
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Constraints.oid()),
-        critical: true,
+        critical: Kind::Constraints.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -887,7 +834,7 @@ pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> 
 pub fn inhibit_any_policy(skip_certs: u32) -> Extension {
     Extension {
         oid: OidBuf::from_static(Kind::InhibitAny.oid()),
-        critical: true,
+        critical: Kind::InhibitAny.write_critical(),
         value: encode_integer(&skip_certs.to_be_bytes()),
     }
 }
@@ -927,7 +874,7 @@ pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
     }
     Ok(Extension {
         oid: OidBuf::from_static(Kind::DistributionPoints.oid()),
-        critical: false,
+        critical: Kind::DistributionPoints.write_critical(),
         value: encode_sequence(&body),
     })
 }
@@ -936,7 +883,7 @@ pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
 pub fn sct_list(list: &super::SctList) -> Result<Extension, Error> {
     Ok(Extension {
         oid: OidBuf::from_static(Kind::Sct.oid()),
-        critical: false,
+        critical: Kind::Sct.write_critical(),
         value: encode_octet_string(&super::sct::serialize_sct_list(list)?),
     })
 }
@@ -946,7 +893,7 @@ pub fn sct_list(list: &super::SctList) -> Result<Extension, Error> {
 pub fn ct_poison() -> Extension {
     Extension {
         oid: OidBuf::from_static(Kind::Poison.oid()),
-        critical: true,
+        critical: Kind::Poison.write_critical(),
         value: straumr_crypto::der::encode_null(),
     }
 }
@@ -1091,7 +1038,7 @@ impl<'a> Extensions<'a> {
     }
 
     /// All of them in their order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = ExtensionRef<'a>> {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = ExtensionRef<'a>> {
         self.first.iter().chain(&self.others).copied()
     }
 

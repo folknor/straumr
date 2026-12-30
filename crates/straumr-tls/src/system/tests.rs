@@ -37,6 +37,7 @@ fn long_past() -> Validity {
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
     )
+    .unwrap()
 }
 /// Valid now, and for no longer than macOS lets a server certificate be: 825
 /// days below a root the caller supplied.
@@ -46,6 +47,7 @@ fn current() -> Validity {
         Time::from_unix(dates.from()),
         Time::from_unix(dates.until()),
     )
+    .unwrap()
 }
 /// A root that calls itself `name`.
 fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
@@ -439,7 +441,7 @@ impl Pki {
     fn numbered_leaf(&self, serial: u64, valid: &Validity, purpose: Oid<'_>) -> Certificate {
         Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&self.issuer),
-            &self.middle.subject().unwrap(),
+            &self.middle.subject(),
             &Name::common_name("leaf"),
             &CertSigner::Ecdsa(&key()).public_key(),
             valid,
@@ -638,7 +640,7 @@ fn system_private_root() {
     *forged[0].last_mut().unwrap() ^= 1;
     assert!(ask(&forged, "server.example", &[&pki.root]).is_err());
     // A root of the same name with another key.
-    let name = pki.root.subject().unwrap();
+    let name = pki.root.subject();
     let imposter = Certificate::self_signed_with_extensions(
         &CertSigner::Ecdsa(&key()),
         &name,
@@ -665,7 +667,7 @@ fn system_host_name_with_an_underscore() {
     let issue = |san: &str| {
         Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&pki.issuer),
-            &pki.middle.subject().unwrap(),
+            &pki.middle.subject(),
             &Name::common_name("leaf"),
             &CertSigner::Ecdsa(&key()).public_key(),
             &current(),

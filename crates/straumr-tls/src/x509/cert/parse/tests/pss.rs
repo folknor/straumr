@@ -8,7 +8,7 @@ fn assemble_rsa_cert(
     inner_algid: &[u8],
     outer_algid: &[u8],
     sign: impl FnOnce(&[u8]) -> Vec<u8>,
-) -> Certificate {
+) -> CertificateInspection {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("pss params");
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
@@ -23,7 +23,7 @@ fn assemble_rsa_cert(
     )
     .unwrap();
     let sig = sign(&tbs);
-    Certificate::from_der(encode_sequence(
+    CertificateInspection::from_der(encode_sequence(
         &[tbs, outer_algid.to_vec(), encode_bit_string(&sig)].concat(),
     ))
     .unwrap()
@@ -86,16 +86,13 @@ fn pss_signature_params_select_the_verifier() {
             },
         )
         .unwrap();
-        let alg = leaf.signature_algorithm().unwrap();
+        let alg = leaf.signature_algorithm();
         assert_eq!(
             alg,
             SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(hash))
         );
-        assert_eq!(
-            leaf.signature_algorithm_oid().unwrap(),
-            algorithm_oid::ID_RSASSA_PSS
-        );
-        leaf.consistent().unwrap();
+        assert_eq!(leaf.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
+        assert!(Certificate::from_der(leaf.to_der().to_vec()).is_ok());
         leaf.verify_signature_with(&ca_rsa).unwrap();
         let algo = crate::signature_registry::resolve(&ca_rsa, &alg).unwrap();
         assert_eq!(algo, id);
@@ -129,7 +126,7 @@ fn pss_signature_params_select_the_verifier() {
         let mut der = leaf.to_der().to_vec();
         let i = der.len() / 3;
         der[i] ^= 0x01;
-        if let Ok(bad) = Certificate::from_der(der) {
+        if let Ok(bad) = CertificateInspection::from_der(der) {
             assert!(bad.verify_signature_with(&ca_rsa).is_err());
         }
         // Two-phase issuance: the same identifier, an external PSS
@@ -154,7 +151,7 @@ fn pss_signature_params_select_the_verifier() {
         }
         .unwrap();
         let external = prepared.finish(&sig).unwrap();
-        assert_eq!(external.signature_algorithm().unwrap(), alg);
+        assert_eq!(external.signature_algorithm(), alg);
         external.verify_signature_with(&ca_rsa).unwrap();
     }
 }
@@ -340,9 +337,9 @@ fn openssl_pss_sha384_fixtures_verify() {
         "../../../../../testdata/rsa_pss_pss_sha384_openssl.pem"
     ))
     .unwrap();
-    let rsae_key = rsae.subject_public_key().unwrap();
+    let rsae_key = rsae.decoded_key().clone();
     assert!(matches!(rsae_key, AnyPublicKey::Rsa(_)));
-    let pss_key = pss.subject_public_key().unwrap();
+    let pss_key = pss.decoded_key().clone();
     assert!(matches!(
         &pss_key,
         AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha384)
@@ -352,14 +349,14 @@ fn openssl_pss_sha384_fixtures_verify() {
         (&rsae, &rsae_key, Id::PssRsaeSha384),
         (&pss, &pss_key, Id::PssPssSha384),
     ] {
-        assert_eq!(cert.signature_algorithm().unwrap(), want);
-        cert.consistent().unwrap();
+        assert_eq!(cert.signature_algorithm(), want);
+        assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
         cert.verify_signature_with(key).unwrap();
         assert_eq!(crate::signature_registry::resolve(key, &want).unwrap(), id);
         let mut der = cert.to_der().to_vec();
         let i = der.len() / 2;
         der[i] ^= 0x01;
-        if let Ok(bad) = Certificate::from_der(der) {
+        if let Ok(bad) = CertificateInspection::from_der(der) {
             assert!(bad.verify_signature_with(key).is_err());
         }
     }
