@@ -1723,8 +1723,8 @@ impl Feed for Borrowed {
 /// admission slot until it is dropped, also on another thread.
 ///
 /// A blocking WebSocket over it keeps to its timers without any timeout of the stream, as long
-/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both, and with its
-/// `with_bounded_reads()` it hears why the peer has left although a write has failed.
+/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both. It automatically
+/// hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
 /// [`ErrorKind::TimedOut`] early, which [`straumr_time::is_recalled`] tells from a timeout: there

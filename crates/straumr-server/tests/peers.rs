@@ -156,7 +156,7 @@ fn websocket() {
     .unwrap()
     .unwrap();
     let mut ws = WebSocket::from_upgraded(
-        up.stream.into_inner().unwrap(),
+        straumr_ws::blocking::Untimed(up.stream.into_inner().unwrap()),
         &up.leftover,
         *state.downcast::<Connection>().ok().unwrap(),
     );

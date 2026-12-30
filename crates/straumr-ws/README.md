@@ -1,7 +1,7 @@
 # straumr-ws
 
 WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
-(`Connection`), a blocking driver over any `Read + Write`, and a Tokio driver.
+(`Connection`), a blocking driver over `BoundedIo`, and a Tokio driver.
 
 ## Features
 
@@ -9,14 +9,21 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 | --- | --- |
 | `tokio` | `straumr_ws::tokio`, over any `AsyncRead + AsyncWrite`, with split halves for two tasks |
 | `dial` | `blocking::dial` and, with `tokio`, `tokio::dial` for `ws://` and `wss://` URLs, with TLS, proxies, and a deadline |
-| `tls` | A blocking `straumr_tls::TlsStream` over a `TimedSocket` for `WebSocket::shutdown` and the functions of `blocking` that open a WebSocket, but for `connect_over`, which takes any stream. Part of `dial` |
+| `tls` | A blocking `straumr_tls::TlsStream` over a `TimedSocket` for `WebSocket::shutdown` and `blocking::accept`. Part of `dial` |
 | `webpki-roots`, `native-roots` | Bundled Mozilla roots and installed OS certificate files, respectively, for `dial` |
 | `system-trust` | With `dial`, enables `straumr_tls::tls::Trust::system` for `TlsPolicy::with_trust` and `Dialer::with_connector` |
 | `public-suffix` (default) | With `tls` or `dial`, enables the ICANN Public Suffix List in `straumr-tls` so `*.co.uk` cannot match `example.co.uk` |
 
-Without `dial` and `tls` this crate does not depend on `straumr-tls`. You can still bring a
-stream over any TLS to everything that takes any stream: `blocking::connect_over`,
-`WebSocket::from_upgraded`, `WebSocket::shutdown_with` and the Tokio driver.
+Without `dial` and `tls` this crate does not depend on `straumr-tls`. The blocking client
+and `from_upgraded` use the stream's `straumr_time::BoundedIo` implementation to decide
+whether a read can wait for a peer's explanation after a failed write. Wrap a plain
+`Read + Write` in `blocking::Untimed(stream)` to check deadlines only between calls and
+skip that wait. The Tokio driver accepts any `AsyncRead + AsyncWrite + Unpin` stream.
+
+Both drivers take a `&Cutoff` in `connect_until` and `accept_until`, and keep its clock.
+Both support `feed` to queue output, `flush` to send queued bytes, and `send` to do both.
+Pass a message, a borrowed prepared message, or an `Outgoing` fragment. Tokio's
+`WebSocket::from_upgraded` returns `Error::Runtime` if it cannot get a timer.
 
 The three trust source options apply only to `dial`. With `tls` alone you supply
 the TLS stream and choose its trust policy. With other TLS implementations,

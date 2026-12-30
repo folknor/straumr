@@ -305,7 +305,8 @@ async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
         up.stream,
         &up.leftover,
         straumr_ws::Connection::server(),
-    );
+    )
+    .map_err(std::io::Error::other)?;
     let text = ws.recv().await.unwrap().unwrap();
     ws.send(format!("echo {}", text.as_text().unwrap()).as_str())
         .await

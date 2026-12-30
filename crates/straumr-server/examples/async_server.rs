@@ -36,7 +36,8 @@ async fn main() -> io::Result<()> {
 }
 
 async fn echo(up: Upgraded<Stream>, connection: ws::Connection) -> io::Result<()> {
-    let mut socket = ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+    let mut socket = ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection)
+        .map_err(std::io::Error::other)?;
     while let Some(message) = socket.recv().await {
         let message = message.map_err(io::Error::other)?;
         if message.is_data() {

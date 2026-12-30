@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn blocking_echo<S: std::io::Read + std::io::Write>(mut ws: blocking::WebSocket<S>) {
+fn blocking_echo<S: straumr_time::BoundedIo>(mut ws: blocking::WebSocket<S>) {
     while let Ok(message) = ws.read() {
         if message.is_data() && ws.send(&message).is_err() {
             break;

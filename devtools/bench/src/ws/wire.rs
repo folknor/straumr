@@ -67,6 +67,12 @@ impl<S> Counted<S> {
     }
 }
 
+impl<S: straumr_time::BoundedIo> straumr_time::BoundedIo for Counted<S> {
+    fn bounded(&self) -> bool {
+        self.stream.bounded()
+    }
+}
+
 impl<S: Read> Read for Counted<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // The room is held while the read waits, and looked at meanwhile.
@@ -141,6 +147,12 @@ impl Impatient for TimedSocket {
 }
 
 /// Never waits: nobody could bring it anything meanwhile.
+impl straumr_time::BoundedIo for Memory {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
+
 impl Impatient for Memory {
     fn wait(&mut self, _: bool) {}
 }

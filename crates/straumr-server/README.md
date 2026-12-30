@@ -496,7 +496,7 @@ app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
         Err(refused) => return refused.response().into(),
     };
     Reply::takeover_tokio(head, |up| async move {
-        let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+        let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection).map_err(std::io::Error::other)?;
         while let Some(Ok(message)) = ws.recv().await {
             if message.as_text().is_some() && ws.send(message).await.is_err() {
                 break;

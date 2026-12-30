@@ -94,7 +94,7 @@ async fn serve(
                 None => return Err("closed before teardown".into()),
             },
             update = updates.recv() => match update {
-                Ok(update) => ws.send_prepared(&update).await?,
+                Ok(update) => ws.send(&update).await?,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 Err(error) => return Err(error.into()),
             },

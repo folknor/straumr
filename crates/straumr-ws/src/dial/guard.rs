@@ -10,68 +10,46 @@ use straumr_base::panics::{contain, discard};
 /// where the server's refusal was found behind that. What TLS itself still owes, such as the
 /// answer to a key update, may go out.
 pub(super) struct DialIo {
-    remaining: straumr_time::Budget,
     connection: crate::conn::Id,
-    stream: State,
-    deadline: Cutoff,
-}
-enum State {
-    Clean(Box<dyn Duplex>),
-    Outstanding(Box<dyn Duplex>),
-    Failed(Box<dyn Duplex>),
-    Transferred,
+    stream: Option<Box<dyn Duplex>>,
+    session: crate::driver::Session<opening::Opening<opening::Client>>,
 }
 
 impl DialIo {
-    pub(super) fn new(io: Box<dyn Duplex>, deadline: Cutoff, connection: crate::conn::Id) -> Self {
+    pub(super) fn new(
+        io: Box<dyn Duplex>,
+        connection: crate::conn::Id,
+        client: ClientOpening,
+        deadline: &Cutoff,
+    ) -> Self {
         Self {
             connection,
-            remaining: straumr_time::Budget::default(),
-            stream: State::Clean(io),
-            deadline,
+            stream: Some(io),
+            session: crate::driver::Session::opening(opening::Client::new(client), deadline.end()),
         }
     }
-    fn take(&mut self) -> State {
-        std::mem::replace(&mut self.stream, State::Transferred)
+    pub(super) async fn open(
+        &mut self,
+        deadline: &Cutoff,
+    ) -> Result<(crate::driver::Session, Option<crate::SelectedProtocol>), crate::client::AnswerError>
+    {
+        opening::drive_polled(
+            &mut self.session,
+            deadline,
+            self.stream.as_mut().expect("stream held until transfer"),
+        )
+        .await
     }
     pub(super) fn into_inner(mut self) -> Box<dyn Duplex> {
-        match self.take() {
-            State::Clean(io) => io,
-            _ => unreachable!("only a flushed request can be upgraded"),
-        }
-    }
-    fn failed(&mut self) {
-        self.stream = match self.take() {
-            State::Clean(io) | State::Outstanding(io) => State::Failed(io),
-            other => other,
-        };
-    }
-    fn call<T>(
-        &mut self,
-        poll: impl FnOnce(Pin<&mut Box<dyn Duplex>>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        let io = match &mut self.stream {
-            State::Clean(io) | State::Outstanding(io) | State::Failed(io) => io,
-            State::Transferred => unreachable!("only a consumed stream is taken"),
-        };
-        let result = poll(Pin::new(io));
-        if let Poll::Ready(Err(e)) = &result
-            && e.kind() != io::ErrorKind::Interrupted
-        {
-            self.failed();
-        }
-        // What the stream calls a timeout is its end.
-        result.map_err(over)
+        self.stream.take().expect("stream held until transfer")
     }
 }
-
 impl Drop for DialIo {
     fn drop(&mut self) {
-        let (mut io, clean) = match self.take() {
-            State::Clean(io) => (io, true),
-            State::Outstanding(io) | State::Failed(io) => (io, false),
-            State::Transferred => return,
+        let Some(mut io) = self.stream.take() else {
+            return;
         };
+        let clean = self.session.phase.clean;
         // It can be a stream of the caller's. If it panics, that must not take the place of the
         // error that is being returned, nor come out of the drop of a future. While this thread
         // unwinds the stream is only dropped.
@@ -91,43 +69,17 @@ impl Drop for DialIo {
     }
 }
 
-impl OpeningIo for DialIo {
-    fn allowance(&mut self) -> Option<&mut straumr_time::Budget> {
-        Some(&mut self.remaining)
+impl crate::driver::port::Stream for &mut Box<dyn Duplex> {
+    fn read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **self).poll_read(cx, buf)
     }
-    fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(|io| io.poll_read(cx, chunk))
+    fn write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **self).poll_write(cx, buf)
     }
-
-    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        self.stream = match self.take() {
-            State::Clean(io) => State::Outstanding(io),
-            other => other,
-        };
-        self.call(|io| io.poll_write(cx, bytes))
+    fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut **self).poll_flush(cx)
     }
-
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let flushed = self.call(|io| io.poll_flush(cx));
-        if matches!(flushed, Poll::Ready(Ok(()))) {
-            self.stream = match self.take() {
-                State::Outstanding(io) => State::Clean(io),
-                other => other,
-            };
-        }
-        flushed
-    }
-
-    fn cutoff(&self) -> Option<&Cutoff> {
-        Some(&self.deadline)
-    }
-
-    fn lost(&mut self) {
-        self.failed();
-    }
-
-    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
-        self.deadline = self.deadline.within(time);
-        Some(self.deadline.clone())
+    fn end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut **self).poll_close(cx)
     }
 }

@@ -7,6 +7,11 @@ struct Choked {
     full: io::ErrorKind,
 }
 
+impl straumr_time::BoundedIo for Choked {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Choked {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.read(buf)
@@ -46,7 +51,17 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
     let tls = TlsStream::new(choked, Connection::client(&config).unwrap()).unwrap();
     let hs = ClientHandshake::template();
     let never = straumr_ws::Deadline::Never;
-    let (mut ws, _) = blocking::connect_over(tls, "localhost", "/", &hs, never).unwrap();
+    let (mut ws, _) = blocking::connect_until(
+        tls,
+        "localhost",
+        "/",
+        &hs,
+        &straumr_time::Cutoff::from_engine(
+            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            never,
+        ),
+    )
+    .unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/"));
     ws
 }

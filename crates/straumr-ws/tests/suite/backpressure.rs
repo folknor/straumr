@@ -639,15 +639,15 @@ fn send_ahead_and_reservation_use_the_encoders_budget() {
         let automatic = conn.buffered_output();
         let item = Message::Binary(vec![7; 250]);
         assert_eq!(limits.check_reservation(conn.role(), &item), Ok(()));
-        conn.send_ahead(Outgoing::Message(&item)).unwrap();
+        conn.send_ahead(&Outgoing::Message(&item)).unwrap();
         assert_eq!(conn.buffered_output() as u64, automatic as u64 + size);
         let queued = conn.output().to_vec();
         let large = Message::Binary(vec![7; 251]);
         let error = limits.check_reservation(conn.role(), &large).unwrap_err();
         assert!(matches!(error, SendRefusal::TooLarge { .. }));
-        assert_eq!(conn.send_ahead(Outgoing::Message(&large)), Err(error));
+        assert_eq!(conn.send_ahead(&Outgoing::Message(&large)), Err(error));
         assert_eq!(
-            conn.send_ahead(Outgoing::Message(&item)),
+            conn.send_ahead(&Outgoing::Message(&item)),
             Err(SendRefusal::Busy)
         );
         assert_eq!(conn.output(), queued);

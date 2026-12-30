@@ -3,7 +3,7 @@
 use std::io::{Cursor, Read, Write};
 
 use straumr_ws::{
-    ClientHandshake, Deadline, Error, Message, OpeningResponse,
+    ClientHandshake, Error, Message, OpeningResponse,
     blocking::{self, TimedSocket},
 };
 
@@ -30,6 +30,11 @@ fn assert_refused(error: Error) {
 #[derive(Debug)]
 struct Scripted(Cursor<Vec<u8>>);
 
+impl straumr_time::BoundedIo for Scripted {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Scripted {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.0.read(buf)
@@ -57,6 +62,11 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
         overreport: Option<Transfer>,
     }
 
+    impl straumr_time::BoundedIo for Stream {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             if self.overreport == Some(Transfer::Read) {
@@ -93,7 +103,13 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
             flushes: 0,
             overreport,
         };
-        blocking::connect_over(stream, "example.com", "/", &client, Deadline::Never)
+        blocking::connect_until(
+            stream,
+            "example.com",
+            "/",
+            &client,
+            &cutoff(straumr_time::Timeout::Off),
+        )
     };
     let (mut ws, _) = connect(None).unwrap();
     let mut request = Vec::new();
@@ -182,8 +198,14 @@ fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
 fn incomplete_response_at_eof_and_failed_refusal_write() {
     let handshake = sample_options();
     let stream = Scripted(Cursor::new(INTERIM.to_vec()));
-    let err = blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never)
-        .unwrap_err();
+    let err = blocking::connect_until(
+        stream,
+        "example.com",
+        "/",
+        &handshake,
+        &cutoff(straumr_time::Timeout::Off),
+    )
+    .unwrap_err();
     assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -205,7 +227,13 @@ fn test_blocking_opening_responses() {
     let handshake = sample_options();
     for (reply, switches) in cases() {
         let stream = Scripted(Cursor::new(reply));
-        match blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never) {
+        match blocking::connect_until(
+            stream,
+            "example.com",
+            "/",
+            &handshake,
+            &cutoff(straumr_time::Timeout::Off),
+        ) {
             Ok((mut ws, _)) if switches => assert_eq!(ws.read().unwrap(), Message::text("hi")),
             Err(error) if !switches => assert_refused(error),
             _ => panic!("unexpected handshake outcome"),
@@ -241,7 +269,7 @@ fn test_tcp_opening_deadline() {
     let error = blocking::accept_until(
         TimedSocket::new(stream).unwrap(),
         &straumr_ws::AcceptPolicy::new(),
-        Deadline::At(straumr_time::Reading::system()),
+        &cutoff(std::time::Duration::ZERO),
     )
     .err()
     .unwrap();
@@ -379,8 +407,14 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
     client.set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
     client.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
     let handshake = ClientHandshake::template();
-    let (mut ws, _) =
-        blocking::connect_until(client, "localhost", "/", &handshake, Deadline::Never).unwrap();
+    let (mut ws, _) = blocking::connect_until(
+        client,
+        "localhost",
+        "/",
+        &handshake,
+        &cutoff(straumr_time::Timeout::Off),
+    )
+    .unwrap();
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(
         ws.get_ref().write_timeout(),
@@ -405,7 +439,7 @@ fn test_opening_deadline_can_be_the_last_instant() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let huge = Duration::MAX - Duration::from_nanos(1);
-    let last = Deadline::after(straumr_time::Reading::system(), huge);
+    let last = cutoff(huge);
     let peer = thread::spawn(move || {
         for _ in 0..2 {
             let stream = TimedSocket::new(TcpStream::connect(addr).unwrap()).unwrap();
@@ -415,10 +449,10 @@ fn test_opening_deadline_can_be_the_last_instant() {
     });
     let policy = straumr_ws::AcceptPolicy::new();
     let stream = listener.accept().unwrap().0;
-    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, last).unwrap();
+    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, &last).unwrap();
     let stream = listener.accept().unwrap().0;
     #[cfg(not(feature = "tokio"))]
-    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, last).unwrap();
+    blocking::accept_until(TimedSocket::new(stream).unwrap(), &policy, &last).unwrap();
     #[cfg(feature = "tokio")]
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -514,8 +548,14 @@ fn a_large_refusal_is_read_up_to_the_budget() {
     for (handshake, most) in [(default, 64 * 1024), (raised, 100_000)] {
         let connect = |wire| {
             let stream = Scripted(Cursor::new(wire));
-            blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never)
-                .unwrap_err()
+            blocking::connect_until(
+                stream,
+                "example.com",
+                "/",
+                &handshake,
+                &cutoff(straumr_time::Timeout::Off),
+            )
+            .unwrap_err()
         };
         assert!(matches!(connect(refusal(most)), Error::Refused(r) if r.status() == 403));
         let error = connect(refusal(most + 1));
@@ -595,12 +635,12 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
                 .unwrap();
             (observer, peer)
         });
-        let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_secs(60));
+        let deadline = cutoff(Duration::from_secs(60));
         if accepting {
             let error = blocking::accept_until(
                 TimedSocket::new(stream).unwrap(),
                 &straumr_ws::AcceptPolicy::new(),
-                deadline,
+                &deadline,
             )
             .err()
             .unwrap();
@@ -612,7 +652,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
                 "localhost",
                 "/",
                 &handshake,
-                deadline,
+                &deadline,
             )
             .err()
             .unwrap();
@@ -1207,11 +1247,14 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
         let mut stream = TimedSocket::new(stream).unwrap();
         stream.set_read_timeout(timeout.map_or(straumr_time::Timeout::Off, Into::into));
         let start = Instant::now();
-        let deadline = Deadline::after(
-            straumr_time::TimeBase::System.reading(start),
-            deadline.map_or(straumr_time::Timeout::Off, Into::into),
+        let deadline = cutoff(deadline.map_or(straumr_time::Timeout::Off, Into::into));
+        let opened = blocking::connect_until(
+            blocking::Untimed(stream),
+            "a.example",
+            "/",
+            &handshake,
+            &deadline,
         );
-        let opened = blocking::connect_over(stream, "a.example", "/", &handshake, deadline);
         assert!(opened.unwrap_err().is_timeout());
         assert!(start.elapsed() >= short);
     }
@@ -1268,11 +1311,27 @@ fn test_stream_options_draw_nonce_then_masks_each_time() {
     ));
     for _ in 0..2 {
         let stream = Scripted(Cursor::new(Vec::new()));
-        assert!(blocking::connect_over(stream, "a", "/", &options, Deadline::Never).is_err());
+        assert!(
+            blocking::connect_until(
+                stream,
+                "a",
+                "/",
+                &options,
+                &cutoff(straumr_time::Timeout::Off)
+            )
+            .is_err()
+        );
     }
     let log = draws.lock().unwrap();
     assert_eq!(log.len(), 4);
     assert_eq!(&log[..2], &log[2..]);
     assert_eq!(log[0], 16);
     assert!(log[1] > 16);
+}
+
+fn cutoff(time: impl Into<straumr_time::Timeout>) -> straumr_ws::Cutoff {
+    straumr_ws::Cutoff::after(
+        std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+        time,
+    )
 }

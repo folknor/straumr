@@ -41,6 +41,8 @@ impl std::error::Error for DriverAborted where Self: Send + Sync + 'static {}
 /// there in `source()`.
 #[non_exhaustive]
 pub enum Error {
+    /// No live Tokio runtime with timers was available.
+    Runtime,
     /// The stream failed. Every report of one failure holds the same error,
     /// so its cause is there each time. For one of `straumr_tls::TlsStream` ask
     /// `tls::Error::of`, or with the `dial` feature `Error::tls`.
@@ -192,23 +194,15 @@ impl IoFailure {
     }
 }
 impl Error {
-    pub(crate) fn opening(operation: IoOperation, e: io::Error) -> Self {
-        Self::stream_error(operation, e, Resume::RestartOpening)
-    }
     pub(crate) fn transport(operation: IoOperation, e: io::Error) -> Self {
         Self::Io(IoFailure::new(operation, e))
     }
-    pub(crate) fn stream_error(operation: IoOperation, e: io::Error, resume: Resume) -> Self {
+    pub(crate) fn interrupted(
+        operation: IoOperation,
+        crate::driver::HandBack(e, cause): crate::driver::HandBack,
+        resume: Resume,
+    ) -> Self {
         let mut failure = IoFailure::new(operation, e);
-        let cause = if straumr_time::is_recalled(&failure) {
-            InterruptionCause::Recalled
-        } else if straumr_time::is_deferred(&failure) {
-            InterruptionCause::Deferred
-        } else if is_timeout(&failure) {
-            InterruptionCause::Timeout
-        } else {
-            return Self::Io(failure);
-        };
         failure.interruption = Some(Interruption { resume, cause });
         Self::Io(failure)
     }

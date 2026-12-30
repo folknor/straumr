@@ -131,7 +131,8 @@ fn blocking(data: &[u8], marks: &mut Marks) {
     };
     dialled(stream(data).unwrap().0);
     let direct = Direct(line.clone());
-    let mut ws = blocking::WebSocket::from_upgraded(direct, &[], Connection::server());
+    let mut ws =
+        blocking::WebSocket::from_upgraded(blocking::Untimed(direct), &[], Connection::server());
     let mut messages = Vec::new();
     let mut end = None;
     for _ in 0..200_000 {
@@ -162,7 +163,7 @@ fn async_driver(data: &[u8], marks: &mut Marks) {
     };
     RUNTIME.with(|runtime| {
         let _guard = runtime.enter();
-        let mut ws = ws::WebSocket::from_upgraded(line.clone(), &[], Connection::server());
+        let mut ws = ws::WebSocket::from_upgraded(line.clone(), &[], Connection::server()).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         let mut messages = Vec::new();
         let mut end = None;

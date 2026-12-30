@@ -49,11 +49,11 @@ use tokio::{
 };
 
 fn server(stream: DuplexStream) -> WebSocket<DuplexStream> {
-    WebSocket::from_upgraded(stream, &[], Connection::server())
+    WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap()
 }
 
 fn client(stream: DuplexStream) -> WebSocket<DuplexStream> {
-    WebSocket::from_upgraded(stream, &[], Connection::try_client().unwrap())
+    WebSocket::from_upgraded(stream, &[], Connection::try_client().unwrap()).unwrap()
 }
 
 fn normal() -> Message {
@@ -114,9 +114,9 @@ async fn test_async_every_cut_of_a_transcript() {
                 };
                 let (first, second) = wire.split_at(cut);
                 let mut ws = if leftover {
-                    WebSocket::from_upgraded(stream, first, conn)
+                    WebSocket::from_upgraded(stream, first, conn).unwrap()
                 } else {
-                    let ws = WebSocket::from_upgraded(stream, &[], conn);
+                    let ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
                     peer.write_all(first).await.unwrap();
                     ws
                 };
@@ -364,7 +364,7 @@ async fn test_async_put_off_read_is_asked_once_per_poll() {
         s.quiet = true;
         s.yielding_reads = true;
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     ws.feed("twenty bytes of text").await.unwrap();
     assert!(once(pin!(ws.recv())).await.is_pending());
     let s = stream.0.lock().unwrap();
@@ -383,7 +383,7 @@ async fn test_async_read_without_budget_is_made_again() {
             self.0.store(true, Ordering::SeqCst);
         }
     }
-    let mut ws = WebSocket::from_upgraded(Eager::default(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(Eager::default(), &[], Connection::server()).unwrap();
     let woken = Arc::<Woken>::default();
     let waker = Waker::from(Arc::clone(&woken));
     let mut receive = pin!(ws.recv());
@@ -435,7 +435,7 @@ async fn test_async_read_that_says_it_was_put_off_is_no_silence() {
     let idle = Keepalive::new().with_idle_timeout(Duration::from_secs(1));
     let conn = Connection::server().with_keepalive(idle);
     let io = Later(stream.clone(), Arc::clone(&later));
-    let mut ws = WebSocket::from_upgraded(io, &[], conn);
+    let mut ws = WebSocket::from_upgraded(io, &[], conn).unwrap();
     let mut receive = pin!(ws.recv());
     assert!(once(receive.as_mut()).await.is_pending());
     later.store(true, Ordering::SeqCst);

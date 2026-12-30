@@ -30,7 +30,7 @@ async fn test_async_cancelled_feed_queues_nothing() {
     // One message is queued however large it is. Nothing fits behind it.
     let limits = Limits::new().with_send_ahead(0);
     let conn = Connection::server().with_limits(limits);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
     ws.feed(payload).await.unwrap();
     assert_eq!(ws.connection().buffered_output(), frame.len());
     for never in ["this", "nor this"] {
@@ -62,7 +62,7 @@ async fn test_async_queue_is_bounded() {
             .with_max_output(200_000)
             .with_send_ahead(allowance);
         let conn = Connection::server().with_limits(limits);
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
         for i in 0..room {
             let fed = once(pin!(ws.feed(payload(i)))).await;
             assert!(matches!(fed, Poll::Ready(Ok(()))), "{allowance} {i}");
@@ -106,7 +106,7 @@ async fn test_async_oversized_is_refused_not_failed() {
     let stream = Eager::default();
     let conn =
         Connection::server().with_limits(Limits::new().with_max_output(1000).with_send_ahead(0));
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
     assert!(matches!(
         ws.feed(vec![0; 1000]).await,
         Err(Error::Send(straumr_ws::SendRefusal::TooLarge { .. }))
@@ -132,7 +132,9 @@ async fn test_async_sink_readiness_survives_a_pong() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     SinkExt::<Message>::flush(&mut send).await.unwrap();
     poll_fn(|cx| SinkExt::poll_ready_unpin(&mut send, cx))
         .await
@@ -156,7 +158,9 @@ async fn test_async_sink_readiness_survives_a_half_written_pong() {
         s.input = client_frame(0x9, true, &[b'p'; 125]);
     });
     let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     poll_fn(|cx| SinkExt::poll_ready_unpin(&mut send, cx))
         .await
         .unwrap();
@@ -190,7 +194,9 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
             .with_keepalive(Keepalive::new().with_ping_interval(
                 straumr_ws::NonZeroDuration::new(Duration::from_secs(1)).unwrap(),
             ));
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     poll_fn(|cx| SinkExt::poll_ready_unpin(&mut send, cx))
         .await
         .unwrap();
@@ -229,7 +235,7 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
     let update = PreparedMessage::text(&"tick ".repeat(100));
     let sending = tokio::spawn(async move {
         for (_, send) in &mut senders {
-            send.send_prepared(&update).await.unwrap();
+            send.send(&update).await.unwrap();
         }
         senders
     });
@@ -240,7 +246,7 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
     // Only a server can send one: a client masks each frame.
     let (a, _b) = duplex(64);
     assert!(matches!(
-        client(a).send_prepared(&PreparedMessage::text("x")).await,
+        client(a).send(&PreparedMessage::text("x")).await,
         Err(Error::Send(
             straumr_ws::SendRefusal::ClientCannotSendPrepared
         ))
@@ -313,7 +319,7 @@ async fn feed_admits_exact_wire_size_without_writing() {
             .try_with_send_frame(125)
             .unwrap()
             .with_send_ahead(limit);
-        let mut ws = WebSocket::from_upgraded(stream, &[], conn.with_limits(limits));
+        let mut ws = WebSocket::from_upgraded(stream, &[], conn.with_limits(limits)).unwrap();
         ws.feed("").await.unwrap();
         assert!(matches!(
             once(pin!(ws.feed(vec![7; 250]))).await,
@@ -331,7 +337,7 @@ async fn feed_admits_exact_wire_size_without_writing() {
 async fn explicit_flush_reaches_a_clean_stream_on_both_sender_interfaces() {
     let stream = Eager::default();
     stream.set(|s| s.stick_after_flush = true);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     ws.flush().await.unwrap();
     assert!(once(pin!(ws.flush())).await.is_pending());
     stream.set(|s| s.stuck_flush = false);
@@ -353,7 +359,7 @@ async fn delivering_a_message_does_not_force_a_clean_flush() {
         s.input = client_frame(1, true, b"ok");
         s.fail_flush = true;
     });
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     assert_eq!(next(&mut ws).await, Message::text("ok"));
     ws.feed("reply").await.unwrap();
 }
@@ -362,7 +368,7 @@ async fn delivering_a_message_does_not_force_a_clean_flush() {
 async fn a_receive_resumes_a_cancelled_transport_flush() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_flush = true);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     assert!(once(pin!(ws.flush())).await.is_pending());
     stream.set(|s| {
         s.stuck_flush = false;

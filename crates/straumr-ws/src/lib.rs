@@ -24,16 +24,16 @@
 //! ```no_run
 //! use std::net::TcpStream;
 //! use std::time::{Duration, Instant};
-//! use straumr_ws::{ClientHandshake, Deadline, Limits, WsUrl, blocking::{self, TimedSocket}};
+//! use straumr_ws::{ClientHandshake, Cutoff, Limits, WsUrl, blocking::{self, TimedSocket}};
 //!
 //! let url = WsUrl::parse("ws://127.0.0.1:9222/devtools/page/1")?;
 //! let stream = TimedSocket::new(TcpStream::connect((url.host(), url.port()))?)?;
 //! let handshake = ClientHandshake::template()
 //!     .with_limits(Limits::new().with_max_message(1 << 30))
 //!     .with_write_timeout(straumr_ws::Timeout::After(Duration::from_secs(30)));
-//! let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_secs(10));
+//! let deadline = Cutoff::after(std::sync::Arc::clone(straumr_time::SystemClock::shared()), Duration::from_secs(10));
 //! let (mut ws, _protocol) =
-//!     blocking::connect_until(stream, url.authority(), url.target(), &handshake, deadline)?;
+//!     blocking::connect_until(stream, url.authority(), url.target(), &handshake, &deadline)?;
 //! ws.send_text(r#"{"id":1,"method":"Page.enable"}"#)?;
 //! println!("{:?}", ws.read()?.as_text());
 //! # Ok::<(), Box<dyn std::error::Error>>(())

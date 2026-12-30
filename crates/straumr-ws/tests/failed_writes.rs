@@ -43,6 +43,11 @@ struct Broken<'a> {
     reads: Arc<AtomicUsize>,
 }
 
+impl straumr_time::BoundedIo for Broken<'_> {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Broken<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -224,12 +229,15 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
         let blocked = stream();
         let reads = Arc::clone(&blocked.reads);
         let expected = fault();
-        let error = blocking::connect_over(
+        let error = blocking::connect_until(
             blocked,
             "a.example",
             "/",
             &handshake,
-            straumr_ws::Deadline::Never,
+            &straumr_time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+                straumr_ws::Deadline::Never,
+            ),
         )
         .unwrap_err();
         let error = io_error(error);
@@ -421,12 +429,15 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
         let read = near.read(&mut [0]).unwrap_err();
         assert_eq!(TlsError::of(&read), Some(&expected));
         let handshake = ClientHandshake::template();
-        let error = blocking::connect_over(
+        let error = blocking::connect_until(
             near,
             "localhost",
             "/",
             &handshake,
-            straumr_ws::Deadline::Never,
+            &straumr_time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+                straumr_ws::Deadline::Never,
+            ),
         )
         .unwrap_err();
         let error = io_error(error);

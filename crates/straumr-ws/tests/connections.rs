@@ -63,7 +63,7 @@ async fn serve(
                 Some(Ok(_)) => {}
                 _ => break,
             },
-            update = updates.recv() => ws.send_prepared(&update.unwrap()).await.unwrap(),
+            update = updates.recv() => ws.send(&update.unwrap()).await.unwrap(),
         }
     }
     let _ = served.fetch_add(1, Ordering::SeqCst);
@@ -96,7 +96,7 @@ async fn test_ten_thousand_idle_connections() {
     let mut size = 0;
     let before = heap();
     for stream in streams.drain(..) {
-        let ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+        let ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
         let task = serve(ws, send.subscribe(), Arc::clone(&done));
         size = size_of_val(&task);
         drop(tokio::spawn(task));
@@ -163,7 +163,7 @@ async fn test_ten_thousand_idle_connections() {
         .with_keepalive(Keepalive::new().with_ping_interval(
             straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap(),
         ));
-    let (mut recv, _send) = WebSocket::from_upgraded(a, &[], conn).split();
+    let (mut recv, _send) = WebSocket::from_upgraded(a, &[], conn).unwrap().split();
     // One poll, with the waker of this task: what is counted is the connection's.
     let mut first = pin!(first(&mut recv));
     let waits = poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending()));

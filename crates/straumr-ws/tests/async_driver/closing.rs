@@ -10,7 +10,7 @@ async fn test_async_close_is_held_until_the_echo_is_written() {
         s.write_at_most = 64;
         s.input = client_frame(0x8, true, &close_payload(1000, ""));
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     let start = Instant::now();
     let free = async {
         paused::pass(Duration::from_secs(2)).await;
@@ -40,7 +40,7 @@ async fn test_async_stuck_stream_cannot_hold_a_close() {
             s.input = client_frame(0x8, true, &close_payload(1001, ""));
             stick(s);
         });
-        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
         let start = Instant::now();
         assert!(next(&mut ws).await.is_close());
         assert_eq!(start.elapsed(), Duration::from_secs(5));
@@ -63,7 +63,7 @@ async fn test_async_deadline_survives_every_budget_boundary() {
             s.write_at_most = 1;
             s.writes_left = Some(calls);
         });
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         // With the echo's four bytes, `calls` writes; then the flush sticks.
         ws.feed(vec![0u8; calls - 6]).await.unwrap();
         stream.set(|s| s.input = client_frame(0x8, true, &close_payload(1000, "")));
@@ -77,7 +77,7 @@ async fn test_async_deadline_survives_every_budget_boundary() {
             s.write_at_most = 1;
             s.writes_left = Some(calls);
         });
-        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
         ws.feed(vec![0u8; calls - 6]).await.unwrap();
         let start = Instant::now();
         assert!(matches!(
@@ -96,7 +96,9 @@ async fn test_async_flush_ends_with_the_connection() {
     stream.set(|s| s.stuck_write = true);
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(straumr_time::Timeout::Off));
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     let sender = tokio::spawn(async move { (send.send("stuck").await, send) });
     paused::settle().await;
     stream.set(|s| s.eof = true);
@@ -128,7 +130,7 @@ async fn test_async_finish_reports_a_failed_shutdown() {
         s.fail_shutdown = Some(io::ErrorKind::ConnectionAborted);
     });
     let conn = straumr_test_ws::client([1; 32]);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn).unwrap();
     assert!(next(&mut ws).await.is_close());
     assert!(matches!(ws.finish().await, Err(Error::Io(_))));
     // It is told once and not tried again.
@@ -145,7 +147,7 @@ async fn test_async_finish_does_not_wait_behind_a_failed_shutdown() {
         s.write_at_most = 64;
         s.fail_shutdown = Some(io::ErrorKind::ConnectionAborted);
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     let start = Instant::now();
     assert!(matches!(ws.finish().await, Err(Error::Io(_))));
     ws.finish().await.unwrap();
@@ -162,7 +164,7 @@ async fn test_async_finish_waits_for_the_peer_behind_a_violation() {
     for given_up in [false, true] {
         let stream = Eager::default();
         stream.set(|s| s.write_at_most = 64);
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         {
             let mut finish = pin!(ws.finish());
             assert!(once(finish.as_mut()).await.is_pending());
@@ -203,7 +205,7 @@ async fn test_async_finish_behind_a_violation_is_bounded() {
         s.write_at_most = 64;
         s.input = server_frame(0x1, true, b"no");
     });
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     let start = Instant::now();
     assert!(matches!(
         ws.finish().await,
@@ -220,7 +222,7 @@ async fn test_async_finish_behind_a_violation_is_bounded() {
 async fn test_async_close_behind_a_full_queue_times_out() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     ws.feed(vec![0u8; 1 << 20]).await.unwrap();
     let start = Instant::now();
     let closed = paused::within(Duration::from_secs(60), ws.close(CloseCode::NORMAL, "")).await;
@@ -244,7 +246,7 @@ async fn test_async_failed_send_does_not_hide_the_peers_close() {
         ]
         .concat();
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
     assert_eq!(next(&mut ws).await, Message::text("last words"));
     assert_eq!(
@@ -274,7 +276,7 @@ async fn a_receive_waits_a_second_for_the_peers_close() {
     ] {
         let stream = Eager::default();
         stream.set(|s| s.fail_write = true);
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
         paused::pass(begins).await;
         let start = Instant::now();
@@ -308,7 +310,9 @@ async fn a_loss_beside_a_read_ends_both_halves() {
     let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
     let stream = Eager::default();
     let conn = Connection::server().with_keepalive(off);
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     let start = Instant::now();
     stream.set(|s| {
         s.stuck_write = true;
@@ -341,7 +345,7 @@ async fn a_finish_does_not_wait_for_an_answer() {
     });
     let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
     let conn = Connection::server().with_keepalive(off);
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     let start = Instant::now();
     assert!(ws.send("x").await.is_err());
     let finished = paused::within(Duration::from_secs(60), ws.finish()).await;
@@ -363,7 +367,7 @@ async fn failed_send_finds_a_close_before_the_reactor_does() {
     let (writer, other) = duplex(1);
     drop(other);
     let stream = tokio::io::join(reader, writer);
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     assert!(matches!(ws.send("x").await, Err(Error::Io(_))));
     assert_eq!(next(&mut ws).await, normal());
     assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
@@ -377,7 +381,7 @@ async fn test_async_finish_after_a_failure_is_bounded() {
         s.fail_write = true;
         s.stuck_shutdown = true;
     });
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     assert!(ws.send("x").await.is_err());
     let start = Instant::now();
     assert!(matches!(ws.recv().await, Some(Err(Error::Io(_)))));
@@ -402,7 +406,7 @@ async fn test_async_finish_after_a_failure_is_bounded() {
 async fn test_async_late_search_waits_for_a_stream_that_yields() {
     let stream = Eager::default();
     stream.set(|s| s.write_at_most = 64);
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     ws.close(CloseCode::NORMAL, "").await.unwrap();
     stream.set(|s| {
         s.yielding_reads = true;
@@ -428,7 +432,7 @@ async fn test_async_late_search_is_bounded() {
     for flood in endless {
         let stream = Eager::default();
         stream.set(|s| s.write_at_most = 64);
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         ws.close(CloseCode::NORMAL, "").await.unwrap();
         stream.set(flood);
         paused::pass(Duration::from_secs(6)).await;
@@ -450,7 +454,7 @@ async fn test_async_interrupted_flush_and_shutdown_go_on() {
         s.write_at_most = 64;
         s.interrupts = 2;
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     ws.send("x").await.unwrap();
     stream.set(|s| {
         s.interrupts = 2;
@@ -466,7 +470,7 @@ async fn test_async_interrupted_flush_and_shutdown_go_on() {
 async fn test_async_slow_writer_does_not_hide_a_close() {
     let stream = Eager::default();
     stream.set(|s| s.write_at_most = 1);
-    let ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     let (mut recv, mut send) = ws.split();
     send.feed(vec![0u8; 50_000]).await.unwrap();
     stream.set(|s| s.input = client_frame(0x8, true, b""));
@@ -572,7 +576,8 @@ async fn test_driver_clock_lingering_read_error_reaches_finish() {
         stream.clone(),
         &[0x88, 0],
         Connection::try_client().unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(next(&mut ws).await, Message::Close(None));
     stream.set(|s| s.fail_read = true);
     // Both Closes are through, so the peer has only left, and nobody is there to say more to.
@@ -586,7 +591,7 @@ async fn test_driver_clock_lingering_read_error_reaches_finish() {
         s.write_at_most = 64;
         s.input = server_frame(0x1, true, b"no");
     });
-    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
     assert!(matches!(ws.recv().await, Some(Err(Error::Protocol(_)))));
     stream.set(|s| s.fail_read = true);
     assert!(matches!(
@@ -609,7 +614,7 @@ async fn a_client_that_has_left_behind_the_close_is_no_failure() {
             s.stick_after_flush = true;
             s.fail_shutdown = Some(kind);
         });
-        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         let start = Instant::now();
         assert!(ws.recv().await.unwrap().unwrap().is_close(), "{kind:?}");
         assert!(ws.recv().await.is_none(), "{kind:?}");
@@ -626,7 +631,8 @@ async fn test_driver_clock_interrupted_shutdown_at_expiry() {
         stream.clone(),
         &[0x88, 0],
         Connection::try_client().unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(next(&mut ws).await, Message::Close(None));
     paused::pass(Duration::from_secs(6)).await;
     stream.set(|s| s.interrupts = 1);

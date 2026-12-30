@@ -121,9 +121,8 @@ use std::{
     fmt,
     future::poll_fn,
     io,
-    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    pin::{Pin, pin},
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll, Wake, Waker, ready},
     time::Duration,
@@ -136,10 +135,17 @@ use straumr_base::{
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::driver::{
+    HandBack, Output,
+    port::{Input, Polled, Port},
+};
+use handshake::TokioStream;
+#[cfg(test)]
+use std::pin::pin;
 pub use straumr_time::TokioClock;
 #[cfg(unix)]
 pub use straumr_time::UnixStream;
-use straumr_time::{Asked, Clock, Deadline, ask, ask_past_loss};
+use straumr_time::{Clock, Deadline};
 use sync_wrapper::SyncWrapper;
 
 use crate::locks::{ParkedLock, SlotsLock};
@@ -147,11 +153,10 @@ use crate::reports::Reports;
 use crate::{
     AcceptPolicy, ClientHandshake, Connection, Limits, Role, State, Stats,
     close::CloseCode,
-    driver::{Attempts, OutputOp, Pump, ReadFeedback, ReadPlan, Request, Step, Suspension},
+    driver::{Attempts, ReadFeedback, ReadPlan, Request, Session, Step, Suspension},
     error::Error,
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
-    prepared::PreparedMessage,
 };
 
 #[cfg(feature = "dial")]
@@ -228,33 +233,29 @@ impl Turn<'_, '_> {
     /// receiver's held echo. Ordinary send progress leaves a receiver
     /// waiting for input asleep. Of output that is given up both halves hear
     /// at the end of the poll, however it came to that.
-    fn wrote(&mut self, driver: &Pump) {
-        self.tell_other |= self.side == Side::Recv || !driver.conn.is_open();
+    fn wrote(&mut self, driver: &Session) {
+        self.tell_other |= self.side == Side::Recv || !driver.phase.conn.is_open();
     }
 
-    /// Runs one read, and tells whether a `Pending` from it only puts the read
-    /// off: the stream says so, or asked for another poll within the call without a
-    /// word. In either case the task is woken, now or after the poll.
-    ///
-    /// If somebody `listens` for what the peer says, the read goes on past the loss of the output,
-    /// which is given too. Otherwise the stream ends it by itself.
-    fn watch_read<T>(
+    fn watch_read<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
-        listens: bool,
-        read: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> (Poll<io::Result<T>>, bool, Option<io::Error>) {
+        stream: &mut S,
+        input: Input,
+        buf: &mut [u8],
+    ) -> (ReadFeedback, Option<io::Error>) {
         let before = self.wakers.take_fired();
-        let (asked, loss) = if listens {
-            ask_past_loss(self.cx, read)
-        } else {
-            (ask(self.cx, read), None)
-        };
-        let again = self.wakers.restore_fired(before);
-        match asked {
-            Asked::Ready(result) => (Poll::Ready(result), again, loss),
-            Asked::Nothing => (Poll::Pending, again, loss),
-            Asked::PutOff => (Poll::Pending, true, loss),
+        let heard = Polled {
+            stream: &mut TokioStream(stream),
+            cx: self.cx,
         }
+        .read((), input, buf);
+        let again = self.wakers.restore_fired(before);
+        let read = match heard.read {
+            Ok(ReadFeedback::Pending) if again => ReadFeedback::Yielded,
+            Ok(read) => read,
+            Err(HandBack(e, _)) => ReadFeedback::Failed(e),
+        };
+        (read, heard.loss)
     }
 }
 
@@ -272,7 +273,7 @@ struct Timer {
 
 struct Core<S> {
     stream: S,
-    driver: Pump,
+    driver: Session,
     refusal: Option<Error>,
     output_end: crate::driver::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
@@ -292,6 +293,9 @@ impl<S> Core<S> {
     }
 
     fn abort(&mut self, cause: crate::DriverAborted) -> Option<Timer> {
+        if self.panicked.is_some() {
+            return None;
+        }
         self.driver.abort(cause);
         self.panicked = Some(cause);
         self.wanted = [None; 2];
@@ -300,7 +304,7 @@ impl<S> Core<S> {
 
     fn apply_change(&mut self, wakers: &Wakers) {
         if let Some((rules, now)) = wakers.take_change() {
-            self.driver.conn.set_keepalive(rules, now);
+            self.driver.phase.conn.set_keepalive(rules, now);
         }
     }
 
@@ -310,7 +314,7 @@ impl<S> Core<S> {
         if turn.active().is_pending() {
             return Duration::ZERO;
         }
-        let now = self.elapsed();
+        let now = self.session_time();
         if turn.split {
             self.apply_change(turn.wakers);
         }
@@ -320,10 +324,10 @@ impl<S> Core<S> {
     fn enqueue(&mut self, item: &Message, turn: &Turn<'_, '_>) -> Result<(), Error> {
         let now = self.observe(turn);
         self.driver.sendable(now)?;
-        self.driver.conn.send(item).map_err(Error::from)
+        self.driver.phase.conn.send(item).map_err(Error::from)
     }
 
-    fn elapsed(&self) -> Duration {
+    fn session_time(&self) -> Duration {
         if self.panicked.is_some() {
             // Nothing depends on the time any more.
             return Duration::ZERO;
@@ -400,143 +404,118 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn pump<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        mut step: impl FnMut(&mut Pump, Duration, &mut Attempts) -> Suspension<T>,
+        mut step: impl FnMut(&mut Session, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Poll<Result<T, Error>> {
-        let mut attempts = Attempts::default();
+        let mut attempts = Attempts::polled();
         loop {
             let now = self.observe(turn);
             ready!(turn.active());
             match Step::from(step(&mut self.driver, now, &mut attempts)) {
                 Step::Done(result) => return Poll::Ready(result),
-                Step::Need(Request::Output(OutputOp::Write)) => {
+                Step::Need(Request::Output(op, _)) => {
                     ready!(turn.spend());
-                    attempts.begun = now;
-                    let bytes = self.driver.conn.output();
-                    match Pin::new(&mut self.stream).poll_write(turn.cx, bytes) {
-                        Poll::Pending => self.no_room(now, turn, &mut attempts),
-                        Poll::Ready(result) => {
-                            let now = self.observe(turn);
-                            self.driver.wrote(now, &mut attempts, result);
-                            turn.wrote(&self.driver);
-                        }
+                    let result = Polled {
+                        stream: &mut TokioStream(&mut self.stream),
+                        cx: turn.cx,
                     }
-                }
-                Step::Need(Request::Output(OutputOp::Flush)) => {
-                    ready!(turn.spend());
-                    attempts.begun = now;
-                    match Pin::new(&mut self.stream).poll_flush(turn.cx) {
-                        Poll::Pending => self.no_room(now, turn, &mut attempts),
-                        Poll::Ready(result) => {
-                            let now = self.observe(turn);
-                            self.driver.flushed(now, &mut attempts, result);
-                            turn.wrote(&self.driver);
+                    .output((), op, self.driver.phase.conn.output())
+                    .unwrap_or_else(|HandBack(e, _)| Output::Failed(e));
+                    let done = if matches!(result, Output::Pending) {
+                        if turn.split {
+                            self.apply_change(turn.wakers);
                         }
-                    }
+                        now
+                    } else {
+                        turn.wrote(&self.driver);
+                        self.observe(turn)
+                    };
+                    self.driver.output(done, &mut attempts, now, op, result);
                 }
-                Step::Need(Request::Read(plan)) => {
+                Step::Need(Request::Read(plan, _)) => {
                     let result = self.poll_fill(turn, &mut attempts, plan);
                     let now = self.observe(turn);
                     self.driver.read(now, &mut attempts, plan, result);
                 }
-                Step::Need(Request::Shutdown) => {
-                    use crate::driver::OutputEnd;
-                    loop {
-                        ready!(turn.spend());
-                        let stream = Pin::new(&mut self.stream);
-                        let done = self.output_end.poll(
-                            turn.cx,
-                            self.driver.conn.handshake_done(),
-                            |op, cx| match op {
-                                OutputEnd::Shutdown => stream.poll_shutdown(cx),
-                                OutputEnd::Flush => stream.poll_flush(cx),
-                            },
-                        );
-                        if let Some(done) = done {
-                            ready!(turn.active());
-                            attempts.shutdown = Some(done);
-                            break;
-                        }
+                Step::Need(Request::Shutdown(goodbye, _)) => loop {
+                    ready!(turn.spend());
+                    let done =
+                        self.output_end
+                            .poll(turn.cx, goodbye, &mut TokioStream(&mut self.stream));
+                    if let Some(done) = done {
+                        ready!(turn.active());
+                        attempts.ended(match done {
+                            Poll::Ready(r) => Output::classify(r, None)
+                                .unwrap_or_else(|HandBack(e, _)| Output::Failed(e)),
+                            Poll::Pending => Output::Pending,
+                        });
+                        break;
                     }
+                },
+                Step::Need(Request::Exchange(e, _)) => {
+                    return Poll::Ready(Err(Error::transport(crate::IoOperation::Write, e)));
                 }
                 Step::Need(Request::Wait(at)) => {
                     ready!(self.poll_sleep(at, turn));
-                    attempts = Attempts::default();
+                    attempts = Attempts::polled();
                 }
             }
         }
     }
 
-    fn no_room(&mut self, now: Duration, turn: &mut Turn<'_, '_>, attempts: &mut Attempts) {
-        if turn.split {
-            self.apply_change(turn.wakers);
-        }
-        if !self.driver.no_room(now, attempts) {
-            attempts.latest = crate::driver::LatestWrite::Pending;
-        }
-    }
-
-    /// Read into the engine, or into scratch while waiting for EOF.
     fn poll_fill(
         &mut self,
         turn: &mut Turn<'_, '_>,
         attempts: &mut Attempts,
         plan: ReadPlan,
     ) -> ReadFeedback {
-        let discard = matches!(plan, ReadPlan::Discard);
-        let read_limit = plan.max().unwrap_or(usize::MAX);
         if turn.spend().is_pending() {
             return ReadFeedback::Skipped;
         }
-        let conn = &mut self.driver.conn;
-        let stream = Pin::new(&mut self.stream);
-        let (result, again, loss, n) = if !discard && conn.holds_input() {
-            let bytes = conn.read_buf();
-            if bytes.is_empty() {
-                // Poll the engine for the pending allocation error before any I/O.
+        let discard = matches!(plan, ReadPlan::Discard);
+        let limit = plan.max().unwrap_or(usize::MAX);
+        let conn = &mut self.driver.phase.conn;
+        let (read, loss) = if !discard && conn.holds_input() {
+            let buf = conn.read_buf();
+            if buf.is_empty() {
                 return ReadFeedback::NoRoom;
             }
-            let size = read_limit.min(bytes.len());
-            let mut buf = ReadBuf::new(&mut bytes[..size]);
-            let (result, again, loss) = turn.watch_read(true, |cx| stream.poll_read(cx, &mut buf));
-            let n = buf.filled().len();
-            if matches!(result, Poll::Ready(Ok(()))) {
+            let size = limit.min(buf.len());
+            let heard = turn.watch_read(&mut self.stream, Input::Watch, &mut buf[..size]);
+            if let ReadFeedback::Bytes(n) = heard.0 {
                 let now = self.observe(turn);
                 self.driver
+                    .phase
                     .conn
                     .at(now)
                     .commit(n)
-                    .expect("ReadBuf bounds the read");
+                    .expect("checked read window");
             }
-            (result, again, loss, n)
+            heard
         } else {
-            // Most polls of an idle connection find nothing: they must not
-            // allocate a buffer to learn that.
-            let size = STACK_READ.min(conn.limits().input_buffer()).min(read_limit);
-            let mut stack = [const { MaybeUninit::<u8>::uninit() }; STACK_READ];
-            let mut buf = ReadBuf::uninit(stack.get_mut(..size).unwrap_or(&mut []));
-            let (result, again, loss) =
-                turn.watch_read(!discard, |cx| stream.poll_read(cx, &mut buf));
-            if !discard && matches!(result, Poll::Ready(Ok(()))) {
+            // No heap buffer for an idle poll.
+            let size = STACK_READ.min(conn.limits().input_buffer()).min(limit);
+            let mut stack = [0; STACK_READ];
+            let input = if discard {
+                Input::Discard
+            } else {
+                Input::Watch
+            };
+            let heard = turn.watch_read(&mut self.stream, input, &mut stack[..size]);
+            if !discard && let ReadFeedback::Bytes(n) = heard.0 {
                 let now = self.observe(turn);
-                self.driver.conn.at(now).feed_all(buf.filled());
+                self.driver.phase.conn.at(now).feed_all(&stack[..n]);
             }
-            (result, again, loss, buf.filled().len())
+            heard
         };
         if let Some(loss) = loss {
             let now = self.observe(turn);
             self.driver.lost(now, attempts, loss);
         }
-        match result {
-            Poll::Ready(Ok(())) if n == 0 => ReadFeedback::Eof,
-            Poll::Ready(Ok(())) => ReadFeedback::Bytes(n),
-            Poll::Ready(Err(e)) => ReadFeedback::Failed(e),
-            Poll::Pending if again => ReadFeedback::Yielded,
-            Poll::Pending => ReadFeedback::Pending,
-        }
+        read
     }
 
     fn poll_recv(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Option<Result<Message, Error>>> {
-        self.poll_receive(turn, Pump::message)
+        self.poll_receive(turn, Session::message)
     }
 
     fn poll_recv_into(
@@ -552,12 +531,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn poll_receive<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        receive: impl FnMut(&mut Pump, Duration, &mut Attempts) -> Suspension<T>,
+        receive: impl FnMut(&mut Session, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Poll<Option<Result<T, Error>>> {
         let result = self.pump(turn, receive);
         match result {
             Poll::Pending => {
-                self.driver.conn.release_buffers();
+                self.driver.phase.conn.release_buffers();
                 Poll::Pending
             }
             Poll::Ready(Err(Error::Closed)) => Poll::Ready(None),
@@ -565,7 +544,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // Try to send an automatic reply now. Neither backpressure
                 // nor a failed write can take back a delivered message.
                 if result.is_ok() {
-                    drop(self.pump(turn, Pump::drain));
+                    drop(self.pump(turn, Session::drain));
                 }
                 Poll::Ready(Some(result))
             }
@@ -583,9 +562,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             if let Err(e) = driver.sendable(now) {
                 return Ok(Err(e));
             }
-            let conn = &mut driver.conn;
+            let conn = &mut driver.phase.conn;
             if let Some(item) = item {
-                match conn.send_ahead(*item) {
+                match conn.send_ahead(item) {
                     Err(crate::SendRefusal::Busy) => {}
                     result => return Ok(result.map_err(Error::from)),
                 }
@@ -597,7 +576,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_flush(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Pump::flush)
+        self.pump(turn, Session::flush)
     }
 
     fn poll_close(
@@ -612,7 +591,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_finish(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Pump::finish)
+        self.pump(turn, Session::finish)
     }
 }
 
@@ -622,9 +601,11 @@ mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
 /// That of the runtime this is called in.
-fn own_clock() -> io::Result<Arc<dyn Clock>> {
+fn own_clock() -> Result<Arc<dyn Clock>, Error> {
     // budget: fixed: one clock handle
-    Ok(Arc::new(TokioClock::try_current()?))
+    Ok(Arc::new(
+        TokioClock::try_current().map_err(|_| Error::Runtime)?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +656,7 @@ impl<S> Drop for SendHalf<S> {
 impl<S> fmt::Debug for WebSocket<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebSocket")
-            .field("connection", &self.core.driver.conn)
+            .field("connection", &self.core.driver.phase.conn)
             .finish_non_exhaustive()
     }
 }
@@ -699,9 +680,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// [`Decision::into_connection`](crate::Decision::into_connection) or [`ClientHandshake::connection`]. It
     /// goes on in the runtime this is called in, whose clock it keeps.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Outside a live runtime with timers.
+    /// Returns [`Error::Runtime`] outside a live runtime with timers.
     ///
     /// # Examples
     ///
@@ -713,18 +694,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// let (_client, stream) = tokio::io::duplex(1024);
     /// // A masked "Hello" that arrived with the request head.
     /// let leftover = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
-    /// let mut ws = WebSocket::from_upgraded(stream, &leftover, Connection::server());
+    /// let mut ws = WebSocket::from_upgraded(stream, &leftover, Connection::server()).unwrap();
     /// assert_eq!(ws.recv().await.transpose()?, Some(Message::text("Hello")));
     /// # Ok(())
     /// # }
     /// ```
-    pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
-        Self::from_upgraded_with_clock(
+    pub fn from_upgraded(
+        stream: S,
+        leftover: &[u8],
+        connection: Connection,
+    ) -> Result<Self, Error> {
+        Ok(Self::from_upgraded_with_clock(
             stream,
             leftover,
             connection,
-            own_clock().expect("a Tokio runtime with timers"),
-        )
+            own_clock()?,
+        ))
     }
 
     /// Continues an upgraded stream with a caller-supplied [`Clock`] for
@@ -740,12 +725,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         connection: Connection,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::opened(stream, Session::new(connection, leftover), clock)
+    }
+    pub(crate) fn opened(stream: S, driver: Session, clock: Arc<dyn Clock>) -> Self {
         Self {
             // budget: fixed: the connection, inline in its box
             core: Box::new(Core {
                 stream,
-                start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
-                driver: Pump::new(connection, leftover),
+                start: crate::keepalive::Epoch::new(
+                    &driver.phase.conn,
+                    straumr_time::now(clock.as_ref()),
+                ),
+                driver,
                 refusal: None,
                 output_end: crate::driver::OutputEnd::default(),
                 panicked: None,
@@ -776,18 +767,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let (a, b) = tokio::io::duplex(1024);
-    /// let server = WebSocket::from_upgraded(a, &[], Connection::server());
+    /// let server = WebSocket::from_upgraded(a, &[], Connection::server()).unwrap();
     /// let (recv, send) = server.split();
     /// assert_eq!(send.stats().frames_in, 0);
     /// assert_eq!(recv.state(), send.state());
     /// let server = recv.reunite(send).unwrap();
     /// let (mut recv, mut send) = server.split();
     /// let sender = tokio::spawn(async move {
-    ///     send.send_prepared(&PreparedMessage::text("tick")).await
+    ///     send.send(&PreparedMessage::text("tick")).await
     /// });
     /// let receiver = tokio::spawn(async move { recv.recv().await });
     ///
-    /// let mut client = WebSocket::from_upgraded(b, &[], Connection::try_client()?);
+    /// let mut client = WebSocket::from_upgraded(b, &[], Connection::try_client()?).unwrap();
     /// assert_eq!(client.recv().await.transpose()?, Some(Message::text("tick")));
     /// sender.await??;
     /// client.finish().await?;
@@ -814,7 +805,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// let (stream, _silent) = tokio::io::duplex(64);
-    /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     /// // The peer has said how often it will be heard from.
     /// ws.set_keepalive(Keepalive::new().with_idle_timeout(Duration::from_millis(20)));
     /// let end = ws.recv().await;
@@ -822,20 +813,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # }
     /// ```
     pub fn set_keepalive(&mut self, keepalive: Keepalive) {
-        // panic: retire the transport before propagating a clock failure.
-        let now = match catch_unwind(AssertUnwindSafe(|| self.core.elapsed())) {
-            Ok(now) => now,
-            Err(panic) => {
-                let timer = self.core.abort(crate::DriverAborted::KeepaliveClock);
-                self.wakers.fire();
-                discard(timer);
-                // panic: goes on in the caller, whose clock it came from.
-                resume_unwind(panic);
-            }
-        };
-        self.core.driver.conn.set_keepalive(keepalive, now);
-        // One that was polled and not dropped waits for what held then.
-        self.wakers.fire();
+        split::set_whole(self, keepalive);
     }
 
     /// The connection, for its state, counters, and limits.
@@ -848,13 +826,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// let (stream, _peer) = tokio::io::duplex(64);
-    /// let ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    /// let ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     /// assert!(ws.connection().is_open());
     /// # }
     /// ```
     #[must_use]
     pub fn connection(&self) -> &Connection {
-        &self.core.driver.conn
+        &self.core.driver.phase.conn
     }
 
     /// The stream.
@@ -867,6 +845,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         &self.core.stream
     }
 
+    /// Change transport settings. Direct I/O bypasses framing and invalidates delivery guarantees.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.core.stream
+    }
+
+    /// Release unused buffers and cached mask material.
+    pub fn release_memory(&mut self) {
+        self.core.driver.phase.conn.release_memory();
+    }
+
     /// The stream, giving up the connection. Input already read is lost.
     ///
     /// # Examples
@@ -877,7 +865,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// let (stream, _peer) = tokio::io::duplex(64);
-    /// let ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    /// let ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     /// let _: &tokio::io::DuplexStream = ws.get_ref();
     /// let _: tokio::io::DuplexStream = ws.into_inner();
     /// # }
@@ -1038,15 +1026,18 @@ macro_rules! sending {
             /// # #[tokio::main(flavor = "current_thread")]
             /// # async fn main() -> Result<(), straumr_ws::Error> {
             /// let (stream, _peer) = tokio::io::duplex(64);
-            /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+            /// let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
             /// ws.feed("one").await?;
             /// ws.feed("two").await?;
             /// ws.flush().await?; // one write for both
             /// # Ok(())
             /// # }
             /// ```
-            pub async fn feed(&mut self, message: impl Into<Message>) -> Result<(), Error> {
-                self.feed_item(Outgoing::Message(&message.into())).await
+            pub async fn feed<'a>(
+                &mut self,
+                message: impl Into<Outgoing<'a>>,
+            ) -> Result<(), Error> {
+                self.feed_item(message.into()).await
             }
 
             /// Writes everything queued and flushes the stream, even when the queue was empty.
@@ -1074,22 +1065,11 @@ macro_rules! sending {
             /// # Examples
             ///
             /// See the [module](self).
-            pub async fn send(&mut self, message: impl Into<Message>) -> Result<(), Error> {
+            pub async fn send<'a>(
+                &mut self,
+                message: impl Into<Outgoing<'a>>,
+            ) -> Result<(), Error> {
                 self.feed(message).await?;
-                self.flush().await
-            }
-
-            /// Sends a message encoded once for many receivers (servers only).
-            ///
-            /// # Errors
-            ///
-            /// As [`send`](Self::send).
-            ///
-            /// # Examples
-            ///
-            /// See [`WebSocket::split`].
-            pub async fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), Error> {
-                self.feed_item(Outgoing::Prepared(message)).await?;
                 self.flush().await
             }
 

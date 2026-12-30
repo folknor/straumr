@@ -11,7 +11,7 @@ use std::{
 };
 use straumr_test_support::{Peer, patience};
 use straumr_ws::{
-    AcceptPolicy, Deadline, Error, RequestRefusal,
+    AcceptPolicy, Error, RequestRefusal,
     blocking::{self, TimedSocket},
 };
 
@@ -78,9 +78,11 @@ fn a_blocking_refusal_arrives_in_front_of_unread_input() {
         // While there is this one, the client reads an end only after a shutdown.
         let _held = stream.get_ref().try_clone().unwrap();
         let server = thread::spawn(move || {
-            let deadline =
-                Deadline::after(straumr_time::Reading::system(), Duration::from_secs(60));
-            blocking::accept_until(stream, &AcceptPolicy::new(), deadline).map(drop)
+            let deadline = straumr_time::Cutoff::after(
+                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+                Duration::from_secs(60),
+            );
+            blocking::accept_until(stream, &AcceptPolicy::new(), &deadline).map(drop)
         });
         read_refusal(&mut client, status);
         drop(client);
@@ -147,7 +149,15 @@ fn a_client_that_never_closes_is_let_go() {
     client.write_all(&requests()[0].0).unwrap();
     let stream = TimedSocket::new(listener.accept().unwrap().0).unwrap();
     let begun = Instant::now();
-    let error = blocking::accept_until(stream, &AcceptPolicy::new(), Deadline::Never).unwrap_err();
+    let error = blocking::accept_until(
+        stream,
+        &AcceptPolicy::new(),
+        &straumr_time::Cutoff::after(
+            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            straumr_time::Timeout::Off,
+        ),
+    )
+    .unwrap_err();
     assert!(matches!(error, Error::Request(_)), "{error:?}");
     assert!(begun.elapsed() >= Duration::from_secs(1));
 }

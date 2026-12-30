@@ -14,6 +14,11 @@ static GLOBAL: Counting = Counting;
 
 /// Reads the peer's frames; what this end writes goes nowhere.
 struct Wire(Cursor<Vec<u8>>);
+impl straumr_time::BoundedIo for Wire {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)

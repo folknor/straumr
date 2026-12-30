@@ -289,7 +289,8 @@ mod asynchronous {
                         up.stream,
                         &up.leftover,
                         ws::Upgrade::recover(state).unwrap(),
-                    );
+                    )
+                    .unwrap();
                     let message = socket.recv().await.unwrap().unwrap();
                     socket.send(message).await.unwrap();
                 }
@@ -396,7 +397,8 @@ mod asynchronous {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
                     assert_eq!(tls.server_name.as_deref(), Some("localhost"));
                     let mut socket =
-                        ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+                        ws::tokio::WebSocket::from_upgraded(up.stream, &up.leftover, connection)
+                            .unwrap();
                     let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
                     socket.send(message).await.map_err(io::Error::other)?;
                     socket.finish().await.map_err(io::Error::other)

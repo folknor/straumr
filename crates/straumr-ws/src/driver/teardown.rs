@@ -1,86 +1,43 @@
 use super::*;
 
-/// A buffered stream can repeat an earlier write error on flush after
-/// shutdown reports NotConnected. Never restart shutdown between attempts.
-#[cfg(any(feature = "dial", feature = "tokio"))]
-#[derive(Clone, Copy, Default)]
-pub enum OutputEnd {
-    #[default]
-    /// Attempt transport shutdown.
-    Shutdown,
-    /// Check for a buffered write error after a disconnected shutdown.
-    Flush,
-}
-
-#[cfg(any(feature = "dial", feature = "tokio"))]
-impl OutputEnd {
-    /// None requests the fallback flush immediately. Once both Closes
-    /// are through, check for a ready error but do not wait for a peer
-    /// that has already left. Report the result through [`Attempts::shutdown`].
-    pub fn poll(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-        handshake_done: bool,
-        attempt: impl FnOnce(Self, &mut std::task::Context<'_>) -> Poll<io::Result<()>>,
-    ) -> Option<Poll<io::Result<()>>> {
-        use straumr_time::{Asked, ask};
-        // A dialled stream maps Interrupted to a yield. It has yet to
-        // check for a stored error, even after both Closes.
-        let result = match ask(cx, |cx| attempt(*self, cx)) {
-            Asked::Ready(result) => Poll::Ready(result),
-            Asked::Nothing => Poll::Pending,
-            Asked::PutOff => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
-        };
-        match (*self, result) {
-            (Self::Shutdown, Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::NotConnected => {
-                *self = Self::Flush;
-                None
-            }
-            (Self::Flush, Poll::Pending) if handshake_done => {
-                Some(Poll::Ready(Err(io::ErrorKind::NotConnected.into())))
-            }
-            (_, result) => Some(result),
-        }
-    }
-}
-
-impl Pump {
+impl Session {
     /// A graceful shutdown could flush abandoned bytes. Leave the transport for
     /// drop in that case. A failure before accepting any bytes still
     /// permits ending output. A panic disables even that attempt via the connection.
     pub(super) fn can_shut_down(&self) -> bool {
-        self.conn.transport_action() == crate::TransportAction::Shutdown
+        self.phase.conn.transport_action() == crate::TransportAction::Shutdown
     }
 
-    pub(super) fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
-        let late = self.conn.watch(now);
-        // Read + Write has no shutdown.
-        if turn.is_blocking() || !self.can_shut_down() {
+    pub(super) fn shutdown<const B: bool>(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts<B>,
+    ) -> Suspension<()> {
+        let late = self.phase.conn.watch(now);
+        if !self.can_shut_down() {
             return Ok(Ok(()));
         }
         match turn.shutdown.take() {
-            None => Err(Request::Shutdown),
-            Some(Poll::Pending) if late => Ok(Err(self.conn.close_timeout().into())),
-            Some(Poll::Pending) => Err(Request::Wait(self.conn.close_deadline())),
-            Some(Poll::Ready(Err(e))) if e.kind() == io::ErrorKind::Interrupted => {
-                if late {
-                    Ok(Err(self.conn.close_timeout().into()))
-                } else {
-                    Err(Request::Shutdown)
-                }
-            }
-            Some(Poll::Ready(said)) => Ok(self.said_goodbye(said)),
+            None => Err(self.end_request()),
+            Some(Output::Done(())) => Ok(self.said_goodbye(Ok(()))),
+            Some(Output::Failed(e)) => Ok(self.said_goodbye(Err(e))),
+            Some(_) if late => Ok(Err(self.phase.conn.close_timeout().into())),
+            Some(Output::Blocked(e)) => Ok(Err(
+                turn.interrupted(IoOperation::Shutdown, HandBack::timeout(e))
+            )),
+            Some(Output::Pending) => Err(Request::Wait(self.phase.conn.close_deadline())),
+            Some(Output::Interrupted | Output::Due(_)) => Err(self.end_request()),
         }
     }
 
     /// What has come of the end of the output, for good.
     pub(super) fn said_goodbye(&mut self, said: io::Result<()>) -> Result<(), Error> {
         let Err(error) = said else {
-            self.conn.shutdown_complete();
+            self.phase.conn.shutdown_complete();
             return Ok(());
         };
         let departed = self.departed(&error);
-        self.conn.shutdown_failed();
+        self.phase.conn.shutdown_failed();
         if departed {
             Ok(())
         } else {
@@ -91,10 +48,10 @@ impl Pump {
     /// The closing handshake, up to its outcome. What it failed with is held in
     /// [`Delivery::Ended`], for [`told`](Self::told). An error returned from here has
     /// settled nothing: the Close was refused, or a blocking stream timed out.
-    pub(super) fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
+    fn closing<const B: bool>(&mut self, now: Duration, turn: &mut Attempts<B>) -> Suspension<()> {
         turn.call = Call::Finish;
         if self.sendable(now).is_ok()
-            && let Err(e) = self.conn.close(CloseCode::NORMAL, "")
+            && let Err(e) = self.phase.conn.close(CloseCode::NORMAL, "")
         {
             return Ok(Err(Error::from(e)));
         }
@@ -103,23 +60,22 @@ impl Pump {
         // after the stream returned WouldBlock on a write or flush. Behind
         // the Close a Pong without room holds back nothing: the peer may
         // have stopped reading because its own Close is already here.
-        if turn.is_blocking()
-            && self.conn.close_pending()
+        if B && self.phase.conn.close_pending()
             && let Err(e) = self.drain(now, turn)?
             && e.interruption().is_some()
         {
             return Ok(Err(e));
         }
-        while !matches!(self.delivery, Delivery::Ended(Some(_))) {
+        while !matches!(self.phase.delivery, Delivery::Ended(Some(_))) {
             match self.receive(now, turn, Connection::poll_close_search, drop)? {
                 Ok(()) => {}
                 Err(Error::Closed) => break,
                 Err(e) if e.interruption().is_some() => return Ok(Err(e)),
-                Err(e) => self.delivery = Delivery::Ended(Some(e)),
+                Err(e) => self.phase.delivery = Delivery::Ended(Some(e)),
             }
         }
         // A blocking timeout can have left the Close of a failure to retry.
-        if self.conn.pending()
+        if self.phase.conn.pending()
             && let Err(e) = self.drain(now, turn)?
             && e.interruption().is_some()
         {
@@ -130,83 +86,55 @@ impl Pump {
 
     /// The first failure of the end that nobody has heard of, told once.
     pub(super) fn told(&mut self) -> Result<(), Error> {
-        let held = match &mut self.delivery {
+        let held = match &mut self.phase.delivery {
             Delivery::Ended(error) => error.take(),
             _ => None,
         };
-        let cut_short = self.cut_short.take().map(Error::Io);
+        let cut_short = self.phase.cut_short.take().map(Error::Io);
         held.or(cut_short).map_or(Ok(()), Err)
     }
 
-    /// The closing handshake, and for a pollable stream the end of it: unread input is
-    /// dropped until EOF or expiry, then the stream is shut down. Whatever failed is told
-    /// at last. A blocking caller owns transport teardown.
-    pub fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
-        if let Err(e) = self.handshake(now, turn)? {
+    /// Complete the WebSocket exchange and leave transport ownership to the caller.
+    pub fn handshake(&mut self, now: Duration, turn: &mut Attempts<true>) -> Suspension<()> {
+        if let Err(e) = self.closing(now, turn)? {
             return Ok(Err(e));
-        }
-        if !turn.is_blocking() && self.wait_for_peer(now) {
-            return Err(match turn.read {
-                // More can be there already, and nothing else would wake this call for it.
-                None | Some(ReadFeedback::Bytes(_)) => Request::Read(ReadPlan::Discard),
-                Some(_) => Request::Wait(self.conn.close_deadline()),
-            });
-        }
-        let ended = self.shutdown(now, turn)?;
-
-        Ok(self.told().and(ended))
-    }
-
-    /// `finish` for a blocking stream that can be ended, and then that end, in the order
-    /// of a pollable one: a server ends its output first and waits for the peer to do the
-    /// same, a client the other way round. Whatever failed is told at last. A timeout of the
-    /// stream comes back at once, and another call goes on.
-    pub fn end(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
-        if let Err(e) = self.handshake(now, turn)? {
-            return Ok(Err(e));
-        }
-        // A failed read alone ends a blocking stream. After a failed
-        // write both pumps can still end output if it is clean.
-        if !matches!(self.conn.output_loss(), Some(OutputLoss::Transport))
-            && self.can_shut_down()
-            && let Err(e) = self.goodbye(now, turn)?
-        {
-            if e.interruption().is_some() {
-                return Ok(Err(e));
-            }
-            self.conn.shutdown_failed();
-            if let Delivery::Ended(held) = &mut self.delivery {
-                held.get_or_insert(e);
-            }
-        }
-        // After a failed write nothing is on its way that a reset could still cost.
-        if self.wait_for_peer(now) {
-            if let Some(ReadFeedback::Timeout(e)) = turn.read.take() {
-                return Ok(Err(turn.interrupted(IoOperation::Read, e)));
-            }
-            return Err(Request::Read(ReadPlan::Discard));
         }
         Ok(self.told())
     }
 
-    /// Ends the output of a blocking stream. At the deadline there is one attempt that
-    /// does not wait.
-    pub(super) fn goodbye(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
-        use io::ErrorKind::{Interrupted, WouldBlock};
-        let Some(Poll::Ready(said)) = turn.shutdown.take() else {
-            return Err(Request::Shutdown);
-        };
-        match said {
-            Err(e) if matches!(e.kind(), Interrupted | WouldBlock) => {
-                if self.conn.watch(now) {
-                    Ok(Err(self.conn.close_timeout().into()))
-                } else if e.kind() == Interrupted || turn.cut {
-                    Err(Request::Shutdown)
-                } else {
-                    Ok(Err(turn.interrupted(IoOperation::Shutdown, e)))
-                }
-            }
-            said => Ok(self.said_goodbye(said)),
+    /// Finish both directions in the order requested by the connection.
+    /// The first failure survives waits and retryable interruptions.
+    pub fn finish<const B: bool>(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts<B>,
+    ) -> Suspension<()> {
+        if let Err(e) = self.closing(now, turn)? {
+            return Ok(Err(e));
         }
+        if !(B && matches!(self.phase.conn.output_loss(), Some(OutputLoss::Transport)))
+            && let Err(e) = self.shutdown(now, turn)?
+        {
+            if e.interruption().is_some() {
+                return Ok(Err(e));
+            }
+            if !B {
+                return Ok(self.told().and(Err(e)));
+            }
+            self.phase.conn.shutdown_failed();
+            if let Delivery::Ended(held) = &mut self.phase.delivery {
+                held.get_or_insert(e);
+            }
+        }
+        if self.wait_for_peer(now) {
+            return match turn.read.take() {
+                Some(ReadFeedback::Timeout(e)) => Ok(Err(
+                    turn.interrupted(IoOperation::Read, HandBack::timeout(e))
+                )),
+                None | Some(ReadFeedback::Bytes(_)) => Err(self.incoming(now, ReadPlan::Discard)),
+                Some(_) => Err(Request::Wait(self.phase.conn.close_deadline())),
+            };
+        }
+        Ok(self.told())
     }
 }

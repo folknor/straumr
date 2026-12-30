@@ -23,7 +23,7 @@ struct Goodbye {
 }
 impl Goodbye {
     /// `close` ends the stream, with the time of `clock`.
-    fn say<S: Read + Write>(
+    fn say<S: straumr_time::BoundedIo>(
         stream: S,
         clock: &Arc<HandClock>,
         close: impl Fn(&mut S) -> io::Result<()>,
@@ -92,6 +92,11 @@ impl Stuck {
         call.write(Timeout::Off, || Ok(Deadline::Never), attempt)
     }
 }
+impl straumr_time::BoundedIo for Stuck {
+    fn bounded(&self) -> bool {
+        true
+    }
+}
 impl Read for Stuck {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
         panic!("the Close is there already")
@@ -130,7 +135,7 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
 }
 
 /// Over TCP there can be room for the goodbye after all, and then it has to be there.
-fn without_room<S: Read + Write>(
+fn without_room<S: straumr_time::BoundedIo>(
     accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
     set_write_timeout: fn(&mut S, Timeout, bool),
     close: fn(&mut S) -> io::Result<()>,

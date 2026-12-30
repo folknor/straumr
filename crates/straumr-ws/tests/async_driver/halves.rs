@@ -110,7 +110,7 @@ fn test_async_waker_that_polls_inline_does_not_deadlock() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let ws = WebSocket::from_upgraded(io, &[], Connection::server());
+            let ws = WebSocket::from_upgraded(io, &[], Connection::server()).unwrap();
             let (recv, mut send) = ws.split();
             let inline = Arc::new(Inline {
                 half: Mutex::new(Some(recv)),
@@ -141,8 +141,9 @@ async fn test_async_sender_finishes_the_receivers_echo() {
         s.stuck_flush = true;
         s.input = client_frame(0x8, true, b"");
     });
-    let (mut recv, mut send) =
-        WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], Connection::server())
+        .unwrap()
+        .split();
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let wake = Waker::from(Arc::clone(&count));
     let mut cx = Context::from_waker(&wake);
@@ -168,7 +169,7 @@ async fn test_async_halves_tell_each_other() {
     for close in [false, true] {
         let stream = Eager::default();
         stream.set(|s| s.stuck_write = true);
-        let ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+        let ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
         let (mut recv, mut send) = ws.split();
         send.feed(vec![0u8; 70_000]).await.unwrap();
         let count = Arc::new(Count(AtomicUsize::new(0)));
@@ -206,7 +207,7 @@ async fn test_async_halves_tell_each_other() {
 async fn test_async_wake_before_the_read_survives_it() {
     let stream = Eager::default();
     stream.set(|s| s.yielding_writes = true);
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     ws.feed("x").await.unwrap();
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&count));
@@ -233,7 +234,9 @@ async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
     let conn = Connection::server()
         .with_limits(limits)
         .with_keepalive(Keepalive::new().with_message_timeout(straumr_time::Timeout::Off));
-    let (mut recv, send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+    let (mut recv, send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+        .unwrap()
+        .split();
     assert!(matches!(recv.recv().await, Some(Ok(Message::Ping(_)))));
     assert!(once(pin!(recv.recv())).await.is_pending());
     assert_eq!(send.stats().data_frames_in(), 51);
@@ -245,7 +248,9 @@ async fn test_async_split_observes_an_unfinished_flood_and_reunites() {
     assert_eq!(recv.limits(), send.limits());
 
     let (second, wrong_send) =
-        WebSocket::from_upgraded(Eager::default(), &[], Connection::server()).split();
+        WebSocket::from_upgraded(Eager::default(), &[], Connection::server())
+            .unwrap()
+            .split();
     let (recv, wrong_send) = recv.reunite(wrong_send).unwrap_err();
     second.reunite(wrong_send).unwrap();
     let mut ws = recv.reunite(send).unwrap();
@@ -261,7 +266,9 @@ async fn test_async_a_contender_is_not_a_transport_wake() {
         let stream = Eager::default();
         let conn = Connection::server()
             .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
-        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+            .unwrap()
+            .split();
         assert!(once(pin!(recv.recv())).await.is_pending());
         paused::pass(Duration::from_secs(2)).await;
         let wakes = Arc::new(Count(AtomicUsize::new(0)));
@@ -300,7 +307,9 @@ async fn test_async_sink_contends_with_receive() {
     for peer_close in [false, true] {
         let stream = Eager::default();
         let conn = Connection::server().with_limits(Limits::new().with_max_output(4));
-        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
+        let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn)
+            .unwrap()
+            .split();
         poll_fn(|cx| send.poll_ready_unpin(cx)).await.unwrap();
         let back = Arc::new(Mutex::new(None));
         let holder = Arc::clone(&back);
@@ -362,8 +371,9 @@ async fn test_async_failed_sender_wakes_a_quiet_receiver() {
     for (way, fails) in ways {
         let stream = Eager::default();
         stream.set(fails);
-        let (mut recv, mut send) =
-            WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+        let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server())
+            .unwrap()
+            .split();
         let wakes = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut receive = pin!(recv.recv());

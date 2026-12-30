@@ -13,8 +13,8 @@ use std::{future::poll_fn, io, pin::Pin, sync::Arc};
 
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, Deadline, DialError,
-    Error, HeadReadError, Keepalive, Message, blocking, tokio as ws,
+    AcceptPolicy, ClientHandshake, ClientOpening, Clock, Connection, Cutoff, DialError, Error,
+    HeadReadError, Keepalive, Message, blocking, tokio as ws,
 };
 
 use crate::{
@@ -203,7 +203,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Behind for ws::Web
         self.recv().await
     }
 }
-impl<S: io::Read + io::Write> Behind for blocking::WebSocket<S> {
+impl<S: straumr_time::BoundedIo> Behind for blocking::WebSocket<S> {
     async fn next(&mut self) -> Option<Result<Message, Error>> {
         match self.read() {
             Err(Error::Closed) => None,
@@ -586,7 +586,10 @@ fn openings(data: &[u8], marks: &mut Marks) {
         Mode::TimedConnect | Mode::TimedAccept => {
             let stream = drivers::open(line.clone(), shared(), keepalive()).into_inner();
             // Each has a form with a time of its own and one with the default.
-            let (until, end) = (how & 1 == 0, Deadline::Never);
+            let (until, end) = (
+                how & 1 == 0,
+                &Cutoff::after(shared(), straumr_time::Timeout::Off),
+            );
             let opened = opened(match mode {
                 Mode::TimedConnect if until => {
                     blocking::connect_until(stream, HOST, "/", &options(), end).map(|(ws, _)| ws)
@@ -602,8 +605,9 @@ fn openings(data: &[u8], marks: &mut Marks) {
         Mode::BlockingDial | Mode::Over => futures_lite::future::block_on(async {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
-                let end = Deadline::Never;
-                let over = blocking::connect_over(stream, HOST, "/", &options(), end);
+                let end = &Cutoff::after(shared(), straumr_time::Timeout::Off);
+                let over =
+                    blocking::connect_until(blocking::Untimed(stream), HOST, "/", &options(), end);
                 return done(&line, opened(over).map(|(ws, _)| ws)).await;
             }
             let dialer = drivers::dialer(line.clone(), false, shared())

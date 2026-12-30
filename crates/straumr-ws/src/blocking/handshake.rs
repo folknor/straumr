@@ -1,186 +1,43 @@
 use super::*;
-use crate::Negotiated;
-use crate::driver::opening::{self, OpeningIo, RefusingIo};
-use std::task::Context;
-use straumr_time::{Cutoff, Way, over};
+use crate::{
+    Negotiated,
+    driver::opening::{self, Phase, Progress},
+};
+use port::Blocking;
+use straumr_time::{Cutoff, TransportTimeout, WritePolicy};
 
-/// A punctual opening may additionally override the stream's own timeouts.
-/// The same probe follows the stream after the HTTP switch.
-enum Mode<S> {
-    BestEffort,
-    #[cfg(test)]
-    Scripted(Arc<dyn Clock>, bool),
-    Punctual(fn(&S) -> bool),
-    Override(fn(&S) -> bool),
-}
-
-impl<S> Mode<S> {
-    fn clock(&self) -> &Arc<dyn Clock> {
-        #[cfg(test)]
-        if let Self::Scripted(clock, _) = self {
-            return clock;
+fn run<S: BoundedIo, P: Phase>(
+    phase: P,
+    deadline: &Cutoff,
+    transport: TransportTimeout,
+    mut port: Blocking<'_, S, impl FnMut(&mut S, Goodbye) -> io::Result<()>>,
+) -> P::Done {
+    let clock = deadline.clock();
+    assert!(
+        straumr_time::BlockingClock::supports(clock.as_ref()),
+        "a blocking WebSocket needs an independent clock"
+    );
+    let now = || straumr_time::now(clock.as_ref());
+    let mut session = Session::opening(phase, deadline.end());
+    loop {
+        let bounded = port.stream.bounded();
+        let at = now();
+        let request = match session.next(bounded, at, |end| end.passed(at).then_some(at)) {
+            Ok(request) => request,
+            Err(result) => return result,
+        };
+        let limit = Some(Bound {
+            cutoff: Cutoff::from_engine(Arc::clone(clock), request.deadline()),
+            write: WritePolicy::HardStop,
+            transport: if bounded {
+                transport
+            } else {
+                TransportTimeout::Keep
+            },
+        });
+        if let Progress::Done(done) = session.attempt(&mut port, request, limit, now) {
+            return done;
         }
-        SystemClock::shared()
-    }
-
-    fn probe(&self) -> Option<fn(&S) -> bool> {
-        match self {
-            Self::BestEffort => None,
-            #[cfg(test)]
-            Self::Scripted(_, bounded) => bounded.then_some(|_| true),
-            Self::Punctual(probe) | Self::Override(probe) => Some(*probe),
-        }
-    }
-
-    fn upgraded(self, stream: S, connection: Connection) -> WebSocket<S>
-    where
-        S: Read + Write,
-    {
-        let mut socket = WebSocket::from_upgraded(stream, &[], connection);
-        socket.bounded = self.probe();
-        socket
-    }
-}
-
-/// A stream that has until `end` for everything together.
-///
-/// That is on the clock of the system, and nobody can give another. A [`TimedSocket`] waits in the
-/// system: a [`Clock`](crate::Clock) that somebody moves could tell the time, and its
-/// sleeps could not end the wait. So the functions that take a time take a [`Deadline`], where those of
-/// the Tokio driver take a [`Cutoff`](crate::Cutoff).
-struct By<'a, S> {
-    stream: &'a mut S,
-    end: Deadline,
-    /// That of the whole opening, where `end` was capped.
-    whole: Deadline,
-    mode: &'a Mode<S>,
-    interruptions: straumr_time::Budget,
-    read: Operation,
-    write: Operation,
-}
-
-impl<'a, S> By<'a, S> {
-    fn new(stream: &'a mut S, end: Deadline, mode: &'a Mode<S>) -> Self {
-        Self {
-            stream,
-            end,
-            whole: end,
-            mode,
-            interruptions: straumr_time::Budget::default(),
-            read: Operation::default(),
-            write: Operation::default(),
-        }
-    }
-
-    /// Looks at the time before every call of the stream, also one that is made again.
-    fn call<T>(
-        &mut self,
-        way: Way,
-        mut call: impl FnMut(&mut S) -> io::Result<T>,
-    ) -> Poll<io::Result<T>> {
-        loop {
-            before(self.end, self.mode.clock().as_ref())?;
-            let bound = Bound {
-                cutoff: straumr_time::Cutoff::from_engine(Arc::clone(self.mode.clock()), self.end),
-                write: straumr_time::WritePolicy::HardStop,
-                transport: if matches!(self.mode, Mode::Override(_)) {
-                    straumr_time::TransportTimeout::Ignore
-                } else {
-                    straumr_time::TransportTimeout::Keep
-                },
-            };
-            let operation = match way {
-                Way::Read => &mut self.read,
-                Way::Write => &mut self.write,
-            };
-            let result = operation.within_io(Some(bound), || call(self.stream));
-            match self.interruptions.observe(result) {
-                Err(error) if straumr_time::is_deferred(&error) => {
-                    // The last look can itself exhaust a turn after expiry.
-                    before(self.end, self.mode.clock().as_ref())?;
-                    return Poll::Ready(Err(error));
-                }
-                Err(error)
-                    if operation.cut(&error) == Some(straumr_time::Cut::BoundElapsed)
-                        && operation.resume_paced(&error) => {}
-                // A write is made again only after `WouldBlock`. This is the end of the stream, and
-                // not that of any time here.
-                Err(error) if way == Way::Write && error.kind() == io::ErrorKind::TimedOut => {
-                    return Poll::Ready(Err(over(error)));
-                }
-                result => return Poll::Ready(result),
-            }
-        }
-    }
-}
-
-impl<S: Read + Write> OpeningIo for By<'_, S> {
-    fn poll_read(&mut self, _: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(Way::Read, |stream| stream.read(chunk))
-    }
-
-    fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        self.call(Way::Write, |stream| stream.write(bytes))
-    }
-
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.call(Way::Write, S::flush)
-    }
-
-    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
-        self.end = self.whole.min(Deadline::after(
-            straumr_time::now(self.mode.clock().as_ref()),
-            time,
-        ));
-        None
-    }
-
-    fn expired(&self) -> bool {
-        before(self.end, self.mode.clock().as_ref()).is_err()
-    }
-
-    fn bounded(&self) -> bool {
-        self.mode.probe().is_some_and(|probe| probe(self.stream))
-    }
-
-    fn in_time(&self) -> io::Result<()> {
-        before(self.whole, self.mode.clock().as_ref())
-    }
-}
-
-fn before(end: Deadline, clock: &dyn Clock) -> io::Result<()> {
-    if end.passed(straumr_time::now(clock)) {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    Ok(())
-}
-
-impl<S: Punctual> RefusingIo for By<'_, S> {
-    fn goodbye(&mut self) -> io::Result<()> {
-        match self.call(Way::Write, |stream| stream.say_goodbye(false)) {
-            Poll::Ready(done) => done,
-            Poll::Pending => unreachable!("blocking call"),
-        }
-    }
-    fn poll_end_output(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // The peer has the refusal without it, so its failure or a timeout is no reason to
-        // leave out the end of the socket, which waits for nobody.
-        Poll::Ready(self.interruptions.observe(self.stream.shut_output()))
-    }
-
-    fn poll_discard(&mut self, _: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.call(Way::Read, |stream| stream.discard(chunk))
-    }
-}
-
-// The operations of `By` always complete on the first poll, and it has no
-// cutoff to yield to. No executor or runtime is needed for this
-// instantiation of the driver.
-fn complete<T>(work: impl Future<Output = T>) -> T {
-    use std::{pin::pin, task::Waker};
-    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result,
-        Poll::Pending => unreachable!("blocking I/O never yields"),
     }
 }
 
@@ -243,88 +100,83 @@ pub fn accept_with<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    accept_by(stream, policy, by_default(), Mode::Punctual(S::bounded))
+    accept_by(stream, policy, &by_default(), TransportTimeout::Keep)
 }
 
-fn by_default() -> Deadline {
-    // real-time: see `By`.
-    Deadline::after(
-        straumr_time::now(SystemClock::shared().as_ref()),
-        crate::OPENING_TIMEOUT,
-    )
+fn by_default() -> Cutoff {
+    Cutoff::after(Arc::clone(SystemClock::shared()), crate::OPENING_TIMEOUT)
 }
 
-/// As [`accept_with`], with one absolute deadline for all of it, on the clock of
-/// `Instant::now`. [`Deadline::after`] makes one of a timeout, also of [`straumr_time::Timeout::Off`], which is
-/// no limit at all. Over the stream of `dial`, which waits by the clock of its
-/// `Dialer`, that clock has to go on together with the system's. The timeouts of the
-/// stream play no part and are as they were afterwards. Once this has seen that `deadline`
-/// has passed it sends nothing more. What it was sending then can still arrive, also if
-/// the opening fails for that. If it fails, the stream is dropped, and clones of its socket
-/// stay open and non-blocking: see [`TimedSocket`]. After a refusal the output is shut down for them
-/// as well.
+/// As [`accept_with`], overriding the stream timeouts for the opening.
+/// The connection inherits the cutoff clock. Use an independent clock
+/// that advances with the transport. The same clock preserves the exact deadline.
 ///
 /// # Errors
 ///
 /// Returns an I/O timeout if the deadline elapses, or an error from
 /// [`accept_with`].
 ///
+/// # Panics
+///
+/// If the cutoff clock depends on an executor to advance.
+///
 /// # Examples
 ///
 /// ```
-/// use std::{net::{TcpListener, TcpStream}, time::{Duration, Instant}};
-/// use straumr_ws::{AcceptPolicy, Deadline, blocking::{self, TimedSocket}};
+/// use std::{net::{TcpListener, TcpStream}, time::Duration};
+/// use straumr_ws::{AcceptPolicy, Cutoff, blocking::{self, TimedSocket}};
 ///
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
-/// let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_millis(10));
-/// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), deadline);
+/// let deadline = Cutoff::after(std::sync::Arc::clone(straumr_time::SystemClock::shared()), Duration::from_millis(10));
+/// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), &deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn accept_until<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
-    deadline: Deadline,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    accept_by(stream, policy, deadline, Mode::Override(S::bounded))
+    accept_by(stream, policy, deadline, TransportTimeout::Ignore)
 }
 
 fn accept_by<S: Punctual>(
     mut stream: S,
     policy: &AcceptPolicy,
-    end: Deadline,
-    mode: Mode<S>,
+    deadline: &Cutoff,
+    transport: TransportTimeout,
 ) -> Result<(WebSocket<S>, Negotiated), Error> {
-    let mut opening = By::new(&mut stream, end, &mode);
-    let connection = crate::conn::fresh_id();
-    let opened = complete(opening::accept(&mut opening, policy, connection));
-    let accepted = complete(opening::complete_accept(&mut opening, connection, opened))?;
-    // The time can run out behind the last write.
-    opening
-        .in_time()
-        .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
-    let ws = mode.upgraded(stream, accepted.connection);
-    Ok((ws, accepted.handshake))
-}
-
-fn by<S, T>(
-    stream: &mut S,
-    end: Deadline,
-    mode: &Mode<S>,
-    handshake: impl FnOnce(&mut By<'_, S>) -> Result<T, Error>,
-) -> Result<T, Error>
-where
-    S: Read + Write,
-{
-    let mut opening = By::new(stream, end, mode);
-    let value = handshake(&mut opening)?;
-    // The time can run out behind the last read or write.
-    opening
-        .in_time()
-        .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
-    Ok(value)
+    let phase = opening::Server::new(policy);
+    let phase_id = phase.id;
+    let (driver, request) = run(
+        phase,
+        deadline,
+        transport,
+        Blocking {
+            stream: &mut stream,
+            calls: &mut Operations::default(),
+            discard: S::discard,
+            end: |stream: &mut S, goodbye| {
+                let result = stream.say_goodbye(goodbye);
+                if let Err(e) = result {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                    crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::Goodbye(
+                        e.kind(),
+                    ))
+                    .send(phase_id);
+                }
+                stream.shut_output()
+            },
+        },
+    )?;
+    Ok((
+        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        request,
+    ))
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for
@@ -336,8 +188,8 @@ where
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over,
 /// [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
-/// [`Error::Setup`] if the random source fails. After a transport write failure the server
-/// has up to a second to say why, and its refusal is the error then. A deferral or an
+/// [`Error::Setup`] if the random source fails. After a transport write failure a bounded stream
+/// can wait up to a second for a refusal. An untimed stream returns the failure at once. A deferral or an
 /// impossible byte count ends the opening immediately.
 ///
 /// # Examples
@@ -366,7 +218,7 @@ where
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn connect<S: Punctual>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
+pub fn connect<S: BoundedIo>(stream: S, host: &str, path: &str) -> Result<WebSocket<S>, Error> {
     let handshake = ClientHandshake::template();
     connect_with(stream, host, path, &handshake).map(|(ws, _)| ws)
 }
@@ -400,7 +252,7 @@ pub fn connect<S: Punctual>(stream: S, host: &str, path: &str) -> Result<WebSock
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn connect_with<S: Punctual>(
+pub fn connect_with<S: BoundedIo>(
     stream: S,
     host: &str,
     path: &str,
@@ -410,8 +262,8 @@ pub fn connect_with<S: Punctual>(
         stream,
         crate::Destination::new(host, path)?,
         handshake,
-        by_default(),
-        Mode::Punctual(S::bounded),
+        &by_default(),
+        TransportTimeout::Keep,
     )
 }
 
@@ -422,96 +274,59 @@ pub fn connect_with<S: Punctual>(
 ///
 /// Returns an I/O timeout on expiry, or an error from [`connect_with`].
 ///
+/// # Panics
+///
+/// If the cutoff clock depends on an executor to advance.
+///
 /// # Examples
 ///
 /// See [`accept_until`].
-pub fn connect_until<S: Punctual>(
+pub fn connect_until<S: BoundedIo>(
     stream: S,
     host: &str,
     path: &str,
     handshake: &crate::ClientOptions,
-    deadline: Deadline,
+    deadline: &Cutoff,
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
     connect_by(
         stream,
         crate::Destination::new(host, path)?,
         handshake,
         deadline,
-        Mode::Override(S::bounded),
+        TransportTimeout::Ignore,
     )
 }
 
-/// As [`connect_with`] over any stream, also one that is not [`Punctual`]: one that keeps a
-/// deadline by itself, a tunnel, or any TLS over those.
-///
-/// **Only the stream can end a wait.** One that asks `straumr_time::TransportWaits` how long it may wait
-/// also has until `deadline`. Over any other, such as a bare `TcpStream`, that is looked at between
-/// the calls, and a server that says nothing keeps this thread for as long as the stream does. The
-/// timeouts of the stream hold as well, so give it some. The clock is that of `Instant::now`, and
-/// [`Deadline::Never`] leaves it all to the stream.
-///
-/// # Errors
-///
-/// As [`connect_with`]. But if the request cannot be written that is the error at once, since to
-/// look for an answer could take for ever.
-///
-/// # Examples
-///
-/// ```
-/// use std::{net::TcpStream, time::{Duration, Instant}};
-/// use straumr_ws::{ClientHandshake, Deadline, blocking};
-/// # use straumr_ws::blocking::TimedSocket;
-///
-/// # let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-/// # let addr = listener.local_addr()?.to_string();
-/// # let server = std::thread::spawn(move || {
-/// #     blocking::accept(TimedSocket::new(listener.accept().unwrap().0).unwrap()).unwrap();
-/// # });
-/// let stream = TcpStream::connect(&addr)?;
-/// stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-/// stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-/// let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_secs(10));
-/// let hs = ClientHandshake::template();
-/// let (ws, _) = blocking::connect_over(stream, &addr, "/", &hs, deadline)?;
-/// # drop(ws);
-/// # server.join().unwrap();
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn connect_over<S: Read + Write>(
-    stream: S,
-    host: &str,
-    path: &str,
-    handshake: &crate::ClientOptions,
-    deadline: Deadline,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
-    connect_by(
-        stream,
-        crate::Destination::new(host, path)?,
-        handshake,
-        deadline,
-        Mode::BestEffort,
-    )
-}
-
-fn connect_by<S: Read + Write>(
+fn connect_by<S: BoundedIo>(
     mut stream: S,
     destination: crate::Destination<'_>,
     handshake: &crate::ClientOptions,
-    end: Deadline,
-    mode: Mode<S>,
+    deadline: &Cutoff,
+    transport: TransportTimeout,
 ) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error> {
-    let (connection, protocol) = by(&mut stream, end, &mode, |opening| {
-        complete(opening::connect(opening, destination, handshake))
-    })?;
-    let ws = mode.upgraded(stream, connection);
-    Ok((ws, protocol))
+    let client = opening::client(destination, handshake)?;
+    let (driver, protocol) = run(
+        opening::Client::new(client),
+        deadline,
+        transport,
+        Blocking {
+            stream: &mut stream,
+            calls: &mut Operations::default(),
+            end: pump::no_end::<S>,
+            discard: S::read,
+        },
+    )?;
+    Ok((
+        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        protocol,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::is_timeout;
     use std::time::Instant;
+    use straumr_time::Deadline;
 
     #[test]
     fn an_opening_deferral_never_looks_for_a_last_answer() {
@@ -521,6 +336,11 @@ mod tests {
             clock: Arc<straumr_test_support::HandClock>,
             calls: usize,
             interrupt: bool,
+        }
+        impl BoundedIo for &mut Stops {
+            fn bounded(&self) -> bool {
+                true
+            }
         }
         impl Stops {
             fn stop(&mut self) -> io::Error {
@@ -573,8 +393,8 @@ mod tests {
                     &mut stream,
                     crate::Destination::new("a", "/").unwrap(),
                     &sample_options(),
-                    end,
-                    Mode::Scripted(clock.handle(), true),
+                    &Cutoff::from_engine(clock.handle(), end),
+                    TransportTimeout::Keep,
                 )
                 .unwrap_err();
                 assert_eq!(
@@ -604,8 +424,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_next_read_decides_whether_to_wait_after_a_failed_write() {
+        struct Changing(bool);
+        impl BoundedIo for Changing {
+            fn bounded(&self) -> bool {
+                self.0
+            }
+        }
+        impl Read for Changing {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(self.0, "an unbounded read could hang here");
+                b"HTTP/1.1 503 Not now\r\n\r\n".as_slice().read(buf)
+            }
+        }
+        impl Write for Changing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0 = !self.0;
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("nothing written")
+            }
+        }
+        let open =
+            |before| connect_with(Changing(before), "a", "/", &sample_options()).unwrap_err();
+        assert!(matches!(open(false), Error::Refused(r) if r.status() == 503));
+        assert!(matches!(open(true), Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    }
+
     /// Fails to write, or to flush what it took, and then reads this.
+    impl BoundedIo for Broken<'_> {
+        fn bounded(&self) -> bool {
+            self.bounded
+        }
+    }
     struct Broken<'a> {
+        bounded: bool,
         kind: io::ErrorKind,
         flush: bool,
         reply: &'a [u8],
@@ -648,6 +503,7 @@ mod tests {
                 for reply in [REFUSAL, SWITCH, &REFUSAL[..40], b""] {
                     let clock = straumr_test_support::HandClock::new();
                     let stream = Broken {
+                        bounded,
                         clock: std::sync::Arc::clone(&clock),
                         kind,
                         flush,
@@ -659,8 +515,8 @@ mod tests {
                         stream,
                         crate::Destination::new("a", "/").unwrap(),
                         &handshake,
-                        end,
-                        Mode::Scripted(clock.handle(), bounded),
+                        &Cutoff::from_engine(clock.handle(), end),
+                        TransportTimeout::Keep,
                     );
                     let error = opened.map(drop).unwrap_err();
                     // This one says that the time is over, and not that anything was lost.
@@ -693,23 +549,7 @@ mod tests {
 
     #[test]
     fn guide_opening_cap_respects_the_remaining_budget() {
-        let clock = straumr_test_support::HandClock::new();
-        let mut stream = std::io::Cursor::new(Vec::<u8>::new());
-        let mode = Mode::Scripted(clock.handle(), true);
-        let end = Deadline::after(clock.time(), Duration::from_secs(5));
-        clock.advance(Duration::from_secs(2));
-        for limit in [1, 8] {
-            let mut opening = By::new(&mut stream, end, &mode);
-            assert!(
-                opening
-                    .cap(straumr_time::Timeout::After(Duration::from_secs(limit)))
-                    .is_none()
-            );
-            assert_eq!(
-                opening.end.left(clock.time()),
-                straumr_time::Remaining::For(Duration::from_secs(limit.min(3)))
-            );
-        }
+        opening::check_cap();
     }
 
     /// The read had begun in time. Whichever time it was that ran out meanwhile is told of.
@@ -727,6 +567,7 @@ mod tests {
         ] {
             let clock = straumr_test_support::HandClock::new();
             let stream = Broken {
+                bounded: true,
                 clock: std::sync::Arc::clone(&clock),
                 kind: io::ErrorKind::BrokenPipe,
                 flush: false,
@@ -738,8 +579,8 @@ mod tests {
                 stream,
                 crate::Destination::new("a", "/").unwrap(),
                 &handshake,
-                end,
-                Mode::Scripted(clock.handle(), true),
+                &Cutoff::from_engine(clock.handle(), end),
+                TransportTimeout::Keep,
             );
             let error = opened.map(drop).unwrap_err();
             if whole == SHORT.into() {
@@ -752,6 +593,61 @@ mod tests {
 
     /// The time runs out behind the last read, where no later one notices.
     #[test]
+    fn a_late_success_expires_but_a_transport_error_survives() {
+        struct Reply {
+            clock: Arc<straumr_test_support::HandClock>,
+            fail: bool,
+            written: usize,
+        }
+        impl BoundedIo for &mut Reply {
+            fn bounded(&self) -> bool {
+                true
+            }
+        }
+        impl Write for Reply {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.written += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Reply {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.clock.advance(Duration::from_secs(1));
+                if self.fail {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".as_slice().read(bytes)
+            }
+        }
+        for seconds in 0..=2 {
+            for fail in [true, false] {
+                let clock = straumr_test_support::HandClock::new();
+                let end = Cutoff::after(clock.handle(), Duration::from_secs(seconds));
+                let mut stream = Reply {
+                    clock,
+                    fail,
+                    written: 0,
+                };
+                let result =
+                    connect_until(&mut stream, "a", "/", &sample_options(), &end).map(drop);
+                assert_eq!(stream.written == 0, seconds == 0);
+                if seconds > 0 && fail {
+                    assert!(
+                        matches!(result, Err(Error::Io(e)) if e.kind()==io::ErrorKind::ConnectionReset)
+                    );
+                } else if seconds < 2 {
+                    assert!(result.unwrap_err().is_timeout());
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_opening_that_ends_late_has_timed_out() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -759,53 +655,25 @@ mod tests {
         let clock = straumr_test_support::HandClock::new();
         let step = Duration::from_millis(5);
         let deadline = Deadline::after(clock.time(), step);
-        let late = |opening: &mut By<'_, TimedSocket>| {
-            clock.advance(step);
-            assert!(opening.in_time().is_err());
-        };
-        let error = by(
-            &mut socket,
-            deadline,
-            &Mode::Scripted(clock.handle(), true),
-            |opening| {
-                late(opening);
-                // Whatever room there is, the peer hears nothing of it any more.
-                let written = opening.call(Way::Write, |stream| stream.write(b"late"));
-                assert!(matches!(written, Poll::Ready(Err(e)) if is_timeout(&e)));
-                Ok(())
-            },
-        );
-        assert!(error.unwrap_err().is_timeout());
-        // A failure of its own is not replaced.
-        let error = by::<_, ()>(
-            &mut socket,
-            deadline,
-            &Mode::Scripted(clock.handle(), true),
-            |opening| {
-                late(opening);
-                Err(Error::Closed)
-            },
-        );
-        assert!(matches!(error, Err(Error::Closed)));
-        let hour = Deadline::after(clock.time(), Duration::from_secs(3600));
-        assert_eq!(
-            by(
-                &mut socket,
-                hour,
-                &Mode::Scripted(clock.handle(), true),
-                |_| Ok(1)
-            )
-            .unwrap(),
-            1
-        );
+        let end = Cutoff::from_engine(clock.handle(), deadline);
+        clock.advance(step);
+        assert!(end.expired());
+        let error =
+            connect_until(Untimed(&mut socket), "a", "/", &sample_options(), &end).unwrap_err();
+        assert!(error.is_timeout());
+        socket.set_write_timeout(straumr_time::Timeout::After(step));
+        socket.write_all(b"still open").unwrap();
         // Nothing comes, and the socket itself would wait for ever.
         // real-time: the real socket waits in the operating system.
         let soon = Instant::now() + Duration::from_millis(20);
         let error = accept_by(
             socket,
             &AcceptPolicy::new(),
-            Deadline::At(straumr_time::TimeBase::System.reading(soon)),
-            Mode::Punctual(BoundedIo::bounded),
+            &Cutoff::from_engine(
+                Arc::clone(SystemClock::shared()),
+                Deadline::At(straumr_time::TimeBase::System.reading(soon)),
+            ),
+            TransportTimeout::Keep,
         );
         assert!(error.unwrap_err().is_timeout());
         // real-time: the system clock also bounds this accept.

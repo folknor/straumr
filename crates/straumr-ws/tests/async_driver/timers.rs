@@ -231,7 +231,7 @@ fn test_async_halves_on_two_runtimes_have_one_time() {
     let idle = Duration::from_secs(60);
     let conn = Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(idle));
     let (mut recv, mut send) =
-        one.block_on(async { WebSocket::from_upgraded(stream, &[], conn).split() });
+        one.block_on(async { WebSocket::from_upgraded(stream, &[], conn).unwrap().split() });
     let mut receive = pin!(recv.recv());
     let mut close = pin!(send.close(CloseCode::NORMAL, ""));
     // Whose hour ahead would be past the close timeout of the first poll.
@@ -308,7 +308,7 @@ async fn test_async_huge_timers_neither_panic_nor_fire() {
     );
     let stream = Eager::default();
     stream.set(|s| s.quiet = true);
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     assert!(once(pin!(ws.recv())).await.is_pending());
     assert!(ws.connection().next_deadline().is_some());
 }
@@ -323,7 +323,7 @@ async fn test_async_endless_empty_continuations_time_out() {
         s.write_at_most = 64;
         s.endless = client_frame(0x0, false, b"").repeat(10);
     });
-    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     let start = Instant::now();
     let mut receive = pin!(ws.recv());
     let error = loop {
@@ -344,7 +344,7 @@ async fn test_async_a_spent_task_is_not_an_idle_peer() {
     let (stream, mut peer) = duplex(4096);
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(10)));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     paused::pass(Duration::from_secs(60)).await;
     peer.write_all(&client_frame(0x1, true, b"here"))
         .await
@@ -371,7 +371,7 @@ async fn test_async_abandoned_receive_does_not_spin_the_sender() {
     stream.set(|s| s.stuck_write = true);
     let keepalive = Keepalive::new().with_idle_timeout(Duration::from_secs(2));
     let conn = Connection::server().with_keepalive(keepalive);
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
     assert!(once(pin!(recv.recv())).await.is_pending());
     let start = Instant::now();
     assert!(matches!(
@@ -391,7 +391,7 @@ async fn test_async_sender_keeps_the_receivers_timer() {
         .with_close_timeout(straumr_time::Timeout::Off)
         .with_idle_timeout(Duration::from_secs(10));
     let conn = Connection::server().with_keepalive(keepalive);
-    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
     let mut close = pin!(send.close(CloseCode::NORMAL, ""));
     assert!(once(close.as_mut()).await.is_pending());
     let count = Arc::new(Count(AtomicUsize::new(0)));
@@ -411,7 +411,7 @@ async fn test_async_keepalive_pings_then_gives_up() {
         .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
         .with_idle_timeout(Duration::from_secs(75));
     let conn = Connection::server().with_keepalive(keepalive);
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
     let start = Instant::now();
     let watch = async {
         let mut ping = [0; 10];
@@ -491,7 +491,7 @@ async fn test_async_trickled_frames_time_out() {
                 .with_idle_timeout(Duration::from_secs(20))
                 .with_message_timeout(Duration::from_secs(60)),
         );
-        let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+        let mut ws = WebSocket::from_upgraded(stream, &[], conn).unwrap();
         let start = Instant::now();
         let trickle = async {
             for byte in wire {
@@ -562,7 +562,7 @@ async fn test_async_write_timeout_ends_a_send() {
     use tokio::io::AsyncReadExt;
     let (near, mut far) = full().await;
     let conn = Connection::server().with_write_timeout(WRITE);
-    let mut ws = WebSocket::from_upgraded(near, &[], conn);
+    let mut ws = WebSocket::from_upgraded(near, &[], conn).unwrap();
     let begun = tokio::time::Instant::now();
     let (sent, _far) = join_woken!(ws.send("0123456789"), async {
         paused::pass(WRITE / 2).await;
@@ -584,7 +584,7 @@ async fn test_async_write_timeout_survives_cancellation() {
     use tokio::io::AsyncReadExt;
     let conn = || Connection::server().with_write_timeout(WRITE);
     let (near, _far) = full().await;
-    let mut ws = WebSocket::from_upgraded(near, &[], conn());
+    let mut ws = WebSocket::from_upgraded(near, &[], conn()).unwrap();
     ws.feed("0123456789").await.unwrap();
     let begun = tokio::time::Instant::now();
     // None of them ends together with the time to write.
@@ -600,7 +600,7 @@ async fn test_async_write_timeout_survives_cancellation() {
     assert!(took >= WRITE && took < WRITE * 11 / 10, "{took:?}");
 
     let (near, mut far) = full().await;
-    let mut ws = WebSocket::from_upgraded(near, &[], conn());
+    let mut ws = WebSocket::from_upgraded(near, &[], conn()).unwrap();
     ws.feed("0123").await.unwrap();
     assert!(once(pin!(ws.flush())).await.is_pending());
     paused::pass(WRITE * 3).await;
@@ -614,7 +614,7 @@ async fn test_async_write_timeout_covers_what_a_receive_writes() {
     use tokio::io::AsyncWriteExt;
     let (near, mut far) = full().await;
     let conn = Connection::server().with_write_timeout(WRITE);
-    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], conn).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], conn).unwrap().split();
     far.write_all(&client_frame(9, true, b"")).await.unwrap();
     let begun = tokio::time::Instant::now();
     let receiver = async {
@@ -640,7 +640,9 @@ async fn test_async_keepalive_can_be_changed_while_a_receive_waits() {
         );
     };
     let (near, _far) = tokio::io::duplex(64);
-    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], Connection::server()).split();
+    let (mut recv, mut send) = WebSocket::from_upgraded(near, &[], Connection::server())
+        .unwrap()
+        .split();
     let begun = tokio::time::Instant::now();
     let setter = async {
         paused::pass(second * 100).await;
@@ -660,7 +662,7 @@ async fn test_async_keepalive_can_be_changed_while_a_receive_waits() {
 
     // Before the split, and by the receiving half, with a Ping.
     let (near, mut far) = tokio::io::duplex(64);
-    let mut ws = WebSocket::from_upgraded(near, &[], Connection::server());
+    let mut ws = WebSocket::from_upgraded(near, &[], Connection::server()).unwrap();
     ws.set_keepalive(idle(50));
     let (mut recv, _send) = ws.split();
     paused::pass(second * 100).await;

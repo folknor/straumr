@@ -381,7 +381,7 @@ fn buffered_work_suppresses_idle_but_does_not_extend_a_fragment() {
 
 #[test]
 fn a_pump_adopts_the_actual_flush_state() {
-    use straumr_ws::driver::{Attempts, OutputOp, Pump, Request};
+    use straumr_ws::driver::{Attempts, OutputOp, Request, Session};
     for flushed in [true, false] {
         let mut conn = Connection::server();
         conn.send_text("hello").unwrap();
@@ -389,12 +389,12 @@ fn a_pump_adopts_the_actual_flush_state() {
         if flushed {
             conn.output_flushed();
         }
-        let mut pump = Pump::new(conn, &[]);
-        let step = pump.drain(Duration::ZERO, &mut Attempts::default());
+        let mut pump = Session::new(conn, &[]);
+        let step = pump.drain(Duration::ZERO, &mut Attempts::polled());
         if flushed {
             step.unwrap().unwrap();
         } else {
-            assert!(matches!(step, Err(Request::Output(OutputOp::Flush))));
+            assert!(matches!(step, Err(Request::Output(OutputOp::Flush, _))));
         }
     }
 }

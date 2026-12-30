@@ -58,6 +58,11 @@ impl Script {
     }
 }
 
+impl straumr_time::BoundedIo for Script {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Script {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.reads.pop_front() {
@@ -177,6 +182,11 @@ impl Deadline {
     }
 }
 
+impl straumr_time::BoundedIo for Deadline {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.set_read_timeout(self.left()?);
@@ -231,12 +241,15 @@ fn test_blocking_stream_deadline_ends_the_read() {
             .unwrap()
             .with_max_message(1 << 30),
     );
-    let (mut ws, _) = blocking::connect_over(
+    let (mut ws, _) = blocking::connect_until(
         stream,
         url.authority(),
         url.target(),
         &hs,
-        straumr_ws::Deadline::Never,
+        &straumr_time::Cutoff::from_engine(
+            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            straumr_ws::Deadline::Never,
+        ),
     )
     .unwrap();
     assert_eq!(ws.connection().limits().max_message(), 1 << 30);
@@ -331,6 +344,11 @@ fn test_blocking_timed_out_write_resumes() {
 fn test_blocking_timed_out_send_is_completed_by_flush() {
     /// All bytes are taken; the first flushes would block.
     struct Unflushed(Vec<u8>, u32);
+    impl straumr_time::BoundedIo for Unflushed {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Unflushed {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Err(io::ErrorKind::WouldBlock.into())
@@ -353,7 +371,7 @@ fn test_blocking_timed_out_send_is_completed_by_flush() {
     let sends: [Send; 4] = [
         |ws| ws.send_text("x"),
         |ws| ws.send_binary(b"x"),
-        |ws| ws.send(&Message::text("x")),
+        |ws| ws.send(Message::text("x")),
         |ws| ws.ping(b"x"),
     ];
     for (send, opcode) in sends.into_iter().zip([0x1, 0x2, 0x1, 0x9]) {
@@ -398,6 +416,11 @@ fn test_blocking_write_that_times_out_ends_the_connection() {
         60
     };
     struct Late;
+    impl straumr_time::BoundedIo for Late {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Late {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("read after the failure")
@@ -459,7 +482,7 @@ fn test_blocking_unanswered_close_times_out() {
     stream.set_read_timeout(Timeout::After(Duration::from_millis(20)));
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(200)));
-    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    let mut ws = WebSocket::from_upgraded(stream.into_timed(), &[], conn);
     let start = Instant::now();
     let error = loop {
         match ws.finish() {
@@ -474,7 +497,7 @@ fn test_blocking_unanswered_close_times_out() {
 const CLOSING: Duration = Duration::from_secs(5);
 
 /// It has that long to close, on the clock that comes with it.
-fn closing<S: Read + Write>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
+fn closing<S: straumr_time::BoundedIo>(stream: S) -> (WebSocket<S>, Arc<HandClock>) {
     let clock = HandClock::new();
     let time = Arc::clone(&clock);
     let conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
@@ -565,6 +588,11 @@ fn test_blocking_failed_send_is_final() {
 #[test]
 fn test_blocking_deadline_within_a_write_still_finds_the_close() {
     struct Slow(Script, Option<Arc<HandClock>>);
+    impl straumr_time::BoundedIo for Slow {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Slow {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)
@@ -598,7 +626,7 @@ fn test_blocking_close_through_the_connection_is_bounded() {
     let mut script = Script::reads([]);
     script.then = Some(io::ErrorKind::WouldBlock);
     let (mut ws, clock) = closing(script);
-    ws.queue_message(&straumr_ws::Message::Close(None)).unwrap();
+    ws.feed(straumr_ws::Message::Close(None)).unwrap();
     clock.advance(CLOSING * 2);
     assert!(matches!(ws.send_text("late"), Err(Error::Closed)));
     ws.get_mut().then = None;
@@ -631,15 +659,24 @@ fn test_blocking_client_head_cut_anywhere() {
     for cut in 1..response.len() {
         let (a, b) = response.split_at(cut);
         let script = Script::reads([a.to_vec(), b.to_vec()]);
-        let (mut ws, protocol) =
-            blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::Never).unwrap();
+        let (mut ws, protocol) = blocking::connect_until(
+            script,
+            "a",
+            "/",
+            &hs,
+            &straumr_time::Cutoff::from_engine(
+                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+                straumr_ws::Deadline::Never,
+            ),
+        )
+        .unwrap();
         assert_eq!(protocol, None);
         assert_eq!(ws.read().unwrap(), Message::text("first"), "cut {cut}");
         assert_eq!(ws.read().unwrap(), Message::text("second"), "cut {cut}");
     }
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
-        blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::Never),
+        blocking::connect_until(script, "a", "/", &hs, &straumr_time::Cutoff::from_engine(std::sync::Arc::clone(straumr_time::SystemClock::shared()),straumr_ws::Deadline::Never)),
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }
@@ -796,6 +833,11 @@ fn test_driver_finish_reads_past_a_stuck_pong() {
 #[test]
 fn test_driver_clock_includes_first_wait_after_upgrade() {
     struct SlowRead(Arc<HandClock>, Vec<u8>);
+    impl straumr_time::BoundedIo for SlowRead {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for SlowRead {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             self.0.advance(Duration::from_secs(61));

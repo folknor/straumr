@@ -108,11 +108,12 @@ fn a_server_ends_its_stream_in_front_of_unread_input() {
 #[test]
 fn a_client_ends_its_stream_behind_the_server() {
     let (near, far, _held) = sockets();
-    let (near, mut far) = secured(near, far);
+    let (near, far) = secured(near, far);
     let peer = thread::spawn(move || {
-        let mut ws = WebSocket::from_upgraded(&mut far, &[], server());
+        let mut ws = WebSocket::from_upgraded(far, &[], server());
         assert_eq!(ws.read().unwrap(), Message::text("last words"));
         assert!(ws.read().unwrap().is_close());
+        let mut far = ws.into_inner();
         // The Close is answered, and the client is still there.
         far.get_mut()
             .set_read_timeout(straumr_time::Timeout::After(SHORT));

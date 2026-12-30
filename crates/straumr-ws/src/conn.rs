@@ -205,7 +205,7 @@ impl Endpoint {
 /// at that sample, including when polling produces the Close. After each
 /// event check [`check_progress`](Self::check_progress). After a quiet read
 /// use [`on_time`](Self::on_time). For the same delivery, late Close search
-/// and retry behavior as the built-in drivers use [`crate::driver::Pump`].
+/// and retry behavior as the built-in drivers use [`crate::driver::Session`].
 ///
 /// Every RFC 6455 rule is enforced: masking direction, reserved bits and
 /// opcodes, control-frame size and fragmentation, minimal length encoding,

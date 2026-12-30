@@ -2,12 +2,24 @@ use super::*;
 use straumr_test_support::read_head;
 
 /// The socket is a peer of the tests, which has timeouts of its own.
-fn websocket<S: Read + Write>(stream: S, path: &str) -> straumr_ws::blocking::WebSocket<S> {
+fn websocket<S: Read + Write>(
+    stream: S,
+    path: &str,
+) -> straumr_ws::blocking::WebSocket<straumr_ws::blocking::Untimed<S>> {
     let handshake = straumr_ws::ClientHandshake::template();
-    let end = straumr_ws::Deadline::Never;
-    straumr_ws::blocking::connect_over(stream, "localhost", path, &handshake, end)
-        .unwrap()
-        .0
+    let end = straumr_time::Cutoff::after(
+        std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+        straumr_time::Timeout::Off,
+    );
+    straumr_ws::blocking::connect_until(
+        straumr_ws::blocking::Untimed(stream),
+        "localhost",
+        path,
+        &handshake,
+        &end,
+    )
+    .unwrap()
+    .0
 }
 
 #[test]

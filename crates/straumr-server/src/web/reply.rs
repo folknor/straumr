@@ -1114,8 +1114,7 @@ impl Reply {
     ///         Err(refused) => return refused.response().into(),
     ///     };
     ///     Reply::takeover(head, move |up| {
-    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection)
-    ///             .with_bounded_reads();
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     ///         ws.send_text("welcome").map_err(io::Error::other)?;
     ///         ws.shutdown_with(Stream::close).map_err(io::Error::other)
     ///     })
@@ -1154,7 +1153,7 @@ impl Reply {
     ///         Err(refused) => return refused.response().into(),
     ///     };
     ///     Reply::takeover_tokio(head, |up| async move {
-    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection).map_err(std::io::Error::other)?;
     ///         while let Some(message) = ws.recv().await {
     ///             let message = message.map_err(io::Error::other)?;
     ///             if message.is_data() {

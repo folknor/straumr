@@ -48,7 +48,7 @@ pub async fn dial(
     let stream = Stream {
         connected: opened.stream,
     };
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, clock);
+    let ws = WebSocket::opened(stream, opened.driver, clock);
     Ok((ws, opened.protocol))
 }
 
@@ -273,11 +273,12 @@ async fn close_after_disconnect_checks_the_buffered_stream() {
                 handshake: None,
             },
         };
-        let mut polled = WebSocket::from_upgraded(stream, input, Connection::server());
+        let mut polled =
+            WebSocket::from_upgraded(stream, input, crate::Connection::server()).unwrap();
         let mut ws = crate::blocking::WebSocket::from_upgraded(
             super::blocking::stream(io()),
             input,
-            Connection::server(),
+            crate::Connection::server(),
         );
         let start = ::tokio::time::Instant::now();
         if input == violation {

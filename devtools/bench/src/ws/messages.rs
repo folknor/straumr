@@ -32,12 +32,12 @@ use super::wire::{Counted, Counts, Impatient, Memory, wire_limit};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use crate::common::{Origin, Unit};
 use std::future::poll_fn;
-use std::io::{Read, Write};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use straumr_bench::figure::field;
+use straumr_time::BoundedIo;
 use straumr_ws::{
     Connection, Keepalive, Limits, Message, MessageKind, NonZeroDuration, PreparedMessage,
     Received, blocking, tokio as ws,
@@ -326,7 +326,7 @@ fn failed(e: straumr_ws::Error) -> Failure {
 
 type Blocking<S> = blocking::WebSocket<Counted<S>>;
 
-fn run_blocking<S: Read + Write + Impatient>(
+fn run_blocking<S: BoundedIo + Impatient>(
     load: &Load,
     stream: Counted<S>,
     window: &mut Window<'_>,
@@ -384,7 +384,7 @@ fn run_blocking<S: Read + Write + Impatient>(
     Ok(())
 }
 
-fn blocking_receive<S: Read + Write>(
+fn blocking_receive<S: BoundedIo>(
     ws: &mut Blocking<S>,
     load: &Load,
     buf: &mut Vec<u8>,
@@ -403,7 +403,7 @@ fn blocking_receive<S: Read + Write>(
 }
 
 /// Sends one batch: what is held, or the message made in setup.
-fn blocking_send<S: Read + Write>(
+fn blocking_send<S: BoundedIo>(
     ws: &mut Blocking<S>,
     load: &Load,
     held: &mut Vec<Message>,
@@ -416,10 +416,9 @@ fn blocking_send<S: Read + Write>(
         match load.sending {
             Sending::None => return Err("no outgoing data in this plan".into()),
             Sending::Each => ws.send(message).map_err(failed)?,
-            Sending::Queued => ws.queue_message(message).map_err(|e| e.to_string())?,
+            Sending::Queued => ws.feed(message).map_err(|e| e.to_string())?,
             Sending::Prepared => {
-                ws.queue_prepared(&load.prepared)
-                    .map_err(|e| e.to_string())?;
+                ws.feed(&load.prepared).map_err(|e| e.to_string())?;
                 ws.flush().map_err(failed)?;
             }
         }
@@ -496,7 +495,7 @@ macro_rules! tokio_work {
             let mut held = held.drain(..);
             for _ in 0..load.plan.depth {
                 if load.sending == Sending::Prepared {
-                    ws.send_prepared(&load.prepared).await.map_err(failed)?;
+                    ws.send(&load.prepared).await.map_err(failed)?;
                     continue;
                 }
                 let message = held.next().unwrap_or_else(|| load.message.clone());
@@ -529,7 +528,8 @@ async fn run_tokio<S: Stream>(
     window: &mut Window<'_>,
     split: bool,
 ) -> Outcome {
-    let ws = ws::WebSocket::from_upgraded(stream, &[], load.connection()?);
+    let ws =
+        ws::WebSocket::from_upgraded(stream, &[], load.connection()?).map_err(|e| e.to_string())?;
     if split {
         halves(load, ws, window).await
     } else {

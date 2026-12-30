@@ -71,7 +71,7 @@ async fn a_send_ends_if_the_peer_of_a_unix_socket_reads_no_more() {
             wrote: false,
             full: Arc::clone(&full),
         };
-        let mut ws = WebSocket::from_upgraded(near, &[], Connection::server());
+        let mut ws = WebSocket::from_upgraded(near, &[], Connection::server()).unwrap();
         let (send, receive) = if split {
             let (mut recv, mut send) = ws.split();
             let receive = tokio::spawn(async move { while let Some(Ok(_)) = recv.recv().await {} });

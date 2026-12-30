@@ -20,7 +20,7 @@ use straumr_server::{
 };
 use straumr_test_support::{HandClock, eventually, patience};
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Connection, Deadline, Endpoint, Error, Keepalive, Message,
+    AcceptPolicy, ClientHandshake, Connection, Endpoint, Error, Keepalive, Message,
     NonZeroDuration, Transport, WsError,
     blocking::{self, TimedSocket, WebSocket},
 };
@@ -34,7 +34,7 @@ const BLOCK: usize = 1 << 18;
 /// Sends messages until one of them ends in an error, to a peer that reads nothing. The system
 /// takes some of them, however many. How many there are with the last one, which is not out yet
 /// and which nobody has to send again.
-fn flood(ws: &mut WebSocket<impl Read + Write>) -> (usize, Error) {
+fn flood(ws: &mut WebSocket<impl straumr_time::BoundedIo>) -> (usize, Error) {
     let block = vec![7; BLOCK];
     let mut sent = 1;
     loop {
@@ -102,14 +102,23 @@ impl Sessions {
         }
     }
 
-    fn connect(&self) -> WebSocket<Box<dyn support::Stream>> {
+    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn support::Stream>>> {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
-        let end = Deadline::Never;
-        blocking::connect_over(stream, "localhost", "/ws", &handshake, end)
-            .unwrap()
-            .0
+        let end = straumr_time::Cutoff::after(
+            std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+            straumr_time::Timeout::Off,
+        );
+        blocking::connect_until(
+            blocking::Untimed(stream),
+            "localhost",
+            "/ws",
+            &handshake,
+            &end,
+        )
+        .unwrap()
+        .0
     }
 
     /// Behind its one session.

@@ -229,3 +229,21 @@ async fn test_async_plain_openings_have_a_time_limit() {
     let took = begun.elapsed();
     assert!(took >= OPENING_TIMEOUT * 2 && took < OPENING_TIMEOUT * 3);
 }
+
+#[test]
+fn missing_runtime_is_a_typed_error_at_every_entry() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let (a, b) = duplex(64);
+    assert!(matches!(
+        pin!(ws::accept(a)).poll(&mut cx),
+        Poll::Ready(Err(Error::Runtime))
+    ));
+    assert!(matches!(
+        pin!(ws::connect(b, "example.org", "/")).poll(&mut cx),
+        Poll::Ready(Err(Error::Runtime))
+    ));
+    assert!(matches!(
+        WebSocket::from_upgraded(duplex(64).0, &[], Connection::server()),
+        Err(Error::Runtime)
+    ));
+}

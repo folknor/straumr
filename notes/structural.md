@@ -3141,120 +3141,17 @@ only through one method, private constructors, and `clippy.toml` `disallowed-met
 
 `AcceptPolicy` accepts any `Host` by default, and `Endpoint::BehindProxy` is the default, so same-origin compares no scheme unless asked. Both are documented. For a server that accepts a raw TCP or TLS stream itself, the driver knows the transport and could set it.
 
-## STR-244 - `ReadFeedback::Failed` has three meanings, and everyone re-derives them
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-It means a fatal error, an `Interrupted` attempt, or "hand control back" (recalled or deferred). What one read meant is decided in:
-
-- `ReadFeedback::of`, which has to special-case `is_recalled` *into* `Failed`
-- `read_interrupted`, `heard` and `unless_due`
-- `take_in`, three separate matches
-- `exchange`, which turns the typed `Exchanged::Deferred` back into `Failed(deferred())`
-- `both_ways`
-- `Driver::read`
-
-`unless_due` even manufactures a deferral error so that `heard` can recognise it two lines later.
-
-Proposal: classify once, where the stream is called, into
-
-```
-enum ReadOutcome { Bytes(n), Eof, Silent(StreamTimeout), Due, NotHeard, LossNews, HandBack(HandBack), Failed(io::Error) }
-enum HandBack { Recalled(io::Error), Deferred(io::Error) }
-```
-
-Nothing after that looks at `ErrorKind`.
-
-## STR-245 - `Attempts` is a protocol disguised as a bag of flags
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-It has thirteen fields: `wait, call, latest, last_output, shutdown, stuck, wrote, read, begun, cut, receiving, flushed` plus `bounded` inside `wait`. The pumps write `begun`, `cut`, `shutdown`, `stuck` and `latest` directly, and the driver reads them back. A pump that forgets one compiles. Consequences:
-
-- `Request::Wait` means "wait for a wake or this time" to Tokio and "exchange stuck output for input" to the blocking pump, which ignores the time. The error it needs travels separately in `stuck` or `latest`, hence `unreachable!("an exchange follows a write that timed out")`.
-- `pump` needs `unreachable!("only `shutdown` ends the stream")`.
-- `bound(.., Way::Read)` is used for `Request::Shutdown`, and the `WritePolicy` is then overwritten. `Way` here means "which timers apply", not a direction.
-- `driver/tests.rs` writes `send.latest = LatestWrite::Pending` by hand, so it tests a third imitation of a pump.
-
-Proposal: requests carry all that is needed, and completions carry all that is owed:
-
-- `Request::{Write, Flush, Read{plan}, Exchange{no_room}, EndOutput, Sleep{until}}`, each with its `Limit`
-- `Completion::Output { op, begun, result: OutputOutcome }`, with `OutputOutcome::{Accepted(n), Flushed, NoRoom(NoRoomBy), Interrupted, HandBack, Failed(e)}` and `NoRoomBy::{Timer, Stream(e), Pending}`
-
-`cut`, `begun`, `latest`, `stuck` and `last_output` then stop being shared state.
-
-## STR-246 - "Blocking or polled" is a runtime flag, and in the opening it is guessed
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`turn.is_blocking()` is tested eleven times in the supposedly neutral core (`output.rs`, `receive.rs`, `teardown.rs`), so the "shared" driver is two algorithms interleaved. `finish` and `end` are the same teardown written twice for the two modes. In the opening the mode is inferred: `io.cutoff().is_none() && is_timeout(&e)` means "this is a blocking stream". `OpeningIo` has six defaulted methods (`allowance`, `cutoff`, `expired`, `lost`, `bounded`, `in_time`) that together encode one of two modes, and nothing forbids a mixture.
-
-Make it a type parameter with associated types. `straumr-tls/src/stream/drive.rs` already does this for the same problem: `trait Port { type Halt; const BLOCKS: bool; .. }`, with `Stop::{Later(H), Failed(e)}`. The WebSocket driver does not use the lesson of the crate below it.
-
-## STR-247 - Whether a stream keeps time is an opt-in that is easy to forget
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`WebSocket::bounded: Option<fn(&S) -> bool>` is set by `accept*`, `connect*` and `dial`, and by the caller for an upgraded stream through `with_bounded_reads()`. Leave that call out on an upgraded server stream, which *is* `BoundedIo`, and the driver silently does not wait for the peer's reason after a failed write. The type knew.
-
-Require `S: BoundedIo` on `blocking::WebSocket<S>` and provide a wrapper `Untimed<S>(S)` whose `bounded()` is false. This removes `with_bounded_reads`, the function pointer, `Mode::probe`, `Mode::BestEffort` and `connect_over`, and makes the weaker guarantee visible where the stream is built.
-
-## STR-248 - Failures of the WebSocket drivers that a caller can only half branch on
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-- **A missing Tokio runtime** is `DialError::Connector(InvalidRequest::Runtime)` in `dial`, an `Error::Io` with operation `Other` in `accept` and `connect`, and a panic in `from_upgraded`. One typed variant, please.
-
-## STR-249 - Smaller axes of the WebSocket drivers
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-- `TokioIo(&mut S, Cutoff, usize)`: a bare tuple whose last field is a poll budget.
-- `Turn::watch_read` returns `(Poll<..>, bool, Option<io::Error>)`. The bool re-encodes `Asked::PutOff` one line after matching on it.
-- `Wakers::finish(side, own: bool, other: bool)`.
-- `both_ways` turns `OutputOp` into `flush: bool` and then back into an `IoOperation`.
-- `handshake_done: bool` crosses four layers. See CON-071.
-
-## STR-250 - One WebSocket driver from the first byte to the last
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`ClientOpening` and `ServerOpening` are sans-IO already, and `Driver` is a request/completion machine already. Join them:
-
-```
-Session = Opening(ClientOpening | ServerOpening) -> Open(Connection) -> Ending -> Over
-        | Refusing(response, RefusalDrain) -> Over
-```
-
-It asks for `Write`, `Flush`, `Read`, `Exchange`, `EndOutput`, `Sleep` or `Done`, each with its limit. There are two executors, one blocking and one polled, and each is the only place in its driver that touches a stream.
-
-What goes away: `OpeningIo`, `RefusingIo`, `By`, `Mode` with its `cfg(test)` variant, `TokioIo`, `permit`, `within`, `complete`, `Listen`, `Cut`, the second read loop, and the second refusal drain. `DialIo` shrinks to its real job, the single polite close on drop, and even that needs only "is anything unflushed", which the session knows. BUG-098, BUG-099, BUG-101, BUG-102, CON-142, BUG-099, BUG-102 and CON-144 disappear rather than being fixed one at a time. Everything is testable with a scripted sequence of completions, and cancellation safety follows, since a poll holds no state.
-
-Within the open phase, replace the `is_blocking()` branches with a mode type (STR-246), so that `finish` and `end` become one teardown whose order comes from the engine (CON-134).
-
-The alternative is to follow TLS and write the rules once against a `Port`. I prefer requests here, because the Tokio halves must give the core back between operations. The two crates should still share vocabulary: `Stop`, the outcome enums and the output-end machine.
-
 ## STR-251 - `dial/blocking.rs` belongs below this crate
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
 `Stream` turns an async `Duplex` into a `BoundedIo` that blocks. Apart from `OutputEnd` and `Connected`, nothing in `Wakes`, `Woken`, `wait`, `attempt`, `until`, `output`, `Read` or `Write` knows about WebSockets. Any blocking protocol over a connector would need it. Move it to `straumr-time` as `Blocking<D>`, built on the shared loop from CON-143. `Relay` in `dial/tokio.rs` is generic too and belongs beside `CallerWaker`.
 
-## STR-252 - `Punctual` points the dependency the wrong way
+## STR-252 - Move layered output shutdown to the transport crates
 
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
+Blocking WebSockets already require BoundedIo and consult the stream before waiting for a last answer. A takeover still has to use shutdown_with(Stream::close). The sealed Punctual trait in straumr-ws covers the TLS layers, socket shutdown and discard below TLS. The server stream cannot implement it.
 
-`Punctual` and its sealed trait live in `straumr-ws` and are implemented there for `straumr_tls::TlsStream`. That is most of the reason for the feature `tls`. The other uses are `Error::tls` and the list in `known`. The server's upgraded stream cannot implement it at all, so its users must find `shutdown_with(Stream::close)` and `with_bounded_reads()` by reading.
-
-The trait answers transport questions: end the output of each layer, end the socket's, discard below TLS. Put it in `straumr-time` as `EndOutput: BoundedIo`, reporting `OutputEnded` (CON-071), and let `TimedSocket`, `TlsStream`, the server's `Stream` and `Blocking<D>` implement it. If it stays closed to outsiders, use a hidden token rather than a private module.
-
-`shutdown()` then works on upgraded server streams, and a wrong pairing can no longer be written.
-
-## STR-253 - The blocking opening cannot be given a clock
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`accept_until` and `connect_until` take a `Deadline` on the system clock, where the Tokio forms take a `Cutoff`, and the comment on `By` says why nobody can give another. But `TransportWaits::until` already projects any `Cutoff` onto the stream's clock, and `blocking::dial` relies on that. As it stands, a WebSocket opened by `blocking::connect*` or `accept*` always keeps time by the system clock, and the only way to test the code is the `cfg(test)` variant `Mode::Scripted`. Take `&Cutoff` in both drivers. The connection inherits its clock, as in the Tokio driver.
+Move the shutdown capability to straumr-time alongside BoundedIo. Implement it on TimedSocket, TlsStream, the blocking dialled stream and the server stream. Keep the distinction between a flushed close and a disconnected transport with a buffered error (CON-071). This requires coordinated changes in those crates.
 
 ## STR-254 - Files of the WebSocket drivers that do several jobs
 
@@ -3262,28 +3159,12 @@ The trait answers transport questions: end the output of each layer, end the soc
 
 | File | Holds | Suggested split |
 |---|---|---|
-| `blocking.rs` | 150 lines of guide, sealed trait, pacing, pump, exchange, public type, tests | `blocking/{socket, pump}.rs`; trait and pacing leave (STR-252, BUG-102) |
-| `tokio.rs` | guide, `Side`, `Turn`, `Timer`, `Core`, pump, `Item`, public types, two macros, a long test | `tokio/{core, turn, timer, handles}.rs`; `Item` to the engine (CON-133) |
+| `blocking.rs` | 150 lines of guide, sealed trait, public type, tests | `blocking/socket.rs`; trait and pacing leave (STR-252, BUG-102) |
+| `tokio.rs` | guide, `Side`, `Turn`, `Timer`, `Core`, pump, public types, two macros, a long test | `tokio/{core, turn, timer, handles}.rs` |
 | `tokio/split.rs` | the split, but also `Access::poll`, the execution loop of the *unsplit* socket | `tokio/checkout.rs` for the loop, `split.rs` for halves and `Admission` |
 | `dial.rs` | configuration, preparation, attempt, two error types, a shared test stream in the middle | `dial/{config, attempt, error}.rs` |
-| `driver/opening.rs` | client opening, server opening, refusal teardown, transfer loops, a test | dissolved by STR-250 |
 
 `WebSocket` with `Access::Whole` and the halves with `Access::Split` also store the same things twice: `Core::refusal` and `Parked::admission`, `Core::panicked` and `Parked::panicked`. If the whole socket always sat in the shared cell, uncontended, `Access`, the two `set_keepalive` paths and `Core::refusal` would merge. Its price is one uncontended lock per poll, which should be measured before deciding.
-
-## STR-255 - The two public drivers have drifted apart
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-| | Blocking | Tokio |
-|---|---|---|
-| Send argument | `&Message` | `impl Into<Message>` |
-| Queue without flushing | `queue_message`, `queue_prepared`, `queue_*_fragment` | `feed` only |
-| Prepared message | queue only | `send_prepared` |
-| Fragments | yes | no |
-| `release_memory`, `get_mut` | yes | no |
-| `stats`, `state`, `limits` | through `connection()` | through `connection()`, and by copy on the halves |
-
-Nothing suggests that these differences were chosen. With an `Outgoing` type (CON-133) both drivers offer `feed(impl Into<Outgoing>)`, `send` and `flush`, and the list lives in one place.
 
 ## STR-256 - Tests of the WebSocket drivers follow the history of the files
 

@@ -45,6 +45,7 @@ struct Observed {
     socket: TimedSocket<UnixStream>,
     failed: Option<mpsc::Sender<Instant>>,
     allow_read: bool,
+    bounded: bool,
 }
 
 impl Read for Observed {
@@ -73,7 +74,7 @@ impl Write for Observed {
 
 impl BoundedIo for Observed {
     fn bounded(&self) -> bool {
-        self.socket.bounded()
+        self.bounded && self.socket.bounded()
     }
 }
 
@@ -85,7 +86,7 @@ where
 {
     watched(patience() + LAST_ANSWER_TIME, move || {
         let connection = Connection::try_client().unwrap();
-        let mut ws = WebSocket::from_upgraded(near, &[], connection).with_bounded_reads();
+        let mut ws = WebSocket::from_upgraded(near, &[], connection);
         if reading.is_none() {
             assert!(went(&ws.send_text("x").unwrap_err()));
         }
@@ -134,6 +135,7 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
                 socket,
                 failed: reading.then_some(go),
                 allow_read: true,
+                bounded: true,
             };
             let (server, client) = tls::configs();
             let far = thread::spawn(move || TlsStream::new(far, Session::server(&server)).unwrap());
@@ -160,12 +162,11 @@ fn nobody_else_waits_for_an_answer() {
             socket,
             failed: None,
             allow_read: false,
+            bounded,
         };
         let connection = Connection::try_client().unwrap();
         let mut ws = WebSocket::from_upgraded(near, &[], connection);
-        if bounded {
-            ws = ws.with_bounded_reads();
-        }
+
         assert!(went(&ws.send_text("x").unwrap_err()));
         watched(patience(), move || {
             let ended = if bounded {
@@ -212,7 +213,7 @@ fn a_blocking_opening_hears_a_queued_refusal_or_waits_out_silence() {
 fn a_blocking_opening_hears_a_late_refusal() {
     use std::net::TcpListener;
     use straumr_test_support::HandClock;
-    use straumr_ws::{Deadline, Dialer};
+    use straumr_ws::Dialer;
 
     watched(patience() + LAST_ANSWER_TIME, || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -238,8 +239,17 @@ fn a_blocking_opening_hears_a_late_refusal() {
             far
         });
         let handshake = ClientHandshake::template();
-        let error = blocking::connect_until(near, "a.example", "/", &handshake, Deadline::Never)
-            .unwrap_err();
+        let error = blocking::connect_until(
+            near,
+            "a.example",
+            "/",
+            &handshake,
+            &straumr_time::Cutoff::after(
+                std::sync::Arc::clone(straumr_time::SystemClock::shared()),
+                straumr_time::Timeout::Off,
+            ),
+        )
+        .unwrap_err();
         assert!(
             matches!(&error, Error::Refused(reply) if reply.status() == 503),
             "{error:?}"

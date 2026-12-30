@@ -95,7 +95,7 @@ fn an_upgraded_stream_hears_a_late_close_after_a_loss() {
             }
         });
         let connection = Connection::try_client().unwrap();
-        let mut ws = WebSocket::from_upgraded(near, &[], connection).with_bounded_reads();
+        let mut ws = WebSocket::from_upgraded(near, &[], connection);
         let went =
             |error: Error| matches!(error, Error::Io(e) if e.kind() == ErrorKind::BrokenPipe);
         if !reading {

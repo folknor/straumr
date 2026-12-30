@@ -192,7 +192,7 @@ fn run(seed: u64, constrained: bool) -> bool {
 
     let mut peer = straumr_test_ws::client([3; 32]);
     let mut peer_got = Vec::new();
-    let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], connection);
+    let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], connection).unwrap();
     let (mut recv, mut send) = ws.split();
     // Reuniting retires a split registration before the next split can wake.
     if seed.is_multiple_of(3) {

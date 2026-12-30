@@ -1368,25 +1368,11 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 `with_origin` and `with_header` in `client/request.rs` add `name.len() + 4 + value.len()` by hand. http-core owns that as `wire::field_line_len` (`pub(crate)`). `with_protocols` in the same file shows the better way: set the value, then call `minimum_size()`.
 
-## CON-142 - "The output is lost. How long, and for what, do we still listen?"
+## CON-142 - Compare the last-answer policies of HTTP and WebSocket sessions
 
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
+The WebSocket opening starts its last-answer deadline at the failed write and accepts a refusal within the smaller of that allowance and the opening cutoff. An open WebSocket starts at the first receive needing input, preserves already available messages and limits inconclusive attempts after expiry. Neither renews the deadline. Only a bounded stream can wait. Finish has nobody to deliver an answer to.
 
-- `Driver::unanswered`, `answer_due`, `unheard`, `next_timer` for an open connection
-- `drive_client`, `receive(Listen)`, `cap(LAST_ANSWER_TIME)`, `within` for an opening
-- `straumr-http/src/session.rs`, `last_wait` and `recovery.search_end`
-
-Only the constant is shared. They differ:
-
-| | Clock starts | Reads that say nothing, after the end | Restarts |
-|---|---|---|---|
-| Open WebSocket | at the first look | 64 more (`SEARCH_RETRIES`) | never |
-| Opening | at the failure | none, the race ends it | never |
-| HTTP session | at the failure | not examined | when an answer that has begun goes on |
-
-Some of that is deliberate, but it is recorded only in comments. The related question "does this read error explain the lost write" is `peer_explained` in the opening and `explanation` in the driver, and "read error or loss, which wins" is applied at `take_in`, `receive` and `ask_past_loss`.
-
-Owner: a `LastWords` state machine in `straumr-time` beside `loss.rs`, with an explicit policy (start, restart, retries).
+Compare HTTP recovery.search_end and last_wait in straumr-http with those policies before moving any shared logic to straumr-time. An HTTP answer that has already started can renew the wait. Keep the protocol-specific start, restart and retry rules explicit.
 
 ## CON-143 - How long, and how often, is an unfinished blocking call attempted?
 
@@ -1434,20 +1420,6 @@ attempt (server, TLS). Make it public to the family, let the policy be a value
 How often an *interrupted* call is repeated has yet more owners: without limit in
 `uninterrupted` (`straumr-tls/src/stream/blocking.rs`) and in `straumr-proxy/src/drive.rs`, under a
 budget of 32 reads (`READS`) in the asynchronous TLS driver, 16 (`READS`) in `straumr-http/src/socket/unix.rs`, zero in `poll_again`.
-
-## CON-144 - "The opening ran out of time"
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-Decided in `permit`, `within`, `drive_client` (`whole.expired()`), `By::call`, `By::expired`, `accept_by`, `by`, `accept_until`, `connect_until` and `Dialer::establish`. The error is built in `too_late`, in `before`, in `From<AnswerError>` and as `DialError::UpgradeTimeout`. `accept_by` also repeats the body of `by`. Sans-IO openings with one deadline (STR-250) need one check in one pump.
-
-## CON-145 - "A callback panicked. How is the connection retired?"
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`WebSocket::set_keepalive`, `Shared::clock_failed`, `Checkout::drop` and the end of `Access::poll` each do: abort the core, record the cause, publish, collect wakers, unlock, wake, drop the timer, in four slightly different orders. The first is the one that wakes without `foreign` (BUG-100). The whole and split paths also differ afterwards: `Shared::set_keepalive` returns early on a panicked connection, and `WebSocket::set_keepalive` goes on into the engine.
-
-`Checkout` is the right owner. Make it the only way to touch a `Core`, also for the whole socket, with `retire(cause) -> Afterwards`, where `Afterwards` holds the wakers and values to drop once unlocked.
 
 ## CON-146 - How long does a reader wait for the last answer, as the fuzz oracles see it?
 

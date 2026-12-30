@@ -33,9 +33,7 @@ use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 use straumr_crypto::rng::entropy_source;
 use straumr_ws::blocking::TimedSocket;
-use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Deadline, OriginPolicy, accept_key, blocking, tokio as ws,
-};
+use straumr_ws::{AcceptPolicy, ClientHandshake, OriginPolicy, accept_key, blocking, tokio as ws};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const HOST: &str = "chat.example.com";
@@ -331,7 +329,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 work.blocking(socket, &mut phases, Work::connect)?
             }
         } else {
-            work.blocking(Memory::new(plan)?, &mut phases, Work::connect_over)?
+            work.blocking(
+                blocking::Untimed(Memory::new(plan)?),
+                &mut phases,
+                Work::connect,
+            )?
         }
     } else {
         let runtime = crate::runtime::current()
@@ -387,7 +389,7 @@ impl Work {
         Ok(ws)
     }
 
-    fn connect<S: blocking::Punctual>(
+    fn connect<S: straumr_time::BoundedIo>(
         &self,
         stream: S,
         offers: &[&str],
@@ -399,22 +401,7 @@ impl Work {
         Ok(ws)
     }
 
-    /// The same for the memory, which nothing can hold to its time, and nothing has to.
-    fn connect_over<S: Read + Write>(
-        &self,
-        stream: S,
-        offers: &[&str],
-    ) -> Result<blocking::WebSocket<S>, Failure> {
-        let handshake = Plan::client(offers, self.nonce)?;
-        let deadline =
-            Deadline::after(straumr_time::Reading::system(), straumr_ws::OPENING_TIMEOUT);
-        let (ws, protocol) = blocking::connect_over(stream, HOST, PATH, &handshake, deadline)
-            .map_err(|e| e.to_string())?;
-        self.selected(protocol.as_deref())?;
-        Ok(ws)
-    }
-
-    fn blocking<S: Read + Write>(
+    fn blocking<S: straumr_time::BoundedIo>(
         &self,
         mut stream: S,
         phases: &mut Phases<'_>,
@@ -566,7 +553,7 @@ mod tests {
             let mut phases = Phases::start(&markers);
             let memory = Memory::new(plan).unwrap();
             if side == Side::Client {
-                work.blocking(memory, &mut phases, Work::connect_over)
+                work.blocking(blocking::Untimed(memory), &mut phases, Work::connect)
                     .unwrap();
             } else {
                 let runtime = crate::runtime::current().enable_time().build().unwrap();

@@ -31,13 +31,34 @@ const KEEPALIVE_FRAME: usize = header_len(PING_BYTES as u64, true) + PING_BYTES;
 /// a full queue can still answer and close.
 pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
 
-/// A complete send, optionally paced by the send-ahead limit.
-#[derive(Clone, Copy)]
+/// A single admission to the output queue, shared by both drivers.
 pub enum Outgoing<'a> {
     /// An ordinary message.
     Message(&'a Message),
+    /// A message moved into a pending send.
+    Owned(Message),
+    /// Text fragment and whether it ends the message.
+    TextFragment(&'a str, bool),
+    /// Binary fragment and whether it ends the message.
+    BinaryFragment(&'a [u8], bool),
     /// A pre-encoded broadcast.
     Prepared(&'a PreparedMessage),
+}
+
+impl<'a> From<&'a Message> for Outgoing<'a> {
+    fn from(value: &'a Message) -> Self {
+        Self::Message(value)
+    }
+}
+impl<'a> From<&'a PreparedMessage> for Outgoing<'a> {
+    fn from(value: &'a PreparedMessage) -> Self {
+        Self::Prepared(value)
+    }
+}
+impl<T: Into<Message>> From<T> for Outgoing<'_> {
+    fn from(value: T) -> Self {
+        Self::Owned(value.into())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -615,7 +636,12 @@ impl Writer {
         Ok(())
     }
 
-    fn send_fragment(&mut self, data: Data<'_>, fin: bool) -> Result<(), SendRefusal> {
+    fn send_fragment(
+        &mut self,
+        data: Data<'_>,
+        fin: bool,
+        budget: Budget,
+    ) -> Result<(), SendRefusal> {
         self.check_can_send()?;
         let kind = data.kind();
         let opcode = match self.sending {
@@ -625,7 +651,7 @@ impl Writer {
                 return Err(SendRefusal::OtherKindInProgress);
             }
         };
-        self.write_fragments(opcode, data.bytes(), fin, Budget::Queue)?;
+        self.write_fragments(opcode, data.bytes(), fin, budget)?;
         self.sending = if fin { None } else { Some(kind) };
         if fin {
             self.messages_out = self.messages_out.saturating_add(1);
@@ -798,7 +824,8 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x01, 0x03, b'H', b'e', b'l', 0x80, 0x02, b'l', b'o']);
     /// ```
     pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), SendRefusal> {
-        self.writer.send_fragment(Data::Text(text), fin)
+        self.writer
+            .send_fragment(Data::Text(text), fin, Budget::Queue)
     }
 
     /// Sends one fragment of a binary message; `fin` ends the message.
@@ -817,7 +844,8 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x02, 0x01, 1, 0x89, 0x00, 0x80, 0x01, 2]);
     /// ```
     pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), SendRefusal> {
-        self.writer.send_fragment(Data::Binary(data), fin)
+        self.writer
+            .send_fragment(Data::Binary(data), fin, Budget::Queue)
     }
 
     /// Sends a Ping (payload at most 125 bytes).
@@ -965,21 +993,32 @@ impl Connection {
     /// # Ok::<(), straumr_ws::SendRefusal>(())
     /// ```
     pub fn send(&mut self, message: &Message) -> Result<(), SendRefusal> {
-        self.enqueue(Outgoing::Message(message), Budget::Queue)
+        self.queue(&Outgoing::Message(message))
     }
 
-    /// Queue a whole item under the send-ahead limit. Automatic frames
+    pub(crate) fn queue(&mut self, item: &Outgoing<'_>) -> Result<(), SendRefusal> {
+        self.enqueue(item, Budget::Queue)
+    }
+
+    /// Queue one item under the send-ahead limit. Automatic frames
     /// do not consume that allowance. One item may start an empty caller queue.
     /// # Errors
     /// [`SendRefusal::Busy`] means drain and retry. Other refusals are final.
-    pub fn send_ahead(&mut self, item: Outgoing<'_>) -> Result<(), SendRefusal> {
+    pub fn send_ahead(&mut self, item: &Outgoing<'_>) -> Result<(), SendRefusal> {
         self.enqueue(item, Budget::Ahead)
     }
 
-    fn enqueue(&mut self, item: Outgoing<'_>, budget: Budget) -> Result<(), SendRefusal> {
+    fn enqueue(&mut self, item: &Outgoing<'_>, budget: Budget) -> Result<(), SendRefusal> {
         let message = match item {
             Outgoing::Prepared(message) => return self.writer.send_prepared(message, budget),
-            Outgoing::Message(message) => message,
+            Outgoing::Message(message) => *message,
+            Outgoing::Owned(message) => message,
+            Outgoing::TextFragment(text, fin) => {
+                return self.writer.send_fragment(Data::Text(text), *fin, budget);
+            }
+            Outgoing::BinaryFragment(bytes, fin) => {
+                return self.writer.send_fragment(Data::Binary(bytes), *fin, budget);
+            }
         };
         match message {
             Message::Text(text) => self.writer.send_message(Data::Text(text), budget),

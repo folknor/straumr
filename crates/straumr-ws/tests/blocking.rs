@@ -164,7 +164,7 @@ fn test_blocking_from_upgraded_large_leftover_taken_in_pieces() {
     let leftover = client.output().to_vec();
     assert!(leftover.len() > 64 * 1024);
     let mut ws = blocking::WebSocket::from_upgraded(
-        std::io::Cursor::new(Vec::new()),
+        blocking::Untimed(std::io::Cursor::new(Vec::new())),
         &leftover,
         Connection::server(),
     );
@@ -183,7 +183,7 @@ fn quiet_read_releases_idle_buffers() {
     let mut socket =
         straumr_test_support::Peer::accept_within(&listener, straumr_test_support::patience());
     socket.set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(10)));
-    let mut ws = blocking::WebSocket::from_upgraded(socket, &[], Connection::server());
+    let mut ws = blocking::WebSocket::from_upgraded(socket.into_timed(), &[], Connection::server());
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(ws.connection().memory_in_use(), 0);
 }

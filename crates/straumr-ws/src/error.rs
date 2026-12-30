@@ -70,6 +70,7 @@ impl fmt::Debug for Error {
             Self::Response(e) => f.debug_tuple("Response").field(e).finish(),
             Self::Config(e) => f.debug_tuple("Config").field(e).finish(),
             Self::Refused(e) => f.debug_tuple("Refused").field(e).finish(),
+            Self::Runtime => f.write_str("Runtime"),
             Self::Closed => f.write_str("Closed"),
         }
     }
@@ -162,6 +163,7 @@ impl fmt::Display for Error {
             Self::Response(e) => f.write_str(e.kind().message()),
             Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
+            Self::Runtime => f.write_str("a Tokio runtime with timers is required"),
             Self::Closed => f.write_str("the connection is closed"),
         }
     }
@@ -180,7 +182,7 @@ where
             Self::Request(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Config(e) => Some(e),
-            Self::Closed | Self::Refused(_) => None,
+            Self::Runtime | Self::Closed | Self::Refused(_) => None,
         }
     }
 }

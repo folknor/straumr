@@ -38,6 +38,18 @@ impl Slots {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Notify {
+    pub own: bool,
+    pub other: bool,
+}
+impl Notify {
+    pub const BOTH: Self = Self {
+        own: true,
+        other: true,
+    };
+}
+
 impl Wakers {
     fn lock(&self) -> RankedGuard<'_, Slots> {
         self.slots.lock()
@@ -90,8 +102,7 @@ impl Wakers {
     pub(super) fn finish(
         &self,
         side: Side,
-        own: bool,
-        other: bool,
+        notify: Notify,
     ) -> (Option<CallerWaker>, Option<CallerWaker>) {
         let mut slots = self.lock();
         slots.polling = false;
@@ -99,8 +110,10 @@ impl Wakers {
             self.interrupted.store(false, Ordering::Relaxed);
         }
         let both = core::mem::take(&mut slots.fired) | core::mem::take(&mut slots.rearm);
-        let other = other | core::mem::take(&mut slots.contended);
-        let mine = (own || both).then(|| slots.slot(side).take()).flatten();
+        let other = notify.other | core::mem::take(&mut slots.contended);
+        let mine = (notify.own || both)
+            .then(|| slots.slot(side).take())
+            .flatten();
         let theirs = (other || both)
             .then(|| slots.slot(side.other()).take())
             .flatten();

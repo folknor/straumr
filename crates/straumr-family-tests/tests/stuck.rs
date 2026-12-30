@@ -77,7 +77,7 @@ where
 /// Sends blocks until the peer has no room for more, and says how many. A message whose
 /// sending timed out is accepted. The system can find more room a little later, and that
 /// is over once nothing has moved for a while.
-fn fill<C: Read + Write>(ws: &mut WebSocket<C>) -> usize {
+fn fill<C: straumr_time::BoundedIo>(ws: &mut WebSocket<C>) -> usize {
     let block = vec![7; BLOCK];
     let (mut sent, mut stuck) = (0, 0);
     while stuck < 5 {
@@ -102,14 +102,18 @@ fn talk<C, P>(
     patience: impl Fn(&mut C, Timeout),
     nudge: impl FnOnce(&mut P),
 ) where
-    C: Read + Write,
+    C: straumr_time::BoundedIo,
     P: Read + Write + Send + 'static,
 {
     let clock = HandClock::new();
     let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
     let mut ws = WebSocket::from_upgraded_with_clock(client, &[], connection, clock.handle());
     ws.set_keepalive(Keepalive::new().with_idle_timeout(IDLE));
-    let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
+    let mut peer = WebSocket::from_upgraded(
+        straumr_ws::blocking::Untimed(server),
+        &[],
+        straumr_ws::Connection::server(),
+    );
 
     let sent = fill(&mut ws);
     patience(ws.get_mut(), WRITE.into());
@@ -164,7 +168,11 @@ fn two_ends_that_are_stuck_get_each_other_going() {
         let (client, server) = secured(client, server);
         let connection = ClientHandshake::try_new().unwrap().connection().unwrap();
         let mut near = WebSocket::from_upgraded(client, &[], connection);
-        let mut far = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
+        let mut far = WebSocket::from_upgraded(
+            straumr_ws::blocking::Untimed(server),
+            &[],
+            straumr_ws::Connection::server(),
+        );
         let (to_far, to_near) = (fill(&mut near), fill(&mut far));
         let other = thread::spawn(move || {
             for _ in 0..to_far {

@@ -273,7 +273,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `Dialer::with_timeout` (`straumr-ws/dial` feature) | 30 s | Opening handshake from DNS lookup through proxy, TLS, and verified `101` response. (A connector such as `ProxyConnector` may enforce a shorter limit.) |
-| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. On the blocking driver all of these take only a `TimedSocket`, with the feature `tls` a blocking `TlsStream` over one, or the stream of `blocking::dial`. `connect_over` takes any stream and a `Deadline`, which cannot interrupt every one of them, such as a bare `TcpStream`: see below. |
+| `accept`, `accept_with`, `connect`, `connect_with` | 10 s (`OPENING_TIMEOUT`) | The whole opening handshake on a stream of your own. `accept_until` and `connect_until` take any other time. Blocking servers take a `Punctual` stream. Blocking clients take any `BoundedIo`, including an explicit `blocking::Untimed` wrapper for streams without deadline support. |
 | The end of a refused opening, after any `accept` | 1 s, not adjustable | Once the refusal is out, the server ends its output and throws away what still comes until the client closes too: 1 MiB at most, as the socket has it on the blocking driver, and as the stream you gave does on Tokio. Without that a reset could take the refusal along, as it still can for a client that goes on past these limits. It counts towards the time for the opening. The call returns `Error::Request` when it is over, also if either time ran out. |
 | `Dialer::with_tcp_keepalive` (`straumr-ws/dial` feature) | 60 s | OS TCP keepalive idle time on dialled sockets. |
 | `Dialer::with_attempt_delay` (`straumr-ws/dial` feature) | 250 ms | As `dial.attempt_delay` of `straumr-http`. |
@@ -315,10 +315,10 @@ single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may h
 `with_entropy` and `with_connector`.
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
-`accept_until`, `connect_until` and `connect_over` take a `Deadline` on the clock of
-`Reading::system`. The clock of a stream of `blocking::dial` has to go on together with the system's. On Tokio they
-take a `Cutoff`. Use `Deadline::Never` to wait indefinitely. After
-opening:
+`accept_until` and `connect_until` take a `&Cutoff` whose clock advances independently of
+the caller. The Tokio forms also take a `&Cutoff`. Both drivers keep its clock after the opening.
+The Tokio constructors that need the current runtime return `Error::Runtime` if its timers
+are unavailable. This includes `WebSocket::from_upgraded`.
 
 - `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
   Tokio both halves have it after `split`, and a receive that waits goes by the new one at
@@ -329,9 +329,8 @@ opening:
   stream that `blocking::dial` returns, that of a `Reply::takeover` or of
   `tls::Acceptor::accept` in `straumr-server`, and any transport that asks its
   `straumr_time::TransportWaits` how long it may wait. The read and write timeouts of such a stream
-  are for a call that is to return before that. Over any other stream, such as a bare
-  `TcpStream`, nothing can interrupt a call: the
-  timers, the write timeout and the limit of a `connect_over` are looked at between calls. Give
+  are for a call that is to return before that. With `blocking::Untimed`, for example around a bare
+  `TcpStream`, the driver can check timers and the opening cutoff only between calls. Give
   it a read timeout and a write timeout, and loop on `read`. The stream of a parked session
   (`Reply::session`) has no call to interrupt: its reads do not wait, and the timers are looked at
   whenever the session is called.
@@ -699,10 +698,9 @@ it finds no more input. One with a limit of its own can read through `straumr_ti
 - `finish` and `shutdown` do not wait for an answer, since nobody would get it. A send fails at once.
 
 A blocking read can only be ended by its stream. So a blocking WebSocket waits only over one that keeps to
-the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `straumr_time::BoundedIo`. `connect`, `accept` and
-`dial` take care of that. For a stream that was upgraded elsewhere, such as that of `straumr-server`, call
-`with_bounded_reads()` on the WebSocket. Over any other stream, and in `connect_over`, the failure is told without
-another read. So it is in a parked session of `straumr-server`.
+the time: a `TimedSocket`, TLS over that, the stream of `dial`, or any other `straumr_time::BoundedIo`. The driver checks
+`bounded()` before waiting, including after an upgrade elsewhere. An `Untimed` stream or a
+parked session of `straumr-server` reports the write failure without another read.
 
 `Request::expect_continue` gives a server the chance to refuse a request before its body goes out.
 
@@ -740,7 +738,7 @@ server can get a `close_notify` by that, and so can an `https` proxy on the way,
 sure to. The dialer does not try after a read, a write or a flush has failed, nor while a part of
 the opening request may still wait to go out. The stream of a connector of yours gets this one
 call of `poll_close`, also from the drop of the future. Once you have the WebSocket its end is
-yours. So is that of a stream you give to `connect`, `connect_with`, `connect_until` or `connect_over` yourself: if
+yours. So is that of a stream you give to `connect`, `connect_with` or `connect_until` yourself: if
 they fail they drop it without a close.
 
 ### The end of an HTTP/2 connection

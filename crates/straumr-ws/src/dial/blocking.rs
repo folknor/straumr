@@ -60,8 +60,7 @@ pub fn dial(
         wakes: Arc::default(),
         room_awaited: false,
     };
-    let ws = WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, opened.clock)
-        .with_bounded_reads();
+    let ws = WebSocket::opened(stream, opened.driver, opened.clock);
     Ok((ws, opened.protocol))
 }
 
@@ -243,18 +242,15 @@ impl Stream {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn shutdown(&mut self) -> io::Result<()> {
-        self.end_output(false)
+        self.end_output(crate::driver::Goodbye::Required)
     }
 
-    fn end_output(&mut self, handshake_done: bool) -> io::Result<()> {
-        use crate::driver::OutputEnd;
+    fn end_output(&mut self, handshake_done: crate::driver::Goodbye) -> io::Result<()> {
         let mut end = self.output_end;
-        let result = self.output(|mut io, cx| {
+        let result = self.output(|io, cx| {
+            let mut stream = io.get_mut();
             loop {
-                let done = end.poll(cx, handshake_done, |op, cx| match op {
-                    OutputEnd::Shutdown => io.as_mut().poll_close(cx),
-                    OutputEnd::Flush => io.as_mut().poll_flush(cx),
-                });
+                let done = end.poll(cx, handshake_done, &mut stream);
                 if let Some(done) = done {
                     return done;
                 }
@@ -411,7 +407,7 @@ impl BoundedIo for Stream {
 impl Punctual for Stream {}
 impl Sealed for Stream {
     /// That of the socket too, which cannot be reached by itself.
-    fn say_goodbye(&mut self, handshake_done: bool) -> io::Result<()> {
+    fn say_goodbye(&mut self, handshake_done: crate::driver::Goodbye) -> io::Result<()> {
         self.end_output(handshake_done)
     }
     fn shut_output(&self) -> io::Result<()> {

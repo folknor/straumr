@@ -1,47 +1,22 @@
 use super::*;
-use crate::Negotiated;
-use crate::driver::opening::{self, OpeningIo, RefusingIo, Unopened};
-use straumr_time::{Cutoff, over};
+use crate::{Negotiated, driver::opening};
+use straumr_time::Cutoff;
 
-/// A stream that is polled waits with `Pending`. What it calls a timeout itself
-/// is its end, and not that of the deadline of the opening.
-struct TokioIo<'a, S>(&'a mut S, Cutoff, straumr_time::Budget);
-
-impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
-    fn allowance(&mut self) -> Option<&mut straumr_time::Budget> {
-        Some(&mut self.2)
-    }
-    fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        let mut buf = ReadBuf::new(chunk);
-        ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf)).map_err(over)?;
+pub(super) struct TokioStream<'a, S>(pub &'a mut S);
+impl<S: AsyncRead + AsyncWrite + Unpin> crate::driver::port::Stream for TokioStream<'_, S> {
+    fn read(&mut self, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut buf = ReadBuf::new(bytes);
+        ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf))?;
         Poll::Ready(Ok(buf.filled().len()))
     }
-
-    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0).poll_write(cx, bytes).map_err(over)
+    fn write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0).poll_write(cx, bytes)
     }
-
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_flush(cx).map_err(over)
+    fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
     }
-
-    fn cutoff(&self) -> Option<&Cutoff> {
-        Some(&self.1)
-    }
-
-    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
-        self.1 = self.1.within(time);
-        Some(self.1.clone())
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> RefusingIo for TokioIo<'_, S> {
-    fn poll_end_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.0).poll_shutdown(cx)
-    }
-
-    fn poll_discard(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
-        self.poll_read(cx, chunk)
     }
 }
 
@@ -53,7 +28,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RefusingIo for TokioIo<'_, S> {
 /// [`connect`] and [`connect_with`]. Use [`accept_until`] or [`connect_until`] for any other
 /// time, or for none.
 ///
-/// These four run on the clock of the runtime they are called in, and return an I/O error
+/// These four run on the clock of the runtime they are called in, and return [`Error::Runtime`]
 /// without a runtime with timers. [`accept_until`] and [`connect_until`] run on that of their deadline.
 ///
 /// After a refusal this shuts `stream` down and throws away what still comes, until the
@@ -146,26 +121,16 @@ pub async fn accept_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let connection = crate::conn::fresh_id();
-    // Only this race decides what the caller hears. A refusal that came out of it stands,
-    // whatever becomes of the time after that.
-    let mut io = TokioIo(
-        &mut stream,
-        deadline.clone(),
-        straumr_time::Budget::default(),
-    );
-    let opened = {
-        let opening = pin!(opening::accept(&mut io, policy, connection));
-        deadline.race(opening, Unopened::Failed(too_late())).await
-    };
-    let accepted = opening::complete_accept(&mut io, connection, opened).await?;
-    let ws = WebSocket::from_upgraded_with_clock(
-        stream,
-        &[],
-        accepted.connection,
-        Arc::clone(deadline.clock()),
-    );
-    Ok((ws, accepted.handshake))
+    let (driver, request) = opening::drive_polled(
+        &mut Session::opening(opening::Server::new(policy), deadline.end()),
+        deadline,
+        TokioStream(&mut stream),
+    )
+    .await?;
+    Ok((
+        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        request,
+    ))
 }
 
 fn by_default() -> Result<Cutoff, Error> {
@@ -217,26 +182,6 @@ where
     connect_until(stream, host, path, handshake, &by_default()?).await
 }
 
-async fn connect_on<S>(
-    mut stream: S,
-    destination: crate::Destination<'_>,
-    handshake: &crate::ClientOptions,
-    deadline: &Cutoff,
-) -> Result<(WebSocket<S>, Option<crate::SelectedProtocol>), Error>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut io = TokioIo(
-        &mut stream,
-        deadline.clone(),
-        straumr_time::Budget::default(),
-    );
-    let (connection, protocol) = opening::connect(&mut io, destination, handshake).await?;
-    let ws =
-        WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
-    Ok((ws, protocol))
-}
-
 /// Opens a client handshake within one absolute deadline. The connection goes
 /// on with the clock of the deadline.
 ///
@@ -257,37 +202,23 @@ pub async fn connect_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let opening = pin!(connect_on(
-        stream,
-        crate::Destination::new(host, path)?,
-        handshake,
-        deadline
-    ));
-    deadline.race(opening, too_late()).await
-}
-
-fn too_late() -> Error {
-    Error::opening(crate::IoOperation::Opening, io::ErrorKind::TimedOut.into())
+    let mut stream = stream;
+    let client = opening::client(crate::Destination::new(host, path)?, handshake)?;
+    let (driver, protocol) = opening::drive_polled(
+        &mut Session::opening(opening::Client::new(client), deadline.end()),
+        deadline,
+        TokioStream(&mut stream),
+    )
+    .await?;
+    Ok((
+        WebSocket::opened(stream, driver, Arc::clone(deadline.clock())),
+        protocol,
+    ))
 }
 
 #[test]
 fn guide_opening_cap_respects_the_remaining_budget() {
-    let clock = straumr_test_support::HandClock::new();
-    let (mut stream, _other) = ::tokio::io::duplex(1);
-    let end = Cutoff::after(clock.handle(), Duration::from_secs(5));
-    clock.advance(Duration::from_secs(2));
-    for limit in [1, 8] {
-        let mut opening = TokioIo(&mut stream, end.clone(), straumr_time::Budget::default());
-        let capped = opening
-            .cap(straumr_time::Timeout::After(Duration::from_secs(limit)))
-            .unwrap();
-        let expected = Duration::from_secs(limit.min(3));
-        assert_eq!(capped.left(), straumr_time::Remaining::For(expected));
-        assert_eq!(
-            opening.cutoff().unwrap().left(),
-            straumr_time::Remaining::For(expected)
-        );
-    }
+    super::super::driver::opening::check_cap();
 }
 
 #[cfg(test)]

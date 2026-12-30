@@ -684,6 +684,11 @@ fn the_end_of_an_open_connection_is_its_users_business() {
 #[test]
 fn a_supplied_stream_rejects_impossible_byte_counts() {
     struct Excess;
+    impl straumr_time::BoundedIo for Excess {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Excess {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             Ok(buf.len() + 1)

@@ -58,6 +58,11 @@ impl Watch for Watching {
     }
 }
 
+impl straumr_time::BoundedIo for BothWays {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for BothWays {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(interrupt) = &*self.wire.interrupt.borrow()
@@ -276,6 +281,11 @@ fn interrupted_read(deferred: bool) {
         bare: bool,
         clock: Arc<HandClock>,
     }
+    impl straumr_time::BoundedIo for Recalls {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Recalls {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if !std::mem::replace(&mut self.told, true) {
@@ -364,6 +374,11 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
         sent: Vec<u8>,
         deferred: bool,
     }
+    impl straumr_time::BoundedIo for Once {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Once {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("no input needed")
@@ -424,6 +439,11 @@ fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
 fn test_blocking_timers_run_behind_a_write_without_a_mark() {
     /// It takes only so much. How much a socket takes is known to nobody.
     struct Bare(TimedSocket, usize);
+    impl straumr_time::BoundedIo for Bare {
+        fn bounded(&self) -> bool {
+            false
+        }
+    }
     impl Read for Bare {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)

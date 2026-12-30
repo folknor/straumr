@@ -94,7 +94,8 @@ async fn early_websocket_frame() {
         up.stream,
         &up.leftover,
         straumr_ws::Connection::server(),
-    );
+    )
+    .unwrap();
     assert_eq!(ws.recv().await.unwrap().unwrap().as_text(), Some("X"));
 }
 

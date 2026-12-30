@@ -154,23 +154,25 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     for kind in [TimedOut, WouldBlock, BrokenPipe] {
-        let mut io = DialIo::new(
-            Box::new(Fails(kind)),
-            Cutoff::after(
-                Arc::clone(straumr_time::SystemClock::shared()),
-                straumr_time::Timeout::Off,
-            ),
-            crate::conn::fresh_id(),
-        );
-        let calls = [
-            io.poll_read(&mut cx, &mut [0]).map_ok(drop),
-            io.poll_write(&mut cx, b"a").map_ok(drop),
-            io.poll_flush(&mut cx),
-        ];
-        for call in calls {
-            let Poll::Ready(Err(error)) = call else {
-                panic!("{call:?}")
-            };
+        use crate::driver::{
+            Output, OutputOp, ReadFeedback,
+            port::{Input, Polled, Port},
+        };
+        let mut io: Box<dyn Duplex> = Box::new(Fails(kind));
+        let mut port = Polled {
+            stream: &mut &mut io,
+            cx: &mut cx,
+        };
+        let Ok(ReadFeedback::Failed(read)) = port.read((), Input::Watch, &mut [0]).read else {
+            panic!()
+        };
+        let Ok(Output::Failed(write)) = port.output((), OutputOp::Write, b"a") else {
+            panic!()
+        };
+        let Ok(Output::Failed(flush)) = port.output((), OutputOp::Flush, &[]) else {
+            panic!()
+        };
+        for error in [read, write, flush] {
             let first = straumr_time::ended_by(&error);
             assert_eq!(first.is_some(), kind != BrokenPipe);
             assert_eq!(first.unwrap_or(&error).kind(), kind);

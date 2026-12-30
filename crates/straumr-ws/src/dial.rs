@@ -21,12 +21,11 @@ use straumr_http::{
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
-use straumr_time::{Clock, Cutoff, over, poll_stream};
+use straumr_time::{Clock, Cutoff, poll_stream};
 
 use crate::{
     ClientOpening, Refusal,
-    conn::Connection,
-    driver::opening::{self, OpeningIo},
+    driver::opening,
     error::{ConfigError, ResponseRejected, UrlError},
     url::WsUrl,
 };
@@ -465,15 +464,12 @@ impl Dialer {
         let connection = target.context.connection().id;
         let deadline = target.deadline.clone();
         let TunnelParts { io, security } = target.connect_tunnel(self.route.connector()).await?;
-        let mut io = DialIo::new(io, deadline.clone(), connection);
+        let mut io = DialIo::new(io, connection, client, &deadline);
         let tls_peer = security.tls_peer();
-        let upgrade = async {
-            opening::drive_client(&mut io, client)
-                .await
-                .map_err(|error| upgrade_error(tls_peer, error))
-        };
-        let late = DialError::UpgradeTimeout;
-        let (connection, protocol) = deadline.race(upgrade, late).await?;
+        let (driver, protocol) = io
+            .open(&deadline)
+            .await
+            .map_err(|error| upgrade_error(tls_peer, error))?;
         Ok(Opened {
             stream: Connected {
                 io: io.into_inner(),
@@ -481,7 +477,7 @@ impl Dialer {
                 handshake: security.origin_handshake(),
             },
             clock: Arc::clone(deadline.clock()),
-            connection,
+            driver,
             protocol,
         })
     }
@@ -519,7 +515,8 @@ use tokio::Relay;
 fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> DialError {
     use crate::client::AnswerError;
     match error {
-        AnswerError::Io(operation, e) => {
+        AnswerError::Io(operation, e)
+        | AnswerError::Stopped(operation, crate::driver::HandBack(e, _)) => {
             if let Some(owner) = peer
                 && e.kind() != io::ErrorKind::UnexpectedEof
                 && TlsError::of(&e).is_some()
@@ -547,7 +544,7 @@ struct Opened {
     stream: Connected,
     /// The one it was opened on.
     clock: Arc<dyn Clock>,
-    connection: Connection,
+    driver: crate::driver::Session,
     protocol: Option<crate::SelectedProtocol>,
 }
 

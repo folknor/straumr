@@ -18,6 +18,11 @@ struct Peer {
     flushed: usize,
     shut: bool,
 }
+impl straumr_time::BoundedIo for Peer {
+    fn bounded(&self) -> bool {
+        false
+    }
+}
 impl Read for Peer {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.calls += 1;
@@ -102,7 +107,7 @@ async fn both_adapters_preserve_the_transcript_across_short_io() {
         let (peer, conn) = setup();
         let mut sync = straumr_ws::blocking::WebSocket::from_upgraded(peer, &[], conn);
         let (peer, conn) = setup();
-        let mut polled = straumr_ws::tokio::WebSocket::from_upgraded(peer, &[], conn);
+        let mut polled = straumr_ws::tokio::WebSocket::from_upgraded(peer, &[], conn).unwrap();
         for expected in [Message::text("ready"), Message::Close(None)] {
             assert_eq!(sync.read().unwrap(), expected);
             let mut turns = 0;
@@ -125,4 +130,39 @@ async fn both_adapters_preserve_the_transcript_across_short_io() {
         assert_eq!(decode_frames(&a.output), [(Opcode::Close, true, vec![])]);
         assert_eq!(a.output[1] & 128 != 0, client);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_adapters_feed_fragments_and_send_prepared_frames() {
+    use straumr_ws::{Outgoing, PreparedMessage};
+    let mut sync =
+        straumr_ws::blocking::WebSocket::from_upgraded(Peer::default(), &[], Connection::server());
+    let mut polled =
+        straumr_ws::tokio::WebSocket::from_upgraded(Peer::default(), &[], Connection::server())
+            .unwrap();
+    for (part, last) in [("he", false), ("llo", true)] {
+        sync.feed(Outgoing::TextFragment(part, last)).unwrap();
+        polled
+            .feed(Outgoing::TextFragment(part, last))
+            .await
+            .unwrap();
+    }
+    assert_eq!((sync.get_ref().flushed, polled.get_ref().flushed), (0, 0));
+    let tick = PreparedMessage::text("tick");
+    sync.send(&tick).unwrap();
+    polled.send(&tick).await.unwrap();
+    sync.release_memory();
+    polled.release_memory();
+    let (a, b) = (sync.get_mut(), polled.get_mut());
+    assert_eq!(a.output, b.output);
+    assert_eq!(a.flushed, a.output.len());
+    assert_eq!(b.flushed, b.output.len());
+    assert_eq!(
+        decode_frames(&a.output),
+        [
+            (Opcode::Text, false, b"he".to_vec()),
+            (Opcode::Continuation, true, b"llo".to_vec()),
+            (Opcode::Text, true, b"tick".to_vec())
+        ]
+    );
 }

@@ -181,6 +181,7 @@ pub(crate) enum AnswerError {
     Refused(crate::Refusal),
     Response(ResponseRejected),
     Io(crate::IoOperation, std::io::Error),
+    Stopped(crate::IoOperation, crate::driver::HandBack),
     Expired,
 }
 impl From<std::io::Error> for AnswerError {
@@ -191,12 +192,14 @@ impl From<std::io::Error> for AnswerError {
 impl From<AnswerError> for Error {
     fn from(e: AnswerError) -> Self {
         match e {
-            AnswerError::Io(op, e) => Error::opening(op, e),
+            AnswerError::Io(op, e) => Error::transport(op, e),
+            AnswerError::Stopped(op, e) => Error::interrupted(op, e, crate::Resume::RestartOpening),
             AnswerError::Refused(r) => Self::Refused(r),
             AnswerError::Response(e) => Self::Response(e),
-            AnswerError::Expired => Error::opening(
+            AnswerError::Expired => Error::interrupted(
                 crate::IoOperation::Opening,
-                std::io::ErrorKind::TimedOut.into(),
+                crate::driver::HandBack::timeout(std::io::ErrorKind::TimedOut.into()),
+                crate::Resume::RestartOpening,
             ),
         }
     }

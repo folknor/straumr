@@ -4,6 +4,7 @@
 #[cfg(test)]
 use std::time::Instant;
 
+use super::wakers::Notify;
 use super::*;
 
 pub(super) struct Shared<S> {
@@ -73,64 +74,125 @@ impl Admission {
 /// Exclusive ownership from removal under Parked through publication.
 /// A concurrent setter can interrupt the owner but cannot retire its core.
 struct Checkout<'a, S> {
-    shared: &'a Shared<S>,
-    owned: Option<Box<Core<S>>>,
+    held: Option<Held<'a, S>>,
+    wakers: &'a Arc<Wakers>,
 }
+enum Held<'a, S> {
+    Whole(&'a mut Core<S>),
+    Split(&'a Shared<S>, Box<Core<S>>),
+}
+
+/// Collected while publishing. All foreign code runs after unlocking.
+struct Afterwards {
+    own: Option<CallerWaker>,
+    other: Option<CallerWaker>,
+    timer: Option<Timer>,
+    cancelled: Option<Admission>,
+}
+impl Afterwards {
+    fn finish(self, wake_owner: bool) {
+        discard(self.cancelled);
+        discard(self.timer);
+        if wake_owner {
+            wake_all(self.own);
+        }
+        wake_all(self.other);
+    }
+}
+
 impl<'a, S> Checkout<'a, S> {
     fn new(shared: &'a Shared<S>, core: Box<Core<S>>) -> Self {
         Self {
-            shared,
-            owned: Some(core),
+            held: Some(Held::Split(shared, core)),
+            wakers: &shared.wakers,
+        }
+    }
+    fn whole(ws: &'a mut WebSocket<S>) -> Self {
+        Self {
+            held: Some(Held::Whole(&mut ws.core)),
+            wakers: &ws.wakers,
         }
     }
     fn core(&mut self) -> &mut Core<S> {
-        self.owned
-            .as_deref_mut()
-            .expect("checked out until publication")
+        match self.held.as_mut().expect("checked out until publication") {
+            Held::Whole(core) => core,
+            Held::Split(_, core) => core,
+        }
     }
-    fn publish(&mut self, place: &mut Parked<S>) {
-        let shared = self.shared;
-        let core = self.core();
-        if core.panicked.is_none() {
-            core.apply_change(&shared.wakers);
+    fn publish(&mut self, place: Option<&mut Parked<S>>) {
+        if let (Some(Held::Split(shared, mut core)), Some(place)) = (self.held.take(), place) {
+            if core.panicked.is_none() {
+                core.apply_change(&shared.wakers);
+            }
+            place.stats = core.driver.phase.conn.stats();
+            place.state = core.driver.phase.conn.state();
+            place.panicked = core.panicked;
+            if matches!(place.admission, Admission::Encoding) {
+                place.admission = Admission::Vacant;
+            }
+            place.core = Some(core);
         }
-        let core = self.core();
-        place.stats = core.driver.conn.stats();
-        place.state = core.driver.conn.state();
-        place.panicked = core.panicked;
-        if matches!(place.admission, Admission::Encoding) {
-            place.admission = Admission::Vacant;
+    }
+
+    // Announce the failure before releasing the lock to abort the engine.
+    // Another setter can have failed first while this poll was inside a callback.
+    fn retire(&mut self, side: Side, cause: crate::DriverAborted) -> Afterwards {
+        let shared = match &self.held {
+            Some(Held::Split(shared, _)) => Some(*shared),
+            _ => None,
+        };
+        let cause = shared.map_or(cause, |s| *s.parked.lock().panicked.get_or_insert(cause));
+        let timer = self.core().abort(cause);
+        let mut place = shared.map(|s| s.parked.lock());
+        let cancelled = place.as_mut().and_then(|place| {
+            let Admission::Deferred(item) = &place.admission else {
+                return None;
+            };
+            if matches!(**item, Deferred::Waiting(_)) {
+                Some(core::mem::take(&mut place.admission))
+            } else {
+                None
+            }
+        });
+        self.publish(place.as_deref_mut());
+        let (own, other) = self.wakers.finish(side, Notify::BOTH);
+        drop(place);
+        Afterwards {
+            timer,
+            cancelled,
+            own,
+            other,
         }
-        place.core = self.owned.take();
     }
 }
 impl<S> Drop for Checkout<'_, S> {
     fn drop(&mut self) {
-        if self.owned.is_none() {
-            return;
+        if self.held.is_some() {
+            self.retire(Side::Recv, crate::DriverAborted::Poll)
+                .finish(true);
         }
-        // Last resort for unwinding outside a callback. Stop new reservations
-        // before retiring the timer. No foreign drop or wake runs under Parked.
-        let shared = self.shared;
-        let cause = *shared
-            .parked
-            .lock()
-            .panicked
-            .get_or_insert(crate::DriverAborted::Poll);
-        let timer = self.core().abort(cause);
-        let mut place = shared.parked.lock();
-        let cancelled = if matches!(place.admission,Admission::Deferred(ref item) if matches!(**item, Deferred::Waiting(_)))
-        {
-            Some(core::mem::take(&mut place.admission))
-        } else {
-            None
-        };
-        self.publish(&mut place);
-        let (own, other) = shared.wakers.finish(Side::Recv, true, true);
-        drop(place);
-        discard(cancelled);
-        discard(timer);
-        wake_all(own.into_iter().chain(other));
+    }
+}
+
+pub(super) fn set_whole<S>(ws: &mut WebSocket<S>, rules: Keepalive) {
+    if ws.core.panicked.is_some() {
+        return;
+    }
+    let mut checkout = Checkout::whole(ws);
+    // panic: retire and publish before returning the original panic to the caller.
+    match catch_unwind(AssertUnwindSafe(|| checkout.core().session_time())) {
+        Ok(now) => {
+            checkout.core().driver.phase.conn.set_keepalive(rules, now);
+            checkout.publish(None);
+            checkout.wakers.fire();
+        }
+        Err(panic) => {
+            checkout
+                .retire(Side::Recv, crate::DriverAborted::KeepaliveClock)
+                .finish(true);
+            // panic: the setter owns its clock failure.
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -144,7 +206,7 @@ impl<S> Shared<S> {
             .refusal
             .take()
             .map_or(Admission::Vacant, Admission::Completed);
-        let conn = &core.driver.conn;
+        let conn = &core.driver.phase.conn;
         Self {
             clock: Arc::clone(&core.clock),
             start: core.start,
@@ -178,14 +240,9 @@ impl<S> Shared<S> {
             return;
         };
         drop(parked);
-        let mut checkout = Checkout::new(self, core);
-        let timer = checkout.core().abort(crate::DriverAborted::KeepaliveClock);
-        let mut parked = self.parked.lock();
-        checkout.publish(&mut parked);
-        let waiting = self.wakers.signal();
-        drop(parked);
-        wake_all(waiting.into_iter().flatten());
-        discard(timer);
+        Checkout::new(self, core)
+            .retire(Side::Recv, crate::DriverAborted::KeepaliveClock)
+            .finish(true);
     }
 
     fn set_keepalive(&self, rules: Keepalive) {
@@ -209,7 +266,7 @@ impl<S> Shared<S> {
             self.wakers.change(rules, now);
             return;
         };
-        core.driver.conn.set_keepalive(rules, now);
+        core.driver.phase.conn.set_keepalive(rules, now);
         let waiting = self.wakers.signal();
         drop(parked);
         wake_all(waiting.into_iter().flatten());
@@ -379,15 +436,15 @@ impl<S> Access<'_, S> {
     fn poll<R, J: Job<S, R>>(self, cx: &mut Context<'_>, mut job: J) -> Result<Poll<R>, Error> {
         let side = J::SIDE;
         let mine = CallerWaker::new(cx.waker());
-        let mut checkout = None;
-        let (core, shared, wakers, registration) = match self {
+        let (mut checkout, shared, registration) = match self {
             Self::Whole(ws) => {
                 if side == Side::Send
                     && let Some(error) = ws.core.refusal.take()
                 {
                     return Err(error);
                 }
-                (&mut *ws.core, None, &ws.wakers, ws.wakers.begin(side, mine))
+                let registration = ws.wakers.begin(side, mine);
+                (Checkout::whole(ws), None, registration)
             }
             Self::Split(shared) => {
                 let wakers = &shared.wakers;
@@ -417,13 +474,14 @@ impl<S> Access<'_, S> {
                 };
                 (
                     // budget: caller
-                    checkout.insert(Checkout::new(shared, boxed)).core(),
+                    Checkout::new(shared, boxed),
                     Some(shared),
-                    wakers,
                     wakers.begin(side, mine),
                 )
             }
         };
+        let wakers = checkout.wakers;
+        let core = checkout.core();
         let both = Waker::from(Arc::clone(wakers));
         let reports = Reports::begin();
         let (replaced, absent) = registration;
@@ -441,8 +499,8 @@ impl<S> Access<'_, S> {
             tell_other: false,
         };
         let (state, abandoned) = (
-            core.driver.conn.state(),
-            core.driver.conn.output_loss().is_some(),
+            core.driver.phase.conn.state(),
+            core.driver.phase.conn.output_loss().is_some(),
         );
         let mut result = Poll::Pending;
         // panic: goes on once the peer can see the aborted connection.
@@ -488,47 +546,42 @@ impl<S> Access<'_, S> {
             parked = Some(place);
         }
 
-        let mut timer = None;
-        if caught.is_err() || wakers.interrupted() {
-            turn.again = true;
-            turn.tell_other = true;
-            // Stop setters and new reservations while the core is out.
-            let cause = parked.as_mut().map_or(crate::DriverAborted::Poll, |place| {
-                *place.panicked.get_or_insert(crate::DriverAborted::Poll)
-            });
+        let after = if caught.is_err() || wakers.interrupted() {
+            if let Some(place) = &mut parked {
+                place.panicked.get_or_insert(crate::DriverAborted::Poll);
+            }
             drop(parked);
-            timer = core.abort(cause);
-            parked = shared.map(|s| s.parked.lock());
-        }
-
-        // The peer may need to arm a timer this poll used up.
-        turn.tell_other |= state != core.driver.conn.state()
-            || abandoned != core.driver.conn.output_loss().is_some()
-            || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
-        if let (Some(owner), Some(place)) = (&mut checkout, &mut parked) {
-            owner.publish(place);
-        }
-        let (own, other) = wakers.finish(side, turn.again || result.is_ready(), turn.tell_other);
-        drop(parked);
-        if timer.is_some() {
-            discard(timer);
-        }
+            checkout.retire(side, crate::DriverAborted::Poll)
+        } else {
+            // The peer may need to arm a timer this poll used up.
+            turn.tell_other |= state != core.driver.phase.conn.state()
+                || abandoned != core.driver.phase.conn.output_loss().is_some()
+                || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
+            checkout.publish(parked.as_deref_mut());
+            let (own, other) = wakers.finish(
+                side,
+                Notify {
+                    own: turn.again || result.is_ready(),
+                    other: turn.tell_other,
+                },
+            );
+            drop(parked);
+            Afterwards {
+                own,
+                other,
+                timer: None,
+                cancelled: None,
+            }
+        };
+        drop(replaced);
         if let Err(panic) = caught {
             contain(|| reports.finish());
-            wake_all(other);
-            drop(own);
-            drop(replaced);
+            after.finish(false);
             discard(result);
-            // panic: goes on.
+            // panic: the task that called the poll owns this panic.
             resume_unwind(panic);
         }
-        drop(replaced);
-        if result.is_pending() {
-            wake_all(own);
-        } else {
-            drop(own);
-        }
-        wake_all(other);
+        after.finish(result.is_pending());
         reports.finish();
         Ok(result)
     }
@@ -544,7 +597,7 @@ mod tests {
     async fn parked_send_does_not_retain_spare_capacity() {
         let (stream, _peer) = ::tokio::io::duplex(64);
         let conn = Connection::server().with_limits(Limits::new().with_max_output(16));
-        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).split();
+        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
         let mut cx = Context::from_waker(Waker::noop());
         let mut bytes = Vec::with_capacity(1 << 20);
         bytes.push(7);
@@ -570,8 +623,9 @@ mod tests {
     async fn deferred_refusal_survives_a_new_checkout_and_resplit() {
         for resplit in [false, true] {
             let (stream, _peer) = ::tokio::io::duplex(64);
-            let (recv, mut send) =
-                WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+            let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server())
+                .unwrap()
+                .split();
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(
                 send.poll_ready_unpin(&mut cx),
@@ -626,7 +680,9 @@ mod tests {
         }
 
         let (stream, _peer) = ::tokio::io::duplex(64);
-        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server()).split();
+        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server())
+            .unwrap()
+            .split();
         let (waker, first) = straumr_test_support::hostile::waker();
         let polled = recv
             .access()
