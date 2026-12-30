@@ -1,4 +1,14 @@
-//! Transport completion and delivery order for both WebSocket pumps.
+//! Sans-IO pump for a connection on a blocking or pollable stream.
+//!
+//! Keep one [`Pump`] across calls. Use fresh [`Attempts`] for each blocking
+//! call or poll. Repeat the same operation after satisfying each [`Request`].
+//! Feed input with [`Connection::at`] and [`Connection::commit`] or
+//! [`Connection::feed_all`] before reporting [`Pump::read`]. For output, set
+//! [`Attempts::begun`] before the attempt and report [`Pump::wrote`],
+//! [`Pump::flushed`] or [`Pump::no_room`]. Report shutdown through
+//! [`Attempts::shutdown`]. On a wait, arrange a wake on readiness or the
+//! indicated deadline. A new poll resumes even if the last call was cancelled.
+//!
 //! Each entry runs until it needs one transport operation or has a result.
 //! Only the connection and its outcomes survive cancellation. The pump owns
 //! the attempts of one call, including which directions would block.
@@ -10,7 +20,7 @@ use straumr_time::{LAST_ANSWER_TIME, is_news_of_loss, over};
 use crate::{
     IoFailure, IoOperation, OwnedCloseFrame, Resume,
     close::CloseCode,
-    conn::{Connection, Drain, GiveUp, Polled, State},
+    conn::{Connection, GiveUp, OutputLoss, Polled},
     error::{Error, WsError, explanation, is_timeout},
     keepalive::Millis,
     tuning::{SEARCH_READ, SEARCH_RETRIES},
@@ -24,30 +34,17 @@ mod teardown;
 use crate::keepalive::Epoch;
 use receive::Search;
 #[cfg(any(feature = "dial", feature = "tokio"))]
-pub(crate) use teardown::OutputEnd;
-
-impl Connection {
-    /// Driver admission samples the start before encoding, including a slow mask refill.
-    pub(crate) fn enqueue_at(
-        &mut self,
-        now: Duration,
-        send: impl FnOnce(&mut Self) -> Result<(), crate::SendRefusal>,
-    ) -> Result<(), crate::SendRefusal> {
-        send(self)?;
-        if self.state() == State::Closing {
-            self.start_ending(now);
-        }
-        Ok(())
-    }
-}
+pub use teardown::OutputEnd;
 
 /// A request suspends the operation. A completed error belongs to its caller.
-pub(crate) type Suspension<T> = Result<Result<T, Error>, Request>;
+pub type Suspension<T> = Result<Result<T, Error>, Request>;
 
 /// A pump sees an explicit request or completion. Inside the engine
 /// Suspension propagates nested requests with the question mark operator.
-pub(crate) enum Step<T> {
+pub enum Step<T> {
+    /// The call completed.
     Done(Result<T, Error>),
+    /// Perform this operation and resume.
     Need(Request),
 }
 impl<T> From<Suspension<T>> for Step<T> {
@@ -61,23 +58,35 @@ impl<T> From<Suspension<T>> for Step<T> {
 use std::num::NonZeroUsize;
 use straumr_time::{Way, WritePolicy};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Limit {
+/// Deadline and retry policy for one blocking attempt.
+pub struct Limit {
+    /// Absolute time on the connection clock.
     pub at: Millis,
+    /// Whether to allow an attempt at the deadline.
     pub write: WritePolicy,
 }
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum OutputOp {
+/// The output operation to attempt.
+pub enum OutputOp {
+    /// Write the current output slice.
     Write,
+    /// Flush the transport.
     Flush,
 }
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ReadPlan {
+/// How to use bytes from the next read.
+pub enum ReadPlan {
+    /// Read into the connection.
     Frame,
+    /// Read at most this many bytes in the final search.
     Search(NonZeroUsize),
+    /// Discard bytes while waiting for EOF.
     Discard,
 }
 impl ReadPlan {
-    pub(crate) fn max(self) -> Option<usize> {
+    /// Maximum read size imposed by a late search.
+    #[must_use]
+    pub fn max(self) -> Option<usize> {
         match self {
             Self::Search(n) => Some(n.get()),
             Self::Frame | Self::Discard => None,
@@ -85,9 +94,13 @@ impl ReadPlan {
     }
 }
 #[derive(Debug)]
-pub(crate) enum Request {
+/// One operation for the transport.
+pub enum Request {
+    /// Write or flush.
     Output(OutputOp),
+    /// Read according to the plan.
     Read(ReadPlan),
+    /// End transport output.
     Shutdown,
     /// Wait for progress. A blocking driver exchanges stalled output
     /// against an input opportunity. A pollable one registers the wake.
@@ -97,29 +110,34 @@ pub(crate) enum Request {
 /// Bytes have already been fed or committed by the pump. A short read
 /// costs one attempt even if feeding those bytes took several commits.
 #[derive(Debug)]
-pub(crate) enum ReadFeedback {
+pub enum ReadFeedback {
+    /// Number of bytes received.
     Bytes(usize),
+    /// The peer ended input.
     Eof,
+    /// Read error, including interruption.
     Failed(io::Error),
+    /// The stream reached its own timeout.
     Timeout(io::Error),
+    /// Poll the engine for an allocation failure.
     NoRoom,
-    /// A blocking read was given up to tell of a [loss](Driver::lost), and is made again. A pump
+    /// A blocking read was given up to tell of a [loss](Pump::lost), and is made again. A pump
     /// sees to what is left of the stream's timeout.
     News(io::Error),
     /// A blocking read has found nothing by the time of a timer. That is the driver's
     /// to see to, and nothing to return.
     Due(io::Error),
-    #[cfg(any(feature = "tokio", test))]
+    /// A poll found no bytes and registered a wake.
     Pending,
-    #[cfg(any(feature = "tokio", test))]
+    /// The stream asked to be polled again.
     Yielded,
-    #[cfg(any(feature = "tokio", test))]
+    /// The poll budget ended before the attempt.
     Skipped,
 }
 
 impl ReadFeedback {
     /// What a read of a blocking stream came to.
-    pub(crate) fn of(read: io::Result<usize>) -> Self {
+    pub fn of(read: io::Result<usize>) -> Self {
         match read {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
@@ -148,14 +166,19 @@ enum Wait {
     },
 }
 #[derive(Default)]
-pub(crate) enum LatestWrite {
+/// Whether output can be retried within this call.
+pub enum LatestWrite {
     #[default]
+    /// An attempt is possible.
     Ready,
+    /// A wake is registered for output.
     Pending,
+    /// The blocking attempt timed out.
     Timeout(io::Error),
 }
 impl LatestWrite {
-    pub(crate) fn take_timeout(&mut self) -> Option<io::Error> {
+    /// Remove a retryable timeout.
+    pub fn take_timeout(&mut self) -> Option<io::Error> {
         if matches!(self, Self::Timeout(_))
             && let Self::Timeout(e) = std::mem::take(self)
         {
@@ -166,21 +189,24 @@ impl LatestWrite {
     }
 }
 #[derive(Default)]
-pub(crate) struct Attempts {
+/// Scratch for one operation. Default selects pollable I/O.
+pub struct Attempts {
     wait: Wait,
     call: Call,
-    pub(crate) latest: LatestWrite,
+    /// Last output attempt in this call.
+    pub latest: LatestWrite,
     last_output: Option<IoOperation>,
-    pub(crate) shutdown: Option<Poll<io::Result<()>>>,
+    /// Result of the requested shutdown attempt.
+    pub shutdown: Option<Poll<io::Result<()>>>,
     /// The timeout of a write to a transport that can wait in both directions at
     /// once. For the rest of the call no input is given up for a write.
-    pub(crate) stuck: Option<io::Error>,
+    pub stuck: Option<io::Error>,
     wrote: bool,
     read: Option<ReadFeedback>,
     /// When the last write or flush was begun.
-    pub(crate) begun: Duration,
+    pub begun: Duration,
     /// A timer ended the wait of the last write or flush, and not the stream.
-    pub(crate) cut: bool,
+    pub cut: bool,
     /// The write is one of a call that reads, whose timers all go on meanwhile.
     receiving: bool,
     /// A successful transport flush already satisfied this call.
@@ -188,7 +214,8 @@ pub(crate) struct Attempts {
 }
 
 impl Attempts {
-    pub(crate) fn interrupted(&self, op: IoOperation, e: io::Error) -> Error {
+    /// Describe an interrupted attempt and the operation to resume.
+    pub fn interrupted(&self, op: IoOperation, e: io::Error) -> Error {
         let resume = if self.call == Call::Finish {
             Resume::Teardown
         } else if op == IoOperation::Read {
@@ -199,21 +226,26 @@ impl Attempts {
         Error::stream_error(op, e, resume)
     }
 
-    pub(crate) fn set_bounded(&mut self, bounded: bool) {
+    /// Whether the blocking stream honors deadlines.
+    pub fn set_bounded(&mut self, bounded: bool) {
         self.wait = Wait::Blocking { bounded };
     }
     fn is_blocking(&self) -> bool {
         matches!(self.wait, Wait::Blocking { .. })
     }
 
-    pub(crate) fn blocking() -> Self {
+    /// Start a blocking call.
+    #[must_use]
+    pub fn blocking() -> Self {
         Self {
             wait: Wait::Blocking { bounded: false },
             ..Self::default()
         }
     }
 
-    pub(crate) fn reply() -> Self {
+    /// Try automatic replies after a blocking receive.
+    #[must_use]
+    pub fn reply() -> Self {
         Self {
             call: Call::Reply,
             ..Self::blocking()
@@ -221,7 +253,6 @@ impl Attempts {
     }
 
     fn quiet(&self) -> bool {
-        #[cfg(any(feature = "tokio", test))]
         if matches!(self.read, Some(ReadFeedback::Pending)) {
             return true;
         }
@@ -234,95 +265,44 @@ enum Delivery {
     /// No more parsing. Hold the outcome across pending writes and shutdown.
     Last(Result<Option<OwnedCloseFrame>, Error>),
     /// One remaining error at most, including a failed echo or shutdown. It stays here
-    /// while [`finish`](Driver::finish) or [`end`](Driver::end) tears the stream down, so a
+    /// while [`finish`](Pump::finish) or [`end`](Pump::end) tears the stream down, so a
     /// receive can still tell it if that call is given up.
     Ended(Option<Error>),
 }
 
-enum Abandoned {
-    /// Shared by everybody who asks.
-    Write(IoFailure),
-    /// It took nothing for the write timeout.
-    Stalled,
-    Deadline,
-    Transport,
-}
-
-impl Abandoned {
-    fn error(&self) -> Error {
-        match self {
-            Self::Write(e) => Error::Io(e.clone()),
-            Self::Stalled => WsError::WriteTimeout.into(),
-            Self::Deadline => WsError::CloseTimeout.into(),
-            Self::Transport => Error::Closed,
-        }
-    }
-}
-
-pub(crate) struct Driver {
-    pub(crate) conn: Connection,
+/// Connection, undelivered results and the remaining read allowance.
+/// The caller supplies the time and performs all transport I/O.
+pub struct Pump {
+    /// The same engine throughout the exchange.
+    pub conn: Connection,
     search: Search,
     delivery: Delivery,
-    output: Output,
+
     listening: Listening,
-    transport: Transport,
+    cut_short: Option<IoFailure>,
 }
 
-/// The connection owns the queued suffix. A dirty prefix accepted by the
-/// transport survives even when the suffix is empty or withdrawn. Abandonment
-/// overrides both obligations without losing evidence about accepted bytes.
-#[derive(Default)]
-struct Output {
-    abandoned: Option<Abandoned>,
-    dirty: bool,
-    close_out: bool,
-}
 #[derive(Default)]
 struct Listening {
     answer_end: Option<Millis>,
     unheard: usize,
 }
-#[derive(Default)]
-struct Transport {
-    read_done: bool,
-    /// The peer left after the last delivery without the goodbye of TLS. Ours
-    /// reaches nobody then, see [`departed`](Driver::departed).
-    gone: bool,
-    shut: bool,
-    /// The deadline was seen to be over, which ends the wait for an EOF.
-    expired: bool,
-    /// [`finish`](Driver::finish) succeeded, perhaps without an EOF or a shutdown.
-    finished: bool,
-    /// The stream was lost after the last delivery, with work left for `finish`,
-    /// which still has to tell.
-    cut_short: Option<IoFailure>,
-}
-
-impl Driver {
-    pub(crate) fn new(mut conn: Connection, leftover: &[u8]) -> Self {
+impl Pump {
+    /// Adopt a connection with any bytes left by the opening handshake.
+    pub fn new(mut conn: Connection, leftover: &[u8]) -> Self {
         conn.feed_all(leftover);
-        let dirty = conn.start_driver();
+        conn.at(conn.last_sample());
         Self {
             search: Search::new(conn.limits().close_search()),
             conn,
             delivery: Delivery::Reading,
-            output: Output {
-                dirty,
-                ..Output::default()
-            },
             listening: Listening::default(),
-            transport: Transport::default(),
+            cut_short: None,
         }
     }
 
-    /// Whether we still owe the peer a read after the handshake. Abort can
-    /// inspect this without sampling a clock that may itself have failed.
-    fn lingers(&self) -> bool {
-        self.output.abandoned.is_none() && !self.transport.read_done && !self.transport.expired
-    }
-
     fn wait_for_peer(&mut self, now: Duration) -> bool {
-        self.lingers() && !self.watch(now)
+        self.conn.lingers() && !self.conn.watch(now)
     }
 
     /// A poll or setter panicked, which leaves the state of the transport unknown. No more
@@ -330,36 +310,22 @@ impl Driver {
     ///
     /// A failed write and an outcome that is held stay what they are. So nothing
     /// is dropped here that somebody else made while handling the first panic.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn abort(&mut self, cause: crate::DriverAborted) {
-        let teardown = !self.transport.finished && (self.lingers() || self.can_shut_down());
-        self.conn.give_up(GiveUp::Transport);
+    pub fn abort(&mut self, cause: crate::DriverAborted) {
+        let teardown = self.conn.lingers() || self.can_shut_down();
+
         // budget: fixed: one error
         let error = IoFailure::new(IoOperation::Other, io::Error::other(cause));
-        if self.write_failure().is_none() {
-            self.output.abandoned = Some(Abandoned::Write(error.clone()));
+        if self.conn.write_failure().is_none() {
+            self.conn.abandon(OutputLoss::Write(error.clone()));
         }
+        self.conn.give_up(GiveUp::Transport);
         match self.delivery {
-            Delivery::Reading => self.delivery = Delivery::Ended(self.write_failure()),
+            Delivery::Reading => self.delivery = Delivery::Ended(self.conn.write_failure()),
             // Not an earlier failure of a write, which was told.
-            Delivery::Ended(None) if teardown => self.transport.cut_short = Some(error),
+            Delivery::Ended(None) if teardown => self.cut_short = Some(error),
             _ => {}
         }
-        self.transport.shut = true;
-    }
-
-    /// Whether nothing more is written, which both halves have to hear of. The state of the
-    /// connection need not change with it: the parser can still be open, or closed already.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn output_abandoned(&self) -> bool {
-        self.output.abandoned.is_some()
-    }
-
-    /// Whether both Closes are through, as far as this end can know: the peer's has come, and
-    /// the transport has taken and flushed ours. The connection was closed cleanly then,
-    /// whatever becomes of the transport (RFC 6455 section 7.1.4).
-    pub(crate) fn handshake_done(&self) -> bool {
-        self.conn.closed_by_peer() && self.output.abandoned.is_none() && !self.pending()
+        self.conn.shutdown_failed();
     }
 
     /// Whether `error` says only that the peer has left, when there was nothing more to tell it.
@@ -374,55 +340,27 @@ impl Driver {
         };
         match error.kind() {
             BrokenPipe | ConnectionReset | NotConnected => {
-                self.transport.gone || self.handshake_done()
+                self.conn.gone() || self.conn.handshake_done()
             }
             ConnectionAborted if error.raw_os_error().is_some() => {
-                self.transport.gone || self.handshake_done()
+                self.conn.gone() || self.conn.handshake_done()
             }
             // A TLS stream repeats the end it found to whoever closes it.
-            UnexpectedEof => self.transport.gone,
+            UnexpectedEof => self.conn.gone(),
             _ => false,
-        }
-    }
-
-    fn pending(&self) -> bool {
-        self.output.dirty || self.conn.buffered_output() != 0
-    }
-
-    /// Also observes a Close queued before adoption.
-    fn watch(&mut self, now: Duration) -> bool {
-        if !self.conn.is_open() {
-            self.conn.start_ending(now);
-        }
-        if !self.conn.ending_expired(now) {
-            return false;
-        }
-        self.transport.expired = true;
-        self.conn.withdraw_pong();
-        if self.pending() && self.output.abandoned.is_none() {
-            self.output.abandoned = Some(Abandoned::Deadline);
-        }
-        self.conn.expire_transport(self.output.dirty);
-        true
-    }
-
-    pub(crate) fn write_failure(&self) -> Option<Error> {
-        match &self.output.abandoned {
-            Some(why @ (Abandoned::Write(_) | Abandoned::Stalled)) => Some(why.error()),
-            _ => None,
         }
     }
 
     /// The stream has found in a read that it can send nothing any more. That is a failed write.
     /// It comes before what was read is parsed, and not beside a read that failed for good: that
     /// knows the reason itself, or a better one.
-    pub(crate) fn lost(&mut self, now: Duration, turn: &mut Attempts, loss: io::Error) {
-        if self.output.abandoned.is_none() {
+    pub fn lost(&mut self, now: Duration, turn: &mut Attempts, loss: io::Error) {
+        if self.conn.output_loss().is_none() {
             // budget: fixed: one error
             self.abandon(
                 now,
                 turn,
-                Abandoned::Write(IoFailure::new(IoOperation::Write, over(loss))),
+                OutputLoss::Write(IoFailure::new(IoOperation::Write, over(loss))),
             );
         }
     }
@@ -439,7 +377,7 @@ impl Driver {
     /// A call that only ends the connection has nobody to give an answer to. And a blocking
     /// stream that keeps to no time could hold it for ever.
     fn unanswered(&mut self, now: Duration, turn: &Attempts) -> bool {
-        if self.write_failure().is_none() {
+        if self.conn.write_failure().is_none() {
             return false;
         }
         if turn.call == Call::Finish || matches!(turn.wait, Wait::Blocking { bounded: false }) {
@@ -464,36 +402,19 @@ impl Driver {
         self.listening.unheard += usize::from(self.answer_due(now));
     }
 
-    /// Whether the peer is still held to its times: that it says something, and gets a message
-    /// done. It is not once it cannot be told. What ends the connection then is the time for its
-    /// last words, however they are cut.
-    fn judges(&self) -> bool {
-        self.write_failure().is_none()
-    }
-
-    /// When there is something to do though nothing has come.
     fn next_timer(&self) -> Option<Millis> {
-        if self.judges() {
-            self.conn.next_deadline()
-        } else {
-            [self.conn.close_deadline(), self.listening.answer_end]
-                .into_iter()
-                .flatten()
-                .min()
-        }
+        [self.conn.next_deadline(), self.listening.answer_end]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    fn check_progress(&mut self, now: Duration) -> Result<(), WsError> {
-        if self.judges() {
-            self.conn.check_progress(now)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn sendable(&mut self, now: Duration) -> Result<(), Error> {
-        self.watch(now);
-        if let Some(error) = self.write_failure() {
+    /// Sample time before a send.
+    /// # Errors
+    /// Returns the stored write failure or a closed connection.
+    pub fn sendable(&mut self, now: Duration) -> Result<(), Error> {
+        self.conn.watch(now);
+        if let Some(error) = self.conn.write_failure() {
             return Err(error);
         }
         if self.conn.is_open() {
@@ -505,7 +426,7 @@ impl Driver {
 
     /// Until when a blocking call may wait on the stream, and whether past that nothing
     /// more is to be written. `write` is for a write or a flush.
-    pub(crate) fn limit(&self, now: Duration, turn: &Attempts, way: Way) -> Option<Limit> {
+    pub fn limit(&self, now: Duration, turn: &Attempts, way: Way) -> Option<Limit> {
         let write = matches!(way, Way::Write);
         let close = self.conn.close_deadline();
         let timers = if !write || turn.receiving {
@@ -530,7 +451,7 @@ impl Driver {
     }
 
     /// Idempotent across retry and cancellation, including Sink::poll_close.
-    pub(crate) fn close(
+    pub fn close(
         &mut self,
         now: Duration,
         turn: &mut Attempts,
@@ -538,7 +459,7 @@ impl Driver {
         reason: &str,
     ) -> Suspension<()> {
         if self.sendable(now).is_ok()
-            && let Err(e) = self.conn.enqueue_at(now, |conn| conn.close(code, reason))
+            && let Err(e) = self.conn.close(code, reason)
         {
             return Ok(Err(Error::from(e)));
         }

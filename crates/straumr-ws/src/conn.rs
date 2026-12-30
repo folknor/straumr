@@ -15,11 +15,11 @@ use straumr_http_core::Hidden;
 
 use crate::{AllocationFailed, CloseFrame, Limits, Message, Role, Stats, keys::MaskGen};
 use core::fmt;
-pub(crate) use lifecycle::{Drain, GiveUp};
+pub use lifecycle::{GiveUp, OutputLoss, TransportAction};
 use recv::Reader;
-pub use send::Sender;
 use send::Writer;
 pub(crate) use send::{AUTOMATIC, CONTROL_HEADROOM};
+pub use send::{Outgoing, Sender};
 use timers::Clock;
 
 /// The closing-handshake state.
@@ -154,11 +154,17 @@ fn owned_close(
 }
 
 #[derive(Debug)]
-pub(crate) enum Polled<T> {
+/// Result of polling for an owned message or searching for Close.
+pub enum Polled<T> {
+    /// Data or a Ping or Pong.
     Message(T),
+    /// Peer Close, with an optional code and reason.
     Close(Option<crate::OwnedCloseFrame>),
+    /// A search consumed a non-Close event.
     Discarded,
+    /// More bytes are needed.
     NeedInput,
+    /// No more events.
     Closed,
 }
 
@@ -190,6 +196,16 @@ impl Endpoint {
 /// to send (your messages, automatic Pong and Close replies) accumulates in
 /// an output queue: write [`output`](Self::output) to the transport and
 /// report how much was written with [`advance_output`](Self::advance_output).
+/// A successful flush needs its own [`output_flushed`](Self::output_flushed).
+/// [`transport_action`](Self::transport_action) distinguishes graceful
+/// shutdown from giving up a stream with unflushed data.
+///
+/// Time starts at zero. Supply monotonic elapsed time with [`at`](Self::at)
+/// before each batch of operations. A Close or failure starts the deadline
+/// at that sample, including when polling produces the Close. After each
+/// event check [`check_progress`](Self::check_progress). After a quiet read
+/// use [`on_time`](Self::on_time). For the same delivery, late Close search
+/// and retry behavior as the built-in drivers use [`crate::driver::Pump`].
 ///
 /// Every RFC 6455 rule is enforced: masking direction, reserved bits and
 /// opcodes, control-frame size and fragmentation, minimal length encoding,
@@ -216,6 +232,7 @@ impl Endpoint {
 /// client.send_text("hello").unwrap();
 /// let wire = client.output().to_vec();
 /// client.advance_output(wire.len()).unwrap();
+/// client.output_flushed();
 ///
 /// assert_eq!(server.feed(&wire), wire.len());
 /// match server.poll().unwrap() {
@@ -226,7 +243,6 @@ impl Endpoint {
 pub struct Connection {
     reader: Reader,
     writer: Writer,
-    clock: Clock,
 }
 
 impl fmt::Debug for Connection {
@@ -247,7 +263,6 @@ impl Connection {
         Self {
             reader: Reader::default(),
             writer: Writer::new(endpoint, id),
-            clock: Clock::default(),
         }
     }
 
@@ -438,7 +453,7 @@ impl Connection {
 
     /// A quiet read can release idle storage while keeping the client's mask
     /// batch. Throwing it away here would require a refill on the next send.
-    pub(crate) fn release_buffers(&mut self) {
+    pub fn release_buffers(&mut self) {
         if self.state() == State::Closed {
             // No subsequent poll can use an interrupted message or trailing input.
             self.reader.release_all();
@@ -489,6 +504,7 @@ impl Connection {
     /// assert!(matches!(conn.poll(), Ok(Event::Closed)));
     /// ```
     pub fn wipe(&mut self) {
+        self.reader.data.allocation_failed = false;
         self.reader.wipe();
         self.writer.wipe();
     }

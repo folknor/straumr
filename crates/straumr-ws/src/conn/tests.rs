@@ -1,4 +1,3 @@
-use super::lifecycle::{Phase, TransportEnd};
 use crate::{
     CloseCode, Keepalive, MessageKind, Millis, SendRefusal, Tick, WsError,
     frame::{FrameHeader, Opcode, apply_mask},

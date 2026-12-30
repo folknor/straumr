@@ -4416,28 +4416,6 @@ It still leaves a gap: a `wss` URL can be opened over a plain stream. `Destinati
   `ReservedHeader`, `FieldFailure`).
 - `ConfigError::InvalidHost` also means "the Host allowlist is empty" (`Authorities::parse`), although the sibling case has `EmptyProtocols`.
 
-## STR-236 - Give the engine the time, and let the drivers use the public API
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`feed`, `poll`, `close` and the sends do not take `now`; only `on_time` does. Everything else in `conn/timers.rs` reconstructs what the engine was not told:
-
-- `Reader::arrived`, "input arrived that the clock has not noted yet"
-- `Generation`, a toggled bit so that the clock can tell a new unit from the old one between two samples, and `Reader::observe_progress`, which resets it
-- `Lookahead`, an `AtomicU8` in a sans-IO state machine, so that `next_deadline(&self)` can cache a scan of the buffered frame boundaries
-- `ProgressTimer` with a matching `seq`, `next_close` as a projection, `Plan` with "close is projected but only the armed clock may end"
-- `start_ending` at ten call sites (CON-135)
-
-And the drivers, which do know the time at every step, get in by a second door: `tick`, `record_input`, `before_read`, `check_progress`, `start_ending`, `ending_expired`, `close_deadline`, `start_driver`, `last_sample`, `output_stalled`,
-`write_overdue`, `write_end`, `output_deadline`, `give_up`, `expire_transport`, `transport_end`, `transport_broken`, `closed_by_peer`, `close_timeout`, `withdraw_pong`, `release_buffers`, `holds_input`, `poll_message`, `poll_into`, `poll_close_search`.
-
-This is not only untidy. The comment on `check_progress` says that `on_time` would be *wrong* after an event, since an application that was slow between two buffered events is not an idle peer. A user of the public sans-IO API has
-only `on_time`. So the published engine cannot do what its own drivers do, and most of the engine's tested behaviour is tested through a door that users do not have.
-
-Direction: `feed(now, bytes)`, `poll(now)`, `close(now, ..)`, `output_advanced(now, n)`, and one `next_deadline()`. The reader records when a unit started in the unit itself (`Streaming { since, .. }`, partial header `since`), so progress needs no
-generations. The close timer is part of `Phase`. "What waits in the buffer is not the peer's delay" becomes a rule in the engine instead of a protocol between it and the driver. I would do this as a rewrite of `conn/timers.rs`, `conn/lifecycle.rs` and the `Reader`
-bookkeeping together with `driver/`, not step by step. The size test (`Connection` at most 512 bytes) is what motivates `Point([u8; 8])` and the `u8` generations. With this state gone there should be more room, not less.
-
 ## STR-237 - Split a `straumr-ws-core` out of straumr-ws
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -4449,20 +4427,13 @@ sending them (a small queue, or a field of the outcome), the thread-local in `re
 
 If a crate is too much, a `mod engine` that exports nothing `pub(crate)` beyond its public API gives most of it.
 
-## STR-238 - The two halves of `Connection` do not follow its real parts
+## STR-238 - Separate session borrows and simplify Pong storage and message delivery
 
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
+In `crates/straumr-ws/src/conn`, the reader owns input allocation failures and uses one allocation for text or binary reassembly. Output admission gates access to the encoder. Three structural questions remain.
 
-- `Session` (phase, limits, endpoint, id, *and the reader's `allocation_failed`*) sits inside `Writer`. So the reader's functions take `&mut Writer` to learn the limits, to fail, and to note that *input* could not grow. `Connection::limits()` is
-  `self.writer.session.limits`. Make it `Connection { input, output, session }`, and let `Sender` borrow `output` and `session`.
-- `Encoding<'a>` exists only to put `OutputQueue` and `Session` back together for each call. With the above it goes.
-- `OutputQueue` holds one byte buffer and three offsets whose meaning ("everything behind `data_end` is automatic", "the Pong is last and untouched") is spread over `Tail`, `Encoding` and comments. Name the parts: the caller's bytes, then a bounded automatic
-  tail with `written: Option<..>`, `ping`, `pong: Option<Reply>`. Keep the Pong as a *payload and mask* until it is about to be lent in `output()`. Then replacing it is an assignment, withdrawing it is `None`, `DeferredPong` and `pong_at` become the same field, and there is
-  no compaction arithmetic for it.
-- `poll_inner` is a 270-line function over `Delivery`, `Parsed`, `Lent`, `Streaming` and `Reassembly`, followed by four translations into `Event`, `Message`, `Received` and `Polled<T>`, with three `unreachable!` for combinations that the types permit. Let the
-  parser return one internal `Received { Data(Handle), Control(..), .. }`, where the handle can `borrow`, `take` or `swap_into`. The public counterpart is `Event::Text(TextMessage<'_>)` with `into_vec(&mut Vec<u8>)`. The borrow checker then enforces what `InputWindow::lent` does by hand,
-  revoked at six sites, and `detach_message` with its "returns `None` if input was fed since" goes away. A failed copy need not end the connection either.
-- `Message`, `Received`, `Event`, `Polled` repeat the same five cases. `Received` is `Message` with `MessageKind` in place of the data. One generic enum covers it.
+- `Writer` still houses `Session`. A split sender must be able to change the phase while a caller borrows input. Consider borrowing the session and output separately if that also narrows the parser's access to the queue.
+- `Tail` still remembers the offsets of committed bytes and a replaceable Pong, with a separate deferred reply. Investigate keeping the latest reply as a payload and mask until the first write. Preserve the contiguous output view, partial writes, rollback on mask failure, and wiping.
+- `poll_inner` still chooses among borrowing, owning and swapping buffers. A typed handle could replace the revocable loan in `InputWindow` and the translations through `Parsed`, `Event`, `Message`, `Received` and `Polled`. Preserve the allocation and cancellation contracts of all three paths.
 
 ## STR-239 - Three generations of opening API per role
 

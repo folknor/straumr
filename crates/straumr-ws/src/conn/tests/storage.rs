@@ -23,7 +23,7 @@ fn test_reassembly_large_buffer_released_after_delivery() {
         }
     }
     assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
-    assert_eq!(conn.reader.data.msg.capacity(), 0);
+    assert_eq!(conn.reader.data.message.capacity(), 0);
 }
 
 #[global_allocator]
@@ -224,7 +224,7 @@ fn receive_large_frames_use_bounded_intermediate_storage() {
             } else {
                 assert!(matches!(conn.poll_message(), Ok(Polled::NeedInput)));
                 if expected == 17 && reads == 1 {
-                    assert_eq!(conn.reader.data.msg.capacity(), 128 << 10);
+                    assert_eq!(conn.reader.data.message.capacity(), 128 << 10);
                 }
             }
         }

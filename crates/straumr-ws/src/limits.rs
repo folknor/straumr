@@ -427,8 +427,10 @@ impl Limits {
         self.input
     }
 
-    /// Sets the Tokio send-ahead budget. An empty queue may accept one message
-    /// up to the connection output limit.
+    /// Sets the pacing budget for [`crate::Connection::send_ahead`] and Tokio
+    /// feed. The first caller message may use the whole output limit even
+    /// with automatic replies pending. Explicit queue operations use only
+    /// the hard output limit.
     ///
     /// # Examples
     ///
@@ -441,7 +443,7 @@ impl Limits {
         self
     }
 
-    /// The Tokio send-ahead budget.
+    /// The send-ahead budget.
     ///
     /// # Examples
     ///

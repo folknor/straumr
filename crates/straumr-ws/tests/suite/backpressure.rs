@@ -614,3 +614,42 @@ fn control_reservations_match_masked_wire_sizes() {
     assert_eq!(Limits::CONTROL_HEADROOM, 407);
     assert_eq!(Limits::AUTOMATIC_HEADROOM, 276);
 }
+
+#[test]
+fn send_ahead_and_reservation_use_the_encoders_budget() {
+    use straumr_ws::Outgoing;
+    for masked in [false, true] {
+        let (mut conn, ping) = if masked {
+            (
+                straumr_test_ws::client([8; 32]),
+                common::server_frame(9, true, b"hi"),
+            )
+        } else {
+            (Connection::server(), client_frame(9, true, b"hi"))
+        };
+        let size = 250 + 2 * if masked { 6 } else { 2 };
+        let limits = Limits::new()
+            .try_with_send_frame(125)
+            .unwrap()
+            .with_send_ahead(0)
+            .with_max_output(size);
+        conn = conn.with_limits(limits);
+        conn.feed_all(&ping);
+        assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+        let automatic = conn.buffered_output();
+        let item = Message::Binary(vec![7; 250]);
+        assert_eq!(limits.check_reservation(conn.role(), &item), Ok(()));
+        conn.send_ahead(Outgoing::Message(&item)).unwrap();
+        assert_eq!(conn.buffered_output() as u64, automatic as u64 + size);
+        let queued = conn.output().to_vec();
+        let large = Message::Binary(vec![7; 251]);
+        let error = limits.check_reservation(conn.role(), &large).unwrap_err();
+        assert!(matches!(error, SendRefusal::TooLarge { .. }));
+        assert_eq!(conn.send_ahead(Outgoing::Message(&large)), Err(error));
+        assert_eq!(
+            conn.send_ahead(Outgoing::Message(&item)),
+            Err(SendRefusal::Busy)
+        );
+        assert_eq!(conn.output(), queued);
+    }
+}

@@ -93,16 +93,18 @@ fn polled<F: Future>(work: F) -> Poll<F::Output> {
     pin!(work).poll(&mut Context::from_waker(Waker::noop()))
 }
 
-/// The engine without a driver. What becomes of output it has handed over is not
-/// for it to know.
+/// Report acceptance and flushing independently, as both drivers do.
 fn engine(role: Role, room: Room) {
     let (mut conn, close) = end(role);
     assert_eq!(conn.feed(close), close.len());
     assert!(conn.poll().is_ok());
     assert_eq!(conn.state(), State::Closed);
-    if room == Room::Everything {
+    if room != Room::Nothing {
         let n = conn.output().len();
         conn.advance_output(n).unwrap();
+    }
+    if room == Room::Everything {
+        conn.output_flushed();
     }
     let limit = u64::try_from(Keepalive::DEFAULT_CLOSE_TIMEOUT.as_millis()).unwrap();
     conn.on_time(Millis(0)).unwrap();
@@ -161,10 +163,8 @@ fn a_close_timeout_is_reported_once_and_only_for_abandoned_output() {
     for role in [Role::Server, Role::Client] {
         for room in [Room::Nothing, Room::UpToTheFlush, Room::Everything] {
             let expected = usize::from(room != Room::Everything);
-            if room != Room::UpToTheFlush {
-                engine(role, room);
-                assert_eq!(reported(), expected, "engine, {role:?} {room:?}");
-            }
+            engine(role, room);
+            assert_eq!(reported(), expected, "engine, {role:?} {room:?}");
             blocking_driver(role, room);
             assert_eq!(reported(), expected, "blocking, {role:?} {room:?}");
             tokio_driver(role, room);

@@ -449,8 +449,9 @@ Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `ProxyConnector::new_with_clock` (through `HttpConnector`, connections run on
 the HTTP client's or WebSocket dialer's clock), `straumr-ws` via
 `Dialer::with_clock`, `WebSocket::from_upgraded_with_clock` and the `Cutoff` of the Tokio
-`accept_until` and `connect_until` (and `Millis` for sans-IO `Connection::on_time`; a `TimedSocket`
-waits by the system's clock alone, so the blocking openings over one take no other),
+`accept_until` and `connect_until`, with elapsed time supplied to the sans-IO
+`Connection::at` and `Connection::on_time` (blocking openings over a `TimedSocket`
+always use the system clock),
 `straumr-sftp` via `SessionOptions::clock` (`ssh`'s own connect timeout and
 blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`

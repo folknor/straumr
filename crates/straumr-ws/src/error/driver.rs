@@ -180,7 +180,9 @@ impl fmt::Debug for IoFailure {
     }
 }
 impl IoFailure {
-    pub(crate) fn new(operation: IoOperation, e: io::Error) -> Self {
+    /// Share a permanent I/O failure with all observers of the connection.
+    #[must_use]
+    pub fn new(operation: IoOperation, e: io::Error) -> Self {
         // budget: fixed: share one cause across all observers
         Self {
             operation,

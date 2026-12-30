@@ -90,6 +90,7 @@ fn buffered_peer_close_survives_eof_until_echo_drains() {
     assert_eq!(client.state(), State::Closed);
     assert!(!client.should_close_transport());
     client.advance_output(client.output().len()).unwrap();
+    client.output_flushed();
     assert!(client.should_close_transport());
     assert_eq!(client.next_deadline(), None);
 }

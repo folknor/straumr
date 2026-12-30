@@ -119,7 +119,7 @@ mod close;
 mod conn;
 #[cfg(feature = "dial")]
 mod dial;
-mod driver;
+pub mod driver;
 mod error;
 mod fields;
 pub mod frame;
@@ -156,7 +156,9 @@ pub use client::{
     OpeningResponse, ResponseReader, SelectedProtocol,
 };
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
-pub use conn::{Connection, Event, Sender, State};
+pub use conn::{
+    Connection, Event, GiveUp, Outgoing, OutputLoss, Polled, Sender, State, TransportAction,
+};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, DialFailure, Dialer, Stage};
 pub use error::{

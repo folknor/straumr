@@ -24,6 +24,7 @@ fn editor_tool() -> Keepalive {
 fn drain(conn: &mut Connection) -> Vec<(Opcode, bool, Vec<u8>)> {
     let out = conn.output().to_vec();
     conn.advance_output(out.len()).unwrap();
+    conn.output_flushed();
     decode_frames(&out)
 }
 
@@ -58,7 +59,7 @@ fn test_keepalive_ping_carries_tick_and_is_sent_once() {
 fn test_keepalive_input_resets_idle_and_ping() {
     let mut conn = Connection::server().with_keepalive(editor_tool());
     let _on_time_result = conn.on_time(Millis(0));
-    let _feed_result = conn.feed(&client_frame(0xA, true, b""));
+    let _feed_result = conn.at(secs(29)).feed(&client_frame(0xA, true, b""));
     assert!(matches!(conn.poll(), Ok(Event::Pong(_))));
     assert_eq!(conn.on_time(Millis(29_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(59_000)));
@@ -90,7 +91,9 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
 fn test_keepalive_close_timeout_sends_nothing_more() {
     let mut conn = straumr_test_ws::client([1; 32]).with_keepalive(Keepalive::new());
     let _on_time_result = conn.on_time(Millis(100));
-    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.at(Duration::from_millis(200))
+        .close(CloseCode::NORMAL, "")
+        .unwrap();
     let _ = drain(&mut conn);
     // The Close is first seen at 200 ms: due 5 s later, inclusive.
     assert_eq!(conn.on_time(Millis(200)), Ok(Tick::Nothing));
@@ -108,7 +111,7 @@ fn test_keepalive_slow_message_fails_1008() {
     let k = Keepalive::new().with_message_timeout(secs(10));
     let mut conn = Connection::server().with_keepalive(k);
     let _on_time_result = conn.on_time(Millis(0));
-    let _feed_result = conn.feed(&client_frame(0x1, false, b"part"));
+    let _feed_result = conn.at(secs(1)).feed(&client_frame(0x1, false, b"part"));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.on_time(Millis(1_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(11_000)));
@@ -135,7 +138,7 @@ fn test_keepalive_completed_message_clears_deadline() {
     assert!(matches!(conn.poll(), Ok(Event::Text("ab"))));
     assert_eq!(conn.on_time(Millis(20_000)), Ok(Tick::Nothing));
     // A new message gets a fresh deadline.
-    let _feed_result = conn.feed(&client_frame(0x1, false, b"c"));
+    let _feed_result = conn.at(secs(25)).feed(&client_frame(0x1, false, b"c"));
     drop(conn.poll());
     assert_eq!(conn.on_time(Millis(25_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(35_000)));
@@ -190,7 +193,7 @@ fn test_stalled_message_times_out_by_default() {
     );
     let mut conn = Connection::server();
     let part = client_frame(0x2, false, b"part of a message");
-    assert_eq!(conn.feed(&part), part.len());
+    assert_eq!(conn.at(secs(1)).feed(&part), part.len());
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert!(conn.on_time(Millis(1_000)).is_ok());
     assert_eq!(conn.next_deadline(), Some(Millis(61_000)));
@@ -202,7 +205,7 @@ fn test_stalled_message_times_out_by_default() {
     // `Duration::MAX` turns it off.
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::MAX));
-    assert_eq!(conn.feed(&part), part.len());
+    assert_eq!(conn.at(secs(1)).feed(&part), part.len());
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert!(conn.on_time(Millis(0)).is_ok());
     assert!(conn.on_time(Millis(u64::MAX / 2)).is_ok());
@@ -243,13 +246,13 @@ fn test_keepalive_ping_refused_by_full_output_moves_deadline_on() {
 }
 
 #[test]
-fn test_close_wait_after_failed_read_starts_at_next_tick() {
+fn test_close_wait_starts_at_failed_read() {
     // A read that fails after a quiet period must still give the peer the
     // whole close timeout to read the Close, not one measured from the
     // last tick before the read.
     let mut conn = Connection::server().with_keepalive(Keepalive::new());
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
-    let _feed_result = conn.feed(&[0x81, 0x00]); // unmasked: a protocol error
+    let _feed_result = conn.at(secs(20)).feed(&[0x81, 0x00]); // unmasked: a protocol error
     assert!(conn.poll().is_err());
     assert!(conn.buffered_output() > 0); // Close 1002 queued
     assert_eq!(conn.on_time(Millis(20_000)), Ok(Tick::Nothing));
@@ -347,4 +350,50 @@ fn test_live_keepalive_builder_restarts_at_the_last_sample() {
     conn.on_time(Millis(900)).unwrap();
     let conn = conn.with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
     assert_eq!(conn.next_deadline(), Some(Millis(1900)));
+}
+
+#[test]
+fn buffered_work_suppresses_idle_but_does_not_extend_a_fragment() {
+    let rules = Keepalive::new()
+        .with_idle_timeout(secs(1))
+        .with_message_timeout(secs(2));
+    for complete in [true, false] {
+        let mut conn = Connection::server().with_keepalive(rules);
+        conn.feed_all(&client_frame(1, false, b"a"));
+        conn.feed_all(&client_frame(9, true, b"1"));
+        conn.feed_all(&client_frame(9, true, b"2"));
+        if complete {
+            conn.feed_all(&client_frame(0, true, b"b"));
+        }
+        assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+        if complete {
+            assert_eq!(conn.next_deadline(), None);
+            assert_eq!(conn.on_time(secs(3)), Ok(Tick::Nothing));
+            assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+            assert!(matches!(conn.poll(), Ok(Event::Text("ab"))));
+        } else {
+            assert_eq!(conn.next_deadline(), Some(Millis(2000)));
+            assert_eq!(conn.on_time(secs(2)), Err(WsError::MessageTimeout));
+        }
+    }
+}
+
+#[test]
+fn a_pump_adopts_the_actual_flush_state() {
+    use straumr_ws::driver::{Attempts, OutputOp, Pump, Request};
+    for flushed in [true, false] {
+        let mut conn = Connection::server();
+        conn.send_text("hello").unwrap();
+        conn.advance_output(conn.buffered_output()).unwrap();
+        if flushed {
+            conn.output_flushed();
+        }
+        let mut pump = Pump::new(conn, &[]);
+        let step = pump.drain(Duration::ZERO, &mut Attempts::default());
+        if flushed {
+            step.unwrap().unwrap();
+        } else {
+            assert!(matches!(step, Err(Request::Output(OutputOp::Flush))));
+        }
+    }
 }

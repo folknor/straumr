@@ -61,7 +61,7 @@
 //! A send to a peer that has stopped reading waits for as long as the stream does. Give the
 //! connection a [write timeout](crate::Connection::with_write_timeout), in the
 //! [`AcceptPolicy`] or the [`ClientHandshake`], and it ends with
-//! [`WsError::WriteTimeout`] instead, whichever half finds out. That
+//! [`crate::WsError::WriteTimeout`] instead, whichever half finds out. That
 //! is no `timeout` around a [`send`](WebSocket::send), which would leave the message queued. It covers what
 //! a receive writes too. [`set_keepalive`](WebSocket::set_keepalive) changes the other
 //! timers of an open connection.
@@ -143,11 +143,10 @@ use sync_wrapper::SyncWrapper;
 use crate::locks::{ParkedLock, SlotsLock};
 use crate::reports::Reports;
 use crate::{
-    AcceptPolicy, ClientHandshake, Limits, Role, State, Stats,
+    AcceptPolicy, ClientHandshake, Connection, Limits, Role, State, Stats,
     close::CloseCode,
-    conn::{Connection, Polled},
-    driver::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
-    error::{Error, WsError},
+    driver::{Attempts, OutputOp, Pump, ReadFeedback, ReadPlan, Request, Step, Suspension},
+    error::Error,
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
     prepared::PreparedMessage,
@@ -227,7 +226,7 @@ impl Turn<'_, '_> {
     /// receiver's held echo. Ordinary send progress leaves a receiver
     /// waiting for input asleep. Of output that is given up both halves hear
     /// at the end of the poll, however it came to that.
-    fn wrote(&mut self, driver: &Driver) {
+    fn wrote(&mut self, driver: &Pump) {
         self.tell_other |= self.side == Side::Recv || !driver.conn.is_open();
     }
 
@@ -273,7 +272,7 @@ struct Timer {
 
 struct Core<S> {
     stream: S,
-    driver: Driver,
+    driver: Pump,
     refusal: Option<Error>,
     output_end: crate::driver::OutputEnd,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
@@ -301,7 +300,7 @@ impl<S> Core<S> {
 
     fn apply_change(&mut self, wakers: &Wakers) {
         if let Some((rules, now)) = wakers.take_change() {
-            self.driver.conn.reset_keepalive(rules, now);
+            self.driver.conn.set_keepalive(rules, now);
         }
     }
 
@@ -321,9 +320,7 @@ impl<S> Core<S> {
     fn enqueue(&mut self, item: &Message, turn: &Turn<'_, '_>) -> Result<(), Error> {
         let now = self.observe(turn);
         self.driver.sendable(now)?;
-        Item::Message(item)
-            .queue(&mut self.driver.conn, now)
-            .map_err(Error::from)
+        self.driver.conn.send(item).map_err(Error::from)
     }
 
     fn elapsed(&self) -> Duration {
@@ -400,7 +397,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn pump<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
+        mut step: impl FnMut(&mut Pump, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Poll<Result<T, Error>> {
         let mut attempts = Attempts::default();
         loop {
@@ -445,7 +442,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                         let stream = Pin::new(&mut self.stream);
                         let done = self.output_end.poll(
                             turn.cx,
-                            self.driver.handshake_done(),
+                            self.driver.conn.handshake_done(),
                             |op, cx| match op {
                                 OutputEnd::Shutdown => stream.poll_shutdown(cx),
                                 OutputEnd::Flush => stream.poll_flush(cx),
@@ -500,7 +497,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let (result, again, loss) = turn.watch_read(true, |cx| stream.poll_read(cx, &mut buf));
             let n = buf.filled().len();
             if matches!(result, Poll::Ready(Ok(()))) {
-                conn.commit(n).expect("ReadBuf bounds the read");
+                let now = self.observe(turn);
+                self.driver
+                    .conn
+                    .at(now)
+                    .commit(n)
+                    .expect("ReadBuf bounds the read");
             }
             (result, again, loss, n)
         } else {
@@ -512,7 +514,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let (result, again, loss) =
                 turn.watch_read(!discard, |cx| stream.poll_read(cx, &mut buf));
             if !discard && matches!(result, Poll::Ready(Ok(()))) {
-                conn.feed_all(buf.filled());
+                let now = self.observe(turn);
+                self.driver.conn.at(now).feed_all(buf.filled());
             }
             (result, again, loss, buf.filled().len())
         };
@@ -530,7 +533,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_recv(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Option<Result<Message, Error>>> {
-        self.poll_receive(turn, Connection::poll_message, Message::Close)
+        self.poll_receive(turn, Pump::message)
     }
 
     fn poll_recv_into(
@@ -538,18 +541,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         turn: &mut Turn<'_, '_>,
         into: &mut Vec<u8>,
     ) -> Poll<Option<Result<Received, Error>>> {
-        self.poll_receive(turn, |conn| conn.poll_into(into), Received::Close)
+        self.poll_receive(turn, |pump, now, attempts| {
+            pump.receive_into(now, attempts, into)
+        })
     }
 
     fn poll_receive<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
-        wrap_close: impl Fn(Option<crate::OwnedCloseFrame>) -> T,
+        receive: impl FnMut(&mut Pump, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Poll<Option<Result<T, Error>>> {
-        let result = self.pump(turn, |driver, now, attempts| {
-            driver.receive(now, attempts, &mut poll_message, &wrap_close)
-        });
+        let result = self.pump(turn, receive);
         match result {
             Poll::Pending => {
                 self.driver.conn.release_buffers();
@@ -560,7 +562,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // Try to send an automatic reply now. Neither backpressure
                 // nor a failed write can take back a delivered message.
                 if result.is_ok() {
-                    drop(self.pump(turn, Driver::drain));
+                    drop(self.pump(turn, Pump::drain));
                 }
                 Poll::Ready(Some(result))
             }
@@ -571,7 +573,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     /// queue, while feed can use room made by a partial write.
     fn poll_admit(
         &mut self,
-        item: Option<&Item<'_>>,
+        item: Option<&Outgoing<'_>>,
         turn: &mut Turn<'_, '_>,
     ) -> Poll<Result<(), Error>> {
         self.pump(turn, |driver, now, attempts| {
@@ -579,23 +581,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 return Ok(Err(e));
             }
             let conn = &mut driver.conn;
-            let queued = conn.buffered_output();
             if let Some(item) = item {
-                // A send that exceeds the budget can never benefit from waiting
-                // for the transport. Let the engine return the precise refusal.
-                let limits = conn.limits();
-                let size = item.size(conn.role(), limits);
-                if item.is_close()
-                    || queued == 0
-                    || !limits.accepts_output(size as u64)
-                    || queued.saturating_add(size) <= limits.send_ahead()
-                {
-                    match item.queue(conn, now) {
-                        Err(crate::SendRefusal::Busy) if queued > 0 => {}
-                        result => return Ok(result.map_err(Error::from)),
-                    }
+                match conn.send_ahead(*item) {
+                    Err(crate::SendRefusal::Busy) => {}
+                    result => return Ok(result.map_err(Error::from)),
                 }
-            } else if queued == 0 {
+            } else if conn.buffered_output() == 0 {
                 return Ok(Ok(()));
             }
             driver.drain(now, attempts)
@@ -603,7 +594,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_flush(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Driver::flush)
+        self.pump(turn, Pump::flush)
     }
 
     fn poll_close(
@@ -618,51 +609,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_finish(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Driver::finish)
+        self.pump(turn, Pump::finish)
     }
 }
 
-/// What is sent.
-enum Item<'a> {
-    Message(&'a Message),
-    Prepared(&'a PreparedMessage),
-}
-
-impl Item<'_> {
-    /// Exact output space for an accepted item, including client masks.
-    fn size(&self, role: Role, limits: &Limits) -> usize {
-        use crate::frame::{Fragments, header_len, masks};
-
-        let masked = masks(role);
-        let control = |len: usize| len.saturating_add(header_len(len as u64, masked));
-        match self {
-            Self::Prepared(m) => m.encoded_len(),
-            Self::Message(Message::Text(t)) => {
-                Fragments::new(Some(crate::MessageKind::Text), true, t.as_bytes(), limits)
-                    .encoded_len(masked)
-            }
-            Self::Message(Message::Binary(b)) => {
-                Fragments::new(Some(crate::MessageKind::Binary), true, b, limits)
-                    .encoded_len(masked)
-            }
-            Self::Message(Message::Ping(b) | Message::Pong(b)) => control(b.as_ref().len()),
-            Self::Message(Message::Close(frame)) => {
-                control(frame.as_ref().map_or(0, |frame| 2 + frame.reason.len()))
-            }
-        }
-    }
-
-    fn queue(&self, conn: &mut Connection, now: Duration) -> Result<(), crate::SendRefusal> {
-        conn.enqueue_at(now, |conn| match self {
-            Self::Message(m) => conn.send(m),
-            Self::Prepared(m) => conn.send_prepared(m),
-        })
-    }
-
-    fn is_close(&self) -> bool {
-        matches!(self, Self::Message(Message::Close(_)))
-    }
-}
+use crate::Outgoing;
 
 mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
@@ -791,7 +742,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             core: Box::new(Core {
                 stream,
                 start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
-                driver: Driver::new(connection, leftover),
+                driver: Pump::new(connection, leftover),
                 refusal: None,
                 output_end: crate::driver::OutputEnd::default(),
                 panicked: None,
@@ -879,7 +830,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 resume_unwind(panic);
             }
         };
-        self.core.driver.conn.reset_keepalive(keepalive, now);
+        self.core.driver.conn.set_keepalive(keepalive, now);
         // One that was polled and not dropped waits for what held then.
         self.wakers.fire();
     }
@@ -966,7 +917,7 @@ macro_rules! receiving {
             ///
             /// [`Error::Protocol`] for a violation or a timeout (this end's
             /// Close was written if it could be), and for a stream that ended
-            /// without a Close ([`WsError::UnexpectedEof`]); [`Error::Io`].
+            /// without a Close ([`crate::WsError::UnexpectedEof`]); [`Error::Io`].
             ///
             /// # Examples
             ///
@@ -1021,7 +972,7 @@ macro_rules! receiving {
             /// yet. If this call is dropped before it returns, `recv` or the next
             /// `finish` has the error, or only `finish` if the stream failed behind
             /// the end of the connection. A shutdown of the stream that takes too
-            /// long is [`WsError::CloseTimeout`] if nothing failed before it. Each
+            /// long is [`crate::WsError::CloseTimeout`] if nothing failed before it. Each
             /// later call then tries it once more without waiting, and can fail
             /// again. Otherwise later calls succeed. Drop the stream if shutdown
             /// could flush abandoned bytes.
@@ -1057,7 +1008,7 @@ macro_rules! receiving {
 macro_rules! sending {
     ($type:ident) => {
         impl<S: AsyncRead + AsyncWrite + Unpin> $type<S> {
-            async fn feed_item(&mut self, item: Item<'_>) -> Result<(), Error> {
+            async fn feed_item(&mut self, item: Outgoing<'_>) -> Result<(), Error> {
                 poll_fn(|cx| {
                     self.access()
                         .send(cx, |core, turn| core.poll_admit(Some(&item), turn))
@@ -1092,15 +1043,15 @@ macro_rules! sending {
             /// # }
             /// ```
             pub async fn feed(&mut self, message: impl Into<Message>) -> Result<(), Error> {
-                self.feed_item(Item::Message(&message.into())).await
+                self.feed_item(Outgoing::Message(&message.into())).await
             }
 
             /// Writes everything queued and flushes the stream, even when the queue was empty.
             ///
             /// # Errors
             ///
-            /// [`Error::Io`]; [`WsError::CloseTimeout`] while closing;
-            /// [`WsError::WriteTimeout`].
+            /// [`Error::Io`]; [`crate::WsError::CloseTimeout`] while closing;
+            /// [`crate::WsError::WriteTimeout`].
             ///
             /// # Examples
             ///
@@ -1135,7 +1086,7 @@ macro_rules! sending {
             ///
             /// See [`WebSocket::split`].
             pub async fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), Error> {
-                self.feed_item(Item::Prepared(message)).await?;
+                self.feed_item(Outgoing::Prepared(message)).await?;
                 self.flush().await
             }
 

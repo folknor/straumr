@@ -28,46 +28,34 @@ impl Search {
     }
 }
 
-impl Driver {
-    pub(super) fn hold(
-        &mut self,
-        now: Duration,
-        outcome: Result<Option<OwnedCloseFrame>, WsError>,
-    ) {
-        self.conn.start_ending(now);
-        self.delivery =
-            Delivery::Last(outcome.map_err(|e| self.write_failure().unwrap_or(Error::Protocol(e))));
-        if self.write_failure().is_some() {
-            self.conn.give_up(GiveUp::Transport);
-        }
+impl Pump {
+    pub(super) fn hold(&mut self, outcome: Result<Option<OwnedCloseFrame>, WsError>) {
+        self.delivery = Delivery::Last(
+            outcome.map_err(|e| self.conn.write_failure().unwrap_or(Error::Protocol(e))),
+        );
     }
 
     pub(super) fn give_up(&mut self, now: Duration, why: GiveUp, error: Error) {
-        self.conn.start_ending(now);
-        let error = match self.write_failure() {
+        self.conn.at(now);
+        let error = match self.conn.write_failure() {
             Some(lost) => explanation(error).unwrap_or(lost),
             None => error,
         };
-        self.conn.give_up(if self.write_failure().is_some() {
-            GiveUp::Transport
-        } else {
-            why
-        });
-        self.output.abandoned.get_or_insert(Abandoned::Transport);
+        self.conn.give_up(why);
         self.delivery = Delivery::Ended(Some(error));
     }
 
     /// Feed back exactly once per Read request, even on an interrupted
     /// attempt. A budget skip never spends the search allowance.
-    pub(crate) fn read(
+    pub fn read(
         &mut self,
         now: Duration,
         turn: &mut Attempts,
         plan: ReadPlan,
         result: ReadFeedback,
     ) {
+        self.conn.at(now);
         turn.wrote = false;
-        #[cfg(any(feature = "tokio", test))]
         if matches!(result, ReadFeedback::Skipped) {
             turn.read = Some(result);
             return;
@@ -81,7 +69,6 @@ impl Driver {
         let lingering = matches!(self.delivery, Delivery::Ended(_));
         match result {
             ReadFeedback::Eof => {
-                self.transport.read_done = true;
                 self.conn.feed_eof();
             }
             // Even the start of an interrupted read may have had input waiting.
@@ -89,24 +76,22 @@ impl Driver {
                 self.unheard(now);
             }
             ReadFeedback::Failed(e) => {
-                self.transport.read_done = true;
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
                     // TLS says so of a peer that closed without close_notify,
                     // as many do. That guards against a truncation, and all
                     // that this end reads has been delivered: with a Close
                     // before it the connection ended cleanly (RFC 6455
                     // section 7.1.4).
-                    self.transport.gone = true;
-                    self.conn.feed_eof();
+                    self.conn.departed();
                 } else if lingering && self.departed(&e) {
                     self.conn.give_up(GiveUp::Transport);
-                    self.give_up_shutdown();
+                    self.conn.shutdown_failed();
                 } else if lingering {
                     self.conn.give_up(GiveUp::Transport);
                     // The Close has already been delivered. Only finish
                     // is still reading, and it owns this failure.
                     // budget: fixed: one error
-                    self.transport.cut_short = Some(IoFailure::new(IoOperation::Read, over(e)));
+                    self.cut_short = Some(IoFailure::new(IoOperation::Read, over(e)));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
                     self.give_up(
@@ -117,11 +102,9 @@ impl Driver {
                 }
             }
             ReadFeedback::Bytes(_) => {
-                self.conn.record_input(now);
                 turn.latest = LatestWrite::Ready;
                 turn.read = Some(result);
             }
-            #[cfg(any(feature = "tokio", test))]
             ReadFeedback::Yielded => {
                 self.unheard(now);
                 turn.read = Some(result);
@@ -134,7 +117,7 @@ impl Driver {
                 self.silent(now);
                 // With nothing in `turn.read` the call goes on, in both directions. Past
                 // the close deadline, or that of an answer, it was the last look.
-                if self.watch(now) || self.answer_due(now) {
+                if self.conn.watch(now) || self.answer_due(now) {
                     turn.read = Some(ReadFeedback::Timeout(e));
                 }
             }
@@ -148,11 +131,10 @@ impl Driver {
     /// A read found that nothing had come by `now`.
     pub(super) fn silent(&mut self, now: Duration) {
         if !matches!(self.delivery, Delivery::Ended(_))
-            && !self.watch(now)
-            && self.judges()
-            && let Err(e) = self.conn.tick(now)
+            && !self.conn.watch(now)
+            && let Err(e) = self.conn.on_time(now)
         {
-            self.hold(now, Err(e));
+            self.hold(Err(e));
         }
     }
 
@@ -160,14 +142,12 @@ impl Driver {
     /// transport must finish the write before waiting for a reply. If the
     /// write itself timed out it does both together.
     pub(super) fn input(&self, now: Duration, late: bool, turn: &mut Attempts) -> Request {
-        #[cfg(any(feature = "tokio", test))]
         if matches!(turn.read, Some(ReadFeedback::Skipped)) {
             return Request::Wait(None);
         }
         let stuck = matches!(turn.latest, LatestWrite::Timeout(_)) || turn.stuck.is_some();
         if (turn.is_blocking() || !turn.wrote || turn.read.is_some())
-            && self.pending()
-            && self.output.abandoned.is_none()
+            && self.conn.pending()
             && !matches!(turn.latest, LatestWrite::Pending)
         {
             // A timeout of the stream is returned to the caller, who may not come back. If
@@ -199,14 +179,34 @@ impl Driver {
         })
     }
 
-    pub(crate) fn receive<T>(
+    /// Advance an owned receive until completion or one I/O request.
+    pub fn message(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<crate::Message> {
+        self.receive(now, turn, Connection::poll_message, crate::Message::Close)
+    }
+
+    /// As [`Self::message`], reusing caller storage for data.
+    pub fn receive_into(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        into: &mut Vec<u8>,
+    ) -> Suspension<crate::Received> {
+        self.receive(
+            now,
+            turn,
+            |conn| conn.poll_into(into),
+            crate::Received::Close,
+        )
+    }
+
+    pub(super) fn receive<T>(
         &mut self,
         now: Duration,
         turn: &mut Attempts,
         mut poll: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
         wrap_close: impl FnOnce(Option<OwnedCloseFrame>) -> T,
     ) -> Suspension<T> {
-        let late = self.watch(now);
+        let late = self.conn.watch(now);
         let fresh = matches!(
             turn.read,
             Some(ReadFeedback::Bytes(_) | ReadFeedback::NoRoom)
@@ -222,25 +222,21 @@ impl Driver {
                 poll(&mut self.conn)
             };
             match event {
-                Ok(Polled::Close(close)) => self.hold(now, Ok(close)),
-                Err(e) => self.hold(now, Err(e)),
+                Ok(Polled::Close(close)) => self.hold(Ok(close)),
+                Err(e) => self.hold(Err(e)),
                 Ok(Polled::Closed) => self.delivery = Delivery::Ended(None),
                 Ok(Polled::Message(message)) => {
                     // A caller-owned buffer has already changed. Return it
                     // immediately, even if the next message is overdue.
-                    if let Err(e) = self.check_progress(now) {
-                        self.hold(now, Err(e));
+                    if let Err(e) = self.conn.check_progress(now) {
+                        self.hold(Err(e));
                     }
                     return Ok(Ok(message));
                 }
                 Ok(Polled::Discarded) => {
                     // finish discards complete events even before expiry.
-                    if late {
-                        // What was discarded may have been a Ping. Its
-                        // answer would be a write past the deadline.
-                        self.conn.withdraw_pong();
-                    } else if let Err(e) = self.check_progress(now) {
-                        self.hold(now, Err(e));
+                    if !late && let Err(e) = self.conn.check_progress(now) {
+                        self.hold(Err(e));
                     }
                 }
                 Ok(Polled::NeedInput) => {
@@ -251,21 +247,12 @@ impl Driver {
                     }
                     if fresh
                         && !late
-                        && let Err(e) = self.check_progress(now)
+                        && let Err(e) = self.conn.check_progress(now)
                     {
-                        self.hold(now, Err(e));
+                        self.hold(Err(e));
                         break;
                     }
                     let request = self.input(now, late, turn);
-                    if !fresh
-                        && !late
-                        && (matches!(request, Request::Read(_))
-                            || (matches!(request, Request::Wait(_))
-                                && turn.is_blocking()
-                                && turn.read.is_none()))
-                    {
-                        self.conn.before_read(now);
-                    }
                     if turn.is_blocking()
                         && matches!(request, Request::Wait(_))
                         && let Some(ReadFeedback::Timeout(e)) = turn.read.take()
@@ -290,8 +277,7 @@ impl Driver {
             }
             // A blocking timeout writing a protocol failure's Close may
             // leave bytes to retry after the error has been delivered.
-            if self.pending()
-                && self.output.abandoned.is_none()
+            if self.conn.pending()
                 && let Err(e) = self.drain(now, turn)?
                 && e.interruption().is_some()
             {

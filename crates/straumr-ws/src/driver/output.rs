@@ -1,8 +1,8 @@
 use super::*;
-impl Driver {
+impl Pump {
     /// A successful write always dirties the stream, even if it emptied
     /// the engine queue. Only a subsequent successful flush clears it.
-    pub(crate) fn wrote(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<usize>) {
+    pub fn wrote(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<usize>) {
         turn.wrote = true;
         match result {
             Ok(0) => self.write_error(
@@ -11,33 +11,28 @@ impl Driver {
                 IoOperation::Write,
                 io::ErrorKind::WriteZero.into(),
             ),
-            Ok(n) => {
-                match self.conn.advance_output(n) {
-                    Ok(()) => {}
-                    Err(crate::AdvanceError::Count(e)) => {
-                        return self.write_error(now, turn, IoOperation::Write, e.into());
-                    }
-                    Err(crate::AdvanceError::Failed(error)) => {
-                        if matches!(self.delivery, Delivery::Reading) {
-                            self.hold(now, Err(error));
-                        }
+            Ok(n) => match self.conn.at(now).advance_output(n) {
+                Ok(()) => {}
+                Err(crate::AdvanceError::Count(e)) => {
+                    self.write_error(now, turn, IoOperation::Write, e.into());
+                }
+                Err(crate::AdvanceError::Failed(error)) => {
+                    if matches!(self.delivery, Delivery::Reading) {
+                        self.hold(Err(error));
                     }
                 }
-                self.output.dirty = true;
-            }
+            },
             Err(e) => self.write_error(now, turn, IoOperation::Write, e),
         }
     }
 
-    pub(crate) fn flushed(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<()>) {
+    /// Report a completed flush attempt.
+    pub fn flushed(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<()>) {
         turn.wrote = true;
         match result {
             Ok(()) => {
-                self.output.dirty = false;
-                self.conn.output_flushed();
+                self.conn.at(now).output_flushed();
                 turn.flushed = true;
-                // A flush is asked for only once the queue is empty.
-                self.output.close_out |= self.conn.state() == State::Closing;
             }
             Err(e) => self.write_error(now, turn, IoOperation::Flush, e),
         }
@@ -76,65 +71,56 @@ impl Driver {
         self.abandon(
             now,
             turn,
-            Abandoned::Write(IoFailure::new(operation, over(e))),
+            OutputLoss::Write(IoFailure::new(operation, over(e))),
         );
     }
 
     /// The last write or flush found no room. Whether that was once too often, which
     /// both halves have to hear of.
-    pub(crate) fn no_room(&mut self, now: Duration, turn: &mut Attempts) -> bool {
+    pub fn no_room(&mut self, now: Duration, turn: &mut Attempts) -> bool {
         // A clean stream can still have transport bytes to flush. Keep a
         // blocked flush and its timer together even if its caller goes away.
-        if turn.call == Call::ExplicitFlush && self.conn.buffered_output() == 0 {
-            self.output.dirty = true;
-        }
-        let stalled = self.conn.output_stalled(turn.begun);
-        if stalled {
-            self.abandon(now, turn, Abandoned::Stalled);
+        let stalled = self.conn.at(now).output_stalled(turn.begun);
+        if stalled && !turn.is_blocking() && turn.quiet() {
+            turn.read = None;
         }
         stalled
     }
 
-    pub(super) fn abandon(&mut self, now: Duration, turn: &mut Attempts, why: Abandoned) {
-        self.conn.start_ending(now);
-        self.output.abandoned = Some(why);
+    pub(super) fn abandon(&mut self, now: Duration, turn: &mut Attempts, why: OutputLoss) {
+        self.conn.at(now).abandon(why);
         // A quiet read before the write cannot settle what came with its failure.
         if !turn.is_blocking() && turn.quiet() {
             turn.read = None;
-        }
-        if self.conn.state() == State::Closed {
-            self.conn.give_up(GiveUp::Transport);
         }
     }
 
     /// What there is to send, if anything still may be sent and the driver still
     /// reads for a message.
-    pub(crate) fn offer(&mut self, now: Duration) -> Option<OutputOp> {
-        let offers = !self.watch(now)
-            && self.output.abandoned.is_none()
-            && self.pending()
+    pub fn offer(&mut self, now: Duration) -> Option<OutputOp> {
+        let offers = !self.conn.watch(now)
+            && self.conn.pending()
             && matches!(self.delivery, Delivery::Reading);
         offers.then(|| self.output_request())
     }
 
     pub(super) fn output_request(&self) -> OutputOp {
-        if self.conn.buffered_output() > 0 {
-            OutputOp::Write
-        } else {
-            OutputOp::Flush
+        match self.conn.transport_action() {
+            crate::TransportAction::Write => OutputOp::Write,
+            _ => OutputOp::Flush, // includes an explicit flush on an empty queue
         }
     }
 
     /// An explicit flush reaches the transport even with no WebSocket output.
-    pub(crate) fn flush(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
+    pub fn flush(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         turn.call = Call::ExplicitFlush;
         self.drain(now, turn)
     }
 
     /// Sender entry. Never consumes an outcome belonging to receive.
-    pub(crate) fn drain(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
-        let late = self.watch(now);
-        if let Some(why) = &self.output.abandoned {
+    pub fn drain(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
+        let late = self.conn.watch(now);
+        if let Some(why) = self.conn.output_loss() {
             return Ok(Err(why.error()));
         }
         if let Some(e) = turn.latest.take_timeout() {
@@ -142,10 +128,9 @@ impl Driver {
                 turn.interrupted(turn.last_output.unwrap_or(IoOperation::Write), e)
             ));
         }
-        if late || !(self.pending() || turn.call == Call::ExplicitFlush && !turn.flushed) {
+        if late || !(self.conn.pending() || turn.call == Call::ExplicitFlush && !turn.flushed) {
             return Ok(Ok(()));
         }
-        #[cfg(any(feature = "tokio", test))]
         if matches!(turn.latest, LatestWrite::Pending) {
             return Err(Request::Wait(self.conn.output_deadline()));
         }

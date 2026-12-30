@@ -207,7 +207,7 @@ impl<S> Shared<S> {
             self.wakers.change(rules, now);
             return;
         };
-        core.driver.conn.reset_keepalive(rules, now);
+        core.driver.conn.set_keepalive(rules, now);
         let waiting = self.wakers.signal();
         drop(parked);
         wake_all(waiting.into_iter().flatten());
@@ -223,10 +223,7 @@ impl<S> Shared<S> {
         // OwnedCloseFrame already checked the code and reason, in that order,
         // and fits the Close headroom. Only the writer checks initiation
         // for this role, so a server's 1010 refusal can still be deferred.
-        if !matches!(message, Message::Close(_)) {
-            let size = Item::Message(message).size(self.role, &self.limits);
-            self.limits.check_send_size(size)?;
-        }
+        self.limits.check_reservation(self.role, message)?;
         Ok(())
     }
 }
@@ -441,7 +438,10 @@ impl<S> Access<'_, S> {
             again: false,
             tell_other: false,
         };
-        let (state, abandoned) = (core.driver.conn.state(), core.driver.output_abandoned());
+        let (state, abandoned) = (
+            core.driver.conn.state(),
+            core.driver.conn.output_loss().is_some(),
+        );
         let mut result = Poll::Pending;
         // panic: goes on once the peer can see the aborted connection.
         let mut caught = catch_unwind(AssertUnwindSafe(|| {
@@ -501,7 +501,7 @@ impl<S> Access<'_, S> {
 
         // The peer may need to arm a timer this poll used up.
         turn.tell_other |= state != core.driver.conn.state()
-            || abandoned != core.driver.output_abandoned()
+            || abandoned != core.driver.conn.output_loss().is_some()
             || (core.timer.is_none() && core.wanted[side.other().index()].is_some());
         if let (Some(owner), Some(place)) = (&mut checkout, &mut parked) {
             owner.publish(place);

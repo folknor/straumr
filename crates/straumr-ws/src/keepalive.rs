@@ -22,6 +22,12 @@ use core::{ops::Add, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Millis(pub u64);
 
+impl From<Millis> for Duration {
+    fn from(at: Millis) -> Self {
+        Duration::from_millis(at.0)
+    }
+}
+
 impl Millis {
     /// A time from a duration since the caller's origin (for example
     /// `Instant::now() - start`), saturating at `u64::MAX` milliseconds.
@@ -78,10 +84,9 @@ impl Add<Duration> for Millis {
 /// round timer starts up and observations down, so a fractional millisecond
 /// cannot shorten the wait.
 ///
-/// Times are measured between calls to
-/// [`on_time`](crate::Connection::on_time), so precision is the spacing of
-/// those calls: call it after each read and at
-/// [`next_deadline`](crate::Connection::next_deadline).
+/// [`Connection::at`](crate::Connection::at) supplies the time for input,
+/// sends and failures. Check [`Connection::on_time`](crate::Connection::on_time)
+/// on silence and at [`Connection::next_deadline`](crate::Connection::next_deadline).
 ///
 /// # Examples
 ///

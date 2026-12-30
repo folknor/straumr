@@ -7,27 +7,72 @@ use crate::{CloseCode, SendRefusal, WsError};
 pub(super) enum InputEnd {
     Reading,
     Eof,
+    Departed,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum TransportEnd {
-    Draining(InputEnd),
-    TimedOut,
-    Broken,
-}
-
-/// What the transport has done with the engine's output.
+/// Next transport operation. A discarded prefix must never be flushed by shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Drain {
-    Pending,
-    Drained,
-    Abandoned,
+pub enum TransportAction {
+    /// Await more input.
+    Read,
+    /// Offer the queued suffix.
+    Write,
+    /// Flush the accepted prefix.
+    Flush,
+    /// End the write side.
+    Shutdown,
+    /// No further writes or flushing shutdown.
+    Drop,
+}
+
+#[derive(Default)]
+pub(super) struct Transport {
+    pub(super) loss: Option<OutputLoss>,
+    pub(super) dirty: bool,
+    pub(super) close_out: bool,
+    shutdown: Shutdown,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Shutdown {
+    #[default]
+    Available,
+    Sent,
+    Failed,
+}
+
+/// Why no more output can be sent.
+#[derive(Debug)]
+pub enum OutputLoss {
+    /// Permanent write or flush error.
+    Write(crate::IoFailure),
+    /// The write timeout elapsed.
+    Stalled,
+    /// Closing expired with pending output.
+    Deadline,
+    /// The stream was abandoned.
+    Transport,
+}
+
+impl OutputLoss {
+    /// Error returned to subsequent senders.
+    #[must_use]
+    pub fn error(&self) -> crate::Error {
+        match self {
+            Self::Write(e) => crate::Error::Io(e.clone()),
+            Self::Stalled => WsError::WriteTimeout.into(),
+            Self::Deadline => WsError::CloseTimeout.into(),
+            Self::Transport => crate::Error::Closed,
+        }
+    }
 }
 
 /// Why the driver stopped looking for a Close.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum GiveUp {
+pub enum GiveUp {
+    /// The final search found no Close.
     CloseTimeout,
+    /// Transport I/O can no longer continue.
     Transport,
 }
 
@@ -44,10 +89,7 @@ pub(super) enum Phase {
     // take precedence over an unexpected EOF.
     Open(InputEnd),
     Closing(InputEnd),
-    Closed {
-        by: ClosedBy,
-        transport: TransportEnd,
-    },
+    Closed { by: ClosedBy, input: InputEnd },
 }
 
 impl Phase {
@@ -58,7 +100,7 @@ impl Phase {
         )
     }
 
-    pub(super) fn sent_close(&mut self) {
+    fn sent_close(&mut self) {
         if let Self::Open(input) = *self {
             *self = Self::Closing(input);
         }
@@ -84,46 +126,65 @@ impl Phase {
         }
     }
 
+    fn input(&self) -> InputEnd {
+        match self {
+            Self::Open(input) | Self::Closing(input) | Self::Closed { input, .. } => *input,
+        }
+    }
+
     pub(super) fn eof(self) -> bool {
-        matches!(
-            self,
-            Self::Open(InputEnd::Eof)
-                | Self::Closing(InputEnd::Eof)
-                | Self::Closed {
-                    transport: TransportEnd::Draining(InputEnd::Eof),
-                    ..
+        !matches!(self.input(), InputEnd::Reading)
+    }
+
+    fn end_input(&mut self, end: InputEnd) {
+        match self {
+            Self::Open(input) | Self::Closing(input) | Self::Closed { input, .. } => {
+                if matches!(input, InputEnd::Reading) {
+                    *input = end;
                 }
-        )
+            }
+        }
     }
 
     pub(super) fn feed_eof(&mut self) {
-        *self = match *self {
-            Self::Open(_) => Self::Open(InputEnd::Eof),
-            Self::Closing(_) => Self::Closing(InputEnd::Eof),
-            Self::Closed {
-                by,
-                transport: TransportEnd::Draining(_),
-            } => Self::Closed {
-                by,
-                transport: TransportEnd::Draining(InputEnd::Eof),
-            },
-            closed => closed,
-        };
+        self.end_input(InputEnd::Eof);
     }
 
-    pub(super) fn close(&mut self, by: ClosedBy) {
-        let transport = match *self {
-            Self::Open(input) | Self::Closing(input) => TransportEnd::Draining(input),
-            Self::Closed { transport, .. } => transport,
-        };
-        *self = Self::Closed { by, transport };
+    fn close(&mut self, by: ClosedBy) {
+        let input = self.input();
+        *self = Self::Closed { by, input };
     }
 }
 
+pub(super) enum Transition {
+    SentClose,
+    End(ClosedBy),
+    Lost(OutputLoss),
+}
+
 impl Writer {
+    /// One start, whether input, output or the caller ends the exchange first.
+    pub(super) fn transition(&mut self, transition: Transition) {
+        self.clock.end();
+        match transition {
+            Transition::SentClose => self.session.phase.sent_close(),
+            Transition::End(by) => {
+                if matches!(by, ClosedBy::Wiped) {
+                    self.transport.shutdown = Shutdown::Failed;
+                }
+                self.queue.withdraw_pong();
+                self.session.phase.close(by);
+            }
+            Transition::Lost(loss) => {
+                self.transport.loss.get_or_insert(loss);
+                self.abandon_output();
+            }
+        }
+    }
+
     /// Echo only the code, and only if we have not already sent Close.
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
-        if self.session.phase.state() == State::Open {
+        if self.session.phase.state() == State::Open && self.transport.loss.is_none() {
             self.queue_close(code.map(|code| crate::CloseFrame { code, reason: "" }))
                 .map_err(|error| self.reply_failed(error))?;
         }
@@ -135,7 +196,7 @@ impl Writer {
 impl Connection {
     /// Expiry waiting for EOF is silent. A final shutdown can still fail at
     /// that deadline, even on a later finish, after the engine has stopped.
-    pub(crate) fn close_timeout(&mut self) -> WsError {
+    pub fn close_timeout(&mut self) -> WsError {
         if !self.writer.session.close_timeout_reported {
             self.writer.session.close_timeout_reported = true;
             crate::reports::Report::CloseTimeout.send(self.id());
@@ -143,125 +204,158 @@ impl Connection {
         WsError::CloseTimeout
     }
 
-    /// No further input will be parsed. Never queue a Close on a broken
-    /// stream or past the deadline, and preserve an existing outcome.
-    pub(crate) fn give_up(&mut self, why: GiveUp) {
-        let by = match self.writer.session.phase {
-            Phase::Closed {
-                by,
-                transport: TransportEnd::Draining(_),
-            } => by,
-            Phase::Closed { .. } => return,
-            Phase::Open(_) | Phase::Closing(_) => ClosedBy::Failed,
-        };
-        let transport = match why {
+    /// Stop parsing and discard the remaining output, preserving the first cause.
+    pub fn give_up(&mut self, why: GiveUp) {
+        if self.state() != State::Closed {
+            self.writer.end(ClosedBy::Failed);
+        }
+        let loss = match why {
+            GiveUp::CloseTimeout if self.write_failure().is_some() => return,
             GiveUp::CloseTimeout => {
                 self.close_timeout();
-                TransportEnd::TimedOut
+                OutputLoss::Deadline
             }
-            GiveUp::Transport => TransportEnd::Broken,
+            GiveUp::Transport => OutputLoss::Transport,
         };
-        self.writer.session.phase = Phase::Closed { by, transport };
-        self.writer.abandon_output();
+        self.abandon(loss);
+    }
+
+    /// Give up output while leaving the parser available for the peer's last words.
+    pub fn abandon(&mut self, loss: OutputLoss) {
+        self.writer.transition(Transition::Lost(loss));
         self.output_moved();
     }
 
-    /// Whether the peer's Close is what ended the connection, and no failure.
-    pub(crate) fn closed_by_peer(&self) -> bool {
+    /// Output loss, including while input is still deliverable.
+    #[must_use]
+    pub fn output_loss(&self) -> Option<&OutputLoss> {
+        self.writer.transport.loss.as_ref()
+    }
+
+    /// The first permanent write failure, if any.
+    #[must_use]
+    pub fn write_failure(&self) -> Option<crate::Error> {
+        match self.output_loss() {
+            Some(why @ (OutputLoss::Write(_) | OutputLoss::Stalled)) => Some(why.error()),
+            _ => None,
+        }
+    }
+
+    /// Observe the deadline while allowing a final bounded search for Close.
+    pub fn watch(&mut self, now: core::time::Duration) -> bool {
+        self.at(now);
+        if !self.ending_expired(now) {
+            return false;
+        }
+        self.writer.queue.withdraw_pong();
+        if self.pending() {
+            self.abandon(OutputLoss::Deadline);
+        }
+        if self.state() == State::Closed && matches!(self.output_loss(), Some(OutputLoss::Deadline))
+        {
+            self.close_timeout();
+        }
+        true
+    }
+
+    /// Whether a write or flush is owed.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.output_loss().is_none() && (self.unflushed() || self.buffered_output() != 0)
+    }
+
+    /// Accepted bytes or an unfinished explicit flush, even after output loss.
+    #[must_use]
+    pub fn unflushed(&self) -> bool {
+        self.writer.transport.dirty
+    }
+
+    /// A flush in progress must survive cancellation, even without queued bytes.
+    pub(super) fn flushing(&mut self) {
+        self.writer.transport.dirty = true;
+    }
+
+    /// Whether a blocking reader must first deliver the local Close to avoid deadlock.
+    #[must_use]
+    pub fn close_pending(&self) -> bool {
+        self.state() == State::Closing
+            && !self.writer.transport.close_out
+            && self.output_loss().is_none()
+    }
+
+    /// Both Close frames exchanged and flushed.
+    #[must_use]
+    pub fn handshake_done(&self) -> bool {
         matches!(
             self.writer.session.phase,
             Phase::Closed {
                 by: ClosedBy::PeerClose,
                 ..
             }
-        )
+        ) && self.output_loss().is_none()
+            && !self.pending()
     }
 
-    /// Whether the transport itself has failed, in either direction.
-    pub(crate) fn transport_broken(&self) -> bool {
-        matches!(
-            self.writer.session.phase,
-            Phase::Closed {
-                transport: TransportEnd::Broken,
-                ..
-            }
-        )
+    /// Whether a final wait for peer EOF remains possible.
+    #[must_use]
+    pub fn lingers(&self) -> bool {
+        self.output_loss().is_none()
+            && !self.writer.session.phase.eof()
+            && self.writer.transport.shutdown != Shutdown::Failed
+            && !self.writer.clock.expired()
     }
 
-    /// Expiry alone can end the transport wait only *after* the parser
-    /// finished. A driver may still find a buffered Close at the deadline.
-    pub(crate) fn expire_transport(&mut self, unflushed: bool) {
-        if let Phase::Closed {
-            by,
-            transport: TransportEnd::Draining(_),
-        } = self.writer.session.phase
-        {
-            // Waiting only for peer EOF after a successful flush is normal.
-            if unflushed || self.buffered_output() != 0 {
-                self.give_up(GiveUp::CloseTimeout);
-                return;
-            }
-            self.writer.session.phase = Phase::Closed {
-                by,
-                transport: TransportEnd::TimedOut,
+    /// Report EOF without a transport goodbye after the final event.
+    pub fn departed(&mut self) {
+        self.writer.session.phase.end_input(InputEnd::Departed);
+    }
+
+    /// Whether the peer left without a transport goodbye.
+    #[must_use]
+    pub fn gone(&self) -> bool {
+        matches!(self.writer.session.phase.input(), InputEnd::Departed)
+    }
+
+    /// Report successful shutdown. A server may still wait for peer EOF.
+    pub fn shutdown_complete(&mut self) {
+        self.writer.transport.shutdown = Shutdown::Sent;
+    }
+
+    /// Report a permanent shutdown failure. This also ends the wait for EOF.
+    pub fn shutdown_failed(&mut self) {
+        self.writer.transport.shutdown = Shutdown::Failed;
+    }
+
+    /// Servers end first. Clients wait for EOF after a clean exchange.
+    /// A flushing shutdown is unsafe when accepted bytes were abandoned.
+    #[must_use]
+    pub fn transport_action(&self) -> TransportAction {
+        if self.pending() {
+            return if self.buffered_output() == 0 {
+                TransportAction::Flush
+            } else {
+                TransportAction::Write
             };
-            self.writer.abandon_output();
-            self.output_moved();
+        }
+        if self.state() != State::Closed
+            || self.role() == Role::Client && self.handshake_done() && self.lingers()
+        {
+            return TransportAction::Read;
+        }
+        if self.unflushed() || self.writer.transport.shutdown != Shutdown::Available {
+            TransportAction::Drop
+        } else {
+            TransportAction::Shutdown
         }
     }
 
-    /// Whether to close the transport. A server closes first after the
-    /// handshake (RFC 6455 section 7.1.1). A client also waits for EOF
-    /// unless the connection failed. Expiry ends the wait even with
-    /// unwritten output.
-    ///
-    /// This checks only that the engine handed its bytes to the caller
-    /// via [`advance_output`](Self::advance_output). The caller must also
-    /// flush any transport buffers before graceful shutdown, or abandon
-    /// them on failure or expiry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{CloseCode, Connection};
-    ///
-    /// let mut server = Connection::server();
-    /// server.close(CloseCode::NORMAL, "")?;
-    /// assert_eq!(server.feed(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]), 8); // the client's echo
-    /// let _ = server.poll()?;
-    /// assert!(!server.should_close_transport()); // our Close is not written yet
-    /// let n = server.output().len();
-    /// server.advance_output(n).unwrap();
-    /// assert!(server.should_close_transport());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
+    /// Whether transport teardown may begin. Consult [`Self::transport_action`]
+    /// before attempting a shutdown that could flush abandoned bytes.
     #[must_use]
     pub fn should_close_transport(&self) -> bool {
-        let drain = match self.writer.session.phase {
-            Phase::Closed {
-                transport: TransportEnd::TimedOut | TransportEnd::Broken,
-                ..
-            } => Drain::Abandoned,
-            _ if self.buffered_output() > 0 => Drain::Pending,
-            _ => Drain::Drained,
-        };
-        self.transport_end(drain)
-    }
-
-    /// A driver supplies the actual flush state. Abandonment permits
-    /// teardown but does not make a flushing shutdown safe.
-    pub(crate) fn transport_end(&self, drain: Drain) -> bool {
-        let Phase::Closed { by, transport } = self.writer.session.phase else {
-            return false;
-        };
-        match drain {
-            Drain::Pending => false,
-            Drain::Abandoned => true,
-            Drain::Drained => {
-                self.role() == Role::Server
-                    || !matches!(by, ClosedBy::PeerClose)
-                    || !matches!(transport, TransportEnd::Draining(InputEnd::Reading))
-            }
-        }
+        matches!(
+            self.transport_action(),
+            TransportAction::Shutdown | TransportAction::Drop
+        )
     }
 }

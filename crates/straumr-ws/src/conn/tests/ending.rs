@@ -6,24 +6,34 @@ fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
     let wire = masked(8, true, b"");
     assert_eq!(server.feed(&wire), wire.len());
     assert!(matches!(server.poll(), Ok(Event::Close(None))));
-    server.start_ending(Duration::ZERO);
+
     assert!(!server.should_close_transport());
     server.advance_output(server.output().len()).unwrap();
+    assert_eq!(server.transport_action(), TransportAction::Flush);
+    assert!(!server.should_close_transport());
+    assert_eq!(server.next_deadline(), Some(Millis(5000)));
+    server.output_flushed();
     assert!(server.should_close_transport());
     assert_eq!(server.next_deadline(), None);
     assert_eq!(server.close_deadline(), Some(Millis(5000)));
-    assert!(!server.transport_end(Drain::Pending));
-    assert!(server.transport_end(Drain::Drained));
+    assert_eq!(server.transport_action(), TransportAction::Shutdown);
 
     let mut client = Connection::try_client().unwrap();
     assert_eq!(client.feed(&[0x88, 0]), 2);
     assert!(matches!(client.poll(), Ok(Event::Close(None))));
     client.advance_output(client.output().len()).unwrap();
-    assert!(!client.transport_end(Drain::Drained));
-    assert!(client.transport_end(Drain::Abandoned));
+    client.output_flushed();
+    assert_eq!(client.transport_action(), TransportAction::Read);
+    let mut lost = Connection::try_client().unwrap();
+    lost.feed_all(&[0x88, 0]);
+    assert!(matches!(lost.poll(), Ok(Event::Close(None))));
+    lost.advance_output(1).unwrap();
+    lost.abandon(OutputLoss::Transport);
+    assert_eq!(lost.transport_action(), TransportAction::Drop);
+    assert!(lost.should_close_transport());
     assert_eq!(client.on_time(Millis(7)), Ok(Tick::Nothing));
     assert_eq!(client.on_time(Millis(5007)), Ok(Tick::Nothing));
-    assert!(client.transport_end(Drain::Drained));
+    assert_eq!(client.transport_action(), TransportAction::Shutdown);
     assert!(client.should_close_transport());
 }
 
@@ -103,4 +113,34 @@ fn protocol_contract_eof_cannot_be_undone() {
     conn.feed_eof();
     conn.feed_all(&masked(8, true, b""));
     assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
+}
+
+#[test]
+fn unflushed_echo_expires_without_a_shutdown_that_might_flush_it() {
+    let mut conn = Connection::server();
+    conn.at(Duration::from_millis(17))
+        .feed_all(&masked(8, true, b""));
+    assert!(matches!(conn.poll(), Ok(Event::Close(None))));
+    conn.advance_output(conn.buffered_output()).unwrap();
+    assert_eq!(conn.next_deadline(), Some(Millis(5017)));
+    assert_eq!(conn.transport_action(), TransportAction::Flush);
+    assert_eq!(conn.on_time(Millis(5017)), Ok(Tick::Nothing));
+    assert!(conn.unflushed());
+    assert!(!conn.handshake_done());
+    assert!(matches!(conn.output_loss(), Some(OutputLoss::Deadline)));
+    assert_eq!(conn.transport_action(), TransportAction::Drop);
+    assert_eq!(conn.next_deadline(), None);
+}
+
+#[test]
+fn a_later_pong_does_not_hide_a_flushed_close() {
+    let mut conn = Connection::server();
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.advance_output(conn.buffered_output()).unwrap();
+    assert!(conn.close_pending());
+    conn.feed_all(&masked(9, true, b"one"));
+    assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
+    conn.output_flushed();
+    assert!(!conn.close_pending());
+    assert_eq!(conn.transport_action(), TransportAction::Write);
 }

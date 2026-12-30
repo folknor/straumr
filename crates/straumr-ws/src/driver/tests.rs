@@ -1,5 +1,5 @@
 use super::*;
-use crate::Message;
+use crate::{Message, State};
 
 #[test]
 fn test_ending_search_is_bounded_in_bytes_and_reads() {
@@ -17,13 +17,13 @@ const CLOSE: &[u8] = &[0x88, 0x80, 0, 0, 0, 0];
 const NOW: Duration = Duration::ZERO;
 const LATE: Duration = Duration::from_secs(5);
 
-fn receive(driver: &mut Driver, now: Duration, turn: &mut Attempts) -> Suspension<Message> {
-    driver.receive(now, turn, Connection::poll_message, Message::Close)
+fn receive(driver: &mut Pump, now: Duration, turn: &mut Attempts) -> Suspension<Message> {
+    driver.message(now, turn)
 }
 
-fn closing(allowance: usize, leftover: &[u8]) -> Driver {
+fn closing(allowance: usize, leftover: &[u8]) -> Pump {
     let conn = Connection::server().with_limits(crate::Limits::new().with_close_search(allowance));
-    let mut driver = Driver::new(conn, leftover);
+    let mut driver = Pump::new(conn, leftover);
     let turn = &mut Attempts::default();
     assert!(matches!(
         driver.close(NOW, turn, CloseCode::NORMAL, ""),
@@ -42,7 +42,7 @@ fn closing(allowance: usize, leftover: &[u8]) -> Driver {
 #[test]
 fn starting_the_driver_does_not_tick_before_the_first_read() {
     let conn = Connection::server().with_keepalive(crate::Keepalive::new().with_idle_timeout(NOW));
-    let mut d = Driver::new(conn, &[0x81, 0x80, 0, 0, 0, 0]);
+    let mut d = Pump::new(conn, &[0x81, 0x80, 0, 0, 0, 0]);
     let t = &mut Attempts::blocking();
     assert_eq!(receive(&mut d, NOW, t).unwrap().unwrap(), Message::text(""));
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_))));
@@ -73,7 +73,7 @@ fn an_interrupted_blocking_read_needs_a_conclusive_look() {
             .with_ping_interval(crate::NonZeroDuration::new(Duration::from_millis(10)).unwrap())
             .with_idle_timeout(Duration::from_millis(30)),
     );
-    let mut d = Driver::new(conn, &[]);
+    let mut d = Pump::new(conn, &[]);
     let interrupted = || ReadFeedback::Failed(io::ErrorKind::Interrupted.into());
     let later = |millis: u64| Duration::from_millis(3_600_000 + millis);
 
@@ -236,7 +236,7 @@ fn a_pong_past_the_deadline_is_neither_written_nor_missed() {
 
 #[test]
 fn sender_cannot_take_the_receivers_outcome_or_flush_abandoned_bytes() {
-    let mut d = Driver::new(Connection::server(), CLOSE);
+    let mut d = Pump::new(Connection::server(), CLOSE);
     let recv = &mut Attempts::default();
     assert!(matches!(
         receive(&mut d, NOW, recv),
@@ -278,11 +278,11 @@ fn sender_cannot_take_the_receivers_outcome_or_flush_abandoned_bytes() {
 }
 
 /// A driver whose write has failed.
-fn broken() -> Driver {
+fn broken() -> Pump {
     broken_on(Connection::server())
 }
-fn broken_on(connection: Connection) -> Driver {
-    let mut d = Driver::new(connection, &[]);
+fn broken_on(connection: Connection) -> Pump {
+    let mut d = Pump::new(connection, &[]);
     d.conn.send_text("data").unwrap();
     let send = &mut Attempts::default();
     assert!(matches!(
@@ -304,7 +304,7 @@ fn only_quiescence_ends_pollable_input_after_a_write_failure() {
     let mut d = broken();
     // The time runs from the first look, and not from the failure.
     let start = MS * 700;
-    let look = |d: &mut Driver, now, feedback| {
+    let look = |d: &mut Pump, now, feedback| {
         let t = &mut Attempts::default();
         assert!(matches!(receive(d, now, t), Err(Request::Read(_))));
         d.read(now, t, ReadPlan::Frame, feedback);
@@ -485,7 +485,7 @@ fn an_alert_explains_a_failed_write() {
 /// It is a failed write from there on, but what was read with it is told first.
 #[test]
 fn a_loss_that_a_read_finds_is_a_failed_write() {
-    let mut d = Driver::new(Connection::server(), &[]);
+    let mut d = Pump::new(Connection::server(), &[]);
     let t = &mut Attempts::default();
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_))));
     d.lost(NOW, t, io::ErrorKind::BrokenPipe.into());
@@ -502,7 +502,7 @@ fn a_loss_that_a_read_finds_is_a_failed_write() {
 #[test]
 fn echo_write_or_flush_failure_follows_the_peer_close_once() {
     for flush in [false, true] {
-        let mut d = Driver::new(Connection::server(), CLOSE);
+        let mut d = Pump::new(Connection::server(), CLOSE);
         let t = &mut Attempts::default();
         assert!(matches!(
             receive(&mut d, NOW, t),
@@ -536,7 +536,7 @@ fn first_write_failure_wins_over_later_input_failure() {
     #[cfg(feature = "tokio")]
     let reports = crate::reports::Reports::begin();
     for eof in [false, true] {
-        let mut d = Driver::new(Connection::server(), &[]);
+        let mut d = Pump::new(Connection::server(), &[]);
         d.conn.send_text("data").unwrap();
         let t = &mut Attempts::default();
         assert!(matches!(
@@ -570,7 +570,7 @@ fn first_write_failure_wins_over_later_input_failure() {
 
 #[test]
 fn protocol_failure_survives_an_expired_flush() {
-    let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+    let mut d = Pump::new(Connection::server(), &[0x81, 0]);
     let t = &mut Attempts::default();
     assert!(matches!(
         receive(&mut d, NOW, t),
@@ -600,7 +600,7 @@ fn late_search_passes_an_overdue_partial_frame() {
     let conn = Connection::server()
         .with_keepalive(crate::Keepalive::new().with_message_timeout(Duration::from_secs(1)));
     // A masked two-byte text frame with its final byte still missing.
-    let mut d = Driver::new(conn, &[0x81, 0x82, 0, 0, 0, 0, b'a']);
+    let mut d = Pump::new(conn, &[0x81, 0x82, 0, 0, 0, 0, b'a']);
     let t = &mut Attempts::blocking();
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_))));
     assert!(matches!(
@@ -642,7 +642,7 @@ fn close_starts_one_deadline_without_ticking_idle_time() {
     );
     let start = Duration::from_micros(1500);
     let deadline = Duration::from_millis(102);
-    let mut d = Driver::new(conn, &[]);
+    let mut d = Pump::new(conn, &[]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.close(start, t, CloseCode::NORMAL, ""),
@@ -677,7 +677,7 @@ fn exhausted_search_ends_receive_and_finish() {
     for finish in [false, true] {
         let mut d = closing(1024, &[]);
         let t = &mut Attempts::blocking();
-        let step = |d: &mut Driver, t: &mut Attempts| {
+        let step = |d: &mut Pump, t: &mut Attempts| {
             if finish {
                 d.finish(LATE, t)
             } else {
@@ -707,7 +707,7 @@ fn exhausted_search_ends_receive_and_finish() {
 
 #[test]
 fn failed_client_shuts_down_without_waiting_for_eof() {
-    let mut d = Driver::new(Connection::try_client().unwrap(), CLOSE);
+    let mut d = Pump::new(Connection::try_client().unwrap(), CLOSE);
     let t = &mut Attempts::default();
     assert!(matches!(
         receive(&mut d, NOW, t),
@@ -735,7 +735,7 @@ fn failed_client_shuts_down_without_waiting_for_eof() {
 #[test]
 fn abort_fails_a_finish_only_while_it_has_work() {
     for late in [false, true] {
-        let mut d = Driver::new(Connection::server(), &[0x88, 0x80, 0, 0, 0, 0]);
+        let mut d = Pump::new(Connection::server(), &[0x88, 0x80, 0, 0, 0, 0]);
         let t = &mut Attempts::default();
         assert!(matches!(
             receive(&mut d, NOW, t),
@@ -776,7 +776,7 @@ fn finish_takes_an_end_without_a_goodbye_for_an_end() {
         } else {
             (Connection::server(), CLOSE)
         };
-        let mut d = Driver::new(conn, close);
+        let mut d = Pump::new(conn, close);
         let t = &mut Attempts::default();
         assert!(matches!(
             d.finish(NOW, t),
@@ -822,7 +822,7 @@ fn finish_takes_an_end_without_a_goodbye_for_an_end() {
 #[test]
 fn finish_discards_until_eof_or_expiry_then_shuts_down() {
     for eof in [false, true] {
-        let mut d = Driver::new(Connection::try_client().unwrap(), &[0x88, 0]);
+        let mut d = Pump::new(Connection::try_client().unwrap(), &[0x88, 0]);
         let t = &mut Attempts::default();
         assert!(matches!(
             d.finish(NOW, t),
@@ -878,7 +878,7 @@ fn the_end_keeps_the_first_failure_across_timeouts() {
 }
 
 fn end_with_timeouts(read_first: bool) {
-    let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+    let mut d = Pump::new(Connection::server(), &[0x81, 0]);
     if read_first {
         // Its Close finds no room, and is still to be sent.
         let t = &mut Attempts::blocking();
@@ -946,7 +946,7 @@ fn end_with_timeouts(read_first: bool) {
 /// `finish` goes on with the Close that a read could not send with its error.
 #[test]
 fn a_blocking_finish_sends_the_close_a_read_has_left() {
-    let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+    let mut d = Pump::new(Connection::server(), &[0x81, 0]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         receive(&mut d, NOW, t),
@@ -1028,7 +1028,7 @@ fn a_blocking_finish_tells_a_violation_behind_what_was_queued() {
 /// there for a read, and then the end has nothing to tell.
 #[test]
 fn a_read_tells_what_an_unfinished_end_holds() {
-    let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+    let mut d = Pump::new(Connection::server(), &[0x81, 0]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.end(NOW, t),
@@ -1055,8 +1055,8 @@ fn a_read_tells_what_an_unfinished_end_holds() {
 }
 
 /// A client that waits for the server to end the stream.
-fn waiting_client() -> (Driver, Attempts) {
-    let mut d = Driver::new(Connection::try_client().unwrap(), &[0x88, 0]);
+fn waiting_client() -> (Pump, Attempts) {
+    let mut d = Pump::new(Connection::try_client().unwrap(), &[0x88, 0]);
     let mut t = Attempts::blocking();
     assert!(matches!(
         d.end(NOW, &mut t),
@@ -1174,7 +1174,7 @@ fn a_reset_is_told_unless_both_closes_are_through() {
         (false, aborted),
         (true, aborted),
     ] {
-        let mut d = Driver::new(Connection::server(), &[0x81, 0]);
+        let mut d = Pump::new(Connection::server(), &[0x81, 0]);
         let t = &mut Attempts::blocking();
         assert!(matches!(
             receive(&mut d, NOW, t),
@@ -1224,7 +1224,7 @@ fn at_the_deadline_the_goodbye_has_one_attempt() {
     }
     for (last, failure) in [(PermissionDenied, true), (BrokenPipe, false)] {
         // Before it, a wait that only the bound has cut goes on.
-        let mut d = Driver::new(Connection::server(), CLOSE);
+        let mut d = Pump::new(Connection::server(), CLOSE);
         let t = &mut Attempts::blocking();
         assert!(matches!(
             d.end(NOW, t),
@@ -1255,7 +1255,7 @@ const WRITE_TIME: Duration = Duration::from_secs(2);
 
 #[test]
 fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
-    let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+    let mut d = Pump::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.flush(NOW, t),
@@ -1281,7 +1281,7 @@ fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
 fn interrupted_writes_and_flushes_keep_the_write_deadline() {
     for blocking in [true, false] {
         for flush in [false, true] {
-            let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+            let mut d = Pump::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
             d.conn.send_text("data").unwrap();
             let mut t = Attempts {
                 wait: if blocking {
@@ -1316,7 +1316,7 @@ fn interrupted_writes_and_flushes_keep_the_write_deadline() {
 }
 
 /// An attempt begun at `now` finds no room, by the time of a timer if `cut`.
-fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bool) {
+fn blocked(d: &mut Pump, now: Duration, t: &mut Attempts, flush: bool, cut: bool) {
     (t.begun, t.cut) = (now, cut);
     let error = io::Error::from(io::ErrorKind::WouldBlock);
     if flush {
@@ -1332,7 +1332,7 @@ fn blocked(d: &mut Driver, now: Duration, t: &mut Attempts, flush: bool, cut: bo
 fn a_stalled_echo_follows_the_peer_close_once() {
     for (input, close) in [(CLOSE, true), (&[0x81, 0], false)] {
         let conn = Connection::server().with_write_timeout(WRITE_TIME);
-        let mut d = Driver::new(conn, input);
+        let mut d = Pump::new(conn, input);
         let t = &mut Attempts::blocking();
         for now in [NOW, WRITE_TIME] {
             assert!(matches!(
@@ -1368,7 +1368,7 @@ fn a_stalled_echo_follows_the_peer_close_once() {
 /// A Pong that is taken back behind a Close that still waits to be flushed is no progress.
 #[test]
 fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
-    let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+    let mut d = Pump::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.close(NOW, t, CloseCode::NORMAL, ""),
@@ -1383,7 +1383,8 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
     assert_eq!(d.conn.output_deadline(), Some(Millis(2000)));
     assert_eq!(d.conn.feed(&[0x89, 0x80, 0, 0, 0, 0]), 6);
     assert!(matches!(d.conn.poll(), Ok(crate::Event::Ping(_))));
-    d.conn.withdraw_pong();
+    d.conn.feed_all(CLOSE);
+    assert!(matches!(d.conn.poll(), Ok(crate::Event::Close(_))));
     let t = &mut Attempts::blocking();
     assert!(matches!(
         d.drain(WRITE_TIME, t),
@@ -1401,7 +1402,7 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
 #[test]
 fn a_read_timeout_does_not_hide_a_stalled_write() {
     for room in [false, true] {
-        let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
+        let mut d = Pump::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
         d.conn.send_text("data").unwrap();
         let t = &mut Attempts::blocking();
         assert!(matches!(
@@ -1435,7 +1436,7 @@ fn a_due_timer_goes_on_reading() {
     let interval = crate::NonZeroDuration::new(WRITE_TIME).unwrap();
     let conn =
         Connection::server().with_keepalive(crate::Keepalive::new().with_ping_interval(interval));
-    let mut d = Driver::new(conn, &[]);
+    let mut d = Pump::new(conn, &[]);
     let t = &mut Attempts::blocking();
     let due = || ReadFeedback::Due(io::ErrorKind::WouldBlock.into());
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_))));
@@ -1491,8 +1492,8 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     conn.advance_output(len).unwrap();
     let start = std::time::Instant::now();
     let epoch = Epoch::new(&conn, start);
-    let driver = Driver::new(conn, &[]);
-    assert!(driver.output.dirty);
+    let driver = Pump::new(conn, &[]);
+    assert!(driver.conn.unflushed());
     let due = driver.conn.next_deadline().unwrap();
     assert_eq!(
         epoch
@@ -1507,7 +1508,7 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
 fn close_timeout_is_reported_once_for_each_stuck_operation() {
     use crate::reports::Report;
     for stuck in ["write", "flush", "shutdown"] {
-        let mut d = Driver::new(Connection::server(), CLOSE);
+        let mut d = Pump::new(Connection::server(), CLOSE);
         let t = &mut Attempts::default();
         let ((), events) = straumr_test_support::observed(|| {
             assert!(matches!(
@@ -1557,11 +1558,7 @@ fn close_timeout_distinguishes_shutdown_from_waiting_for_eof() {
             if !blocking {
                 turn = Attempts::default();
             }
-            let finish = if blocking {
-                Driver::end
-            } else {
-                Driver::finish
-            };
+            let finish = if blocking { Pump::end } else { Pump::finish };
             let ((), events) = straumr_test_support::observed(|| {
                 assert!(matches!(
                     finish(&mut d, LATE, &mut turn),
@@ -1605,11 +1602,7 @@ fn close_after_a_failed_first_write_preserves_the_failure() {
         } else {
             Attempts::default()
         };
-        let finish = if blocking {
-            Driver::end
-        } else {
-            Driver::finish
-        };
+        let finish = if blocking { Pump::end } else { Pump::finish };
         assert!(matches!(
             finish(&mut d, NOW, &mut turn),
             Err(Request::Shutdown)

@@ -163,6 +163,7 @@ fn output_accepted_before_a_mask_failure_still_leaves() {
         assert!(!conn.should_close_transport());
         conn.advance_output(queued.len()).unwrap();
         assert!(conn.output().is_empty());
+        conn.output_flushed();
         assert!(conn.should_close_transport());
     }
 }
@@ -184,6 +185,7 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
         // A frame that has begun to leave is never cut.
         assert_eq!(conn.output(), left);
         conn.advance_output(conn.output().len()).unwrap();
+        conn.output_flushed();
         assert!(conn.should_close_transport());
     }
 }
@@ -215,6 +217,7 @@ fn a_deferred_pong_never_follows_the_last_close() {
         assert_eq!(conn.output(), [&before[..], &close].concat());
         conn.advance_output(conn.output().len()).unwrap();
         assert!(conn.output().is_empty());
+        conn.output_flushed();
         assert!(conn.should_close_transport());
     }
 }

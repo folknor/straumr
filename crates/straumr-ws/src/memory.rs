@@ -148,15 +148,6 @@ impl WipedText {
         *self = Self(Zeroizing::new(text));
     }
 
-    pub(crate) fn reclaim_into(&mut self, msg: &mut WipedVec) {
-        if self.capacity() > msg.capacity() {
-            msg.replace(self.take().into_bytes());
-            msg.clear();
-        } else {
-            *self = Self::default();
-        }
-    }
-
     pub(crate) fn push_str(&mut self, text: &str) {
         assert!(text.len() <= self.capacity() - self.len());
         // budget: capacity: checked above

@@ -28,20 +28,21 @@ fn keepalive_change_starts_progress_before_the_first_tick() {
 fn test_ending_starts_once_and_rounds_up() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(100)));
-    conn.close(CloseCode::NORMAL, "").unwrap();
     assert_eq!(conn.close_deadline(), None);
     assert!(!conn.ending_expired(Duration::MAX));
-    conn.start_ending(Duration::from_micros(1_500));
-    conn.start_ending(Duration::from_millis(50));
+    conn.at(Duration::from_micros(1_500))
+        .close(CloseCode::NORMAL, "")
+        .unwrap();
+    conn.at(Duration::from_millis(50));
     conn = conn.with_keepalive(Keepalive::new());
     assert_eq!(conn.close_deadline(), Some(Millis(102)));
     assert_eq!(conn.next_deadline(), Some(Millis(102)));
     assert!(!conn.ending_expired(Duration::from_micros(101_999)));
     assert!(conn.ending_expired(Duration::from_millis(102)));
     // Observation alone must leave the late search possible.
-    conn.expire_transport(false);
+    assert!(conn.watch(Duration::from_millis(102)));
     assert_eq!(conn.state(), State::Closing);
-    assert!(!conn.transport_end(Drain::Abandoned));
+    assert!(!conn.should_close_transport());
     conn.give_up(GiveUp::CloseTimeout);
     assert_eq!(conn.state(), State::Closed);
     assert!(conn.should_close_transport());
@@ -54,7 +55,7 @@ fn test_ending_without_a_timeout_never_expires() {
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
     conn.close(CloseCode::NORMAL, "").unwrap();
-    conn.start_ending(Duration::ZERO);
+
     assert_eq!(conn.close_deadline(), None);
     assert_eq!(conn.next_deadline(), None);
     assert!(!conn.ending_expired(Duration::MAX));
@@ -64,8 +65,11 @@ fn test_ending_without_a_timeout_never_expires() {
 fn test_ending_retains_a_saturated_deadline() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));
-    conn.start_ending(Duration::from_millis(u64::MAX));
-    conn.start_ending(Duration::ZERO);
+    conn.at(Duration::from_millis(u64::MAX))
+        .close(CloseCode::NORMAL, "")
+        .unwrap();
+    conn.at(Duration::ZERO);
+
     assert_eq!(conn.close_deadline(), Some(Millis(u64::MAX)));
     assert!(conn.ending_expired(Duration::from_millis(u64::MAX)));
 }
@@ -75,7 +79,8 @@ fn test_write_failure_deadline_while_parsing_buffered_input() {
     let mut conn = Connection::try_client().unwrap();
     conn.send_text("queued").unwrap();
     assert_eq!(conn.feed(&[0x81, 1, b'x']), 3);
-    conn.start_ending(Duration::from_millis(42));
+    conn.at(Duration::from_millis(42))
+        .abandon(OutputLoss::Stalled);
     assert_eq!(conn.next_deadline(), Some(Millis(5042)));
     assert!(matches!(conn.poll(), Ok(Event::Text("x"))));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
@@ -84,13 +89,7 @@ fn test_write_failure_deadline_while_parsing_buffered_input() {
     assert!(conn.should_close_transport());
     assert_eq!(conn.next_deadline(), None);
     assert_eq!(conn.send_text("y"), Err(SendRefusal::ConnectionFailed));
-    assert!(matches!(
-        conn.writer.session.phase,
-        Phase::Closed {
-            transport: TransportEnd::Broken,
-            ..
-        }
-    ));
+    assert!(matches!(conn.output_loss(), Some(OutputLoss::Stalled)));
 }
 
 #[test]
@@ -151,18 +150,27 @@ fn fractional_input_starts_idle_and_ping_at_the_next_millisecond() {
         .with_ping_interval(crate::NonZeroDuration::new(Duration::from_millis(10)).unwrap())
         .with_idle_timeout(Duration::from_millis(20));
     let mut conn = Connection::server().with_keepalive(rules);
-    conn.start_driver();
+    conn.at(Duration::from_micros(1900));
     conn.feed_all(&masked(1, true, b"new"));
-    conn.record_input(Duration::from_micros(1900));
+
     assert_eq!(conn.last_sample(), Duration::from_millis(1));
     assert!(matches!(conn.poll(), Ok(Event::Text("new"))));
     assert_eq!(conn.next_deadline(), Some(Millis(12)));
-    assert_eq!(conn.tick(Duration::from_micros(11999)), Ok(Tick::Nothing));
-    assert_eq!(conn.tick(Duration::from_millis(12)), Ok(Tick::PingQueued));
-    assert_eq!(conn.next_deadline(), Some(Millis(22)));
-    assert_eq!(conn.tick(Duration::from_micros(21999)), Ok(Tick::Nothing));
     assert_eq!(
-        conn.tick(Duration::from_millis(22)),
+        conn.on_time(Duration::from_micros(11999)),
+        Ok(Tick::Nothing)
+    );
+    assert_eq!(
+        conn.on_time(Duration::from_millis(12)),
+        Ok(Tick::PingQueued)
+    );
+    assert_eq!(conn.next_deadline(), Some(Millis(22)));
+    assert_eq!(
+        conn.on_time(Duration::from_micros(21999)),
+        Ok(Tick::Nothing)
+    );
+    assert_eq!(
+        conn.on_time(Duration::from_millis(22)),
         Err(WsError::IdleTimeout)
     );
 }
@@ -174,13 +182,15 @@ fn fractional_progress_starts_round_up_on_every_path() {
     for wire in [masked(2, false, b"part"), vec![0x89]] {
         for path in 0..4 {
             let mut conn = Connection::server().with_keepalive(rules);
-            conn.feed_all(&wire);
+            conn.at(start).feed_all(&wire);
             assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
             match path {
-                0 => conn.before_read(start),
+                0 => {
+                    conn.at(start);
+                }
                 1 => conn.check_progress(start).unwrap(),
-                2 => assert_eq!(conn.tick(start), Ok(Tick::Nothing)),
-                _ => conn.reset_keepalive(rules, start),
+                2 => assert_eq!(conn.on_time(start), Ok(Tick::Nothing)),
+                _ => conn.set_keepalive(rules, start),
             }
             assert_eq!(conn.next_deadline(), Some(Millis(12)));
             assert_eq!(conn.check_progress(Duration::from_micros(11999)), Ok(()));
@@ -190,4 +200,31 @@ fn fractional_progress_starts_round_up_on_every_path() {
             );
         }
     }
+}
+
+#[test]
+fn repeated_appends_behind_controls_preserve_the_message_deadline() {
+    let mut conn = Connection::server();
+    conn.feed_all(&masked(2, false, b"begin"));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    let first = conn.next_deadline();
+    assert_eq!(first, Some(Millis(60_000)));
+    for _ in 0..256 {
+        conn.feed_all(&masked(10, true, b"pong"));
+        assert_eq!(conn.next_deadline(), first);
+    }
+    for _ in 0..192 {
+        assert!(matches!(conn.poll(), Ok(Event::Pong(_))));
+    }
+    let last = masked(0, true, &[5; 130]);
+    for byte in &last[..last.len() - 1] {
+        conn.feed_all(core::slice::from_ref(byte));
+        assert_eq!(conn.next_deadline(), first);
+    }
+    conn.feed_all(&last[last.len() - 1..]);
+    assert_eq!(conn.next_deadline(), None);
+    for _ in 0..64 {
+        assert!(matches!(conn.poll(), Ok(Event::Pong(_))));
+    }
+    assert!(matches!(conn.poll(),Ok(Event::Binary(data)) if data.len()==135));
 }
