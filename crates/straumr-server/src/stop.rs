@@ -261,10 +261,6 @@ pub struct Stopped {
     place: Option<(u64, Arc<Place>)>,
 }
 impl Stopped {
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    pub(crate) fn stopping(&self) -> bool {
-        self.token.stopping()
-    }
     fn leave(&mut self) {
         if let Some(shared) = &self.token.0
             && let Some(place) = self.place.take()

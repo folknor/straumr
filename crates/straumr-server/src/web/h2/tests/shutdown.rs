@@ -210,12 +210,23 @@ fn h2_what_follows_a_failure_that_was_told_is_excused() {
             Turn::Over(over) => break over,
         }
     };
-    let failed = over.result.unwrap_err();
+    // The caller owns the first failure already. Cleanup cannot replace it.
+    over.result.unwrap();
+    let failed = link.wire().life().result().unwrap().unwrap_err();
     assert!(matches!(
         failed.cause,
         FailureCause::Http2(Http2Error::Connection(_))
     ));
-    assert_eq!((over.close, over.excused), (Some(true), true));
+    assert_eq!(
+        (over.close, over.excused),
+        (
+            Some(Goodbye {
+                unread: true,
+                purpose: crate::goodbye::Purpose::ExcusedCleanup
+            }),
+            true
+        )
+    );
 }
 
 #[test]
@@ -273,8 +284,7 @@ fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
     for listener in [true, false] {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = Script {
-            kept: true,
-            reports: listener.then(Vec::new),
+            life: crate::life::Life::script(true, listener),
             ..Script::default()
         };
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -289,18 +299,20 @@ fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
         assert!(link.reads.is_empty() && link.stuck > before);
         assert!(conn.told && !conn.engine.output().is_empty());
 
-        link.over = Some(Cancelled::ConnectionDeadline);
+        link.life.trial().expire();
         let Poll::Ready(over) = run(&mut conn, &mut link) else {
             panic!("its time is up");
         };
         assert!(over.excused && over.close.is_none());
-        let failed = match link.reports {
-            Some(mut reports) => {
-                assert!(over.result.is_ok());
-                assert_eq!(reports.len(), 1);
-                reports.remove(0)
-            }
-            None => over.result.unwrap_err(),
+        assert!(over.result.is_ok());
+        let mut reports = link.life.trial().reports();
+        assert_eq!(reports.len(), usize::from(listener));
+        let result = link.life.result().unwrap();
+        let failed = if listener {
+            result.unwrap();
+            reports.remove(0)
+        } else {
+            result.unwrap_err()
         };
         assert_eq!(failed.phase, Some(Phase::Handler));
         assert!(matches!(
@@ -331,7 +343,7 @@ fn h2_what_was_read_comes_before_a_failed_write() {
         // The reply waits for room.
         let mut lost = conn(&app, cfg.clone(), &info, &threads, hand::now());
         let mut link = Script {
-            kept: true,
+            life: crate::life::Life::script(true, false),
             ..Script::default()
         };
         link.give(&ask[..]);
@@ -404,7 +416,7 @@ fn an_idle_socket_failure_is_excused_as_soon_as_its_place_is_taken() {
         link.give(client.output());
         assert!(run(&mut conn, &mut link).is_pending());
         assert!(!conn.busy_now());
-        link.evicted.store(evicted, Ordering::SeqCst);
+        link.life.trial().evicted.store(evicted, Ordering::SeqCst);
         link.reads
             .push_back(Err(io::ErrorKind::PermissionDenied.into()));
         let Poll::Ready(over) = run(&mut conn, &mut link) else {

@@ -184,17 +184,19 @@ fn conn<'a>(
     threads: &'a Threads,
     since: Reading,
 ) -> Conn<'a> {
-    Conn::new(Start {
-        timed_sources: true,
-        app,
-        cfg,
-        http2: Http2::default(),
-        info,
-        whose: Whose::default(),
-        threads,
-        input: Vec::new(),
-        since,
-    })
+    Conn::new(
+        &crate::life::Life::default(),
+        Start {
+            terms: Some(crate::web::quiet::Patience::terms(&cfg)),
+            app,
+            cfg,
+            http2: Http2::default(),
+            info,
+            threads,
+            input: Vec::new(),
+            since,
+        },
+    )
 }
 pub(super) fn parts(method: Method) -> RequestParts<'static> {
     RequestParts {
@@ -550,12 +552,6 @@ impl<L: Link> Stuck<L> {
     }
 }
 impl<L: Link> Stay for Stuck<L> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.0.alive()
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.0.phase(phase);
-    }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.0.poll_wait(cx, end)
     }
@@ -581,9 +577,6 @@ impl<L: Link> Link for Stuck<L> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
     }
-    fn evicted(&mut self) -> bool {
-        self.0.evicted()
-    }
     fn release(self) -> L::Left {
         self.0.release()
     }
@@ -592,12 +585,6 @@ impl<L: Link> Link for Stuck<L> {
 /// The client sends nothing more, and stays. With what was written.
 struct Quiet<L>(L, Vec<u8>);
 impl<L: Link> Stay for Quiet<L> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.0.alive()
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.0.phase(phase);
-    }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
         if end.passed(hand::now()).unwrap_or(true) {
             return Poll::Ready(());
@@ -627,9 +614,6 @@ impl<L: Link> Link for Quiet<L> {
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
     }
-    fn evicted(&mut self) -> bool {
-        self.0.evicted()
-    }
     fn release(self) -> L::Left {
         self.0.release()
     }
@@ -648,10 +632,7 @@ enum Room {
 /// default has lost the place to somebody else, has nothing to read and no room.
 #[derive(Default)]
 struct Script {
-    kept: bool,
-    told: Vec<&'static str>,
-    /// Since when it was idle, each time that it was told so.
-    idle: Vec<Reading>,
+    life: crate::life::Life,
     /// One for each read. Behind them there is nothing yet. An empty one is the end.
     reads: VecDeque<io::Result<Vec<u8>>>,
     room: Room,
@@ -660,18 +641,12 @@ struct Script {
     byte: bool,
     /// How many writes found no room.
     stuck: usize,
-    over: Option<Cancelled>,
-    stopped: Arc<AtomicBool>,
-    /// Somebody else is to have the place. Word of that never comes.
-    evicted: Arc<AtomicBool>,
-    /// What was reported, if that is for the link to tell, as in a listener.
-    reports: Option<Vec<Failed>>,
 }
 impl Script {
     /// It has its place, and room for everything.
     fn open() -> Self {
         Self {
-            kept: true,
+            life: crate::life::Life::script(true, false),
             room: Room::All,
             ..Self::default()
         }
@@ -690,7 +665,10 @@ impl Script {
         }
     }
 }
-impl crate::web::drive::Runs for Script {
+impl crate::web::drive::Sources for Script {
+    fn patience(&self) -> crate::web::quiet::Terms {
+        None
+    }
     type Inline = std::convert::Infallible;
 }
 impl Wire for Script {
@@ -698,8 +676,8 @@ impl Wire for Script {
     fn takes(&self, upgrade: crate::web::Upgrade) -> Result<Self::Handoff, crate::web::Upgrade> {
         Err(upgrade)
     }
-    fn cut(&self) -> Cut {
-        Cut::Dropped
+    fn life(&self) -> &crate::life::Life {
+        &self.life
     }
     async fn read(&mut self, _: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
         Ok(0)
@@ -710,32 +688,13 @@ impl Wire for Script {
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
     }
-    fn woken(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || self.evicted.load(Ordering::SeqCst)
-    }
-    fn head(&mut self, head: bool) -> bool {
-        self.told.push(if head { "head" } else { "busy" });
-        self.kept
-    }
-    fn idle(&mut self, since: Reading) -> bool {
-        self.told.push("idle");
-        self.idle.push(since);
-        self.kept
-    }
-    fn resume(&mut self) {
-        self.told.push("resume");
-    }
 }
 impl Stay for Script {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.over.map_or(Ok(()), Err)
-    }
-    fn phase(&mut self, _: Phase) {}
     fn poll_wait(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<()> {
         Poll::Pending
     }
     fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.life.stopping() {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -774,18 +733,6 @@ impl Link for Script {
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
         Poll::Pending
     }
-    fn evicted(&mut self) -> bool {
-        self.evicted.load(Ordering::SeqCst)
-    }
-    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
-        match &mut self.reports {
-            Some(reports) => {
-                reports.push(failed);
-                Ok(())
-            }
-            None => Err(failed),
-        }
-    }
     fn release(self) -> Self {
         self
     }
@@ -807,12 +754,6 @@ const BROKEN: [u8; 10] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
 /// Writes are accepted into a transport buffer but have not reached the socket.
 struct Buffered<L>(L);
 impl<L: Link> Stay for Buffered<L> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.0.alive()
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.0.phase(phase);
-    }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.0.poll_wait(cx, end)
     }
@@ -837,9 +778,6 @@ impl<L: Link> Link for Buffered<L> {
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.0.poll_evicted(cx)
-    }
-    fn evicted(&mut self) -> bool {
-        self.0.evicted()
     }
     fn release(self) -> L::Left {
         self.0.release()

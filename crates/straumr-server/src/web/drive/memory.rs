@@ -1,14 +1,9 @@
 use super::*;
 
-pub(super) struct Memory<'a, W>(pub &'a [u8], pub W, pub Option<&'a mut Phase>);
+pub(super) struct Memory<'a, W>(pub &'a [u8], pub W, pub Life);
 impl<W: io::Write> Memory<'_, W> {
     fn append(&mut self, b: &[u8]) -> io::Result<()> {
         self.1.write_all(b)
-    }
-    fn mark(&mut self, phase: Phase) {
-        if let Some(slot) = self.2.as_mut() {
-            **slot = phase;
-        }
     }
 }
 struct Limited {
@@ -42,16 +37,19 @@ impl io::Write for Limited {
 }
 #[cfg(test)]
 pub(in crate::web) fn memory_link() -> impl h2::Link {
-    Memory(&[], Vec::new(), None)
+    Memory(&[], Vec::new(), Life::default())
 }
-impl<W: io::Write + Send> Runs for Memory<'_, W> {
+impl<W: io::Write + Send> Sources for Memory<'_, W> {
+    fn patience(&self) -> crate::web::quiet::Terms {
+        None
+    }
     type Inline = Infallible;
 }
 impl<W: io::Write + Send> Wire for Memory<'_, W> {
     /// App::exchange returns bytes only.
     type Handoff = Infallible;
-    fn cut(&self) -> Cut {
-        Cut::Dropped
+    fn life(&self) -> &Life {
+        &self.2
     }
     fn multiplexes(&self) -> bool {
         true
@@ -83,17 +81,8 @@ impl<W: io::Write + Send> Wire for Memory<'_, W> {
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
     }
-    fn phase(&mut self, phase: Phase) {
-        self.mark(phase);
-    }
 }
 impl<W: io::Write + Send> h2::Stay for Memory<'_, W> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        Ok(())
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.mark(phase);
-    }
     fn poll_wait(&mut self, _: &mut task::Context<'_>, _: Deadline) -> Poll<()> {
         Poll::Pending
     }
@@ -118,9 +107,6 @@ impl<W: io::Write + Send> h2::Link for Memory<'_, W> {
     }
     fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
         Poll::Pending
-    }
-    fn evicted(&mut self) -> bool {
-        false
     }
     fn release(self) -> Self {
         self
@@ -161,18 +147,25 @@ impl App {
         config: Config,
         sink: &mut (impl io::Write + Send),
     ) -> Result<(), ConnectionError> {
-        let mut phase = Phase::Setup;
-        let wire = Memory(input, sink, Some(&mut phase));
+        let life = Life::own(
+            &config.transport,
+            config.transport.clocks.now(),
+            Whose::default(),
+            Default::default(),
+        );
+        let wire = Memory(input, sink, life.clone());
         let threads = Threads::shared();
         let mut info = ContextInfo::default();
-        let whose = Whose::default();
-        let served = drive(wire, self, &config, &mut info, whose, &threads).await;
+        let served = drive(wire, self, &config, &mut info, &threads).await;
+        if let Some(end) = life.result() {
+            return end.map_err(|failed| failed.ended(life.current()));
+        }
         let served = served.map(|done| {
             if let Some((.., never)) = done {
                 match never {}
             }
         });
-        served.map_err(|failed| failed.ended(phase))
+        served.map_err(|failed| failed.ended(life.current()))
     }
 }
 

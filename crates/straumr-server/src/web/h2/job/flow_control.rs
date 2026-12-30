@@ -57,7 +57,7 @@ fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
         pace,
     );
     let mut page = Page {
-        timed_sources: true,
+        terms: Some(crate::web::quiet::Patience::terms(&Config::default())),
         mail: &mail,
         cfg: &Config::default(),
     };
@@ -100,7 +100,7 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
     };
     cfg.transport.clocks = hand::clocks();
     let mut page = Page {
-        timed_sources: true,
+        terms: Some(Patience::terms(&cfg)),
         mail: &mail,
         cfg: &cfg,
     };
@@ -180,7 +180,7 @@ fn blocked_producer(disconnect: bool) {
         Timeout::Off,
     );
     let mut page = Page {
-        timed_sources: true,
+        terms: Some(crate::web::quiet::Patience::terms(&Config::default())),
         mail: &mail,
         cfg: &Config::default(),
     };
@@ -238,7 +238,7 @@ fn what_ends_a_joined_block_waits_for_flow_control() {
             pace,
         );
         let mut page = Page {
-            timed_sources: true,
+            terms: Some(crate::web::quiet::Patience::terms(&Config::default())),
             mail: &mail,
             cfg: &Config::default(),
         };
@@ -282,7 +282,7 @@ fn trailers_of_a_buffered_reply_wait_for_flow_control() {
         Timeout::Off,
     );
     let mut page = Page {
-        timed_sources: true,
+        terms: Some(crate::web::quiet::Patience::terms(&Config::default())),
         mail: &mail,
         cfg: &Config::default(),
     };

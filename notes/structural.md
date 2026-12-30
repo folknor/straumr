@@ -1720,33 +1720,6 @@ output queue of blocking connections. Move them, and `Exec` with `asks.rs`, down
 `src/blocking/`. Move `Socket<S>` up into `web/`. Let `Transport` take a small `Queue` trait that
 the outbox implements. Then `web` depends on `blocking` and nothing goes back.
 
-## STR-191 - A connection with a server and one without
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Conn` in `blocking/transport.rs` serves both, and says so in its field comments: `stop` is "what
-stops a connection without a slot", `head` is "whether such a connection reads a head", and `phase`
-and `whose` are copies of what the `Slot` has. `heeds_stop`, `stopping`, `late`, `read` and
-`Closing::leave_place` each ask `slot()` first. The Tokio driver solves the same problem the other way: `Seat::alone` makes a
-whole `Hall` for one connection without a server, so everything above is uniform.
-
-That is one concept with two implementations, and the callback driver is left with a third state:
-`blocking::serve_connection` has no way to be stopped at all. `ConnectionInfo` has no `stop`, whereas
-`web::ContextInfo` does, and `TransportConfig::read_slice` documents "a stop of your own on a
-connection that you drive yourself".
-
-Make it a type that owns the place, the stop, the phase and the identity:
-
-```rust
-enum Tenure { Seated(Arc<Slot>), Own { stop: StopToken, stage: Cell<Stage>, phase: Cell<Phase>, whose: Whose } }
-```
-
-with `begin_head`, `claim`, `idle`, `resume`, `called_back`, `close` and `phase` on it. `Conn` is then
-clocks, budgets and I/O. `Life` is already half of this. Or follow Tokio and give every standalone
-connection a hall of its own. Either is better than both. `ConnectionInfo` gets its `stop` in passing.
-
-`PhaseLock` can become an atomic. It guards one `Copy` enum that is only ever set and read whole.
-
 ## STR-192 - `lib.rs` of the server is its configuration module
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -1804,7 +1777,7 @@ used by the accept loop, the handler wait and the web poller. It belongs in a mo
   Nothing in it is about servers, and a client with a certificate needs the same `from_pem`: the unit test
   `the_chain_of_a_client_is_kept_once` builds the *client's* identity with the server's type. Move
   them into `straumr-tls`, with `IdentityProblem` extended, and drop the wrapper.
-- **`ServerPhase::waits`**, see CON-116, from `straumr-diagnostics` to here.
+- **`ServerPhase::waits`**, now used by the connection in `life.rs`, from `straumr-diagnostics` to here.
 - **`admission::Position`, `ListenerNumbers`** are right where they are.
 
 ## STR-196 - Events of the server are written three times
@@ -1818,21 +1791,6 @@ because an `io::Error` must not be shown as it is. A field type `Quiet(io::Error
 `ConnectionKey` the mapping to diagnostics is mostly field moves. The structured facts could then be one
 type: a `ListenerEvent` that *contains* a diagnostics event and adds what only the local channel may
 have, the peer's address and the error.
-
-## STR-197 - The blocking driver and the web driver interpret `Exchange` twice
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Driver::drive_with` and `http1` in `web/drive.rs` are both a loop over `Exchange::poll` with the same
-arms in the same order: read with `capacity`, note `idle_since`, take the place back, feed, `resumed`,
-`after_read`, `decide`, `before_reply`, `finish`. Every rule about what is judged first is a
-comment in both. `Closing` in `blocking/transport.rs` shows that a blocking stream can run an async
-state machine whose calls are never pending. The same trick would let the callback server and the
-stub be a `Wire` with a collecting handler over the web driver's loop, once that loop has moved below
-`web` as `exchange::drive`. What is left of `blocking.rs` is `Decision`, `Context`, collection and
-`Final`. This is the largest rewrite proposed here, and it removes BUG-072 and most of CON-121 by
-construction. If that is too much at once, a sans-IO `Exchange::next(..) -> Need` that also covers idle
-and resume gives most of it.
 
 ## STR-198 - Hooks and locks between the blocking server and the poller
 
@@ -1882,17 +1840,13 @@ These cost a reader more than they look, and the code already works around them:
   `tests/tls.rs` each define scripted `blocking::Stream`s with the same four methods. One scripted
   stream in a support module would do, and would follow a change of the trait (STR-186) once.
 
-## STR-202 - Bools of the web runtime that decide something
+## STR-202 - Flags for HTTP/2 streams and parked work
 
 *Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
 
 | Where | What it is | Better |
 |---|---|---|
-| `Wire::head(bool) -> bool`, `Slot::transition(bool)`, `Conn::reads_head(bool)` | "claim the request" or "begin a head", and whether the place is still ours | `Seat` below already has `claim()` and `begin_head()`. Keep those two all the way up, and return a `#[must_use]` `Claim { Kept, Lost }`. A dropped `false` here serves a request after a stop. |
-| `Wire::idle -> bool` | the same | the same `Claim` |
-| `h2::Over::close: Option<bool>` | whether to say goodbye, and whether input is unread | carry `Option<Goodbye>`, which exists |
 | `h2::Stream::send -> Result<bool, Option<SendError>>` | "ends the stream"; an error without a cause "has been told" | `enum Sent { More, Ended, Broken(Option<SendError>) }` |
-| `h2::Start::timed_sources`, `Job::timed_sources`, `Page::timed_sources` | whether `Patience` applies. `drive` computes it as `w.patience().is_some()` and drops the value; `Page` then builds the same `Patience` again from `Config` | pass the `Option<(Patience, Arc<dyn Clock>)>` itself through the three |
 | `Blocks::new(.., follows: bool)`, `Settle::done(replied: bool)`, `Ask::{told, room, moved}` | positional or independent flags | small enums |
 | `mail::Look::parks: Option<bool>` | the body is left alone, or no longer, or no news | `Option<Parking>` |
 
@@ -1929,51 +1883,6 @@ These cost a reader more than they look, and the code already works around them:
   that it is "never told to anybody", and `Job::work` swallows it by asking `mail.is_over()`. It is
   there because `Runs::alive` must return a `Cancelled`. With a type of its own for "nobody wants
   this any more" in `Runs`, the public enum loses a variant that no caller can meet.
-
-## STR-205 - One connection, seven traits
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`drive::Runs`, `drive::Wire`, `h2::Stay`, `h2::Link`, `goodbye::Closes`, `runtime::Owner` and
-`drive::Glance` describe one thing between them. The same question appears in several of them:
-
-| Question | Asked through |
-|---|---|
-| is it over | `Runs::alive`, `Stay::alive`, `Closes::over` |
-| is there a stop | `Wire::stopping`, `Stay::poll_stop`, `Closes::is_stopping` |
-| what is it at | `Wire::phase`, `Stay::phase`, `Closes::enter` |
-| does it keep its place | `Wire::{head, idle, resume}`, `Link::{poll_evicted, evicted}`, `Closes::leave_place` |
-| read and write | `Wire::{read, idle_read, read_arrived, write}`, `Link::poll_{read,write,flush}`, `Closes::{finish, skip}` |
-
-Consequences that can be seen in the code:
-
-- `Link::wire()` hands out the `Wire` inside the link, so `h2::Conn` uses both faces of one object
-  (`link.phase`, `link.wire().phase`).
-- Each driver has a `Socket` or `Direct`, a `Line` and an `Ashore`, three types for three stages.
-- The tests of `h2` have three wrappers (`Stuck`, `Quiet`, `Buffered`), each forwarding some eleven
-  methods to change one or two.
-- **The defaults are permissive.** `Wire::{head, idle}` default to "yes, serve it", `stopping` to
-  no, `Runs::alive` to `Ok`. A driver that forgets one compiles and serves after a stop. Defaults
-  here should not exist.
-
-**Proposal, and it is a rewrite.** Split along the real seam:
-
-- `Io`: `poll_read`, `poll_write`, `poll_flush`, `poll_finish`. A blocking stream is one whose polls
-  never return `Pending`, as `transport::Closing` does it already.
-- `Station`: a concrete struct, not a trait, over `Seat<D>`, `Life`, the stop and the phase, with
-  `claim`, `begin_head`, `idle`, `resume`, `leave`, `alive` and `poll_stop`. A connection without a
-  server has a station without a hall. `Held`, the head and stop fields of `transport::Conn`, and
-  most of `Slot` go into it.
-- `Wait`: how a driver waits when nothing moves (a Tokio alarm, or an `Ask` to the executor).
-
-HTTP/1.1 and HTTP/2 then both take `(Io, Station, Wait)`. Deadlines around reads and writes, now in
-`runtime::timed`, `Conn::attempt` and `h2`, are written once above `Io`. Releasing the socket while
-work goes on is dropping the `Io` and keeping the `Station`, so `Stay` and both `Ashore` disappear.
-BUG-077, CON-126 and CON-116 come out of this almost for free.
-
-What makes it hard: in-place synchronous producers write through the connection with `block_on`
-(`drive::Sink`), and the upload on the blocking server is lent to other threads. Both can be done
-over an `Io` whose waits block, but they are the parts to design first.
 
 ## STR-206 - Files of the web runtime that do several jobs
 

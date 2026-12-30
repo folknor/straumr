@@ -15,7 +15,7 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
         let state = Arc::new(state);
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let (mut upload, mut body) = Upload::new(&Config::default(), Arc::clone(&state));
-        let mut wire = Memory(&[], Vec::new(), None);
+        let mut wire = Memory(&[], Vec::new(), Life::default());
         let mut conn = ServerConn::new();
         let failed = if phase == Phase::Continue {
             // No head has been parsed, so the parser refuses 100 Continue.
@@ -66,20 +66,21 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     let get = |nth| format!("GET /{nth} HTTP/1.1\r\nHost: a\r\n\r\n");
     let gets = [1, 1, 2, 1].map(get).concat();
     let mut bytes = Vec::new();
-    let wire = Memory(gets.as_bytes(), &mut bytes, None);
+    let wire = Memory(
+        gets.as_bytes(),
+        &mut bytes,
+        Life::own(
+            &Default::default(),
+            straumr_time::Reading::system(),
+            Whose {
+                events: sink.weak(),
+                ..Default::default()
+            },
+            Default::default(),
+        ),
+    );
     let mut info = ContextInfo::default();
-    block_on(drive(
-        wire,
-        &app,
-        &Config::default(),
-        &mut info,
-        Whose {
-            events: sink.weak(),
-            ..Whose::default()
-        },
-        &threads,
-    ))
-    .unwrap();
+    block_on(drive(wire, &app, &Config::default(), &mut info, &threads)).unwrap();
     let out = String::from_utf8(bytes).unwrap();
     let statuses: Vec<_> = out.split("HTTP/1.1 ").skip(1).map(|r| &r[..3]).collect();
     assert_eq!(statuses, ["503", "503", "200", "503"], "{out}");
@@ -127,14 +128,13 @@ fn web_driver_a_yield_during_an_upload_is_the_bodys_if_it_is_wanted() {
             ..Config::default()
         };
         let post = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabcd";
-        let mut observed = Phase::Setup;
-        let wire = Memory(post, Vec::new(), Some(&mut observed));
+        let observed = Life::default();
+        let wire = Memory(post, Vec::new(), observed.clone());
         let mut info = ContextInfo::default();
         let threads = Threads::shared();
-        let whose = Whose::default();
-        let served = Box::pin(drive(wire, &app, &cfg, &mut info, whose, &threads));
+        let served = Box::pin(drive(wire, &app, &cfg, &mut info, &threads));
         assert!(block_on(futures_lite::future::poll_once(served)).is_none());
-        assert_eq!(observed, phase);
+        assert_eq!(observed.current(), phase);
     }
 }
 
@@ -159,7 +159,7 @@ fn web_driver_a_late_success_is_still_silence() {
     transport.clocks = hand::clocks();
     let mut socket = Socket {
         stream: (),
-        io: Conn::standalone(transport, hand::now(), Whose::default()),
+        io: Conn::standalone(transport, hand::now(), Whose::default(), Default::default()),
         patience: Patience::of(&cfg),
         on_disconnect: OnDisconnect::Ignore,
         ahead: Ahead::default(),
@@ -201,7 +201,7 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
         transport.clocks = hand::clocks();
         let mut socket = Socket {
             stream: (),
-            io: Conn::standalone(transport, hand::now(), Whose::default()),
+            io: Conn::standalone(transport, hand::now(), Whose::default(), Default::default()),
             patience: Patience::of(&cfg),
             on_disconnect: OnDisconnect::Ignore,
             ahead: Ahead::default(),
@@ -387,7 +387,7 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
             ..Whose::default()
         };
         let error = state.fail(failure.clone());
-        let settle = Settle::new(&state, &whose, Cut::Dropped);
+        let settle = Settle::new(&state, &whose, Life::default().limits().clone());
         if let Some(reply) = reply {
             reply.report_refusal(&whose);
             let mut reply = match reply.settled(Arc::clone(&state), Some(error)) {

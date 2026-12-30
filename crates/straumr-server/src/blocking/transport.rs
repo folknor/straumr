@@ -3,155 +3,82 @@ use super::{endpoint::Endpoint, *};
 use crate::time::{Attempt, Budget, Halt, Transfer, Wait, attempt};
 use crate::{
     TransportConfig,
-    goodbye::{self, Closes, Goodbye, Place},
-    time::{MAX_WAIT, left},
+    goodbye::{self, Closes, Goodbye},
+    time::MAX_WAIT,
 };
-use std::{
-    future::Future as _,
-    sync::Arc,
-    task::{self, Poll, Waker},
-};
+use std::sync::Arc;
 use straumr_time::Clock;
 use straumr_time::Reading;
 
-/// What ends a connection whatever it does: a stop of the server, or its own
-/// time. It can be asked without the connection.
-#[derive(Clone)]
-pub(crate) struct Life {
-    slot: Option<Arc<Slot>>,
-    total: Deadline,
-    clock: Arc<dyn Clock>,
-}
-impl Life {
-    pub(crate) fn new(config: &TransportConfig, start: Reading, slot: Option<&Arc<Slot>>) -> Self {
-        Self {
-            slot: slot.cloned(),
-            total: Deadline::after(start, config.connection_timeout),
-            clock: Arc::clone(config.clocks.clock()),
-        }
-    }
-    /// When `connection_timeout` ends the connection.
-    #[cfg(feature = "web")]
-    pub(crate) fn total(&self) -> Deadline {
-        self.total
-    }
-    /// The time, and the end by what is known now, from one clock sample.
-    pub(crate) fn budget(&self) -> Result<(Reading, Deadline), Cancelled> {
-        let sample = || straumr_time::now(self.clock.as_ref());
-        crate::time::budget(
-            self.total,
-            match &self.slot {
-                Some(slot) => slot.check(sample),
-                None => Ok((sample(), Deadline::Never)),
-            },
-        )
-    }
-}
+use crate::life::Life;
 
 pub(crate) struct Conn {
     config: TransportConfig,
     /// See [`Clocks::look`](crate::Clocks::look).
     look: straumr_time::Remaining,
     life: Life,
-    /// Whom to report for.
-    whose: Whose,
-    /// What the connection is doing. A slot says so to other threads too.
-    phase: Cell<Phase>,
     discarded: Cell<bool>,
     /// The stream returned EOF or a permanent read error.
     ended: Cell<bool>,
-    /// What stops a connection without a slot. One with a slot goes by that alone, which knows
-    /// of the stop of its server and of more.
-    stop: crate::StopToken,
-    /// Whether such a connection reads a head, or waits for one. A stop ends that.
-    head: Cell<bool>,
 }
-
 impl Conn {
     pub(crate) fn attached(config: TransportConfig, start: Reading, slot: &Arc<Slot>) -> Self {
-        let life = Life::new(&config, start, Some(slot));
-        Self::new(config, life, slot.whose.clone())
+        let life = Life::attached(&config, start, slot);
+        Self::new(config, life)
     }
-    pub(crate) fn standalone(config: TransportConfig, start: Reading, whose: Whose) -> Self {
-        let life = Life::new(&config, start, None);
-        Self::new(config, life, whose)
+    pub(crate) fn standalone(
+        config: TransportConfig,
+        start: Reading,
+        whose: Whose,
+        stop: crate::StopToken,
+    ) -> Self {
+        let life = Life::own(&config, start, whose, stop);
+        Self::new(config, life)
     }
-    fn new(config: TransportConfig, life: Life, whose: Whose) -> Self {
+    fn new(config: TransportConfig, life: Life) -> Self {
         Self {
             life,
             look: config.clocks.look(),
             config,
-            whose,
-            phase: Cell::new(Phase::Setup),
             discarded: Cell::new(false),
             ended: Cell::new(false),
-            stop: crate::StopToken::default(),
-            head: Cell::new(true),
         }
-    }
-    /// For a connection without a slot.
-    #[cfg(feature = "web")]
-    pub(crate) fn stopped_by(self, stop: crate::StopToken) -> Self {
-        Self { stop, ..self }
-    }
-    /// A connection without a slot reads a head from here on, or does no more. False if it is
-    /// to close.
-    #[cfg(feature = "web")]
-    pub(crate) fn reads_head(&self, head: bool) -> bool {
-        self.head.set(head);
-        !self.woken()
-    }
-    /// Whether the connection has to end: the server stops or wants the place, or there is none
-    /// and the caller stops it.
-    pub(crate) fn woken(&self) -> bool {
-        match self.slot() {
-            Some(slot) => slot.woken(),
-            None => self.stop.stopping(),
-        }
-    }
-    /// Whether a stop can end the wait for a head on a connection without a slot.
-    fn heeds_stop(&self) -> bool {
-        self.life.slot.is_none() && self.head.get() && self.stop.can_stop()
     }
     pub(crate) fn now(&self) -> Reading {
-        self.config.clocks.now()
+        self.life.time()
     }
 
     pub(crate) fn slot(&self) -> Option<&Slot> {
-        self.life.slot.as_deref()
+        self.life.slot()
     }
 
     /// Whose events are told here, for the diagnostics.
     #[cfg(feature = "stub")]
     pub(crate) fn connection(&self) -> straumr_diagnostics::ServerConnection {
-        self.whose.connection()
+        self.life.whose().connection()
     }
     pub(super) fn id(&self) -> Option<crate::ConnectionId> {
-        self.whose.info.id
+        self.life.whose().info.id
     }
     pub(crate) fn phase(&self, phase: Phase) {
-        self.phase.set(phase);
-        if let Some(slot) = self.slot() {
-            slot.phase(phase);
-        }
+        self.life.phase(phase);
     }
     pub(crate) fn current(&self) -> Phase {
-        self.phase.get()
+        self.life.current()
     }
     /// Report a failure the driver answers itself. One that ends the
     /// connection is returned instead, and reported once by whoever owns it.
     pub(crate) fn failure(&self, phase: Phase, failed: Failed) {
-        self.whose.failure(phase, failed);
+        self.life.whose().failure(phase, failed);
     }
     pub(super) fn upload_failure(&self, error: &BodyError) {
-        self.whose.upload_failure(error);
+        self.life.whose().upload_failure(error);
     }
 
     /// Take one clock sample for all the deadlines on an operation.
     pub(super) fn budget(&self) -> Result<(Reading, Deadline), Cancelled> {
         self.life.budget()
     }
-    #[cfg(feature = "web")]
     pub(crate) fn life(&self) -> &Life {
         &self.life
     }
@@ -163,7 +90,7 @@ impl Conn {
     }
 
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
-        self.config.clocks.clock()
+        self.life.limits().clock()
     }
 
     pub(crate) fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
@@ -184,9 +111,7 @@ impl Conn {
 
     /// The same, and when it ends.
     pub(crate) fn until(&self, deadline: Wait) -> Transfer<(straumr_time::Remaining, Deadline)> {
-        let (now, end) = self.budget()?;
-        let end = deadline.0.earlier(end).expect("one connection clock");
-        Ok((left(end, now, deadline.1)?, end))
+        self.life.until(deadline)
     }
 
     /// Let `delay` pass, which a stop of the server cuts short. Fails once `deadline` has
@@ -201,7 +126,7 @@ impl Conn {
         loop {
             sleeper.begin();
             let (_, end) = self.until(Wait(deadline, Budget::Write))?;
-            if slot.stopping() || until.passed(self.now()).expect("one server clock") {
+            if self.life.stopping() || until.passed(self.now()).expect("one server clock") {
                 return Ok(());
             }
             let _late = sleeper.sleep(
@@ -227,7 +152,7 @@ impl Conn {
         let end = Cell::new(deadline.0);
         let check = || {
             self.until(deadline).map_err(|halt| {
-                if self.heeds_stop() && self.stop.stopping() {
+                if self.life.watches() && self.life.stopping() {
                     Halt::CalledBack
                 } else {
                     halt
@@ -277,12 +202,12 @@ impl Conn {
         deadline: Wait,
         buf: &mut [u8],
     ) -> Transfer<usize> {
-        let heeds = self.heeds_stop() || self.slot().is_some_and(Slot::reading_head);
-        let woken = || self.woken();
+        let heeds = self.life.reading();
+        let woken = || self.life.woken();
         let stop: Option<&dyn Fn() -> bool> = if heeds { Some(&woken) } else { None };
         // Whoever ends one with a slot shuts its socket, and where that ends no wait, the wait is
         // made in steps. Without a slot whoever could stop it may be gone before the read is over.
-        let watched = || heeds && self.slot().is_none() && self.stop.can_stop();
+        let watched = || heeds && self.life.watches();
         self.read_unless(stream, deadline, stop, watched, buf)
     }
 
@@ -409,43 +334,20 @@ impl Conn {
     /// See [`goodbye::close`].
     pub(crate) fn close(&self, stream: &mut impl Stream, goodbye: Goodbye) -> Result<(), Failed> {
         let mut closing = Closing(self, stream);
-        let closing = std::pin::pin!(goodbye::close(&mut closing, goodbye, &self.config));
-        match closing.poll(&mut task::Context::from_waker(Waker::noop())) {
-            Poll::Ready(closed) => closed,
-            Poll::Pending => unreachable!("a blocking stream waits within its calls"),
-        }
+        super::ready(goodbye::close(
+            &self.life,
+            &mut closing,
+            goodbye,
+            &self.config,
+        ))
     }
 }
 
 /// None of its calls is ever pending.
 struct Closing<'a, S>(&'a Conn, &'a mut S);
 impl<S: Stream> Closes for Closing<'_, S> {
-    fn enter(&mut self, phase: Phase) {
-        self.0.phase(phase);
-    }
-    fn leave_place(&mut self) -> Place {
-        self.0.head.set(false);
-        self.0.slot().map_or(Place::Kept, Slot::closing)
-    }
-    fn now(&self) -> Reading {
-        self.0.now()
-    }
-    fn whose(&self) -> &Whose {
-        &self.0.whose
-    }
     fn has_input(&self, unread: bool) -> bool {
         (unread || self.0.discarded.get()) && !self.0.ended.get()
-    }
-    fn is_stopping(&self) -> bool {
-        // leave_place has already dealt with any eviction.
-        match self.0.slot() {
-            Some(slot) => slot.stopping(),
-            None => self.0.stop.stopping(),
-        }
-    }
-    /// Goes by its own time, since a stream of the application's can say anything.
-    fn over(&self, _: &Halt) -> Option<Cancelled> {
-        self.0.remaining().err()
     }
     async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<Reading> {
         let Self(conn, stream) = self;
@@ -603,7 +505,8 @@ impl Transport {
                 acceptor.connection(_http2),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
-                end.earlier(conn.life.total).expect("one connection clock"),
+                end.earlier(conn.life.limits().total())
+                    .expect("one connection clock"),
                 Arc::clone(conn.clock()),
             );
             let stream = stream.map_err(Failed::from);
@@ -616,7 +519,7 @@ impl Transport {
             // The last flight can be done just too late.
             conn.left(Wait(end, Budget::Handshake))?;
             let info = Arc::clone(stream.info());
-            conn.whose.secured(&info);
+            conn.life.whose().secured(&info);
             return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
         }
         #[cfg(not(feature = "tls"))]
@@ -666,32 +569,44 @@ impl Conn {
     /// also in TLS, or TLS owes the peer something that had no room.
     // Peeking would hide FIN behind unconsumed data indefinitely.
     pub(super) fn probe(&self, stream: &Transport) -> Transfer<bool> {
-        let mut buf = [0; crate::tuning::DISCARD_BLOCK];
+        use crate::{
+            exchange::{Found, probe},
+            time::Attempt,
+        };
         let end = self.write_deadline();
-        let mut reads = crate::tuning::PROBE_READS;
-        for _ in 0..crate::tuning::PROBE_READS {
-            // This waits for nothing, not even for room for what TLS has
-            // to answer.
-            let (now, outer) = self.budget()?;
-            let write = end
-                .earlier(outer)
-                .expect("one connection clock")
-                .left(now)
-                .expect("one server clock");
-            match stream.try_read(&mut buf, write, &mut reads) {
-                Ok(Some(0)) => return Err(Cancelled::InputEnded.into()),
-                Ok(Some(_)) => self.discarded.set(true),
-                // TLS says the same once it is out of reads.
-                Ok(None) if reads == 0 => return Ok(true),
-                Ok(None) => match stream.offer() {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => return result.map_err(Halt::Lost),
-                },
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Halt::Lost(e)),
-            }
-        }
-        Ok(true)
+        probe(
+            &mut (),
+            |_| usize::MAX,
+            |(), buf, reads| {
+                let (now, outer) = self.budget()?;
+                let write = end
+                    .earlier(outer)
+                    .expect("one connection clock")
+                    .left(now)
+                    .expect("one server clock");
+                let read = stream.try_read(buf, write, reads);
+                match read {
+                    Ok(Some(n)) => Ok(Attempt::Done(n)),
+                    Ok(None) if *reads == 0 => Ok(Attempt::Blocked),
+                    Ok(None) => match stream.offer() {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            Ok(Attempt::Interrupted)
+                        }
+                        Err(e) => Err(Halt::Lost(e)),
+                        Ok(more) => {
+                            if more {
+                                *reads = 0;
+                            }
+                            Ok(Attempt::Blocked)
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Attempt::Interrupted),
+                    Err(e) => Err(Halt::Lost(e)),
+                }
+            },
+            |(), _| self.discarded.set(true),
+        )
+        .map(|found| found == Found::More)
     }
 }
 
@@ -723,10 +638,10 @@ impl Socket<Transport> {
     pub(crate) fn open(
         slot: &Arc<Slot>,
         admission: crate::Admission,
-        start: Reading,
+        life: Life,
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
-        let io = Conn::attached(web.transport.clone(), start, slot);
+        let io = Conn::new(web.transport.clone(), life);
         let stream = Transport::open(
             &io,
             slot,
@@ -752,9 +667,6 @@ impl Socket<Transport> {
     }
     pub fn write_timeout(&self) -> straumr_time::Timeout {
         self.io.write_timeout()
-    }
-    pub fn total(&self) -> Deadline {
-        self.io.life.total
     }
     /// Read what has arrived. TLS may have to answer it. For a parked session that
     /// has until `end` and no longer than a `write` may take, and otherwise the

@@ -55,11 +55,6 @@ pub(crate) enum Halt<E = io::Error> {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Wait(pub Deadline, pub Budget);
-impl Wait {
-    pub fn head(end: Deadline, idle: bool) -> Self {
-        Self(end, if idle { Budget::Idle } else { Budget::Head })
-    }
-}
 pub(crate) type Transfer<T> = Result<T, Halt>;
 impl<E> From<Cancelled> for Halt<E> {
     fn from(r: Cancelled) -> Self {

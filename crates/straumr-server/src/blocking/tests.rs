@@ -1,9 +1,8 @@
 use super::*;
-use crate::HeadErrors;
+use crate::{HeadErrors, UploadLimit};
 use std::io::Read;
 use straumr_time::Remaining;
 
-#[cfg(feature = "web")]
 mod caller_stop;
 mod goodbye;
 
@@ -11,6 +10,13 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const EXPECT: &[u8] =
     b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n";
 
+fn manual_life() -> crate::life::Life {
+    let cfg = crate::TransportConfig {
+        clocks: hand::clocks(),
+        ..Default::default()
+    };
+    crate::life::Life::own(&cfg, hand::now(), Whose::default(), Default::default())
+}
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
@@ -261,7 +267,7 @@ fn a_budget_that_is_off_stays_off() {
     assert_eq!(conn.feed(head), head.len());
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let mut pump = UploadPump::new(
-        Deadline::Never,
+        crate::exchange::UploadTime::new(Deadline::Never, &hand::clock()),
         straumr_time::Timeout::Off,
         straumr_time::Timeout::After(ms(10)),
     );
@@ -287,7 +293,7 @@ fn a_budget_that_is_off_stays_off() {
             keep_alive: true,
             ..Default::default()
         };
-        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
+        let (mut exchange, mut conn) = Exchange::new(config, &manual_life());
         assert_eq!(conn.feed(GET), GET.len());
         assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
         let response = Response::new(crate::FinalStatus::NO_CONTENT);
@@ -296,7 +302,7 @@ fn a_budget_that_is_off_stays_off() {
             .unwrap()
             .commit(None, &mut out);
         assert_eq!(
-            exchange.finish(&conn, false, crate::exchange::NextInput::Idle, || true),
+            exchange.finish(&conn, false, crate::exchange::NextInput::Idle),
             None
         );
         while let Ok(Head::Again) = exchange.poll(&mut conn) {}
@@ -335,12 +341,12 @@ fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
         ..Default::default()
     };
     for begun in [true, false] {
-        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
+        let (mut exchange, mut conn) = Exchange::new(config, &manual_life());
         assert_eq!(conn.feed(GET), GET.len());
         assert!(matches!(exchange.poll(&mut conn), Ok(Head::Call(_))));
         let response = Response::new(crate::FinalStatus::NO_CONTENT);
         conn.respond(&response, &mut Vec::new()).unwrap();
-        assert_eq!(exchange.finish(&conn, false, begun.into(), || true), None);
+        assert_eq!(exchange.finish(&conn, false, begun.into()), None);
         let expired = matches!(exchange.poll(&mut conn), Ok(Head::Failed(_)));
         assert_eq!(expired, !begun);
     }
@@ -369,7 +375,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
             keep_alive: true,
             ..Default::default()
         };
-        let (mut exchange, mut conn) = Exchange::new(config, &hand::clock());
+        let (mut exchange, mut conn) = Exchange::new(config, &manual_life());
         assert_eq!(exchange.idle_since(&conn), None);
         let wire = [GET, along.as_bytes()].concat();
         assert_eq!(conn.feed(&wire), wire.len());
@@ -381,7 +387,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         .unwrap();
         let end = clock();
         assert_eq!(
-            exchange.finish(&conn, false, crate::exchange::NextInput::Idle, || true),
+            exchange.finish(&conn, false, crate::exchange::NextInput::Idle),
             None
         );
         // The time until it is polled again is the peer's as well.
@@ -620,7 +626,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     };
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
-    let mut wire = &mut transport::Socket::new(stream, &cfg, Whose::default());
+    let mut wire = &mut transport::Socket::new(stream, &cfg, Whose::default(), Default::default());
     let request_budget = Window(Deadline::after(clock(), ms(100)), Budget::Head);
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
@@ -806,7 +812,11 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             let driver = Driver::attached(config.clone(), clock(), &slot);
             slot.meet(fate);
             let mut stream = Called(slot, None, part);
-            let ended = driver.head_error(&mut stream, &mut ServerConn::new(), failure);
+            assert!(matches!(
+                Exchange::claim::<()>(driver.io.life(), Err(failure)),
+                Ok(crate::exchange::Turn::Close)
+            ));
+            let ended = driver.close(&mut stream, Goodbye::default());
             assert!(ended.is_ok(), "{fate:?}: {ended:?}");
             assert_eq!(failures.try_recv().is_ok(), told, "{fate:?}");
         }
@@ -824,7 +834,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
 fn a_malformed_head_is_malformed_however_late_it_is_found() {
     use crate::exchange::{Exchange, Head};
     hand::reset();
-    let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), &hand::clock());
+    let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), &manual_life());
     let _fed = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     hand::pass(Duration::from_secs(3600));
     let polled = exchange.poll(&mut conn).unwrap();

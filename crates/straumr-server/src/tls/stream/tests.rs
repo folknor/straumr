@@ -587,9 +587,11 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
             crate::test_key(1, 0),
         ),
         &poller,
-        blocking::ShutdownHandle::detached(),
-        Deadline::Never,
-        system(),
+        crate::life::Limits::listener(
+            blocking::ShutdownHandle::detached(),
+            Deadline::Never,
+            system(),
+        ),
         (1, Timeout::After(DRAIN)),
     );
     wire.outbox = Some(Arc::clone(&outbox));
@@ -626,9 +628,11 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
             crate::test_key(1, 0),
         ),
         &poller,
-        blocking::ShutdownHandle::detached(),
-        Deadline::Never,
-        system(),
+        crate::life::Limits::listener(
+            blocking::ShutdownHandle::detached(),
+            Deadline::Never,
+            system(),
+        ),
         (1, Timeout::After(DRAIN)),
     );
     wire.outbox = Some(Arc::clone(&outbox));

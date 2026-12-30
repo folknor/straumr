@@ -559,11 +559,18 @@ Single-connection drivers (`serve_connection`) return a `ConnectionError`. For t
 
 ## Stopping
 
-Every request has the stop of its server in `ContextInfo::stop`, a `StopToken`, whichever server that
-is. Async code awaits `stopped()` on any executor, and synchronous code sleeps in
-`ContextInfo::wait_stop`. A `StopSource` of your own makes such a token: for a connection that
-you drive yourself, which ends with it as those of a server do, or as the shutdown future of a Tokio
-server. `ShutdownHandle::token()` is that of a blocking server.
+Every web request has a `StopToken` in `ContextInfo::stop`. Async code
+awaits `stopped()` on any executor, and synchronous code sleeps in
+`ContextInfo::wait_stop`. A blocking server exposes its token through
+`ShutdownHandle::token()`. You can use a `StopSource` of your own for the
+shutdown future of a Tokio server.
+
+For a stream you drive yourself, pass the token from `StopSource::token()` in
+`blocking::Config::stop` for the callback driver or `web::ContextInfo::stop` for
+either web driver. A stop lets claimed requests finish, including their uploads.
+On HTTP/1.1 it ends a wait for a head, even a partial one, and prevents the
+driver from taking another request even if it is buffered. On a blocking stream
+`TransportConfig::read_slice` bounds the wait between checks for a stop.
 
 ## Guides
 

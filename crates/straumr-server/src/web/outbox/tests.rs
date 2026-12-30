@@ -67,9 +67,7 @@ impl Rig {
         let outbox = Outbox::new(
             (socket.clone(), crate::test_key(7, 0)),
             &poller,
-            ShutdownHandle::detached(),
-            Deadline::Never,
-            clock,
+            crate::life::Limits::listener(ShutdownHandle::detached(), Deadline::Never, clock),
             (limit, timeout.into()),
         );
         outbox.begin().unwrap();
@@ -190,9 +188,7 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
         rig.outbox = Outbox::new(
             (socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            ShutdownHandle::detached(),
-            Deadline::Never,
-            system(),
+            crate::life::Limits::listener(ShutdownHandle::detached(), Deadline::Never, system()),
             (usize::MAX, Timeout::Off),
         );
         rig.outbox.begin().unwrap();
@@ -548,9 +544,11 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            ShutdownHandle::detached(),
-            Deadline::At(straumr_time::Reading::system()),
-            system(),
+            crate::life::Limits::listener(
+                ShutdownHandle::detached(),
+                Deadline::At(straumr_time::Reading::system()),
+                system(),
+            ),
             (usize::MAX, Timeout::After(patience())),
         );
         for error in [outbox.fail(found), outbox.check().unwrap_err()] {
@@ -589,9 +587,11 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
     let over = Outbox::new(
         (rig.socket.clone(), crate::test_key(7, 0)),
         &rig.poller,
-        ShutdownHandle::detached(),
-        Deadline::At(straumr_time::Reading::system()),
-        system(),
+        crate::life::Limits::listener(
+            ShutdownHandle::detached(),
+            Deadline::At(straumr_time::Reading::system()),
+            system(),
+        ),
         (usize::MAX, Timeout::After(patience())),
     );
     drop(rig.outbox.fail(ErrorKind::BrokenPipe.into()));
@@ -670,21 +670,23 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
 fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
     for force in [false, true] {
         let rig = Rig::new(usize::MAX, Timeout::Off);
-        rig.outbox.stop.set_drain(Timeout::After(SHORT));
+        rig.outbox.limits.stop().set_drain(Timeout::After(SHORT));
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            rig.outbox.stop.clone(),
-            Deadline::Never,
-            system(),
+            crate::life::Limits::listener(
+                rig.outbox.limits.stop().clone(),
+                Deadline::Never,
+                system(),
+            ),
             (usize::MAX, Timeout::Off),
         );
         outbox.begin().unwrap();
         outbox.push(&vec![1; LOTS], Deadline::Never).unwrap();
         if force {
-            outbox.stop.abort();
+            outbox.limits.stop().abort();
         } else {
-            outbox.stop.shutdown();
+            outbox.limits.stop().shutdown();
         }
         rig.poller.stopping();
         let rig = Rig { outbox, ..rig };
@@ -713,9 +715,7 @@ fn an_abandoned_queue_leaves_nothing_behind() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            ShutdownHandle::detached(),
-            Deadline::Never,
-            system(),
+            crate::life::Limits::listener(ShutdownHandle::detached(), Deadline::Never, system()),
             (usize::MAX, Timeout::Off),
         );
         outbox.begin().unwrap();
@@ -753,10 +753,13 @@ fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
         state.queue.extend([1; 8]);
         drop(state);
         if reason == Cancelled::DrainExpired {
-            rig.outbox.stop.set_drain(Timeout::After(Duration::ZERO));
-            rig.outbox.stop.shutdown();
+            rig.outbox
+                .limits
+                .stop()
+                .set_drain(Timeout::After(Duration::ZERO));
+            rig.outbox.limits.stop().shutdown();
         }
-        rig.outbox.stop.abort();
+        rig.outbox.limits.stop().abort();
         drop(rig.watcher);
         // The connection waits, and hears it too.
         rig.outbox.rest();
@@ -816,9 +819,7 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
         let outbox = Outbox::new(
             (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
-            ShutdownHandle::detached(),
-            Deadline::Never,
-            clock,
+            crate::life::Limits::listener(ShutdownHandle::detached(), Deadline::Never, clock),
             (BLOCK, Timeout::After(SHORT * 2)),
         );
         *OUTBOX.lock() = Some(Arc::downgrade(&outbox));

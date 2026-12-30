@@ -98,12 +98,40 @@ pub(crate) fn declared_length(framing: impl Into<straumr_http_core::BodySize>) -
     }
 }
 
+/// The same total covers decoding and delivery, even after the driver
+/// has handed buffered bytes to a reader on another thread.
+#[derive(Clone)]
+pub(crate) struct UploadTime {
+    pub end: Deadline,
+    clock: std::sync::Arc<dyn straumr_time::Clock>,
+}
+impl UploadTime {
+    pub fn new(end: Deadline, clock: &std::sync::Arc<dyn straumr_time::Clock>) -> Self {
+        Self {
+            end,
+            clock: std::sync::Arc::clone(clock),
+        }
+    }
+    fn check(&self, now: straumr_time::Reading) -> Result<(), BodyError> {
+        if self.end.passed(now).expect("one server clock") {
+            return Err(BodyError::Timeout(UploadLimit::Total));
+        }
+        Ok(())
+    }
+    pub fn in_time(&self) -> Result<(), BodyError> {
+        if self.end == Deadline::Never {
+            return Ok(());
+        }
+        self.check(straumr_time::now(self.clock.as_ref()))
+    }
+}
+
 /// The parser and the upload timer advance together. Continue is asked for
 /// only once input is needed: content that came with the head answers the
 /// expectation by itself (RFC 9110 section 10.1.1).
 pub(crate) struct UploadPump {
     pace: Pace,
-    total: Deadline,
+    total: UploadTime,
     write: straumr_time::Timeout,
 }
 pub(crate) enum UploadStep<'a> {
@@ -119,7 +147,7 @@ pub(crate) enum UploadNeed {
 
 impl UploadPump {
     pub fn new(
-        total: Deadline,
+        total: UploadTime,
         window: straumr_time::Timeout,
         write: straumr_time::Timeout,
     ) -> Self {
@@ -134,17 +162,16 @@ impl UploadPump {
         conn: &'a mut ServerConn,
         now: straumr_time::Reading,
     ) -> Result<UploadStep<'a>, BodyError> {
-        if self.total.passed(now).expect("one server clock") {
-            return Err(BodyError::Timeout(UploadLimit::Total));
-        }
+        self.total.check(now)?;
         let due = conn.continue_due();
         match conn.poll().map_err(BodyError::from)? {
             ServerEvent::Body(bytes) => {
+                self.total.in_time()?;
                 self.pace.moved(bytes.len());
                 Ok(UploadStep::Data(bytes))
             }
-            ServerEvent::NeedInput => self.need(now, due).map(UploadStep::Need),
-            ServerEvent::RequestEnd => Ok(UploadStep::End),
+            ServerEvent::NeedInput => Ok(UploadStep::Need(self.next(now, due))),
+            ServerEvent::RequestEnd => self.total.in_time().map(|()| UploadStep::End),
             ServerEvent::Trailers(_)
             | ServerEvent::Request(_)
             | ServerEvent::AwaitingResponse
@@ -155,20 +182,22 @@ impl UploadPump {
     /// What to do for the parser once it has asked for input, with its time
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
+    #[cfg(feature = "web")]
     pub fn need(&self, now: straumr_time::Reading, due: bool) -> Result<UploadNeed, BodyError> {
-        if self.total.passed(now).expect("one server clock") {
-            return Err(BodyError::Timeout(UploadLimit::Total));
-        }
-        Ok(if due {
+        self.total.check(now)?;
+        Ok(self.next(now, due))
+    }
+    fn next(&self, now: straumr_time::Reading, due: bool) -> UploadNeed {
+        if due {
             UploadNeed::Continue(
                 Deadline::after(now, self.write)
-                    .earlier(self.total)
+                    .earlier(self.total.end)
                     .expect("one connection clock"),
             )
         } else {
-            let (end, limit) = pace::first(self.pace.from(now), self.total);
+            let (end, limit) = pace::first(self.pace.from(now), self.total.end);
             UploadNeed::Read(end, limit)
-        })
+        }
     }
     /// The interim response, to be sent now. It is asked for no more. That the engine
     /// refuses it is no failure of the connection.

@@ -21,7 +21,13 @@ pub(crate) struct Patience {
     heartbeat: straumr_time::Timeout,
 }
 
+pub(crate) type Terms = Option<(Patience, Arc<dyn Clock>)>;
 impl Patience {
+    #[cfg(any(test, feature = "tokio"))]
+    pub fn terms(cfg: &Config) -> (Self, Arc<dyn Clock>) {
+        (Self::of(cfg), Arc::clone(cfg.transport.clocks.clock()))
+    }
+
     /// The silence goes on until there is a heartbeat, so that has to come well before.
     pub fn of(cfg: &Config) -> Self {
         let (silence, every) = (cfg.silence, cfg.heartbeat.get());
@@ -60,13 +66,13 @@ impl Patience {
 /// that takes that long is late whatever it says, but for its own error.
 pub(crate) struct Joining {
     /// None for a driver that knows no time.
-    clock: Option<(Patience, Arc<dyn Clock>)>,
+    clock: Terms,
     /// When the first read began, and when the next one does.
     times: Option<(straumr_time::Reading, straumr_time::Reading)>,
     left: usize,
 }
 impl Joining {
-    pub fn new(clock: Option<(Patience, Arc<dyn Clock>)>) -> Self {
+    pub fn new(clock: Terms) -> Self {
         let now = clock
             .as_ref()
             .map(|(_, clock)| straumr_time::now(clock.as_ref()));
@@ -104,18 +110,28 @@ impl Joining {
                 .unwrap_or(true);
             *next = now;
         }
-        if !matches!(read, Poll::Ready(Err(_)))
-            && let Err(reason) = alive()
-        {
-            return Some(Err(reason.into()));
-        }
-        match read {
-            Poll::Ready(Err(own)) => Some(Err(Failed::application(own))),
-            _ if late => Some(Err(Silent.into())),
-            Poll::Ready(Ok(n)) => Some(Ok(n)),
+        match judge(read, alive, late) {
+            Poll::Ready(result) => Some(result),
             Poll::Pending => None,
         }
     }
+}
+
+/// A poll can spend the last of both budgets. Keep the application's
+/// own error, then the end of this connection, then a silence.
+fn judge(
+    read: Poll<io::Result<usize>>,
+    alive: impl FnOnce() -> Result<(), crate::Cancelled>,
+    late: bool,
+) -> Poll<Result<usize, Failed>> {
+    if let Poll::Ready(Err(error)) = read {
+        return Poll::Ready(Err(Failed::application(error)));
+    }
+    alive()?;
+    if late {
+        return Poll::Ready(Err(Silent.into()));
+    }
+    read.map(|read| read.map_err(Failed::application))
 }
 
 fn tick(every: straumr_time::Timeout, now: straumr_time::Reading) -> Deadline {
@@ -161,7 +177,7 @@ impl Quiet<'_> {
     }
     /// What the source says is inside. Its own error counts however late it is, and nothing else
     /// that is late does.
-    pub fn poll(
+    fn poll(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
@@ -172,6 +188,20 @@ impl Quiet<'_> {
             self.in_time()?;
         }
         Poll::Ready(Ok(read))
+    }
+    pub fn checked(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+        alive: impl Fn() -> Result<(), crate::Cancelled>,
+    ) -> Poll<Result<usize, Failed>> {
+        alive()?;
+        let (read, late) = match self.poll(cx, out) {
+            Poll::Ready(Ok(read)) => (Poll::Ready(read), false),
+            Poll::Ready(Err(Silent)) => (Poll::Pending, true),
+            Poll::Pending => (Poll::Pending, false),
+        };
+        judge(read, alive, late)
     }
     /// If a heartbeat is due, the next poll may give it, see [`Reader::beat`]. That alone does
     /// not begin the silence anew.
@@ -184,11 +214,6 @@ impl Quiet<'_> {
         }
         Wait::Until(self.end.earlier(self.tick).unwrap_or(Deadline::At(now)))
     }
-}
-
-/// For a driver whose connection cannot have ended meanwhile, or that finds out elsewhere.
-pub(crate) fn told(read: Result<io::Result<usize>, Silent>) -> Result<usize, Failed> {
-    read?.map_err(Failed::application)
 }
 
 #[cfg(test)]

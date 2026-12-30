@@ -409,12 +409,6 @@ impl<D: Driver> Hall<D> {
         end.map(|end| (now, end))
     }
 
-    /// Why the connections that are left had to end, if they had to. This looks at no clock.
-    #[cfg(all(feature = "web", feature = "tokio"))]
-    pub fn reason(&self) -> Option<Cancelled> {
-        self.deadline().err()
-    }
-
     /// Whoever is left once the drain is over is counted and cut off in one step.
     fn drain(&self, now: straumr_time::Reading) -> Drain {
         let mut state = self.lock();
@@ -450,7 +444,7 @@ pub(crate) struct Seat<D: Driver> {
     pub hall: Arc<Hall<D>>,
     pub key: ConnectionKey,
 }
-#[cfg(all(feature = "web", feature = "tokio"))]
+#[cfg(all(test, feature = "web", feature = "tokio"))]
 impl<D: Driver> Seat<D> {
     /// That of a connection without a server. Nobody waits for it, and nobody stops it here.
     pub fn alone(

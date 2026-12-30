@@ -66,6 +66,7 @@ mod events;
 mod exchange;
 mod failure;
 mod goodbye;
+mod life;
 mod locks;
 mod pace;
 pub use straumr_diagnostics::{ConnectionId, DrainReason, ListenerId, StreamId};

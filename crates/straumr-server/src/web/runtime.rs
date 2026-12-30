@@ -36,22 +36,23 @@
 use super::{
     App, Config, ContextInfo, Handoff, Peer, Reader, Resources, Threads, Upgrade, Upgraded, Whose,
     ahead::Ahead,
-    drive::{self, Cut, Wire},
+    drive::{self, Wire},
     h2,
-    quiet::{self, Patience, Wait as QuietWait},
+    quiet::{Patience, Wait as QuietWait},
     reply::TokioTakeover,
 };
+#[cfg(test)]
+use crate::admission::Seat;
 pub use crate::events::ServeFailure;
+use crate::life::{Guard, Life};
 use crate::time::{Budget, Halt, Transfer, Wait};
 use crate::{
-    Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security,
-    ServerStats, Stopped,
-    admission::{
-        Admitted, Arrival, Change, Door, Drain, Driver, Hall, Origin, Seat, Step, Term, Why,
-    },
+    ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security, ServerStats,
+    Stopped,
+    admission::{Admitted, Arrival, Change, Door, Drain, Driver, Hall, Origin, Step, Term, Why},
     events::Counts,
     failure::{Failed, departed},
-    goodbye::{self, Closes, Goodbye, Place},
+    goodbye::{self, Closes, Goodbye},
     time::{Deadline, left},
 };
 use futures_lite::{FutureExt as _, future::poll_once};
@@ -61,11 +62,7 @@ use std::{
     future::{Future, poll_fn},
     io,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
-    },
+    sync::{Arc, mpsc::SyncSender},
     task::{Context, Poll},
 };
 use straumr_base::{nothing_locked, panics::discard};
@@ -79,7 +76,7 @@ use tokio::{
 
 /// How the tasks of a server are reached.
 #[derive(Default)]
-struct Tokio {
+pub(crate) struct Tokio {
     /// It keeps a wake that comes while the one who runs the server is busy.
     changed: Notify,
 }
@@ -118,72 +115,29 @@ impl Driver for Tokio {
 
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
-    let held = Held::alone(crate::test_key(1, 3), crate::clock::system());
+    let seat = Seat::alone(
+        Tokio::default(),
+        crate::test_key(1, 3),
+        crate::clock::system(),
+        Arc::default(),
+    );
     let now = straumr_time::Reading::system();
-    assert!(held.seat.idle(now));
+    assert!(seat.idle(now));
     let mut pending =
         crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
-    let (evicted, _) = held.seat.hall.evict(pending.demand(), 1, now);
+    let (evicted, _) = seat.hall.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
-    assert!(held.evicted());
-    assert!(held.woken(&held.seat.hall.token().stopped()));
-    assert!(!held.seat.hall.token().stopping());
+    assert!(seat.evicted() && seat.woken());
+    assert!(!seat.hall.token().stopping());
 }
 
-/// The place of a connection, from its admission until this is dropped.
-struct Held {
-    seat: Seat<Tokio>,
-    /// Told once if the connection has to make room.
-    wake: Arc<Notify>,
-}
-
-impl crate::ConnectionInfo {
-    // A standalone driver needs a private seat even when the caller has
-    // chosen to leave its reports anonymous.
-    fn seat_key(self) -> crate::ConnectionKey {
-        crate::ConnectionKey {
-            id: self.id.unwrap_or_else(crate::ConnectionId::next),
-            listener: self.listener,
-        }
-    }
-}
-impl Held {
-    fn new(seat: Seat<Tokio>) -> Self {
-        Self {
-            wake: Arc::clone(&seat.handle),
-            seat,
-        }
-    }
-
-    /// Nobody waits for the place of a connection without a listener.
-    fn alone(whose: crate::ConnectionKey, clock: Arc<dyn Clock>) -> Self {
-        Self::new(Seat::alone(Tokio::default(), whose, clock, Arc::default()))
-    }
-
-    /// It closes from here on. Whether it had to.
-    fn close(&self) -> bool {
-        self.seat.close(|_| ()).0
-    }
-
-    /// A caller without a listener can also stop its connection independently.
-    fn woken(&self, stop: &Stopped) -> bool {
-        stop.stopping() || self.seat.woken()
-    }
-
-    fn evicted(&self) -> bool {
-        self.seat.evicted()
-    }
-}
-
-/// Whose a connection is, which settles three things together: what it can be handed over
-/// to, whether its requests can have tasks of their own, and who hears how it ended.
+/// Whose a connection is, which settles what it can be handed over
+/// to, whether its requests can have tasks of their own.
 trait Owner {
     type Handoff;
     fn takes(upgrade: Upgrade) -> Result<Self::Handoff, Upgrade>;
     fn shared(&self) -> Option<h2::Shared>;
-    /// Tell of the failure that has ended it, or give it back for its caller.
-    fn hear(&self, whose: &Whose, phase: Phase, failed: Failed) -> Result<(), Failed>;
 }
 /// That of a listener. It has nobody to give a state to.
 impl Owner for h2::Shared {
@@ -196,10 +150,6 @@ impl Owner for h2::Shared {
     }
     fn shared(&self) -> Option<h2::Shared> {
         Some(self.clone())
-    }
-    fn hear(&self, whose: &Whose, phase: Phase, failed: Failed) -> Result<(), Failed> {
-        whose.failure(phase, failed);
-        Ok(())
     }
 }
 /// Whoever drives a stream of its own, and has not asked for any session to run.
@@ -215,70 +165,30 @@ impl Owner for Caller {
     fn shared(&self) -> Option<h2::Shared> {
         None
     }
-    fn hear(&self, _: &Whose, _: Phase, failed: Failed) -> Result<(), Failed> {
-        Err(failed)
-    }
 }
 
 struct Socket<'a, S, O> {
     stream: S,
     cfg: &'a Config,
-    total: Deadline,
-    /// One for as long as this lives, so that no read has to register anew.
+    life: Life,
     stop: Stopped,
-    place: &'a Held,
-    ends: Arc<Ends>,
+    wake: Arc<Notify>,
     tcp: Below<S>,
     owner: O,
-    head: bool,
     inlet: Inlet,
-    whose: Whose,
-    phase: &'a mut Phase,
-    ended: &'a mut Ending,
-}
-/// How an HTTP/2 connection has ended, once it has: its goodbye and the work on
-/// its requests may go on, and the time of the connection may run out over that,
-/// which changes nothing. Also that its end is no failure, for as long as that
-/// holds. An error is for whoever drives a stream of its own.
-enum Ending {
-    Active,
-    Excused,
-    Settled(Result<(), Failed>),
-}
-impl Ending {
-    fn disposition(&mut self, state: h2::Disposition) {
-        if !matches!(self, Self::Settled(_)) {
-            *self = match state {
-                h2::Disposition::Active => Self::Active,
-                h2::Disposition::Excused => Self::Excused,
-            };
-        }
-    }
-    fn settle(&mut self, result: impl FnOnce() -> Result<(), Failed>) {
-        if !matches!(self, Self::Settled(_)) {
-            *self = Self::Settled(result());
-        }
-    }
-    fn result(self) -> Option<Result<(), Failed>> {
-        match self {
-            Self::Active => None,
-            Self::Excused => Some(Ok(())),
-            Self::Settled(result) => Some(result),
-        }
-    }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
     /// Wait for input, unless this is for a head and the server ends that.
     async fn input(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
-        let (clock, head) = (self.cfg.transport.clocks.clock(), self.head);
+        let head = self.life.reading();
         let result = tokio::select! {
             biased;
             _ = &mut self.stop, if head => Err(Halt::CalledBack),
-            _ = self.place.wake.notified(), if head => Err(Halt::CalledBack),
-            read = timed(clock, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => read,
+            _ = self.wake.notified(), if head => Err(Halt::CalledBack),
+            read = timed(&self.life, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => read,
         };
         match result {
-            Err(Halt::Budget(_) | Halt::Over(_)) if head && self.place.woken(&self.stop) => {
+            Err(Halt::Budget(_) | Halt::Over(_)) if head && self.life.woken() => {
                 Err(Halt::CalledBack)
             }
             other => other,
@@ -286,43 +196,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
-    fn enter(&mut self, phase: Phase) {
-        *self.phase = phase;
-    }
-    fn leave_place(&mut self) -> Place {
-        if self.place.close() {
-            Place::Wanted
-        } else {
-            Place::Kept
-        }
-    }
-    fn now(&self) -> straumr_time::Reading {
-        self.cfg.transport.clocks.now()
-    }
-    fn whose(&self) -> &Whose {
-        &self.whose
-    }
     fn has_input(&self, unread: bool) -> bool {
         unread && !self.inlet.eof
     }
-    fn is_stopping(&self) -> bool {
-        self.stop.stopping()
-    }
-    fn over(&self, error: &Halt) -> Option<Cancelled> {
-        match error {
-            Halt::Over(r) => Some(*r),
-            _ => None,
-        }
-    }
     async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading> {
-        let clock = self.cfg.transport.clocks.clock();
-        let start = straumr_time::now(clock.as_ref());
+        let start = self.life.time();
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
         let stream = &mut self.stream;
         timed(
-            clock,
-            self.total,
+            &self.life,
             Wait(Deadline::after(start, time), Budget::Write),
             |cx| Pin::new(&mut *stream).poll_shutdown(cx),
         )
@@ -334,12 +217,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
         let stream = &mut self.stream;
-        timed(
-            self.cfg.transport.clocks.clock(),
-            self.total,
-            Wait(end, Budget::Linger),
-            |cx| self.inlet.poll_read(cx, stream, buf),
-        )
+        timed(&self.life, Wait(end, Budget::Linger), |cx| {
+            self.inlet.poll_read(cx, stream, buf)
+        })
         .await
     }
 }
@@ -376,32 +256,24 @@ async fn within<T>(
     .await
 }
 
-fn connected(total: Deadline, now: straumr_time::Reading) -> Result<(), Cancelled> {
-    crate::time::budget(total, Ok((now, Deadline::Never))).map(drop)
-}
-
 async fn timed<T>(
-    clock: &Arc<dyn Clock>,
-    total: Deadline,
+    life: &Life,
     Wait(d, budget): Wait,
     mut task: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Transfer<T> {
     // One poll of the connection can run the handler and any number
     // of immediately ready operations before the outer timer runs again.
-    let now = straumr_time::now(clock.as_ref());
-    connected(total, now)?;
-    left(d, now, budget)?;
+    let (_, d) = life.until(Wait(d, budget))?;
     // Retry inside the original wait.
     let work = poll_fn(|cx| straumr_time::poll_again(task(cx), cx));
-    let result = within(clock, d, work).await;
+    let result = within(life.limits().clock(), d, work).await;
     // A supplied stream cannot be shut by this server. Keep its head failure.
     if matches!(budget, Budget::Head | Budget::Idle)
         && let Some(Err(e)) = result
     {
         return Err(Halt::Lost(e));
     }
-    let now = straumr_time::now(clock.as_ref());
-    connected(total, now)?;
+    let (now, _) = life.budget()?;
     let result = result.ok_or(Halt::Budget(budget))??;
     left(d, now, budget)?;
     Ok(result)
@@ -461,66 +333,23 @@ impl Handshake {
 //
 // The task is the caller's to drop. By value it would be in the future of this twice.
 async fn bounded<T>(
-    clock: &Arc<dyn Clock>,
-    end: Deadline,
-    ends: &Ends,
+    life: &Life,
     settled: impl FnOnce(&T) -> bool,
     task: Pin<&mut impl Future<Output = Result<T, Failed>>>,
 ) -> Result<T, Unfinished> {
+    let clock = life.limits().clock();
+    let end = life.limits().total();
     let Some(done) = within(clock, end, task).await else {
         // The task is dropped after this, and says why to whoever it leaves.
-        ends.over.store(true, Ordering::Release);
-        return Err(Unfinished::Over);
+        return Err(Unfinished::Over(life.limits().expire()));
     };
-    match done {
-        Ok(done)
-            if !settled(&done)
-                && end
-                    .passed(straumr_time::now(clock.as_ref()))
-                    .unwrap_or(true) =>
-        {
-            Err(Unfinished::Over)
-        }
-        result => result.map_err(Unfinished::Failed),
+    let done = done.map_err(Unfinished::Failed)?;
+    if !settled(&done) {
+        life.alive().map_err(Unfinished::Over)?;
     }
+    Ok(done)
 }
-/// Why the task of a connection is dropped, by whoever does that and before it
-/// is done.
-#[derive(Default)]
-pub(crate) struct Ends {
-    /// The time of the connection was up.
-    over: AtomicBool,
-    /// It knows why it cuts off whoever is left, if there is one.
-    server: Option<Arc<Hall<Tokio>>>,
-}
-impl Ends {
-    pub(super) fn known(&self) -> Option<Cancelled> {
-        if self.over.load(Ordering::Acquire) {
-            return Some(Cancelled::ConnectionDeadline);
-        }
-        self.server.as_ref().and_then(|hall| hall.reason())
-    }
-}
-/// Why a connection did not get to its end.
-enum Unfinished {
-    /// Its time was up, by the timer around all of it.
-    Over,
-    /// It says so itself, and what it says may come from the application.
-    Failed(Failed),
-}
-impl Unfinished {
-    /// The failure there is to tell. The timer can win although the server had
-    /// `called_back` a connection that waits, if that came to run too late to
-    /// hear of it. There is none then.
-    fn failure(self, phase: Phase, called_back: bool) -> Option<Failed> {
-        match self {
-            Self::Over if called_back && phase.waits() => None,
-            Self::Over => Some(Cancelled::ConnectionDeadline.into()),
-            Self::Failed(failed) => Some(failed),
-        }
-    }
-}
-
+use crate::life::Unfinished;
 /// The peer's input, all of which goes through here.
 #[derive(Default)]
 struct Inlet {
@@ -570,27 +399,32 @@ impl Inlet {
         stream: &mut (impl AsyncRead + Unpin),
         owes: Option<u64>,
     ) -> Poll<Failed> {
-        let mut block = [0; crate::tuning::DISCARD_BLOCK];
+        use crate::{
+            exchange::{Found, probe},
+            time::Attempt,
+        };
+        if self.eof {
+            return Poll::Ready(drive::gone());
+        }
         let look = poll_fn(|cx| {
-            for _ in 0..crate::tuning::PROBE_READS {
-                if self.eof {
-                    return Poll::Ready(drive::gone());
-                }
-                let n = self.ahead.wants(owes).min(block.len());
-                if n == 0 {
-                    // There is room once the application goes on, or it says
-                    // that it wants no more.
-                    return Poll::Pending;
-                }
-                match std::task::ready!(self.poll_stream(cx, stream, &mut block[..n])) {
-                    // Now, and not at another turn that the application gets first.
-                    Ok(0) => return Poll::Ready(drive::gone()),
-                    Ok(n) => self.ahead.keep(&block[..n]),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
-                    Err(error) => return Poll::Ready(departed(error)),
-                }
+            let found = probe(
+                self,
+                |inlet| inlet.ahead.wants(owes),
+                |inlet, buf, _| match inlet.poll_stream(cx, stream, buf) {
+                    Poll::Pending => Ok(Attempt::Blocked),
+                    Poll::Ready(Ok(n)) => Ok(Attempt::Done(n)),
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                        Ok(Attempt::Interrupted)
+                    }
+                    Poll::Ready(Err(error)) => Err(departed(error)),
+                },
+                |inlet, bytes| inlet.ahead.keep(bytes),
+            );
+            match found {
+                Err(failed) => return Poll::Ready(failed),
+                Ok(Found::More) => straumr_time::repoll(cx.waker()),
+                Ok(Found::Full | Found::Quiet) => {}
             }
-            straumr_time::repoll(cx.waker());
             Poll::Pending
         });
         // The application was polled before this, and may have used up the
@@ -601,8 +435,8 @@ impl Inlet {
 
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     type Handoff = O::Handoff;
-    fn cut(&self) -> Cut {
-        Cut::Task(Arc::clone(&self.ends))
+    fn life(&self) -> &Life {
+        &self.life
     }
     async fn read(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
         self.input(b, d).await
@@ -628,8 +462,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         let read = poll_fn(|cx| self.inlet.poll_read(cx, &mut self.stream, b));
         let read = futures_lite::future::poll_once(read).await?;
         // As behind every other read.
-        let now = self.cfg.transport.clocks.now();
-        if let Err(reason) = connected(self.total, now) {
+        if let Err(reason) = self.life.alive() {
             return Some(Err(Halt::Over(reason)));
         }
         match crate::time::step(read) {
@@ -648,8 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         while !b.is_empty() {
             let part = crate::blocking::endpoint::first(b);
             let n = timed(
-                clock,
-                self.total,
+                &self.life,
                 Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
                 |cx| Pin::new(&mut *stream).poll_write(cx, part),
             )
@@ -661,8 +493,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             b = &b[n..];
         }
         timed(
-            clock,
-            self.total,
+            &self.life,
             Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
             |cx| Pin::new(&mut *stream).poll_flush(cx),
         )
@@ -672,7 +503,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
         let cfg = &self.cfg.transport;
-        goodbye::close(self, goodbye, cfg).await
+        goodbye::close(&self.life.clone(), self, goodbye, cfg).await
     }
     async fn handle<T>(
         &mut self,
@@ -710,34 +541,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn takes(&self, upgrade: Upgrade) -> Result<O::Handoff, Upgrade> {
         O::takes(upgrade)
     }
-    fn phase(&mut self, phase: Phase) {
-        *self.phase = phase;
-    }
-    fn woken(&self) -> bool {
-        self.place.woken(&self.stop)
-    }
-    fn idle(&mut self, since: straumr_time::Reading) -> bool {
-        self.place.seat.idle(since)
-    }
-    fn resume(&mut self) {
-        self.place.seat.resume();
-    }
-    fn head(&mut self, head: bool) -> bool {
-        self.head = head;
-        // The stop of a caller's connection is known to nobody else.
-        !self.stop.stopping()
-            && if head {
-                self.place.seat.begin_head()
-            } else {
-                self.place.seat.claim()
-            }
-    }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
+impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Sources for Socket<'_, S, O> {
     type Inline = Infallible;
     fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
-        let clock = self.cfg.transport.clocks.clock();
-        Some((Patience::of(self.cfg), Arc::clone(clock)))
+        Some(Patience::terms(self.cfg))
     }
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         let clock = self.cfg.transport.clocks.clock();
@@ -746,29 +554,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
             .cfg
             .on_disconnect
             .watches(super::drive::WorkPhase::Source);
-        let total = self.total;
-        let alive = || {
-            if total != Deadline::Never {
-                connected(total, straumr_time::now(clock.as_ref()))?;
-            }
-            Ok::<_, Cancelled>(())
-        };
+        let alive = || self.life.alive();
         let stream = &mut self.stream;
         // Most reads find something, and need none.
         let mut alarm = None;
         poll_fn(|cx| {
-            // A poll can spend the rest of the connection's time without
-            // yielding to its timer. As on the blocking driver, keep the
-            // source's own failure but check the connection before blaming
-            // silence or looking for the peer.
-            alive()?;
-            let read = quiet.poll(cx, b);
-            if let Poll::Ready(Ok(Err(own))) = read {
-                return Poll::Ready(Err(Failed::application(own)));
-            }
-            alive()?;
-            if let Poll::Ready(read) = read {
-                return Poll::Ready(quiet::told(read));
+            if let Poll::Ready(read) = quiet.checked(cx, b, alive) {
+                return Poll::Ready(read);
             }
             // The body of the request is nobody's any more.
             if watch && let Poll::Ready(gone) = self.inlet.poll_gone(cx, stream, Some(0)) {
@@ -792,9 +584,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
         })
         .await
     }
-    fn alive(&self) -> Result<(), Cancelled> {
-        connected(self.total, self.cfg.transport.clocks.now())
-    }
 }
 /// The socket of an HTTP/2 connection, with what it waits for besides. Waiters
 /// for a notification keep their place in the queue only while they live.
@@ -805,7 +594,7 @@ struct Line<'p, S, O> {
 }
 impl<'p, S, O> Line<'p, S, O> {
     fn new(socket: Socket<'p, S, O>) -> Self {
-        let wake = Arc::clone(&socket.place.wake);
+        let wake = Arc::clone(&socket.wake);
         let alarm = Alarm::off(Arc::clone(socket.cfg.transport.clocks.clock()));
         Self {
             socket,
@@ -816,20 +605,11 @@ impl<'p, S, O> Line<'p, S, O> {
 }
 /// What is left of the line once HTTP/2 has let go of the stream. Work on the requests can go
 /// on, and has the place of the connection for as long.
-struct Ashore<'p> {
-    cfg: &'p Config,
-    total: Deadline,
+struct Ashore {
     stop: Stopped,
-    phase: &'p mut Phase,
     alarm: Alarm,
 }
-impl h2::Stay for Ashore<'_> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        connected(self.total, self.cfg.transport.clocks.now())
-    }
-    fn phase(&mut self, phase: Phase) {
-        *self.phase = phase;
-    }
+impl h2::Stay for Ashore {
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.alarm.poll_until(cx, end)
     }
@@ -849,12 +629,6 @@ fn unbudgeted<T>(
     straumr_time::poll_again(polled, cx).map(crate::time::step)
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        drive::Runs::alive(&self.socket)
-    }
-    fn phase(&mut self, phase: Phase) {
-        *self.socket.phase = phase;
-    }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
         self.alarm.poll_until(cx, end)
     }
@@ -864,7 +638,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
 }
 impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O> {
     type Wire = Socket<'p, S, O>;
-    type Left = Ashore<'p>;
+    type Left = Ashore;
     fn wire(&mut self) -> &mut Self::Wire {
         &mut self.socket
     }
@@ -884,46 +658,13 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.evicted.as_mut().poll(cx)
     }
-    fn evicted(&mut self) -> bool {
-        // The notification comes after this is set, and from another thread.
-        self.socket.place.evicted()
-    }
     fn shared(&self) -> Option<h2::Shared> {
         self.socket.owner.shared()
     }
-    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
-        let Socket {
-            owner,
-            whose,
-            phase,
-            ended,
-            ..
-        } = &mut self.socket;
-        ended.settle(|| owner.hear(whose, **phase, failed));
-        Ok(())
-    }
-    fn disposition(&mut self, state: h2::Disposition) {
-        self.socket.ended.disposition(state);
-    }
-    fn release(self) -> Ashore<'p> {
-        let Self { socket, alarm, .. } = self;
-        let Socket {
-            stream,
-            cfg,
-            total,
-            stop,
-            phase,
-            ended,
-            ..
-        } = socket;
-        ended.settle(|| Ok(()));
-        drop(stream);
+    fn release(self) -> Ashore {
         Ashore {
-            cfg,
-            total,
-            stop,
-            phase,
-            alarm,
+            stop: self.socket.stop,
+            alarm: self.alarm,
         }
     }
 }
@@ -937,15 +678,11 @@ enum Ended {
 }
 /// What a connection borrows from whoever accepted it.
 struct Host<'a, S, O> {
-    total: Deadline,
-    place: &'a Held,
-    ends: Arc<Ends>,
+    life: Life,
+    wake: Arc<Notify>,
     tcp: Below<S>,
     owner: O,
     threads: &'a Threads,
-    phase: &'a mut Phase,
-    ended: &'a mut Ending,
-    whose: Whose,
 }
 /// A connection that is to be handed over, if it is, with the other descriptor of a socket that
 /// is hidden in it.
@@ -960,21 +697,16 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     let wire = Socket {
         stream,
         cfg,
-        total: host.total,
-        stop: info.stop.stopped(),
-        place: host.place,
-        ends: host.ends,
+        stop: host.life.token().stopped(),
+        life: host.life,
+        wake: host.wake,
         tcp: host.tcp,
         owner: host.owner,
-        head: true,
         inlet: Inlet::default(),
-        whose: host.whose.clone(),
-        phase: host.phase,
-        ended: host.ended,
     };
-    let (whose, threads) = (host.whose, host.threads);
+    let threads = host.threads;
     async move {
-        let served = drive::drive(wire, app, cfg, &mut info, whose, threads).await?;
+        let served = drive::drive(wire, app, cfg, &mut info, threads).await?;
         Ok(served.map(|(wire, leftover, handoff)| {
             let up = Upgraded {
                 stream: wire.stream,
@@ -1015,45 +747,39 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
-    let clock = own_clock(&mut cfg);
-    let place = Held::alone(info.connection.seat_key(), Arc::clone(&clock));
+    own_clock(&mut cfg);
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
     };
-    let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
-    let stop = info.stop.clone();
-    let total = Deadline::after(
-        straumr_time::now(clock.as_ref()),
-        cfg.transport.connection_timeout,
+    let life = Life::own(
+        &cfg.transport,
+        cfg.transport.clocks.now(),
+        whose,
+        info.stop.clone(),
     );
-    let ends = Arc::<Ends>::default();
+    let wake = Arc::default();
     let served = {
         let host = Host {
             tcp: Below::Nothing,
-            total,
-            place: &place,
-            ends: Arc::clone(&ends),
+            life: life.clone(),
+            wake,
             owner: Caller,
             threads: &threads,
-            phase: &mut phase,
-            ended: &mut ended,
-            whose,
         };
         let task = std::pin::pin!(connection(stream, app, &cfg, info, host));
-        bounded(&clock, total, &ends, |_| false, task).await
+        bounded(&life, |_| false, task).await
     };
-    if let Some(ended) = ended.result() {
+    let phase = life.current();
+    if let Some(ended) = life.result() {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
     served
         .map(|up| up.map(|(stream, state, _)| (stream, state)))
-        .or_else(
-            |unfinished| match unfinished.failure(phase, stop.stopping()) {
-                Some(failed) => Err(failed.ended(phase)),
-                None => Ok(None),
-            },
-        )
+        .or_else(|unfinished| match life.interrupted(unfinished) {
+            Some(failed) => Err(failed.ended(phase)),
+            None => Ok(None),
+        })
 }
 
 impl App {
@@ -1101,24 +827,6 @@ impl App {
             });
             super::Reply::late()
         });
-    }
-}
-
-/// A connection of the listener. Its task can be dropped in the middle of an
-/// exchange, or of an upgrade, and reports that as the blocking servers do.
-struct Running {
-    whose: Whose,
-    phase: Phase,
-    ended: Ending,
-    ends: Arc<Ends>,
-    done: bool,
-}
-impl Drop for Running {
-    fn drop(&mut self) {
-        if !self.done && matches!(self.ended, Ending::Active) && !self.phase.waits() {
-            let cut = Cut::Task(Arc::clone(&self.ends));
-            self.whose.failure(self.phase, cut.reason().into());
-        }
     }
 }
 
@@ -1374,11 +1082,9 @@ impl Server {
             } = arrival;
             let Origin { key, peer, start } = origin;
             // Before the task, which may be dropped without ever running.
-            let place = Held::new(seat);
-            let stop = hall.token();
+            let wake = Arc::clone(&seat.handle);
             let info = ContextInfo {
                 connection: key.info(peer),
-                stop: stop.clone(),
                 ..ContextInfo::default()
             };
             let whose = Whose {
@@ -1396,49 +1102,37 @@ impl Server {
             };
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
-            let ends = Arc::new(Ends {
-                server: Some(Arc::clone(&hall)),
-                ..Ends::default()
-            });
             let alive = alive.clone();
             let tcp = self.config.transport.tcp;
             tasks.spawn(whose.clone(), events, async move {
-                let place = place;
-                let mut running = Running {
-                    whose,
-                    phase: Phase::Setup,
-                    ended: Ending::Active,
-                    ends: Arc::clone(&ends),
-                    done: false,
-                };
-                let (phase, whose) = (&mut running.phase, &running.whose);
-                let ended = &mut running.ended;
-                let total = Deadline::after(start, cfg.transport.connection_timeout);
+                let life = Life::task(&cfg.transport, start, Arc::new(seat), whose);
+                let mut running = Guard::new(&life);
                 let result = std::panic::AssertUnwindSafe(async {
                     let task = std::pin::pin!(async {
+                        let stop = life.token();
                         let setup = stream.setup(tcp, cfg.transport.write_timeout, hides::<S>());
                         let beside = setup.map_err(Failed::wire)?;
-                        *phase = Phase::Handshake;
+                        life.phase(Phase::Handshake);
                         // The hook goes no further once it is not wanted any more.
                         let ready = tokio::select! {
                             biased;
                             _ = stop.stopped() => return Ok(Ended::Cut),
-                            _ = place.wake.notified() => return Ok(Ended::Cut),
+                            _ = wake.notified() => return Ok(Ended::Cut),
                             // Boxed, since the connection has no more use for it after that.
                             r = Box::pin(accept(stream, handshake)) => r?,
                         };
                         // The handshake has a budget of its own, which may outlast
                         // the connection's. No request is served then.
-                        if let Err(over) = connected(total, straumr_time::now(clock.as_ref())) {
+                        if let Err(over) = life.alive() {
                             // It may have been called back meanwhile.
-                            if place.seat.woken() {
+                            if life.woken() {
                                 return Ok(Ended::Cut);
                             }
                             return Err(over.into());
                         }
                         #[cfg(feature = "tls")]
                         if let Some(info) = &ready.tls {
-                            whose.secured(info);
+                            life.whose().secured(info);
                         }
                         #[cfg(feature = "tls")]
                         let info = ContextInfo {
@@ -1447,22 +1141,18 @@ impl Server {
                         };
                         let host = Host {
                             tcp: Below::of(beside),
-                            total,
-                            place: &place,
-                            ends: Arc::clone(&ends),
+                            life: life.clone(),
+                            wake,
                             owner: h2::Shared {
                                 app: Arc::clone(&app),
                                 alive,
                             },
                             threads: &threads,
-                            phase: &mut *phase,
-                            ended,
-                            whose: whose.clone(),
                         };
                         let served = connection(ready.stream, &app, &cfg, info, host).await?;
                         if let Some((up, session, beside)) = served {
-                            connected(total, straumr_time::now(clock.as_ref()))?;
-                            *phase = Phase::Upgrade;
+                            life.alive()?;
+                            life.phase(Phase::Upgrade);
                             let up = Upgraded {
                                 stream: Stream::new(up.stream).taken(&cfg.transport, beside),
                                 leftover: up.leftover,
@@ -1470,29 +1160,26 @@ impl Server {
                             };
                             let done = session(up).await;
                             done.map_err(|e| Failed::application(e).during(Phase::Upgrade))?;
-                        } else if place.evicted() {
+                        } else if life.evicted() {
                             return Ok(Ended::Cut);
                         }
                         Ok(Ended::Served)
                     });
                     let settled = |ended: &Ended| *ended == Ended::Cut;
-                    bounded(&clock, total, &ends, settled, task).await
+                    bounded(&life, settled, task).await
                 })
                 // panic: reported, and dropped below.
                 .catch_unwind()
                 .await;
-                running.done = true;
                 match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(Unfinished::Over)) if !matches!(running.ended, Ending::Active) => {}
+                    Ok(Ok(_)) => running.finish(Ok(())),
                     Ok(Err(unfinished)) => {
-                        let called_back = place.seat.woken();
-                        if let Some(failed) = unfinished.failure(running.phase, called_back) {
-                            running.whose.failure(running.phase, failed);
-                        }
+                        let failed = life.interrupted(unfinished);
+                        running.finish(failed.map_or(Ok(()), Err));
                     }
                     Err(payload) => {
-                        running.whose.panicked(running.phase);
+                        running.finish(Ok(()));
+                        life.whose().panicked(life.current());
                         discard(payload);
                     }
                 }

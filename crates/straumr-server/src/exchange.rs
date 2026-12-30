@@ -2,14 +2,17 @@
 #[cfg(feature = "web")]
 #[cfg(test)]
 use crate::BodyFraming;
-use crate::time::{Budget, Halt};
+use crate::life::{Claim, Life};
+use crate::time::{Budget, Halt, Wait};
 #[cfg(feature = "web")]
 use crate::{BodyError, UploadLimit, failure::Loss};
 use crate::{BodyPlan, HttpDate, HttpRule, PreparedResponse, Progress, Response, ServerConn};
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
 };
-use std::{io, sync::Arc};
+use std::io;
+#[cfg(feature = "web")]
+use std::sync::Arc;
 #[cfg(feature = "web")]
 use std::{
     sync::{
@@ -24,7 +27,50 @@ use straumr_base::{
     wakers::{CallerWaker, wake_all},
 };
 use straumr_http_core::{CloseReason, Persistence};
+#[cfg(feature = "web")]
 use straumr_time::Clock;
+
+/// A bounded look behind queued bytes for the end of input. TLS can use
+/// several socket reads for one block, or exhaust them without a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    Quiet,
+    More,
+    Full,
+}
+
+pub(crate) fn probe<S, E: From<Halt>>(
+    state: &mut S,
+    room: impl Fn(&S) -> usize,
+    mut read: impl FnMut(&mut S, &mut [u8], &mut usize) -> Result<crate::time::Attempt<usize>, E>,
+    mut keep: impl FnMut(&mut S, &[u8]),
+) -> Result<Found, E> {
+    use crate::{
+        time::Attempt,
+        tuning::{DISCARD_BLOCK, PROBE_READS},
+    };
+    let mut block = [0; DISCARD_BLOCK];
+    let mut reads = PROBE_READS;
+    for _ in 0..PROBE_READS {
+        let n = room(state).min(block.len());
+        if n == 0 {
+            return Ok(Found::Full);
+        }
+        match read(state, &mut block[..n], &mut reads)? {
+            Attempt::Blocked if reads == 0 => return Ok(Found::More),
+            Attempt::Blocked => return Ok(Found::Quiet),
+            Attempt::Interrupted => continue,
+            Attempt::Done(0) => return Err(Halt::Over(crate::Cancelled::InputEnded).into()),
+            Attempt::Done(received) => {
+                let count = straumr_base::Transfer::Read
+                    .check(n, received)
+                    .map_err(|error| Halt::Lost(error.into()))?;
+                keep(state, &block[..count]);
+            }
+        }
+    }
+    Ok(Found::More)
+}
 
 /// Why the driver refused a connection handoff and answered with a 500.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,13 +259,8 @@ fn a_raw_body_must_match_its_committed_plan() {
 /// synchronous dispatch or own it while streaming through an async handler.
 pub(crate) struct Exchange {
     cfg: ExchangeConfig,
-    /// Read here alone, so that no driver has its own idea of when the time
-    /// for a head starts.
-    clock: Arc<dyn Clock>,
-    deadline: Deadline,
-    /// The deadline is that of the wait between requests, and gives way to
-    /// one for the head as soon as a request begins.
-    idle: bool,
+    life: Life,
+    wait: Wait,
     /// When the last request was done with, since when the connection may
     /// have been idle. Set whether or not that has a budget of its own.
     since: Option<straumr_time::Reading>,
@@ -242,6 +283,7 @@ pub(crate) enum UploadDisposition {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NextInput {
+    Lost,
     Idle,
     Begun,
 }
@@ -251,29 +293,161 @@ impl From<bool> for NextInput {
     }
 }
 
-pub(crate) enum Turn<H> {
+/// What the driver does with a request. The exchange alone decides when
+/// to read, refuse, take another request, or close. A web driver can move
+/// the stream into the request, then return it or hand it to the application.
+pub(crate) trait Serving: Sized {
+    type End;
+    type Protocol: Copy;
+    fn life(&self) -> &Life;
+    fn preface(self, protocol: Self::Protocol, conn: &ServerConn) -> Self::End;
+    async fn close(self, goodbye: Goodbye) -> Result<Self::End, Failed>;
+    async fn refuse(&mut self, conn: &mut ServerConn, response: Response) -> Result<(), Failed>;
+    async fn respond(
+        self,
+        conn: &mut ServerConn,
+        request: Self::Request,
+    ) -> Result<std::ops::ControlFlow<Self::End, (Self, bool)>, Failed>;
+    fn pending(&mut self, conn: &ServerConn) -> NextInput;
+    type Request;
+    fn dispatch(&mut self, head: RequestHead<'_>) -> Result<Self::Request, Failed>;
+    fn buffered(&mut self, conn: &mut ServerConn, cap: usize) -> bool;
+    async fn read(&mut self, conn: &mut ServerConn, d: Wait, cap: usize) -> Result<(), Failed>;
+}
+
+impl crate::HeadTimeouts {
+    /// A separate idle budget yields to a fresh head budget. Otherwise
+    /// beginning a head cannot extend the wait. A field block may already
+    /// be in progress when the previous request finishes.
+    pub(crate) fn wait(
+        self,
+        served: bool,
+        since: Option<straumr_time::Reading>,
+        begun: Option<straumr_time::Reading>,
+    ) -> Wait {
+        let head = |start| Deadline::after(start, self.head);
+        let block = begun.map_or(Deadline::Never, head);
+        match (since, self.idle) {
+            (Some(start), Some(idle)) if served && begun.is_none() => {
+                Wait(Deadline::after(start, idle), Budget::Idle)
+            }
+            (Some(_), Some(_)) if served => Wait(block, Budget::Head),
+            (Some(start), _) => Wait(
+                block.earlier(head(start)).expect("one server clock"),
+                Budget::Head,
+            ),
+            (None, _) => Wait(block, Budget::Head),
+        }
+    }
+}
+
+pub(crate) enum Turn<H, P = std::convert::Infallible> {
+    Preface(P),
     Dispatch(H),
     Refuse(HeadFailure),
     Close,
 }
 
 impl Exchange {
+    /// Capture the parser and the driver once. Both live in the future
+    /// for as long as the connection waits for another request.
+    pub fn drive<I: Serving>(
+        cfg: ExchangeConfig,
+        mut io: I,
+        prior: Option<I::Protocol>,
+    ) -> impl Future<Output = Result<I::End, Failed>> {
+        let (mut exchange, mut conn) = Self::new(cfg, io.life());
+        async move {
+            use std::ops::ControlFlow;
+            loop {
+                let request = match exchange.next(&mut conn, &mut io, prior).await? {
+                    Turn::Preface(protocol) => return Ok(io.preface(protocol, &conn)),
+                    Turn::Close => return io.close(Goodbye::default()).await,
+                    Turn::Refuse(error) => {
+                        let response = exchange.cfg.head_errors.response(&mut conn, error);
+                        let goodbye = Goodbye::unread(response.is_some());
+                        if let Some(response) = response {
+                            io.refuse(&mut conn, response).await?;
+                        }
+                        return io.close(goodbye).await;
+                    }
+                    Turn::Dispatch(request) => request,
+                };
+                let unread;
+                (io, unread) = match io.respond(&mut conn, request).await? {
+                    ControlFlow::Break(end) => return Ok(end),
+                    ControlFlow::Continue(next) => next,
+                };
+                let cap = exchange.capacity(&conn);
+                io.buffered(&mut conn, cap);
+                if let Some(goodbye) = exchange.finish(&conn, unread, io.pending(&conn)) {
+                    return io.close(goodbye).await;
+                }
+            }
+        }
+    }
+
+    /// Judge buffered input before checking a recall. Claim under the
+    /// admission lock before dispatch, even for a refusal.
+    async fn next<I: Serving, P>(
+        &mut self,
+        conn: &mut ServerConn,
+        io: &mut I,
+        prior: Option<P>,
+    ) -> Result<Turn<I::Request, P>, Failed> {
+        let head = loop {
+            match self.poll(conn).map_err(Failed::internal)? {
+                Head::Call(head) => break Ok(head),
+                Head::Failed(HeadFailure::Parse(HttpRule::Http2Preface))
+                    if let Some(protocol) = prior =>
+                {
+                    return Ok(Turn::Preface(protocol));
+                }
+                Head::Failed(error) => break Err(error),
+                Head::Again => continue,
+                Head::Close => return Ok(Turn::Close),
+                Head::Read(d) => {
+                    let cap = self.capacity(conn);
+                    if io.buffered(conn, cap) {
+                        continue;
+                    }
+                    let since = self.idle_since(conn);
+                    if since.is_some_and(|since| self.life.idle(since) == Claim::Lost) {
+                        return Ok(Turn::Close);
+                    }
+                    let read = io.read(conn, d, cap).await;
+                    if Self::resumed(since, &read, conn) {
+                        self.life.resume();
+                    }
+                    if let Err(error) = read {
+                        match Self::after_read(error)? {
+                            None => return Ok(Turn::Close),
+                            Some(error) => break Err(error),
+                        }
+                    }
+                }
+            }
+        };
+        let turn = Self::claim(&self.life, head)?;
+        Ok(match turn {
+            Turn::Dispatch(head) => Turn::Dispatch(io.dispatch(head)?),
+            Turn::Refuse(error) => Turn::Refuse(error),
+            Turn::Close => Turn::Close,
+            Turn::Preface(never) => match never {},
+        })
+    }
+
     /// The parser has the first word even if the connection has since expired.
     /// A recalled place silences a timeout, never a parse failure. Claim and
     /// publish the new phase before sampling time or calling application code.
-    pub fn decide<H, D>(
-        driver: &mut D,
-        head: Result<H, HeadFailure>,
-        claim: impl FnOnce(&mut D, crate::Phase) -> bool,
-        alive: impl Fn(&D) -> Result<(), crate::Cancelled>,
-        report: impl FnOnce(Failed),
-    ) -> Result<Turn<H>, Failed> {
+    pub fn claim<H>(life: &Life, head: Result<H, HeadFailure>) -> Result<Turn<H>, Failed> {
+        let report = |failed| life.whose().failure(crate::Phase::Head, failed);
         let phase = if head.is_ok() {
             crate::Phase::Handler
         } else {
             crate::Phase::Response
         };
-        if !claim(driver, phase) {
+        if life.claim(phase) == Claim::Lost {
             if let Err(parse @ HeadFailure::Parse(_)) = head {
                 report(parse.failed());
             }
@@ -281,11 +455,11 @@ impl Exchange {
         }
         if let Err(failure) = head {
             if matches!(failure, HeadFailure::Timeout) {
-                alive(driver)?;
+                life.alive()?;
             }
             report(failure.failed());
         }
-        alive(driver)?;
+        life.alive()?;
         Ok(match head {
             Ok(head) => Turn::Dispatch(head),
             Err(failure) => Turn::Refuse(failure),
@@ -312,18 +486,15 @@ impl Exchange {
 
     /// Call it when the connection is ready to be served: the time for its
     /// first head starts here.
-    pub fn new(cfg: ExchangeConfig, clock: &Arc<dyn Clock>) -> (Self, ServerConn) {
+    pub fn new(cfg: ExchangeConfig, life: &Life) -> (Self, ServerConn) {
+        life.phase(crate::Phase::Head);
         let mut conn = ServerConn::with_limits(cfg.limits);
         conn.set_keep_alive(cfg.keep_alive);
         (
             Self {
                 cfg,
-                clock: Arc::clone(clock),
-                deadline: Deadline::after(
-                    straumr_time::now(clock.as_ref()),
-                    cfg.head_timeouts.head,
-                ),
-                idle: false,
+                life: life.clone(),
+                wait: cfg.head_timeouts.wait(false, Some(life.time()), None),
                 since: None,
             },
             conn,
@@ -333,28 +504,26 @@ impl Exchange {
     pub fn poll<'a>(&mut self, conn: &'a mut ServerConn) -> io::Result<Head<'a>> {
         // Not at the first byte: empty lines are no request, and extend
         // nothing.
-        if self.idle && conn.progress() != Progress::Idle {
-            self.idle = false;
-            self.deadline = Deadline::after(
-                straumr_time::now(self.clock.as_ref()),
-                self.cfg.head_timeouts.head,
-            );
+        if self.wait.1 == Budget::Idle && conn.progress() != Progress::Idle {
+            self.wait = self
+                .cfg
+                .head_timeouts
+                .wait(true, self.since, Some(self.life.time()));
         }
         let event = conn.poll();
         // What is malformed is that however late it is found.
         if event.is_ok()
             && self
-                .deadline
-                .passed(straumr_time::now(self.clock.as_ref()))
+                .wait
+                .0
+                .passed(self.life.time())
                 .expect("one server clock")
         {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
             Ok(ServerEvent::Request(head)) => Head::Call(head),
-            Ok(ServerEvent::NeedInput) => {
-                Head::Read(crate::time::Wait::head(self.deadline, self.idle))
-            }
+            Ok(ServerEvent::NeedInput) => Head::Read(self.wait),
             Ok(ServerEvent::RequestEnd) => Head::Again,
             Ok(ServerEvent::Closed) => Head::Close,
             Err(e) => Head::Failed(HeadFailure::Parse(e)),
@@ -385,29 +554,27 @@ impl Exchange {
         self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
-    pub fn before_reply(conn: &mut ServerConn, upload: UploadDisposition, stopping: bool) -> bool {
+    pub fn before_reply(conn: &mut ServerConn, upload: UploadDisposition, life: &Life) -> bool {
         let unread = upload != UploadDisposition::Complete || conn.progress() == Progress::Body;
-        if unread || stopping {
+        if unread || life.woken() {
             conn.set_keep_alive(false);
         }
         unread
     }
 
-    /// Return how to close, if that is next. The transition callback
+    /// Return how to close, if that is next. The connection
     /// arbitrates reuse against listener shutdown under its admission lock.
     /// `begun` says that the next request has, in input that the engine has
     /// not been given yet.
-    pub fn finish(
-        &mut self,
-        conn: &ServerConn,
-        unread: bool,
-        begun: NextInput,
-        transition: impl FnOnce() -> bool,
-    ) -> Option<Goodbye> {
-        let now = straumr_time::now(self.clock.as_ref());
+    pub fn finish(&mut self, conn: &ServerConn, unread: bool, begun: NextInput) -> Option<Goodbye> {
+        let now = self.life.time();
         let buffered = !conn.remaining_input().is_empty();
         let persistence = conn.persistence();
-        if !persistence.is_keep_alive() || conn.is_upgraded() || !transition() {
+        if !persistence.is_keep_alive()
+            || conn.is_upgraded()
+            || begun == NextInput::Lost
+            || self.life.begin_head() == Claim::Lost
+        {
             return Some(Goodbye {
                 unread: unread || buffered,
                 purpose: if persistence == Persistence::CloseAfter(CloseReason::UntilClose) {
@@ -417,13 +584,13 @@ impl Exchange {
                 },
             });
         }
-        let timeouts = self.cfg.head_timeouts;
-        let idle = timeouts
-            .idle
-            .filter(|_| begun == NextInput::Idle && conn.progress() == Progress::Idle);
+        let begun = begun == NextInput::Begun || conn.progress() != Progress::Idle;
+        let wait = self
+            .cfg
+            .head_timeouts
+            .wait(true, Some(now), begun.then_some(now));
         self.since = Some(now);
-        self.idle = idle.is_some();
-        self.deadline = Deadline::after(now, idle.unwrap_or(timeouts.head));
+        self.wait = wait;
         None
     }
 }
@@ -452,7 +619,7 @@ pub(crate) struct UploadState {
     flow: crate::locks::UploadLock<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
     /// already read when it passed.
-    total: Option<(Deadline, Arc<dyn Clock>)>,
+    total: Option<UploadTime>,
     /// The peer can go on sending it while the answer is under way.
     duplex: bool,
     /// The first loss of the connection or stream, whatever the upload was at.
@@ -581,7 +748,7 @@ impl UploadState {
                 read: framing == straumr_http_core::BodySize::Empty,
                 ..UploadFlow::default()
             }),
-            total: Some((total, Arc::clone(clock))),
+            total: Some(UploadTime::new(total, clock)),
             ..Self::default()
         }
     }
@@ -615,17 +782,15 @@ impl UploadState {
         self.flow().left
     }
     pub fn total(&self) -> Deadline {
-        self.total.as_ref().map_or(Deadline::Never, |(end, _)| *end)
+        self.total.as_ref().map_or(Deadline::Never, |time| time.end)
     }
-    /// Without a limit the clock is not asked.
+    pub fn timer(&self) -> UploadTime {
+        self.total.clone().expect("a wire upload")
+    }
     fn is_late(&self) -> bool {
-        let total = self.total.as_ref();
-        total.is_some_and(|(end, clock)| {
-            *end != Deadline::Never
-                && end
-                    .passed(straumr_time::now(clock.as_ref()))
-                    .expect("one server clock")
-        })
+        self.total
+            .as_ref()
+            .is_some_and(|time| time.in_time().is_err())
     }
     fn flow(&self) -> straumr_base::RankedGuard<'_, UploadFlow> {
         self.flow.lock()
@@ -1220,21 +1385,30 @@ fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
         ),
     ] {
         for kept in [true, false] {
-            let mut told = false;
-            let result = Exchange::decide(
-                &mut None,
-                head,
-                |current, entering| {
-                    *current = Some(entering);
-                    kept
-                },
-                |current| {
-                    assert_eq!(*current, Some(phase));
-                    Err(Cancelled::ConnectionDeadline)
-                },
-                |_| told = true,
-            );
-            assert_eq!(report, told);
+            let (tx, rx) = std::sync::mpsc::sync_channel(2);
+            let events = crate::EventSink::new(tx);
+            let source = crate::StopSource::new();
+            if !kept {
+                source.stop();
+            }
+            let cfg = crate::TransportConfig {
+                connection_timeout: straumr_time::Timeout::After(std::time::Duration::ZERO),
+                ..Default::default()
+            };
+            let whose = crate::events::Whose {
+                events: events.weak(),
+                ..Default::default()
+            };
+            let life = Life::own(&cfg, cfg.clocks.now(), whose, source.token());
+            let result = Exchange::claim(&life, head);
+            assert_eq!(life.current(), if kept { phase } else { Phase::Setup });
+            assert_eq!(rx.try_iter().count(), usize::from(report));
+            if let Err(failed) = &result {
+                assert_eq!(
+                    failed.cause,
+                    crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline)
+                );
+            }
             assert_eq!(matches!(result, Ok(Turn::Close)), !kept);
             assert_eq!(result.is_err(), kept);
         }

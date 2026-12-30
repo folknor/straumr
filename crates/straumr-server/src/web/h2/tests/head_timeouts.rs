@@ -8,17 +8,19 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let threads = Threads::shared();
     let cfg = Config::default();
     let since = Reading::system();
-    let mut conn = Conn::new(Start {
-        timed_sources: true,
-        app: &app,
-        cfg: cfg.clone(),
-        http2: Http2::default(),
-        info: &info,
-        whose: Whose::default(),
-        threads: &threads,
-        input: Vec::new(),
-        since,
-    });
+    let mut conn = Conn::new(
+        &crate::life::Life::default(),
+        Start {
+            terms: Some(crate::web::quiet::Patience::terms(&cfg)),
+            app: &app,
+            cfg: cfg.clone(),
+            http2: Http2::default(),
+            info: &info,
+            threads: &threads,
+            input: Vec::new(),
+            since,
+        },
+    );
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let parts = RequestParts {
@@ -87,11 +89,15 @@ fn a_connection_whose_next_head_has_begun_is_not_idle_in_between() {
             link.give(&first[..]);
             link.give(then);
             assert!(run(&mut conn, &mut link).is_pending());
-            assert_eq!(link.told, expected, "{round}");
+            assert_eq!(link.life.trial().told(), expected, "{round}");
             if then == most {
                 link.give(&[*last][..]);
                 assert!(run(&mut conn, &mut link).is_pending());
-                assert_eq!(link.told, ["busy", "resume", "busy", "idle"], "{round}");
+                assert_eq!(
+                    link.life.trial().told(),
+                    ["busy", "resume", "busy", "idle"],
+                    "{round}"
+                );
             }
         }
     }
@@ -117,7 +123,7 @@ fn an_idle_connection_takes_its_place_back_as_soon_as_a_head_begins() {
         let mut link = Script::open();
         link.give(&first[..]);
         assert!(run(&mut conn, &mut link).is_pending());
-        assert_eq!(link.told, ["busy", "idle"]);
+        assert_eq!(link.life.trial().told(), ["busy", "idle"]);
 
         conn.round = round;
         for _ in 1..ROUNDS {
@@ -127,7 +133,11 @@ fn an_idle_connection_takes_its_place_back_as_soon_as_a_head_begins() {
         link.give(&next[..next.len() - 1]);
         assert!(run(&mut conn, &mut link).is_pending());
         assert!(link.reads.is_empty());
-        assert_eq!(link.told, ["busy", "idle", "resume"], "{round}");
+        assert_eq!(
+            link.life.trial().told(),
+            ["busy", "idle", "resume"],
+            "{round}"
+        );
     }
 }
 
@@ -148,7 +158,7 @@ fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
         link.give(said(&mut client));
         // It has its answer, and nobody waits for the rest of it.
         assert!(run(&mut conn, &mut link).is_pending());
-        assert_eq!(link.told, ["busy", "idle"]);
+        assert_eq!(link.life.trial().told(), ["busy", "idle"]);
         let since = hand::now();
         let deadline = |start| Deadline::after(start, cfg.exchange.head_timeouts.head);
 
@@ -160,7 +170,7 @@ fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
         let first = later(Duration::from_millis(100));
         link.give(begun);
         assert!(run(&mut conn, &mut link).is_pending());
-        assert_eq!(link.told, ["busy", "idle", "resume"]);
+        assert_eq!(link.life.trial().told(), ["busy", "idle", "resume"]);
         assert_eq!(conn.head_deadline(), deadline(first));
 
         let second = later(Duration::from_millis(100));
@@ -174,11 +184,11 @@ fn a_block_that_was_no_request_leaves_the_place_as_it_was() {
         link.give(rest);
         assert!(run(&mut conn, &mut link).is_pending());
         if more {
-            assert_eq!(link.told, ["busy", "idle", "resume"]);
+            assert_eq!(link.life.trial().told(), ["busy", "idle", "resume"]);
             assert_eq!(conn.head_deadline(), deadline(second));
         } else {
-            assert_eq!(link.told, ["busy", "idle", "resume", "idle"]);
-            assert_eq!(link.idle, [since, since]);
+            assert_eq!(link.life.trial().told(), ["busy", "idle", "resume", "idle"]);
+            assert_eq!(link.life.trial().idle(), [since, since]);
         }
     }
 }
@@ -502,7 +512,10 @@ fn h2_a_head_is_not_late_once_the_server_does_not_wait_for_it() {
             let armed = Arc::new(AtomicBool::new(false));
             let clock = straumr_test_support::HandClock::asked({
                 let armed = Arc::clone(&armed);
-                let (stopped, evicted) = (Arc::clone(&link.stopped), Arc::clone(&link.evicted));
+                let (stopped, evicted) = (
+                    Arc::clone(&link.life.trial().stopped),
+                    Arc::clone(&link.life.trial().evicted),
+                );
                 move |clock| {
                     if armed.swap(false, Ordering::SeqCst) {
                         clock.advance(head.expect("finite test budget"));

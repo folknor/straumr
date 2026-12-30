@@ -18,17 +18,19 @@ fn a_431_also_needs_confirmation() {
         marks: RequestMarks::default(),
     };
     client.send_request(&parts, AfterHeaders::End).unwrap();
-    let mut conn = Conn::new(Start {
-        timed_sources: true,
-        app: &app,
-        cfg: Config::default(),
-        http2: Http2::default().try_max_header_list_size(64).unwrap(),
-        info: &info,
-        whose: Whose::default(),
-        threads: &threads,
-        input: said(&mut client),
-        since: straumr_time::Reading::system(),
-    });
+    let mut conn = Conn::new(
+        &crate::life::Life::default(),
+        Start {
+            terms: Some(crate::web::quiet::Patience::terms(&Config::default())),
+            app: &app,
+            cfg: Config::default(),
+            http2: Http2::default().try_max_header_list_size(64).unwrap(),
+            info: &info,
+            threads: &threads,
+            input: said(&mut client),
+            since: straumr_time::Reading::system(),
+        },
+    );
     digest(&mut conn, &mut crate::web::drive::memory_link());
     assert!(conn.fill());
     assert_eq!(
@@ -183,7 +185,13 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
                 .push((StreamId::new(3).unwrap(), Arc::clone(&busy)));
             digest(&mut conn, &mut crate::web::drive::memory_link());
         } else {
-            digest(&mut conn, &mut Script::default());
+            digest(
+                &mut conn,
+                &mut Script {
+                    life: crate::life::Life::script(false, false),
+                    ..Default::default()
+                },
+            );
         }
         assert!(conn.streams.is_empty() && !conn.fill());
         assert_eq!(conn.engine.open_streams(), 0);

@@ -592,47 +592,6 @@ and whether one classification can serve those callers. Keep the recovery
 decision local to each caller. In particular, a listener that has lost its
 wake channel can no longer rely on a blocking poll to be stopped.
 
-## CON-116 - Which ends of a connection are nobody's failure, and who is told?
-
-The drivers still divide the policy for reporting an interrupted connection.
-In straumr-server, compare blocking/listener.rs Slot::failure and
-failure.rs Failed::handshake_interrupted with the select in web/runtime.rs
-and Unfinished::failure. ServerPhase::waits in straumr-diagnostics supplies
-part of this policy to Running::drop and web/blocking.rs Ending::drop.
-Only Running also consults HTTP/2 disposition. Check whether an excused
-HTTP/2 connection could be reported by the blocking guard if its last turn
-changes. No contradictory report has been demonstrated.
-
-Keep this separate from resolving a transfer. Halt::CalledBack now tells
-the exchange when to send a goodbye. Reporting also depends on the work
-abandoned, the state of shutdown, and whether a failure was already reported.
-Consider one reporting decision shared by the guards and owners, preserving
-the distinctions in goodbye::close and web/h2.rs.
-
-## CON-117 - When does the time for a head begin, and which budget is it?
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Exchange::{poll, finish}` answers for HTTP/1.1 with `idle`, `since` and `deadline`.
-`head_deadline` in `web/h2.rs` answers for HTTP/2 with a `match` over `(self.idle,
-timeouts.idle)` and `self.served`. They agree today: idle budget only after a served request, else the
-head budget from the start of the wait, a new head budget once a head has begun. The rule is subtle,
-and a change to `HeadTimeouts` has to be made twice. A small `HeadClock` with `served(now)`,
-`begun(now)` and `end()` in `exchange` can serve both, since neither side needs more than instants.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Sites:** `Exchange` (`new`, `poll`, `finish`) for HTTP/1.1 and `h2::Conn::head_deadline` with
-`track_head` for HTTP/2.
-
-Both apply `HeadTimeouts { head, idle }`: the time for the first head from the start, `idle` between
-requests if it is set, else `head` from the end of the last one, and a new `head` once one has begun
-after an idle wait. They agree today, by reading. The two are written so differently (a stored
-deadline against one computed on each call) that a change to one would not suggest the other.
-
-**Owner:** `HeadTimeouts::end(served, idle_since, begun)`, used by both. The claim of the place for
-a head has the same shape: `Exchange::decide` and `h2::Conn::{admit, busy, request}`.
-
 ## CON-118 - Which protocol does this connection speak?
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -654,41 +613,23 @@ And let the offer be a value that comes back from the handshake: `Acceptor` take
 capability and returns a stream typed with what was agreed, so `drive` receives `Http1`, `Http2` or
 `Cleartext` and has nothing to check.
 
-## CON-121 - How does an HTTP/1.1 upload go on, and what does its failure mean?
+## CON-121 - Sharing the HTTP/1.1 upload steps
 
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
+In `crates/straumr-server/src`, `exchange::UploadTime` covers both decoding
+and delivery. `UploadPump` decides the next parser step, the deadline for a
+read or Continue and the classification of a failed read.
 
-"Is the upload's total over" is asked in `UploadPump::poll`, `UploadPump::need`, `Driver::collect`
-(see BUG-072) and `UploadState::{open, delivered}` through `is_late`. The first two are one answer checked
-twice. The third contradicts them in a corner. The fourth is a separate clock and deadline pair in
-`UploadState::total`, given the same values by the caller.
+What remains separate is how the web drivers advance between those steps.
+Compare `web/drive.rs` (a channel to the reader) and `web/blocking.rs` (the
+connection lent to the reader). Both keep a count of decoded bytes left,
+decide when to gather more, and account for time spent waiting. The first
+charges a successful wait and distinguishes a read that never waited. The
+second charges even a failed wait and uses `ReadOrigin::Waited` for both.
+No difference on the wire has been demonstrated.
 
-There are three HTTP/1.1 upload loops over the same `UploadPump`: `Driver::collect`, `Upload::run` in
-`web/drive.rs`, and `Upload::{read, arrived, wait}` in `web/blocking.rs`. `ReadOrigin` and
-`ReadFailure` were a good step, since all three now classify a failed read in one place. The order of
-"time, then parse, then deliver" is still each loop's own.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Sites:** `drive::Upload` (Tokio, a caller's blocking stream, memory) and `blocking::Upload` with
-`Lent`, `Lease`, `Fetching` and `Borrowed` (the blocking server).
-
-Both answer on their own: how much of the body the peer still owes (`Upload::attend` and
-`Upload::look`), how the bytes left are counted, what a full parser means, when `Continue` goes
-out, when a wait counts against the client (`pump.waited`), what happens once nobody wants the
-rest, and which phase a failure has. The *classification* of a failed read has one owner already,
-`UploadPump::failed`, and that is the pattern to follow.
-
-**Do they disagree?** I found no difference in what the peer sees. There are differences in form:
-the first charges `waited` only after a good read, the second also after a failed one, and only the
-first has an origin (`ReadOrigin::Gather`) for reads that did not wait. The second calls such a read
-`Waited`.
-
-**Owner:** a sans-IO `UploadCore` in `src/exchange/upload.rs` that has the pump, `left`, `broken`
-and the `UploadState`, and says what is next: `Deliver(bytes)`, `Send(interim, deadline)`,
-`Read(deadline)`, `End` or `Failed`. The two drivers keep what is really theirs. One feeds a
-channel, the other lends the connection to whichever thread reads. That lending is justified: on
-the blocking server a synchronous handler holds the only thread.
+Consider moving that bookkeeping into the pump while keeping the mechanics
+of lending and delivering in the drivers. A synchronous handler can hold
+the only thread on the blocking server.
 
 ## CON-122 - Smaller decisions of the server with two owners
 
@@ -707,60 +648,6 @@ the blocking server a synchronous handler holds the only thread.
   deserves its own name.
 - `BodyFormat { Json, Form, Multipart }` and `Format { Json, Form, Multipart, Query, Path }` in
   `failure.rs` are two enums for "what it was read as", the first a subset of the second.
-
-## CON-123 - Whether the client is still there
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Sites:** `runtime::Inlet::poll_gone` and `drive::Socket::look`, and a third one below the web
-layer, `src/blocking/transport.rs`, `Conn::probe`.
-
-Each loops up to `PROBE_READS` times over a `DISCARD_BLOCK` buffer and decides about the end of
-input, an interruption, a full buffer and an error. The first two agree on all but one point: an
-interrupted read ends the look on Tokio, which comes back later, and is tried again at once by the
-other. Only `Ahead::wants` and `departed` are shared.
-
-**Owner:** `Ahead`, which holds the state already:
-`fn look(&mut self, owes, read: impl FnMut(&mut [u8]) -> ..) -> Found`. `Found { Quiet, More, Full }`
-exists in `drive` and is the right result.
-
-## CON-124 - Whether a source is late, and what comes first
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Sites:** `runtime::Socket::source`, `drive::Socket::pull`, `h2::job::Page::source`,
-`quiet::Joining::poll`.
-
-The rule is: the source's own error counts however late; then the end of the connection; then
-silence. Three of the four implement that order by hand, around calls to `Quiet`. The comment "As
-on the blocking driver" in the first is how they are kept in step. `Page` leaves the connection out,
-because its answer to that is dropped elsewhere. `Joining` measures silence by a rule of its own
-that has to match `Quiet::in_time`.
-
-**Owner:** `Quiet::poll`, taking `alive` as `Joining::poll` does already. What is left in the
-drivers is how to wait.
-
-## CON-126 - When a connection is over
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`time::budget` is the formula. Who applies it to what is decided many times over:
-
-- `Life::budget` (blocking), the intended owner.
-- `Outbox::cutoff` and `blocking::parked`'s `in_time`, which rebuild it from `total` and the stop.
-- `Pump::arm`, which computes `min` of the stop's deadline and `total` by hand.
-- `Exec::end`, a copy of `total` alone, and `Worker::run`, which passes `total` on as a number.
-  `Worker::start` and `Conn::attached` each make a `Life` for the same connection.
-- `runtime::connected` with `total`, passed as a bare `Deadline` through `Host`, `Socket`,
-  `Ashore` and `timed`.
-
-And *why* it ended is a second question with two answers: `drive::Cut` has `Life` for the blocking
-server and `Task(Arc<runtime::Ends>)` for Tokio.
-
-**Owner:** one `Life`, cloneable, over `Hall<D>`, with `end()`, `budget()` and `reason()`.
-`runtime::Ends` is that type with a different name. `Cut` then has one variant beside `Dropped`, the
-generic driver no longer knows either of its drivers, and `Outbox` takes a `Life` in place of
-`stop`, `total` and `clock`.
 
 ## CON-127 - "What may be done to bytes that something describes?"
 

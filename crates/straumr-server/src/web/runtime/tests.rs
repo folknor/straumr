@@ -1,10 +1,9 @@
 use super::*;
+use crate::Cancelled;
 use crate::StopSource;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use {
-    crate::clock::{hand, system},
-    straumr_test_support::AskedClock,
-};
+use {crate::clock::hand, straumr_test_support::AskedClock};
 
 /// Every field is named, so that a new one does not compile until somebody has decided whether
 /// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
@@ -31,21 +30,22 @@ async fn an_interruption_retries_inside_the_original_wait() {
     for expire in [false, true] {
         let mut attempts = 0;
         let until = hand::now() + Duration::from_secs(1);
-        let result = timed(
-            &hand::clock(),
-            Deadline::Never,
-            Wait(Deadline::At(until), Budget::Head),
-            |_| {
-                attempts += 1;
-                if attempts == 1 {
-                    if expire {
-                        hand::set(until);
-                    }
-                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        let cfg = crate::TransportConfig {
+            clocks: hand::clocks(),
+            connection_timeout: straumr_time::Timeout::Off,
+            ..Default::default()
+        };
+        let life = Life::own(&cfg, hand::now(), Whose::default(), Default::default());
+        let result = timed(&life, Wait(Deadline::At(until), Budget::Head), |_| {
+            attempts += 1;
+            if attempts == 1 {
+                if expire {
+                    hand::set(until);
                 }
-                Poll::Ready(Ok(17))
-            },
-        )
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            Poll::Ready(Ok(17))
+        })
         .await;
         if expire {
             assert!(matches!(result, Err(Halt::Budget(Budget::Head))));
@@ -241,18 +241,14 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
     let (app, old) = unmeasured();
     let measured = b"GET /none HTTP/1.0\r\n\r\n";
     for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
-        let place = Held::alone(crate::test_key(1, 0), system());
-        let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
+        let life = Life::default();
+        let wake = Arc::default();
         let host = Host {
             tcp: Below::Nothing,
-            total: Deadline::Never,
-            place: &place,
-            ends: Arc::default(),
+            life: life.clone(),
+            wake,
             owner: Caller,
             threads: &Threads::shared(),
-            phase: &mut phase,
-            ended: &mut ended,
-            whose: Whose::default(),
         };
         let stream = Gone {
             input,
@@ -274,6 +270,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         straumr_test_support::woken_within(straumr_test_support::patience(), waits_for_its_end)
             .await
             .unwrap();
+        let phase = life.current();
         assert_eq!(phase, expected);
         assert_eq!(phase.waits(), expected == Phase::Linger);
     }
@@ -714,15 +711,23 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
 /// told, also if it looks like that.
 #[test]
 fn a_stop_hides_no_deadline_but_that_of_a_wait() {
-    let over = || Unfinished::Over;
+    let over = || Unfinished::Over(Cancelled::ConnectionDeadline);
+    let source = crate::StopSource::new();
+    let cfg = crate::TransportConfig::default();
+    let stopped = Life::own(&cfg, cfg.clocks.now(), Whose::default(), source.token());
+    source.stop();
+    let live = Life::default();
     for phase in [Phase::Handshake, Phase::Head, Phase::Linger] {
-        assert!(over().failure(phase, true).is_none());
-        assert!(over().failure(phase, false).is_some());
+        stopped.phase(phase);
+        live.phase(phase);
+        assert!(stopped.interrupted(over()).is_none());
+        assert!(live.interrupted(over()).is_some());
         let said = Unfinished::Failed(Cancelled::ConnectionDeadline.into());
-        assert!(said.failure(phase, true).is_some());
+        assert!(stopped.interrupted(said).is_some());
     }
     for phase in [Phase::Handler, Phase::Body, Phase::Response, Phase::Upgrade] {
-        let failed = over().failure(phase, true).unwrap();
+        stopped.phase(phase);
+        let failed = stopped.interrupted(over()).unwrap();
         assert_eq!(failed.phase, Some(Phase::Connection));
     }
 }
@@ -773,21 +778,19 @@ async fn an_interruption_is_no_error_to_http2() {
         }
     }
     let info = ContextInfo::default();
-    let place = Held::alone(info.connection.seat_key(), system());
     let socket = Socket {
         tcp: Below::Nothing,
         stream: Fickle(false),
         cfg: &Config::default(),
-        total: Deadline::Never,
         stop: info.stop.stopped(),
-        place: &place,
-        ends: Arc::default(),
+        wake: Arc::default(),
+        life: {
+            let life = Life::default();
+            life.phase(Phase::Head);
+            life
+        },
         owner: Caller,
-        head: true,
         inlet: Inlet::default(),
-        whose: info.whose(),
-        phase: &mut Phase::Head,
-        ended: &mut Ending::Active,
     };
     let mut line = Line::new(socket);
     let mut buf = [0; 2];
@@ -813,28 +816,37 @@ async fn an_interruption_is_no_error_to_http2() {
 async fn h2_eviction_is_visible_before_notification() {
     use h2::Link as _;
     let info = ContextInfo::default();
-    let place = Held::alone(info.connection.seat_key(), hand::clock());
+    let place = Arc::new(Seat::alone(
+        Tokio::default(),
+        crate::test_key(1, 0),
+        hand::clock(),
+        Arc::default(),
+    ));
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
     let socket = Socket {
         tcp: Below::Nothing,
         stream: tokio::io::duplex(1).0,
         cfg: &cfg,
-        total: Deadline::Never,
         stop: info.stop.stopped(),
-        place: &place,
-        ends: Arc::default(),
+        wake: Arc::clone(&place.handle),
+        life: {
+            let life = Life::task(
+                &cfg.transport,
+                hand::now(),
+                Arc::clone(&place),
+                info.whose(),
+            );
+            life.phase(Phase::Head);
+            life
+        },
         owner: Caller,
-        head: true,
         inlet: Inlet::default(),
-        whose: info.whose(),
-        phase: &mut Phase::Head,
-        ended: &mut Ending::Active,
     };
     let mut line = Line::new(socket);
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    assert!(place.seat.idle(hand::now()));
-    assert!(!line.evicted());
+    assert!(place.idle(hand::now()));
+    assert!(!line.socket.life.evicted());
     assert!(line.poll_evicted(&mut cx).is_pending());
     hand::pass(Duration::from_secs(1));
     let now = hand::now();
@@ -842,12 +854,12 @@ async fn h2_eviction_is_visible_before_notification() {
         crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
     // Split the two operations that Hall::evict normally performs together.
-    assert_eq!(place.seat.mark_evicted(pending.demand(), now), 1);
-    assert!(line.evicted());
+    assert_eq!(place.mark_evicted(pending.demand(), now), 1);
+    assert!(line.socket.life.evicted());
     assert!(line.poll_evicted(&mut cx).is_pending());
-    place.wake.notify_one();
+    place.handle.notify_one();
     assert!(line.poll_evicted(&mut cx).is_ready());
-    assert!(line.evicted());
+    assert!(line.socket.life.evicted());
 }
 
 /// Whatever is there already is read into the buffers that there are.
@@ -855,22 +867,20 @@ async fn h2_eviction_is_visible_before_notification() {
 async fn idle_buffers_go_once_a_read_has_to_wait() {
     use tokio::io::AsyncWriteExt as _;
     let info = ContextInfo::default();
-    let place = Held::alone(info.connection.seat_key(), system());
     let (mut peer, stream) = tokio::io::duplex(16);
     let mut socket = Socket {
         tcp: Below::Nothing,
         stream,
         cfg: &Config::default(),
-        total: Deadline::Never,
         stop: info.stop.stopped(),
-        place: &place,
-        ends: Arc::default(),
+        wake: Arc::default(),
+        life: {
+            let life = Life::default();
+            life.phase(Phase::Head);
+            life
+        },
         owner: Caller,
-        head: true,
         inlet: Inlet::default(),
-        whose: info.whose(),
-        phase: &mut Phase::Head,
-        ended: &mut Ending::Active,
     };
     for early in [true, false] {
         let shrunk = AtomicBool::new(false);
@@ -1138,13 +1148,13 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
 
 #[test]
 fn only_a_provisional_excuse_can_be_revoked() {
-    let mut end = Ending::Active;
-    end.disposition(h2::Disposition::Excused);
-    end.disposition(h2::Disposition::Active);
-    assert!(matches!(end, Ending::Active));
-    end.settle(|| Err(Cancelled::Forced.into()));
-    end.disposition(h2::Disposition::Excused);
-    end.settle(|| panic!("a later close must not replace a settled failure"));
+    let end = Life::default();
+    end.excuse(true);
+    end.excuse(false);
+    assert!(end.result().is_none());
+    end.settle(Some(Cancelled::Forced.into()));
+    end.excuse(true);
+    end.settle(Some(Cancelled::ConnectionDeadline.into()));
     assert_eq!(
         end.result().unwrap().unwrap_err().cause,
         crate::FailureCause::Cancelled(Cancelled::Forced)

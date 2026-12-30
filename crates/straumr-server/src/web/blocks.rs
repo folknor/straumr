@@ -308,6 +308,14 @@ mod tests {
     #[derive(Default)]
     struct Reads(Vec<usize>);
     impl Runs for Reads {
+        fn alive(&self) -> Result<(), crate::Cancelled> {
+            Ok(())
+        }
+    }
+    impl crate::web::drive::Sources for Reads {
+        fn patience(&self) -> crate::web::quiet::Terms {
+            None
+        }
         type Inline = std::convert::Infallible;
         async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
             self.0.push(b.len());
@@ -416,6 +424,11 @@ mod tests {
     ) -> Vec<Result<Block, io::ErrorKind>> {
         struct Plain(Option<(Patience, Arc<dyn Clock>)>);
         impl Runs for Plain {
+            fn alive(&self) -> Result<(), crate::Cancelled> {
+                Ok(())
+            }
+        }
+        impl crate::web::drive::Sources for Plain {
             type Inline = std::convert::Infallible;
             fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
                 self.0.clone()
@@ -624,7 +637,6 @@ mod tests {
         };
         struct Limited(straumr_time::Reading);
         impl Runs for Limited {
-            type Inline = std::convert::Infallible;
             fn alive(&self) -> Result<(), crate::Cancelled> {
                 if hand::now() >= self.0 {
                     Err(crate::Cancelled::ConnectionDeadline)
@@ -632,6 +644,12 @@ mod tests {
                     Ok(())
                 }
             }
+        }
+        impl crate::web::drive::Sources for Limited {
+            fn patience(&self) -> crate::web::quiet::Terms {
+                None
+            }
+            type Inline = std::convert::Infallible;
         }
         for second in [Poll::Ready(Ok(1)), Poll::Pending] {
             let mut runs = Limited(hand::now() + SILENCE);

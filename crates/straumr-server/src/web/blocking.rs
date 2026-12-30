@@ -68,24 +68,25 @@ use super::{
     App, Body, Config, ContextInfo, Reader, Reply, Upgrade, Upgraded,
     ahead::Ahead,
     body::Feed,
-    drive::{Cut, Found, Runs, Wire, drive},
+    drive::{Found, Sources, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
     park::{Interest, Poller, Reason, Times},
     reply::{Opening, Takeover},
 };
 pub use crate::events::ServeFailure;
+use crate::life::Life;
 use crate::time::Attempt as Probe;
 use crate::time::{Budget, Halt, Step, Transfer, Wait};
 use crate::tuning::web::VAIN_WAITS;
 use crate::{
-    BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
+    BodyError, InvalidSetting, ListenerEvent, Phase, ServerConn,
     blocking::{
         ShutdownHandle, Stream as _,
         endpoint::{self, Security},
-        listener::{Events, Listen, Origin, Slot, Startup},
+        listener::{Events, Listen, Slot, Startup},
         taken::{Attempt, ReadNow, Taken},
-        transport::{Conn, Life, Socket, Transport},
+        transport::{Conn, Socket, Transport},
     },
     exchange::{UploadNeed, UploadPump, UploadState, UploadStep, Waiting},
     failure::{Failed, departed},
@@ -313,12 +314,11 @@ impl Server {
             config: self.config,
             admission: self.admission,
             session_output: self.session_output,
-            stop: self.events.stop.token(),
         });
         // Its sender would hold the channel open.
         drop(self.events);
         listen.serve(move |slot, origin| {
-            let connection = worker.start(slot, origin);
+            let connection = worker.start(slot, origin.start);
             move || connection.run()
         })
     }
@@ -332,32 +332,24 @@ struct Worker {
     config: Config,
     admission: crate::Admission,
     session_output: usize,
-    stop: crate::StopToken,
 }
 
 impl Worker {
     /// A connection that was just admitted, to be run on its first thread. It
     /// holds the slot itself from here on, wherever it goes.
-    fn start(self: &Arc<Self>, slot: &Arc<Slot>, origin: Origin) -> Exec {
+    fn start(self: &Arc<Self>, slot: &Arc<Slot>, start: straumr_time::Reading) -> Exec {
         let cell = Arc::new(ParkCell::default());
         let (worker, owned, inner) = (
             std::sync::Arc::<_>::clone(self),
             std::sync::Arc::<_>::clone(slot),
             std::sync::Arc::<_>::clone(&cell),
         );
-        let life = Life::new(&self.config.transport, origin.start, Some(slot));
-        let end = life.total();
+        let life = Life::attached(&self.config.transport, start, slot);
+        let limits = life.limits().clone();
         let future = Box::pin(async move {
-            let mut ending = Ending {
-                slot: &owned,
-                cut: Cut::Life(life),
-                done: false,
-            };
-            let ran = worker.run(&owned, origin, &inner).await;
-            ending.done = true;
-            if let Err(failed) = ran {
-                owned.failure(failed);
-            }
+            let mut ending = crate::life::Guard::new(&life);
+            let ran = worker.run(&owned, &life, &inner).await;
+            ending.finish(ran);
         });
         Exec {
             future,
@@ -369,32 +361,21 @@ impl Worker {
                 poller: Arc::downgrade(&self.poller),
             }),
             leave: super::sync::Scope::new(),
-            end,
+            limits,
             crowd: Crowd::default(),
             slot: Arc::clone(slot),
         }
     }
 
-    async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> Result<(), Failed> {
-        let link = Socket::open(slot, self.admission, origin.start, &self.config)?;
-        let total = link.total();
+    async fn run(&self, slot: &Arc<Slot>, life: &Life, cell: &ParkCell) -> Result<(), Failed> {
+        let link = Socket::open(slot, self.admission, life.clone(), &self.config)?;
         let mut info = ContextInfo {
-            connection: slot.whose.info,
-            stop: self.stop.clone(),
             #[cfg(feature = "tls")]
             tls: link.stream.info().cloned(),
             ..ContextInfo::default()
         };
         let wire = Direct { link, cell };
-        let whose = slot.whose.clone();
-        let done = drive(
-            wire,
-            &self.app,
-            &self.config,
-            &mut info,
-            whose,
-            &self.threads,
-        );
+        let done = drive(wire, &self.app, &self.config, &mut info, &self.threads);
         let Some((Direct { link, .. }, leftover, handoff)) = done.await? else {
             return Ok(());
         };
@@ -426,13 +407,10 @@ impl Worker {
                 })
             }
             Handoff::Session(open) => {
-                let clock = self.config.transport.clocks.clock();
                 let outbox = Outbox::new(
                     (slot.socket().clone(), slot.seat.key),
                     &self.poller,
-                    slot.handle(),
-                    total,
-                    Arc::clone(clock),
+                    life.limits().clone(),
                     (self.session_output, stream.pace.timeout()),
                 );
                 stream.link.stream = stream.link.stream.queue(Arc::clone(&outbox));
@@ -444,29 +422,9 @@ impl Worker {
                     poller: Arc::downgrade(&self.poller),
                 };
                 let open = || open(up(stream), notify);
-                let times = (total, &**clock);
-                let ended = parked(slot, open, rung, cell, Owner(outbox), times).await;
+                let ended = parked(open, rung, cell, Owner(outbox), life).await;
                 ended.map_err(upgraded)
             }
-        }
-    }
-}
-
-/// Reports a connection that is dropped before its own end. Whoever is parked when
-/// the server ends has a last run instead, which knows more. So this is for one
-/// that is not over after that either.
-struct Ending<'a> {
-    slot: &'a Slot,
-    cut: Cut,
-    done: bool,
-}
-impl Drop for Ending<'_> {
-    fn drop(&mut self) {
-        // A panic is reported as one.
-        let phase = self.slot.current();
-        if !self.done && !thread::panicking() && !phase.waits() {
-            let failed = Failed::from(self.cut.reason()).during(phase);
-            self.slot.failure(failed);
         }
     }
 }
@@ -491,18 +449,17 @@ impl Drop for Unwinding<'_> {
 /// Call a session whenever it has something to do, and park it in between.
 /// It holds the stream, so the time of the connection is watched here as well.
 async fn parked(
-    slot: &Slot,
     open: impl FnOnce() -> io::Result<Box<dyn Session>>,
     rung: Arc<AtomicBool>,
     cell: &ParkCell,
     owner: Owner,
-    (end, clock): (Deadline, &dyn Clock),
+    life: &Life,
 ) -> Result<(), Failed> {
     let outbox = &owner.0;
     let mut told = false;
     // What there is to tell without waiting, whatever a wake was for.
     let due = |told: &mut bool| {
-        if !*told && slot.stopping() {
+        if !*told && life.stopping() {
             *told = true;
             Some(Event::Stopping)
         } else {
@@ -510,7 +467,8 @@ async fn parked(
                 .then_some(Event::Notified)
         }
     };
-    let in_time = || crate::time::budget(end, slot.check(|| straumr_time::now(clock))).map(drop);
+    let in_time = || life.alive();
+    let end = life.limits().total();
     // Everything the session has sent, also while it was opened or dropped. It
     // is not called before that is out, as if it had waited for it itself.
     let sent = async || loop {
@@ -636,7 +594,7 @@ pub enum Next {
 ///
 /// An error it returns ends the connection, and is reported as the reason. If
 /// what it got from its stream is the error or among the first 64 of its causes,
-/// the reason is what happened to the stream. A [`Cancelled`] equal to that of
+/// the reason is what happened to the stream. A [`crate::Cancelled`] equal to that of
 /// the stream counts as the stream's.
 pub trait Session: Send + 'static {
     fn on(&mut self, event: Event) -> io::Result<Next>;
@@ -715,7 +673,7 @@ struct Exec {
     /// request goes on in place.
     leave: super::sync::Scope,
     /// When `connection_timeout` ends it, whatever it waits for.
-    end: Deadline,
+    limits: crate::life::Limits,
     crowd: Crowd,
     // Dropped last, like the reference of every worker.
     slot: Arc<Slot>,
@@ -791,7 +749,7 @@ impl Exec {
             }
             let mut times = Times {
                 wake: Deadline::Never,
-                end: self.end,
+                end: self.limits.total(),
                 look: None,
             };
             let (interest, told) = match ask {
@@ -894,7 +852,7 @@ fn arrived(
 /// Look whether the peer is still there, which `owes` so much of a request body,
 /// and what to wait for before the next look. None if that is to come at once.
 fn look(link: &mut Socket<Transport>, owes: Option<u64>) -> Result<Option<Interest>, Failed> {
-    let found = link.look(owes, |io| io.rest().map_err(Failed::from), &mut arrived)?;
+    let found = link.look(owes, |io| io.rest().map_err(Failed::from), arrived)?;
     // Also if there is no room for input. The peer may wait for it.
     let room = link.offer().map_err(departed)?;
     Ok(match found {
@@ -976,8 +934,8 @@ struct InPlace(());
 impl Wire for Direct<'_> {
     const BLOCKING: bool = true;
     type Handoff = Handoff;
-    fn cut(&self) -> Cut {
-        Cut::Life(self.link.io.life().clone())
+    fn life(&self) -> &Life {
+        self.link.io.life()
     }
     async fn read(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
         let read = self.link.read(b, d);
@@ -1010,7 +968,10 @@ impl Wire for Direct<'_> {
             let ask = Ask::Input {
                 times: Times {
                     wake: Deadline::Never,
-                    end: d.0.earlier(link.total()).unwrap_or(Deadline::At(now)),
+                    end: d
+                        .0
+                        .earlier(link.io.life().limits().deadline()?)
+                        .unwrap_or(Deadline::At(now)),
                     look: None,
                 },
                 session: None,
@@ -1130,23 +1091,8 @@ impl Wire for Direct<'_> {
         };
         h2::serve(line, start)
     }
-    fn phase(&mut self, phase: Phase) {
-        self.link.io.phase(phase);
-    }
-    fn woken(&self) -> bool {
-        self.link.io.woken()
-    }
-    fn head(&mut self, head: bool) -> bool {
-        self.slot().transition(head)
-    }
-    fn idle(&mut self, since: straumr_time::Reading) -> bool {
-        self.slot().idle(since)
-    }
-    fn resume(&mut self) {
-        self.slot().resume();
-    }
 }
-impl Runs for Direct<'_> {
+impl Sources for Direct<'_> {
     type Inline = InPlace;
     async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> Result<usize, Failed> {
         self.link.pull(r, b, arrived)
@@ -1156,9 +1102,6 @@ impl Runs for Direct<'_> {
     }
     fn inline(&self) -> Option<InPlace> {
         Some(InPlace(()))
-    }
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.link.remaining().map(drop)
     }
 }
 
@@ -1175,12 +1118,6 @@ struct Line<'d> {
     moved: bool,
 }
 impl h2::Stay for Line<'_> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.wire.alive()
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.wire.phase(phase);
-    }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
         if end.passed(self.wire.link.now()).unwrap_or(true) {
             return Poll::Ready(());
@@ -1195,7 +1132,7 @@ impl h2::Stay for Line<'_> {
         })
     }
     fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.wire.slot().stopping() {
+        if self.wire.life().stopping() {
             self.told = true;
             return Poll::Ready(());
         }
@@ -1246,19 +1183,11 @@ impl<'d> h2::Link for Line<'d> {
         self.output(self.wire.link.flush_at_once())
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if h2::Link::evicted(self) {
+        if self.wire.life().evicted() {
+            self.told = true;
             return Poll::Ready(());
         }
         Poll::Pending
-    }
-    fn evicted(&mut self) -> bool {
-        let evicted = self.wire.slot().evicted();
-        self.told |= evicted;
-        evicted
-    }
-    fn report(&mut self, failed: Failed) -> Result<(), Failed> {
-        self.wire.slot().failure(failed);
-        Ok(())
     }
     /// The slot has the descriptor for as long as there is a connection, so it is shut here.
     fn release(self) -> Ashore<'d> {
@@ -1279,12 +1208,6 @@ struct Ashore<'d> {
     told: bool,
 }
 impl h2::Stay for Ashore<'_> {
-    fn alive(&self) -> Result<(), Cancelled> {
-        self.io.remaining().map(drop)
-    }
-    fn phase(&mut self, phase: Phase) {
-        self.io.phase(phase);
-    }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
         if end.passed(self.io.now()).unwrap_or(true) {
             return Poll::Ready(());
@@ -1299,7 +1222,7 @@ impl h2::Stay for Ashore<'_> {
         })
     }
     fn poll_stop(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        if self.io.slot().is_some_and(Slot::stopping) {
+        if self.io.life().stopping() {
             self.told = true;
             return Poll::Ready(());
         }
@@ -1932,7 +1855,7 @@ impl Read for Stream {
             || {
                 // Asked first: an abort is a stop too, and must not pass for
                 // one that leaves time to say goodbye.
-                let stopping = !told && link.slot().stopping();
+                let stopping = !told && link.io.life().stopping();
                 let outer = link.io.end()?;
                 if stopping {
                     // Before any input, or a peer that never stops sending would keep it back.

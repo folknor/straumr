@@ -39,13 +39,12 @@
 //! come by.
 use super::park::{Interest, Poller, Reason, Times};
 use crate::ConnectionKey;
+#[cfg(test)]
+use crate::blocking::ShutdownHandle;
 use crate::tuning::web::DEEPEST_CAUSE;
 use crate::{
     Cancelled,
-    blocking::{
-        ShutdownHandle,
-        endpoint::{Endpoint, PACE, SAMPLE},
-    },
+    blocking::endpoint::{Endpoint, PACE, SAMPLE},
     exchange::BLOCK,
     failure::shown,
     locks::OutboxLock,
@@ -73,9 +72,7 @@ pub(crate) struct Outbox {
     key: ConnectionKey,
     poller: Weak<Poller>,
     /// Not the slot: a pump that is late to look must not keep it taken.
-    stop: ShutdownHandle,
-    total: Deadline,
-    clock: Arc<dyn Clock>,
+    limits: crate::life::Limits,
     limit: usize,
     state: OutboxLock<State>,
     /// The queue is empty, or never will be, or nothing more is taken.
@@ -145,18 +142,14 @@ impl Outbox {
     pub fn new(
         (socket, key): (Endpoint, ConnectionKey),
         poller: &Arc<Poller>,
-        stop: ShutdownHandle,
-        total: Deadline,
-        clock: Arc<dyn Clock>,
+        limits: crate::life::Limits,
         (limit, timeout): (usize, straumr_time::Timeout),
     ) -> Arc<Self> {
         Arc::new(Self {
             socket,
             key,
             poller: Arc::downgrade(poller),
-            stop,
-            total,
-            clock,
+            limits,
             limit: Self::capacity(limit),
             state: OutboxLock::new(State {
                 queue: VecDeque::new(),
@@ -281,16 +274,16 @@ impl Outbox {
     }
 
     pub fn now(&self) -> straumr_time::Reading {
-        straumr_time::now(self.clock.as_ref())
+        straumr_time::now(self.limits.clock().as_ref())
     }
 
     /// Whether an instant of this clock is one of its own.
     pub fn keeps(&self, clock: &Arc<dyn Clock>) -> bool {
-        straumr_time::same_time(clock, &self.clock)
+        straumr_time::same_time(clock, self.limits.clock())
     }
     /// See [`Clocks::look`](crate::Clocks::look).
     pub fn look(&self) -> straumr_time::Remaining {
-        crate::clock::look(&*self.clock)
+        crate::clock::look(self.limits.clock().as_ref())
     }
 
     /// Whether a read is still owed since one was refused.
@@ -447,7 +440,7 @@ impl Outbox {
             let sleeper = sleeper.get_or_insert_with(|| {
                 Sleeper::new(
                     Arc::clone(self),
-                    straumr_time::BlockingClock::require(Arc::clone(&self.clock)),
+                    straumr_time::BlockingClock::require(Arc::clone(self.limits.clock())),
                 )
             });
             // real-time: a stop can cut the time short, and tells nobody here.
@@ -543,7 +536,7 @@ impl Outbox {
     /// What is left of the time that ends the connection however fast the peer
     /// reads.
     fn cutoff(&self, now: straumr_time::Reading) -> Result<straumr_time::Remaining, Cancelled> {
-        let (now, end) = crate::time::budget(self.total, self.stop.check(|| now))?;
+        let (now, end) = self.limits.sample(|| now)?;
         Ok(end
             .left(now)
             .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO)))
@@ -747,15 +740,10 @@ impl Pump {
         let Some(poller) = outbox.poller.upgrade() else {
             return;
         };
-        let stop = outbox.stop.deadline();
-        let end = match stop {
-            Ok(end) => outbox
-                .date()
-                .earlier(end)
-                .and_then(|end| end.earlier(outbox.total))
-                .unwrap_or_else(|| Deadline::At(outbox.now())),
-            Err(_) => Deadline::At(outbox.now()),
-        };
+        let stop = outbox.limits.deadline();
+        let end = stop
+            .map(|end| crate::time::first(outbox.date(), end))
+            .unwrap_or_else(|_| Deadline::At(outbox.now()));
         let interest = if self.paused {
             Interest::Later
         } else {
@@ -784,7 +772,7 @@ impl Pump {
             poller.forget(outbox.key.id);
         } else if failed {
             poller.hurry(outbox.key.id);
-        } else if outbox.stop.deadline() != stop {
+        } else if outbox.limits.deadline() != stop {
             poller.recall(registration);
         }
     }
@@ -824,7 +812,7 @@ impl Pump {
             let error = match sent {
                 Ok(_) if state.queue.is_empty() => break state,
                 Ok(Offer::Full) if last => {
-                    let cut = outbox.stop.deadline().err();
+                    let cut = outbox.limits.drain().err();
                     cut.unwrap_or(Cancelled::Forced).into()
                 }
                 Ok(Offer::Full) => {
@@ -882,7 +870,7 @@ impl Drop for Pump {
         };
         // If the server has cut the connection off, that is why. No clock is
         // asked, in what may be an unwinding.
-        let cut = outbox.stop.deadline().err();
+        let cut = outbox.limits.drain().err();
         let mut state = outbox.lock();
         if let Some(reason) = cut
             && state.usable().is_ok()

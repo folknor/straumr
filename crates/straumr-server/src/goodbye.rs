@@ -1,11 +1,9 @@
 //! How a connection is closed, on every driver.
 use crate::time::{Halt, Transfer};
-use crate::{Cancelled, Phase, TransportConfig, events::Whose, failure::Failed, time::Deadline};
+use crate::{Phase, TransportConfig, failure::Failed, life::Life, time::Deadline};
 #[cfg(test)]
 use std::io;
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
 
 pub(crate) use straumr_time::WriteEnd;
 
@@ -61,25 +59,13 @@ pub(crate) enum Place {
 /// What a driver does to close a connection. In which order, and what becomes of an error, is
 /// for [`close`] to say.
 pub(crate) trait Closes {
-    /// Whoever cuts this off goes by the phase.
-    fn enter(&mut self, phase: Phase);
-    /// The connection closes by itself from here on.
-    fn leave_place(&mut self) -> Place;
-    fn now(&self) -> straumr_time::Reading;
-    /// Whom to report for.
-    fn whose(&self) -> &Whose;
     /// Whether there may be more to discard, if `unread` is what the exchange knows of that.
     fn has_input(&self, unread: bool) -> bool;
-    /// Whether the server stops, and so ends the connection itself.
-    fn is_stopping(&self) -> bool;
     /// Half-close the socket behind all output, in that `time` and that of the connection. Gives
     /// the start of it.
     async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading>;
     /// The same as far as there is room for it now.
     async fn finish_now(&mut self, time: straumr_time::Timeout);
-    /// Whether it is the end of the connection itself that is behind the `error` of a
-    /// [`skip`](Self::skip).
-    fn over(&self, error: &Halt) -> Option<Cancelled>;
     /// Read input that nobody wants.
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize>;
 }
@@ -93,23 +79,34 @@ pub(crate) trait Closes {
 /// The output is ended even if nothing is to be discarded. A peer that uploads past either cap
 /// may still see a reset. A successful flush never proves delivery.
 pub(crate) async fn close(
+    life: &Life,
     wire: &mut impl Closes,
     goodbye: Goodbye,
     cfg: &TransportConfig,
 ) -> Result<(), Failed> {
-    wire.enter(if goodbye.purpose == Purpose::CompleteReply {
+    complete(life, || life.leave(), wire, goodbye, cfg).await
+}
+
+async fn complete(
+    life: &Life,
+    leave: impl FnOnce() -> Place,
+    wire: &mut impl Closes,
+    goodbye: Goodbye,
+    cfg: &TransportConfig,
+) -> Result<(), Failed> {
+    life.phase(if goodbye.purpose == Purpose::CompleteReply {
         Phase::Response
     } else {
         Phase::Linger
     });
-    let place = wire.leave_place();
+    let place = leave();
     let time = goodbye.time(cfg);
     let start = if goodbye.purpose == Purpose::CompleteReply {
         // No other peer gets the place of a connection with a reply under way. If the server
         // has shut the socket, the reply is not whole.
         let ended = wire.finish(time).await;
         ended.map_err(|error| Failed::from(error).during(Phase::Response))?;
-        wire.now()
+        life.time()
     } else {
         match place {
             Place::Shut => return Ok(()),
@@ -122,13 +119,13 @@ pub(crate) async fn close(
         // The time for what is unread starts together with that of the output.
         match wire.finish(time).await {
             Ok(start) => start,
-            Err(_) if goodbye.purpose == Purpose::ExcusedCleanup || wire.is_stopping() => {
+            Err(_) if goodbye.purpose == Purpose::ExcusedCleanup || life.stopping() => {
                 return Ok(());
             }
             Err(error) => return crate::failure::goodbye(Err(error)),
         }
     };
-    wire.enter(Phase::Linger);
+    life.phase(Phase::Linger);
     if cfg.linger_timeout.is_zero() || !wire.has_input(goodbye.unread) {
         return Ok(());
     }
@@ -147,31 +144,38 @@ pub(crate) async fn close(
                 let Err(failed) = crate::failure::goodbye(Err(error)) else {
                     return Ok(());
                 };
-                let over = wire.over(&failed.error);
+                let observed = life.alive().err();
+                let over = match failed.error {
+                    Halt::Over(reason) => Some(reason),
+                    _ => observed,
+                };
                 // Last, since a clock that is asked for that can itself stop the server.
-                if goodbye.purpose == Purpose::ExcusedCleanup || wire.is_stopping() {
+                if goodbye.purpose == Purpose::ExcusedCleanup || life.stopping() {
                     return Ok(());
                 }
                 if let Some(over) = over {
                     return Err(Failed::from(over));
                 }
                 // Anything else is told, and has not failed the connection.
-                wire.whose().failure(Phase::Linger, failed);
+                life.whose().failure(Phase::Linger, failed);
                 return Ok(());
             }
         }
     }
-    wire.whose().linger_limit();
+    life.whose().linger_limit();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FailureCause, ListenerEvent, events::EventSink};
+    use crate::{
+        Cancelled, FailureCause, ListenerEvent,
+        events::{EventSink, Whose},
+    };
     use std::{
-        cell::Cell,
         pin::pin,
+        sync::Arc,
         sync::mpsc,
         task::{Context, Poll, Waker},
     };
@@ -186,55 +190,39 @@ mod tests {
         skip: fn() -> Transfer<usize>,
         /// When the server stops: never, or before this many calls are done.
         stop: Option<usize>,
-        now: straumr_time::Reading,
+        clock: Arc<straumr_test_support::HandClock>,
+        source: crate::StopSource,
+        life: Option<Life>,
         calls: Vec<&'static str>,
         ends: Vec<Deadline>,
         time: straumr_time::Timeout,
-        whose: Whose,
-        /// Whether it was asked what is behind an error.
-        asked: Cell<bool>,
     }
     impl Script {
         fn call(&mut self, name: &'static str) {
+            let phase = self.life.as_ref().unwrap().current();
+            if name == "skip" {
+                assert_eq!(phase, Phase::Linger);
+            }
+            if self.calls.is_empty() || name == "skip" {
+                self.calls.push(match phase {
+                    Phase::Response => "response",
+                    Phase::Linger => "linger",
+                    other => panic!("{other:?}"),
+                });
+            }
             self.calls.push(name);
-            self.now += SECOND;
+            self.clock.advance(SECOND);
+            if self.stop.is_some_and(|n| self.ends.len() + 1 >= n) {
+                self.source.stop();
+            }
         }
     }
     impl Closes for Script {
-        fn enter(&mut self, phase: Phase) {
-            self.calls.push(match phase {
-                Phase::Response => "response",
-                Phase::Linger => "linger",
-                other => panic!("{other:?}"),
-            });
-        }
-        fn leave_place(&mut self) -> Place {
-            self.place
-        }
-        fn now(&self) -> straumr_time::Reading {
-            self.now
-        }
-        fn whose(&self) -> &Whose {
-            &self.whose
-        }
         fn has_input(&self, unread: bool) -> bool {
             unread
         }
-        fn is_stopping(&self) -> bool {
-            let phases = ["response", "linger"];
-            let done = self.calls.iter().filter(|name| !phases.contains(name));
-            let done = done.count() + usize::from(self.asked.get());
-            self.stop.is_some_and(|stop| done >= stop)
-        }
-        fn over(&self, error: &Halt) -> Option<Cancelled> {
-            self.asked.set(true);
-            match error {
-                Halt::Over(r) => Some(*r),
-                _ => None,
-            }
-        }
         async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading> {
-            let start = self.now;
+            let start = self.clock.time();
             self.time = time;
             self.call("finish");
             (self.finish)().map(|()| start)
@@ -254,32 +242,49 @@ mod tests {
             finish: || Ok(()),
             skip: || Ok(0),
             stop: None,
-            now: straumr_time::TimeBase::System.reading(Instant::now()),
+            clock: straumr_test_support::HandClock::new(),
+            source: crate::StopSource::new(),
+            life: None,
             calls: Vec::new(),
             ends: Vec::new(),
             time: Duration::ZERO.into(),
-            whose: Whose::default(),
-            asked: Cell::new(false),
         }
     }
     /// How it ended, and the failures that were told apart from that.
     fn run(wire: &mut Script, goodbye: Goodbye) -> (Result<(), Failed>, Vec<ListenerEvent>) {
         let (tx, events) = mpsc::sync_channel(4);
         let sink = EventSink::new(tx);
-        wire.whose = Whose {
+        let whose = Whose {
             events: sink.weak(),
             ..Whose::default()
         };
-        let cfg = TransportConfig {
+        if wire.stop == Some(3) {
+            let source = wire.source.clone();
+            wire.clock = straumr_test_support::HandClock::asked(move |_| source.stop());
+        }
+        if wire.stop == Some(0) {
+            wire.source.stop();
+        }
+        let mut cfg = TransportConfig {
             linger_timeout: straumr_time::Timeout::After(SECOND * 5),
             write_timeout: straumr_time::Timeout::After(SECOND * 9),
             linger_bytes: 2,
             ..TransportConfig::default()
         };
-        let closing = pin!(close(wire, goodbye, &cfg));
-        let Poll::Ready(ended) = closing.poll(&mut Context::from_waker(Waker::noop())) else {
-            panic!("nothing waits here")
+        cfg.clocks.monotonic = Some(wire.clock.handle());
+        let life = Life::own(&cfg, wire.clock.time(), whose, wire.source.token());
+        wire.life = Some(life.clone());
+        let ended = {
+            let place = wire.place;
+            let closing = pin!(complete(&life, || place, wire, goodbye, &cfg));
+            let Poll::Ready(ended) = closing.poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("nothing waits here")
+            };
+            ended
         };
+        if wire.place == Place::Shut && goodbye.purpose != Purpose::CompleteReply {
+            assert_eq!(life.current(), Phase::Linger);
+        }
         (ended, events.try_iter().collect())
     }
     const UNREAD: Goodbye = Goodbye {
@@ -319,7 +324,7 @@ mod tests {
     #[test]
     fn nobody_waits_for_a_client_whose_place_is_gone() {
         for (place, expected) in [
-            (Place::Shut, &["linger"][..]),
+            (Place::Shut, &[][..]),
             (Place::Wanted, &["linger", "finish now"]),
             (Place::Kept, &["linger", "finish", "linger", "skip"]),
         ] {
@@ -346,7 +351,7 @@ mod tests {
     fn the_rest_has_its_own_time_only_behind_a_reply() {
         for (goodbye, time, start) in [(UNREAD, 5, 0), (LAST, 9, 1)] {
             let mut wire = script(Place::Kept);
-            let begun = wire.now;
+            let begun = wire.clock.time();
             assert!(run(&mut wire, goodbye).0.is_ok());
             assert_eq!(wire.time, straumr_time::Timeout::After(SECOND * time));
             assert_eq!(wire.ends, [Deadline::At(begun + SECOND * (start + 5))]);

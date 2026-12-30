@@ -79,6 +79,7 @@ fn guide_server() {
         drain_timeout,
     } = a;
     let blocking::Config {
+        stop: _,
         transport: _,
         exchange: _,
         admission: _,

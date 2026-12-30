@@ -8,7 +8,7 @@ use crate::{
     web::{
         App, Config, Reader, Reply, Request, Whose,
         blocks::{Block, Blocks},
-        drive::{self, Runs, Unsent, disagree},
+        drive::{self, Runs, Sources, Unsent, disagree},
         quiet::{self, Patience, Wait},
         reply::CheckedTrailers,
         stage::{Stage, Started, furnish},
@@ -34,7 +34,7 @@ use straumr_time::Clock;
 pub(super) struct Job<A> {
     pub reply_to: super::ReplyTo,
     pub app: A,
-    pub timed_sources: bool,
+    pub terms: quiet::Terms,
     /// Until it runs.
     pub req: Option<Request>,
     pub mail: Arc<Mail>,
@@ -76,7 +76,7 @@ impl<A: Deref<Target = App>> Job<A> {
     async fn work(&mut self) -> Result<(), Option<Failed>> {
         let Self {
             reply_to,
-            timed_sources,
+            terms,
             app,
             req,
             mail,
@@ -101,7 +101,7 @@ impl<A: Deref<Target = App>> Job<A> {
             let mut page = Page {
                 mail,
                 cfg,
-                timed_sources: *timed_sources,
+                terms: terms.clone(),
             };
             match answer(&mut page, app, whose, *reply_to, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
@@ -136,7 +136,7 @@ fn learned(error: Option<&io::Error>, state: &UploadState, mail: &Mail) -> bool 
 
 /// Where the reply to one request is made.
 struct Page<'a> {
-    timed_sources: bool,
+    terms: quiet::Terms,
     mail: &'a Mail,
     cfg: &'a Config,
 }
@@ -150,18 +150,17 @@ impl Page<'_> {
 fn gone() -> Cancelled {
     Cancelled::MailboxClosed
 }
-impl Runs for Page<'_> {
+impl Sources for Page<'_> {
     /// Whoever polls this has other requests to see to.
     type Inline = Infallible;
     async fn source(&mut self, source: &mut Reader, out: &mut [u8]) -> Result<usize, Failed> {
-        if !self.timed_sources {
+        let Some((patience, clock)) = &self.terms else {
             return source.read(out).await.map_err(Failed::application);
-        }
-        let clock = self.cfg.transport.clocks.clock();
-        let mut quiet = Patience::of(self.cfg).read(source, clock);
+        };
+        let mut quiet = patience.read(source, clock);
         poll_fn(|cx: &mut Context<'_>| {
-            if let Poll::Ready(read) = quiet.poll(cx, out) {
-                return Poll::Ready(quiet::told(read));
+            if let Poll::Ready(read) = quiet.checked(cx, out, || self.alive()) {
+                return Poll::Ready(read);
             }
             match quiet.wait() {
                 Wait::Again => straumr_time::repoll(cx.waker()),
@@ -172,10 +171,10 @@ impl Runs for Page<'_> {
         .await
     }
     fn patience(&self) -> Option<(Patience, Arc<dyn Clock>)> {
-        let clock = self.cfg.transport.clocks.clock();
-        self.timed_sources
-            .then(|| (Patience::of(self.cfg), Arc::clone(clock)))
+        self.terms.clone()
     }
+}
+impl Runs for Page<'_> {
     fn alive(&self) -> Result<(), Cancelled> {
         if self.mail.is_over() {
             return Err(gone());

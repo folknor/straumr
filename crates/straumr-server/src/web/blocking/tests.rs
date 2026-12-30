@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cancelled;
 #[cfg(feature = "tls")]
 use crate::clock::system;
 use crate::web::body::ReadMode;
@@ -143,6 +144,7 @@ fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
             cfg.transport.clone(),
             cfg.transport.clocks.now(),
             super::super::Whose::default(),
+            Default::default(),
         ),
         patience: crate::web::quiet::Patience::of(cfg),
         on_disconnect: cfg.on_disconnect,
@@ -479,26 +481,21 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         )
         .unwrap();
         let cell = Arc::new(ParkCell::default());
-        let life = Life::new(
+        let life = Life::attached(
             &Config::default().transport,
             straumr_time::TimeBase::System.reading(Instant::now()),
-            Some(&slot),
+            &slot,
         );
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
-            slot.handle(),
-            Deadline::Never,
-            system(),
+            crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
             (usize::MAX, straumr_time::Timeout::Off),
         );
-        let (owned, inner) = (Arc::clone(&slot), Arc::clone(&cell));
+        let inner = Arc::clone(&cell);
+        let limits = life.limits().clone();
         let future = Box::pin(async move {
-            let mut ending = Ending {
-                slot: &owned,
-                cut: Cut::Life(life),
-                done: false,
-            };
+            let mut ending = crate::life::Guard::new(&life);
             let ask = if queued {
                 // It is out by the time anybody could wait for it.
                 Ask::Sent(Times::default(), outbox)
@@ -514,8 +511,9 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
             if !own {
                 std::future::poll_fn(|_| inner.wait::<()>(Ask::called())).await;
             }
-            ending.done = true;
-            owned.failure(Failed::application(io::Error::other("the session's own")));
+            ending.finish(Err(Failed::application(io::Error::other(
+                "the session's own",
+            ))));
         });
         let exec = Exec {
             future,
@@ -527,7 +525,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
             }),
             poller,
             leave: crate::web::sync::Scope::new(),
-            end: Deadline::Never,
+            limits,
             crowd: Crowd::default(),
             slot: Arc::clone(&slot),
         };
@@ -557,9 +555,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         let outbox = Outbox::new(
             (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
-            slot.handle(),
-            Deadline::Never,
-            system(),
+            crate::life::Limits::listener(slot.handle(), Deadline::Never, system()),
             (usize::MAX, straumr_time::Timeout::Off),
         );
         let output = Arc::clone(&outbox);
@@ -571,15 +567,17 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
             Err(io::Error::other("the session's own"))
         };
         let cell = ParkCell::default();
-        let clock = system();
-        let times = (Deadline::Never, &*clock);
-        let session = parked(
+        let life = Life::attached(
+            &Config::default().transport,
+            straumr_time::Reading::system(),
             &slot,
+        );
+        let session = parked(
             open,
             Arc::default(),
             &cell,
             Owner(Arc::clone(&outbox)),
-            times,
+            &life,
         );
         let mut session = std::pin::pin!(session);
         let mut cx = Context::from_waker(Waker::noop());
@@ -629,7 +627,7 @@ fn a_taken_socket_tracks_the_write_allowance() {
     let link = Socket::open(
         &slot,
         crate::Admission::default(),
-        cfg.transport.clocks.now(),
+        Life::attached(&cfg.transport, cfg.transport.clocks.now(), &slot),
         &cfg,
     )
     .map_err(Failed::into_error)
@@ -731,16 +729,12 @@ fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
     ] {
         let (slot, events, _peer) = admitted();
         slot.phase(phase);
-        let life = Life::new(
+        let life = Life::attached(
             &Config::default().transport,
             straumr_time::TimeBase::System.reading(Instant::now()),
-            Some(&slot),
+            &slot,
         );
-        let ending = Ending {
-            slot: &slot,
-            cut: Cut::Life(life),
-            done: false,
-        };
+        let ending = crate::life::Guard::new(&life);
         slot.meet(Fate::Forced);
         drop(ending);
         let cut = (phase, FailureCause::Cancelled(Cancelled::Forced));
@@ -861,5 +855,45 @@ fn an_unserved_web_server_stops_even_with_a_handle_left() {
         assert!(flag.take());
         assert!(Pin::new(&mut stopped).poll(&mut cx).is_ready());
         assert!(handle.token().stopping());
+    }
+}
+
+/// A task may disappear between any two HTTP/2 polls. An excuse is
+/// provisional, but a report or the release of the socket is final.
+#[cfg(feature = "tls")]
+#[test]
+fn a_parked_connection_reports_only_unfinished_work() {
+    use crate::blocking::listener::Fate;
+    for (revoke, settled, expected) in [
+        (false, None, vec![]),
+        (
+            true,
+            None,
+            vec![crate::FailureCause::Cancelled(Cancelled::Forced)],
+        ),
+        (true, Some(false), vec![]),
+        (true, Some(true), vec![crate::FailureCause::Transport]),
+    ] {
+        let (slot, events, _peer) = admitted();
+        let cfg = crate::TransportConfig::default();
+        let life = Life::attached(&cfg, cfg.clocks.now(), &slot);
+        life.phase(Phase::Response);
+        let guard = crate::life::Guard::new(&life);
+        life.excuse(true);
+        if let Some(failed) = settled {
+            life.settle(failed.then(|| Failed::wire(io::ErrorKind::BrokenPipe.into())));
+        }
+        if revoke {
+            life.excuse(false);
+        }
+        slot.meet(Fate::Forced);
+        drop(guard);
+        assert_eq!(
+            failures(&events),
+            expected
+                .into_iter()
+                .map(|cause| (Phase::Response, cause))
+                .collect::<Vec<_>>()
+        );
     }
 }

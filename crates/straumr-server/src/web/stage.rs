@@ -3,7 +3,7 @@
 //! that. The driver [starts](Stage::start) it behind the head, or just before.
 //!
 //! A body that runs in place carries the driver's permission to block
-//! ([`Runs::Inline`]), which a driver that may not block cannot have. A worker that is
+//! ([`super::drive::Sources::Inline`]), which a driver that may not block cannot have. A worker that is
 //! reserved comes with the work it was reserved for.
 use super::{
     Whose,
@@ -246,6 +246,14 @@ mod tests {
 
     struct Never;
     impl Runs for Never {
+        fn alive(&self) -> Result<(), crate::Cancelled> {
+            Ok(())
+        }
+    }
+    impl crate::web::drive::Sources for Never {
+        fn patience(&self) -> crate::web::quiet::Terms {
+            None
+        }
         type Inline = Infallible;
     }
 

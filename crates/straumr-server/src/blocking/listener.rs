@@ -5,7 +5,7 @@
 use super::endpoint::{Bell, Endpoint, Security, Source};
 use super::*;
 use crate::goodbye::Place;
-use crate::locks::{AcceptWakeLock, BellsLock, PhaseLock};
+use crate::locks::{AcceptWakeLock, BellsLock};
 #[cfg(feature = "web")]
 use crate::locks::{OnEvictLock, OnStopLock};
 use crate::{
@@ -434,13 +434,13 @@ pub(crate) struct Slot {
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
     pub(crate) seat: Seat<Blocking>,
-    phase: PhaseLock<Phase>,
+    pub(crate) record: crate::life::Record,
     /// A panic of this connection has been reported, or none can come.
     panicked: AtomicBool,
 }
 
 impl Slot {
-    pub(super) fn stop(&self) -> &ShutdownHandle {
+    pub(crate) fn stop(&self) -> &ShutdownHandle {
         &self.events.stop
     }
 
@@ -455,21 +455,15 @@ impl Slot {
             Endpoint::Unix(_) => None,
         }
     }
+    #[cfg(all(test, feature = "web"))]
     pub fn phase(&self, phase: Phase) {
-        *self.phase.lock() = phase;
+        self.record.phase(phase);
     }
     pub fn current(&self) -> Phase {
-        *self.phase.lock()
+        self.record.current()
     }
-    /// Report what ended the connection.
     pub fn failure(&self, failed: Failed) {
-        let current = self.current();
-        if failed.phase.unwrap_or(current) == Phase::Handshake
-            && failed.handshake_interrupted(self.stopping())
-        {
-            return;
-        }
-        self.whose.failure(current, failed);
+        self.record.failure(&self.whose, self.stopping(), failed);
     }
     /// Report a panic, once: whoever unwinds may not be the last to hold this.
     pub fn panicked(&self, phase: Phase) {
@@ -484,16 +478,6 @@ impl Slot {
         self.panicked.store(true, Ordering::Relaxed);
     }
 
-    // Called both before reading the next head and at dispatch, including
-    // protocol refusals. Stop cannot miss the transition back to idle.
-    pub fn transition(&self, reading_head: bool) -> bool {
-        if reading_head {
-            self.seat.begin_head()
-        } else {
-            self.seat.claim()
-        }
-    }
-
     /// The connection is about to close by itself, so from here on nobody
     /// makes it do so but by force. If the server has shut the socket already, there
     /// is nothing left to shut, and macOS makes an error of trying. One that was evicted
@@ -505,18 +489,6 @@ impl Slot {
             (false, true) => Place::Wanted,
             (false, false) => Place::Kept,
         }
-    }
-
-    /// Between requests, `since` then, anybody may have the place. False if
-    /// somebody has it.
-    pub fn idle(&self, since: straumr_time::Reading) -> bool {
-        self.seat.idle(since)
-    }
-
-    /// Something has come, after which the connection is idle no more. If that
-    /// was too late, the next read or [`transition`](Self::transition) says so.
-    pub fn resume(&self) {
-        self.seat.resume();
     }
 
     /// Whom to wake, from here on, when a stop leaves this connection less time, and when that is
@@ -568,17 +540,9 @@ impl Slot {
         self.stop().0.stopped()
     }
 
-    /// See [`ShutdownHandle::check`].
-    pub(crate) fn check(
-        &self,
-        clock: impl FnOnce() -> straumr_time::Reading,
-    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
-        self.stop().check(clock)
-    }
-
     #[cfg(feature = "tls")]
     pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
-        let (now, end) = self.check(|| self.stop().now())?;
+        let (now, end) = self.stop().check(|| self.stop().now())?;
         Ok(end.left(now).expect("one server clock"))
     }
 }
@@ -618,7 +582,7 @@ impl Slot {
             socket,
             seat,
             events,
-            phase: PhaseLock::new(Phase::Setup),
+            record: Default::default(),
         }
     }
     pub fn set_drain(&self, drain: straumr_time::Timeout) {
@@ -1030,7 +994,7 @@ where
             socket,
             seat,
             events: self.events.clone(),
-            phase: PhaseLock::new(Phase::Setup),
+            record: Default::default(),
         };
         let transport = &self.transport;
         if let Err(error) = slot.socket().setup(transport.tcp, transport.write_timeout) {

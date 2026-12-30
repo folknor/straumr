@@ -1,13 +1,11 @@
 use super::*;
 
 /// A stream of the caller's whose every call can do anything.
-#[cfg(feature = "web")]
 struct Own<'a> {
     read: &'a dyn Fn(&mut [u8], Duration) -> io::Result<usize>,
     finish: &'a dyn Fn() -> io::Result<()>,
     output: &'a std::cell::RefCell<Vec<u8>>,
 }
-#[cfg(feature = "web")]
 impl Stream for Own<'_> {
     fn read_within(
         &mut self,
@@ -195,5 +193,75 @@ fn a_connection_that_nobody_can_stop_waits_in_one_go() {
         let served = crate::web::serve_connection(stream, &app, config, info, Default::default());
         assert!(served.is_ok());
         assert_eq!(*waited.borrow(), expected);
+    }
+}
+
+/// A stop can come before the first read, with the head, or once the
+/// callback owns the request. Only the last case owes a final reply.
+#[test]
+fn a_callback_stops_at_the_claim_even_with_a_pipeline() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum At {
+        Before,
+        Read,
+        Claimed,
+    }
+    for at in [At::Before, At::Read, At::Claimed] {
+        let source = crate::StopSource::new();
+        let output = Default::default();
+        let (reads, calls, ends) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let input = [EXPECT, b"abc", GET].concat();
+        let stream = Own {
+            read: &|buf, _| {
+                assert_eq!(reads.replace(reads.get() + 1), 0);
+                if at == At::Read {
+                    source.stop();
+                }
+                buf[..input.len()].copy_from_slice(&input);
+                Ok(input.len())
+            },
+            finish: &|| {
+                ends.set(ends.get() + 1);
+                Ok(())
+            },
+            output: &output,
+        };
+        if at == At::Before {
+            source.stop();
+        }
+        let mut cfg = Config {
+            stop: source.token(),
+            ..Default::default()
+        };
+        cfg.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        let (tx, events) = mpsc::sync_channel(4);
+        serve_connection(
+            stream,
+            cfg,
+            ConnectionInfo::default(),
+            EventSink::new(tx),
+            |_| {
+                calls.set(calls.get() + 1);
+                source.stop();
+                Decision::ReadBody(|body: Collected| {
+                    assert_eq!(body.unwrap(), b"abc");
+                    Response::new(crate::FinalStatus::NO_CONTENT)
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.get(), i32::from(at != At::Before));
+        assert_eq!(calls.get(), i32::from(at == At::Claimed));
+        assert_eq!(ends.get(), 1);
+        assert!(events.try_recv().is_err());
+        let sent = String::from_utf8(output.take()).unwrap();
+        if at == At::Claimed {
+            assert!(
+                sent.contains("HTTP/1.1 204 ") && sent.contains("connection: close"),
+                "{sent}"
+            );
+        } else {
+            assert!(sent.is_empty(), "{at:?} {sent}");
+        }
     }
 }
