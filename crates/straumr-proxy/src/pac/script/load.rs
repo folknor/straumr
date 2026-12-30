@@ -12,6 +12,7 @@ use straumr_time::Cutoff;
 pub(super) mod discovery;
 /// What became of a source, and at which candidate if it was searched for.
 pub(super) struct Judged {
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(super) generation: crate::pac::Generation,
     pub(super) retention: Retention,
     pub(super) discovery: crate::PacDiscovery,
@@ -66,6 +67,7 @@ pub(super) fn load_source(
         }
     };
     Judged {
+        #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         generation: Default::default(),
         retention: Retention::Keep,
         discovery: source.discovery(),

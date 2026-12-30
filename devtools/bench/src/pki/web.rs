@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use straumr_crypto::keys::AnyPrivateKey;
 use straumr_tls::tls::{
     CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
-    ClientPolicy, Connection, Error, Identity, IssuerPolicy, PeerCertificates, RootCertStore,
-    ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
+    ClientPolicy, Connection, Error, Identity, IssuerPolicy, OcspIndex, PeerCertificates,
+    RootCertStore, ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
 };
 use straumr_tls::x509::{Certificate, Time};
 
@@ -133,7 +133,9 @@ impl Window {
 impl CertificateVerifier for Window {
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
         let wrong = |what: &str| VerifierError::unavailable(std::io::Error::other(what.to_owned()));
-        if peer.ocsp_response(0) != self.staple.as_deref() || peer.ocsp_response(1).is_some() {
+        if peer.ocsp_response(OcspIndex(0)) != self.staple.as_deref()
+            || peer.ocsp_response(OcspIndex(1)).is_some()
+        {
             return Err(wrong(
                 "the handshake has other staples than the server sent",
             ));

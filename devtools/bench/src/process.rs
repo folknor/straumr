@@ -127,6 +127,7 @@ pub(crate) fn record(reader: &mut impl io::BufRead) -> io::Result<Option<String>
 pub struct Lines(pub Receiver<Result<String, Failure>>);
 impl Lines {
     /// For a peer that enforces its own progress deadline.
+    #[cfg(any(test, target_os = "linux"))]
     pub fn unbounded_next(&self, what: &str) -> Result<String, Failure> {
         self.0
             .recv()

@@ -52,7 +52,6 @@ pub fn own(report: &mut crate::common::Report) -> Outcome {
 
 /// A run on the host network cannot be compared with an isolated run.
 #[cfg(not(target_os = "linux"))]
-#[expect(clippy::unnecessary_wraps, reason = "on Linux it can fail")]
 pub fn own(_: &mut crate::common::Report) -> Outcome {
     Err("network isolation requires Linux namespaces".into())
 }

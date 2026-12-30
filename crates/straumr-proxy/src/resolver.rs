@@ -1080,11 +1080,14 @@ impl ResolverBuilder {
     }
 
     /// Nothing is read from the system until the first lookup.
-    pub fn build(mut self) -> Resolver {
+    pub fn build(self) -> Resolver {
+        let options = self.options;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut options = options;
         let session = EnvironmentSnapshot::process();
         #[cfg(all(unix, not(target_os = "macos")))]
-        if !self.options.helpers.is_pinned() {
-            self.options.helpers = HelperEnvironment::session(&session);
+        if !options.helpers.is_pinned() {
+            options.helpers = HelperEnvironment::session(&session);
         }
         let vars = self.environment.map_or(session, |vars| {
             EnvironmentSnapshot::new(vars, cfg!(windows))
@@ -1111,8 +1114,8 @@ impl ResolverBuilder {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         let desktop = crate::input::DesktopEnvironment::from_snapshot(vars);
-                        self.options.desktop_issues = desktop.issues.clone();
-                        let helpers = self.options.helpers.clone();
+                        options.desktop_issues = desktop.issues.clone();
+                        let helpers = options.helpers.clone();
                         live(Arc::new(move |end| {
                             crate::system::read_posix(end, &desktop, &helpers)
                         }))
@@ -1126,7 +1129,7 @@ impl ResolverBuilder {
                 source,
             }))
         };
-        self.options.build(kind)
+        options.build(kind)
     }
 }
 

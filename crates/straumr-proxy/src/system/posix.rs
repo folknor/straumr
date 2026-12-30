@@ -6,7 +6,9 @@ use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-use straumr_diagnostics::{Event, ProxyHelperQuery, report};
+use straumr_diagnostics::ProxyHelperQuery;
+#[cfg(all(unix, not(target_os = "macos")))]
+use straumr_diagnostics::{Event, report};
 
 mod gnome;
 mod kde;

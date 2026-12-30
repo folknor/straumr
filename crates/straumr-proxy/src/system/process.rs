@@ -23,7 +23,7 @@ use straumr_diagnostics::{
 };
 use straumr_time::Cutoff;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use straumr_diagnostics::ProxyHelperQuery;
 static HELPERS: Capacity = Capacity::new(helper::READERS);
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
