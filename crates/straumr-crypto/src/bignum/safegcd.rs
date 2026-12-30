@@ -112,6 +112,10 @@ pub(crate) struct SafegcdModulus<const LIMBS: usize = 4, const S: usize = 5> {
     rounds: usize,
 }
 
+/// Scratch for any supported curve. Stable Rust cannot use `limbs62(L)`
+/// as a generic array length. Only the active prefix participates in divsteps.
+pub(crate) type CurveModulus<const L: usize> = SafegcdModulus<L, { limbs62(9) }>;
+
 /// The signed-62 limbs for numbers of `limbs` 64-bit limbs. That leaves 2 to 62
 /// bits above the number (2 for 30 limbs), so a value of the `(−2m, m)` range of the
 /// Bézout coefficients has a top limb of at most 2⁶¹ in size.
@@ -662,7 +666,7 @@ mod tests {
     /// signed-62 conversions round-trip; the round counts match the bound.
     fn wide_matches_fermat<const L: usize>(name: &str, h: &str, rounds: usize, rng: &mut Stream) {
         let m = hex_wide::<L>(h);
-        let sg = SafegcdModulus::<L, { limbs62(9) }>::new(&m);
+        let sg = CurveModulus::<L>::new(&m);
         assert_eq!(sg.rounds, rounds, "{name}");
         assert_eq!(round_trip(m.as_limbs()), *m.as_limbs());
         let mm = MontModulus::new(m);

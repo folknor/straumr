@@ -20,6 +20,7 @@
 
 #[cfg(test)]
 use crate::bignum::BoxedUint;
+use crate::bignum::safegcd::CurveModulus;
 use crate::bignum::{Limb, MontModulus, Uint, adc, inv_mod_2_64, mac, sbb};
 use crate::ct::barrier::mask_from_bit;
 use crate::ct::{Choice, ConstantTimeEq};
@@ -77,10 +78,10 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     #[cfg(test)]
     const B3_MONT: Uint<L> =
         Self::FP.public_to_mont(&Self::FP.add_mod(&Self::FP.add_mod(&Self::B, &Self::B), &Self::B));
-    /// `p − 2`, the Fermat inversion exponent.
-    const P_MINUS_2: Uint<L> = Self::P.wrapping_sub(&Uint::from_u64(2));
-    /// `n − 2`.
-    const N_MINUS_2: Uint<L> = Self::N.wrapping_sub(&Uint::from_u64(2));
+    /// Corrects an inverse of a Montgomery representative back to Montgomery form.
+    const R3_P: Uint<L> = Self::FP.public_to_mont(&Self::R2_P);
+    const FIELD_INVERSE: CurveModulus<L> = CurveModulus::new(&Self::P);
+    const ORDER_INVERSE: CurveModulus<L> = CurveModulus::new(&Self::N);
     /// `(p + 1) / 4`, the square-root exponent when `p ≡ 3 (mod 4)`.
     const SQRT_EXP: Uint<L> = Self::P.adc(&Uint::ONE, 0).0.shr1().shr1();
     /// Bit length of `p`.
@@ -311,50 +312,33 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         self.mul(x, &Uint::ONE)
     }
 
-    /// `base^exp` in Montgomery form under `mul` (identity `one`), for a
-    /// **public** exponent of at most `bits` bits: fixed 4-bit windows, the
-    /// table indexed directly (the index is a function of the public
-    /// exponent alone), so the operation sequence and access pattern never
-    /// depend on the (possibly secret) base. Every exponent here is a curve
-    /// constant (`p − 2`, `n − 2`, `(p + 1) / 4`) or derived from `p`.
-    fn pow_mont<F: Fn(&Uint<L>, &Uint<L>) -> Uint<L>>(
-        base: &Uint<L>,
-        exp: &Uint<L>,
-        bits: usize,
-        mul: F,
-        one: &Uint<L>,
-    ) -> Uint<L> {
-        let mut table = [*one; 16];
+    /// Candidate square root for decompression, using four-bit windows
+    /// of the public exponent (p + 1) / 4. The caller checks its square.
+    fn sqrt_candidate(&self, base: &Uint<L>) -> Uint<L> {
+        let mut table = [C::ONE_MONT; 16];
         table[1] = *base;
         for i in 2..16 {
-            table[i] = mul(&table[i - 1], base);
+            table[i] = self.mul(&table[i - 1], base);
         }
-        let exp = exp.as_limbs();
-        let mut acc = *one;
-        let mut w = bits.div_ceil(4);
-        while w > 0 {
-            w -= 1;
+        let exp = C::SQRT_EXP;
+        let mut acc = C::ONE_MONT;
+        for w in (0..C::P_BITS.div_ceil(4)).rev() {
             for _ in 0..4 {
-                acc = mul(&acc, &acc);
+                acc = self.mul(&acc, &acc);
             }
             let bit = 4 * w;
-            let idx = ((exp[bit / 64] >> (bit % 64)) & 0xf) as usize;
-            acc = mul(&acc, &table[idx]);
+            let idx = ((exp.as_limbs()[bit / 64] >> (bit % 64)) & 0xf) as usize;
+            acc = self.mul(&acc, &table[idx]);
         }
         table.zeroize();
         acc
     }
 
-    /// `x⁻¹` in Montgomery form by Fermat (`x^(p−2)`; `0 ↦ 0`), constant
-    /// time in `x`.
+    /// Safegcd inverts xR as an integer, giving x⁻¹R⁻¹ (zero for zero).
+    /// One Montgomery product with R³ gives x⁻¹R⁻¹ · R³ · R⁻¹ = x⁻¹R.
     fn invert_mont(&self, x: &Uint<L>) -> Uint<L> {
-        Self::pow_mont(
-            x,
-            &C::P_MINUS_2,
-            C::P_BITS,
-            |a, b| self.mul(a, b),
-            &C::ONE_MONT,
-        )
+        let inverse = Zeroizing::new(C::FIELD_INVERSE.invert(x));
+        self.mul(&inverse, &C::R3_P)
     }
 
     // --- scalar (mod n) arithmetic, plain residues --------------------------
@@ -372,18 +356,9 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         self.mul_n(&Zeroizing::new(self.mul_n(a, b)), &C::R2_N)
     }
 
-    /// `a⁻¹ mod n` (Fermat, `n` prime), constant time in `a`.
+    /// Safegcd takes and returns plain residues modulo the group order.
     pub(crate) fn invert_mod_n(&self, a: &Uint<L>) -> Uint<L> {
-        // Of a nonce, either value gives away the private key.
-        let a_m = Zeroizing::new(self.mul_n(a, &C::R2_N));
-        let inv_m = Zeroizing::new(Self::pow_mont(
-            &a_m,
-            &C::N_MINUS_2,
-            C::N_BITS,
-            |x, y| self.mul_n(x, y),
-            &C::ONE_MONT_N,
-        ));
-        self.mul_n(&inv_m, &Uint::ONE)
+        C::ORDER_INVERSE.invert(a)
     }
 
     // --- points --------------------------------------------------------------
@@ -420,8 +395,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// identity test folds every limb before the verdict, which is public in
     /// every caller: on these prime-order curves `[k]P` is the identity iff
     /// `k ≡ 0 (mod n)` or `P` is - a degenerate scalar or peer the caller
-    /// rejects as an error. The inversion is the constant-time Fermat
-    /// power of [`Self::invert_mont`].
+    /// rejects as an error. [`Self::invert_mont`] runs a fixed divstep schedule.
     pub(crate) fn to_affine(&self, p: &Point<L>) -> Option<(Uint<L>, Uint<L>)> {
         if p.z.is_zero().declassify() {
             return None;
@@ -771,13 +745,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         }
         let xm = self.to_mont(x);
         let rhs = self.rhs_mont(&xm);
-        let ym = Self::pow_mont(
-            &rhs,
-            &C::SQRT_EXP,
-            C::P_BITS,
-            |a, b| self.mul(a, b),
-            &C::ONE_MONT,
-        );
+        let ym = self.sqrt_candidate(&rhs);
         if !self.mul(&ym, &ym).ct_eq(&rhs).declassify() {
             return None;
         }
@@ -955,7 +923,13 @@ mod tests {
                         "{id:?} sub"
                     );
                 }
-                if !a.is_zero() {
+                if a.is_zero() {
+                    assert_eq!(
+                        c.invert_mod_n(&Uint::ZERO),
+                        Uint::ZERO,
+                        "{id:?} zero inverse"
+                    );
+                } else {
                     let want = fq.pow_public(a, PublicExponent(&n.sub(&two)));
                     let a = narrow(a);
                     let inv = c.invert_mod_n(&a);

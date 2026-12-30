@@ -710,20 +710,11 @@ Batina are transcribed twice (`point_add`, `add_mixed` and `double` in `p256.rs`
 
 | | P-256 | P-384 | P-521 |
 |---|---|---|---|
-| Inversion modulo p and n | safegcd | Fermat | Fermat |
 | Variable-base ladder | Jacobian, signed digits, affine table | projective, unsigned digits | same as P-384 |
 | Fixed base | comb | comb | **the general ladder** |
 | Verification | Jacobian, stored odd multiples of G | projective, odd multiples of G made anew each time | same as P-384 |
 | Final comparison | with an inversion | without | without |
 | Dedicated squaring | yes | no | no |
-
-**safegcd for the wide curves is written and tested and not used.** `SafegcdModulus<LIMBS, S>` takes up
-to nine limbs, its module documentation names the round counts for 384 and 521 bits, and
-`matches_fermat_384_and_521` covers both fields and both orders. Production instantiates it for 256
-bits alone (`p256.rs`, `p256_field.rs`, `curve25519/field.rs`). `weierstrass.rs::invert_mont` and
-`invert_mod_n` still do about 384 or 521 squarings and a multiplication for every four bits. A
-signature does two such inversions and a verification does one. This is small, separate and safe to do
-before the rewrite.
 
 Proposal:
 
