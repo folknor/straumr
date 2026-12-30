@@ -189,7 +189,7 @@ fn legacy_sha1_chain_only_under_opt_in() {
             ChainPurpose::Server
         )
         .verify(&[legacy.to_der().to_vec()])),
-        Fault::at(Reason::DisallowedAlgorithm, 0)
+        Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0))
     );
     // Opt-in permits.
     let with_sha1 =
@@ -283,7 +283,7 @@ fn rejects_inner_outer_algid_mismatch() {
             Reason::Malformed(Some(crate::x509::Error::Malformed(
                 crate::x509::Fault::SignatureAlgorithms
             ))),
-            0
+            crate::tls::ChainIndex(0)
         )
     );
 }
@@ -318,7 +318,7 @@ fn rejects_a_key_without_a_permitted_algorithm() {
             ChainPurpose::Server
         )
         .verify(&[cert.to_der().to_vec()])),
-        Fault::at(Reason::DisallowedKey, 0)
+        Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0))
     );
     Verifier::new(
         &store,
@@ -426,7 +426,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::DisallowedAlgorithm, 1)
+        Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(1))
     );
     let with_both = sha256_only
         .permit(crate::signature_registry::AlgorithmId::PssRsaeSha384)
@@ -546,7 +546,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         .verify(&chain)),
         Fault::at(
             Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
-            1
+            crate::tls::ChainIndex(1)
         )
     );
 
@@ -569,7 +569,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
             ChainPurpose::Server
         )
         .verify(&[untrusted.to_der().to_vec()])),
-        Fault::at(Reason::SelfSigned, 0)
+        Fault::at(Reason::SelfSigned, crate::tls::ChainIndex(0))
     );
 
     // PKCS#1 v1.5 under the PSS-restricted CA key: the leaf is signed
@@ -599,7 +599,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         .verify(&[leaf_v15.to_der().to_vec()])),
         Fault::at(
             Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
-            0
+            crate::tls::ChainIndex(0)
         )
     );
     // ... whereas the same certificate under the CA's `rsaEncryption`
@@ -653,7 +653,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         .verify(&[leaf_direct.to_der().to_vec()])),
         Fault::at(
             Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
-            0
+            crate::tls::ChainIndex(0)
         )
     );
     assert!(leaf_direct.verify_signature_with(&ca_sha384).is_err());

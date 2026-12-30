@@ -28,7 +28,7 @@ fn a_text_of_roots_is_added_with_a_report() {
     let report = store.add_all_pem(&text).unwrap();
     assert_eq!((report.accepted, report.loaded, store.len()), (3, 2, 2));
     let indices: alloc::vec::Vec<_> = report.skipped.iter().map(|s| s.index).collect();
-    assert_eq!(indices, [1, 2, 3]);
+    assert_eq!(indices, [1, 2, 3].map(crate::PemIndex));
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     {
         let scratch = straumr_test_support::Scratch::new("mixed-pem");
@@ -80,9 +80,7 @@ fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
     let limited = roots
         .map(AsRef::<[u8]>::as_ref)
-        .find(|der| {
-            super::imposed_names(super::CertSha256(straumr_crypto::hash::sha256(der))).is_some()
-        })
+        .find(|der| super::imposed_names(super::CertSha256::of_der(der)).is_some())
         .unwrap();
     let text = straumr_crypto::der::pem_encode(PemLabel::Certificate, limited);
     let subject = crate::x509::Certificate::decode_checked(limited)
@@ -125,10 +123,7 @@ fn mozilla_bundle() {
     let mut expected = REFUSED.to_vec();
     for root in &report.skipped {
         let why = why(&root.reason);
-        let print = format!(
-            "{}",
-            super::CertSha256(straumr_crypto::hash::sha256(root.der))
-        );
+        let print = format!("{}", super::CertSha256::of_der(root.der));
         let known = expected
             .iter()
             .position(|expected| *expected == (print.as_str(), why.as_str()));
@@ -187,11 +182,14 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
             .anchor::<_, crate::tls::StoreError>(Origin::MANUAL, |_| Ok(()))
             .unwrap();
         let loaded = store
-            .anchors_with_subject(&bare.subject_der)
+            .anchors_with_subject(bare.subject_der.borrow())
             .find(|anchor| anchor.cert_sha256 == bare.cert_sha256)
             .unwrap();
         let listed = expected
-            .get_mut(&(bare.subject_der.clone(), bare.spki_der.clone()))
+            .get_mut(&(
+                bare.subject_der.borrow().as_bytes().to_vec(),
+                bare.spki_der.borrow().as_bytes().to_vec(),
+            ))
             .and_then(Vec::pop)
             .unwrap_or_else(|| panic!("{} is not in webpki-roots", bare.cert_sha256));
         let own = bare.names().cloned();
@@ -289,8 +287,11 @@ fn configured_requires_the_named_bundle() {
         };
         assert!(matches!(
             error,
-            super::RootsError::Unreadable {
-                setting: super::RootSetting::EnvFile,
+            super::RootsError::Stopped {
+                reason: super::LoadStop::Unreadable {
+                    setting: super::RootSetting::EnvFile,
+                    ..
+                },
                 ..
             }
         ));

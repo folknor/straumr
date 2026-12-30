@@ -45,7 +45,7 @@ pub struct OcspResponseBuilder {
     pub(super) next_update: Option<Time>,
     produced_at: Option<Time>,
     /// The issuer's own `Name` TLV, for a response signed by it.
-    issuer_subject_tlv: Vec<u8>,
+    issuer_subject_tlv: crate::x509::EncodedName<Vec<u8>>,
     naming: ResponderNaming,
     /// The certificate that is named as the signer in place of the issuer.
     responder: Option<Vec<u8>>,
@@ -132,7 +132,7 @@ impl OcspResponseBuilder {
             this_update,
             next_update,
             produced_at: None,
-            issuer_subject_tlv: issuer.subject_der()?.to_vec(),
+            issuer_subject_tlv: issuer.subject_der()?.owned(),
             naming: ResponderNaming::Key,
             responder: None,
             #[cfg(test)]
@@ -277,11 +277,11 @@ impl OcspResponseBuilder {
             .transpose()?;
         let (name, key_bits) = match &responder {
             Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
-            None => (&self.issuer_subject_tlv[..], &self.id.target.key.0[..]),
+            None => (self.issuer_subject_tlv.borrow(), &self.id.target.key.0[..]),
         };
         let responder_id = match self.naming {
             ResponderNaming::Key => encode_context::<2>(&encode_octet_string(&sha1(key_bits))),
-            ResponderNaming::Name => encode_context::<1>(name),
+            ResponderNaming::Name => encode_context::<1>(name.as_bytes()),
         };
 
         // ResponseData (omit version, accept the default v1).

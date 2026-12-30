@@ -67,7 +67,9 @@ impl Ends {
     /// A server that insists on one.
     fn asking(&self, v: ProtocolVersion) -> ServerConfigBuilder {
         self.server(v)
-            .client_auth(ClientAuth::new(self.ca.roots(), true).unwrap())
+            .client_auth(
+                ClientAuth::new(self.ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
+            )
             .verification_time(now())
     }
 
@@ -136,7 +138,13 @@ fn asking_under(
     server: ServerConfigBuilder,
 ) -> (Verdict, Verdict) {
     let server = server
-        .client_auth(ClientAuth::new(roots_of(&ends.client.0), true).unwrap())
+        .client_auth(
+            ClientAuth::new(
+                roots_of(&ends.client.0),
+                crate::tls::ClientAuthMode::Required,
+            )
+            .unwrap(),
+        )
         .verification_time(now())
         .policy(|p| p.with_signatures(policy));
     connect(ends.identified(v), server)
@@ -167,7 +175,10 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
         (hears(51), Err(refused))
     );
     let (told, refused) = asking_under(&ends, v, p384, server());
-    assert_eq!(refused, Err(Fault::at(Reason::DisallowedKey, 0).into()));
+    assert_eq!(
+        refused,
+        Err(Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)).into())
+    );
     told.unwrap_err();
 }
 
@@ -211,7 +222,17 @@ fn a_client_sends_no_chain_that_the_server_cannot_take() {
             let client = unverifying_client(v, v).identity(shown);
             // It signs under the same policy.
             let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
-                .client_auth(ClientAuth::new(roots_of(&chain[0]), required).unwrap())
+                .client_auth(
+                    ClientAuth::new(
+                        roots_of(&chain[0]),
+                        if required {
+                            crate::tls::ClientAuthMode::Required
+                        } else {
+                            crate::tls::ClientAuthMode::Optional
+                        },
+                    )
+                    .unwrap(),
+                )
                 .verification_time(now())
                 .policy(|p| p.with_signatures(sha384.clone()));
             let mut server = Connection::server(&server.build().unwrap());
@@ -260,14 +281,24 @@ fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
         for required in [false, true] {
             let server = ends
                 .server(v)
-                .client_auth(ClientAuth::new(roots_of(&leaf), required).unwrap())
+                .client_auth(
+                    ClientAuth::new(
+                        roots_of(&leaf),
+                        if required {
+                            crate::tls::ClientAuthMode::Required
+                        } else {
+                            crate::tls::ClientAuthMode::Optional
+                        },
+                    )
+                    .unwrap(),
+                )
                 .verification_time(now())
                 .policy(|p| p.with_signatures(server_side.clone().permit(listed)))
                 .build()
                 .unwrap();
             let mut server = Connection::server(&server);
             let out = run(&mut Connection::client(&client).unwrap(), &mut server);
-            let unlisted = Fault::at(Reason::DisallowedAlgorithm, 0).into();
+            let unlisted = Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0)).into();
             assert_eq!(out.server, Err(unlisted), "{listed:?} {required}");
         }
     }
@@ -286,7 +317,9 @@ fn tls13_sends_a_fallback_chain_when_the_leaf_can_sign() {
     let client = unverifying_client(v, v).identity(identity);
     let own = self_signed(&CertSigner::Ecdsa(&key), &validity());
     let server = server_builder(v, v, vec![own], SigningKey::Ecdsa(key))
-        .client_auth(ClientAuth::new(roots_of(&leaf), true).unwrap())
+        .client_auth(
+            ClientAuth::new(roots_of(&leaf), crate::tls::ClientAuthMode::Required).unwrap(),
+        )
         .verification_time(now())
         .policy(|p| {
             p.with_signatures(SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384))
@@ -310,7 +343,17 @@ fn client_external_signing_with_disjoint_schemes_sends_no_certificate() {
     for required in [false, true] {
         let client = unverifying_client(v, v).identity(identity.clone());
         let server = server_builder(v, v, vec![own.clone()], SigningKey::Ecdsa(key.clone()))
-            .client_auth(ClientAuth::new(roots_of(&leaf), required).unwrap())
+            .client_auth(
+                ClientAuth::new(
+                    roots_of(&leaf),
+                    if required {
+                        crate::tls::ClientAuthMode::Required
+                    } else {
+                        crate::tls::ClientAuthMode::Optional
+                    },
+                )
+                .unwrap(),
+            )
             .policy(|p| {
                 p.with_signatures(SignaturePolicy::empty().permit(AlgorithmId::EcdsaP384Sha384))
             });
@@ -539,7 +582,9 @@ fn without_a_clock_no_certificate_is_blamed() {
 
         let server = ends
             .server(v)
-            .client_auth(ClientAuth::new(ends.ca.roots(), true).unwrap())
+            .client_auth(
+                ClientAuth::new(ends.ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
+            )
             .clock(straumr_test_support::HandClock::undated());
         let expected = (hears(80), Err(Error::NoVerificationTime));
         assert_eq!(connect(ends.identified(v), server), expected);
@@ -580,7 +625,9 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         (der, SigningKey::Ecdsa(key))
     };
     let with = |reason: Reason| CertificateError::new(reason);
-    let coded = Reason::Verifier { code: Some(7) };
+    let coded = Reason::Verifier {
+        code: Some(crate::PlatformCode::Windows(7)),
+    };
     for (answer, refined) in [
         (VerifierError::from(A::UnknownCa), true),
         (A::from_u8(48).into(), true),
@@ -746,7 +793,10 @@ fn an_expired_intermediate_is_named() {
         assert_eq!(server, hears(42));
         assert_eq!(
             why_err(&error),
-            Fault::at(Reason::RejectedIssuerCandidate(Reason::Expired.into()), 1)
+            Fault::at(
+                Reason::RejectedIssuerCandidate(Reason::Expired.into()),
+                crate::tls::ChainIndex(1)
+            )
         );
         let cause = error.source().unwrap().downcast_ref::<Reason>();
         assert_eq!(cause, Some(&Reason::Expired));

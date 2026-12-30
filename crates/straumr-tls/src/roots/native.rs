@@ -34,7 +34,13 @@ impl Default for Budget {
 }
 
 impl NativeRoots {
-    fn skip(&mut self, path: &Path, index: Option<usize>, reason: SkipReason) {
+    #[cfg(all(test, feature = "system-trust", not(any(windows, target_os = "macos"))))]
+    pub(crate) fn record_unreadable_files(&mut self, path: &Path, count: usize) {
+        for _ in 0..count {
+            self.skip(path, None, SkipReason::NotAFile);
+        }
+    }
+    fn skip(&mut self, path: &Path, index: Option<crate::PemIndex>, reason: SkipReason) {
         match reason {
             SkipReason::Io(_)
             | SkipReason::NotAFile
@@ -53,7 +59,7 @@ impl NativeRoots {
     }
 }
 
-use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
+use super::{LoadStop, NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
 use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 use std::{

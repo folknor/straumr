@@ -4,7 +4,7 @@ use crate::x509::{AdmissionFailure, Admitted, CertificateRevocationList};
 use straumr_crypto::keys::AnyPublicKey;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyId(crate::SpkiSha256);
+pub(super) struct KeyId([u8; 32]);
 
 /// An issuer's key with the digest that names it in the signature memos:
 /// SHA-256 of the key's canonical SPKI encoding, so one key sent in two
@@ -19,9 +19,7 @@ pub(crate) struct IssuerKey {
 
 impl IssuerKey {
     pub(crate) fn new(key: AnyPublicKey) -> Self {
-        let digest = KeyId(crate::SpkiSha256(straumr_crypto::hash::sha256(
-            &key.to_spki_der(),
-        )));
+        let digest = KeyId(straumr_crypto::hash::sha256(&key.to_spki_der()));
         Self { key, digest }
     }
     pub(crate) fn key(&self) -> &AnyPublicKey {
@@ -30,8 +28,11 @@ impl IssuerKey {
     pub(crate) fn into_key(self) -> AnyPublicKey {
         self.key
     }
-    pub(super) fn canonical_spki(&self) -> crate::SpkiSha256 {
-        self.digest.0
+    pub(super) fn matches_pin(
+        &self,
+        pins: &alloc::collections::BTreeSet<crate::SpkiSha256>,
+    ) -> bool {
+        pins.contains(&self.digest.0)
     }
     pub(super) fn digest(&self) -> KeyId {
         self.digest

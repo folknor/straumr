@@ -114,14 +114,14 @@ pub enum ConfigError {
     /// For issuers this covers the signature identifier and the key usage
     /// of a recognized ML-DSA public key.
     IdentityCertificate {
-        index: usize,
+        index: crate::tls::IdentityIndex,
         cause: crate::x509::Error,
     },
     /// This certificate of the [`Identity`] is signed with SHA-1, MD5 or something older, and
     /// not by itself. That it did is known only if this crate can check it, which of these it
     /// can for RSA with SHA-1 alone. A root can always be left out. A server may not send one to clients that do not ask for it (RFC 8446
     /// section 4.4.2.2), and nobody should accept it.
-    IdentityWeakSignature { index: usize },
+    IdentityWeakSignature { index: crate::tls::IdentityIndex },
     /// The leaf certificate of the [`Identity`] says what its key is for, and signing is not
     /// among it. Every handshake here is signed.
     IdentityKeyUsage,
@@ -129,7 +129,7 @@ pub enum ConfigError {
     /// the issuer that the chain shows, and the chain has no other way around it. A peer with
     /// the same policy would refuse it. Whoever trusts the leaf as itself does not need its
     /// issuers, and what is not in the chain is not judged.
-    IdentityIssuerNotPermitted { index: usize },
+    IdentityIssuerNotPermitted { index: crate::tls::IdentityIndex },
     /// The [`Identity`] has a [`SigningKey::External`](crate::tls::SigningKey::External), and what
     /// was to use the configuration drives connections by itself. A
     /// [`HandshakeSigner`](crate::tls::HandshakeSigner) does for that.

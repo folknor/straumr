@@ -48,16 +48,20 @@ impl SignerFailure for CertificateReason {
 /// A response as the peer sent it, for one certificate.
 pub(super) struct Staple {
     /// The first occurrence of its certificate, even for a later response.
-    pub(super) first: usize,
+    pub(super) first: crate::tls::ChainIndex,
     /// Position in the peer's chain of the entry that carried it. It names the
     /// response, since one certificate can be sent twice.
-    pub(super) entry: usize,
+    pub(super) entry: crate::tls::OcspIndex,
     /// Why it cannot be used is kept until a path has to do with it.
     pub(super) response: Result<OcspResponse, OcspError>,
 }
 
 impl Staple {
-    pub(super) fn read(first: usize, entry: usize, data: &[u8]) -> Self {
+    pub(super) fn read(
+        first: crate::tls::ChainIndex,
+        entry: crate::tls::OcspIndex,
+        data: &[u8],
+    ) -> Self {
         Self {
             first,
             entry,
@@ -72,11 +76,11 @@ impl Staple {
 pub(super) struct IssuerView<'a> {
     pub(super) fingerprint: crate::CertSha256,
     /// Where the peer sent it, `None` for a local anchor.
-    pub(super) position: Option<usize>,
-    pub(super) name: &'a [u8],
+    pub(super) position: Option<crate::tls::ChainIndex>,
+    pub(super) name: crate::x509::NameRef<'a>,
     /// Original issuer SPKI. Use its public key bits for `CertID` even when
     /// the key has other equivalent encodings.
-    pub(super) spki: &'a [u8],
+    pub(super) spki: crate::x509::SpkiRef<'a>,
     pub(super) key: &'a super::keys::IssuerKey,
     pub(super) usage: KeyUsage,
 }
@@ -197,17 +201,17 @@ pub(super) fn check_staple(
 /// at fault itself, and `cert` for the rest.
 pub(super) fn check_revocation(
     cert: &CertFields<'_>,
-    position: Option<usize>,
+    position: Option<crate::tls::ChainIndex>,
     issuer: &IssuerView<'_>,
     rules: &Rules<'_>,
     work: &mut super::search::SignatureWork,
-) -> Result<(), Fault> {
+) -> Result<bool, Fault> {
     let Coverage::Lists(candidates) = rules
         .crls
         .coverage(cert.issuer_der(), issuer.usage)
         .map_err(|reason| Fault::at(reason, issuer.position))?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let policy = rules.policy;
     let mut skips = super::CrlSkips::default();
@@ -263,7 +267,7 @@ pub(super) fn check_revocation(
         usable = true;
     }
     if usable {
-        Ok(())
+        Ok(true)
     } else {
         Err(Fault {
             skips: Some(skips.into()),

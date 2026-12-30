@@ -832,8 +832,8 @@ fn what_a_ca_issues_has_its_exact_name() {
     )
     .unwrap();
     for cert in [&root, &extended] {
-        assert_eq!(cert.subject_der().unwrap(), der);
-        assert_eq!(cert.issuer_der().unwrap(), der);
+        assert_eq!(cert.subject_der().unwrap().as_bytes(), der);
+        assert_eq!(cert.issuer_der().unwrap().as_bytes(), der);
     }
 
     let name = root.subject().unwrap();
@@ -905,10 +905,7 @@ fn what_a_ca_issues_has_its_exact_name() {
             .clone()
             .with_crls(lists)
             .verify_server_path(&chain, &now);
-        assert_eq!(
-            refused.unwrap_err().certificate().unwrap().reason(),
-            &CertificateReason::Revoked
-        );
+        assert_eq!(refused.unwrap_err().reason(), &CertificateReason::Revoked);
     }
 
     // It holds as a subject, in a request and in extensions too.
@@ -1140,8 +1137,8 @@ fn extension_rules_apply_before_local_and_external_signing() {
         }
     }
     for mut ext in [
-        extension::subject_key_identifier_raw(&[1]),
-        extension::authority_key_identifier(&[1]),
+        extension::subject_key_identifier(&crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()),
+        extension::authority_key_identifier(&crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()),
     ] {
         Certificate::self_signed_with_extensions(
             &signer,

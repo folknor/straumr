@@ -44,8 +44,15 @@ numbers!(CHECKS: JudgementId, SearchId);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainIndex(pub usize);
 /// Zero-based position of the entry that carried a staple.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OcspIndex(pub usize);
 /// Zero-based position among configured revocation lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrlIndex(pub usize);
+
+/// Zero-based issuer number within a single search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuerOrdinal(pub usize);
+/// Zero-based position among additional platform anchors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraRootIndex(pub usize);

@@ -1,6 +1,6 @@
 //! Issue complete CRLs.
 use super::*;
-use crate::x509::extension::{authority_key_identifier, subject_key_identifier};
+use crate::x509::extension::{KeyIdentifier, authority_key_identifier};
 use crate::x509::serial::IssuableNumber;
 
 /// Builder for a [`CertificateRevocationList`].
@@ -87,9 +87,8 @@ impl CrlBuilder {
         signer: &CertSigner<'_>,
         rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<CertificateRevocationList, CrlError> {
-        let ski = subject_key_identifier(&signer.public_key())?;
-        let identifier = Reader::new(&ski.value).read_octet_string()?;
-        let prepared = self.prepare(signer.algorithm(), identifier)?;
+        let identifier = KeyIdentifier::of(&signer.public_key())?;
+        let prepared = self.prepare(signer.algorithm(), &identifier)?;
         prepared.sign_with_rng(signer, rng)
     }
 
@@ -103,15 +102,16 @@ impl CrlBuilder {
     /// the external signer will use, since it is written into both the inner
     /// `signature` field and the outer `signatureAlgorithm`.
     ///
-    /// Supply the issuer certificate's subject key identifier as raw octets
+    /// Supply the issuer certificate's subject key identifier
     /// for the mandatory authority key identifier (RFC 5280 §5.2.1).
-    pub fn prepare(self, sig_alg: SignatureAlgId, issuer_ski: &[u8]) -> Result<PreparedCrl, Error> {
-        if issuer_ski.is_empty() {
-            return Err(straumr_crypto::der::Error::Malformed.into());
-        }
+    pub fn prepare(
+        self,
+        sig_alg: SignatureAlgId,
+        issuer_ski: &KeyIdentifier,
+    ) -> Result<PreparedCrl, Error> {
         let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
-            self.issuer.to_der(),
+            self.issuer.encoded(),
             &self.this_update,
             self.next_update.as_ref(),
             &self.entries,
@@ -217,7 +217,7 @@ fn crl_number_extension(number: &[u8]) -> crate::x509::Extension {
 /// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
 /// (DER bytes - the outer `signatureAlgorithm` must equal this).
 pub(super) fn encode_tbs_cert_list(
-    issuer_der: &[u8],
+    issuer_der: crate::x509::NameRef<'_>,
     this_update: &Time,
     next_update: Option<&Time>,
     entries: &[RevokedCertificate],
@@ -232,7 +232,7 @@ pub(super) fn encode_tbs_cert_list(
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));
     body.extend_from_slice(algid);
-    body.extend_from_slice(issuer_der);
+    body.extend_from_slice(issuer_der.as_bytes());
     body.extend_from_slice(&this_update.to_der_choice(TimeField::ThisUpdate)?);
     if let Some(n) = next_update {
         body.extend_from_slice(&n.to_der_choice(TimeField::NextUpdate)?);

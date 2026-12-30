@@ -161,7 +161,11 @@ fn a_server_serves_what_its_identity_can_sign() {
             };
             if asks {
                 server = server.client_auth(
-                    ClientAuth::new(crate::tls::trust::a_strangers_root(), true).unwrap(),
+                    ClientAuth::new(
+                        crate::tls::trust::a_strangers_root(),
+                        crate::tls::ClientAuthMode::Required,
+                    )
+                    .unwrap(),
                 );
             }
             let served = server.build().map(|server| {

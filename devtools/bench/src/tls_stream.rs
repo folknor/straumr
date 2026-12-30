@@ -202,7 +202,11 @@ fn server_config(
         && let Some(client) = &identity.client
     {
         builder = builder.client_auth(
-            ClientAuth::new(client.roots.clone(), true).map_err(|e| format!("roots: {e:?}"))?,
+            ClientAuth::new(
+                client.roots.clone(),
+                straumr_tls::tls::ClientAuthMode::Required,
+            )
+            .map_err(|e| format!("roots: {e:?}"))?,
         );
     }
     more(builder)

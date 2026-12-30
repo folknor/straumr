@@ -4,7 +4,6 @@ use super::*;
 /// of its chains below the anchor of that one.
 #[test]
 fn system_judges_the_issuers_of_the_path() {
-    let sha = |cert: &[u8]| straumr_crypto::hash::sha256(cert);
     let (weak, strong) = (key(), crate::test_util::p384_key(b"system issuer"));
     let der = |c: Certificate| c.to_der().to_vec();
     let usage = Ku::KEY_CERT_SIGN | Ku::CRL_SIGN;
@@ -21,7 +20,7 @@ fn system_judges_the_issuers_of_the_path() {
             .map(|chain| chain.iter().copied().cloned().collect())
             .collect();
         super::judge(
-            &server(&peer(&sent, &name, false, &[], Some(&now))),
+            &server(&peer(&sent, &name, false, Some(&now))),
             &PlatformPath::Machine(path),
             &crate::tls::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
@@ -38,14 +37,15 @@ fn system_judges_the_issuers_of_the_path() {
         }))
     };
     let strict = IssuerPolicy::refuse_p256();
-    let private = |anchor: &[u8]| IssuerPolicy::only_private_p256([crate::CertSha256(sha(anchor))]);
+    let private =
+        |anchor: &[u8]| IssuerPolicy::only_private_p256([crate::CertSha256::of_der(anchor)]);
     let unsent = der(root("unsent", &weak, true, usage));
 
     // The server's own certificate, trusted as itself or not, is no issuer.
     assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
     let denied = super::judge(
-        &server(&peer(&sent, &name, false, &[], Some(&now))),
+        &server(&peer(&sent, &name, false, Some(&now))),
         &PlatformPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
         &crate::tls::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::empty(),
@@ -80,16 +80,16 @@ fn system_judges_the_issuers_of_the_path() {
     assert_eq!(judge(&two, &private(&weak_root)), refused(None));
     assert_eq!(judge(&two, &private(&unsent)), refused(Some(1)));
     let both = IssuerPolicy::only_private_p256([
-        crate::CertSha256(sha(&weak_root)),
-        crate::CertSha256(sha(&unsent)),
+        crate::CertSha256::of_der(&weak_root),
+        crate::CertSha256::of_der(&unsent),
     ]);
     assert_eq!(judge(&two, &both), Ok(()));
     // Not even if it goes on with that anchor: the exemption was for the first.
     let two: [&[&Vec<u8>]; 2] = [&[&leaf, &unsent], &[&unsent, &strong_root]];
     assert_eq!(judge(&two, &private(&unsent)), refused(None));
     let both = IssuerPolicy::only_private_p256([
-        crate::CertSha256(sha(&strong_root)),
-        crate::CertSha256(sha(&unsent)),
+        crate::CertSha256::of_der(&strong_root),
+        crate::CertSha256::of_der(&unsent),
     ]);
     assert_eq!(judge(&two, &both), Ok(()));
 
@@ -136,7 +136,7 @@ fn system_counts_all_simple_chains_together() {
     let judge = |second| {
         let path = PlatformPath::Machine(vec![vec![leaf.clone()], second]);
         super::judge(
-            &server(&peer(&sent, &name, false, &[], Some(&now))),
+            &server(&peer(&sent, &name, false, Some(&now))),
             &path,
             &crate::tls::pki::ChainRules::new(
                 crate::signature_registry::SignaturePolicy::modern(),
@@ -190,7 +190,7 @@ fn system_reports_a_revocation_before_an_issuer() {
     ]);
     let strict = IssuerPolicy::refuse_p256();
     let said = super::judge(
-        &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
+        &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
         &path,
         &crate::tls::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::modern(),
@@ -217,8 +217,7 @@ fn system_applies_the_issuer_policy() {
     let refusal = refusal.unwrap();
     assert_eq!(refusal.reason(), &Reason::P256Issuer);
     assert_eq!(refusal.position(), Some(crate::tls::ChainIndex(1)));
-    let private =
-        IssuerPolicy::only_private_p256([crate::CertSha256(pki.root.sha256_thumbprint())]);
+    let private = IssuerPolicy::only_private_p256([pki.root.fingerprint()]);
     assert_eq!(ask(&private, &[&pki.root]), Ok(()));
     // Named, and still not trusted.
     let unknown = ask(&private, &[]).unwrap_err().unwrap();

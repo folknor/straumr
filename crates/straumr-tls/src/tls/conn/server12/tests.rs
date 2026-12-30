@@ -579,7 +579,9 @@ fn tls12_mtls_rejects_expired_client_cert() {
     // Pin the verification clock to 2026, well after the cert expired.
     let server_cfg = test_rsa_server_config()
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(server_cfg, b"f1-s12");
@@ -587,7 +589,7 @@ fn tls12_mtls_rejects_expired_client_cert() {
     // Expired cert must be rejected now that `now` is enforced (F1).
     assert_eq!(
         why(s.handle_handshake_for_test(&raw)),
-        Fault::at(Reason::Expired, 0)
+        Fault::at(Reason::Expired, crate::tls::ChainIndex(0))
     );
 }
 
@@ -618,7 +620,9 @@ fn tls12_mtls_accepts_valid_client_cert() {
 
     let server_cfg = test_rsa_server_config()
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
     let mut s = awaiting_certificate(server_cfg, b"f1-s12-ok");

@@ -61,7 +61,10 @@ fn an_unreadable_stapled_crl_is_refused() {
         };
         assert_eq!(
             store.refresh([s.crl(7), der.clone()], limits, |_, _| true),
-            Err(CrlRefreshError::List { index: 1, cause })
+            Err(CrlRefreshError::List {
+                index: crate::tls::CrlInputIndex(1),
+                cause
+            })
         );
         assert_eq!(store.len(), 1);
         let server = s.server(Some(der));
@@ -169,7 +172,11 @@ fn an_unreadable_stapled_crl_is_refused() {
     let server = server.build().unwrap();
     assert_eq!(
         why(connect(s.client(), &server).0),
-        why_err(stapled(Reason::Revoked, 0, 0))
+        why_err(stapled(
+            Reason::Revoked,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
+        ))
     );
 }
 
@@ -179,12 +186,12 @@ fn an_unreadable_stapled_crl_is_refused() {
 fn an_undated_stapled_crl_vouches_for_nobody() {
     let s = Stapling::new(b"undated-crl-ca");
     let undetermined = || {
-        Fault::at(Reason::RevocationUndetermined, 0).with_skips([(
+        Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips([(
             straumr_diagnostics::TlsCrl::Stapled,
             straumr_diagnostics::CrlRejection::MissingNextUpdate,
         )])
     };
-    let revoked = || Fault::at(Reason::Revoked, 0);
+    let revoked = || Fault::at(Reason::Revoked, crate::tls::ChainIndex(0));
     for (stapled, own, expected) in [
         (s.undated_crl(9), None, Some(undetermined())),
         (s.undated_crl(9), Some(s.crl(9)), None),

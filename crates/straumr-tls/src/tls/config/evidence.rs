@@ -1,4 +1,53 @@
 use super::*;
+
+/// A peer check either lacks a required input or refuses the certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerCheckError {
+    MissingServerName,
+    NoVerificationTime,
+    Certificate(crate::tls::CertificateError),
+}
+
+impl core::fmt::Display for PeerCheckError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MissingServerName => {
+                core::fmt::Display::fmt(&crate::tls::Error::MissingServerName, f)
+            }
+            Self::NoVerificationTime => {
+                core::fmt::Display::fmt(&crate::tls::Error::NoVerificationTime, f)
+            }
+            Self::Certificate(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl core::error::Error for PeerCheckError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Certificate(error) => Some(error),
+            Self::MissingServerName | Self::NoVerificationTime => None,
+        }
+    }
+}
+impl From<PeerCheckError> for crate::tls::Error {
+    fn from(error: PeerCheckError) -> Self {
+        match error {
+            PeerCheckError::MissingServerName => Self::MissingServerName,
+            PeerCheckError::NoVerificationTime => Self::NoVerificationTime,
+            PeerCheckError::Certificate(error) => Self::Certificate(error),
+        }
+    }
+}
+impl From<PeerCheckError> for crate::tls::VerifierError {
+    fn from(error: PeerCheckError) -> Self {
+        crate::tls::Error::from(error).into()
+    }
+}
+
 /// A caller-supplied peer-certificate check, installed via
 /// `certificate_verifier` of the builders. A client asks it about every server, after the
 /// built-in verification or in place of it where that is off. A server asks it about the
@@ -104,7 +153,7 @@ pub(crate) struct ServerEvidence<'a> {
     pub(crate) name: Option<&'a crate::tls::ReferenceName>,
     pub(crate) check: NameCheck,
     pub(crate) verification: CertificateVerification,
-    pub(crate) stapled: crate::tls::pki::Stapled<'a>,
+    pub(crate) crl: Option<&'a [u8]>,
     pub(crate) time: Option<&'a Time>,
 }
 
@@ -164,8 +213,9 @@ impl<'a> PeerCertificates<'a> {
     /// The built-in verification accepts a response only if it vouches for its
     /// certificate, but does not judge one on a certificate that the path to a
     /// trust anchor did not need.
-    pub fn ocsp_response(&self, index: usize) -> Option<&'a [u8]> {
-        self.server()?.stapled.ocsp(index)
+    pub fn ocsp_response(&self, index: crate::tls::OcspIndex) -> Option<&'a [u8]> {
+        self.server()?;
+        self.chain.ocsp_response(index)
     }
 
     /// The DER CRL the server stapled at this client's
@@ -175,7 +225,7 @@ impl<'a> PeerCertificates<'a> {
     /// [`verification`](Self::verification()) says. `None` when the server
     /// stapled none and on the server role.
     pub fn stapled_crl(&self) -> Option<&'a [u8]> {
-        self.server()?.stapled.crl
+        self.server()?.crl
     }
 
     /// The time the chain is to be valid at:
@@ -186,8 +236,8 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// `None` when neither gives a time, which the built-in verification
     /// refuses with
-    /// [`Error::NoVerificationTime`](crate::tls::Error::NoVerificationTime), as do
-    /// the checks here. A verifier of its own making should refuse too:
+    /// [`Error::NoVerificationTime`](crate::tls::Error::NoVerificationTime).
+    /// A peer check returns [PeerCheckError::NoVerificationTime]. A verifier should refuse too.
     /// another time in its place would be a second judgement.
     pub fn verification_time(&self) -> Option<&'a Time> {
         match self.role {
@@ -217,27 +267,32 @@ impl<'a> PeerCertificates<'a> {
     pub fn verify_with(
         &self,
         policy: &crate::tls::CertificatePolicy,
-    ) -> Result<(), crate::tls::Error> {
+    ) -> Result<crate::tls::VerifiedPath, PeerCheckError> {
         let (trust, chain) = (policy.trust(), self.chain.as_slice());
         match self.role {
-            PeerRole::Client(time) => self.judgement.mark(
-                crate::tls::pki::verify_client(&trust, chain, time, self.judgement).map(|_| ()),
+            PeerRole::Client(time) => self.judgement.certificate(
+                crate::tls::pki::verify_client(&trust, chain, time, self.judgement)
+                    .map(|(_, path)| path),
             ),
             PeerRole::Server(server) => {
-                let name = server.name.ok_or(crate::tls::Error::MissingServerName)?;
-                let time = server.time.ok_or(crate::tls::Error::NoVerificationTime)?;
-                self.judgement.mark(
-                    crate::tls::pki::verify_server(
-                        &trust,
-                        chain,
-                        server.stapled,
-                        crate::tls::pki::ServerIdentityCheck::Named(name, server.check),
-                        time,
-                        self.judgement,
-                    )
-                    .map(|_| ()),
+                let name = server.name.ok_or(PeerCheckError::MissingServerName)?;
+                let time = server.time.ok_or(PeerCheckError::NoVerificationTime)?;
+                self.judgement.certificate(
+                    crate::tls::pki::Presentation::peer(self.chain)
+                        .and_then(|sent| {
+                            crate::tls::pki::verify_server(
+                                &trust,
+                                &sent,
+                                server.crl,
+                                crate::tls::pki::ServerIdentityCheck::Named(name, server.check),
+                                time,
+                                self.judgement,
+                            )
+                        })
+                        .map(|(_, path)| path),
                 )
             }
         }
+        .map_err(PeerCheckError::Certificate)
     }
 }

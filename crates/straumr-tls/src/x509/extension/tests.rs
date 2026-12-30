@@ -305,7 +305,7 @@ fn subject_alt_name_round_trip() {
 fn ski_matches_rfc5280_method1() {
     // Method 1: SHA-1 over the BIT STRING contents (the SPKI key bits).
     // Sanity: known-answer for the empty input.
-    let ext = identifier_from_bits(b"");
+    let ext = subject_key_identifier(&KeyIdentifier::from_bits(b""));
     // Value is an OCTET STRING wrapping the 20-byte SHA-1 digest.
     assert_eq!(ext.value[0], 0x04);
     assert_eq!(ext.value[1], 20);
@@ -322,7 +322,7 @@ fn ski_matches_rfc5280_method1() {
 #[test]
 fn aki_round_trip() {
     let ski = [0xAAu8; 20];
-    let ext = authority_key_identifier(&ski);
+    let ext = authority_key_identifier(&KeyIdentifier::from_bytes(&ski).unwrap());
     assert!(!ext.critical);
     // SEQUENCE { [0] IMPLICIT OCTET STRING 20 bytes }
     // 30 16 80 14 AA*20

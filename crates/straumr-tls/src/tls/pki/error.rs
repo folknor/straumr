@@ -184,7 +184,7 @@ pub enum CertificateReason {
     /// Windows or macOS, the code of the system.
     Verifier {
         /// The system's own code, as in its headers.
-        code: Option<i64>,
+        code: Option<crate::PlatformCode>,
     },
 }
 
@@ -278,7 +278,7 @@ impl core::fmt::Display for CertificateReason {
             Self::StapledCrl(_) => "the stapled CRL cannot be read",
             Self::Verifier { code: None } => "the certificate verifier refused it",
             Self::Verifier { code: Some(code) } => {
-                return write!(f, "the certificate verifier refused it (code {code})");
+                return write!(f, "the certificate verifier refused it (code {code:?})");
             }
         })
     }
@@ -542,9 +542,9 @@ pub(crate) struct Fault {
     pub(crate) skips: Option<alloc::sync::Arc<CrlSkips>>,
     /// In the chain as the peer sent it, where a certificate sent twice counts
     /// where it came first.
-    pub(crate) position: Option<usize>,
+    pub(crate) position: Option<crate::tls::ChainIndex>,
     /// The entry of that chain whose OCSP response it is.
-    pub(crate) ocsp_position: Option<usize>,
+    pub(crate) ocsp_position: Option<crate::tls::OcspIndex>,
 }
 
 /// A fault that is laid to no certificate the peer sent.
@@ -576,7 +576,10 @@ impl Fault {
 
 impl Fault {
     /// A fault of the certificate at `position`, `None` for a local anchor.
-    pub(crate) fn at(reason: CertificateReason, position: impl Into<Option<usize>>) -> Self {
+    pub(crate) fn at(
+        reason: CertificateReason,
+        position: impl Into<Option<crate::tls::ChainIndex>>,
+    ) -> Self {
         let position = position
             .into()
             .filter(|_| reason.concerns_one_certificate());
@@ -588,7 +591,11 @@ impl Fault {
 
     /// The fault that the response sent with `entry` shows in the certificate
     /// at `position`.
-    pub(super) fn stapled(reason: CertificateReason, position: usize, entry: usize) -> Self {
+    pub(super) fn stapled(
+        reason: CertificateReason,
+        position: crate::tls::ChainIndex,
+        entry: crate::tls::OcspIndex,
+    ) -> Self {
         Self {
             ocsp_position: Some(entry),
             ..Self::at(reason, position)
@@ -596,8 +603,8 @@ impl Fault {
     }
 
     // Exhausting diagnostic work preserves a known path refusal.
-    pub(super) fn remember_search(&mut self, other: Self, explains: bool) {
-        if !(explains
+    pub(super) fn remember_search(&mut self, other: Self, phase: super::search::Phase) {
+        if !(matches!(phase, super::search::Phase::Explain)
             && matches!(other.reason, CertificateReason::Limit(_))
             && self.reason.is_path_fault())
         {
@@ -614,7 +621,7 @@ impl Fault {
     }
 }
 
-/// A refused trust anchor or CRL. The store is unchanged on failure.
+/// A refused trust anchor. The store is unchanged on failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
@@ -625,8 +632,6 @@ pub enum StoreError {
     UnsupportedCritical(UnsupportedExtension),
     /// The trust anchor asserts a key usage that its kind of key cannot have.
     ForbiddenKeyUsage(KeyUsageBit),
-    /// The CRL cannot be read or used.
-    Crl(crate::x509::CrlError),
 }
 
 impl core::fmt::Display for StoreError {
@@ -637,7 +642,6 @@ impl core::fmt::Display for StoreError {
                 "the trust anchor has an unsupported critical extension"
             }
             Self::ForbiddenKeyUsage(rule) => return write!(f, "forbidden key usage ({rule:?})"),
-            Self::Crl(_) => "the CRL cannot be used",
         })
     }
 }
@@ -649,7 +653,7 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Certificate(e) => Some(e),
-            Self::Crl(e) => Some(e),
+
             Self::UnsupportedCritical(_) | Self::ForbiddenKeyUsage(_) => None,
         }
     }
@@ -693,7 +697,7 @@ mod tests {
         ]
         .windows(2)
         {
-            let [low, high] = [0, 1].map(|i| Fault::at(pair[i].clone(), i));
+            let [low, high] = [0, 1].map(|i| Fault::at(pair[i].clone(), crate::tls::ChainIndex(i)));
             let mut forward = low.clone();
             forward.remember(high.clone());
             let mut reverse = high.clone();
@@ -708,17 +712,20 @@ mod tests {
     #[test]
     fn a_tie_keeps_the_first_fault_and_its_evidence() {
         use CertificateReason::*;
-        let first = Fault::stapled(Revoked, 1, 2);
+        let first = Fault::stapled(Revoked, crate::tls::ChainIndex(1), crate::tls::OcspIndex(2));
         let mut kept = first.clone();
-        kept.remember(Fault::at(Revoked, 0));
+        kept.remember(Fault::at(Revoked, crate::tls::ChainIndex(0)));
         assert_eq!(kept, first);
 
         let expired = || Box::new(Expired);
-        let candidate = Fault::at(RejectedIssuerCandidate(expired()), 1);
+        let candidate = Fault::at(
+            RejectedIssuerCandidate(expired()),
+            crate::tls::ChainIndex(1),
+        );
         let mut kept = candidate.clone();
-        kept.remember(Fault::at(InvalidSignature(None), 0));
+        kept.remember(Fault::at(InvalidSignature(None), crate::tls::ChainIndex(0)));
         assert_eq!(kept, candidate);
-        kept.remember(Fault::at(Purpose, 0));
+        kept.remember(Fault::at(Purpose, crate::tls::ChainIndex(0)));
         assert_eq!(kept.reason, Purpose);
     }
 
@@ -726,10 +733,16 @@ mod tests {
     fn what_no_certificate_explains_has_no_position() {
         use CertificateReason::*;
         for reason in [Limit(PathLimit::Signatures), PathDepth, Policy] {
-            assert_eq!(Fault::at(reason.clone(), 1), Fault::from(reason));
+            assert_eq!(
+                Fault::at(reason.clone(), crate::tls::ChainIndex(1)),
+                Fault::from(reason)
+            );
         }
         for reason in [Expired, Limit(PathLimit::CertificateBytes)] {
-            assert_eq!(Fault::at(reason, 1).position, Some(1));
+            assert_eq!(
+                Fault::at(reason, crate::tls::ChainIndex(1)).position,
+                Some(crate::tls::ChainIndex(1))
+            );
         }
     }
 }

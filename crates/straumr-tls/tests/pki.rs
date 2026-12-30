@@ -62,9 +62,11 @@ fn pki_names_and_loopback() {
         "SÆHRIMNIR.test.",
         "saehrimnir.test",
     ] {
-        policy
+        let verified = policy
             .verify_server_chain(&chain, &ReferenceName::parse(host).unwrap(), &now())
             .unwrap();
+        assert_eq!(verified.anchor, cert.fingerprint());
+        assert_eq!(verified.crl_checked, 0);
     }
     for host in [
         "127.1",
@@ -168,8 +170,8 @@ fn pki_ps256_and_thumbprints() {
     assert!(!cert.subject_public_key_matches(&public).unwrap());
     assert!(Ps256Verifier::new(cert.subject_public_key().unwrap()).is_err());
     let parsed = Certificate::parse_der(cert.to_der()).unwrap();
-    assert_eq!(parsed.sha1_thumbprint(), sha1(cert.to_der()));
-    assert_eq!(parsed.sha256_thumbprint(), sha256(cert.to_der()));
+    assert_eq!(parsed.sha1_thumbprint().as_bytes(), &sha1(cert.to_der()));
+    assert_eq!(*parsed.fingerprint().as_bytes(), sha256(cert.to_der()));
     assert!(Certificate::parse_der(&[0x30, 0]).is_err());
 }
 
@@ -220,7 +222,9 @@ impl Graph {
             &[
                 basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
                 key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
-                subject_key_identifier_raw(&[1; 20]),
+                subject_key_identifier(
+                    &straumr_tls::x509::KeyIdentifier::from_bytes(&[1; 20]).unwrap(),
+                ),
             ],
         )
         .unwrap();
@@ -236,7 +240,9 @@ impl Graph {
                 key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
                 subject_alt_name(&[San::Dns("*.svc.example".into())]).unwrap(),
-                authority_key_identifier(&[2; 20]),
+                authority_key_identifier(
+                    &straumr_tls::x509::KeyIdentifier::from_bytes(&[2; 20]).unwrap(),
+                ),
             ],
         )
         .unwrap();
@@ -254,8 +260,12 @@ impl Graph {
             } else {
                 straumr_tls::x509::DeclaredRole::EndEntity
             }),
-            subject_key_identifier_raw(&[2; 20]),
-            authority_key_identifier(&[1; 20]),
+            subject_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::from_bytes(&[2; 20]).unwrap(),
+            ),
+            authority_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::from_bytes(&[1; 20]).unwrap(),
+            ),
         ];
         extensions.extend(usage.map(|usage| key_usage(usage).unwrap()));
         extensions.extend(extra);
@@ -425,12 +435,9 @@ fn pki_openssl_differential() {
             &row.time,
         );
         match &row.refusal {
-            None => assert_eq!(ours, Ok(()), "{what}"),
+            None => assert_eq!(ours.map(drop), Ok(()), "{what}"),
             Some(refusal) => {
                 let ours = ours.expect_err(what);
-                let ours = ours
-                    .certificate()
-                    .unwrap_or_else(|| panic!("{what}: {ours:?}"));
                 assert_eq!(ours.reason(), &refusal.reason, "{what}");
                 assert_eq!(
                     ours.position().map(|i| i.0),
@@ -555,7 +562,7 @@ fn pki_public_hosts() {
     impl CertificateVerifier for Again {
         fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             assert_eq!(peer.verification(), CertificateVerification::ChainAndName);
-            assert_eq!(peer.verify_with(&self.0), Ok(()));
+            peer.verify_with(&self.0)?;
             // A time that is not kept fails the count below.
             if let Ok(mut times) = self.1.lock() {
                 times.push(peer.verification_time().copied());
@@ -653,7 +660,8 @@ fn pki_public_hosts() {
             let name = ReferenceName::parse(name).unwrap();
             policy
                 .verify_server_chain(chain.as_slice(), &name, time)
-                .map_err(|e| e.certificate().map(|refusal| refusal.reason().clone()))
+                .map(drop)
+                .map_err(|e| Some(e.reason().clone()))
         };
         assert_eq!(check(&again.0, host, time), Ok(()), "{host}");
         assert_eq!(

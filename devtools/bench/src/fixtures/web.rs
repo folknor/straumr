@@ -136,7 +136,9 @@ impl Authority {
         let extensions = [
             extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
             ca_key_usage(),
-            extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
+            extension::subject_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+            ),
         ];
         let cert = key.issue(&name, &name, &public, validity, serial, &extensions)?;
         Ok(Self { name, key, cert })
@@ -160,7 +162,9 @@ impl Authority {
             ca_key_usage(),
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
                 .map_err(failed("fixture extension"))?,
-            extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
+            extension::subject_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+            ),
             self.key_identifier()?,
             information_access(None, "http://pki.bench.example/certs/root.cer"),
             policies(),
@@ -188,7 +192,9 @@ impl Authority {
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
                 .map_err(failed("fixture extension"))?,
-            extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
+            extension::subject_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+            ),
             self.key_identifier()?,
             information_access(
                 Some("http://ocsp.bench.example"),
@@ -221,7 +227,9 @@ impl Authority {
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING])
                 .map_err(failed("fixture extension"))?,
-            extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
+            extension::subject_key_identifier(
+                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+            ),
             self.key_identifier()?,
             Extension {
                 oid: oid::ID_PKIX_OCSP_NOCHECK.into(),
@@ -309,7 +317,9 @@ fn sct_list(serial: u64) -> Result<Extension, Failure> {
         .concat();
         scts.extend(prefixed(&sct)?);
     }
-    Ok(extension::sct_list(&prefixed(&scts)?))
+    let list =
+        straumr_tls::x509::sct::parse_sct_list(&prefixed(&scts)?).map_err(failed("SCT list"))?;
+    extension::sct_list(&list).map_err(failed("SCT list"))
 }
 
 /// The names of a leaf: `count` of them, the last of which matches [`WEB_HOST`].

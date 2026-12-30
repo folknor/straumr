@@ -5,10 +5,12 @@ use crate::tls::{
 };
 use crate::x509::Validity;
 use alloc::vec::Vec;
-use std::io;
 
 /// A root the caller supplied.
 pub(crate) struct Extra {
+    /// Original input position before deduplication.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) index: crate::ExtraRootIndex,
     #[cfg(any(windows, target_os = "macos", test))]
     pub(super) der: Vec<u8>,
     /// Whether it may issue, and the limits it sets for what is below it.
@@ -17,11 +19,10 @@ pub(crate) struct Extra {
     pub(super) validity: Validity,
 }
 
-/// A root handed to [`super::SystemTrust`] that it does not take. It is the payload of
-/// the `InvalidInput` that the constructors return.
+/// A root handed to [`super::SystemTrust`] that it does not take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraRootError {
-    index: usize,
+    index: crate::ExtraRootIndex,
     fault: ExtraRootFault,
 }
 
@@ -40,12 +41,12 @@ pub enum ExtraRootFault {
 }
 
 impl ExtraRootError {
-    fn input(index: usize, fault: ExtraRootFault) -> io::Error {
-        io::Error::new(io::ErrorKind::InvalidInput, Self { index, fault })
+    fn input(index: crate::ExtraRootIndex, fault: ExtraRootFault) -> Self {
+        Self { index, fault }
     }
 
     /// Which of the roots it is, counting from 0.
-    pub fn index(&self) -> usize {
+    pub fn index(&self) -> crate::ExtraRootIndex {
         self.index
     }
 
@@ -57,7 +58,7 @@ impl ExtraRootError {
 
 impl core::fmt::Display for ExtraRootError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let index = self.index;
+        let index = self.index.0;
         match self.fault {
             ExtraRootFault::Count => write!(f, "too many extra roots at index {index}"),
             ExtraRootFault::Bytes => {
@@ -103,13 +104,16 @@ impl From<StoreError> for ExtraRootFault {
     }
 }
 
-pub(super) fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
+pub(super) fn collect_extras(
+    roots: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<Vec<Extra>, ExtraRootError> {
     use crate::x509::limits::{EXTRA_ROOTS, ROOT_BUNDLE_BYTES};
     let mut left = ROOT_BUNDLE_BYTES;
     let mut seen = alloc::collections::BTreeSet::new();
     let mut extras = Vec::new();
     for (index, der) in roots.into_iter().enumerate() {
-        if index >= EXTRA_ROOTS {
+        let index = crate::ExtraRootIndex(index);
+        if index.0 >= EXTRA_ROOTS {
             return Err(ExtraRootError::input(index, ExtraRootFault::Count));
         }
         left = left
@@ -118,7 +122,7 @@ pub(super) fn collect_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Re
         let input = RootInput::new(&der);
         if seen.insert(input.digest()) {
             let parsed = parse_extra(input).map_err(|error| ExtraRootError::input(index, error))?;
-            extras.push(Extra::from_input(der, parsed));
+            extras.push(Extra::from_input(index, der, parsed));
         }
     }
     Ok(extras)
@@ -128,16 +132,22 @@ impl Extra {
     #[cfg(test)]
     pub(super) fn parse(der: Vec<u8>) -> Result<Self, ExtraRootFault> {
         let parsed = parse_extra(RootInput::new(&der))?;
-        Ok(Self::from_input(der, parsed))
+        Ok(Self::from_input(crate::ExtraRootIndex(0), der, parsed))
     }
 
-    fn from_input(der: Vec<u8>, (anchor, validity): (TrustAnchor, Validity)) -> Self {
+    fn from_input(
+        index: crate::ExtraRootIndex,
+        der: Vec<u8>,
+        (anchor, validity): (TrustAnchor, Validity),
+    ) -> Self {
         #[cfg(not(any(windows, target_os = "macos", test)))]
         drop(der);
         // Windows judges the validity of a pin by itself.
         #[cfg(not(any(target_os = "macos", test)))]
-        let _ = validity;
+        let _ = (index, validity);
         Self {
+            #[cfg(any(target_os = "macos", test))]
+            index,
             #[cfg(any(target_os = "macos", test))]
             validity,
             #[cfg(any(windows, target_os = "macos", test))]

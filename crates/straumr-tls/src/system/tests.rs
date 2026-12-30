@@ -118,7 +118,10 @@ fn system_extra_roots_are_checked() {
     assert!(parse(&issued).is_err());
     for bad in [issued.to_der().to_vec(), vec![0x30, 0], vec![]] {
         let e = SystemTrust::with_extra_roots([bad]).unwrap_err(); // machine trust
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::io::Error::from(e).kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }
 
@@ -189,9 +192,17 @@ fn system_extra_roots_are_what_a_store_takes() {
             assert_eq!(Extra::parse(der.clone()).err(), Some(refused.clone()));
             let roots = [good.to_der().to_vec(), der.clone()];
             let error = SystemTrust::with_extra_roots(roots).unwrap_err(); // machine trust
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-            let error = error.downcast::<super::ExtraRootError>().unwrap();
-            assert_eq!((error.index(), error.fault()), (1, &refused));
+            assert_eq!(
+                std::io::Error::from(error.clone()).kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            let super::SystemTrustError::Extra(error) = error else {
+                panic!()
+            };
+            assert_eq!(
+                (error.index(), error.fault()),
+                (crate::ExtraRootIndex(1), &refused)
+            );
         }
     }
 }
@@ -232,7 +243,7 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
         assert_eq!(cause, error.to_string());
     };
     // Everything is wrong, and then one thing less each time.
-    let mut wrong = peer(&long, &name, false, &[], None);
+    let mut wrong = peer(&long, &name, false, None);
     let mut evidence = wrong.server().unwrap();
     wrong.role = crate::tls::config::PeerRole::Client(&now);
     says(&wrong, crate::tls::InternalFault::VerifierRole.into());
@@ -251,8 +262,10 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
         let cause = std::error::Error::source(&cause)
             .and_then(|cause| cause.downcast_ref::<crate::PlatformError>())
             .unwrap();
-        let operation = super::PlatformOperation::VerificationTime;
-        assert_eq!((cause.operation(), cause.code()), (operation, None));
+        assert_eq!(
+            *cause,
+            crate::PlatformError::Input(crate::PlatformInput::VerificationTime)
+        );
     }
     let (first, last) = (Time::from_unix(0), Time::utc(9999, 12, 31, 23, 59, 59));
     for within in [&first, &now, &last] {
@@ -279,7 +292,10 @@ fn system_rejections_read_the_same_everywhere() {
         (code::REVOKED, Reason::Revoked),
         (code::NAME_MISMATCH, Reason::NameMismatch),
     ] {
-        assert_eq!(decide::refusal(code), CertificateError::new(built_in));
+        assert_eq!(
+            decide::refusal(code),
+            CertificateError::new(built_in).with_platform_code(crate::PlatformCode::Windows(code))
+        );
     }
     let (here, there) = (
         CertificateError::new(Reason::Purpose),
@@ -293,7 +309,7 @@ fn system_rejections_read_the_same_everywhere() {
 #[test]
 fn system_failures_name_the_operation() {
     let error = crate::PlatformError::failed(
-        super::PlatformOperation::CertOpenStore,
+        super::PlatformCall::CertOpenStore,
         Some(crate::PlatformCode::Windows(5)),
     );
     let VerifierError::Unavailable(cause) = &error else {
@@ -302,11 +318,11 @@ fn system_failures_name_the_operation() {
     let cause = std::error::Error::source(cause).unwrap();
     let cause = cause.downcast_ref::<crate::PlatformError>().unwrap();
     assert_eq!(
-        (cause.operation(), cause.code()),
-        (
-            super::PlatformOperation::CertOpenStore,
-            Some(crate::PlatformCode::Windows(5))
-        )
+        *cause,
+        crate::PlatformError::Call {
+            call: super::PlatformCall::CertOpenStore,
+            code: Some(crate::PlatformCode::Windows(5))
+        }
     );
     // Nothing foreign in it, so `Debug` may show it.
     assert!(std::format!("{error:?}").contains("CertOpenStore"));
@@ -338,7 +354,7 @@ fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let file = straumr_test_support::TEST_ROOT;
-        SystemTrust::built_in(roots, |store| {
+        SystemTrust::built_in(super::collect_extras(roots).unwrap(), |store| {
             store.add_native_roots_from(Some(file.as_ref()), Some(&[]))
         })
         .unwrap()
@@ -451,7 +467,6 @@ fn peer<'a>(
     chain: &'a crate::tls::CertChain,
     name: &'a crate::tls::ReferenceName,
     exempt: bool,
-    ocsp: &'a [Option<Vec<u8>>],
     time: Option<&'a Time>,
 ) -> crate::tls::PeerCertificates<'a> {
     crate::tls::PeerCertificates {
@@ -464,7 +479,7 @@ fn peer<'a>(
                 crate::tls::config::NameCheck::Required
             },
             verification: crate::tls::CertificateVerification::Unchecked,
-            stapled: crate::tls::pki::Stapled { ocsp, crl: None },
+            crl: None,
             time,
         }),
         judgement: crate::tls::pki::Judgement::begin(),
@@ -485,7 +500,7 @@ fn judge(
         server.chain().leaf(),
         server.name(),
         crate::tls::config::NameCheck::Exempt,
-        true,
+        crate::tls::pki::LeafSource::Extra,
         rules.signatures(),
     )?;
     super::judge(server, path, leaf, rules)
@@ -522,7 +537,7 @@ fn platform(
             peer.chain.leaf(),
             peer.server_name().unwrap(),
             peer.server().unwrap().check,
-            machine.is_extra_leaf(peer.chain.leaf()),
+            machine.leaf_source(peer.chain.leaf()),
             &crate::signature_registry::SignaturePolicy::modern(),
         )?,
         |_, error| error,
@@ -567,7 +582,7 @@ fn ask_under(
     {
         let sent = crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?;
         let now = wall();
-        let peer = peer(&sent, &name, exempt, &[], Some(&now));
+        let peer = peer(&sent, &name, exempt, Some(&now));
         platform(&peer, extras, issuers).map_err(|e| match e {
             VerifierError::Refused(refusal) => Some(refusal),
             VerifierError::Unavailable(cause) => panic!("{cause:?}"),
@@ -589,7 +604,8 @@ fn ask_under(
         } else {
             policy.verify_server_chain(chain, &name, &wall())
         }
-        .map_err(|e| e.certificate().cloned())
+        .map(drop)
+        .map_err(Some)
     }
 }
 
@@ -675,7 +691,7 @@ fn system_host_name_with_an_underscore() {
             leaf.to_der(),
             &host,
             check,
-            false,
+            crate::tls::pki::LeafSource::Peer,
             &crate::signature_registry::SignaturePolicy::modern(),
         );
         assert_eq!(ours.is_ok(), matches, "{san} {name}");
@@ -904,7 +920,10 @@ fn system_extra_root_limits() {
     }
 }
 
-fn refused_at(reason: Reason, position: impl Into<Option<usize>>) -> Result<(), VerifierError> {
+fn refused_at(
+    reason: Reason,
+    position: impl Into<Option<crate::tls::ChainIndex>>,
+) -> Result<(), VerifierError> {
     Err(VerifierError::Refused(Fault::at(reason, position).into()))
 }
 
@@ -975,7 +994,10 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
         let mut client = Connection::client(&client).unwrap();
         let mut server = Connection::server(&server);
         let (out, events) = observed(|| crate::tls::pair::run(&mut client, &mut server));
-        assert_eq!(out.client, Err(Fault::at(reason, 0).into()));
+        assert_eq!(
+            out.client,
+            Err(Fault::at(reason, crate::tls::ChainIndex(0)).into())
+        );
         assert_eq!(system_verdict(&events, &out.client.unwrap_err()), told);
     }
 }
@@ -1064,7 +1086,7 @@ fn system_stapled_response() {
             Some(response(&now, &pki.middle, &pki.root, &pki.ca, middle_good)),
         ];
         let verdict = platform(
-            &peer(&sent, &name, false, &ocsp, Some(&now)),
+            &peer(&sent.with_responses(&ocsp), &name, false, Some(&now)),
             &[&pki.root],
             &IssuerPolicy::accept_p256(),
         );
@@ -1094,7 +1116,7 @@ mod on_windows {
         let name = crate::tls::ReferenceName::parse("server.example").unwrap();
         let at = |time: Option<&Time>| {
             platform(
-                &peer(&chain, &name, false, &[], time),
+                &peer(&chain, &name, false, time),
                 &[&pki.root],
                 &IssuerPolicy::accept_p256(),
             )
@@ -1125,11 +1147,9 @@ fn extra_roots_charge_duplicates_before_deduplication() {
         .to_der()
         .to_vec();
     assert_eq!(collect_extras([der.clone(), der.clone()]).unwrap().len(), 1);
-    let failure = |result: std::io::Result<Vec<Extra>>| {
-        result.err().unwrap().downcast::<ExtraRootError>().unwrap()
-    };
+    let failure = |result: Result<Vec<Extra>, ExtraRootError>| result.err().unwrap();
     let error = failure(collect_extras(core::iter::repeat(der)));
-    assert_eq!(error.index(), EXTRA_ROOTS);
+    assert_eq!(error.index(), crate::ExtraRootIndex(EXTRA_ROOTS));
     assert_eq!(error.fault(), &ExtraRootFault::Count);
     let error = failure(collect_extras([vec![
         0;
@@ -1145,22 +1165,28 @@ fn omitted_intermediates_record_the_response_route() {
     let chain = crate::tls::CertChain::new(vec![vec![1], vec![2], vec![3]]).unwrap();
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let time = wall();
-    for separate in [false, true] {
+    use straumr_diagnostics::ResponseRoute::{Separately, WithEntry};
+    for separate in [WithEntry, Separately] {
         let (_, events) = observed(|| {
             let responses = [None, Some(vec![4])];
-            let peer = peer(&chain, &name, false, &responses, Some(&time));
+            let with_status = chain.with_responses(&responses);
+            let peer = peer(&with_status, &name, false, Some(&time));
             let server = server(&peer);
             assert_eq!(
-                server.import(1, separate, |_| Ok(None::<u8>)).unwrap(),
+                server
+                    .import(crate::tls::ChainIndex(1), separate, |_| Ok(None::<u8>))
+                    .unwrap(),
                 None
             );
             assert_eq!(
-                server.import(2, separate, |der| Ok(Some(der[0]))).unwrap(),
+                server
+                    .import(crate::tls::ChainIndex(2), separate, |der| Ok(Some(der[0])))
+                    .unwrap(),
                 Some(3)
             );
         });
         assert!(
-            matches!(events.as_slice(),[Event::TlsSystemDetail{detail:straumr_diagnostics::TlsSystemDetail::IntermediateOmitted{index:1,response_forwarded:Some(route)},..}] if *route==separate)
+            matches!(events.as_slice(),[Event::TlsSystemDetail{detail:straumr_diagnostics::TlsSystemDetail::IntermediateOmitted{index:crate::tls::ChainIndex(1),response:Some(route)},..}] if *route==separate)
         );
     }
 }
@@ -1169,16 +1195,9 @@ fn omitted_intermediates_record_the_response_route() {
 #[test]
 fn skipped_total_survives_sampling() {
     let file = straumr_test_support::TEST_ROOT;
-    let trust = SystemTrust::built_in([], |store| {
+    let trust = SystemTrust::built_in(Vec::new(), |store| {
         let mut report = store.add_native_roots_from(Some(file.as_ref()), Some(&[]));
-        report.summary.unreadable = 65;
-        report.skipped = (0..64)
-            .map(|index| crate::Skipped {
-                path: file.into(),
-                index: Some(index),
-                reason: crate::SkipReason::NotAFile,
-            })
-            .collect();
+        report.record_unreadable_files(file.as_ref(), 65);
         report
     })
     .unwrap();

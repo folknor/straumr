@@ -40,7 +40,10 @@ fn name_constraints_excluded_not_bypassed_by_wildcard_san() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -213,7 +216,10 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])
         .map(|_| ())),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -252,7 +258,10 @@ fn empty_dns_name_constraint_matches_all_names() {
             excluded_all,
             &[GeneralName::Dns("host.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Permitted "" → every DNS name is inside the subtree.
     let permitted_all = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
@@ -443,7 +452,10 @@ fn name_constraints_permitted_dns_rejects_outside_subtree() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -470,7 +482,10 @@ fn name_constraints_excluded_dns_rejects_matching() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -503,7 +518,10 @@ fn name_constraints_chain_rejects_san_less_leaf() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -536,7 +554,10 @@ fn name_constraints_excluded_cn_fallback_rejected() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -679,6 +700,9 @@ fn name_constraints_critical_rfc822_subtree_is_evaluated() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
 }

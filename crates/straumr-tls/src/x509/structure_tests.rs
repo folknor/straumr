@@ -185,7 +185,7 @@ impl Object {
             Kind::Response => OcspResponse::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
-                    OcspError::Embedded(0, error)
+                    OcspError::Embedded(crate::x509::ocsp::EmbeddedIndex(0), error)
                     | OcspError::Row(0, error)
                     | OcspError::Invalid(error) => error,
                     error => panic!("{error:?}"),
@@ -667,7 +667,9 @@ fn a_precertificate_has_everything_but_the_scts() {
             let expected = with(&[&kept]);
             for cert in [with(&[&scts, &kept]), with(&[&kept, &scts]), with(&[&kept])] {
                 assert_eq!(
-                    super::sct::reconstruct_precert_tbs(&cert).unwrap(),
+                    super::sct::reconstruct_precert_tbs(&cert)
+                        .unwrap()
+                        .as_bytes(),
                     expected.tbs_der().unwrap()
                 );
             }

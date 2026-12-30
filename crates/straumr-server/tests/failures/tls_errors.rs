@@ -97,9 +97,15 @@ fn an_identity_says_which_part_is_wrong() {
         .certificate_pem()
         .replace("-----END CERTIFICATE-----", "");
     for (chain, field) in [
-        (good.clone() + &cut, IdentityField::Certificate(1)),
+        (
+            good.clone() + &cut,
+            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(1)),
+        ),
         (good, IdentityField::PrivateKey),
-        (cut, IdentityField::Certificate(0)),
+        (
+            cut,
+            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(0)),
+        ),
     ] {
         let error = Identity::from_pem(&chain, "secret").err().unwrap();
         let found = IdentityError::of(&error).unwrap();
@@ -124,13 +130,16 @@ fn an_identity_says_which_part_is_wrong() {
         (Vec::new(), IdentityField::MissingChain),
         (
             vec![leaf.clone(), leaf.clone(), Vec::new()],
-            IdentityField::Certificate(2),
+            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(2)),
         ),
         (
             vec![leaf.clone(), b"secret".to_vec()],
-            IdentityField::Certificate(1),
+            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(1)),
         ),
-        (vec![b"secret".to_vec()], IdentityField::Certificate(0)),
+        (
+            vec![b"secret".to_vec()],
+            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(0)),
+        ),
         (vec![another], IdentityField::LeafAndKey),
     ] {
         let error = Identity::from_der(chain, &key).err().unwrap();

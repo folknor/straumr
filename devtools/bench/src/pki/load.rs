@@ -51,7 +51,7 @@ impl Source {
         if let Err(e) = loaded.outcome() {
             return Err(format!("the roots were not read: {e}"));
         }
-        if let Some(skipped) = loaded.skipped.first() {
+        if let Some(skipped) = loaded.skipped().first() {
             return Err(format!("a root was left out: {skipped}"));
         }
         Ok((store, 0))

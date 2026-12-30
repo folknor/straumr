@@ -1,7 +1,7 @@
 //! What a certificate chain of our own shows of who signed it, worked out once for every
 //! configuration and connection that uses it.
 
-use super::codec::SignatureScheme;
+use super::{IdentityIndex, codec::SignatureScheme};
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::pki::profile::CaRole;
 use crate::x509::cert::{AdmissionError, ParsedCert};
@@ -24,7 +24,7 @@ struct Link {
     /// authority has the same two.
     self_signed: bool,
     /// The places of those whose key made the signature.
-    signers: Vec<usize>,
+    signers: Vec<IdentityIndex>,
 }
 
 impl Link {
@@ -55,9 +55,10 @@ impl ShownChain {
         maximum: usize,
     ) -> Result<Self, super::ConfigError> {
         use alloc::collections::BTreeMap;
-        let mut subjects = BTreeMap::<&[u8], Vec<usize>>::new();
+        let mut subjects = BTreeMap::<crate::x509::NameRef<'_>, Vec<IdentityIndex>>::new();
         let mut first = BTreeMap::new();
         for (at, cert) in certs.iter().enumerate() {
+            let at = IdentityIndex(at);
             if let Ok(cert) = cert
                 && *first.entry(cert.fields.der).or_insert(at) == at
             {
@@ -70,6 +71,7 @@ impl ShownChain {
         let mut links: Vec<Option<Link>> = Vec::with_capacity(certs.len());
         let mut remaining = maximum;
         for (at, cert) in certs.iter().enumerate() {
+            let at = IdentityIndex(at);
             let Ok(cert) = cert else {
                 links.push(None);
                 continue;
@@ -79,15 +81,15 @@ impl ShownChain {
             // Keep each position, checking only the first copy in either role.
             let original = first[fields.der];
             if at != original {
-                links.push(links[original].clone());
+                links.push(links[original.0].clone());
                 continue;
             }
             let mut signers = Vec::new();
-            for &by in subjects.get(fields.issuer_der()).into_iter().flatten() {
+            for &by in subjects.get(&fields.issuer_der()).into_iter().flatten() {
                 remaining = remaining
                     .checked_sub(1)
                     .ok_or(super::ConfigError::IdentityLinks { maximum })?;
-                if certs[by]
+                if certs[by.0]
                     .as_ref()
                     .is_ok_and(|issuer| fields.verify_signature_with(&issuer.key).is_ok())
                 {
@@ -96,7 +98,7 @@ impl ShownChain {
             }
             let issues = |role| fields.constraints.status.permits(fields.usage, role);
             links.push(Some(Link {
-                algorithm: fields.algorithm.keep(),
+                algorithm: fields.signed.algorithm().keep(),
                 key: cert.key.clone(),
                 authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
                 self_signed: signers.contains(&at),
@@ -107,12 +109,12 @@ impl ShownChain {
     }
 
     /// Such a signature vouches for nothing, and nobody relies on it.
-    pub(crate) fn is_self_signed(&self, at: usize) -> bool {
+    pub(crate) fn is_self_signed(&self, at: IdentityIndex) -> bool {
         self.link(at).is_some_and(|link| link.self_signed)
     }
 
-    fn link(&self, at: usize) -> Option<&Link> {
-        self.0.get(at)?.as_ref()
+    fn link(&self, at: IdentityIndex) -> Option<&Link> {
+        self.0.get(at.0)?.as_ref()
     }
 
     /// The certificate whose signature `policy` forbids, if every path from the leaf comes to
@@ -124,9 +126,9 @@ impl ShownChain {
     /// authority is no way out, since no verifier goes over it. A loop leads nowhere and is
     /// no way out either, but if nothing in it is forbidden, neither is the chain: that no
     /// verifier gets anywhere with it is not for a policy to say.
-    pub(crate) fn forbidden_by(&self, policy: &SignaturePolicy) -> Option<usize> {
+    pub(crate) fn forbidden_by(&self, policy: &SignaturePolicy) -> Option<IdentityIndex> {
         let mut forbidden = None;
-        let mut paths = alloc::vec![0];
+        let mut paths = alloc::vec![IdentityIndex(0)];
         let mut visited = alloc::vec![false; self.0.len()];
         *visited.first_mut()? = true;
         let mut next = 0;
@@ -145,7 +147,7 @@ impl ShownChain {
                 let verdict = policy.check_chain_signature(&issuer.key, &link.algorithm());
                 if verdict.is_err() {
                     forbidden.get_or_insert(at);
-                } else if !core::mem::replace(&mut visited[by], true) {
+                } else if !core::mem::replace(&mut visited[by.0], true) {
                     paths.push(by);
                 }
             }
@@ -304,7 +306,12 @@ mod tests {
         ] {
             let restricted = || AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
             let chain = ShownChain(vec![
-                link(AnyPublicKey::Rsa(key.clone()), false, false, signers),
+                link(
+                    AnyPublicKey::Rsa(key.clone()),
+                    false,
+                    false,
+                    signers.into_iter().map(IdentityIndex).collect(),
+                ),
                 link(AnyPublicKey::Rsa(key.clone()), true, true, vec![]),
                 link(restricted(), true, true, vec![]),
                 link(restricted(), false, true, vec![]),
@@ -330,7 +337,7 @@ mod tests {
             Err(ConfigError::IdentityLinks { maximum: 0 })
         ));
         let shown = ShownChain::with_limit(&parsed, 1).unwrap();
-        assert!(shown.is_self_signed(chain.len() - 1));
+        assert!(shown.is_self_signed(IdentityIndex(chain.len() - 1)));
     }
 
     #[test]
@@ -410,7 +417,9 @@ mod tests {
         ] {
             let identity = Identity::new(chain, key.clone()).unwrap();
             let server = ServerConfig::builder(ServerPolicy::private(), identity.clone());
-            let expected = forbidden.map(|index| ConfigError::IdentityIssuerNotPermitted { index });
+            let expected = forbidden.map(|index| ConfigError::IdentityIssuerNotPermitted {
+                index: IdentityIndex(index),
+            });
             assert_eq!(server.build().err(), expected);
             let strict = ClientPolicy::public().no_256_bit_authentication();
             for policy in [ClientPolicy::private(), strict] {
@@ -433,7 +442,9 @@ mod tests {
             let error = ServerConfig::builder(policy, identity.clone())
                 .build()
                 .err();
-            let expected = index.map(|index| ConfigError::IdentityIssuerNotPermitted { index });
+            let expected = index.map(|index| ConfigError::IdentityIssuerNotPermitted {
+                index: IdentityIndex(index),
+            });
             assert_eq!(error, expected);
         }
     }
@@ -523,7 +534,9 @@ mod tests {
             // An intermediate whose key and purpose nobody asks about.
             let above = vec![good.clone(), cert.clone()];
             for (chain, index) in [(vec![cert], 0), (above, 1)] {
-                let expected = broken.then_some(ConfigError::IdentityWeakSignature { index });
+                let expected = broken.then_some(ConfigError::IdentityWeakSignature {
+                    index: IdentityIndex(index),
+                });
                 let found = Identity::new(chain, key.clone()).err();
                 // The leaf itself has to be one that this crate reads.
                 assert_eq!(found, expected, "{algorithm:?} at {index}");
@@ -541,7 +554,9 @@ mod tests {
             Identity::new(vec![good.clone(), root], key.clone()).err(),
             None
         );
-        let refused = Some(ConfigError::IdentityWeakSignature { index: 1 });
+        let refused = Some(ConfigError::IdentityWeakSignature {
+            index: crate::tls::IdentityIndex(1),
+        });
         assert_eq!(
             Identity::new(vec![good.clone(), rollover], key.clone()).err(),
             refused
@@ -561,7 +576,11 @@ mod tests {
             (vec![1], None),
         ] {
             let error = Identity::new(vec![good.clone(), bad], key.clone()).err();
-            let Some(ConfigError::IdentityCertificate { index: 1, cause }) = error else {
+            let Some(ConfigError::IdentityCertificate {
+                index: crate::tls::IdentityIndex(1),
+                cause,
+            }) = error
+            else {
                 panic!("{error:?}")
             };
             match rule {

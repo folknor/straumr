@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use crate::system::{
-    Extra, PlatformError, PlatformOperation,
+    Extra, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
@@ -64,12 +64,12 @@ const _: () = {
 };
 
 /// A call that should not fail did. Not a statement about the certificate.
-fn failed(operation: PlatformOperation) -> VerifierError {
+fn failed(operation: PlatformCall) -> VerifierError {
     PlatformError::failed(operation, None)
 }
 
 /// The same, with the reason Windows left behind. Ask before the next call.
-fn last_error(operation: PlatformOperation) -> VerifierError {
+fn last_error(operation: PlatformCall) -> VerifierError {
     // SAFETY: reads a thread-local value.
     let code = unsafe { error::GetLastError() };
     PlatformError::failed(operation, Some(crate::PlatformCode::Windows(code)))
@@ -101,13 +101,16 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
     let leaf = store.add(&chain[0])?.ok_or_else(|| {
         CertificateError::new(CertificateReason::Malformed(None)).at(crate::tls::ChainIndex(0))
     })?;
-    if let Some(response) = server.ocsp_response(0) {
+    if let Some(response) = server.ocsp_response(crate::tls::OcspIndex(0)) {
         leaf.staple(response)?;
     }
     for index in 1..chain.len() {
         // Servers send all sorts. What Windows cannot read cannot help.
-        if let Some(cert) = server.import(index, false, |der| store.add(der))?
-            && let Some(response) = server.ocsp_response(index)
+        if let Some(cert) = server.import(
+            crate::tls::ChainIndex(index),
+            straumr_diagnostics::ResponseRoute::WithEntry,
+            |der| store.add(der),
+        )? && let Some(response) = server.ocsp_response(crate::tls::OcspIndex(index))
         {
             cert.staple(response)?;
         }
@@ -116,7 +119,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
         // Lets the path reach this root. It does not make it trusted.
         store
             .add(&extra.der)?
-            .ok_or_else(|| failed(PlatformOperation::CertAddEncodedCertificateToStoreExtraRoot))?;
+            .ok_or_else(|| failed(PlatformCall::CertAddEncodedCertificateToStoreExtraRoot))?;
     }
     let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, Allowed::default())?)?;
@@ -134,7 +137,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
             });
             let refusal = decide::refusal(answer.code.get());
             return Err(match path.position(answer, &server.sent) {
-                Some(position) => refusal.at(crate::tls::ChainIndex(position)),
+                Some(position) => refusal.at(position),
                 None => refusal,
             }
             .into());
@@ -159,7 +162,7 @@ fn size_u32<T>() -> u32 {
 fn length(data: &[u8]) -> Result<u32, VerifierError> {
     data.len()
         .try_into()
-        .map_err(|_| failed(PlatformOperation::Length))
+        .map_err(|_| VerifierError::from(PlatformError::Input(crate::PlatformInput::Length)))
 }
 
 /// A certificate store in memory.
@@ -180,12 +183,12 @@ impl Store {
         };
         NonNull::new(store)
             .map(Self)
-            .ok_or_else(|| last_error(PlatformOperation::CertOpenStore))
+            .ok_or_else(|| last_error(PlatformCall::CertOpenStore))
     }
 
     /// `None` if the encoding is malformed.
     fn add(&self, der: &[u8]) -> Result<Option<Cert>, VerifierError> {
-        const CALL: PlatformOperation = PlatformOperation::CertAddEncodedCertificateToStore;
+        const CALL: PlatformCall = PlatformCall::CertAddEncodedCertificateToStore;
         let len = length(der)?;
         let mut cert = ptr::null_mut();
         // SAFETY: the store is open, `der` is valid for `len` bytes and `cert`
@@ -247,9 +250,7 @@ impl Cert {
             )
         };
         if ok == 0 {
-            Err(last_error(
-                PlatformOperation::CertSetCertificateContextProperty,
-            ))
+            Err(last_error(PlatformCall::CertSetCertificateContextProperty))
         } else {
             Ok(())
         }
@@ -303,11 +304,11 @@ impl Path {
             )
         };
         if ok == 0 {
-            return Err(last_error(PlatformOperation::CertGetCertificateChain));
+            return Err(last_error(PlatformCall::CertGetCertificateChain));
         }
         NonNull::new(path)
             .map(Self)
-            .ok_or_else(|| failed(PlatformOperation::CertGetCertificateChain))
+            .ok_or_else(|| failed(PlatformCall::CertGetCertificateChain))
     }
 
     /// The SSL policy for a NUL-terminated name.
@@ -350,7 +351,7 @@ impl Path {
         };
         if ok == 0 {
             // Whether it leaves an error code behind is not documented.
-            Err(failed(PlatformOperation::CertVerifyCertificateChainPolicy))
+            Err(failed(PlatformCall::CertVerifyCertificateChainPolicy))
         } else {
             Ok(Answer::new(
                 status.dwError,
@@ -401,7 +402,7 @@ impl Path {
         &self,
         answer: decide::Refusal,
         sent: &crate::tls::pki::Presentation<'_>,
-    ) -> Option<usize> {
+    ) -> Option<crate::tls::ChainIndex> {
         let (chain, element) = answer.place?;
         // SAFETY: as in `certificates`. Both indices are checked against the
         // counts beside the arrays.
@@ -424,8 +425,8 @@ impl Path {
             Ok(Report {
                 policy,
                 status: decide::TrustBits(context.TrustStatus.dwErrorStatus),
-                chains: context.cChain as usize,
-                length: simple.cElement as usize,
+                single_chain: context.cChain == 1,
+                leaf_only: simple.cElement == 1,
                 last: encoded(element)?,
             })
         }
@@ -441,7 +442,7 @@ impl Drop for Path {
 
 /// A path Windows gave that is not laid out as documented.
 fn unread() -> VerifierError {
-    failed(PlatformOperation::ReadChain)
+    VerifierError::from(PlatformError::Answer(crate::PlatformAnswer::Chain))
 }
 
 /// A copy of the certificate of an element.

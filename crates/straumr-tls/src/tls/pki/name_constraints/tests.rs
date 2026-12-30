@@ -128,6 +128,7 @@ fn verify_nc_chain(root: &Certificate, int: &Certificate, leaf: &Certificate) ->
     )
     .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])
     .map(|_| ())
+    .map_err(Into::into)
 }
 
 /// `name_constraints(permitted, excluded)` with the criticality flag set
@@ -293,7 +294,7 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
                     &cn,
                     core::slice::from_ref(name)
                 )),
-                Fault::at(Reason::NameConstraint(form), 0),
+                Fault::at(Reason::NameConstraint(form), crate::tls::ChainIndex(0)),
                 "{base:?}"
             );
             // Names of another form are none of its business.
@@ -337,7 +338,7 @@ fn nc_names_with_an_underscore() {
         ),
     ] {
         let (base, name) = ([base], [name]);
-        let refused = Fault::at(Reason::NameConstraint(form), 0);
+        let refused = Fault::at(Reason::NameConstraint(form), crate::tls::ChainIndex(0));
         let permitted = leaf_under(nc_ext(&base, &[], true), &cn, &name);
         let excluded = leaf_under(nc_ext(&[], &base, true), &cn, &name);
         let (accepts, refuses) = if inside {
@@ -355,7 +356,10 @@ fn nc_names_with_an_underscore() {
             &cn,
             &[dns("*.example.com")]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -374,7 +378,10 @@ fn nc_non_critical_constraints_are_enforced() {
             &cn,
             &[Dns("host.evil.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(
@@ -382,7 +389,10 @@ fn nc_non_critical_constraints_are_enforced() {
             &cn,
             &[Email("x@example.org".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(
@@ -390,7 +400,10 @@ fn nc_non_critical_constraints_are_enforced() {
             &cn,
             &[Uri("https://x.blocked.example/".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(
@@ -398,7 +411,10 @@ fn nc_non_critical_constraints_are_enforced() {
             &cn,
             &[Dns("host.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // And in-range names still pass a non-critical constraint.
     leaf_under(
@@ -442,7 +458,10 @@ fn nc_cab_forum_technically_constrained_sub_ca() {
             &corp_dn("www.other.example"),
             &[Dns("www.other.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Subject outside the permitted directoryName subtree.
     assert_eq!(
@@ -453,7 +472,10 @@ fn nc_cab_forum_technically_constrained_sub_ca() {
                 .with_organization("Other"),
             &[Dns("www.corp.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Any IP address is excluded.
     assert_eq!(
@@ -462,7 +484,10 @@ fn nc_cab_forum_technically_constrained_sub_ca() {
             &corp_dn("www.corp.example"),
             &[Dns("www.corp.example".into()), Ip([10, 1, 2, 3].into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Ip), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Ip),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -490,13 +515,19 @@ fn nc_leaf_with_only_email_or_uri_sans_passes_dns_only_permitted() {
                 Dns("host.evil.example".into())
             ]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Without any SAN, the CN fallback still applies - "nc-leaf" is
     // outside `.good.example`.
     assert_eq!(
         why(leaf_under(nc(), &cn, &[])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -555,7 +586,10 @@ fn nc_unsupported_subtree_form_fails_closed_only_when_presented() {
             );
             assert_eq!(
                 why(verify_nc_chain(&root, &int, &leaf)),
-                Fault::at(Reason::NameConstraint(NameForm::Unsupported), 0)
+                Fault::at(
+                    Reason::NameConstraint(NameForm::Unsupported),
+                    crate::tls::ChainIndex(0)
+                )
             );
         }
     }
@@ -609,14 +643,16 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                 let read = Certificate::parse_der(leaf.to_der()).unwrap();
                 assert_eq!(read.subject_alt_names().unwrap(), ["host.example"]);
                 let verdict = verify_nc_chain(&root, &int, &leaf);
-                let expected = refused.clone().map(|reason| Fault::at(reason, 0));
+                let expected = refused
+                    .clone()
+                    .map(|reason| Fault::at(reason, crate::tls::ChainIndex(0)));
                 assert_eq!(verdict.err().map(why_err), expected);
                 for check in [NameCheck::Required, NameCheck::Exempt] {
                     let verdict = platform_leaf(
                         leaf.to_der(),
                         &reference,
                         check,
-                        false,
+                        crate::tls::pki::LeafSource::Peer,
                         &crate::signature_registry::SignaturePolicy::modern(),
                     );
                     let reason = verdict.err().map(|error| error.reason().clone());
@@ -638,8 +674,12 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                     verify_nc_chain(&root, &int, &leaf).unwrap();
                 }
                 let (root, int, leaf) = build(None, Some(odd), good);
-                let expected = refused
-                    .map(|reason| Fault::at(Reason::RejectedIssuerCandidate(reason.into()), 1));
+                let expected = refused.map(|reason| {
+                    Fault::at(
+                        Reason::RejectedIssuerCandidate(reason.into()),
+                        crate::tls::ChainIndex(1),
+                    )
+                });
                 let verdict = verify_nc_chain(&root, &int, &leaf);
                 assert_eq!(verdict.err().map(why_err), expected);
             }
@@ -672,7 +712,7 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
         let (root, int, leaf) = build(None, None, &extensions);
         assert_eq!(
             why(verify_nc_chain(&root, &int, &leaf)),
-            Fault::at(reason, 0)
+            Fault::at(reason, crate::tls::ChainIndex(0))
         );
     }
 }
@@ -697,7 +737,10 @@ fn anchor_name_constraints_cover_every_form() {
     let (root, int, leaf) = build(nc, &leaf_ok, &[Email("a@other.example".into())]);
     assert_eq!(
         why(verify_nc_chain(&root, &int, &leaf)),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // directoryName on the anchor governs the intermediate as well.
     let nc = nc_ext(&[corp_base()], &[], false);
@@ -714,7 +757,10 @@ fn anchor_name_constraints_cover_every_form() {
     );
     assert_eq!(
         why(verify_nc_chain(&root, &int, &leaf)),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 1)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(1)
+        )
     );
     // otherName on the anchor: installed, inert without an otherName
     // SAN, fatal with one.
@@ -732,7 +778,10 @@ fn anchor_name_constraints_cover_every_form() {
     );
     assert_eq!(
         why(verify_nc_chain(&root, &int, &leaf)),
-        Fault::at(Reason::NameConstraint(NameForm::Unsupported), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Unsupported),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -747,7 +796,10 @@ fn every_plausible_common_name_is_constrained_on_a_sanless_server_leaf() {
         let subject = Name::from_der(&raw_name(&order)).unwrap();
         assert_eq!(
             why(leaf_under(nc(), &subject, &[])),
-            Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+            Fault::at(
+                Reason::NameConstraint(NameForm::Dns),
+                crate::tls::ChainIndex(0)
+            )
         );
         leaf_under(nc(), &subject, &[Dns("www.corp.example".into())]).unwrap();
     }

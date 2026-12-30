@@ -25,46 +25,60 @@ pub(super) fn read_with(
     limit: u64,
     open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<Vec<u8>, SkipReason> {
-    read(path, limit, &mut Budget::default(), open)
+    read(path, limit, &mut Budget::default(), open).map_err(|e| match e {
+        ReadFailure::Entry(reason) => reason,
+        ReadFailure::Limit(_) => panic!("test exceeds aggregate limit"),
+    })
 }
 
+pub(super) enum ReadFailure {
+    Entry(SkipReason),
+    Limit(RootLimit),
+}
+impl From<SkipReason> for ReadFailure {
+    fn from(reason: SkipReason) -> Self {
+        Self::Entry(reason)
+    }
+}
 pub(super) fn read(
     path: &Path,
     limit: u64,
     left: &mut Budget,
     open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
-) -> Result<Vec<u8>, SkipReason> {
+) -> Result<Vec<u8>, ReadFailure> {
     use std::io::Read;
     let io = |e| SkipReason::Io(Arc::new(e));
     if !std::fs::metadata(path).map_err(io)?.is_file() {
-        return Err(SkipReason::NotAFile);
+        return Err(SkipReason::NotAFile.into());
     }
     let file = open(path).map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
     if !metadata.is_file() {
-        return Err(SkipReason::NotAFile);
+        return Err(SkipReason::NotAFile.into());
     }
     if metadata.len() > limit {
         return Err(SkipReason::TooLarge {
             limit,
             observed: metadata.len(),
-        });
+        }
+        .into());
     }
     if metadata.len() > left.bytes {
-        return Err(SkipReason::LoadLimit(RootLimit::Bytes));
+        return Err(ReadFailure::Limit(RootLimit::Bytes));
     }
     let mut bytes = Vec::new();
     let result = file.take(limit.min(left.bytes) + 1).read_to_end(&mut bytes);
     left.bytes = left
         .bytes
         .checked_sub(bytes.len() as u64)
-        .ok_or(SkipReason::LoadLimit(RootLimit::Bytes))?;
+        .ok_or(ReadFailure::Limit(RootLimit::Bytes))?;
     result.map_err(io)?;
     if bytes.len() as u64 > limit {
         return Err(SkipReason::TooLarge {
             limit,
             observed: bytes.len() as u64,
-        });
+        }
+        .into());
     }
     Ok(bytes)
 }
@@ -99,13 +113,13 @@ pub(super) fn decode(
     path: &Path,
     bytes: &[u8],
     left: &mut Budget,
-) -> Result<(), SkipReason> {
+) -> Result<(), LoadStop> {
     let mut add =
-        |out: &mut NativeRoots, index, der: Result<&[u8], SkipReason>| -> Result<(), SkipReason> {
+        |out: &mut NativeRoots, index, der: Result<&[u8], SkipReason>| -> Result<(), LoadStop> {
             left.certificates = left
                 .certificates
                 .checked_sub(1)
-                .ok_or(SkipReason::LoadLimit(RootLimit::Certificates))?;
+                .ok_or(LoadStop::Limit(RootLimit::Certificates))?;
             match der.and_then(|der| {
                 store
                     .admit(der, crate::tls::pki::Origin::BUNDLE)

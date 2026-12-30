@@ -93,7 +93,9 @@ impl<'a> CertificateList<'a> {
                 return Err(certificates.breaks(FormRule::EmptyEntry));
             }
             // Not every kind of trust comes to the limits of a path, and all read the leaf.
-            meter.charge(der.len(), || Some(entries.len()))?;
+            meter.charge(der.len(), || {
+                Some(straumr_diagnostics::ChainIndex(entries.len()))
+            })?;
             let extensions = match format {
                 CertificateFormat::Tls12(_) => Vec::new(),
                 CertificateFormat::Tls13(Role::Server) => {
@@ -116,9 +118,10 @@ impl<'a> CertificateList<'a> {
         self.0.len()
     }
 
-    /// Each entry's extensions, leaf first.
-    pub(crate) fn extensions(&self) -> impl Iterator<Item = &[RawExtension]> {
-        self.0.iter().map(|entry| entry.extensions.as_slice())
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a [u8], &[RawExtension])> {
+        self.0
+            .iter()
+            .map(|entry| (entry.der, entry.extensions.as_slice()))
     }
 
     pub(crate) fn into_chain(self) -> Vec<Vec<u8>> {
@@ -220,7 +223,7 @@ mod tests {
                 let message = CertificateList::encode(Some(&chain), format, |_| Vec::new());
                 let list = CertificateList::decode(&message[4..], format).map(|list| list.len());
                 let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-                let over = Error::from(Fault::at(reason, 1));
+                let over = Error::from(Fault::at(reason, crate::tls::ChainIndex(1)));
                 assert_eq!(list, if fits { Ok(3) } else { Err(over) });
             }
         }
@@ -232,7 +235,11 @@ mod tests {
             0, 0, 0, 16, 0, 0, 1, 42, 0, 0, 0, 0, 1, 43, 0, 4, 0, 5, 0, 0,
         ];
         let list = CertificateList::decode(&body, Tls13(Role::Server)).unwrap();
-        assert!(list.extensions().map(<[_]>::len).eq([0, 1]));
+        assert!(
+            list.entries()
+                .map(|(_, extensions)| extensions.len())
+                .eq([0, 1])
+        );
         assert_eq!(list.into_chain(), [[42], [43]]);
         assert_eq!(
             CertificateList::decode(&body, Tls13(Role::Client)).err(),

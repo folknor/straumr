@@ -223,7 +223,7 @@ fn subject_alt_name_accessors_by_form() {
         san.directory
             .iter()
             .copied()
-            .eq(directory.iter().map(Name::to_der))
+            .eq(directory.iter().map(Name::encoded))
     );
     // No SAN at all: empty everything, zero mask.
     let bare = forge_cert_with_version_and_exts(

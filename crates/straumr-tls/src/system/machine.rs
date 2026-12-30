@@ -2,8 +2,8 @@
 //!
 //! Whatever Windows and macOS have in common before a system call is here, so that neither
 //! can leave out a check or do it in another order.
-use super::{Extra, PlatformError, PlatformOperation};
-use crate::tls::pki::Stapled;
+use super::{Extra, PlatformError};
+
 use crate::tls::pki::{Judgement, Presentation, TrustAnchor};
 use crate::tls::{
     CertChain, CertificateError, Error, InternalFault, PeerCertificates, ReferenceName,
@@ -21,7 +21,7 @@ pub(crate) struct Server<'a> {
     #[cfg(any(windows, target_os = "macos"))]
     check: crate::tls::trust::NameCheck,
     time: CheckedTime<'a>,
-    stapled: Stapled<'a>,
+
     judgement: Judgement,
 }
 
@@ -33,8 +33,7 @@ impl<'a> Server<'a> {
             .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
         let name = server.name.ok_or(Error::MissingServerName)?;
         let time = CheckedTime::new(server.time.ok_or(Error::NoVerificationTime)?)?;
-        let sent = Presentation::new(peer.chain.as_slice(), server.stapled.ocsp)
-            .map_err(CertificateError::from)?;
+        let sent = Presentation::peer(peer.chain).map_err(CertificateError::from)?;
         Ok(Self {
             sent,
             chain: peer.chain,
@@ -42,7 +41,7 @@ impl<'a> Server<'a> {
             #[cfg(any(windows, target_os = "macos"))]
             check: server.check,
             time,
-            stapled: server.stapled,
+
             judgement: peer.judgement,
         })
     }
@@ -68,23 +67,25 @@ impl<'a> Server<'a> {
     /// One detail at most per entry of the already bounded presentation.
     pub(super) fn import<T>(
         &self,
-        index: usize,
-        separate_responses: bool,
+        index: crate::tls::ChainIndex,
+        route: straumr_diagnostics::ResponseRoute,
         importer: impl FnOnce(&[u8]) -> Result<Option<T>, VerifierError>,
     ) -> Result<Option<T>, VerifierError> {
-        let result = importer(&self.chain.as_slice()[index])?;
+        let result = importer(&self.chain.as_slice()[index.0])?;
         if result.is_none() {
             self.judgement
                 .detail(straumr_diagnostics::TlsSystemDetail::IntermediateOmitted {
                     index,
-                    response_forwarded: self.ocsp_response(index).map(|_| separate_responses),
+                    response: self
+                        .ocsp_response(crate::tls::OcspIndex(index.0))
+                        .map(|_| route),
                 });
         }
         Ok(result)
     }
 
-    pub(crate) fn ocsp_response(&self, index: usize) -> Option<&'a [u8]> {
-        self.stapled.ocsp(index)
+    pub(crate) fn ocsp_response(&self, index: crate::tls::OcspIndex) -> Option<&'a [u8]> {
+        self.chain.ocsp_response(index)
     }
 
     pub(crate) fn judgement(&self) -> Judgement {
@@ -105,7 +106,9 @@ impl<'a> CheckedTime<'a> {
         let unix = instant
             .to_unix_checked()
             .filter(|seconds| *seconds <= Time::LAST_UTC_SECOND)
-            .ok_or_else(|| PlatformError::failed(PlatformOperation::VerificationTime, None))?;
+            .ok_or_else(|| {
+                VerifierError::from(PlatformError::Input(crate::PlatformInput::VerificationTime))
+            })?;
         Ok(Self { instant, unix })
     }
 
@@ -146,11 +149,15 @@ pub(crate) trait PathVerifier: Send + Sync {
     ) -> Result<PlatformPath<'a>, VerifierError>;
 }
 
+/// Slot in the deduplicated collection of extra roots.
+#[derive(Clone, Copy)]
+struct RetainedRoot(usize);
+
 /// The verifier of this machine with the roots that the caller added.
 pub(crate) struct Machine {
     verifier: Box<dyn PathVerifier>,
     extras: Vec<Extra>,
-    by_digest: alloc::collections::BTreeMap<crate::CertSha256, usize>,
+    by_digest: alloc::collections::BTreeMap<crate::CertSha256, RetainedRoot>,
 }
 
 impl Machine {
@@ -159,7 +166,7 @@ impl Machine {
             by_digest: extras
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (e.anchor.cert_sha256, i))
+                .map(|(i, e)| (e.anchor.cert_sha256, RetainedRoot(i)))
                 .collect(),
             verifier: Box::new(verifier),
             extras,
@@ -188,12 +195,16 @@ impl Machine {
 
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
-    pub(crate) fn is_extra_leaf(&self, cert: &[u8]) -> bool {
-        !self.extras.is_empty()
-            && self
-                .by_digest
-                .get(&crate::CertSha256(straumr_crypto::hash::sha256(cert)))
-                .is_some_and(|&i| self.extras[i].der == cert)
+    pub(crate) fn leaf_source(&self, cert: &[u8]) -> crate::tls::pki::LeafSource {
+        if self.extras.is_empty() {
+            return crate::tls::pki::LeafSource::Peer;
+        }
+        self.by_digest
+            .get(&crate::CertSha256::of_der(cert))
+            .map(|&i| &self.extras[i.0])
+            .filter(|extra| extra.der == cert)
+            .map(|extra| &extra.anchor)
+            .into()
     }
 
     /// One for a test in which nobody is to ask it.

@@ -27,6 +27,7 @@ impl Eq for CertificateError {}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Detail {
+    platform: Option<crate::PlatformCode>,
     reason: CertificateReason,
     skips: Option<Arc<super::CrlSkips>>,
     position: Option<ChainIndex>,
@@ -40,6 +41,16 @@ impl CertificateError {
     /// for it and without a position.
     pub fn new(reason: CertificateReason) -> Self {
         Fault::from(reason).into()
+    }
+
+    /// Original platform code, also when a more specific reason is known.
+    pub fn platform_code(&self) -> Option<crate::PlatformCode> {
+        self.detail.platform
+    }
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn with_platform_code(mut self, code: crate::PlatformCode) -> Self {
+        Arc::make_mut(&mut self.detail).platform = Some(code);
+        self
     }
 
     /// The same refusal with another alert. The closure codes 0 and 90 cannot
@@ -179,10 +190,14 @@ impl From<Fault> for CertificateError {
         };
         Self {
             detail: Arc::new(Detail {
+                platform: match fault.reason {
+                    CertificateReason::Verifier { code } => code,
+                    _ => None,
+                },
                 reason: fault.reason,
                 skips: fault.skips,
-                position: fault.position.map(ChainIndex),
-                ocsp_position: fault.ocsp_position.map(OcspIndex),
+                position: fault.position,
+                ocsp_position: fault.ocsp_position,
                 alert,
             }),
             judgement: None,
@@ -197,6 +212,9 @@ impl core::fmt::Debug for CertificateError {
             .field("position", &self.detail.position)
             .field("ocsp_position", &self.detail.ocsp_position)
             .field("alert", &self.detail.alert);
+        if let Some(code) = self.platform_code() {
+            out.field("platform", &code);
+        }
         if let Some(number) = self.judgement {
             out.field("judgement", &number);
         }
@@ -576,11 +594,15 @@ pub(crate) mod expect {
 
     /// The refusal of the peer's own certificate.
     pub(crate) fn refused(reason: CertificateReason) -> Error {
-        Fault::at(reason, 0).into()
+        Fault::at(reason, crate::tls::ChainIndex(0)).into()
     }
 
     /// The refusal over the response that came with `entry`.
-    pub(crate) fn stapled(reason: CertificateReason, position: usize, entry: usize) -> Error {
+    pub(crate) fn stapled(
+        reason: CertificateReason,
+        position: ChainIndex,
+        entry: OcspIndex,
+    ) -> Error {
         Fault {
             ocsp_position: Some(entry),
             ..Fault::at(reason, position)
@@ -598,8 +620,8 @@ pub(crate) mod expect {
 
     /// The reason and the evidence, without the alert.
     #[track_caller]
-    pub(crate) fn why<T>(result: Result<T, Error>) -> Fault {
-        why_err(result.err().expect("the certificate was accepted"))
+    pub(crate) fn why<T>(result: Result<T, impl Into<Error>>) -> Fault {
+        why_err(result.err().expect("the certificate was accepted").into())
     }
 
     #[track_caller]
@@ -610,8 +632,8 @@ pub(crate) mod expect {
         Fault {
             reason: refusal.reason().clone(),
             skips: refusal.crl_skips().cloned().map(Into::into),
-            position: refusal.position().map(|i| i.0),
-            ocsp_position: refusal.ocsp_position().map(|i| i.0),
+            position: refusal.position(),
+            ocsp_position: refusal.ocsp_position(),
         }
     }
 }

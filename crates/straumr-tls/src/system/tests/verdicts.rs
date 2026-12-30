@@ -12,8 +12,8 @@ fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report<'_> {
     Report {
         policy: says(policy),
         status: decide::TrustBits(status),
-        chains: 1,
-        length,
+        single_chain: true,
+        leaf_only: length == 1,
         last,
     }
 }
@@ -116,7 +116,7 @@ fn system_verdict_forgives_only_a_supplied_root() {
         Ok(Err(says(code::REVOKED)))
     );
     let mut lists = report(ur, unknown, 2, &[1]);
-    lists.chains = 2;
+    lists.single_chain = false;
     assert_eq!(verdict(&lists, &extras, never), Ok(Err(says(ur))));
 }
 
@@ -202,7 +202,7 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
 fn system_codes_names_and_sizes() {
     // Where a code leaves open what is wrong, it is itself what there is to say.
     let other = |code: u32| Reason::Verifier {
-        code: Some(code.into()),
+        code: Some(crate::PlatformCode::Windows(code)),
     };
     for (code, reason, alert) in [
         (code::EXPIRED, Reason::OutsideValidity, 45),
@@ -221,6 +221,10 @@ fn system_codes_names_and_sizes() {
         (0x8000_4005, other(0x8000_4005), 46),
     ] {
         let refusal = decide::refusal(code);
+        assert_eq!(
+            refusal.platform_code(),
+            Some(crate::PlatformCode::Windows(code))
+        );
         assert_eq!(refusal.reason(), &reason, "{code:#x}");
         assert_eq!(refusal.alert().as_u8(), alert, "{code:#x}");
         assert_eq!(refusal.position(), None);

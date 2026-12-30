@@ -52,7 +52,7 @@ fn v1(entries: &[ListedSct]) -> Vec<&Sct> {
     for entry in entries {
         match entry {
             ListedSct::V1(sct) => known.push(sct),
-            ListedSct::Unsupported { version } => panic!("version {version}"),
+            ListedSct::Unsupported { version, .. } => panic!("version {version}"),
         }
     }
     known
@@ -106,15 +106,16 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
 fn sct_list_round_trip() {
     let log = make_test_log(b"rt");
     let sct = sign_sct(&log, 1_700_000_000_000, b"data");
-    let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
+    let list = encode_v1(core::slice::from_ref(&sct)).unwrap();
     let parsed = parse_sct_list(&list).unwrap();
+    assert_eq!(serialize_sct_list(&parsed).unwrap(), list);
     let parsed = v1(&parsed);
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].log_id, sct.log_id);
     assert_eq!(parsed[0].timestamp, sct.timestamp);
     assert_eq!(parsed[0].signature, sct.signature);
     // And through the DER OCTET STRING extension wrapper.
-    let ext = extension::sct_list(&list);
+    let ext = extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap();
     let via_ext = sct_list_from_extension(&ext.value).unwrap();
     let via_ext = v1(&via_ext);
     assert_eq!(via_ext.len(), 1);
@@ -126,14 +127,14 @@ fn sct_list_count_limit() {
     let log = make_test_log(b"many");
     let sct = sign_sct(&log, 1_700_000_000_000, b"data");
     let full = vec![sct.clone(); MAX_SCTS];
-    let mut encoded = serialize_sct_list(&full).unwrap();
+    let mut encoded = encode_v1(&full).unwrap();
     assert_eq!(parse_sct_list(&encoded).unwrap().len(), MAX_SCTS);
     assert_eq!(
-        serialize_sct_list(&vec![sct.clone(); MAX_SCTS + 1]),
+        encode_v1(&vec![sct.clone(); MAX_SCTS + 1]),
         Err(Error::LimitExceeded(ParseLimit::Scts))
     );
     // Append a framed entry independently of the encoder's count limit.
-    let extra = serialize_sct_list(&[sct]).unwrap();
+    let extra = encode_v1(&[sct]).unwrap();
     encoded.extend_from_slice(&extra[2..]);
     let len = u16::try_from(encoded.len() - 2).unwrap();
     encoded[..2].copy_from_slice(&len.to_be_bytes());
@@ -147,10 +148,7 @@ fn sct_list_count_limit() {
     let combined = full.iter().chain(&full).cloned().collect::<Vec<_>>();
     assert_eq!(SctList::try_from(combined).unwrap_err(), too_many);
     assert_eq!(parse_sct_list(&of(MAX_SCTS + 1)).unwrap_err(), too_many);
-    assert_eq!(
-        serialize_sct_list(&[]),
-        Err(Error::Malformed(Fault::EmptySctList))
-    );
+    assert_eq!(encode_v1(&[]), Err(Error::Malformed(Fault::EmptySctList)));
     assert_eq!(
         parse_sct_list(&[0, 0]).unwrap_err(),
         Error::Malformed(Fault::EmptySctList)
@@ -173,20 +171,21 @@ fn an_entry_of_an_unknown_version_is_passed_over() {
     let log = make_test_log(b"versions");
     let leaf = b"certificate";
     let signed = unsigned(&log, 1).signed_data_for_x509(leaf).unwrap();
-    let known = serialize_sct_list(&[sign_sct(&log, 1, &signed)]).unwrap();
+    let known = encode_v1(&[sign_sct(&log, 1, &signed)]).unwrap();
     let known = &known[2..];
     // Its version alone, or something behind it that only looks like version 1.
     let mut later = known.to_vec();
     later[2] = 1;
     let list = list_of(&[&[0, 1, 0xff][..], known, &later].concat());
     let parsed = parse_sct_list(&list).unwrap();
+    assert_eq!(serialize_sct_list(&parsed).unwrap(), list);
     assert!(matches!(
         parsed[..],
         [
-            ListedSct::Unsupported { version: 0xff },
+            ListedSct::Unsupported { version: first, .. },
             ListedSct::V1(_),
-            ListedSct::Unsupported { version: 1 },
-        ]
+            ListedSct::Unsupported { version: last, .. },
+        ] if first.get()==0xff && last.get()==1
     ));
     let now = Time::from_unix(1);
     let checked = verify_standalone_scts(&parsed, leaf, core::slice::from_ref(&log.log), &now);
@@ -269,7 +268,7 @@ fn a_log_has_a_key_that_can_be_used() {
     let p256 = make_test_log(b"key").sk.public_key();
     let plain = AnyPublicKey::Ecdsa(p256.clone()).to_spki_der();
     let log = CtLog::from_spki_der(&plain).unwrap();
-    assert_eq!(log.log_id().0, Sha256::digest(&plain));
+    assert_eq!(*log.log_id().as_bytes(), Sha256::digest(&plain));
     let rsa = rsa_test_key_a().public_key().clone();
     CtLog::from_spki_der(&AnyPublicKey::Rsa(rsa.clone()).to_spki_der()).unwrap();
 
@@ -335,14 +334,15 @@ fn sct_wire_lengths_include_the_framing() {
     let max = usize::from(u16::MAX);
     let fixed = sct.to_bytes().unwrap().len();
     sct.extensions.resize(max - 2 - fixed, 42);
-    let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
+    let list = encode_v1(core::slice::from_ref(&sct)).unwrap();
     assert_eq!(list.len(), max + 2);
     assert_eq!(&list[..4], &[0xff, 0xff, 0xff, 0xfd]);
     let parsed = parse_sct_list(&list).unwrap();
+    assert_eq!(serialize_sct_list(&parsed).unwrap(), list);
     assert_eq!(v1(&parsed)[0].extensions, sct.extensions);
     sct.extensions.push(42);
     assert_eq!(
-        serialize_sct_list(core::slice::from_ref(&sct)),
+        encode_v1(core::slice::from_ref(&sct)),
         Err(Error::Malformed(Fault::SctListLength))
     );
     sct.extensions.push(42);
@@ -366,7 +366,10 @@ fn signed_entries_check_their_wire_lengths() {
     );
     let entry = vec![0; 1 << 24];
     assert_eq!(
-        sct.signed_data_for_precert(b"issuer", &entry),
+        sct.signed_data_for_precert(
+            crate::x509::EncodedSpki(b"issuer"),
+            &PrecertTbs(entry.clone())
+        ),
         Err(Error::Malformed(Fault::SctPrecertificateLength))
     );
     let signed = sct.signed_data_for_x509(&entry[..0x01_0203]).unwrap();
@@ -410,18 +413,18 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
         .unwrap()
     };
     let without = issue(&kept);
-    kept.insert(2, extension::sct_list(&[0, 0]));
+    kept.insert(2, empty_extension());
     kept.insert(0, extension::ct_poison());
     let rebuilt = reconstruct_precert_tbs(&issue(&kept)).unwrap();
-    assert_eq!(rebuilt, without.tbs_der().unwrap());
+    assert_eq!(rebuilt.as_bytes(), without.tbs_der().unwrap());
 
     // Without another extension there is no list at all, and none to begin with is no
     // reason to refuse.
     let bare = issue(&[]);
-    let (list, poison) = (extension::sct_list(&[0, 0]), extension::ct_poison());
+    let (list, poison) = (empty_extension(), extension::ct_poison());
     for only in [&[][..], &[list], &[poison]] {
         let rebuilt = reconstruct_precert_tbs(&issue(only)).unwrap();
-        assert_eq!(rebuilt, bare.tbs_der().unwrap(), "{only:?}");
+        assert_eq!(rebuilt.as_bytes(), bare.tbs_der().unwrap(), "{only:?}");
     }
 }
 
@@ -529,7 +532,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
 #[test]
 fn duplicate_log_id_counts_once() {
     let (issuer, _leaf) = issue_issuer_and_leaf();
-    let issuer_spki = issuer.spki_der().unwrap().to_vec();
+    let issuer_spki = issuer.spki_der().unwrap();
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
     let ts = SIGNED_MS;
@@ -557,18 +560,18 @@ fn duplicate_log_id_counts_once() {
     let log_b = make_test_log(b"dup-b");
     let sign_for = |log: &TestLog, timestamp: u64| {
         let signed = unsigned(log, timestamp)
-            .signed_data_for_precert(&issuer_spki, &tbs)
+            .signed_data_for_precert(issuer_spki, &tbs)
             .unwrap();
         sign_sct(log, timestamp, &signed)
     };
 
     let embed = |scts: &[Sct]| {
-        let list = serialize_sct_list(scts).unwrap();
+        let list = encode_v1(scts).unwrap();
         let mut exts = vec![
             extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
         ];
-        exts.push(extension::sct_list(&list));
+        exts.push(extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap());
         Certificate::issue_with_extensions(
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CT Issuer"),
@@ -607,7 +610,14 @@ fn duplicate_log_id_counts_once() {
         [
             SctVerification::Valid,
             SctVerification::DuplicateLog,
-            SctVerification::BadSignature(Error::Ec(_))
+            SctVerification::BadSignature(Error::EcSignature(
+                straumr_crypto::ec::SignatureError::Der(
+                    straumr_crypto::der::Error::UnexpectedTag {
+                        expected: 0x30,
+                        found: 0xb0
+                    }
+                )
+            ))
         ]
     ));
     assert_eq!(checked.logs, [a]);
@@ -617,7 +627,14 @@ fn duplicate_log_id_counts_once() {
     assert!(matches!(
         checked.results.as_slice(),
         [
-            SctVerification::BadSignature(Error::Ec(_)),
+            SctVerification::BadSignature(Error::EcSignature(
+                straumr_crypto::ec::SignatureError::Der(
+                    straumr_crypto::der::Error::UnexpectedTag {
+                        expected: 0x30,
+                        found: 0xb0
+                    }
+                )
+            )),
             SctVerification::Valid
         ]
     ));
@@ -647,7 +664,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     let (issuer, leaf) = issue_issuer_and_leaf();
     let nothing = verify_embedded_scts(&leaf, &issuer, &[], &Time::from_unix(0)).unwrap();
     assert!(nothing.results.is_empty() && nothing.logs.is_empty());
-    let issuer_spki = issuer.spki_der().unwrap().to_vec();
+    let issuer_spki = issuer.spki_der().unwrap();
     // The reconstructed precert TBS is the leaf's TBS with poison + SCT
     // removed. The leaf has neither yet, so reconstruction returns its TBS.
     let tbs = reconstruct_precert_tbs(&leaf).unwrap();
@@ -658,12 +675,12 @@ fn embedded_precert_sct_accepts_and_rejects() {
 
     // Sign over the precert entry.
     let proto = unsigned(&log, ts);
-    let signed = proto.signed_data_for_precert(&issuer_spki, &tbs).unwrap();
+    let signed = proto.signed_data_for_precert(issuer_spki, &tbs).unwrap();
     let sct = sign_sct(&log, ts, &signed);
 
     // Re-issue the leaf WITH the embedded SCT extension. Reconstruction of
     // THIS cert removes the SCT extension, recovering the same `tbs`.
-    let list = serialize_sct_list(core::slice::from_ref(&sct)).unwrap();
+    let list = encode_v1(core::slice::from_ref(&sct)).unwrap();
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
     let leaf_with_sct = Certificate::issue_with_extensions(
@@ -676,7 +693,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
         &[
             extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
-            extension::sct_list(&list),
+            extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap(),
         ],
     )
     .unwrap();
@@ -742,7 +759,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
             extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::ct_poison(),
             extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
-            extension::sct_list(&[0x00, 0x00]),
+            empty_extension(),
         ],
     )
     .unwrap();
@@ -761,5 +778,16 @@ fn precert_reconstruction_strips_poison_and_sct() {
     )
     .unwrap();
     let rebuilt = reconstruct_precert_tbs(&with_both).unwrap();
-    assert_eq!(rebuilt, without.tbs_der().unwrap());
+    assert_eq!(rebuilt.as_bytes(), without.tbs_der().unwrap());
+}
+
+fn encode_v1(scts: &[Sct]) -> Result<Vec<u8>, Error> {
+    serialize_sct_list(&SctList::try_from(
+        scts.iter().cloned().map(ListedSct::V1).collect::<Vec<_>>(),
+    )?)
+}
+fn empty_extension() -> crate::x509::Extension {
+    let mut ext = extension::sct_list(&parse_sct_list(&[0, 3, 0, 1, 1]).unwrap()).unwrap();
+    ext.value = straumr_crypto::der::encode_octet_string(&[0, 0]);
+    ext
 }

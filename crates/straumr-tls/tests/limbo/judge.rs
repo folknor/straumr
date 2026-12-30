@@ -72,7 +72,7 @@ pub fn compare(entries: &[Entry<'_>], clock: &Time, ledger: &Ledger<'_>) -> Repo
     let mut depths = Rows::new("depths", &ledger.depths, &mut findings);
     let mut answers = Rows::new("answers", &ledger.answers, &mut findings);
     let mut census: Vec<(usize, Refusal, &str)> = Vec::new();
-    let (mut accepts, mut rejects, mut blocked, mut failed, mut rootless) = (0, 0, 0, 0, 0);
+    let (mut accepts, mut rejects, mut blocked, mut rootless) = (0, 0, 0, 0);
     for Entry { case, .. } in entries {
         let id = case.id.as_str();
         let mut found = |what: String| findings.push(format!("{id}: {what} ({})", case.about));
@@ -122,11 +122,6 @@ pub fn compare(entries: &[Entry<'_>], clock: &Time, ledger: &Ledger<'_>) -> Repo
                 }
                 continue;
             }
-            Verification::Failed(error) => {
-                failed += 1;
-                found(format!("the verifier failed: {error:?}"));
-                continue;
-            }
         };
         rootless += usize::from(without);
         let known = ledger.answers.iter().any(|(known, _)| *known == id);
@@ -163,7 +158,7 @@ pub fn compare(entries: &[Entry<'_>], clock: &Time, ledger: &Ledger<'_>) -> Repo
     Report {
         summary: format!(
             "{} cases, {accepts} extra accepts, {rejects} extra rejects, {blocked} not put to the \
-             verifier, {failed} failures of it, {rootless} judged without any of their roots",
+             verifier, {rootless} judged without any of their roots",
             entries.len()
         ),
         findings,

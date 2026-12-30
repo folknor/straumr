@@ -262,8 +262,11 @@ impl Setting<'_> {
         let mut builder = ServerConfig::builder(policy, self.server.own.clone());
         if self.client_auth || self.ending == Ending::NoCertificate {
             builder = builder.client_auth(
-                ClientAuth::new(self.client_roots.roots.clone(), true)
-                    .map_err(|e| format!("roots: {e:?}"))?,
+                ClientAuth::new(
+                    self.client_roots.roots.clone(),
+                    straumr_tls::tls::ClientAuthMode::Required,
+                )
+                .map_err(|e| format!("roots: {e:?}"))?,
             );
         }
         builder.build().map_err(|e| format!("server config: {e:?}"))

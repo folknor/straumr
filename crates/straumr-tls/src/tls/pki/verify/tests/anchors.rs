@@ -155,7 +155,10 @@ fn ignores_expired_root_supplied_above_anchor() {
         (store, Ok(())),
         (
             RootCertStore::new(),
-            Err(Fault::at(Reason::RejectedIssuerCandidate(Reason::Expired.into()), 2).into()),
+            Err(Fault::at(
+                Reason::RejectedIssuerCandidate(Reason::Expired.into()),
+                crate::tls::ChainIndex(2),
+            )),
         ),
     ] {
         let verdict = Verifier::new(
@@ -342,7 +345,7 @@ fn anchor_self_constraints_are_honoured() {
             &root,
             alloc::vec![deep.to_der().to_vec(), int.to_der().to_vec()]
         )),
-        Fault::at(Reason::PathLen, 1)
+        Fault::at(Reason::PathLen, crate::tls::ChainIndex(1))
     );
     assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
@@ -503,7 +506,10 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
             &pinned,
             alloc::vec![victim.to_der().to_vec(), pinned.to_der().to_vec()]
         )),
-        Fault::at(Reason::RejectedIssuerCandidate(Reason::NotCa.into()), 1)
+        Fault::at(
+            Reason::RejectedIssuerCandidate(Reason::NotCa.into()),
+            crate::tls::ChainIndex(1)
+        )
     );
     assert_eq!(
         why(check(&pinned, alloc::vec![rekeyed.to_der().to_vec()])),

@@ -30,7 +30,7 @@ fn server_verdict(
 ) -> Result<AnyPublicKey, Error> {
     let policy = common.rules.signatures();
     let chain = evidence.chain();
-    let stapled = evidence.stapled();
+    let crl = evidence.crl();
     let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
     let peer = crate::tls::PeerCertificates {
         chain,
@@ -38,7 +38,7 @@ fn server_verdict(
             name,
             check: common.verification.names(),
             verification: common.verification.established(),
-            stapled,
+            crl,
             time: now.as_ref().ok(),
         }),
         judgement,
@@ -50,16 +50,16 @@ fn server_verdict(
         }
         VerificationPlan::Unchecked { extra } => {
             let key = decode_peer(chain.leaf(), crate::x509::cert::PeerRole::Unchecked(policy))
-                .map_err(|reason| Error::from(Fault::at(reason, 0)))?
+                .map_err(|reason| Error::from(Fault::at(reason, crate::tls::ChainIndex(0))))?
                 .key;
             (key, extra)
         }
         VerificationPlan::Builtin { roots, extra, .. } => {
             let trust = Trust::new(roots, &common.crls, &common.rules);
-            let key = verify_server(
+            let (key, _) = verify_server(
                 &trust,
-                chain.as_slice(),
-                stapled,
+                &crate::tls::pki::Presentation::peer(chain)?,
+                crl,
                 ServerIdentityCheck::Named(
                     name.ok_or(Error::MissingServerName)?,
                     common.verification.names(),
@@ -100,7 +100,7 @@ fn client_verdict(
     let now =
         crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
     let trust = Trust::new(roots, &common.crls, &common.rules);
-    let key = verify_client(&trust, chain.as_slice(), &now, judgement)?;
+    let (key, _) = verify_client(&trust, chain.as_slice(), &now, judgement)?;
     run_certificate_verifier(
         common.peer_verifier.as_ref(),
         &crate::tls::PeerCertificates {

@@ -23,6 +23,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         tls::PemCrlsError,
         tls::CrlRefreshError,
         tls::CertificateError,
+        tls::PeerCheckError,
         tls::CertificateReason,
         tls::OcspRefusal,
         tls::SignerFailure,
@@ -44,6 +45,8 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         crate::SkipReason,
         #[cfg(feature = "system-trust")]
         crate::ExtraRootError,
+        #[cfg(feature = "system-trust")]
+        crate::SystemTrustError,
         #[cfg(feature = "system-trust")]
         crate::PlatformError,
     )
@@ -67,7 +70,9 @@ fn configuration_and_verification_errors_keep_their_reasons() {
         &UnknownAlgorithm,
         &tls::KeyLogRefusal::Owner,
         &tls::PemCrlsError { skipped: vec![] },
-        &tls::CrlRefreshError::Count { index: 3 },
+        &tls::CrlRefreshError::Count {
+            index: crate::tls::CrlInputIndex(3),
+        },
         &x509::Unverified::Unchecked(x509::Error::UnsupportedAlgorithm),
     ];
     for error in errors {

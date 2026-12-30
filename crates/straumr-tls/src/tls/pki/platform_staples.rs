@@ -17,7 +17,7 @@ use straumr_diagnostics::StapleRejection;
 pub(crate) struct StapleChecks<'a> {
     work: SignatureWork,
     options: OcspCheckOptions<'a>,
-    staples: BTreeMap<usize, Staple>,
+    staples: BTreeMap<crate::tls::OcspIndex, Staple>,
 }
 
 impl<'a> StapleChecks<'a> {
@@ -40,7 +40,11 @@ impl<'a> StapleChecks<'a> {
     /// revoked, and if the allowance is used up: with more of the same a server could
     /// otherwise hide a revocation that it sent as well. One that establishes nothing is told
     /// and left to the platform. There is no `pair` if what it takes cannot be read.
-    pub(crate) fn check(&mut self, entry: usize, pair: Option<&Pair<'_>>) -> Result<(), Fault> {
+    pub(crate) fn check(
+        &mut self,
+        entry: crate::tls::OcspIndex,
+        pair: Option<&Pair<'_>>,
+    ) -> Result<(), Fault> {
         let Some(staple) = self.staples.get(&entry) else {
             return Ok(());
         };

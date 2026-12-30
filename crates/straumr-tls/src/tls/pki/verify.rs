@@ -85,54 +85,6 @@ impl<'a> Trust<'a> {
     }
 }
 
-/// What a server stapled to its certificates, unjudged.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Stapled<'a> {
-    /// The OCSP responses, by position in the chain. A certificate past the
-    /// end has none.
-    pub(crate) ocsp: &'a [Option<Vec<u8>>],
-    /// The CRL, which counts beside the configured ones. Only what the peer
-    /// sent, as it sent it: every judgement reads it and holds it beside its
-    /// own, so none can miss that it cannot be read.
-    pub(crate) crl: Option<&'a [u8]>,
-}
-
-impl<'a> Stapled<'a> {
-    /// The OCSP response that came with the certificate at `index`.
-    pub(crate) fn ocsp(&self, index: usize) -> Option<&'a [u8]> {
-        self.ocsp.get(index)?.as_deref()
-    }
-}
-
-impl core::fmt::Debug for Stapled<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Stapled")
-            .field(
-                "ocsp",
-                &self
-                    .ocsp
-                    .iter()
-                    .map(|response| response.as_ref().map(Vec::len))
-                    .collect::<Vec<_>>(),
-            )
-            .field("crl", &self.crl.map(<[u8]>::len))
-            .finish()
-    }
-}
-
-#[test]
-fn stapled_debug_shows_lengths_by_certificate() {
-    let responses = [Some(alloc::vec![123, 234]), None, Some(alloc::vec![98])];
-    let stapled = Stapled {
-        ocsp: &responses,
-        crl: Some(&[90, 91, 92]),
-    };
-    assert_eq!(
-        alloc::format!("{stapled:?}"),
-        "Stapled { ocsp: [Some(2), None, Some(1)], crl: Some(3) }"
-    );
-}
-
 /// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP
 /// responses stapled to it and matches its leaf against `name` unless `check`
 /// exempts it, all at `time`: the one sequence live handshakes and a
@@ -154,28 +106,28 @@ fn stapled_debug_shows_lengths_by_certificate() {
 /// read is reported last, since any other fault says more about the certificate.
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
-    chain: &[Vec<u8>],
-    stapled: Stapled<'_>,
+    sent: &super::Presentation<'_>,
+    crl: Option<&[u8]>,
     identity: ServerIdentityCheck<'_>,
     time: &Time,
     judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
-    let (crl, unreadable) = match stapled.crl.map(StapledCrl::from_der) {
+) -> Result<(AnyPublicKey, VerifiedPath), Fault> {
+    let (crl, unreadable) = match crl.map(StapledCrl::from_der) {
         None => (None, None),
         Some(Ok(crl)) => (Some(crl), None),
         Some(Err(refusal)) => (None, Some(refusal)),
     };
     let path = Verifier::of(trust, time, ChainPurpose::Server, judgement)
         .with_stapled_crl(crl.as_ref())
-        .presented(&super::Presentation::new(chain, stapled.ocsp)?)?;
+        .presented(sent)?;
     match identity {
         ServerIdentityCheck::Named(name, NameCheck::Required) => path.verify_hostname(name)?,
         ServerIdentityCheck::Named(_, NameCheck::Exempt) | ServerIdentityCheck::PathOnly => {}
     }
     if let Some(refusal) = unreadable {
-        return Err(Fault::from(CertificateReason::StapledCrl(refusal)).into());
+        return Err(Fault::from(CertificateReason::StapledCrl(refusal)));
     }
-    Ok(path.leaf_key)
+    Ok((path.leaf_key, path.path))
 }
 
 /// Validates a client's chain for [`ChainPurpose::Client`] (a leaf carrying
@@ -185,16 +137,28 @@ pub(crate) fn verify_client(
     chain: &[Vec<u8>],
     time: &Time,
     judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
+) -> Result<(AnyPublicKey, VerifiedPath), Fault> {
     Verifier::of(trust, time, ChainPurpose::Client, judgement)
         .verify(chain)
-        .map(|path| path.leaf_key)
+        .map(|path| (path.leaf_key, path.path))
+}
+
+/// Evidence from the selected path. Discarded alternatives do not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedPath {
+    /// Fingerprint of the configured trust anchor, including an exact pin.
+    pub anchor: crate::CertSha256,
+    /// Number of certificates on this path whose status a current CRL established.
+    pub crl_checked: usize,
+    /// Number of authenticated OCSP responses on this path, including repeats.
+    pub ocsp_checked: usize,
 }
 
 /// The result of a successful chain verification.
 #[derive(Debug)]
 pub(crate) struct VerifiedLeaf<'a> {
     pub(super) leaf: CertFields<'a>,
+    pub(super) path: VerifiedPath,
     /// The end-entity (leaf) public key - the key whose possession the peer
     /// proves in its `CertificateVerify`.
     pub(crate) leaf_key: AnyPublicKey,
@@ -202,8 +166,8 @@ pub(crate) struct VerifiedLeaf<'a> {
 
 impl VerifiedLeaf<'_> {
     /// Authenticate the service against the SANs of the selected leaf.
-    pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Error> {
-        self.leaf.san.verify_hostname(name).map_err(Error::from)
+    pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Fault> {
+        self.leaf.san.verify_hostname(name)
     }
 }
 
@@ -233,7 +197,8 @@ pub(super) fn verify_cert_against_issuer(
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Result<(), SignatureFault> {
-    crate::x509::Admitted::new(cert.algorithm, cert.tbs, cert.signature, issuer_key, policy)
+    cert.signed
+        .admit(issuer_key, policy)
         .map_err(SignatureFault::Refused)?
         .verify()
         .map_err(SignatureFault::Invalid)
@@ -323,6 +288,19 @@ impl<'a> JudgedLeaf<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeafSource {
+    Peer,
+    Extra,
+}
+impl From<Option<&super::store::TrustAnchor>> for LeafSource {
+    fn from(anchor: Option<&super::store::TrustAnchor>) -> Self {
+        match anchor {
+            Some(_) => Self::Extra,
+            None => Self::Peer,
+        }
+    }
+}
 /// What TLS checks of a leaf before it asks a platform verifier. `check`
 /// decides about the name alone, and `supplied` says that the caller gave the
 /// verifier this very certificate as a root.
@@ -330,13 +308,13 @@ pub(crate) fn platform_leaf<'a>(
     der: &'a [u8],
     name: &ReferenceName,
     check: NameCheck,
-    supplied: bool,
+    supplied: LeafSource,
     policy: &SignaturePolicy,
 ) -> Result<JudgedLeaf<'a>, CertificateError> {
-    let at_leaf = |reason| CertificateError::from(Fault::at(reason, 0));
+    let at_leaf = |reason| CertificateError::from(Fault::at(reason, crate::tls::ChainIndex(0)));
     let leaf = JudgedLeaf::new(der, ChainPurpose::Server, policy, ValidityCheck::Platform)
         .map_err(at_leaf)?;
-    if leaf.kind == LeafKind::ExactAnchor && !supplied {
+    if leaf.kind == LeafKind::ExactAnchor && supplied == LeafSource::Peer {
         return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
     if check == NameCheck::Required {
@@ -419,7 +397,8 @@ pub(crate) fn decode_peer<'a>(
 ///
 /// impl CertificateVerifier for OwnRoots {
 ///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-///         Ok(peer.verify_with(&self.0)?)
+///         peer.verify_with(&self.0)?;
+///         Ok(())
 ///     }
 /// }
 /// ```
@@ -484,18 +463,14 @@ impl CertificatePolicy {
         chain: &[Vec<u8>],
         time: &Time,
         identity: ServerIdentityCheck<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<VerifiedPath, CertificateError> {
         let judgement = Judgement::begin();
-        judgement.mark(
-            verify_server(
-                &self.trust(),
-                chain,
-                Stapled::default(),
-                identity,
-                time,
-                judgement,
-            )
-            .map(drop),
+        judgement.certificate(
+            super::Presentation::bare(chain)
+                .and_then(|sent| {
+                    verify_server(&self.trust(), &sent, None, identity, time, judgement)
+                })
+                .map(|(_, path)| path),
         )
     }
 
@@ -506,7 +481,7 @@ impl CertificatePolicy {
         chain: &[Vec<u8>],
         name: &ReferenceName,
         time: &Time,
-    ) -> Result<(), Error> {
+    ) -> Result<VerifiedPath, CertificateError> {
         self.judge_server(
             chain,
             time,
@@ -517,15 +492,24 @@ impl CertificatePolicy {
     /// Checks a leaf-first server chain at `time` without a service identity.
     /// This alone does not authenticate any host: see
     /// [`verify_server_chain`](Self::verify_server_chain).
-    pub fn verify_server_path(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
+    pub fn verify_server_path(
+        &self,
+        chain: &[Vec<u8>],
+        time: &Time,
+    ) -> Result<VerifiedPath, CertificateError> {
         self.judge_server(chain, time, ServerIdentityCheck::PathOnly)
     }
 
     /// Checks a leaf-first chain for the TLS client purpose at `time`. The
     /// application still has to authorize the certified identity.
-    pub fn verify_client_chain(&self, chain: &[Vec<u8>], time: &Time) -> Result<(), Error> {
+    pub fn verify_client_chain(
+        &self,
+        chain: &[Vec<u8>],
+        time: &Time,
+    ) -> Result<VerifiedPath, CertificateError> {
         let judgement = Judgement::begin();
-        judgement.mark(verify_client(&self.trust(), chain, time, judgement).map(|_| ()))
+        judgement
+            .certificate(verify_client(&self.trust(), chain, time, judgement).map(|(_, path)| path))
     }
 }
 

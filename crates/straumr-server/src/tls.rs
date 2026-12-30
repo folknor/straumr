@@ -81,7 +81,7 @@ pub enum IdentityField {
     MissingChain,
     LeafUsage,
     /// The certificate at this place in the chain. The leaf is at zero.
-    Certificate(usize),
+    Certificate(straumr_tls::tls::IdentityIndex),
     /// The chain as a whole exceeds the message limit.
     CertificateChain,
     PrivateKey,
@@ -191,9 +191,12 @@ impl Identity {
             .filter(PemBlock::is_certificate)
             .enumerate()
             .map(|(index, block)| {
-                block
-                    .decode_as(PemLabel::Certificate)
-                    .map_err(|error| identity_input(IdentityField::Certificate(index), error))
+                block.decode_as(PemLabel::Certificate).map_err(|error| {
+                    identity_input(
+                        IdentityField::Certificate(straumr_tls::tls::IdentityIndex(index)),
+                        error,
+                    )
+                })
             })
             .collect::<io::Result<_>>()?;
         let key = PrivateKeyReadOptions::new()
@@ -765,7 +768,10 @@ mod tests {
             for (chain, index) in [(format!("{leaf}{bad}"), 1), (format!("{bad}\n{leaf}"), 0)] {
                 let error = Identity::from_pem(&chain, &key).err().unwrap();
                 let error = IdentityError::of(&error).unwrap();
-                assert_eq!(error.field(), IdentityField::Certificate(index));
+                assert_eq!(
+                    error.field(),
+                    IdentityField::Certificate(straumr_tls::tls::IdentityIndex(index))
+                );
                 assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
             }
         }
@@ -959,7 +965,8 @@ mod tests {
             roots.add_pem(&identity.certificate_pem()).unwrap();
             roots
         };
-        let auth = ClientAuth::new(store(&client), false).unwrap();
+        let auth =
+            ClientAuth::new(store(&client), straumr_tls::tls::ClientAuthMode::Optional).unwrap();
         let config = ServerConfig::builder(ServerPolicy::public(), server.clone());
         let acceptor = Acceptor::with_config(&config.client_auth(auth).build().unwrap()).unwrap();
         let connect = |version, identity: Option<&Identity>| {

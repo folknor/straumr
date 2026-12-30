@@ -40,6 +40,7 @@ use super::fault::SctField;
 use super::{Certificate, Error, Fault, ParseLimit, Time, oid};
 use straumr_crypto::der::Reader;
 use straumr_crypto::ec::CurveId;
+#[cfg(test)]
 use straumr_crypto::hash::{Digest, Sha256};
 use straumr_crypto::keys::{AnyPublicKey, PublicKeyError, SubjectPublicKeyInfo};
 use straumr_crypto::rsa::RsaPolicy;
@@ -61,7 +62,7 @@ const LOG_KEYS: RsaPolicy = RsaPolicy {
 
 /// An entry of a `SignedCertificateTimestampList`. RFC 6962 §3.3 wraps each one by
 /// itself, so that a client can pass over those that are newer than it is.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum ListedSct {
     /// One of version 1.
@@ -70,13 +71,33 @@ pub enum ListedSct {
     /// told.
     Unsupported {
         /// The version on the wire.
-        version: u8,
+        version: core::num::NonZeroU8,
+        payload: Vec<u8>,
     },
+}
+
+impl core::fmt::Debug for ListedSct {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::V1(sct) => f.debug_tuple("V1").field(sct).finish(),
+            Self::Unsupported { version, payload } => f
+                .debug_struct("Unsupported")
+                .field("version", version)
+                .field("payload_bytes", &payload.len())
+                .finish(),
+        }
+    }
 }
 
 /// SHA-256 of a CT log's encoded public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LogId(pub [u8; 32]);
+pub struct LogId([u8; 32]);
+impl LogId {
+    /// The identifier included in the SCT.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// Milliseconds since the Unix epoch, as signed by a CT log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,8 +111,8 @@ pub struct CtScheme(pub [u8; 2]);
 enum Entry<'a> {
     Certificate(&'a [u8]),
     Precertificate {
-        issuer_spki: &'a [u8],
-        tbs: &'a [u8],
+        issuer_spki: super::SpkiRef<'a>,
+        tbs: &'a PrecertTbs,
     },
 }
 
@@ -189,7 +210,7 @@ impl CtLog {
             return Err(CtLogError::Unfit);
         }
         Ok(CtLog {
-            id: LogId(Sha256::digest(spki_der)),
+            id: LogId(*super::EncodedSpki(spki_der).fingerprint().as_bytes()),
             key,
         })
     }
@@ -356,8 +377,11 @@ pub fn sct_list_from_extension(ext_value: &[u8]) -> Result<SctList, Error> {
 fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, Error> {
     let mut r = Cursor(entry);
     let [version] = r.array(SctField::Version)?;
-    if version != 0 {
-        return Ok(ListedSct::Unsupported { version });
+    if let Some(version) = core::num::NonZeroU8::new(version) {
+        return Ok(ListedSct::Unsupported {
+            version,
+            payload: r.0.to_vec(),
+        });
     }
     let log_id = r.array(SctField::LogId)?;
     let timestamp = u64::from_be_bytes(r.array(SctField::Timestamp)?);
@@ -401,8 +425,8 @@ impl Sct {
     /// Returns [`Error::Malformed`] for an empty TBS or an out-of-range length.
     pub fn signed_data_for_precert(
         &self,
-        issuer_spki_der: &[u8],
-        tbs_der: &[u8],
+        issuer_spki_der: super::SpkiRef<'_>,
+        tbs_der: &PrecertTbs,
     ) -> Result<Vec<u8>, Error> {
         self.signed_data(Entry::Precertificate {
             issuer_spki: issuer_spki_der,
@@ -433,7 +457,7 @@ impl Sct {
     fn signed_data(&self, entry: Entry<'_>) -> Result<Vec<u8>, Error> {
         let (issuer_spki, entry) = match entry {
             Entry::Certificate(der) => (None, der),
-            Entry::Precertificate { issuer_spki, tbs } => (Some(issuer_spki), tbs),
+            Entry::Precertificate { issuer_spki, tbs } => (Some(issuer_spki), tbs.as_bytes()),
         };
         let len = match u32::try_from(entry.len()) {
             Ok(len @ 1..=0xff_ffff) => len,
@@ -449,7 +473,7 @@ impl Sct {
         out.extend_from_slice(&self.timestamp.0.to_be_bytes());
         out.extend_from_slice(&u16::from(issuer_spki.is_some()).to_be_bytes());
         if let Some(spki) = issuer_spki {
-            out.extend_from_slice(&Sha256::digest(spki));
+            out.extend_from_slice(spki.fingerprint().as_bytes());
         }
         out.extend_from_slice(&len.to_be_bytes()[1..]);
         out.extend_from_slice(entry);
@@ -527,20 +551,21 @@ impl Sct {
     }
 }
 
-/// Serializes one to [`MAX_SCTS`] SCTs of version 1 into a
-/// `SignedCertificateTimestampList` (RFC 6962 §3.3). None at all is
-/// [`Error::Malformed`], as are framed entries that together exceed 65535 bytes. More
-/// than are read is [`Error::LimitExceeded`].
-pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
-    if scts.is_empty() {
-        return Err(Error::Malformed(Fault::EmptySctList));
-    }
-    ParseLimit::Scts.check(scts.len())?;
+/// Serializes a checked list, preserving entries of unknown versions.
+pub fn serialize_sct_list(scts: &SctList) -> Result<Vec<u8>, Error> {
     let mut out = alloc::vec![0, 0];
     for sct in scts {
         let start = out.len();
         out.extend_from_slice(&[0, 0]);
-        let len = sct.encode(&mut out)?;
+        let len = match sct {
+            ListedSct::V1(sct) => sct.encode(&mut out)?,
+            ListedSct::Unsupported { version, payload } => {
+                let len = wire_len(1 + payload.len(), Fault::SctListLength)?;
+                out.push(version.get());
+                out.extend_from_slice(payload);
+                len
+            }
+        };
         out[start..start + 2].copy_from_slice(&len);
         let total = wire_len(out.len() - 2, Fault::SctListLength)?;
         out[..2].copy_from_slice(&total);
@@ -567,7 +592,7 @@ fn wire_len(len: usize, too_long: Fault) -> Result<[u8; 2], Error> {
 /// Returns the re-encoded `TBSCertificate` DER. All that stays is copied as it is. A
 /// certificate that the other readers refuse for its names, its validity or the structure of
 /// its extensions is refused here as well.
-pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
+pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<PrecertTbs, Error> {
     use straumr_crypto::der::{encode_context, encode_sequence};
 
     let (fields, extensions) = cert.split_at_extensions()?;
@@ -583,7 +608,7 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
     if !kept.is_empty() {
         rebuilt.extend_from_slice(&encode_context::<3>(&encode_sequence(&kept)));
     }
-    Ok(encode_sequence(&rebuilt))
+    Ok(PrecertTbs(encode_sequence(&rebuilt)))
 }
 
 /// Verifies the **embedded** SCTs of `cert` (the leaf) against `logs` at the time
@@ -600,13 +625,13 @@ pub fn verify_embedded_scts(
     logs: &[CtLog],
     now: &Time,
 ) -> Result<CheckedScts, Error> {
-    let Some(ext_value) = cert.sct_list_extension()? else {
+    let Some(scts) = cert.embedded_scts()? else {
         return Ok(CheckedScts {
             results: Vec::new(),
             logs: Vec::new(),
         });
     };
-    let scts = sct_list_from_extension(&ext_value)?;
+
     let issuer_spki = issuer.spki_der()?;
     let tbs = reconstruct_precert_tbs(cert)?;
     Ok(check_all(&scts, |sct| {
@@ -672,4 +697,13 @@ fn debug_omits_payloads() {
     });
     let text = alloc::format!("{item:?} {item:#?}");
     assert!(text.len() < 512 && !text.contains("219"));
+}
+
+/// Reconstructed TBSCertificate as signed by a transparency log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PrecertTbs(Vec<u8>);
+impl PrecertTbs {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }

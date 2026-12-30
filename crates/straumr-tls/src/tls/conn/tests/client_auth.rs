@@ -41,7 +41,10 @@ fn rsa_client_certificates_under_mtls() {
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config
             .configure(|opts| {
-                opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+                opts.client_auth = Some(
+                    crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                        .unwrap(),
+                );
             })
             .configure(|opts| opts.verification_time = Some(fixture_time()));
         let mut roots = RootCertStore::new();
@@ -98,7 +101,10 @@ fn mtls_required_round_trip() {
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
@@ -176,7 +182,10 @@ fn mtls_rejects_untrusted_client() {
     server_roots.add_der(trusted_der).unwrap();
     let server_config = server_config
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
@@ -197,7 +206,10 @@ fn mtls_rejects_untrusted_client() {
 
     let error =
         pair::run(&mut client, &mut server).refused_by(End::Server, AlertDescription::UnknownCa);
-    assert_eq!(why_err(error), Fault::at(Reason::SelfSigned, 0));
+    assert_eq!(
+        why_err(error),
+        Fault::at(Reason::SelfSigned, crate::tls::ChainIndex(0))
+    );
 }
 
 /// mTLS optional: server's policy allows an empty client Certificate
@@ -211,7 +223,10 @@ fn mtls_optional_no_cert() {
     // A store that knows nobody here; required = false.
     let server_roots = crate::tls::trust::a_strangers_root();
     let server_config = server_config.configure(|opts| {
-        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, false).unwrap());
+        opts.client_auth = Some(
+            crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Optional)
+                .unwrap(),
+        );
     });
 
     let mut roots = RootCertStore::new();
@@ -265,7 +280,10 @@ fn tls12_mtls_required_roundtrip() {
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
@@ -338,7 +356,10 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
         .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256);
     let server_config = server_config
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            );
         })
         .judging(no_pss)
         .configure(|opts| opts.verification_time = Some(fixture_time()));
@@ -385,7 +406,10 @@ fn tls12_mtls_optional_with_cert() {
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config
         .configure(|opts| {
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, false).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Optional)
+                    .unwrap(),
+            );
         })
         .configure(|opts| opts.verification_time = Some(fixture_time()));
 
@@ -416,7 +440,10 @@ fn tls12_mtls_optional_without_cert() {
 
     let server_roots = crate::tls::trust::a_strangers_root();
     let server_config = server_config.configure(|opts| {
-        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, false).unwrap());
+        opts.client_auth = Some(
+            crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Optional)
+                .unwrap(),
+        );
     });
 
     let mut crng = crate::test_util::drbg(b"mtls12-empty-c", b"nonce");
@@ -444,7 +471,10 @@ fn tls12_mtls_required_no_cert_rejected() {
 
     let server_roots = crate::tls::trust::a_strangers_root();
     let server_config = server_config.configure(|opts| {
-        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+        opts.client_auth = Some(
+            crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                .unwrap(),
+        );
     });
 
     let mut crng = crate::test_util::drbg(b"mtls12-req-no-c", b"nonce");
@@ -487,7 +517,10 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     server_roots.add_der(client_cert_der.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
         opts.verification_time = Some(fixture_time());
-        opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+        opts.client_auth = Some(
+            crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                .unwrap(),
+        );
     });
     let mut roots = RootCertStore::new();
     roots.add_der(server_cert_der).unwrap();
@@ -593,7 +626,10 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         server_roots.add_der(client_cert_der.clone()).unwrap();
         let server_config = server_config.configure(|opts| {
             opts.verification_time = Some(fixture_time());
-            opts.client_auth = Some(crate::tls::ClientAuth::new(server_roots, true).unwrap());
+            opts.client_auth = Some(
+                crate::tls::ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            );
         });
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();

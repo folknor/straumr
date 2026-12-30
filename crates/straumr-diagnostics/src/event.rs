@@ -692,7 +692,7 @@ events! {
         judgement: JudgementId,
         search: SearchId,
         /// In the chain as the peer sent it.
-        index: usize,
+        index: ChainIndex,
         cause: CertificateRejection,
     },
     /// A try to use a revocation list came to nothing. The same list can count for another
@@ -700,9 +700,9 @@ events! {
     TlsCrlSkipped {
         judgement: JudgementId,
         search: SearchId,
-        child_index: Option<usize>,
+        child_index: Option<ChainIndex>,
         /// Zero-based within the search, shared with path rejections.
-        issuer: usize,
+        issuer: IssuerOrdinal,
         list: TlsCrl,
         cause: CrlRejection,
     },
@@ -738,10 +738,10 @@ events! {
     TlsPathRejected {
         judgement: JudgementId,
         search: SearchId,
-        child_index: usize,
+        child_index: ChainIndex,
         anchor: bool,
         /// Zero-based within the search.
-        issuer: usize,
+        issuer: IssuerOrdinal,
         cause: CertificateRejection,
     },
     /// A handshake judged the certificate of its peer and refused it, whoever did: the
@@ -770,10 +770,10 @@ events! {
         judgement: JudgementId,
         search: SearchId,
         /// The entry that the response came with, in the chain as the server sent it.
-        index: usize,
-        child_index: usize,
+        index: OcspIndex,
+        child_index: ChainIndex,
         /// Issuer key within the platform search, if available.
-        issuer: Option<usize>,
+        issuer: Option<IssuerOrdinal>,
         cause: StapleRejection,
     },
     /// What the platform adapter could supply or recover.

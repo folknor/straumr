@@ -153,7 +153,7 @@ fn a_route_that_fails_has_told_of_a_handshake_that_did_not() {
     // It wants a certificate, which this client has not. With TLS 1.3 the client has done its
     // part before it can hear of that.
     let roots = straumr_test_tls::ServerCertificate::localhost().roots();
-    let wants = ClientAuth::new(roots, true).unwrap();
+    let wants = ClientAuth::new(roots, straumr_tls::tls::ClientAuthMode::Required).unwrap();
     let wants = server.to_builder().client_auth(wants).build().unwrap();
     let wanting = serve(move |socket| {
         assert!(TlsStream::new(socket, Connection::server(&wants)).is_err());

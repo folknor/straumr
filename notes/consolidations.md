@@ -421,7 +421,7 @@ says that an RSA key as `rsaEncryption` and as `id-RSASSA-PSS` is one key. `Root
 compares exact SPKI bytes for RSA, so distrusting a compromised RSA key by its `rsaEncryption` pin
 does not cover a certificate for the same modulus as `id-RSASSA-PSS`. For EC the code goes out of its
 way to cover both point encodings. This is documented behaviour, but it is the case where the caller means
-the key. See STR-052.
+the key.
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
 
@@ -640,7 +640,7 @@ signature" a step of its own that both callers share.
 
 They agree, since each works on the same bytes. The owner should be an `Extras` collection in `system/extra.rs`
 that has the list and its digest index (now a parallel `BTreeMap` in `Machine`) and offers `exact(der)` and
-`ending(path) -> Option<&Extra>`. For the search it is the `grant` of STR-067.
+`ending(path) -> Option<&Extra>`. For the search it is `TrustAnchor::grant`.
 
 ## CON-047 - "Is an unknown issuer really a self-signed server?"
 

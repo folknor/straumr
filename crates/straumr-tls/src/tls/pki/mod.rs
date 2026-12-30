@@ -12,30 +12,96 @@ use limits::VERIFY_LIMITS;
 /// Clones share the entries. `Debug` tells their number and not what is in them: a certificate
 /// can say who a client is.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CertChain(alloc::sync::Arc<[alloc::vec::Vec<u8>]>);
+pub struct CertChain(alloc::sync::Arc<ChainData>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChainData {
+    certificates: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    responses: alloc::collections::BTreeMap<crate::tls::OcspIndex, alloc::vec::Vec<u8>>,
+}
+
+pub(crate) struct PresentedEntry<'a> {
+    pub(crate) der: &'a [u8],
+    pub(crate) response: Option<alloc::vec::Vec<u8>>,
+}
 
 impl core::fmt::Debug for CertChain {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CertChain")
-            .field("certificates", &self.0.len())
+            .field("certificates", &self.0.certificates.len())
             .finish()
     }
 }
 
+#[cfg(test)]
+impl CertChain {
+    pub(crate) fn with_responses(&self, responses: &[Option<alloc::vec::Vec<u8>>]) -> Self {
+        assert!(responses.len() <= self.as_slice().len());
+        Self::presented(
+            self.as_slice()
+                .iter()
+                .enumerate()
+                .map(|(i, der)| PresentedEntry {
+                    der,
+                    response: responses.get(i).cloned().flatten(),
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+}
 impl CertChain {
     /// An empty Certificate message means no chain was presented.
     pub fn new(entries: alloc::vec::Vec<alloc::vec::Vec<u8>>) -> Option<Self> {
-        (!entries.is_empty()).then(|| Self(entries.into()))
+        (!entries.is_empty()).then(|| {
+            Self(
+                ChainData {
+                    certificates: entries,
+                    responses: Default::default(),
+                }
+                .into(),
+            )
+        })
+    }
+
+    /// Only the entry being inserted can supply a response for its position.
+    pub(crate) fn presented(entries: alloc::vec::Vec<PresentedEntry<'_>>) -> Option<Self> {
+        let mut certificates = alloc::vec::Vec::with_capacity(entries.len());
+        let mut responses = alloc::collections::BTreeMap::new();
+        for entry in entries {
+            if let Some(response) = entry.response {
+                responses.insert(crate::tls::OcspIndex(certificates.len()), response);
+            }
+            certificates.push(entry.der.to_vec());
+        }
+        (!certificates.is_empty()).then(|| {
+            Self(
+                ChainData {
+                    certificates,
+                    responses,
+                }
+                .into(),
+            )
+        })
+    }
+    pub(crate) fn with_leaf_response(mut self, response: alloc::vec::Vec<u8>) -> Self {
+        alloc::sync::Arc::make_mut(&mut self.0)
+            .responses
+            .insert(crate::tls::OcspIndex(0), response);
+        self
+    }
+    pub fn ocsp_response(&self, index: crate::tls::OcspIndex) -> Option<&[u8]> {
+        self.0.responses.get(&index).map(alloc::vec::Vec::as_slice)
     }
 
     /// The leaf certificate.
     pub fn leaf(&self) -> &[u8] {
-        &self.0[0]
+        &self.0.certificates[0]
     }
 
     /// All entries, including the leaf.
     pub fn as_slice(&self) -> &[alloc::vec::Vec<u8>] {
-        &self.0
+        &self.0.certificates
     }
 }
 
@@ -60,7 +126,9 @@ mod test_support;
 mod verify;
 
 pub(crate) use crls::StapledCrl;
-pub use crls::{CrlLimits, CrlRefreshError, CrlStore, PemCrls, PemCrlsError};
+pub use crls::{
+    CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, PemBlockIndex, PemCrls, PemCrlsError,
+};
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;
@@ -78,13 +146,13 @@ pub(crate) use store::RootInput;
 #[cfg(feature = "system-trust")]
 pub(crate) use store::TrustAnchor;
 pub use store::{Admission, RootCertStore};
-pub use verify::CertificatePolicy;
 #[cfg(test)]
 pub(crate) use verify::is_self_signed;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use verify::supplied_path;
-pub(crate) use verify::{JudgedLeaf, decode_peer, platform_leaf, verification_time};
-pub(crate) use verify::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
+pub use verify::{CertificatePolicy, VerifiedPath};
+pub(crate) use verify::{JudgedLeaf, LeafSource, decode_peer, platform_leaf, verification_time};
+pub(crate) use verify::{ServerIdentityCheck, Trust, verify_client, verify_server};
 
 /// A known count is checked first. A streaming decoder charges the
 /// prospective count before each entry. Within the count, check individual
@@ -105,7 +173,7 @@ impl Collection {
     pub(crate) fn charge(
         &mut self,
         len: usize,
-        position: impl FnOnce() -> Option<usize>,
+        position: impl FnOnce() -> Option<crate::tls::ChainIndex>,
     ) -> Result<(), Fault> {
         self.room(1)?;
         if len > VERIFY_LIMITS.certificate_bytes {
@@ -123,14 +191,18 @@ impl Collection {
     }
 }
 
-pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
+fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
     if chain.is_empty() {
         return Err(CertificateReason::Missing.into());
     }
+    check_limits(chain)
+}
+
+fn check_limits(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
     let mut meter = Collection::default();
     meter.room(chain.len())?;
     for (index, der) in chain.iter().enumerate() {
-        meter.charge(der.len(), || Some(index))?;
+        meter.charge(der.len(), || Some(crate::tls::ChainIndex(index)))?;
     }
     Ok(())
 }
@@ -151,12 +223,18 @@ mod tests {
 
     #[test]
     fn clones_of_a_chain_share_it_and_tell_nobody_what_it_says() {
-        let chain = CertChain::new(vec![vec![77; 9], vec![1]]).unwrap();
+        let chain = CertChain::new(vec![vec![77; 9], vec![1]])
+            .unwrap()
+            .with_responses(&[None, Some(vec![88; 10])]);
         let shared = chain.clone();
         let place = chain.as_slice().as_ptr();
         drop(chain);
         assert_eq!(shared.as_slice().as_ptr(), place);
         assert_eq!(shared.as_slice(), [vec![77; 9], vec![1]]);
+        assert_eq!(
+            shared.ocsp_response(crate::tls::OcspIndex(1)),
+            Some([88; 10].as_slice())
+        );
         let told = alloc::format!("{shared:?}");
         assert_eq!(told, "CertChain { certificates: 2 }");
     }
@@ -198,7 +276,7 @@ mod tests {
             check_chain_size(&pool),
             Err(Fault::at(
                 CertificateReason::Limit(PathLimit::CertificateBytes),
-                0
+                crate::tls::ChainIndex(0)
             ))
         );
 

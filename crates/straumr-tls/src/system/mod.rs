@@ -15,7 +15,7 @@ mod failure;
 use extra::Extra;
 use extra::collect_extras;
 pub use extra::{ExtraRootError, ExtraRootFault};
-pub use failure::{PlatformCode, PlatformError, PlatformOperation};
+pub use failure::{PlatformAnswer, PlatformCall, PlatformError, PlatformInput};
 #[cfg(any(windows, target_os = "macos", test))]
 mod machine;
 #[cfg(any(target_os = "macos", test))]
@@ -123,14 +123,14 @@ impl core::fmt::Debug for SystemTrust {
 impl SystemTrust {
     /// Trust what the machine trusts. Fails if no root bundle is installed,
     /// when using the built-in verifier.
-    pub fn new() -> io::Result<Self> {
-        Self::with_extra_roots([])
+    pub fn new() -> Result<Self, crate::RootsError> {
+        Self::from_extras(Vec::new())
     }
 
     /// Also trust these DER certificates, for a private CA or a self-signed
     /// server. Up to 4096 entries and 16 MiB of DER are accepted, including duplicates.
     /// Each must name itself as its issuer. One that may not issue
-    /// certificates only vouches for itself. Anything else is `InvalidInput`, and so is
+    /// certificates only vouches for itself. Anything else gives [SystemTrustError::Extra], as does
     /// what a [`RootCertStore`](crate::tls::RootCertStore) would not take, such as a root with a critical extension that
     /// is unknown here. That holds on every platform, also where the system knows more.
     ///
@@ -141,29 +141,35 @@ impl SystemTrust {
     ///
     /// What the machine distrusts or knows to be revoked stays refused on
     /// Windows, below an extra root too. macOS applies the keychain settings.
-    pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
+    pub fn with_extra_roots(
+        roots: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Self, SystemTrustError> {
+        Ok(Self::from_extras(collect_extras(roots)?)?)
+    }
+
+    fn from_extras(extras: Vec<extra::Extra>) -> Result<Self, crate::RootsError> {
         #[cfg(windows)]
         {
-            let machine = Machine::new(windows::binding::Verifier, collect_extras(roots)?);
+            let machine = Machine::new(windows::binding::Verifier, extras);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(target_os = "macos")]
         {
-            let machine = Machine::new(macos::binding::Verifier, collect_extras(roots)?);
+            let machine = Machine::new(macos::binding::Verifier, extras);
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        Self::built_in(roots, RootCertStore::add_native_roots_reporting)
+        Self::built_in(extras, RootCertStore::add_native_roots_reporting)
     }
 
     /// The built-in verifier over what `installed` loads.
     #[cfg(not(any(windows, target_os = "macos")))]
     fn built_in(
-        extras: impl IntoIterator<Item = Vec<u8>>,
+        extras: Vec<extra::Extra>,
         installed: impl FnOnce(&mut RootCertStore) -> crate::NativeRoots,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, crate::RootsError> {
         let mut roots = RootCertStore::new();
-        for extra in collect_extras(extras)? {
+        for extra in extras {
             roots.add_anchor(extra.anchor);
         }
         let report = installed(&mut roots);
@@ -171,7 +177,7 @@ impl SystemTrust {
         Ok(Self(Backend::BuiltIn {
             roots,
             skipped_count: report.skipped_count(),
-            skipped: report.skipped,
+            skipped: report.into_skipped(),
         }))
     }
 
@@ -225,3 +231,47 @@ impl Trust {
 
 #[cfg(test)]
 mod tests;
+
+/// A refusal of an extra certificate or failure to load installed roots.
+#[derive(Debug, Clone)]
+pub enum SystemTrustError {
+    Extra(ExtraRootError),
+    Roots(crate::RootsError),
+}
+impl From<ExtraRootError> for SystemTrustError {
+    fn from(error: ExtraRootError) -> Self {
+        Self::Extra(error)
+    }
+}
+impl From<crate::RootsError> for SystemTrustError {
+    fn from(error: crate::RootsError) -> Self {
+        Self::Roots(error)
+    }
+}
+impl From<SystemTrustError> for io::Error {
+    fn from(error: SystemTrustError) -> Self {
+        match error {
+            SystemTrustError::Extra(e) => Self::new(io::ErrorKind::InvalidInput, e),
+            SystemTrustError::Roots(e) => e.into(),
+        }
+    }
+}
+impl core::fmt::Display for SystemTrustError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Extra(e) => e.fmt(f),
+            Self::Roots(e) => e.fmt(f),
+        }
+    }
+}
+impl core::error::Error for SystemTrustError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(match self {
+            Self::Extra(e) => e,
+            Self::Roots(e) => e,
+        })
+    }
+}

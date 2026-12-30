@@ -66,7 +66,10 @@ fn nc_directory_name_permitted_prefix_match() {
                 .with_organization("Other"),
             &san
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // A subject shorter than the constraint cannot have it as prefix.
     assert_eq!(
@@ -75,7 +78,10 @@ fn nc_directory_name_permitted_prefix_match() {
             &DistinguishedName::new().with_country("US"),
             &san
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // A subject with only a CN - the shape every other test uses -
     // is outside as well.
@@ -85,7 +91,10 @@ fn nc_directory_name_permitted_prefix_match() {
             &DistinguishedName::common_name("host.example"),
             &san
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -106,7 +115,10 @@ fn nc_directory_name_rdn_order_matters() {
             &corp_dn("host.example"),
             &[Dns("host.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Sanity: the same RDNs in the subject's order do match.
     let ordered = raw_name(&[
@@ -143,7 +155,10 @@ fn nc_directory_name_rdn_comparison_is_normalized() {
                 .with_organization("Other"),
             &san
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
 
     // Excluded C=US, O=Victim in every encoding / case the leaf's
@@ -165,7 +180,10 @@ fn nc_directory_name_rdn_comparison_is_normalized() {
         let nc = nc_ext_raw(&[], &[encode_tlv(0xA4, &excluded)], true);
         assert_eq!(
             why(leaf_under(nc, &victim, &san)),
-            Fault::at(Reason::NameConstraint(NameForm::Directory), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Directory),
+                crate::tls::ChainIndex(0)
+            ),
             "excluded O={org:?} (tag {t:#x}) must catch the leaf"
         );
     }
@@ -194,7 +212,10 @@ fn nc_directory_name_unicode_preparation() {
         leaf_under(nc_ext_raw(&subtree, &[], true), &dn, &san).unwrap();
         assert_eq!(
             why(leaf_under(nc_ext_raw(&[], &subtree, true), &dn, &san)),
-            Fault::at(Reason::NameConstraint(NameForm::Directory), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Directory),
+                crate::tls::ChainIndex(0)
+            ),
         );
     }
     let other = DistinguishedName::common_name("host.example").with_organization("Cafe Straße");
@@ -417,7 +438,10 @@ fn nc_directory_name_excluded_subtree() {
     in_blocked.organizational_unit = Some("Blocked".into());
     assert_eq!(
         why(leaf_under(nc(), &in_blocked, &san)),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     let mut in_eng = corp_dn("host.example");
     in_eng.organizational_unit = Some("Eng".into());
@@ -427,7 +451,10 @@ fn nc_directory_name_excluded_subtree() {
     let both = nc_ext(&[corp_base()], core::slice::from_ref(&blocked), true);
     assert_eq!(
         why(leaf_under(both, &in_blocked, &san)),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -456,7 +483,10 @@ fn nc_directory_name_applies_to_san_directory_names() {
             &corp_dn("host.example"),
             &[Dns("host.example".into()), other.clone()]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     let ex = nc_ext(&[], &[corp_base()], true);
     assert_eq!(
@@ -468,7 +498,10 @@ fn nc_directory_name_applies_to_san_directory_names() {
                 DirectoryName(corp_dn("alias").to_name().unwrap())
             ]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -492,7 +525,10 @@ fn nc_directory_name_empty_subtree_and_empty_subject() {
             &corp_dn("host.example"),
             &san
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Directory), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Directory),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Empty subject under a permitted directoryName subtree: nothing to
     // constrain (the leaf still carries a dNSName, so the nameless-leaf

@@ -131,7 +131,8 @@ fn greeted_logged(
     )
     .server_name("signer.example");
     if let Some(identity) = other {
-        server = server.client_auth(ClientAuth::new(roots, true).unwrap());
+        server = server
+            .client_auth(ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap());
         client = client.identity(identity);
     }
     if let Some(log) = log {

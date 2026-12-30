@@ -142,7 +142,10 @@ fn name_constraints_reject_out_of_scope_intermediate() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(1)
+        )
     );
 }
 
@@ -193,7 +196,10 @@ fn name_constraints_reject_out_of_scope_leaf_below_in_scope_intermediate() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -335,7 +341,10 @@ fn anchor_name_constraints_permitted_rejects_outside_leaf() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -364,7 +373,10 @@ fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(1)
+        )
     );
 }
 
@@ -390,7 +402,10 @@ fn anchor_name_constraints_excluded_rejects_matching_leaf() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec(), int.to_der().to_vec()])),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -513,7 +528,10 @@ fn nc_intermediate_cn_is_not_a_dns_name() {
     );
     assert_eq!(
         why(verify_nc_chain(&root, &int, &leaf)),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 1)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(1)
+        )
     );
 }
 
@@ -644,7 +662,10 @@ fn nc_self_issued_intermediate_is_skipped() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::NameConstraint(NameForm::Dns), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Dns),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -777,6 +798,6 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::PathLen, 1)
+        Fault::at(Reason::PathLen, crate::tls::ChainIndex(1))
     );
 }

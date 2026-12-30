@@ -1376,7 +1376,12 @@ impl<'a> Conversation<'a> {
         let tls13 = self.talk.is_tls13();
         let carried = self.staple();
         if self.engine.client {
-            assert_eq!(self.subject.peer_ocsp_response(0), carried, "the staple");
+            assert_eq!(
+                self.subject
+                    .peer_ocsp_response(straumr_tls::tls::OcspIndex(0)),
+                carried,
+                "the staple"
+            );
             let revoked = Staple::Revoked.der();
             assert!(carried != Some(&revoked[..]), "a revoked certificate");
             return;

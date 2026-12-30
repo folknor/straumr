@@ -94,7 +94,13 @@ impl Ends {
     }
     fn server(&self, verifier: Arc<dyn CertificateVerifier>) -> Connection {
         let server = ServerConfig::builder(ServerPolicy::public(), self.own.clone())
-            .client_auth(ClientAuth::new(self.roots.clone(), true).unwrap())
+            .client_auth(
+                ClientAuth::new(
+                    self.roots.clone(),
+                    straumr_tls::tls::ClientAuthMode::Required,
+                )
+                .unwrap(),
+            )
             .certificate_verifier(verifier);
         Connection::server(&server.build().unwrap())
     }

@@ -215,6 +215,9 @@ pub fn bundled_roots() -> (usize, String) {
         all.extend_from_slice(&(der.len() as u64).to_be_bytes());
         all.extend_from_slice(der);
     }
-    let digest = straumr_tls::CertSha256(straumr_crypto::hash::Sha256::digest(&all));
-    (roots.len(), digest.to_string())
+    let digest = straumr_crypto::hash::Sha256::digest(&all);
+    (
+        roots.len(),
+        digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+    )
 }

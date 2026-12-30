@@ -199,10 +199,10 @@ struct Issuance<'a> {
 #[derive(Clone, Copy)]
 struct TbsInput<'a> {
     serial: &'a [u8],
-    issuer: &'a [u8],
-    subject: &'a [u8],
-    validity: &'a [u8],
-    spki: &'a [u8],
+    issuer: crate::x509::NameRef<'a>,
+    subject: crate::x509::NameRef<'a>,
+    validity: &'a SigningWindow,
+    spki: crate::x509::SpkiRef<'a>,
     algorithm: &'a [u8],
     extensions: &'a [Extension],
 }
@@ -211,10 +211,10 @@ impl Issuance<'_> {
     fn encode(&self, algorithm: &[u8]) -> Vec<u8> {
         encode_tbs(TbsInput {
             serial: self.serial.magnitude(),
-            issuer: self.issuer.to_der(),
-            subject: self.subject.to_der(),
-            validity: &self.validity.0,
-            spki: &self.key.to_spki_der(),
+            issuer: self.issuer.encoded(),
+            subject: self.subject.encoded(),
+            validity: &self.validity,
+            spki: crate::x509::EncodedSpki(&self.key.to_spki_der()),
             algorithm,
             extensions: self.extensions,
         })
@@ -236,10 +236,10 @@ pub(crate) fn build_tbs_raw(
 ) -> Result<Vec<u8>, Error> {
     Ok(encode_tbs(TbsInput {
         serial: serial.into().magnitude(),
-        issuer: issuer_der,
-        subject: subject_der,
-        validity: &validity.to_der()?,
-        spki: spki_der,
+        issuer: crate::x509::EncodedName(issuer_der),
+        subject: crate::x509::EncodedName(subject_der),
+        validity: &SigningWindow(validity.to_der()?),
+        spki: crate::x509::EncodedSpki(spki_der),
         algorithm: sig_algid,
         extensions,
     }))
@@ -261,10 +261,10 @@ fn encode_tbs(input: TbsInput<'_>) -> Vec<u8> {
     ]))); // version v3
     body.extend_from_slice(&encode_integer(serial));
     body.extend_from_slice(algorithm);
-    body.extend_from_slice(issuer);
-    body.extend_from_slice(validity);
-    body.extend_from_slice(subject);
-    body.extend_from_slice(spki);
+    body.extend_from_slice(issuer.as_bytes());
+    body.extend_from_slice(&validity.0);
+    body.extend_from_slice(subject.as_bytes());
+    body.extend_from_slice(spki.as_bytes());
     // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX)` - a
     // present-but-empty extensions block is malformed (and the parser
     // rejects it), so omit the OPTIONAL `[3]` field entirely when the

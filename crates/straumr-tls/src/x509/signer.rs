@@ -365,7 +365,10 @@ mod tests {
             assert_eq!(
                 CrlBuilder::new(&name, 1.into(), validity.not_before, validity.not_after)
                     .unwrap()
-                    .prepare(algorithm, &[1])
+                    .prepare(
+                        algorithm,
+                        &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()
+                    )
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),

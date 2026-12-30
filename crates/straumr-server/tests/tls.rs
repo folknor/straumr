@@ -992,7 +992,9 @@ fn client_certificates_reach_the_handler() {
         let mut roots = RootCertStore::new();
         roots.add_der(chain[0].clone()).unwrap();
         let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
-            .client_auth(ClientAuth::new(roots, true).unwrap())
+            .client_auth(
+                ClientAuth::new(roots, straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+            )
             .build()
             .unwrap();
         let acceptor = Acceptor::with_config(&config).unwrap();

@@ -254,7 +254,7 @@ fn platform_verifier_hostname_exemption() {
                     .0
                     .unwrap()
             ),
-            Fault::at(Reason::NameMismatch, 0)
+            Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
         );
     }
 }

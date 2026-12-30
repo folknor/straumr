@@ -26,7 +26,9 @@ use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
 use compile::{ClientEngines, ServerEngines};
 pub use error::{ConfigError, PlatformConflict};
-pub use evidence::{CertificateVerification, CertificateVerifier, PeerCertificates, PeerKind};
+pub use evidence::{
+    CertificateVerification, CertificateVerifier, PeerCertificates, PeerCheckError, PeerKind,
+};
 pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_diagnostics::TlsRole;

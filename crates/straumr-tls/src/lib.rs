@@ -89,11 +89,12 @@ pub use connector::{
     Secured, TlsConnector, UreqBuffer, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
 };
 pub use roots::{
-    CertSha256, InvalidFingerprint, PemRoots, PemRootsError, RootsError, SkippedPem, SpkiSha256,
+    CertSha1, CertSha256, InvalidFingerprint, PemIndex, PemRoots, PemRootsError, RootsError,
+    SkippedPem, SpkiSha256,
 };
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{
-    NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, SkipReason, Skipped,
+    LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, SkipReason, Skipped,
 };
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};
@@ -101,7 +102,8 @@ pub use roots::{SkippedRoot, WebpkiRoots};
 mod system;
 #[cfg(feature = "system-trust")]
 pub use system::{
-    ExtraRootError, ExtraRootFault, PlatformCode, PlatformError, PlatformOperation, SystemTrust,
+    ExtraRootError, ExtraRootFault, PlatformAnswer, PlatformCall, PlatformError, PlatformInput,
+    SystemTrust, SystemTrustError,
 };
 
 #[cfg(test)]
@@ -110,3 +112,5 @@ mod test_dates;
 #[cfg(test)]
 #[path = "../../straumr-crypto/src/test_util.rs"]
 mod test_util;
+
+pub use straumr_diagnostics::{ExtraRootIndex, PlatformCode};

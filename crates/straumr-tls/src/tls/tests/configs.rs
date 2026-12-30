@@ -117,7 +117,13 @@ fn rsa_suites_still_allow_an_ecdsa_client() {
     let client = trusting(policy, &server).identity(own.clone());
     let asking = ServerConfig::builder(ServerPolicy::public(), server)
         .verification_time(now())
-        .client_auth(ClientAuth::new(roots_of(own.chain().leaf()), true).unwrap());
+        .client_auth(
+            ClientAuth::new(
+                roots_of(own.chain().leaf()),
+                crate::tls::ClientAuthMode::Required,
+            )
+            .unwrap(),
+        );
     let mut server = Connection::server(&asking.build().unwrap());
     let mut client = Connection::client(&client.build().unwrap()).unwrap();
     let out = run(&mut client, &mut server);
@@ -300,7 +306,7 @@ fn the_private_profile_has_no_exceptions() {
         ),
         (
             |b| {
-                let named = [crate::CertSha256([7; 32])];
+                let named = [crate::CertSha256::of_der(&[7; 32])];
                 b.policy(|p| p.issuers(IssuerPolicy::only_private_p256(named)))
             },
             beyond(PolicySetting::Issuers),
@@ -425,7 +431,10 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
                 .server_name(HOST);
         let mut client = Connection::client(&client.build().unwrap()).unwrap();
         let out = run(&mut client, &mut Connection::server(&server));
-        assert_eq!(why(out.client), Fault::at(Reason::DisallowedKey, 0));
+        assert_eq!(
+            why(out.client),
+            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0))
+        );
         assert_eq!(
             out.server.unwrap_err().peer_alert(),
             Some(AlertDescription::BadCertificate)
@@ -654,7 +663,15 @@ fn a_blocking_verifier_is_announced_by_both_roles() {
         Some(ConfigError::ClientAuthRequired)
     );
     for required in [false, true] {
-        let auth = ClientAuth::new(crate::tls::trust::a_strangers_root(), required).unwrap();
+        let auth = ClientAuth::new(
+            crate::tls::trust::a_strangers_root(),
+            if required {
+                crate::tls::ClientAuthMode::Required
+            } else {
+                crate::tls::ClientAuthMode::Optional
+            },
+        )
+        .unwrap();
         let cfg = checked().client_auth(auth).build().unwrap();
         let changed = cfg
             .client_auth()
@@ -683,7 +700,13 @@ fn private_ends_meet() {
     let client = ecdsa_from(b"private client", CurveId::P384);
     let serving = ServerConfig::builder(ServerPolicy::private(), server.clone())
         .verification_time(now())
-        .client_auth(ClientAuth::new(roots_of(client.chain().leaf()), true).unwrap())
+        .client_auth(
+            ClientAuth::new(
+                roots_of(client.chain().leaf()),
+                crate::tls::ClientAuthMode::Required,
+            )
+            .unwrap(),
+        )
         .build()
         .unwrap();
     // Each trusts the other's certificate and not its own.

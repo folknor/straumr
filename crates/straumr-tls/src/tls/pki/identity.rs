@@ -19,7 +19,10 @@ impl SubjectAltNames<'_> {
         if matched {
             Ok(())
         } else {
-            Err(Fault::at(CertificateReason::NameMismatch, 0))
+            Err(Fault::at(
+                CertificateReason::NameMismatch,
+                crate::tls::ChainIndex(0),
+            ))
         }
     }
 }
@@ -119,7 +122,7 @@ mod tests {
         ] {
             assert_eq!(
                 names.verify_hostname(&ReferenceName::parse(host).unwrap()),
-                Err(Fault::at(Reason::NameMismatch, 0)),
+                Err(Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))),
                 "{host}"
             );
         }
@@ -139,7 +142,7 @@ mod tests {
                     .sans()
                     .unwrap()
                     .verify_hostname(&ReferenceName::parse(host).unwrap()),
-                Err(Fault::at(Reason::NameMismatch, 0)),
+                Err(Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))),
                 "{host}"
             );
         }
@@ -193,7 +196,11 @@ mod tests {
                 .unwrap()
                 .verify_hostname(&ReferenceName::parse(other).unwrap())
                 .unwrap_err();
-            assert_eq!(refused, Fault::at(Reason::NameMismatch, 0), "{other}");
+            assert_eq!(
+                refused,
+                Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0)),
+                "{other}"
+            );
         }
 
         // Same for an rfc822Name-only SAN: present ⇒ CN ignored.

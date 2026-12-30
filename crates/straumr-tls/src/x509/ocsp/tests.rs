@@ -179,7 +179,7 @@ fn issuer_name_hash_is_over_full_name_tlv() {
     let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
 
     // The full Name TLV (what subject_der returns) is the conformant input.
-    let full_name_tlv = issuer.subject_der().unwrap();
+    let full_name_tlv = issuer.subject_der().unwrap().as_bytes();
     let expected = sha1(full_name_tlv).to_vec();
     assert_eq!(single.id.issuer_name_hash, expected);
 
@@ -330,7 +330,7 @@ fn responses_for_serial_magnitude() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
-    let issuer_name = leaf.issuer_der().unwrap();
+    let issuer_name = leaf.issuer_der().unwrap().as_bytes();
     let bits = issuer.subject_public_key_bits().unwrap();
     let revoked = OcspCertStatus::Revoked {
         revocation_time: from,
@@ -383,7 +383,7 @@ fn responses_for_serial_magnitude() {
             response
                 .rows_about(Target {
                     serial,
-                    issuer: IssuerName(issuer_name),
+                    issuer: crate::x509::EncodedName(issuer_name),
                     key: KeyBits(bits),
                 })
                 .count()
@@ -406,7 +406,7 @@ fn responses_for_serial_magnitude() {
         issuer_name,
         &subject,
         &validity(),
-        leaf.spki_der().unwrap(),
+        leaf.spki_der().unwrap().as_bytes(),
         &algorithm,
         &[],
     )
@@ -493,7 +493,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
             .unwrap()
             .responder_id_by_name();
         let tbs = response.build_tbs_response_data().unwrap();
-        let own = encode_context::<1>(by.subject_der().unwrap());
+        let own = encode_context::<1>(by.subject_der().unwrap().as_bytes());
         assert!(tbs.windows(own.len()).any(|bytes| bytes == own));
         let response = response.sign(&signer).unwrap();
         // The name the certificate uses is one of its issuer too.
@@ -796,7 +796,7 @@ fn scts_belong_to_the_row_and_are_read_on_demand() {
     let entries = response.responses()[0].sct_list().unwrap().unwrap();
     assert!(matches!(
         &entries[..],
-        [ListedSct::Unsupported { version: 42 }]
+        [ListedSct::Unsupported { version, .. }] if version.get()==42
     ));
 
     let misplaced =
@@ -962,7 +962,7 @@ fn the_name_of_a_responder_is_a_name() {
     let rdns = Reader::only_sequence(&foreign).unwrap().remaining();
     let hiding = encode_sequence(&[rdns, &encode_tlv(tag::SET, &[])].concat());
     for fine in [
-        issuer.subject_der().unwrap(),
+        issuer.subject_der().unwrap().as_bytes(),
         &foreign,
         &with(private, &[0x9f, 0x1f, 1, 0]),
     ] {

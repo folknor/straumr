@@ -302,8 +302,9 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
             let what = format!("{auth:?} with {kind:?}");
             let through = vec![issuer.leaf(&leaf), root.ca(&issuer)];
             let shown = Identity::new(through.clone(), leaf.key()).unwrap();
-            let error =
-                (!permitted).then_some(ConfigError::IdentityIssuerNotPermitted { index: 0 });
+            let error = (!permitted).then_some(ConfigError::IdentityIssuerNotPermitted {
+                index: crate::tls::IdentityIndex(0),
+            });
             assert_eq!(
                 server(server_policy.clone(), shown.clone()).build().err(),
                 error,
@@ -364,7 +365,11 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 if permitted {
                     Ok(())
                 } else {
-                    Err(stapled(outside, 0, 0))
+                    Err(stapled(
+                        outside,
+                        crate::tls::ChainIndex(0),
+                        crate::tls::OcspIndex(0),
+                    ))
                 },
                 "{what}"
             );

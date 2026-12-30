@@ -23,7 +23,7 @@ fn client_mtls_external_signing_round_trips() {
         .unwrap(),
     )
     .policy(|p| p.between(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3))
-    .client_auth(crate::tls::ClientAuth::new(roots, true).unwrap())
+    .client_auth(crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap())
     .build()
     .unwrap();
 

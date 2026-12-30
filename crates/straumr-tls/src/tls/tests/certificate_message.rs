@@ -94,7 +94,11 @@ fn a_chain_over_the_default_takes_the_setting() {
                     ),
                 ),
             ] {
-                let mut auth = ClientAuth::new(roots_of(&theirs.chain[0]), true).unwrap();
+                let mut auth = ClientAuth::new(
+                    roots_of(&theirs.chain[0]),
+                    crate::tls::ClientAuthMode::Required,
+                )
+                .unwrap();
                 if let Some(kib) = at_server {
                     auth = auth.max_certificate_message(limit(kib));
                 }
@@ -221,7 +225,7 @@ fn a_raised_limit_lets_no_larger_certificate_through() {
                     &mut Connection::server(&server),
                 );
                 let reason = Reason::Limit(PathLimit::CertificateBytes);
-                let expected = Err(Fault::at(reason, place).into());
+                let expected = Err(Fault::at(reason, crate::tls::ChainIndex(place)).into());
                 assert_eq!(out.client, expected, "{trust:?} {v:?}");
             }
         }

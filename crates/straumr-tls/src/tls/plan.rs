@@ -756,7 +756,7 @@ mod tests {
         assert!(has(Versions::Both, &refuse));
         for issuers in [
             IssuerPolicy::accept_p256(),
-            IssuerPolicy::only_private_p256([crate::CertSha256([7; 32])]),
+            IssuerPolicy::only_private_p256([crate::CertSha256::of_der(&[7; 32])]),
         ] {
             assert!(has(Versions::Tls13, &issuers));
         }

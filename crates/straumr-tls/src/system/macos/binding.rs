@@ -1,7 +1,7 @@
 //! Evaluate each server chain with the current keychain trust settings.
 #![allow(unsafe_code)]
 use crate::system::{
-    Extra, PlatformError, PlatformOperation,
+    Extra, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
     macos::decision::{self as macos_decide, Evaluation},
 };
@@ -75,12 +75,12 @@ enum Failure {}
 enum Plist {}
 
 /// A call that should not fail did. Not a statement about the certificate.
-fn failed(operation: PlatformOperation) -> VerifierError {
+fn failed(operation: PlatformCall) -> VerifierError {
     PlatformError::failed(operation, None)
 }
 
 /// The same for a call that returns an `OSStatus`.
-fn succeeded(operation: PlatformOperation, status: i32) -> Result<(), VerifierError> {
+fn succeeded(operation: PlatformCall, status: i32) -> Result<(), VerifierError> {
     if status == 0 {
         Ok(())
     } else {
@@ -106,7 +106,7 @@ impl Owned<Data> {
     fn data(bytes: &[u8]) -> Result<Self, VerifierError> {
         // SAFETY: CF copies the bytes from the live slice.
         Self::created(unsafe { CFDataCreate(NULL, bytes.as_ptr(), bytes.len().cast_signed()) })
-            .ok_or_else(|| failed(PlatformOperation::CFDataCreate))
+            .ok_or_else(|| failed(PlatformCall::CFDataCreate))
     }
 }
 impl Owned<Text> {
@@ -115,7 +115,7 @@ impl Owned<Text> {
         Self::created(unsafe {
             CFStringCreateWithBytes(NULL, text.as_ptr(), text.len().cast_signed(), UTF8, 0)
         })
-        .ok_or_else(|| failed(PlatformOperation::CFStringCreateWithBytes))
+        .ok_or_else(|| failed(PlatformCall::CFStringCreateWithBytes))
     }
 }
 impl Owned<Array> {
@@ -131,7 +131,7 @@ impl Owned<Array> {
                 &raw const kCFTypeArrayCallBacks,
             )
         })
-        .ok_or_else(|| failed(PlatformOperation::CFArrayCreate))
+        .ok_or_else(|| failed(PlatformCall::CFArrayCreate))
     }
 }
 
@@ -146,8 +146,7 @@ fn certificate(der: &[u8]) -> Result<Option<Owned<Cert>>, VerifierError> {
 
 /// A certificate the caller supplied, which was read when it was handed over.
 fn extra_certificate(der: &[u8]) -> Result<Owned<Cert>, VerifierError> {
-    certificate(der)?
-        .ok_or_else(|| failed(PlatformOperation::SecCertificateCreateWithDataExtraRoot))
+    certificate(der)?.ok_or_else(|| failed(PlatformCall::SecCertificateCreateWithDataExtraRoot))
 }
 
 fn settings_status(cert: &Owned<Cert>, domain: u32) -> i32 {
@@ -330,7 +329,7 @@ fn evaluated(trust: &Owned<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>>, 
         let count = SecTrustGetCertificateCount(trust.get());
         let certificates = usize::try_from(count).unwrap_or(0);
         if certificates == 0 {
-            return Err(failed(PlatformOperation::SecTrustGetCertificateCount));
+            return Err(failed(PlatformCall::SecTrustGetCertificateCount));
         }
         let mut meter = crate::tls::pki::Collection::default();
         meter.room(certificates).map_err(CertificateError::from)?;
@@ -340,8 +339,8 @@ fn evaluated(trust: &Owned<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>>, 
                     &trust.0,
                     SecTrustGetCertificateAtIndex(trust.get(), index),
                 )
-                .ok_or_else(|| failed(PlatformOperation::SecTrustGetCertificateAtIndex))?;
-                let unread = || failed(PlatformOperation::SecCertificateCopyData);
+                .ok_or_else(|| failed(PlatformCall::SecTrustGetCertificateAtIndex))?;
+                let unread = || failed(PlatformCall::SecCertificateCopyData);
                 let data = Owned::<Data>::created(SecCertificateCopyData(cert.get()))
                     .ok_or_else(unread)?;
                 let length = usize::try_from(CFDataGetLength(data.get())).map_err(|_| unread())?;
@@ -376,7 +375,11 @@ impl PathVerifier for Verifier {
         })?);
         // Servers send all sorts. What macOS cannot read cannot help.
         for index in 1..sent.len() {
-            certs.extend(server.import(index, true, certificate)?);
+            certs.extend(server.import(
+                crate::tls::ChainIndex(index),
+                straumr_diagnostics::ResponseRoute::Separately,
+                certificate,
+            )?);
         }
         let certs = Owned::array(&certs)?;
         let (given, anchors): (Vec<_>, Vec<_>) = macos_decide::anchors(
@@ -393,42 +396,42 @@ impl PathVerifier for Verifier {
         // SAFETY: every call receives live objects of the indicated types.
         unsafe {
             let policy = Owned::<Policy>::created(SecPolicyCreateSSL(1, hostname.get()))
-                .ok_or_else(|| failed(PlatformOperation::SecPolicyCreateSSL))?;
+                .ok_or_else(|| failed(PlatformCall::SecPolicyCreateSSL))?;
             let mut trust = NULL;
             let status = SecTrustCreateWithCertificates(certs.get(), policy.get(), &raw mut trust);
-            succeeded(PlatformOperation::SecTrustCreateWithCertificates, status)?;
+            succeeded(PlatformCall::SecTrustCreateWithCertificates, status)?;
             let trust = Owned::<Trust>::created(trust)
-                .ok_or_else(|| failed(PlatformOperation::SecTrustCreateWithCertificates))?;
+                .ok_or_else(|| failed(PlatformCall::SecTrustCreateWithCertificates))?;
             let date = Owned::<Date>::created(CFDateCreate(
                 NULL,
                 time.unix() as f64 - CF_EPOCH_UNIX_SECONDS,
             ))
-            .ok_or_else(|| failed(PlatformOperation::CFDateCreate))?;
+            .ok_or_else(|| failed(PlatformCall::CFDateCreate))?;
             succeeded(
-                PlatformOperation::SecTrustSetVerifyDate,
+                PlatformCall::SecTrustSetVerifyDate,
                 SecTrustSetVerifyDate(trust.get(), date.get()),
             )?;
             // One response or an array of them. Which certificate each is about
             // it says itself.
             let staples = (0..sent.len())
-                .filter_map(|index| server.ocsp_response(index))
+                .filter_map(|index| server.ocsp_response(crate::tls::OcspIndex(index)))
                 .map(Owned::data)
                 .collect::<Result<Vec<_>, _>>()?;
             if !staples.is_empty() {
                 let staples = Owned::array(&staples)?;
                 succeeded(
-                    PlatformOperation::SecTrustSetOCSPResponse,
+                    PlatformCall::SecTrustSetOCSPResponse,
                     SecTrustSetOCSPResponse(trust.get(), staples.get()),
                 )?;
             }
             if !anchors.is_empty() {
                 let anchors = Owned::array(&anchors)?;
                 succeeded(
-                    PlatformOperation::SecTrustSetAnchorCertificates,
+                    PlatformCall::SecTrustSetAnchorCertificates,
                     SecTrustSetAnchorCertificates(trust.get(), anchors.get()),
                 )?;
                 succeeded(
-                    PlatformOperation::SecTrustSetAnchorCertificatesOnly,
+                    PlatformCall::SecTrustSetAnchorCertificatesOnly,
                     SecTrustSetAnchorCertificatesOnly(trust.get(), 0),
                 )?;
             }

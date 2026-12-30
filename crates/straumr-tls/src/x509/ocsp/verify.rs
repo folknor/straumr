@@ -1,12 +1,12 @@
 //! Authenticate OCSP signers and evaluate a response for one certificate.
 use super::{
-    Bound, Embedded, IssuerName, KeyBits, MissingNextUpdate, OcspHash, OcspSingleResponse,
-    ResponderId, Target, Window, key_bits, sha1,
+    Bound, Embedded, KeyBits, MissingNextUpdate, OcspHash, OcspSingleResponse, ResponderId, Target,
+    Window, sha1,
 };
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::pki::profile::CaRole;
 use crate::x509::{
-    Certificate, KeyPurpose, KeyUsage, SerialNumber, Time, VerifiedStaple,
+    Certificate, KeyPurpose, KeyUsage, NameRef, SerialNumber, SpkiRef, Time, VerifiedStaple,
     cert::{CertFields, ParsedCert},
     ocsp::{
         CandidateSigner, OcspCertStatus, OcspCheckError, OcspCheckOptions, OcspResponse, OcspSigner,
@@ -93,8 +93,8 @@ impl OcspResponse {
     pub fn check_for_cert_with_issuer_info(
         &self,
         leaf: &Certificate,
-        issuer_name_der: &[u8],
-        issuer_spki_der: &[u8],
+        issuer_name_der: NameRef<'_>,
+        issuer_spki_der: SpkiRef<'_>,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
         let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts, None)?;
@@ -174,12 +174,12 @@ struct StatusTarget<'a> {
     serial: Cow<'a, SerialNumber>,
     // Preserve the child's encoding for CertID even on platforms that
     // link names with different encodings.
-    issuer_name: &'a [u8],
+    issuer_name: NameRef<'a>,
 }
 
 pub(crate) struct Authority<'a> {
-    subject: &'a [u8],
-    spki: &'a [u8],
+    subject: NameRef<'a>,
+    spki: SpkiRef<'a>,
     key: Cow<'a, AnyPublicKey>,
     usage: Usage,
 }
@@ -216,17 +216,17 @@ impl SignerFailure for OcspCheckError {
 impl<'a> Pair<'a> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn issuer_digest(&self) -> crate::SpkiSha256 {
-        crate::SpkiSha256(straumr_crypto::hash::sha256(self.authority.spki))
+        self.authority.spki.fingerprint()
     }
 
     fn of(
         cert: &'a Certificate,
-        subject: &'a [u8],
-        spki: &'a [u8],
+        subject: NameRef<'a>,
+        spki: SpkiRef<'a>,
         opts: &OcspCheckOptions<'_>,
         issuer: Option<&Certificate>,
     ) -> Result<Self, OcspCheckError> {
-        let key = opts.policy.key_from_spki(Use::Chain, spki)?;
+        let key = opts.policy.key_from_spki(Use::Chain, spki.as_bytes())?;
         let target = StatusTarget {
             issuer_name: cert.issuer_der()?,
             serial: Cow::Owned(cert.serial_number()?),
@@ -249,13 +249,13 @@ impl<'a> Pair<'a> {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn platform(
         serial: SerialNumber,
-        issuer_name: &'a [u8],
-        subject: &'a [u8],
-        spki: &'a [u8],
+        issuer_name: NameRef<'a>,
+        subject: NameRef<'a>,
+        spki: SpkiRef<'a>,
         policy: &SignaturePolicy,
         usage: impl FnOnce() -> Option<KeyUsage>,
     ) -> Option<Self> {
-        let key = policy.key_from_spki(Use::Chain, spki).ok()?;
+        let key = policy.key_from_spki(Use::Chain, spki.as_bytes()).ok()?;
         let usage = if needs_usage(&key) {
             Usage::Certificate(usage()?)
         } else {
@@ -277,8 +277,8 @@ impl<'a> Pair<'a> {
 
     pub(crate) fn edge(
         cert: &'a CertFields<'_>,
-        subject: &'a [u8],
-        spki: &'a [u8],
+        subject: NameRef<'a>,
+        spki: SpkiRef<'a>,
         key: &'a AnyPublicKey,
         usage: KeyUsage,
     ) -> Self {
@@ -361,16 +361,12 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
     // the certificate the response covers). Gate the responder cert's own
     // signatureAlgorithm through `policy` before verifying it.
     charge()?;
-    crate::x509::Admitted::new(
-        fields.algorithm,
-        fields.tbs,
-        fields.signature,
-        issuer_key,
-        policy,
-    )
-    .map_err(|refusal| OcspCheckError::from(crate::x509::Error::from(refusal)))?
-    .verify()
-    .map_err(OcspCheckError::ResponderSignature)?;
+    fields
+        .signed
+        .admit(issuer_key, policy)
+        .map_err(|refusal| OcspCheckError::from(crate::x509::Error::from(refusal)))?
+        .verify()
+        .map_err(OcspCheckError::ResponderSignature)?;
     charge()?;
     response.verify_signature_with_policy(key, policy)?;
     Ok(Some(responder))
@@ -416,7 +412,7 @@ pub(crate) fn read_responder<'a>(
 /// `issuer_name_der` needs, its signature aside.
 fn check_responder(
     responder: &CertFields<'_>,
-    issuer_name_der: &[u8],
+    issuer_name_der: NameRef<'_>,
 ) -> Result<(), OcspCheckError> {
     // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
     let role = CaRole::OcspResponder;
@@ -440,10 +436,10 @@ fn check_responder(
 
 impl OcspResponse {
     /// Whether the response names whoever has this name and key as its signer.
-    fn names(&self, subject: &[u8], key_bits: &[u8]) -> bool {
+    fn names(&self, subject: NameRef<'_>, key_bits: KeyBits<&[u8]>) -> bool {
         match &self.responder {
-            ResponderId::Name(name) => self.signed.der()[name.clone()] == *subject,
-            ResponderId::Key(hash) => self.signed.der()[hash.clone()] == sha1(key_bits),
+            ResponderId::Name(name) => self.signed.der()[name.clone()] == *subject.as_bytes(),
+            ResponderId::Key(hash) => self.signed.der()[hash.clone()] == sha1(key_bits.0),
         }
     }
 
@@ -457,12 +453,18 @@ impl OcspResponse {
         for (index, cert) in self.certs.iter().enumerate() {
             let der = &self.signed.der()[cert.clone()];
             let matches = Certificate::subject_and_key_bits(der)
-                .map(|(subject, bits)| self.names(subject, bits));
+                .map(|(subject, bits)| self.names(subject, KeyBits(bits)));
             match matches {
-                Ok(true) => found.push(Embedded { index, der }),
+                Ok(true) => found.push(Embedded {
+                    index: super::EmbeddedIndex(index),
+                    der,
+                }),
                 Ok(false) => {}
                 Err(error) => {
-                    first_error.get_or_insert(OcspCheckError::Embedded(index, error));
+                    first_error.get_or_insert(OcspCheckError::Embedded(
+                        super::EmbeddedIndex(index),
+                        error,
+                    ));
                 }
             }
         }
@@ -482,11 +484,13 @@ impl OcspResponse {
     /// there.
     pub(crate) fn signers(
         &self,
-        issuer_names: &[&[u8]],
-        issuer_spki_der: &[u8],
+        issuer_names: &[NameRef<'_>],
+        issuer_spki_der: SpkiRef<'_>,
     ) -> Result<Vec<CandidateSigner<'_>>, OcspCheckError> {
-        let bits = key_bits(issuer_spki_der)?;
-        let issuer = issuer_names.iter().any(|name| self.names(name, bits));
+        let bits = issuer_spki_der.key_bits()?;
+        let issuer = issuer_names
+            .iter()
+            .any(|name| self.names(*name, KeyBits(bits)));
         let signers: Vec<_> = issuer
             .then_some(CandidateSigner::Issuer)
             .into_iter()
@@ -513,8 +517,8 @@ impl OcspResponse {
     pub(crate) fn checked_status(
         &self,
         serial: &SerialNumber,
-        issuer_name_der: &[u8],
-        issuer_spki_der: &[u8],
+        issuer_name_der: NameRef<'_>,
+        issuer_spki_der: SpkiRef<'_>,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, OcspCheckError> {
         fn weight(status: &Result<OcspCertStatus, OcspCheckError>) -> u8 {
@@ -528,8 +532,8 @@ impl OcspResponse {
         let status = self
             .rows_about(Target {
                 serial: serial.clone(),
-                issuer: IssuerName(issuer_name_der),
-                key: KeyBits(key_bits(issuer_spki_der)?),
+                issuer: issuer_name_der,
+                key: KeyBits(issuer_spki_der.key_bits()?),
             })
             .map(|row| {
                 let window = (&row.this_update, row.next_update.as_ref());

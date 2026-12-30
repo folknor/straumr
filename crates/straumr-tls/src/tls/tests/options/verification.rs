@@ -106,7 +106,11 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
                 none(),
                 ocsp(true),
                 None,
-                Err(stapled(Reason::Revoked, 0, 0)),
+                Err(stapled(
+                    Reason::Revoked,
+                    crate::tls::ChainIndex(0),
+                    crate::tls::OcspIndex(0),
+                )),
             ),
             (
                 "stapled CRL",
@@ -273,7 +277,10 @@ fn a_verifier_with_a_policy_judges_clients_too() {
     let client_key = SigningKey::Ecdsa(client_key);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let config = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
+            .client_auth(
+                crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            )
             .build()
             .unwrap();
         for (policy, expected) in [
@@ -331,31 +338,37 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
                     crate::tls::config::NameCheck::Required
                 },
                 verification: CertificateVerification::Unchecked,
-                stapled: crate::tls::pki::Stapled::default(),
+                crl: None,
                 time: Some(&now),
             }),
             judgement: crate::tls::pki::Judgement::begin(),
         };
-        assert_eq!(peer.verify_with(&policy), Ok(()));
+        assert_eq!(peer.verify_with(&policy).unwrap().ocsp_checked, 0);
         let mut nameless = peer;
         let mut evidence = peer.server().unwrap();
         evidence.name = None;
         nameless.role = crate::tls::config::PeerRole::Server(evidence);
-        assert_eq!(nameless.verify_with(&policy), Err(Error::MissingServerName));
+        assert_eq!(
+            nameless.verify_with(&policy),
+            Err(crate::tls::PeerCheckError::MissingServerName)
+        );
         let mut timeless = peer;
         let mut evidence = peer.server().unwrap();
         evidence.time = None;
         timeless.role = crate::tls::config::PeerRole::Server(evidence);
         assert_eq!(
             timeless.verify_with(&policy),
-            Err(Error::NoVerificationTime)
+            Err(crate::tls::PeerCheckError::NoVerificationTime)
         );
         let mut client = peer;
         client.role = crate::tls::config::PeerRole::Client(&now);
         assert_eq!(client.verification_time(), Some(&now));
         assert_eq!(client.server_name(), None);
         assert_eq!(client.verification(), CertificateVerification::Chain);
-        assert!(client.ocsp_response(0).is_none() && client.stapled_crl().is_none());
+        assert!(
+            client.ocsp_response(crate::tls::OcspIndex(0)).is_none()
+                && client.stapled_crl().is_none()
+        );
     }
 }
 
@@ -401,7 +414,9 @@ fn a_configuration_gives_the_policies_it_uses() {
         let quiet = server.build().unwrap();
         assert!(quiet.client_policy().is_none());
         let server = quiet.to_builder();
-        let server = server.client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap());
+        let server = server.client_auth(
+            crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
+        );
         server.build().unwrap().client_policy().unwrap()
     };
     for (policy, ok) in [(Default::default(), true), (without_p256, false)] {
@@ -451,16 +466,16 @@ fn a_handshake_applies_the_issuer_policy() {
     use crate::tls::{ClientAuth, IssuerPolicy};
     let ca = CaFixture::new(b"issuer-policy-ca");
     let (leaf, key) = ca.issue(b"issuer-policy", HOST, 5, &validity());
-    let private = IssuerPolicy::only_private_p256([crate::CertSha256(
-        straumr_crypto::hash::sha256(&ca.ca_der),
-    )]);
+    let private = IssuerPolicy::only_private_p256([crate::CertSha256::of_der(&ca.ca_der)]);
     let refusal = Error::from(Fault::from(Reason::P256Issuer));
     let told = Error::AlertReceived(AlertDescription::BadCertificate);
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let server = || {
             server_builder(v, v, vec![leaf.clone()], key.clone())
                 .verification_time(now())
-                .client_auth(ClientAuth::new(ca.roots(), true).unwrap())
+                .client_auth(
+                    ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
+                )
         };
         let client = || {
             verifying_client(v, v, ca.roots())
@@ -482,9 +497,7 @@ fn a_handshake_applies_the_issuer_policy() {
         // Somebody else being private helps nobody.
         for strict in [
             IssuerPolicy::refuse_p256(),
-            IssuerPolicy::only_private_p256([crate::CertSha256(straumr_crypto::hash::sha256(
-                &leaf,
-            ))]),
+            IssuerPolicy::only_private_p256([crate::CertSha256::of_der(&leaf)]),
         ] {
             for client in [
                 client(),

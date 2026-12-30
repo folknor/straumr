@@ -56,7 +56,7 @@ fn inputs() -> Vec<(&'static str, Failure)> {
             ConstraintRule::Mask,
         ))
     };
-    let crl = |id, error| input(id, Input::Crl(0), Cause::Store(StoreError::Crl(error)));
+    let crl = |id, error| input(id, Input::Crl(0), Cause::Crl(error));
     let invalid = |fault| CrlError::Invalid(Error::Malformed(fault));
     let critical = StoreError::UnsupportedCritical;
     let algorithm = || StoreError::Certificate(Error::UnsupportedAlgorithm);

@@ -119,7 +119,9 @@ pub fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
 
 /// A server that wants to see a certificate under `roots`.
 pub fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
-    let server = server.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
+    let server = server.client_auth(
+        ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+    );
     server.build().unwrap()
 }
 

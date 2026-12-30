@@ -20,7 +20,7 @@ use straumr_crypto::{
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_tls::{
-    tls::{CertificatePolicy, CertificateReason, Error, RootCertStore},
+    tls::{CertificatePolicy, CertificateReason, RootCertStore},
     x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, KeyUsageBits,
         PolicyOid, SerialNumber,
@@ -99,7 +99,7 @@ fn path(data: &[u8], marks: &mut Marks) {
         return;
     };
     match verdict {
-        Ok(()) => {
+        Ok(_) => {
             assert_ne!(
                 judged.verdict,
                 Verdict::Fails,
@@ -123,8 +123,7 @@ fn path(data: &[u8], marks: &mut Marks) {
             }
         }
         // Without the work that it may take, no path need have been found.
-        Err(Error::Certificate(refusal))
-            if matches!(refusal.reason(), CertificateReason::Limit(_)) => {}
+        Err(refusal) if matches!(refusal.reason(), CertificateReason::Limit(_)) => {}
         Err(refusal) => {
             assert_ne!(judged.verdict, Verdict::Holds, "refused: {refusal:?}");
             if judged.verdict == Verdict::Fails {

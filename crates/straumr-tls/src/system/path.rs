@@ -2,7 +2,7 @@
 //! can only turn an accept into a refusal, which is final. No system calls, so
 //! that all of it is tested on any host.
 use super::machine::{PlatformPath, Server};
-use super::{PlatformError, PlatformOperation, staples};
+use super::{PlatformError, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
 use crate::tls::pki::Collection;
 use crate::tls::pki::{TrustAnchor, supplied_path};
@@ -81,7 +81,7 @@ fn judge_supplied(
         .sent
         .supplied(path, anchor)
         .map_err(CertificateError::from)?
-        .ok_or_else(|| PlatformError::failed(PlatformOperation::ReadPath, None))?;
+        .ok_or_else(|| VerifierError::from(PlatformError::Answer(crate::PlatformAnswer::Path)))?;
     Ok(supplied_path(
         chosen,
         leaf,
@@ -102,7 +102,9 @@ impl<'a> MachinePath<'a> {
         let begins = path.first().and_then(|chain| chain.first());
         if begins.is_none_or(|leaf| leaf != server.chain().leaf()) || path.iter().any(Vec::is_empty)
         {
-            return Err(PlatformError::failed(PlatformOperation::ReadPath, None));
+            return Err(VerifierError::from(PlatformError::Answer(
+                crate::PlatformAnswer::Path,
+            )));
         }
         check_path_size(server, path.iter().flatten())?;
         Ok(Self(path))
@@ -144,9 +146,7 @@ fn refused_path(
     let mut signature = None;
     let mut issuer = None;
     for (index, (chain, anchor)) in path.chains().enumerate() {
-        let bound = issuers.rule(Some(&crate::CertSha256(straumr_crypto::hash::sha256(
-            anchor,
-        ))));
+        let bound = issuers.rule(Some(&crate::CertSha256::of_der(anchor)));
         let mut child = None;
         for (position, cert) in chain.iter().enumerate() {
             let parts = Parts::of(cert);
@@ -217,7 +217,7 @@ fn refused_signature(
 fn about(server: &Server<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
     let refusal = CertificateError::new(reason);
     match server.sent.first_sent(cert) {
-        Some(position) => refusal.at(crate::tls::ChainIndex(position)),
+        Some(position) => refusal.at(position),
         None => refusal,
     }
 }
@@ -283,7 +283,7 @@ mod tests {
         let named = |kind: Oid<'_>| {
             straumr_crypto::der::algorithm_identifier(kind, straumr_crypto::der::Parameters::Absent)
         };
-        let spki = Parts::of(&certs[0]).unwrap().spki;
+        let spki = Parts::of(&certs[0]).unwrap().spki.as_bytes();
         let good = named(algorithm_oid::ECDSA_WITH_SHA256);
         for versioned in [false, true] {
             let old = bare(versioned, &good, &good, spki);

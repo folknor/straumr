@@ -9,12 +9,14 @@ use straumr_crypto::algorithm_oid;
 use straumr_diagnostics::CrlRejection as Skip;
 
 fn unknown_status(cause: Skip, count: usize) -> Fault {
-    Fault::at(Reason::RevocationUndetermined, 0).with_skips((0..count).map(|i| {
-        (
-            straumr_diagnostics::TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
-            cause,
-        )
-    }))
+    Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips((0..count).map(
+        |i| {
+            (
+                straumr_diagnostics::TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
+                cause,
+            )
+        },
+    ))
 }
 
 /// A CRL signed by the CA that revokes the leaf serial → chain
@@ -80,15 +82,18 @@ fn crl_revokes_leaf_serial() {
     crls.add_der(crl.to_der().to_vec()).unwrap();
 
     // The OK leaf still validates.
-    Verifier::new(
+    let chain = [leaf_ok.to_der().to_vec()];
+    let verified = Verifier::new(
         &store,
         &crls,
         &Time::fixture(),
         &policy(),
         ChainPurpose::Server,
     )
-    .verify(&[leaf_ok.to_der().to_vec()])
+    .verify(&chain)
     .unwrap();
+    assert_eq!(verified.path.anchor, root.fingerprint());
+    assert_eq!(verified.path.crl_checked, 1);
     // The revoked leaf is rejected.
     assert_eq!(
         why(Verifier::new(
@@ -99,7 +104,7 @@ fn crl_revokes_leaf_serial() {
             ChainPurpose::Server
         )
         .verify(&[leaf_revoked.to_der().to_vec()])),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
     // With an empty CRL store the revoked leaf would have passed (sanity
     // check that we're testing the CRL path, not a different bug).
@@ -118,7 +123,7 @@ fn crl_revokes_leaf_serial() {
 /// staple. A number wider than anybody may issue counts in full.
 #[test]
 fn a_crl_counts_by_its_number() {
-    use crate::tls::pki::{CrlStore, StapledCrl, StoreError};
+    use crate::tls::pki::{CrlStore, StapledCrl};
     use crate::x509::{
         CertSigner, CertificateRevocationList, CrlError, CrlNumber, Error, Extension,
     };
@@ -196,7 +201,7 @@ fn a_crl_counts_by_its_number() {
         crls.add(crl.clone()).unwrap();
         let (policy, time) = (policy(), &now);
         let search = Verifier::new(&store, &crls, time, &policy, ChainPurpose::Server);
-        let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
+        let (verdict, events) = observed(|| search.verify(chain).err());
         let skipped = events.into_iter().filter_map(|event| match event {
             Event::TlsCrlSkipped { cause, .. } => Some(cause),
             _ => None,
@@ -215,7 +220,7 @@ fn a_crl_counts_by_its_number() {
     );
     assert_eq!(good.crl_number().unwrap().unwrap().magnitude(), wide);
     assert_eq!(verify(&good, &unlisted), (None, vec![]));
-    let revoked = Some(Fault::at(Reason::Revoked, 0));
+    let revoked = Some(Fault::at(Reason::Revoked, crate::tls::ChainIndex(0)));
     assert_eq!(verify(&good, &listed), (revoked, vec![]));
     let forged = list(Some(&number), true);
     let skipped = vec![CrlRejection::InvalidSignature];
@@ -273,13 +278,16 @@ fn a_crl_counts_by_its_number() {
         let cause = error.map_or(CrlError::MissingNumber, |e| {
             CrlError::InvalidNumber(Error::Der(e))
         });
-        let refused = StoreError::Crl(cause);
+        let refused = cause;
         let mut crls = CrlStore::new();
         assert_eq!(crls.add(crl.clone()), Err(refused.clone()));
         assert_eq!(crls.add_der(crl.to_der().to_vec()), Err(refused.clone()));
         assert_eq!(crls.add_pem(&crl.to_pem()), Err(refused.clone()));
         let bundle = crls.add_all_pem(&crl.to_pem()).unwrap_err();
-        assert_eq!(bundle.skipped, [(0, refused.clone())]);
+        assert_eq!(
+            bundle.skipped,
+            [(crate::tls::PemBlockIndex(0), refused.clone())]
+        );
         assert!(crls.is_empty());
 
         let staple = StapledCrl::from_der(crl.to_der()).unwrap();
@@ -287,11 +295,12 @@ fn a_crl_counts_by_its_number() {
             let policy = policy();
             let search = Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server)
                 .with_stapled_crl(Some(&staple));
-            let expected = Fault::at(Reason::RevocationUndetermined, 0).with_skips([(
-                straumr_diagnostics::TlsCrl::Stapled,
-                Skip::MissingOrInvalidNumber,
-            )]);
-            let (verdict, events) = observed(|| search.verify(chain).err().map(why_err));
+            let expected = Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0))
+                .with_skips([(
+                    straumr_diagnostics::TlsCrl::Stapled,
+                    Skip::MissingOrInvalidNumber,
+                )]);
+            let (verdict, events) = observed(|| search.verify(chain).err());
             assert_eq!(verdict, Some(expected));
             let skipped = events.into_iter().filter_map(|event| match event {
                 Event::TlsCrlSkipped { cause, .. } => Some(cause),
@@ -304,7 +313,10 @@ fn a_crl_counts_by_its_number() {
         let pem = alloc::format!("{}\n{}", clean.to_pem(), crl.to_pem());
         let report = crls.add_all_pem(&pem).unwrap();
         assert_eq!((report.accepted, report.loaded), (1, 1));
-        assert_eq!(report.skipped, [(1, refused.clone())]);
+        assert_eq!(
+            report.skipped,
+            [(crate::tls::PemBlockIndex(1), refused.clone())]
+        );
         assert_eq!(crls.add(crl), Err(refused));
         assert!(crls.iter().eq([&clean]));
         let policy = policy();
@@ -347,7 +359,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
     let now = Time::fixture();
     let policy = policy();
     let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
-    let at_leaf = |reason| Some(Fault::at(reason, 0));
+    let at_leaf = |reason| Some(Fault::at(reason, crate::tls::ChainIndex(0)));
     for (issuer, signer, serial, expected) in [
         ("CRL Test CA", &ca, 42, at_leaf(Reason::Revoked)),
         ("crl  test ca", &ca, 42, at_leaf(Reason::Revoked)),
@@ -373,7 +385,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
         crls.add(list.sign(signer).unwrap()).unwrap();
         let verdict =
             Verifier::new(&store, &crls, &now, &policy, ChainPurpose::Server).verify(&chain);
-        let refusal = verdict.err().map(why_err);
+        let refusal = verdict.err();
         assert_eq!(refusal, expected, "{issuer} {serial}");
     }
 }
@@ -422,7 +434,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
     };
     let clean = || build(43, &now).sign(&ca).unwrap();
     let undated = |serial| build(serial, &now).undated().sign(&ca).unwrap();
-    let revoked = || Some(Fault::at(Reason::Revoked, 0));
+    let revoked = || Some(Fault::at(Reason::Revoked, crate::tls::ChainIndex(0)));
     for (case, lists, expected) in [
         ("names it", vec![undated(42)], revoked()),
         (
@@ -456,7 +468,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
         }
         let verdict =
             Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain);
-        assert_eq!(verdict.err().map(why_err), expected, "{case}");
+        assert_eq!(verdict.err(), expected, "{case}");
     }
 }
 
@@ -516,29 +528,25 @@ fn expired_crl_fails_closed() {
 
     let now = Time::fixture();
     assert_eq!(
-        why_err(
-            Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
-                .verify(&[leaf.to_der().to_vec()])
-                .err()
-                .unwrap()
-        ),
+        Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
+            .verify(&[leaf.to_der().to_vec()])
+            .err()
+            .unwrap(),
         unknown_status(Skip::OutsideValidity, 1)
     );
     // Inside its window the same CRL revokes.
     assert_eq!(
-        why_err(
-            Verifier::new(
-                &store,
-                &crls,
-                &Time::utc(2024, 7, 1, 0, 0, 0),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err()
-            .unwrap()
-        ),
-        Fault::at(Reason::Revoked, 0)
+        Verifier::new(
+            &store,
+            &crls,
+            &Time::utc(2024, 7, 1, 0, 0, 0),
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&[leaf.to_der().to_vec()])
+        .err()
+        .unwrap(),
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 }
 
@@ -597,18 +605,16 @@ fn crl_signed_by_wrong_key_fails_closed() {
     crls.add_der(crl.to_der().to_vec()).unwrap();
 
     assert_eq!(
-        why_err(
-            Verifier::new(
-                &store,
-                &crls,
-                &Time::fixture(),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err()
-            .unwrap()
-        ),
+        Verifier::new(
+            &store,
+            &crls,
+            &Time::fixture(),
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&[leaf.to_der().to_vec()])
+        .err()
+        .unwrap(),
         unknown_status(Skip::InvalidSignature, 1)
     );
 }
@@ -705,15 +711,13 @@ fn crl_issuer_without_crlsign_fails_closed() {
     let now = Time::fixture();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     assert_eq!(
-        why_err(
-            Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
-                .verify(&chain)
-                .err()
-                .unwrap()
-        ),
+        Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server)
+            .verify(&chain)
+            .err()
+            .unwrap(),
         Fault::at(
             Reason::MissingKeyUsage(crate::x509::KeyUsageBit::CrlSign),
-            1
+            crate::tls::ChainIndex(1)
         )
     );
     // Without the CRL nothing asked for revocation checking.
@@ -817,7 +821,7 @@ fn crl_with_crlsign_issuer_revokes() {
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     assert_eq!(
         why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 }
 
@@ -916,7 +920,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     crls.add_der(real.clone()).unwrap();
     assert_eq!(
         why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 
     // Sanity: the genuine CRL alone revokes (the filler above is inert).
@@ -926,7 +930,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         why(
             Verifier::new(&store, &only_real, &now, &policy(), ChainPurpose::Server).verify(&chain)
         ),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 
     // A pure flood holds no authentic CRL for the issuer, so the status
@@ -1003,7 +1007,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         let leaf = Certificate::decode_checked(leaf.to_der()).unwrap().fields;
         let key = IssuerKey::new(issuer.key);
         let view = IssuerView {
-            fingerprint: crate::CertSha256([0; 32]),
+            fingerprint: crate::CertSha256::of_der(&[0; 32]),
             position: None,
             name: issuer.fields.subject_der(),
             spki: issuer.fields.spki_der(),
@@ -1040,10 +1044,16 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                     policy: &policy,
                 };
                 let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
-                let said = check_revocation(&leaf, Some(0), &view, &rules, &mut work);
+                let said = check_revocation(
+                    &leaf,
+                    Some(straumr_diagnostics::ChainIndex(0)),
+                    &view,
+                    &rules,
+                    &mut work,
+                );
                 let expected = match (counts, revoked) {
-                    (true, false) => Ok(()),
-                    (true, true) => Err(Fault::at(Reason::Revoked, 0)),
+                    (true, false) => Ok(true),
+                    (true, true) => Err(Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))),
                     // The same ECDSA digest can be allowed on another curve.
                     (false, _)
                         if matches!(signer, CertSigner::Ecdsa(_))
@@ -1149,18 +1159,16 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     // Under modern policy the CRL cannot be used, and it is the only one
     // for the issuer: the status is undetermined and the chain refused.
     assert_eq!(
-        why_err(
-            Verifier::new(
-                &store,
-                &crls,
-                &Time::fixture(),
-                &policy(),
-                ChainPurpose::Server
-            )
-            .verify(&[leaf.to_der().to_vec()])
-            .err()
-            .unwrap()
-        ),
+        Verifier::new(
+            &store,
+            &crls,
+            &Time::fixture(),
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&[leaf.to_der().to_vec()])
+        .err()
+        .unwrap(),
         unknown_status(Skip::DisallowedAlgorithm, 1)
     );
 
@@ -1176,6 +1184,6 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
             ChainPurpose::Server
         )
         .verify(&[leaf.to_der().to_vec()])),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 }

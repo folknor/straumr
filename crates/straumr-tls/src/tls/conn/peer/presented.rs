@@ -38,24 +38,18 @@ fn refused_unread<T>(role: Role, result: Result<T, Error>) -> Result<T, Error> {
 /// What a server identified itself with in a handshake, unjudged, and as it sent it.
 pub(crate) struct ServerCertificates {
     chain: CertChain,
-    /// By position in the chain. A certificate past the end has none.
-    ocsp: Vec<Option<Vec<u8>>>,
     crl: Option<Vec<u8>>,
 }
 
 impl ServerCertificates {
     pub(in crate::tls::conn) fn bare(chain: CertChain) -> Self {
-        Self {
-            chain,
-            ocsp: Vec::new(),
-            crl: None,
-        }
+        Self { chain, crl: None }
     }
     pub(crate) fn tls12(body: &[u8]) -> Result<Self, Error> {
         server_chain12(body).map(Self::bare)
     }
     pub(in crate::tls::conn) fn with_leaf_status(mut self, response: Vec<u8>) -> Self {
-        self.ocsp = alloc::vec![Some(response)];
+        self.chain = self.chain.with_leaf_response(response);
         self
     }
     pub(in crate::tls::conn) fn tls13(
@@ -67,8 +61,8 @@ impl ServerCertificates {
         // Staples are kept as they came, with the certificate they came with:
         // only the judgement knows whether and against what they are judged.
         let mut crl: Option<Vec<u8>> = None;
-        let mut ocsp: Vec<Option<Vec<u8>>> = Vec::with_capacity(entries.len());
-        for (index, extensions) in entries.extensions().enumerate() {
+        let mut presented = Vec::with_capacity(entries.len());
+        for (index, (der, extensions)) in entries.entries().enumerate() {
             for (ty, _) in extensions {
                 ext::check_response(*ty, offered, Message::Certificate)?;
             }
@@ -85,27 +79,21 @@ impl ServerCertificates {
                     ext::Staple::Crl => return Err(Fault::CrlAboveLeaf.into()),
                 }
             }
-            ocsp.push(response);
+            presented.push(crate::tls::pki::PresentedEntry { der, response });
         }
         // RFC 8446 §4.4.2.4: an empty list from a server is `decode_error`.
-        let Some(chain) = CertChain::new(entries.into_chain()) else {
+        let Some(chain) = CertChain::presented(presented) else {
             let list = Message::Certificate.field(Field::Certificates);
             return Err(list.breaks(FormRule::Empty));
         };
 
-        Ok(Self { chain, ocsp, crl })
+        Ok(Self { chain, crl })
     }
     pub(in crate::tls::conn) fn chain(&self) -> &CertChain {
         &self.chain
     }
-    pub(in crate::tls::conn) fn responses(&self) -> &[Option<Vec<u8>>] {
-        &self.ocsp
-    }
-    pub(in crate::tls::conn) fn stapled(&self) -> Stapled<'_> {
-        Stapled {
-            ocsp: &self.ocsp,
-            crl: self.crl.as_deref(),
-        }
+    pub(in crate::tls::conn) fn crl(&self) -> Option<&[u8]> {
+        self.crl.as_deref()
     }
     pub(super) fn for_reporting(self) -> Self {
         #[cfg(not(test))]

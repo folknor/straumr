@@ -694,7 +694,7 @@ fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         let raw = message(hs_type::CERTIFICATE, &certificate(2, at));
         let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.shown().stapled().crl),
+            result.map(|()| client.shown().crl()),
             expected,
             "{asked} {at:?}"
         );
@@ -799,7 +799,13 @@ fn every_extension_of_a_server_certificate_is_judged() {
         let raw = message(hs_type::CERTIFICATE, &certificate_body(entries));
         let result = client.handle_handshake_for_test(&raw);
         assert_eq!(
-            result.map(|()| client.shown().responses().to_vec()),
+            result.map(|()| (0..entries.len())
+                .map(|i| client
+                    .shown()
+                    .chain()
+                    .ocsp_response(crate::tls::OcspIndex(i))
+                    .map(<[u8]>::to_vec))
+                .collect::<Vec<_>>()),
             expected
                 .clone()
                 .map(|staples| staples.iter().map(|s| s.map(|b| alloc::vec![b])).collect()),

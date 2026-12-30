@@ -15,8 +15,19 @@ macro_rules! fingerprint {
     ($name:ident, $description:literal) => {
         #[doc = $description]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub [u8; 32]);
+        pub struct $name([u8; 32]);
+        impl $name {
+            /// The digest in network byte order.
+            pub fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
 
+        impl core::borrow::Borrow<[u8; 32]> for $name {
+            fn borrow(&self) -> &[u8; 32] {
+                self.as_bytes()
+            }
+        }
         impl core::fmt::Display for $name {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 for byte in self.0 {
@@ -54,6 +65,37 @@ fingerprint!(
     SpkiSha256,
     "SHA-256 of DER SubjectPublicKeyInfo, written as 64 hex digits."
 );
+
+/// Legacy certificate thumbprint for JWT x5t. Never used as a trust anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CertSha1([u8; 20]);
+impl From<&crate::x509::Certificate> for CertSha1 {
+    fn from(cert: &crate::x509::Certificate) -> Self {
+        Self(straumr_crypto::hash::sha1(cert.to_der()))
+    }
+}
+impl CertSha1 {
+    pub fn as_bytes(&self) -> &[u8; 20] {
+        &self.0
+    }
+}
+
+impl CertSha256 {
+    /// Includes unparseable certificates received or refused at ingress.
+    pub(crate) fn of_der(der: &[u8]) -> Self {
+        Self(straumr_crypto::hash::sha256(der))
+    }
+}
+impl From<crate::x509::SpkiRef<'_>> for SpkiSha256 {
+    fn from(spki: crate::x509::SpkiRef<'_>) -> Self {
+        Self(straumr_crypto::hash::sha256(spki.as_bytes()))
+    }
+}
+impl SpkiSha256 {
+    pub(crate) fn compressed(key: &straumr_crypto::ec::EcPublicKey) -> Self {
+        Self(straumr_crypto::hash::sha256(&key.compressed_spki_der()))
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -100,6 +142,15 @@ pub(crate) fn imposed_names(fingerprint: CertSha256) -> Option<crate::x509::Name
     })
 }
 
+/// Zero-based position among PEM certificates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PemIndex(pub usize);
+impl core::fmt::Display for PemIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Only certificate blocks consume an index, even when decoding fails.
 struct Certificates<'a> {
     blocks: der::PemBlocks<'a>,
@@ -122,12 +173,12 @@ impl<'a> Certificates<'a> {
 }
 
 impl Iterator for Certificates<'_> {
-    type Item = (usize, Result<alloc::vec::Vec<u8>, PemError>);
+    type Item = (PemIndex, Result<alloc::vec::Vec<u8>, PemError>);
 
     fn next(&mut self) -> Option<Self::Item> {
         for block in self.blocks.by_ref() {
             if block.is_certificate() {
-                let index = self.count;
+                let index = PemIndex(self.count);
                 self.count += 1;
                 return Some((index, block.decode_as(PemLabel::Certificate)));
             }
@@ -235,7 +286,7 @@ impl RootCertStore {
     /// names one, see
     /// [`add_native_roots_reporting`](Self::add_native_roots_reporting).
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-    pub fn native() -> std::io::Result<Self> {
+    pub fn native() -> Result<Self, RootsError> {
         let mut roots = Self::new();
         roots.add_native_roots()?;
         Ok(roots)
@@ -308,13 +359,13 @@ impl RootCertStore {
     /// Load the installed roots, see
     /// [`add_native_roots_reporting`](Self::add_native_roots_reporting), and return how
     /// many were added. Returns zero if every usable root was already present.
-    /// The error holds a [`RootsError`]: its kind is that of the failure to read
+    /// The error is a [`RootsError`]: its kind is that of the failure to read
     /// a source that was named, `NotFound` if there is no source, and otherwise,
     /// if none gave a usable root, that of the first failure to read one or
     /// `InvalidData`.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-    pub fn add_native_roots(&mut self) -> std::io::Result<usize> {
-        self.add_native_roots_reporting().into_result()
+    pub fn add_native_roots(&mut self) -> Result<usize, RootsError> {
+        self.add_native_roots_reporting().outcome()
     }
 
     /// Load installed roots from files and hash directories on Linux,
@@ -400,7 +451,7 @@ pub struct PemRoots {
 #[non_exhaustive]
 pub struct SkippedPem {
     /// Its position among the certificates of the text, counting from 0.
-    pub index: usize,
+    pub index: PemIndex,
     /// What [`RootCertStore::add_pem`] would say of it.
     pub reason: StoreError,
 }
@@ -475,12 +526,7 @@ impl core::fmt::Debug for SkippedRoot {
 #[cfg(feature = "webpki-roots")]
 impl core::fmt::Display for SkippedRoot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{}: {}",
-            CertSha256(straumr_crypto::hash::sha256(self.der)),
-            self.reason
-        )
+        write!(f, "{}: {}", CertSha256::of_der(self.der), self.reason)
     }
 }
 
@@ -490,35 +536,71 @@ impl core::fmt::Display for SkippedRoot {
 #[non_exhaustive]
 #[must_use = "check outcome() even when zero new roots were added"]
 pub struct NativeRoots {
-    /// Roots newly added to the store.
-    pub loaded: usize,
-    /// Committed certificate occurrences including duplicates. Zero on rollback.
-    pub accepted: usize,
-    /// Usable occurrences discarded after a named source failed.
-    pub rolled_back: usize,
+    loaded: usize,
+    accepted: usize,
     /// Files and directories that were read, whether or not they held roots.
-    pub sources: alloc::vec::Vec<std::path::PathBuf>,
+    sources: alloc::vec::Vec<std::path::PathBuf>,
     /// Counts by source and cause, including failures beyond the sample.
-    pub summary: straumr_diagnostics::TlsRootLoad,
-    /// Why loading stopped short of the selected sources.
-    pub stopped: Option<SkipReason>,
+    summary: straumr_diagnostics::TlsRootLoad,
+    stopped: Option<LoadStop>,
     /// First 64 failures in encounter order.
-    pub skipped: alloc::vec::Vec<Skipped>,
-    /// A source that was named explicitly and cannot be read. Nothing was added
-    /// then.
-    source_error: Option<(RootSetting, usize, alloc::sync::Arc<std::io::Error>)>,
+    skipped: alloc::vec::Vec<Skipped>,
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone)]
+pub enum LoadStop {
+    Limit(RootLimit),
+    Required {
+        setting: RootSetting,
+        ordinal: usize,
+    },
+    Resolve(alloc::sync::Arc<std::io::Error>),
+    Unreadable {
+        setting: RootSetting,
+        ordinal: usize,
+        source: alloc::sync::Arc<std::io::Error>,
+    },
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Debug for LoadStop {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Limit(limit) => f.debug_tuple("Limit").field(limit).finish(),
+            Self::Required { setting, ordinal } => f
+                .debug_tuple("Required")
+                .field(setting)
+                .field(ordinal)
+                .finish(),
+            Self::Resolve(source) => f
+                .debug_tuple("Resolve")
+                .field(&Shown::new(&**source, crate::known))
+                .finish(),
+            Self::Unreadable {
+                setting,
+                ordinal,
+                source,
+            } => f
+                .debug_struct("Unreadable")
+                .field("setting", setting)
+                .field("ordinal", ordinal)
+                .field("source", &Shown::new(&**source, crate::known))
+                .finish(),
+        }
+    }
 }
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl core::fmt::Debug for NativeRoots {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NativeRoots")
-            .field("loaded", &self.loaded)
-            .field("accepted", &self.accepted)
-            .field("rolled_back", &self.rolled_back)
+            .field("loaded", &self.loaded())
+            .field("accepted", &self.accepted())
+            .field("rolled_back", &self.rolled_back())
             .field("sources", &self.sources.len())
             .field("skipped", &self.skipped.len())
-            .field("source_error", &self.source_error.is_some())
+            .field("stopped", &self.stopped)
             .finish()
     }
 }
@@ -531,7 +613,7 @@ pub struct Skipped {
     pub path: std::path::PathBuf,
     /// The position of the certificate in the file, counting from 0, or
     /// `None` when the whole file was left out.
-    pub index: Option<usize>,
+    pub index: Option<PemIndex>,
     pub reason: SkipReason,
 }
 
@@ -550,10 +632,6 @@ impl core::fmt::Debug for Skipped {
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// A transaction exhausted its aggregate allowance.
-    LoadLimit(RootLimit),
-    /// An explicitly required source contained no usable certificate.
-    RequiredSource,
     /// It cannot be read.
     Io(alloc::sync::Arc<std::io::Error>),
     /// The source is not a regular file.
@@ -592,8 +670,6 @@ impl core::fmt::Debug for SkipReason {
 impl SkipReason {
     fn name(&self) -> &'static str {
         match self {
-            Self::LoadLimit(_) => "LoadLimit",
-            Self::RequiredSource => "RequiredSource",
             Self::Io(_) => "Io",
             Self::NotAFile => "NotAFile",
             Self::NoHashedFiles => "NoHashedFiles",
@@ -610,10 +686,6 @@ impl SkipReason {
 impl core::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::LoadLimit(limit) => {
-                return write!(f, "installed roots exceeded the {limit:?} limit");
-            }
-            Self::RequiredSource => "required root source supplied no usable certificate",
             Self::Io(_) => "it cannot be read",
             Self::NotAFile => "expected a regular root file",
             Self::NoHashedFiles => "no hashed root files in directory (run c_rehash)",
@@ -659,8 +731,7 @@ pub enum RootSetting {
     Dirs,
 }
 
-/// Why no roots were loaded. From [`RootCertStore::configured`], and the payload of the
-/// `io::Error` that `RootCertStore::add_native_roots` and `SystemTrust` return.
+/// Why the root store could not be loaded. Conversion to an I/O error retains this cause.
 ///
 /// For a source that was named and cannot be read it says which setting named it,
 /// and in no case what a setting is or where anything lies.
@@ -668,23 +739,15 @@ pub enum RootSetting {
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum RootsError {
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    Stopped {
+        reason: LoadStop,
+        report: alloc::sync::Arc<NativeRoots>,
+    },
     /// This build has no source of roots that applies here: none is compiled in, or only
     /// that of the installed ones, on a system without a known place for them and with
     /// nothing in the environment that names one.
     NoSource,
-    /// A source that was named explicitly cannot be read.
-    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-    Unreadable {
-        /// What named it.
-        setting: RootSetting,
-        /// Zero-based position in the file or directory selection.
-        ordinal: usize,
-        /// The attempted load, including paths and skipped entries.
-        report: alloc::sync::Arc<NativeRoots>,
-        /// The system's error, or `InvalidData` around the [`SkipReason`] for a
-        /// file that is not regular or too large.
-        source: alloc::sync::Arc<std::io::Error>,
-    },
     /// There is neither a bundle nor a directory of roots.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     NotInstalled,
@@ -703,7 +766,7 @@ impl RootsError {
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn report(&self) -> Option<&NativeRoots> {
         match self {
-            Self::Unreadable { report, .. } | Self::Unusable { report, .. } => Some(report),
+            Self::Stopped { report, .. } | Self::Unusable { report, .. } => Some(report),
             Self::NoSource | Self::NotInstalled => None,
         }
     }
@@ -714,7 +777,12 @@ impl RootsError {
         match self {
             Self::NoSource => std::io::ErrorKind::NotFound,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable { source, .. } => source.kind(),
+            Self::Stopped {
+                reason: LoadStop::Resolve(source) | LoadStop::Unreadable { source, .. },
+                ..
+            } => source.kind(),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Stopped { .. } => std::io::ErrorKind::InvalidData,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => std::io::ErrorKind::NotFound,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
@@ -740,17 +808,7 @@ impl core::fmt::Debug for RootsError {
         match self {
             Self::NoSource => f.write_str("NoSource"),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable {
-                setting,
-                ordinal,
-                source,
-                ..
-            } => f
-                .debug_struct("Unreadable")
-                .field("setting", setting)
-                .field("ordinal", ordinal)
-                .field("source", &Shown::new(&**source, crate::known))
-                .finish(),
+            Self::Stopped { reason, .. } => reason.fmt(f),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled => f.write_str("NotInstalled"),
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
@@ -764,8 +822,12 @@ impl core::fmt::Display for RootsError {
         f.write_str(match self {
             Self::NoSource => "this build has no source of root certificates for this platform",
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable {
-                setting, ordinal, ..
+            Self::Stopped {
+                reason:
+                    LoadStop::Unreadable {
+                        setting, ordinal, ..
+                    },
+                ..
             } => match setting {
                 RootSetting::EnvFile => {
                     return write!(
@@ -792,6 +854,26 @@ impl core::fmt::Display for RootsError {
                 }
             },
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Stopped {
+                reason: LoadStop::Limit(limit),
+                ..
+            } => return write!(f, "installed root load reached its {limit:?} limit"),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Stopped {
+                reason: LoadStop::Required { setting, ordinal },
+                ..
+            } => {
+                return write!(
+                    f,
+                    "required root source {setting:?} at index {ordinal} had no usable roots"
+                );
+            }
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Stopped {
+                reason: LoadStop::Resolve(_),
+                ..
+            } => "cannot resolve root source paths",
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::NotInstalled if !native::HAS_KNOWN_LOCATIONS => {
                 "no known root file locations on this platform"
             }
@@ -811,7 +893,12 @@ where
         match self {
             Self::NoSource => None,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-            Self::Unreadable { source, .. } => Some(&**source),
+            Self::Stopped {
+                reason: LoadStop::Resolve(source) | LoadStop::Unreadable { source, .. },
+                ..
+            } => Some(&**source),
+            #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+            Self::Stopped { .. } => None,
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
             Self::Unusable {
                 reason: Some(reason),
@@ -836,7 +923,7 @@ impl Skipped {
 fn debug_omits_root_paths() {
     let skip = Skipped {
         path: "private-user\nfile".into(),
-        index: Some(4),
+        index: Some(PemIndex(4)),
         reason: SkipReason::NotAFile,
     };
     let report = NativeRoots {
@@ -861,11 +948,53 @@ impl core::fmt::Display for Skipped {
 
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 impl NativeRoots {
+    /// Newly inserted roots after commit.
+    pub fn loaded(&self) -> usize {
+        if self.stopped.is_none() {
+            self.loaded
+        } else {
+            0
+        }
+    }
+    /// Committed occurrences including duplicates.
+    pub fn accepted(&self) -> usize {
+        if self.stopped.is_none() {
+            self.accepted
+        } else {
+            0
+        }
+    }
+    /// Usable occurrences discarded on rollback.
+    pub fn rolled_back(&self) -> usize {
+        self.accepted - self.accepted()
+    }
+    pub fn stopped(&self) -> Option<&LoadStop> {
+        self.stopped.as_ref()
+    }
+    pub fn summary(&self) -> straumr_diagnostics::TlsRootLoad {
+        straumr_diagnostics::TlsRootLoad {
+            aborted: self.stopped.is_some(),
+            ..self.summary
+        }
+    }
+    /// Files and directories read, including empty sources.
+    pub fn sources(&self) -> &[std::path::PathBuf] {
+        &self.sources
+    }
+    /// The first 64 failures in encounter order.
+    pub fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+    #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
+    pub(crate) fn into_skipped(self) -> alloc::vec::Vec<Skipped> {
+        self.skipped
+    }
     /// Total number skipped, even when only a sample was kept.
     pub fn skipped_count(&self) -> usize {
         self.summary.unreadable + self.summary.malformed + self.summary.refused
     }
 
+    #[cfg(test)]
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
         self.outcome().map_err(std::io::Error::from)
     }
@@ -874,16 +1003,9 @@ impl NativeRoots {
     /// Returns newly inserted roots. A duplicate-only load succeeds with zero.
     /// The report remains available on either outcome.
     pub fn outcome(&self) -> Result<usize, RootsError> {
-        let error = if let Some((setting, ordinal, source)) = &self.source_error {
-            RootsError::Unreadable {
-                setting: *setting,
-                ordinal: *ordinal,
-                source: std::sync::Arc::clone(source),
-                report: self.clone().into(),
-            }
-        } else if let Some(reason) = &self.stopped {
-            RootsError::Unusable {
-                reason: Some(reason.clone()),
+        let error = if let Some(reason) = &self.stopped {
+            RootsError::Stopped {
+                reason: reason.clone(),
                 report: self.clone().into(),
             }
         } else if self.accepted != 0 {

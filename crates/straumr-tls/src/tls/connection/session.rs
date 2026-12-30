@@ -169,7 +169,6 @@ struct Remains {
     settled: super::engine::Snapshot,
     alpn: Option<Vec<u8>>,
     peer_certificates: Option<crate::tls::CertChain>,
-    peer_ocsp_responses: Vec<Option<Vec<u8>>>,
     peer_server_name: Option<String>,
     complete: bool,
     alert_outcome: AlertOutcome,
@@ -199,7 +198,6 @@ impl Remains {
         remains.settled = seen.settled;
         remains.alpn = seen.alpn.map(<[u8]>::to_vec);
         remains.peer_certificates = seen.peer_certificates.cloned();
-        remains.peer_ocsp_responses = seen.peer_ocsp_responses.to_vec();
         remains
     }
 }
@@ -236,7 +234,6 @@ impl Observed for Remains {
         EngineReport {
             alpn: self.alpn.as_deref(),
             peer_certificates: self.peer_certificates.as_ref(),
-            peer_ocsp_responses: &self.peer_ocsp_responses,
             settled: self.settled,
         }
     }

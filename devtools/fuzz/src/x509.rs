@@ -13,7 +13,7 @@ use straumr_crypto::{
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_tls::{
     signature_registry::SignaturePolicy,
-    tls::{Admission, CrlStore, RootCertStore, StoreError},
+    tls::{Admission, CrlStore, RootCertStore},
     x509::{
         CertSigner, Certificate, CertificateRevocationList, CertificationRequest, Extension,
         ListedSct, Name, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, OcspSigner,
@@ -207,11 +207,9 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
         marks.reached("verified");
     }
     if let Ok(rebuilt) = reconstruct_precert_tbs(&cert) {
-        without_transparency(&cert, &rebuilt, marks);
+        without_transparency(&cert, rebuilt.as_bytes(), marks);
     }
-    if let Ok(Some(value)) = cert.sct_list_extension()
-        && let Ok(list) = sct_list_from_extension(&value)
-    {
+    if let Ok(Some(list)) = cert.embedded_scts() {
         let results =
             verify_embedded_scts(&cert, issuer, std::slice::from_ref(&*LOG), &fixtures::now());
         marks.reached("scts");
@@ -258,7 +256,7 @@ fn accessors(cert: &Certificate) -> Result<(), straumr_tls::x509::Error> {
         signature_algorithm_oid has_subject_alt_name subject_alt_names subject_alt_ips
         subject_alt_emails subject_alt_uris subject_alt_directory_names ca_status key_usage
         extended_key_usages name_constraints certificate_policies policy_mappings
-        policy_constraints inhibit_any_policy extensions sct_list_extension
+        policy_constraints inhibit_any_policy extensions embedded_scts
     );
     keep(
         cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
@@ -301,7 +299,12 @@ fn without_transparency(cert: &Certificate, rebuilt: &[u8], marks: &mut Marks) {
         return;
     }
     let again = Certificate::from_der(encode_sequence(&[rebuilt, rest].concat())).unwrap();
-    assert_eq!(reconstruct_precert_tbs(&again).as_deref(), Ok(rebuilt));
+    assert_eq!(
+        reconstruct_precert_tbs(&again)
+            .as_ref()
+            .map(straumr_tls::x509::sct::PrecertTbs::as_bytes),
+        Ok(rebuilt)
+    );
     marks.reached("rebuilt");
 }
 
@@ -411,7 +414,10 @@ fn request(data: &[u8], marks: &mut Marks) {
     assert!(Certificate::parse_der(issued.to_der()).is_ok());
     let ca = fixtures::public(&KEYS.ca);
     assert_eq!(issued.verify_signature_with(&ca), Ok(()));
-    assert_eq!(issued.spki_der(), Ok(&key.to_spki_der()[..]));
+    assert_eq!(
+        issued.spki_der().map(straumr_tls::x509::SpkiRef::as_bytes),
+        Ok(&key.to_spki_der()[..])
+    );
     let mut expected = vec![extension::basic_constraints(
         straumr_tls::x509::DeclaredRole::EndEntity,
     )];
@@ -468,7 +474,7 @@ fn crl(data: &[u8], marks: &mut Marks) {
         CertificateRevocationList::from_pem(&pem).as_ref(),
         Ok(&list)
     );
-    assert_eq!(stored, list.check_admission().map_err(StoreError::Crl));
+    assert_eq!(stored, list.check_admission());
     assert_eq!(store.add_pem(&pem), stored);
     assert_eq!(store.add(list.clone()), stored);
     let bundle = store.add_all_pem(&pem);
@@ -551,7 +557,7 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
     let (policy, now) = (SignaturePolicy::modern(), fixtures::now());
     let options = OcspCheckOptions::new(&policy, &now);
     let name = ca.subject().unwrap();
-    let issuer = (name.to_der(), ca.spki_der().unwrap());
+    let issuer = (name.encoded(), ca.spki_der().unwrap());
     let checked = response.check_for_cert_with_issuer_info(leaf, issuer.0, issuer.1, &options);
     assert_eq!(
         checked
@@ -638,8 +644,8 @@ fn scts(data: &[u8], marks: &mut Marks) {
             _ => None,
         })
         .collect();
+    assert_eq!(serialize_sct_list(&list).as_deref(), Ok(data));
     if known.len() == list.len() {
-        assert_eq!(serialize_sct_list(&known).as_deref(), Ok(data));
         marks.reached("known");
     }
 

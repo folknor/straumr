@@ -134,11 +134,13 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ("skipped", Box::new(SkipReason::Io(shared()))),
         (
             "unreadable",
-            Box::new(RootsError::Unreadable {
-                setting: RootSetting::File,
-                ordinal: 0,
+            Box::new(RootsError::Stopped {
+                reason: straumr_tls::LoadStop::Unreadable {
+                    setting: RootSetting::File,
+                    ordinal: 0,
+                    source: shared(),
+                },
                 report: Default::default(),
-                source: shared(),
             }),
         ),
         (
@@ -186,6 +188,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "sftp",
             Box::new(straumr_sftp::Error::Spawn {
+                session: None,
                 program_choice: straumr_sftp::ProgramChoice::DefaultSsh,
                 source: make().into(),
             }),
@@ -261,6 +264,7 @@ fn process_and_identity_errors_read_well() {
         straumr_sftp::ProgramChoice::DefaultSsh,
     ] {
         reads_well(&straumr_sftp::Error::Spawn {
+            session: None,
             program_choice,
             source: io::ErrorKind::PermissionDenied.into(),
         });

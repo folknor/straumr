@@ -11,12 +11,8 @@ fn signing_rng() -> impl straumr_crypto::rng::CryptoRng {
     crate::test_util::drbg(b"crl", b"sign")
 }
 
-fn signer_ski(signer: &CertSigner<'_>) -> Vec<u8> {
-    let ski = crate::x509::extension::subject_key_identifier(&signer.public_key()).unwrap();
-    Reader::new(&ski.value)
-        .read_octet_string()
-        .unwrap()
-        .to_vec()
+fn signer_ski(signer: &CertSigner<'_>) -> crate::x509::KeyIdentifier {
+    crate::x509::KeyIdentifier::of(&signer.public_key()).unwrap()
 }
 
 fn issuer_dn() -> DistinguishedName {
@@ -222,14 +218,19 @@ fn signing_includes_the_issuer_key_identifier() {
         assert_eq!(extension.value, encode_sequence(&encode_tlv(0x80, ski)));
     };
     let local = build().sign_with_rng(&signer, &mut signing_rng()).unwrap();
-    check(local, &signer_ski(&signer));
+    check(local, signer_ski(&signer).as_bytes());
     let custom = [0, 1, 2, 3];
-    let prepared = build().prepare(signer.algorithm(), &custom).unwrap();
+    let prepared = build()
+        .prepare(
+            signer.algorithm(),
+            &crate::x509::KeyIdentifier::from_bytes(&custom).unwrap(),
+        )
+        .unwrap();
     let signature = signer
         .sign_with_rng(prepared.tbs(), &mut signing_rng())
         .unwrap();
     check(prepared.finish(&signature).unwrap(), &custom);
-    assert!(build().prepare(signer.algorithm(), &[]).is_err());
+    assert!(crate::x509::KeyIdentifier::from_bytes(&[]).is_err());
 }
 
 /// Cross the standard entry limit with the smallest serials that do so.
@@ -413,7 +414,7 @@ fn rejects_inner_outer_algid_mismatch() {
         straumr_crypto::der::Parameters::Null,
     );
     let tbs = encode_tbs_cert_list(
-        &dn.to_der(),
+        crate::x509::NameRef::from_der(&dn.to_der()).unwrap(),
         &Time::utc(2026, 1, 1, 0, 0, 0),
         None,
         &[],
@@ -469,7 +470,7 @@ fn builder_refuses_a_serial_listed_twice() {
     assert!(matches!(
         b.prepare(
             SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1]
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()
         )
         .map(drop),
         Err(Error::Malformed(Fault::CrlDuplicateSerial))
@@ -667,7 +668,7 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
         }
         list.prepare(
             SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1],
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
     };
 
@@ -732,7 +733,14 @@ fn what_is_refused_before_a_serial_listed_twice() {
     list.revoke(SerialNumber::from_magnitude(&[5]), at, None)
         .revoke(SerialNumber::from_magnitude(&[5]), at, None);
     let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
-    assert_eq!(list.prepare(algorithm, &[1]).err(), Some(twice));
+    assert_eq!(
+        list.prepare(
+            algorithm,
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()
+        )
+        .err(),
+        Some(twice)
+    );
 }
 
 #[test]
@@ -1109,7 +1117,7 @@ fn a_broken_field_of_a_crl_is_named() {
         list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
         list.prepare(
             SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1],
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .err()
     };
@@ -1354,7 +1362,7 @@ fn builder_emits_crl_number() {
     let prepared = b
         .prepare(
             SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1],
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .unwrap();
     let sig = signer
@@ -1436,7 +1444,7 @@ fn a_crl_is_signed() {
         .unwrap()
         .prepare(
             SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1],
+            &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .unwrap();
     let (tbs, algorithm) = (

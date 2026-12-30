@@ -41,8 +41,8 @@ pub mod certificate;
 mod client;
 mod ids;
 pub use ids::{
-    ChainIndex, ConnectionId, CrlIndex, JudgementId, KeyLogId, OcspIndex, SearchId, ServerId,
-    SessionId,
+    ChainIndex, ConnectionId, CrlIndex, ExtraRootIndex, IssuerOrdinal, JudgementId, KeyLogId,
+    OcspIndex, SearchId, ServerId, SessionId,
 };
 mod gather;
 mod http;
@@ -97,8 +97,9 @@ pub use tls::{
     TlsHandshake, TlsMismatch, TlsRetry, TlsSuiteCode, TlsVersionCode, TlsWorkerFailure,
 };
 pub use tls_events::{
-    CertificateRejection, CrlRejection, KeyLogEnd, KeyLogFailure, StapleRejection, TlsCrl, TlsRole,
-    TlsRootLoad, TlsSystemDetail, TlsSystemVerdict, TlsVerifierLimit,
+    CertificateRejection, CrlRejection, KeyLogEnd, KeyLogFailure, PlatformCode, ResponseRoute,
+    StapleRejection, TlsCrl, TlsRole, TlsRootLoad, TlsSystemDetail, TlsSystemVerdict,
+    TlsVerifierLimit, TrustDomain,
 };
 pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 

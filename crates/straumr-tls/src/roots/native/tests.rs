@@ -13,7 +13,10 @@ fn aborted_load_reports_all_skips_once() {
     let missing = scratch.path().join("missing");
     let mut store = RootCertStore::new();
     let (report, events) = observed(|| store.add_native_roots_from(Some(&missing), Some(&[])));
-    assert!(report.source_error.is_some());
+    assert!(matches!(
+        report.stopped(),
+        Some(LoadStop::Unreadable { .. })
+    ));
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(
         events,
@@ -32,8 +35,11 @@ fn aborted_load_reports_all_skips_once() {
     std::fs::write(&bundle, pem() + bad).unwrap();
     let (report, events) =
         observed(|| store.add_native_roots_from(Some(&bundle), Some(&[missing])));
-    assert!(report.source_error.is_some());
-    assert_eq!(report.loaded, 0);
+    assert!(matches!(
+        report.stopped(),
+        Some(LoadStop::Unreadable { .. })
+    ));
+    assert_eq!(report.loaded(), 0);
     assert!(store.is_empty());
     assert_eq!(report.skipped.len(), 2);
     assert_eq!(
@@ -59,7 +65,7 @@ fn explicitly_named_directory_needs_hash_names() {
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
     let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
-    assert_eq!(report.loaded, 1);
+    assert_eq!(report.loaded(), 1);
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(report.skipped[0].path, dir);
     assert_eq!(report.skipped[0].index, None);
@@ -107,7 +113,7 @@ fn skips_and_reports() {
     };
     let mut store = RootCertStore::new();
     let report = load(&mut store, &sources);
-    assert_eq!(report.loaded, 2, "{report:?}");
+    assert_eq!(report.loaded(), 2, "{report:?}");
     assert_eq!(store.len(), 2);
     assert_eq!(report.sources, [bundle.clone(), hashed_dir.clone()]);
     let skipped: Vec<_> = report
@@ -117,7 +123,10 @@ fn skips_and_reports() {
         .collect();
     assert_eq!(
         skipped,
-        [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
+        [
+            (bundle, Some(crate::PemIndex(1))),
+            (hashed_dir.join("00000001.0"), None)
+        ],
         "{report:?}"
     );
 }
@@ -164,7 +173,7 @@ fn a_dangling_hash_link_reports_the_read_error() {
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
     let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
-    assert_eq!(report.loaded, 1);
+    assert_eq!(report.loaded(), 1);
     let [skipped] = &report.skipped[..] else {
         panic!("{report:?}");
     };
@@ -184,7 +193,7 @@ fn an_installed_root_already_in_the_store_is_usable_once() {
     let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
     assert!(report.skipped.is_empty());
     assert_eq!(report.outcome().unwrap(), 0);
-    assert_eq!((report.accepted, report.rolled_back), (1, 0));
+    assert_eq!((report.accepted(), report.rolled_back()), (1, 0));
     assert_eq!(store.len(), 1);
 
     // A different certificate with the very same subject still counts.
@@ -203,7 +212,7 @@ fn read_bundle(bundle: &str) -> NativeRoots {
         Path::new("bundle.pem"),
         bundle.as_bytes(),
     );
-    assert_eq!(store.len(), report.loaded);
+    assert_eq!(store.len(), report.loaded());
     report
 }
 
@@ -217,17 +226,17 @@ fn a_broken_block_does_not_consume_the_next_certificate() {
         (broken.to_string(), 0, 0),
     ] {
         let report = read_bundle(&bundle);
-        assert_eq!(report.loaded, loaded);
+        assert_eq!(report.loaded(), loaded);
         let [skipped] = &report.skipped[..] else {
             panic!("{report:?}");
         };
-        assert_eq!(skipped.index, Some(index));
+        assert_eq!(skipped.index, Some(crate::PemIndex(index)));
         let unterminated = matches!(skipped.reason, SkipReason::Pem(PemError::Unterminated));
         assert!(unterminated);
     }
     for prefix in ["", broken] {
         let report = read_bundle(&alloc::format!("{prefix}# {good}"));
-        assert_eq!(report.loaded, 0);
+        assert_eq!(report.loaded(), 0);
         assert_eq!(report.skipped.len(), 1);
     }
 }
@@ -237,7 +246,7 @@ fn a_broken_block_does_not_consume_the_next_certificate() {
 fn a_block_can_follow_another_in_its_line() {
     let (first, second) = (pem(), pem());
     let report = read_bundle(&[first.trim_end(), &second].concat());
-    assert_eq!(report.loaded, 2, "{report:?}");
+    assert_eq!(report.loaded(), 2, "{report:?}");
     assert!(report.skipped.is_empty());
 }
 
@@ -258,14 +267,14 @@ fn text_that_is_not_utf8_costs_no_certificate() {
     let (first, second) = (pem(), pem());
     let bundle = [latin1, first.as_bytes(), latin1, second.as_bytes()].concat();
     let report = read(&bundle);
-    assert_eq!(report.loaded, 2, "{report:?}");
+    assert_eq!(report.loaded(), 2, "{report:?}");
     assert!(report.skipped.is_empty());
 
     // Inside a certificate it does count.
     let broken = first.replace("MI", "??").into_bytes();
     let broken = broken.iter().map(|&b| if b == b'?' { 0xe9 } else { b });
     let report = read(&broken.collect::<Vec<_>>());
-    assert_eq!(report.loaded, 0);
+    assert_eq!(report.loaded(), 0);
     assert!(matches!(
         report.skipped[0].reason,
         SkipReason::Pem(PemError::Base64)
@@ -291,9 +300,13 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
         let mut report = NativeRoots::default();
         let path = Path::new("bundle.pem");
         add_file(&mut store, &mut report, path, bytes);
-        assert_eq!(store.len(), report.loaded);
-        let skipped = report.skipped.into_iter().map(|s| (s.index, s.reason));
-        (report.loaded, skipped.collect::<Vec<_>>())
+        assert_eq!(store.len(), report.loaded());
+        let loaded = report.loaded();
+        let skipped = report
+            .skipped
+            .into_iter()
+            .map(|s| (s.index.map(|i| i.0), s.reason));
+        (loaded, skipped.collect::<Vec<_>>())
     };
     let good = pem();
     // The last two are in Latin-1 and in Shift-JIS.
@@ -416,10 +429,10 @@ fn each_refused_root_is_reported_where_it_was_found() {
     let bad =
         straumr_crypto::der::pem_encode(straumr_crypto::der::PemLabel::Certificate, &[0x30, 0]);
     let report = read_bundle(&bad.repeat(2));
-    assert_eq!(report.loaded, 0);
+    assert_eq!(report.loaded(), 0);
     assert_eq!(report.skipped.len(), 2);
     for (index, skipped) in report.skipped.iter().enumerate() {
-        assert_eq!(skipped.index, Some(index));
+        assert_eq!(skipped.index, Some(crate::PemIndex(index)));
         assert!(matches!(skipped.reason, SkipReason::Refused(_)));
     }
 }
@@ -437,12 +450,18 @@ fn named_directory_missing_rolls_back_bundle() {
     let mut store = RootCertStore::new();
     let report = load(&mut store, &sources);
     assert_eq!(
-        (report.accepted, report.loaded, report.rolled_back),
+        (report.accepted(), report.loaded(), report.rolled_back()),
         (0, 0, 1)
     );
     let failure = report.outcome().unwrap_err();
-    assert!(matches!(failure, RootsError::Unreadable { ordinal: 1, .. }));
-    assert_eq!(failure.report().unwrap().rolled_back, 1);
+    assert!(matches!(
+        failure,
+        RootsError::Stopped {
+            reason: LoadStop::Unreadable { ordinal: 1, .. },
+            ..
+        }
+    ));
+    assert_eq!(failure.report().unwrap().rolled_back(), 1);
     assert!(failure.to_string().contains("#2"));
     let error = report.into_result().unwrap_err();
     assert_eq!(store.len(), 0);
@@ -602,8 +621,11 @@ fn an_unusable_named_file_says_why() {
         assert!(matches!(report.skipped[0].reason, SkipReason::NotAFile));
         let error = report.into_result().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        let RootsError::Unreadable {
-            setting, source, ..
+        let RootsError::Stopped {
+            reason: LoadStop::Unreadable {
+                setting, source, ..
+            },
+            ..
         } = cause(&error)
         else {
             panic!("{error:?}");
@@ -680,7 +702,7 @@ fn nothing_from_a_file_is_quoted() {
     let skipped = &report.skipped[0];
     let other = PemError::OtherLabel { found: None };
     assert!(matches!(skipped.reason, SkipReason::Pem(cause) if cause == other));
-    assert_eq!(skipped.index, Some(0));
+    assert_eq!(skipped.index, Some(crate::PemIndex(0)));
     let mut said = alloc::format!("{skipped} {skipped:?}");
     assert!(said.contains("the PEM block cannot be used"), "{said}");
     let error = report.into_result().unwrap_err();
@@ -830,9 +852,9 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
     ] {
         let mut store = RootCertStore::new();
         let out = transaction::run(&mut store, &plan, RootRequirement::Aggregate, budget);
-        assert!(matches!(out.stopped,Some(SkipReason::LoadLimit(got)) if got==limit));
+        assert!(matches!(out.stopped,Some(LoadStop::Limit(got)) if got==limit));
         assert!(store.is_empty() && out.outcome().is_err());
-        assert_eq!((out.rolled_back, out.accepted, out.loaded), (1, 0, 0));
+        assert_eq!((out.rolled_back(), out.accepted(), out.loaded()), (1, 0, 0));
     }
     let out = transaction::run(
         &mut RootCertStore::new(),
@@ -841,7 +863,7 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
         exact,
     );
     assert_eq!(out.outcome().unwrap(), 1);
-    assert_eq!((out.summary.bundle, out.summary.directories), (1, 1));
+    assert_eq!((out.summary().bundle, out.summary().directories), (1, 1));
 }
 
 #[test]
@@ -857,13 +879,13 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     let mut store = RootCertStore::new();
     let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_path_buf()]));
     let out = plan.load_with(&mut store, RootRequirement::EachNamed);
-    assert!(matches!(out.stopped, Some(SkipReason::RequiredSource)));
+    assert!(matches!(out.stopped, Some(LoadStop::Required { .. })));
     assert!(store.is_empty());
     let out = plan.load(&mut store);
     assert_eq!(out.outcome().unwrap(), 1);
     assert_eq!(out.skipped_count(), count);
     assert_eq!(out.skipped.len(), crate::x509::limits::ROOT_LOAD_DETAILS);
-    assert_eq!((out.summary.bundle, out.summary.directories), (0, 1));
+    assert_eq!((out.summary().bundle, out.summary().directories), (0, 1));
     let usual = RootPlan {
         files: Selection::Usual(alloc::vec![bad, good]),
         dirs: Selection::Disabled,

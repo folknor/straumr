@@ -29,6 +29,12 @@ impl Judgement {
         Self(Event::judgement_enabled().then(JudgementId::next))
     }
 
+    pub(crate) fn certificate<T>(
+        self,
+        result: Result<T, super::Fault>,
+    ) -> Result<T, crate::tls::CertificateError> {
+        result.map_err(|fault| crate::tls::CertificateError::from(fault).of_judgement(self.0))
+    }
     /// The result of a check, with this number on its refusal.
     pub(crate) fn mark<T>(self, result: Result<T, Error>) -> Result<T, Error> {
         match result {
@@ -83,29 +89,39 @@ use straumr_diagnostics::{CertificateRejection, CrlRejection, TlsCrl};
 #[derive(Clone, Copy)]
 pub(super) enum SearchDetail {
     CertificateRejected {
-        index: usize,
+        index: crate::tls::ChainIndex,
         cause: CertificateRejection,
     },
     PathRejected {
-        child_index: usize,
-        issuer: [u8; 32],
+        child_index: crate::tls::ChainIndex,
+        issuer: crate::CertSha256,
         anchor: bool,
         cause: CertificateRejection,
     },
     CrlSkipped {
-        child_index: Option<usize>,
-        issuer: [u8; 32],
+        child_index: Option<crate::tls::ChainIndex>,
+        issuer: crate::CertSha256,
         list: TlsCrl,
         cause: CrlRejection,
     },
 }
 
+#[derive(PartialEq, Eq)]
+enum Issuer {
+    Certificate(crate::CertSha256),
+    Key(crate::SpkiSha256),
+}
+impl From<crate::SpkiSha256> for Issuer {
+    fn from(key: crate::SpkiSha256) -> Self {
+        Self::Key(key)
+    }
+}
 /// The details of one search for a path.
 pub(super) struct Trail {
     /// The numbers of the judgement and the search. None if there is nobody to tell, or no
     /// more to be told.
     open: Option<SearchContext>,
-    issuers: Vec<[u8; 32]>,
+    issuers: Vec<Issuer>,
     told: Vec<Event>,
 }
 
@@ -113,9 +129,9 @@ pub(super) struct Trail {
 impl Trail {
     pub(super) fn staple_skipped(
         &mut self,
-        index: usize,
-        child_index: usize,
-        issuer: Option<[u8; 32]>,
+        index: crate::tls::OcspIndex,
+        child_index: crate::tls::ChainIndex,
+        issuer: Option<crate::SpkiSha256>,
         cause: straumr_diagnostics::StapleRejection,
     ) {
         let Some(context) = self.open else { return };
@@ -124,7 +140,7 @@ impl Trail {
             search: context.search,
             index,
             child_index,
-            issuer: issuer.map(|key| self.issuer(key)),
+            issuer: issuer.map(|key| self.issuer(key.into())),
             cause,
         };
         self.record(context, detail);
@@ -144,14 +160,16 @@ impl Trail {
     }
 
     // At most one new issuer per distinct detail, including the first omitted one.
-    fn issuer(&mut self, key: [u8; 32]) -> usize {
-        self.issuers
-            .iter()
-            .position(|&seen| seen == key)
-            .unwrap_or_else(|| {
-                self.issuers.push(key);
-                self.issuers.len() - 1
-            })
+    fn issuer(&mut self, key: Issuer) -> straumr_diagnostics::IssuerOrdinal {
+        straumr_diagnostics::IssuerOrdinal(
+            self.issuers
+                .iter()
+                .position(|seen| seen == &key)
+                .unwrap_or_else(|| {
+                    self.issuers.push(key);
+                    self.issuers.len() - 1
+                }),
+        )
     }
 
     pub(super) fn tell(&mut self, detail: SearchDetail) {
@@ -176,7 +194,7 @@ impl Trail {
                 judgement,
                 search,
                 child_index,
-                issuer: self.issuer(issuer),
+                issuer: self.issuer(Issuer::Certificate(issuer)),
                 anchor,
                 cause,
             },
@@ -189,7 +207,7 @@ impl Trail {
                 judgement,
                 search,
                 child_index,
-                issuer: self.issuer(issuer),
+                issuer: self.issuer(Issuer::Certificate(issuer)),
                 list,
                 cause,
             },
@@ -223,8 +241,8 @@ mod tests {
     fn the_end_is_told_in_the_words_of_the_error() {
         use crate::tls::pki::{CertificateReason, Fault};
         let fault = Fault {
-            ocsp_position: Some(2),
-            ..Fault::at(CertificateReason::Revoked, 1)
+            ocsp_position: Some(straumr_diagnostics::OcspIndex(2)),
+            ..Fault::at(CertificateReason::Revoked, crate::tls::ChainIndex(1))
         };
         let ((), events) = observed(|| {
             let (judgement, finish) = Judgement::handshake();
@@ -281,7 +299,7 @@ mod tests {
             );
             let silent = Judgement(None);
             Trail::new(silent).tell(SearchDetail::CertificateRejected {
-                index: 0,
+                index: straumr_diagnostics::ChainIndex(0),
                 cause: Cause::Expired,
             });
             Finalizer(silent).settle(TlsRole::Client, numbered)
@@ -296,8 +314,8 @@ mod tests {
             let mut trail = Trail::new(Judgement::begin());
             for issuer in [[1; 32], [1; 32], [2; 32]] {
                 trail.tell(SearchDetail::PathRejected {
-                    child_index: 0,
-                    issuer,
+                    child_index: straumr_diagnostics::ChainIndex(0),
+                    issuer: crate::CertSha256::of_der(&issuer),
                     anchor: false,
                     cause: Cause::Expired,
                 });
@@ -306,8 +324,14 @@ mod tests {
         assert!(matches!(
             events[..],
             [
-                Event::TlsPathRejected { issuer: 0, .. },
-                Event::TlsPathRejected { issuer: 1, .. }
+                Event::TlsPathRejected {
+                    issuer: straumr_diagnostics::IssuerOrdinal(0),
+                    ..
+                },
+                Event::TlsPathRejected {
+                    issuer: straumr_diagnostics::IssuerOrdinal(1),
+                    ..
+                }
             ]
         ));
     }
@@ -326,10 +350,10 @@ mod tests {
                     });
                 };
                 for index in (0..DETAILS).chain(0..DETAILS) {
-                    tell(index);
+                    tell(straumr_diagnostics::ChainIndex(index));
                 }
                 for index in [DETAILS, 0, DETAILS + 1] {
-                    tell(index);
+                    tell(straumr_diagnostics::ChainIndex(index));
                 }
             }
         });
@@ -345,7 +369,7 @@ mod tests {
                 let expected = Event::TlsCertificateRejected {
                     judgement,
                     search,
-                    index: at,
+                    index: straumr_diagnostics::ChainIndex(at),
                     cause: Cause::Expired,
                 };
                 assert_eq!(*detail, expected);

@@ -18,7 +18,7 @@ use crate::tls::config::PeerRole;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
-use crate::tls::pki::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
+use crate::tls::pki::{ServerIdentityCheck, Trust, verify_client, verify_server};
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Error, HandshakeMessage, ProtocolFault,
     ProtocolVersion, VerifierError,
@@ -259,7 +259,7 @@ impl CertificateRequested {
         };
         let list = certificate_list(message.body(), format)?;
         let answer = match CertChain::new(list.into_chain()) {
-            None if self.auth.required => return Err(Error::CertificateRequired),
+            None if self.auth.required() => return Err(Error::CertificateRequired),
             None => ClientAnswer::Nothing(ClientIdentity(None)),
             Some(chain) => {
                 let key = Box::new(judge_client(&self.common, &self.auth.roots, &chain)?);

@@ -895,11 +895,8 @@ impl Connection {
     /// the leaf, and TLS 1.2 has no place for others. Unverified in platform
     /// and dangerous modes, and on a certificate the path did not need.
     /// `None` until the handshake has completed.
-    pub fn peer_ocsp_response(&self, index: usize) -> Option<&[u8]> {
-        self.established()?
-            .peer_ocsp_responses
-            .get(index)?
-            .as_deref()
+    pub fn peer_ocsp_response(&self, index: crate::tls::OcspIndex) -> Option<&[u8]> {
+        self.peer_certificates()?.ocsp_response(index)
     }
 
     /// RFC 8449: `true` when both sides sent `record_size_limit`, so the

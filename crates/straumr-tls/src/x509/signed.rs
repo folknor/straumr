@@ -218,30 +218,48 @@ pub(crate) struct Evidence<'a> {
 /// The caller can consult a cache or charge its budget before execution.
 pub(crate) struct Admitted<'a> {
     key: &'a AnyPublicKey,
+    input: SignatureInput<'a>,
+}
+
+/// Complete signed input with a decoded algorithm, projected from one envelope.
+#[derive(Clone, Copy)]
+pub(crate) struct SignatureInput<'a> {
     algorithm: SignatureAlgorithmIdentifier<'a>,
     tbs: &'a [u8],
     signature: &'a [u8],
 }
-
-impl<'a> Admitted<'a> {
-    pub(crate) fn new(
-        algorithm: SignatureAlgorithmIdentifier<'a>,
-        tbs: &'a [u8],
-        signature: &'a [u8],
-        key: &'a AnyPublicKey,
-        policy: &SignaturePolicy,
-    ) -> Result<Self, SignatureRefusal> {
-        policy.check_chain_signature(key, &algorithm)?;
-        Ok(Self {
-            key,
-            algorithm,
-            tbs,
-            signature,
+impl<'a> Signed<'a> {
+    pub(crate) fn input(self) -> Result<SignatureInput<'a>, Error> {
+        Ok(SignatureInput {
+            algorithm: self.algorithm()?,
+            tbs: self.tbs(),
+            signature: self.signature(),
         })
     }
-
+}
+impl<'a> SignatureInput<'a> {
+    pub(crate) fn algorithm(self) -> SignatureAlgorithmIdentifier<'a> {
+        self.algorithm
+    }
+    #[cfg(test)]
+    pub(crate) fn tbs(self) -> &'a [u8] {
+        self.tbs
+    }
+    pub(crate) fn admit(
+        self,
+        key: &'a AnyPublicKey,
+        policy: &SignaturePolicy,
+    ) -> Result<Admitted<'a>, SignatureRefusal> {
+        policy.check_chain_signature(key, &self.algorithm)?;
+        Ok(Admitted { key, input: self })
+    }
+    pub(crate) fn verify(self, key: &AnyPublicKey) -> Result<(), Error> {
+        signature_registry::verify(key, &self.algorithm, self.tbs, self.signature)
+    }
+}
+impl Admitted<'_> {
     pub(crate) fn verify(self) -> Result<(), Error> {
-        signature_registry::verify(self.key, &self.algorithm, self.tbs, self.signature)
+        self.input.verify(self.key)
     }
 }
 
@@ -260,24 +278,26 @@ impl From<AdmissionFailure> for Unverified {
 }
 
 impl<'a> Evidence<'a> {
+    fn input(self) -> Result<SignatureInput<'a>, Error> {
+        Ok(SignatureInput {
+            algorithm: self.algorithm?,
+            tbs: self.tbs,
+            signature: self.signature,
+        })
+    }
     pub(crate) fn admit(
         self,
         key: &'a AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<Admitted<'a>, AdmissionFailure> {
-        Admitted::new(
-            self.algorithm.map_err(AdmissionFailure::Algorithm)?,
-            self.tbs,
-            self.signature,
-            key,
-            policy,
-        )
-        .map_err(AdmissionFailure::Policy)
+        self.input()
+            .map_err(AdmissionFailure::Algorithm)?
+            .admit(key, policy)
+            .map_err(AdmissionFailure::Policy)
     }
-
-    /// Verifies the signature by `key`. No strength is asked for.
+    /// Verifies the signature by the given key without a strength requirement.
     pub(crate) fn verify(&self, key: &AnyPublicKey) -> Result<(), Error> {
-        signature_registry::verify(key, &self.algorithm?, self.tbs, self.signature)
+        self.input()?.verify(key)
     }
 
     /// The same if `policy` permits such a signature by such a key.

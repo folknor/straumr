@@ -146,11 +146,11 @@ fn enforce_constraints_on_cert(
     let dir_names = core::cell::OnceCell::new();
     let directories = || {
         dir_names.get_or_init(|| {
-            (cert.subject_der() != crate::x509::EMPTY_NAME)
+            (!cert.subject_der().is_empty())
                 .then_some(cert.subject_der())
                 .into_iter()
                 .chain(san.directory.iter().copied())
-                .map(dn_rdns)
+                .map(|name| dn_rdns(name.as_bytes()))
                 .collect::<Vec<_>>()
         })
     };

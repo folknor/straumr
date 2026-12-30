@@ -44,11 +44,12 @@ fn check_with_crls(
     now: &Time,
 ) -> Result<(), Error> {
     Verifier::new(store, crls, now, policy, ChainPurpose::Server)
-        .presented(&crate::tls::pki::Presentation::new(
+        .presented(&crate::tls::pki::Presentation::fixture(
             chain,
             &[Some(ocsp_der.to_vec())],
         )?)
         .map(|_| ())
+        .map_err(Into::into)
 }
 
 /// A `good` staple for `leaf`, with the `CertID` computed over `issuer`
@@ -155,13 +156,13 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
         policy: &policy,
     };
     let staple = Staple {
-        first: 0,
-        entry: 0,
+        first: straumr_diagnostics::ChainIndex(0),
+        entry: straumr_diagnostics::OcspIndex(0),
         response: Ok(response),
     };
     for cert in [&allowed, &restricted] {
         let view = IssuerView {
-            fingerprint: crate::CertSha256([0; 32]),
+            fingerprint: crate::CertSha256::of_der(&[0; 32]),
             name: cert.subject_der().unwrap(),
             spki: cert.spki_der().unwrap(),
             key: &issuer,
@@ -350,8 +351,8 @@ fn staple_from_unvalidated_chain_1_is_rejected() {
         why(r),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::ResponderId)),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
 
@@ -360,7 +361,14 @@ fn staple_from_unvalidated_chain_1_is_rejected() {
     // presented.
     let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
     let r = check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now());
-    assert_eq!(why(r), why_err(stapled(Reason::Revoked, 0, 0)));
+    assert_eq!(
+        why(r),
+        why_err(stapled(
+            Reason::Revoked,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
+        ))
+    );
 }
 
 /// `[leaf, root]` with a root-signed staple → `Good`; and `[leaf]` alone
@@ -375,11 +383,34 @@ fn staple_against_direct_anchor_is_accepted() {
     for chain in [vec![der(&p.leaf), der(&p.root)], vec![der(&p.leaf)]] {
         check_stapled_ocsp(&p.store, &chain, &staple, &policy, &now()).unwrap();
     }
+    let chain = [der(&p.leaf), der(&p.leaf)];
+    let evidence = [Some(staple.clone()), Some(staple)];
+    let sent = crate::tls::pki::Presentation::fixture(&chain, &evidence).unwrap();
+    let path = Verifier::new(
+        &p.store,
+        &CrlStore::new(),
+        &now(),
+        &policy,
+        ChainPurpose::Server,
+    )
+    .presented(&sent)
+    .unwrap()
+    .path;
+    assert_eq!(path.anchor, p.root.fingerprint());
+    assert_eq!(path.ocsp_checked, 2);
+    assert_eq!(path.crl_checked, 0);
     // ...and a `revoked` root-signed staple is honoured on the
     // single-cert chain too.
     let staple = revoked_staple(&p.leaf, &p.root, &CertSigner::Rsa(&p.root_key));
     let r = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &staple, &policy, &now());
-    assert_eq!(why(r), why_err(stapled(Reason::Revoked, 0, 0)));
+    assert_eq!(
+        why(r),
+        why_err(stapled(
+            Reason::Revoked,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
+        ))
+    );
 }
 
 /// `[leaf, intermediate, ...]`: the in-chain intermediate is the issuer
@@ -433,7 +464,7 @@ fn staple_against_in_chain_intermediate() {
         }
         let mut responses = vec![Some(staple.clone()), None, None];
         responses[entry] = Some(revoked.clone());
-        let presentation = crate::tls::pki::Presentation::new(&sent, &responses).unwrap();
+        let presentation = crate::tls::pki::Presentation::fixture(&sent, &responses).unwrap();
         let result = Verifier::new(
             &p.store,
             &CrlStore::new(),
@@ -443,7 +474,14 @@ fn staple_against_in_chain_intermediate() {
         )
         .presented(&presentation)
         .map(|_| ());
-        assert_eq!(why(result), why_err(stapled(Reason::Revoked, 1, entry)));
+        assert_eq!(
+            why(result),
+            why_err(stapled(
+                Reason::Revoked,
+                crate::tls::ChainIndex(1),
+                crate::tls::OcspIndex(entry)
+            ))
+        );
     }
 
     let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
@@ -452,8 +490,8 @@ fn staple_against_in_chain_intermediate() {
         why(r),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::ResponderId)),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
 }
@@ -510,37 +548,35 @@ fn distrusted_delegated_responder_is_refused() {
     }
 
     let mut by_cert = p.store.clone();
-    by_cert.distrust_cert_sha256(crate::CertSha256(straumr_crypto::hash::sha256(
-        responder.to_der(),
-    )));
+    by_cert.distrust_cert_sha256(crate::CertSha256::of_der(responder.to_der()));
     assert_eq!(
         why(run(&by_cert, &delegated)),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Responder(Reason::Distrusted.into())),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
     run(&by_cert, &direct).unwrap();
 
     let mut by_key = p.store.clone();
-    by_key.distrust_spki_sha256(crate::SpkiSha256(straumr_crypto::hash::sha256(
-        responder.spki_der().unwrap(),
-    )));
+    by_key.distrust_spki_sha256(responder.spki_der().unwrap().fingerprint());
     assert_eq!(
         why(run(&by_key, &delegated)),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Responder(Reason::Distrusted.into())),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
     run(&by_key, &direct).unwrap();
 
     let mut compressed = p.store.clone();
-    compressed.distrust_spki_sha256(crate::SpkiSha256(straumr_crypto::hash::sha256(
-        &responder_key.public_key().compressed_spki_der(),
-    )));
+    compressed.distrust_spki_sha256(
+        crate::x509::SpkiRef::from_der(&responder_key.public_key().compressed_spki_der())
+            .unwrap()
+            .fingerprint(),
+    );
     assert_eq!(
         why(run(&compressed, &delegated)),
         why(run(&by_key, &delegated))
@@ -628,8 +664,8 @@ fn a_response_without_a_status_costs_nothing() {
     let unsuccessful = OcspError::Unsuccessful(crate::x509::OcspErrorStatus::TryLater);
     let refusal = stapled(
         Reason::OcspResponse(OcspRefusal::Response(unsuccessful)),
-        0,
-        0,
+        crate::tls::ChainIndex(0),
+        crate::tls::OcspIndex(0),
     );
     // One is for the leaf.
     let fits = VERIFY_LIMITS.signatures - 1;
@@ -736,7 +772,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         ] {
             assert_eq!(
                 why(run(crls, ocsp)),
-                Fault::at(Reason::RevocationUndetermined, 0)
+                Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0))
                     .with_skips([(TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)), cause)])
             );
         }
@@ -745,8 +781,8 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
         why(run(&revokes_21, &checked)),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Responder(Reason::Revoked.into())),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
     run(&revokes_21, &exempt).unwrap();
@@ -774,7 +810,11 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
                 let refusal = OcspCheckError::ResponderCriticalExtension(id.into());
                 let refusal = Reason::OcspResponse(OcspRefusal::Check(refusal));
                 for crls in [&CrlStore::new(), &clean, &revokes_21] {
-                    let expected = why_err(stapled(refusal.clone(), 0, 0));
+                    let expected = why_err(stapled(
+                        refusal.clone(),
+                        crate::tls::ChainIndex(0),
+                        crate::tls::OcspIndex(0),
+                    ));
                     assert_eq!(why(run(crls, &ocsp)), expected);
                 }
             } else {

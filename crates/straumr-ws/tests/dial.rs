@@ -452,7 +452,7 @@ fn test_a_missing_client_certificate_is_a_failure_of_tls() {
     // Every client needs a certificate, and these have none.
     let strict = server
         .to_builder()
-        .client_auth(ClientAuth::new(roots, true).unwrap())
+        .client_auth(ClientAuth::new(roots, straumr_tls::tls::ClientAuthMode::Required).unwrap())
         .build()
         .unwrap();
     let server = serve(move |s| {

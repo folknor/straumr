@@ -170,7 +170,9 @@ mod polled {
         roots.add_der(own).unwrap();
         let strict = server
             .to_builder()
-            .client_auth(ClientAuth::new(roots, true).unwrap())
+            .client_auth(
+                ClientAuth::new(roots, straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+            )
             .build()
             .unwrap();
         let (near, far) = tokio::io::duplex(1 << 16);

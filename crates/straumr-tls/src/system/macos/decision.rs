@@ -1,6 +1,6 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
 use crate::system::machine::PlatformPath;
-use crate::system::{Extra, PlatformError, PlatformOperation};
+use crate::system::{Extra, PlatformCall, PlatformError};
 use crate::tls::pki::Judgement;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
@@ -10,22 +10,20 @@ use straumr_diagnostics::{TlsSystemDetail as Detail, TlsSystemVerdict};
 const ITEM_NOT_FOUND: i32 = -25300;
 const NO_TRUST_SETTINGS: i32 = -25263;
 
-const USER: u32 = 0;
-const ADMIN: u32 = 1;
-const SYSTEM: u32 = 2;
+use straumr_diagnostics::TrustDomain::{self, Admin as ADMIN, System as SYSTEM, User as USER};
 
 // Application anchors take precedence over keychain policy. Leave the
 // decision to macOS on any trust setting or query failure in any domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settings {
     Absent,
-    Present(u32),
-    Failed(u32, i32),
+    Present(TrustDomain),
+    Failed(TrustDomain, i32),
 }
 
 fn settings_for(mut settings: impl FnMut(u32) -> i32) -> Settings {
     for domain in [USER, ADMIN, SYSTEM] {
-        match settings(domain) {
+        match settings(domain as u32) {
             ITEM_NOT_FOUND | NO_TRUST_SETTINGS => (),
             0 => return Settings::Present(domain),
             code => return Settings::Failed(domain, code),
@@ -49,9 +47,10 @@ pub(in crate::system) fn anchors<'a, T>(
     let mut anchors = Vec::new();
     let mut present = false;
     let mut failed = false;
-    for (index, extra) in extras.iter().enumerate() {
+    for extra in extras {
+        let index = extra.index;
         let exact = extra.der == leaf;
-        if !extra.anchor.allows_extra(exact) {
+        if extra.anchor.grant(exact).is_none() {
             continue;
         }
         let anchor = certificate(&extra.der)?;
@@ -102,12 +101,17 @@ pub(in crate::system) fn accepted<'a>(path: Vec<Vec<u8>>, given: &[&'a Extra]) -
     }
 }
 
-const CERTIFICATE_EXPIRED: isize = -67818;
-const CERTIFICATE_NOT_VALID_YET: isize = -67819;
-const CERTIFICATE_REVOKED: isize = -67820;
-const NOT_TRUSTED: isize = -67843;
-const CREATE_CHAIN_FAILED: isize = -25318;
-const HOST_NAME_MISMATCH: isize = -67602;
+/// A code from the Security.framework evaluation domain, after checking the domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvaluationCode(isize);
+
+const INTERNAL_ERROR: EvaluationCode = EvaluationCode(-67671);
+const CERTIFICATE_EXPIRED: EvaluationCode = EvaluationCode(-67818);
+const CERTIFICATE_NOT_VALID_YET: EvaluationCode = EvaluationCode(-67819);
+const CERTIFICATE_REVOKED: EvaluationCode = EvaluationCode(-67820);
+const NOT_TRUSTED: EvaluationCode = EvaluationCode(-67843);
+const CREATE_CHAIN_FAILED: EvaluationCode = EvaluationCode(-25318);
+const HOST_NAME_MISMATCH: EvaluationCode = EvaluationCode(-67602);
 
 // Security.framework's messages are localized. Check the symbols directly
 // against the installed SDK using the declarations shipped with the platform.
@@ -139,12 +143,13 @@ fn status_codes_match_security_headers() {
     let decisions = [
         ("errSecItemNotFound", ITEM_NOT_FOUND as isize),
         ("errSecNoTrustSettings", NO_TRUST_SETTINGS as isize),
-        ("errSecCertificateExpired", CERTIFICATE_EXPIRED),
-        ("errSecCertificateNotValidYet", CERTIFICATE_NOT_VALID_YET),
-        ("errSecCertificateRevoked", CERTIFICATE_REVOKED),
-        ("errSecNotTrusted", NOT_TRUSTED),
-        ("errSecCreateChainFailed", CREATE_CHAIN_FAILED),
-        ("errSecHostNameMismatch", HOST_NAME_MISMATCH),
+        ("errSecInternalError", INTERNAL_ERROR.0),
+        ("errSecCertificateExpired", CERTIFICATE_EXPIRED.0),
+        ("errSecCertificateNotValidYet", CERTIFICATE_NOT_VALID_YET.0),
+        ("errSecCertificateRevoked", CERTIFICATE_REVOKED.0),
+        ("errSecNotTrusted", NOT_TRUSTED.0),
+        ("errSecCreateChainFailed", CREATE_CHAIN_FAILED.0),
+        ("errSecHostNameMismatch", HOST_NAME_MISMATCH.0),
     ];
     for (symbol, value) in decisions.into_iter().chain(OPERATIONAL.iter().copied()) {
         // Apple declares this one in base/SecBasePriv.h, outside the public SDK.
@@ -166,18 +171,22 @@ fn status_codes_match_security_headers() {
     let (_, members) = domains
         .split_once("kSecTrustSettingsDomainUser=0,")
         .unwrap();
-    assert_eq!(USER, 0);
+    assert_eq!(USER as u32, 0);
     let mut members = members.split([',', '}']);
     for (name, value) in [("Admin", ADMIN), ("System", SYSTEM)] {
         let member = members.next().unwrap();
         let symbol = alloc::format!("kSecTrustSettingsDomain{name}");
         let declared = member.strip_prefix(&symbol).unwrap();
-        let implicit = if name == "Admin" { USER + 1 } else { ADMIN + 1 };
+        let implicit = if name == "Admin" {
+            USER as u32 + 1
+        } else {
+            ADMIN as u32 + 1
+        };
         assert_eq!(
             declared
                 .strip_prefix('=')
                 .map_or(implicit, |s| s.parse().unwrap()),
-            value
+            value as u32
         );
     }
 }
@@ -185,7 +194,7 @@ fn status_codes_match_security_headers() {
 /// Whether a refusal reads as a name mismatch. macOS names the most serious
 /// fault only, so this is a reason to look closer and never one to accept.
 pub(in crate::system) fn names_another_host(code: Option<isize>) -> bool {
-    code == Some(HOST_NAME_MISMATCH)
+    code == Some(HOST_NAME_MISMATCH.0)
 }
 
 /// What `SecTrustCopyExceptions` recorded: every fault of the path macOS
@@ -299,8 +308,7 @@ pub(in crate::system) fn verdict(
     {
         last = second;
     }
-    let unavailable =
-        |code| PlatformError::failed(PlatformOperation::SecTrustEvaluateWithError, code);
+    let unavailable = |code| PlatformError::failed(PlatformCall::SecTrustEvaluateWithError, code);
     let code = match last {
         Evaluation::Trusted => return Ok(()),
         Evaluation::OtherDomain(code) => {
@@ -310,28 +318,27 @@ pub(in crate::system) fn verdict(
         Evaluation::Not(Some(code)) => {
             if OPERATIONAL.iter().any(|(_, value)| *value == code)
                 || !matches!(
-                    code,
+                    EvaluationCode(code),
                     CERTIFICATE_EXPIRED
                         | CERTIFICATE_NOT_VALID_YET
                         | CERTIFICATE_REVOKED
                         | NOT_TRUSTED
                         | CREATE_CHAIN_FAILED
                         | HOST_NAME_MISMATCH
-                        | -67671
+                        | INTERNAL_ERROR
                 )
             {
                 return Err(unavailable(Some(crate::PlatformCode::MacEvaluation(code))));
             }
-            Some(code)
+            code
         }
     };
-    let raw = code.and_then(|code| i64::try_from(code).ok());
-    judgement.system(TlsSystemVerdict::MacOsRefused { code: raw });
+    judgement.system(TlsSystemVerdict::MacOsRefused { code });
     let refusal = refusal(code);
     // Several faults share this code, a denylisted key among them. Only one of
     // them is that the path ends nowhere.
     if last == first
-        && code == Some(NOT_TRUSTED)
+        && EvaluationCode(code) == NOT_TRUSTED
         && recorded().is_some_and(|faults| faults.anchor_untrusted)
     {
         return Err(refusal.with_reason(CertificateReason::UnknownIssuer).into());
@@ -339,25 +346,28 @@ pub(in crate::system) fn verdict(
     Err(refusal.into())
 }
 
-fn refusal(code: Option<isize>) -> CertificateError {
+fn refusal(code: isize) -> CertificateError {
     use CertificateReason as Reason;
-    let raw = Reason::Verifier {
-        code: code.and_then(|code| i64::try_from(code).ok()),
+    let make = |reason| {
+        CertificateError::new(reason).with_platform_code(crate::PlatformCode::MacEvaluation(code))
     };
-    let reason = match code {
-        Some(CERTIFICATE_EXPIRED) => Reason::Expired,
-        Some(CERTIFICATE_NOT_VALID_YET) => Reason::NotYetValid,
-        Some(CERTIFICATE_REVOKED) => Reason::Revoked,
-        Some(NOT_TRUSTED) => {
-            return CertificateError::new(raw).with_alert(AlertDescription::UnknownCa);
+    let raw = Reason::Verifier {
+        code: Some(crate::PlatformCode::MacEvaluation(code)),
+    };
+    let reason = match EvaluationCode(code) {
+        CERTIFICATE_EXPIRED => Reason::Expired,
+        CERTIFICATE_NOT_VALID_YET => Reason::NotYetValid,
+        CERTIFICATE_REVOKED => Reason::Revoked,
+        NOT_TRUSTED => {
+            return make(raw).with_alert(AlertDescription::UnknownCa);
         }
-        Some(CREATE_CHAIN_FAILED) => Reason::UnknownIssuer,
-        Some(HOST_NAME_MISMATCH) => {
-            return CertificateError::new(Reason::NameMismatch).at(crate::tls::ChainIndex(0));
+        CREATE_CHAIN_FAILED => Reason::UnknownIssuer,
+        HOST_NAME_MISMATCH => {
+            return make(Reason::NameMismatch).at(crate::tls::ChainIndex(0));
         }
         _ => raw,
     };
-    CertificateError::new(reason)
+    make(reason)
 }
 
 #[cfg(test)]
@@ -372,10 +382,10 @@ mod tests {
             settings_for(|d| if d == 1 { -25300 } else { -25263 }),
             Settings::Absent
         );
-        for domain in 0..3 {
+        for domain in [USER, ADMIN, SYSTEM] {
             for status in [0, -1] {
                 assert_eq!(
-                    settings_for(|d| if d == domain { status } else { -25300 }),
+                    settings_for(|d| if d == domain as u32 { status } else { -25300 }),
                     if status == 0 {
                         Settings::Present(domain)
                     } else {
@@ -388,7 +398,17 @@ mod tests {
 
     #[test]
     fn skipped_settings_distinguish_denial_from_query_failure() {
-        let extras = [stand_in(1, true), stand_in(2, true), stand_in(3, true)];
+        let extras = [
+            stand_in(1, true),
+            Extra {
+                index: crate::ExtraRootIndex(2),
+                ..stand_in(2, true)
+            },
+            Extra {
+                index: crate::ExtraRootIndex(3),
+                ..stand_in(3, true)
+            },
+        ];
         let (_, events) = straumr_test_support::observed(|| {
             let given = anchors(
                 &extras,
@@ -407,14 +427,14 @@ mod tests {
             [
                 TlsSystemDetail {
                     detail: Detail::SettingsPresent {
-                        index: 0,
+                        index: crate::ExtraRootIndex(0),
                         domain: USER
                     },
                     ..
                 },
                 TlsSystemDetail {
                     detail: Detail::SettingsFailed {
-                        index: 1,
+                        index: crate::ExtraRootIndex(2),
                         domain: USER,
                         status: -1
                     },
@@ -431,7 +451,11 @@ mod tests {
             &extras,
             &[2],
             &Time::from_unix(10),
-            |_| Err::<(), _>(PlatformError::failed(PlatformOperation::Length, None)),
+            |_| {
+                Err::<(), _>(VerifierError::from(PlatformError::Input(
+                    crate::PlatformInput::Length,
+                )))
+            },
             |_, _| panic!("query without a certificate"),
             Judgement::begin(),
         );
@@ -623,7 +647,9 @@ mod tests {
     #[test]
     fn primary_failure_and_missing_error() {
         use CertificateReason as Reason;
-        let other = |code| Reason::Verifier { code };
+        let other = |code: Option<isize>| Reason::Verifier {
+            code: code.map(crate::PlatformCode::MacEvaluation),
+        };
         for (code, reason, alert) in [
             (Some(-67818), Reason::Expired, 45),
             (Some(-67819), Reason::NotYetValid, 45),
@@ -632,7 +658,11 @@ mod tests {
             (Some(-25318), Reason::UnknownIssuer, 48),
             (Some(-67602), Reason::NameMismatch, 42),
         ] {
-            let refusal = refusal(code);
+            let refusal = refusal(code.unwrap());
+            assert_eq!(
+                refusal.platform_code(),
+                code.map(crate::PlatformCode::MacEvaluation)
+            );
             assert_eq!(refusal.reason(), &reason);
             assert_eq!(refusal.alert().as_u8(), alert, "{code:?}");
             assert_eq!(last_word(Evaluation::Not(code), false), Err(refusal.into()));
@@ -641,8 +671,8 @@ mod tests {
             Evaluation::Not(None),
             Evaluation::Not(Some(0)),
             Evaluation::Not(Some(-67821)),
-            Evaluation::OtherDomain(CERTIFICATE_EXPIRED),
-            Evaluation::OtherDomain(HOST_NAME_MISMATCH),
+            Evaluation::OtherDomain(CERTIFICATE_EXPIRED.0),
+            Evaluation::OtherDomain(HOST_NAME_MISMATCH.0),
         ] {
             assert!(matches!(
                 last_word(unknown, false),
@@ -718,7 +748,11 @@ mod tests {
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            assert_eq!(codes, Vec::from_iter(told), "{first:?} {second:?}");
+            assert_eq!(
+                codes,
+                Vec::from_iter(told.flatten()),
+                "{first:?} {second:?}"
+            );
         }
     }
 
@@ -746,7 +780,7 @@ mod tests {
         let ask = |first, exempt, second: Result<Option<Evaluation>, VerifierError>| {
             verdict(Judgement::begin(), first, exempt, || second, || None)
         };
-        let refused = |code| Err(VerifierError::Refused(refusal(Some(code))));
+        let refused = |code| Err(VerifierError::Refused(refusal(code)));
         assert_eq!(ask(name, true, Ok(Some(Trusted))), Ok(()));
         assert_eq!(ask(name, false, Ok(Some(Trusted))), refused(-67602));
         assert_eq!(ask(name, true, Ok(None)), refused(-67602));
@@ -767,7 +801,7 @@ mod tests {
             || panic!("third evaluation"),
         );
         assert_eq!(said, refused(-67843));
-        let failed = PlatformError::failed(PlatformOperation::CFStringCreateWithBytes, None);
+        let failed = PlatformError::failed(PlatformCall::CFStringCreateWithBytes, None);
         assert_eq!(ask(name, true, Err(failed.clone())), Err(failed));
         for code in [None, Some(-67818), Some(-67843)] {
             let first = Not(code);
@@ -778,10 +812,10 @@ mod tests {
                 || panic!("asked again"),
                 || None,
             );
-            if code.is_none() {
-                assert!(matches!(said, Err(VerifierError::Unavailable(_))));
-            } else {
+            if let Some(code) = code {
                 assert_eq!(said, Err(refusal(code).into()));
+            } else {
+                assert!(matches!(said, Err(VerifierError::Unavailable(_))));
             }
         }
     }

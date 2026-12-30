@@ -9,7 +9,7 @@ use crate::{CertSha256, SpkiSha256};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::hash::sha256;
+
 use straumr_crypto::keys::AnyPublicKey;
 
 /// A trust anchor: a root certificate's subject name (raw DER), its public
@@ -23,7 +23,7 @@ use straumr_crypto::keys::AnyPublicKey;
 /// validated path, exactly as an in-chain CA's constraints would.
 #[derive(Clone)]
 pub(crate) struct TrustAnchor {
-    pub(crate) subject_der: Vec<u8>,
+    pub(crate) subject_der: crate::x509::EncodedName<Vec<u8>>,
     /// The key, and its memo digest, taken once here rather than per use.
     pub(crate) key: IssuerKey,
     /// The anchor's `SubjectPublicKeyInfo` exactly as encoded in the root
@@ -31,7 +31,7 @@ pub(crate) struct TrustAnchor {
     /// this root can be checked against an OCSP `CertID` - whose
     /// `issuerKeyHash` is computed over the on-the-wire `subjectPublicKey`
     /// BIT STRING (RFC 6960 §4.1.1), not over a re-encoding of `key`.
-    pub(crate) spki_der: Vec<u8>,
+    pub(crate) spki_der: crate::x509::EncodedSpki<Vec<u8>>,
     /// SHA-256 of the root certificate's DER (its fingerprint), so a
     /// certificate-fingerprint distrust entry
     /// ([`RootCertStore::distrust_cert_sha256`]) applies to a root that is in
@@ -39,6 +39,7 @@ pub(crate) struct TrustAnchor {
     /// path and is otherwise never hashed.
     pub(crate) cert_sha256: CertSha256,
     /// Private, so that [`TrustAnchor::new`] is the only way to an anchor.
+    authority: Authority,
     key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
     pub(super) policy_limits: super::policy::AnchorPolicyFlags,
@@ -85,7 +86,7 @@ impl<'a> RootInput<'a> {
     pub(crate) fn new(der: &'a [u8]) -> Self {
         Self {
             der,
-            digest: CertSha256(sha256(der)),
+            digest: CertSha256::of_der(der),
         }
     }
     #[cfg(feature = "system-trust")]
@@ -118,21 +119,22 @@ pub(crate) enum Grant {
     ExternalPin,
 }
 
-#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-impl TrustAnchor {
-    /// Platform extras are checked for self-issuance on admission.
-    pub(crate) fn allows_extra(&self, exact: bool) -> bool {
-        self.grant(exact, true).is_some()
-    }
+#[derive(Clone, Copy)]
+enum Authority {
+    Issuer,
+    IssuerAndPin,
+    SelfIssuedPin,
+    ExternalPin,
 }
 
 impl TrustAnchor {
-    /// Only the grant for an exact leaf depends on who issued it.
-    pub(crate) fn grant(&self, exact: bool, self_issued: bool) -> Option<Grant> {
-        match (exact, self_issued, self.issues()) {
-            (false, _, true) => Some(Grant::Issue),
-            (true, true, _) => Some(Grant::SelfIssuedPin),
-            (true, false, false) => Some(Grant::ExternalPin),
+    pub(crate) fn grant(&self, exact: bool) -> Option<Grant> {
+        match (exact, self.authority) {
+            (false, Authority::Issuer | Authority::IssuerAndPin) => Some(Grant::Issue),
+            (true, Authority::IssuerAndPin | Authority::SelfIssuedPin) => {
+                Some(Grant::SelfIssuedPin)
+            }
+            (true, Authority::ExternalPin) => Some(Grant::ExternalPin),
             _ => None,
         }
     }
@@ -156,10 +158,19 @@ impl TrustAnchor {
             .check_critical_extensions(&cert)
             .map_err(StoreError::UnsupportedCritical)?;
         Ok(Self {
-            subject_der: cert.subject_der().to_vec(),
+            subject_der: cert.subject_der().owned(),
             key: IssuerKey::new(key),
-            spki_der: cert.spki_der().to_vec(),
+            spki_der: cert.spki_der().owned(),
             cert_sha256,
+            authority: match (
+                cert.constraints.status.permits(cert.usage, CaRole::Anchor),
+                cert.self_issued(),
+            ) {
+                (true, true) => Authority::IssuerAndPin,
+                (true, false) => Authority::Issuer,
+                (false, true) => Authority::SelfIssuedPin,
+                (false, false) => Authority::ExternalPin,
+            },
             key_usage: cert.usage,
             constraints: cert.constraints,
             policy_limits: cert.policies.limits.into(),
@@ -179,9 +190,7 @@ impl TrustAnchor {
     /// Whether it may issue certificates. If not, it is trusted as itself alone. If so, it is
     /// trusted as itself too where it is self-issued.
     pub(crate) fn issues(&self) -> bool {
-        self.constraints
-            .status
-            .permits(self.key_usage, CaRole::Anchor)
+        matches!(self.authority, Authority::Issuer | Authority::IssuerAndPin)
     }
 }
 
@@ -332,7 +341,7 @@ impl RootCertStore {
         } = Arc::make_mut(&mut self.anchors);
         by_fingerprint.insert(anchor.cert_sha256, list.len());
         by_subject
-            .entry(anchor.subject_der.clone())
+            .entry(anchor.subject_der.borrow().as_bytes().to_vec())
             .or_default()
             .push(list.len());
         list.push(anchor);
@@ -350,7 +359,7 @@ impl RootCertStore {
             anchor.issues()
                 && !self.anchor_cert_distrusted(anchor)
                 && self
-                    .check_distrust_spki(&anchor.spki_der, &anchor.key)
+                    .check_distrust_spki(anchor.spki_der.borrow(), &anchor.key)
                     .is_ok()
         })
     }
@@ -412,11 +421,11 @@ impl RootCertStore {
     pub(super) fn check_distrust(
         &self,
         der: &[u8],
-        spki: &[u8],
+        spki: crate::x509::SpkiRef<'_>,
         key: &IssuerKey,
     ) -> Result<CertSha256, CertificateReason> {
         self.check_distrust_spki(spki, key)?;
-        let fp = CertSha256(sha256(der));
+        let fp = CertSha256::of_der(der);
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(CertificateReason::Distrusted);
         }
@@ -427,7 +436,7 @@ impl RootCertStore {
     /// the uncompressed one, even for a compressed key on the wire.
     pub(super) fn check_distrust_spki(
         &self,
-        spki_der: &[u8],
+        spki_der: crate::x509::SpkiRef<'_>,
         key: &IssuerKey,
     ) -> Result<(), CertificateReason> {
         let listed = &self.distrusted.spki_sha256;
@@ -436,14 +445,13 @@ impl RootCertStore {
         }
         let refused = match key.key() {
             AnyPublicKey::Ecdsa(ec) => {
-                listed.contains(&key.canonical_spki())
-                    || listed.contains(&SpkiSha256(sha256(&ec.compressed_spki_der())))
+                key.matches_pin(listed) || listed.contains(&SpkiSha256::compressed(ec))
             }
             // Listed as they were encoded, the restrictions of a PSS key included.
             AnyPublicKey::Rsa(_)
             | AnyPublicKey::RsaPss(..)
             | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => listed.contains(&SpkiSha256(sha256(spki_der))),
+            | AnyPublicKey::MlDsa(_) => listed.contains(&spki_der.fingerprint()),
         };
         if refused {
             return Err(CertificateReason::Distrusted);
@@ -464,11 +472,11 @@ impl RootCertStore {
     /// the first hit.
     pub(crate) fn anchors_with_subject<'a, 'n>(
         &'a self,
-        name_der: &'n [u8],
+        name_der: crate::x509::NameRef<'n>,
     ) -> impl Iterator<Item = &'a TrustAnchor> + use<'a, 'n> {
         self.anchors
             .by_subject
-            .get(name_der)
+            .get(name_der.as_bytes())
             .into_iter()
             .flatten()
             .map(|&index| &self.anchors.list[index])
@@ -484,7 +492,7 @@ mod tests {
     /// in either order, and copies of the store made before keep it.
     #[test]
     fn an_imposed_constraint_holds_until_the_root_is_granted_without() {
-        use crate::tls::{CertificatePolicy, Error, NameForm, ReferenceName};
+        use crate::tls::{CertificatePolicy, NameForm, ReferenceName};
         use crate::x509::KeyUsageBits as Ku;
         use crate::x509::{
             CertSigner, DistinguishedName, DnsSubtree, GeneralName, NameSubtrees, Time,
@@ -570,13 +578,12 @@ mod tests {
                 let name = ReferenceName::parse(host).unwrap();
                 let policy = CertificatePolicy::new(store.clone());
                 match policy.verify_server_chain(&chain, &name, &now) {
-                    Ok(()) => true,
-                    Err(Error::Certificate(refusal)) => {
+                    Ok(_) => true,
+                    Err(refusal) => {
                         let expected = CertificateReason::NameConstraint(NameForm::Dns);
                         assert_eq!(refusal.reason(), &expected);
                         false
                     }
-                    Err(other) => panic!("{other:?}"),
                 }
             };
             let der = root.to_der();
@@ -669,7 +676,10 @@ mod tests {
             let mut names = BTreeMap::<_, Vec<_>>::new();
             let mut fingerprints = BTreeMap::new();
             for (i, root) in entries.list.iter().enumerate() {
-                names.entry(root.subject_der.clone()).or_default().push(i);
+                names
+                    .entry(root.subject_der.borrow().as_bytes().to_vec())
+                    .or_default()
+                    .push(i);
                 assert!(fingerprints.insert(root.cert_sha256, i).is_none());
             }
             assert_eq!(entries.by_subject, names);
@@ -692,8 +702,8 @@ mod tests {
                     Certificate::parse_der(der).unwrap_err()
                 );
             }
-            store.distrust_cert_sha256(crate::CertSha256([1; 32]));
-            store.distrust_spki_sha256(crate::SpkiSha256([2; 32]));
+            store.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));
+            store.distrust_spki_sha256("02".repeat(32).parse().unwrap());
         }
     }
 }

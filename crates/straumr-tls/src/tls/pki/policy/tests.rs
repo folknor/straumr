@@ -38,6 +38,7 @@ fn verify(roots: &RootCertStore, chain: &[Vec<u8>]) -> Result<(), crate::tls::Er
     Verifier::new(roots, &crls, &now(), &policy(), ChainPurpose::Server)
         .verify(chain)
         .map(|_| ())
+        .map_err(Into::into)
 }
 
 fn asserts(policies: &[&PolicyOid]) -> Extension {
@@ -242,9 +243,13 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
         (cps, &high, true, Some(&no_tag)),
     ] {
         let odd = policies(qualifier, value, critical);
-        let at_leaf = refused.map(|reason| Fault::at(reason.clone(), 0));
-        let at_issuer = refused
-            .map(|reason| Fault::at(Reason::RejectedIssuerCandidate(reason.clone().into()), 1));
+        let at_leaf = refused.map(|reason| Fault::at(reason.clone(), crate::tls::ChainIndex(0)));
+        let at_issuer = refused.map(|reason| {
+            Fault::at(
+                Reason::RejectedIssuerCandidate(reason.clone().into()),
+                crate::tls::ChainIndex(1),
+            )
+        });
         for (issuer, leaf, fault) in [(&plain, &odd, at_leaf), (&odd, &plain, at_issuer)] {
             let chain = build_chain(core::slice::from_ref(issuer), core::slice::from_ref(leaf));
             let verdict = verify(&roots(&[limits(Some(0), None)]), &chain);
@@ -284,7 +289,7 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
         ),
     ] {
         let verdict = verify(&roots(&[]), &build_chain(&[], &extensions));
-        assert_eq!(why(verdict), Fault::at(reason, 0));
+        assert_eq!(why(verdict), Fault::at(reason, crate::tls::ChainIndex(0)));
     }
 
     // No strict reader calls such a certificate malformed, so each that goes on to trust
@@ -304,7 +309,7 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
                 &chain[0],
                 &name,
                 check,
-                false,
+                crate::tls::pki::LeafSource::Peer,
                 &crate::signature_registry::SignaturePolicy::modern(),
             )
             .err();

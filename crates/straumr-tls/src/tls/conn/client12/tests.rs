@@ -645,7 +645,8 @@ fn client12_names_the_message_that_was_due() {
             if asks {
                 let mut roots = RootCertStore::new();
                 roots.add_der(chain[0].clone()).unwrap();
-                let auth = crate::tls::ClientAuth::new(roots, true).unwrap();
+                let auth = crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required)
+                    .unwrap();
                 opts.client_auth = Some(auth);
             }
         });

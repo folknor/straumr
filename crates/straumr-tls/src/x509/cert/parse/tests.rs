@@ -133,10 +133,12 @@ tvee2FY=\n\
     let ski = cert.subject_key_identifier().unwrap().unwrap();
     let key = cert.subject_public_key().unwrap();
     assert_eq!(
-        crate::x509::extension::subject_key_identifier(&key).unwrap(),
-        crate::x509::extension::subject_key_identifier_raw(&ski)
+        crate::x509::extension::subject_key_identifier(
+            &crate::x509::KeyIdentifier::of(&key).unwrap()
+        ),
+        crate::x509::extension::subject_key_identifier(&ski)
     );
-    let spki = cert.spki_der().unwrap();
+    let spki = cert.spki_der().unwrap().as_bytes();
     // It is a well-formed SPKI TLV (SEQUENCE) that re-parses to the key.
     assert_eq!(spki[0], 0x30, "spki_der starts with the SEQUENCE tag");
     assert!(cert.subject_public_key().is_ok());
@@ -818,15 +820,18 @@ fn issue_with_extensions_round_trip() {
     // the exact signed slices, including the SPKI encoding.
     let parsed = Certificate::decode_checked(cert.to_der()).unwrap();
     let fields = parsed.fields;
-    assert!(core::ptr::eq(fields.tbs, cert.tbs_der().unwrap()));
-    assert!(core::ptr::eq(fields.spki_der(), cert.spki_der().unwrap()));
+    assert!(core::ptr::eq(fields.signed.tbs(), cert.tbs_der().unwrap()));
     assert!(core::ptr::eq(
-        fields.subject_der(),
-        cert.subject_der().unwrap()
+        fields.spki_der().as_bytes(),
+        cert.spki_der().unwrap().as_bytes()
     ));
     assert!(core::ptr::eq(
-        fields.issuer_der(),
-        cert.issuer_der().unwrap()
+        fields.subject_der().as_bytes(),
+        cert.subject_der().unwrap().as_bytes()
+    ));
+    assert!(core::ptr::eq(
+        fields.issuer_der().as_bytes(),
+        cert.issuer_der().unwrap().as_bytes()
     ));
     assert_eq!(fields.serial, cert.serial_number().unwrap());
     assert_eq!(fields.usage, ku);
@@ -838,9 +843,11 @@ fn issue_with_extensions_round_trip() {
     let strict = crate::x509::StrictCertificate::read(cert.to_der()).unwrap();
     assert_eq!(strict.issuer_der(), strict.subject_der());
     assert!(strict.is_self_issued());
-    assert!(core::ptr::eq(strict.subject_der(), fields.subject_der()));
-    crate::signature_registry::verify(&parsed.key, &fields.algorithm, fields.tbs, fields.signature)
-        .unwrap();
+    assert!(core::ptr::eq(
+        strict.subject_der().as_bytes(),
+        fields.subject_der().as_bytes()
+    ));
+    fields.signed.verify(&parsed.key).unwrap();
     // Self-signature still verifies under the embedded key.
     let pk = cert.subject_public_key().unwrap();
     cert.verify_signature_with(&pk).unwrap();
@@ -1609,7 +1616,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),
         _ => panic!("expected an RSA key"),
     }
-    let spki = cert.spki_der().unwrap();
+    let spki = cert.spki_der().unwrap().as_bytes();
     assert!(AnyPublicKey::from_spki_der(spki).is_err());
     assert!(AnyPublicKey::from_spki_der_with_rsa_policy(spki, legacy).is_ok());
     assert!(cert.subject_public_key_matches(&key).unwrap());

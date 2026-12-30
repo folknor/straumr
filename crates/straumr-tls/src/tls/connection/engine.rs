@@ -23,8 +23,6 @@ use super::super::version::ProtocolVersion;
 pub(super) struct EngineReport<'a> {
     pub(super) alpn: Option<&'a [u8]>,
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
-    /// By position in `peer_certificates`.
-    pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
     pub(super) settled: Snapshot,
 }
 impl core::ops::Deref for EngineReport<'_> {
@@ -174,7 +172,6 @@ where
         EngineReport {
             alpn: alpn.as_deref(),
             peer_certificates: established.and_then(Established::peer_certificates),
-            peer_ocsp_responses: established.map_or(&[], Established::peer_ocsp_responses),
             settled: Snapshot {
                 handshake: self.handshake_info(),
                 cipher_suite: *suite,

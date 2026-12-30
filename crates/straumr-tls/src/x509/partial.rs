@@ -22,9 +22,9 @@ pub(crate) struct Parts<'a> {
     /// As the signed part names it, and as the signature does.
     algorithms: [&'a [u8]; 2],
     /// This and the next two as encoded.
-    pub(crate) issuer: &'a [u8],
-    pub(crate) subject: &'a [u8],
-    pub(crate) spki: &'a [u8],
+    pub(crate) issuer: super::NameRef<'a>,
+    pub(crate) subject: super::NameRef<'a>,
+    pub(crate) spki: super::SpkiRef<'a>,
     /// What comes after the key.
     rest: Reader<'a>,
 }
@@ -82,7 +82,7 @@ impl<'a> Parts<'a> {
 
     /// The key, if it may sign certificates by `policy`.
     pub(crate) fn key(&self, policy: &SignaturePolicy) -> Option<AnyPublicKey> {
-        policy.key_from_spki(Use::Chain, self.spki).ok()
+        policy.key_from_spki(Use::Chain, self.spki.as_bytes()).ok()
     }
 
     pub(crate) fn algorithm(&self) -> Option<SignatureAlgorithmIdentifier<'a>> {

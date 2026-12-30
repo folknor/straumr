@@ -168,7 +168,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         for good in [None, Some(staple(false))] {
             assert_eq!(
                 why(connect(strict(ca.roots()), &leaf, &key, good.clone()).0),
-                Fault::at(Reason::NameMismatch, 0)
+                Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
             );
             let (result, sni) = connect(exempt(ca.roots()), &leaf, &key, good);
             assert_eq!(result, Ok(()));
@@ -201,7 +201,11 @@ fn hostname_exemption_forgives_the_name_alone() {
                 &leaf,
                 &key,
                 Some(staple(true)),
-                stapled(Reason::Revoked, 0, 0),
+                stapled(
+                    Reason::Revoked,
+                    crate::tls::ChainIndex(0),
+                    crate::tls::OcspIndex(0),
+                ),
             ),
         ] {
             assert_eq!(connect(client, chain, key, staple).0, Err(fault));
@@ -236,7 +240,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         assert_eq!(connect(lax, &leaf, &key, None).0, Ok(()));
         assert_eq!(
             why(connect(base.to_builder(), &leaf, &key, None).0),
-            Fault::at(Reason::NameMismatch, 0)
+            Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
         );
     }
     assert!(matches!(
@@ -288,7 +292,10 @@ fn server_client_auth_failures_send_matching_alerts() {
             ),
         ] {
             let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-                .client_auth(crate::tls::ClientAuth::new(roots, true).unwrap())
+                .client_auth(
+                    crate::tls::ClientAuth::new(roots, crate::tls::ClientAuthMode::Required)
+                        .unwrap(),
+                )
                 .verification_time(now())
                 .build()
                 .unwrap();
@@ -463,7 +470,10 @@ fn client_certificate_verifier_chooses_the_alert() {
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);
-        assert_eq!(why(out.client.clone()), Fault::at(Reason::UnknownIssuer, 0));
+        assert_eq!(
+            why(out.client.clone()),
+            Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+        );
         assert_eq!(bystander.calls(), 0);
     }
 }
@@ -479,7 +489,10 @@ fn server_certificate_verifier_chooses_the_alert() {
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         let optional = Recorder::new(Ok(()));
         let asking = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), false).unwrap())
+            .client_auth(
+                crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Optional)
+                    .unwrap(),
+            )
             .verification_time(now())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&optional))
             .build()
@@ -493,7 +506,10 @@ fn server_certificate_verifier_chooses_the_alert() {
         assert_eq!(optional.calls(), 0);
         let verifier = Recorder::new(Err(AlertDescription::AccessDenied));
         let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-            .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
+            .client_auth(
+                crate::tls::ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required)
+                    .unwrap(),
+            )
             .verification_time(now())
             .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build()
@@ -655,7 +671,7 @@ impl Endpoint for Reporting<'_> {
                 done.then_some(leaf),
                 "{case:?}"
             );
-            let response = self.conn.peer_ocsp_response(0);
+            let response = self.conn.peer_ocsp_response(crate::tls::OcspIndex(0));
             assert_eq!(response, staple.filter(|_| done), "{case:?}");
             // Not even its engine tells of one before.
             let report = self.conn.session.seen().negotiated();
@@ -713,7 +729,13 @@ fn what_a_peer_presented_is_reported_only_after_completion() {
         ] {
             let mut server_cfg =
                 server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
-                    .client_auth(crate::tls::ClientAuth::new(ca.roots(), true).unwrap())
+                    .client_auth(
+                        crate::tls::ClientAuth::new(
+                            ca.roots(),
+                            crate::tls::ClientAuthMode::Required,
+                        )
+                        .unwrap(),
+                    )
                     .staple(|own| own.stapled_ocsp_response(staple.clone()))
                     .verification_time(now());
             if case == "server verifier" {

@@ -16,7 +16,6 @@ use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::{ExporterSecret, TrafficSecret, Transcript, tls_exporter};
 use crate::tls::{CertChain, Error};
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 /// What a peer showed of itself, for whoever asks once the handshake is complete.
 pub(super) enum Shown {
@@ -169,19 +168,10 @@ impl Established {
         }
     }
 
-    /// By position in [`peer_certificates`](Self::peer_certificates). A certificate past the
-    /// end has none.
-    pub(crate) fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
-        match &self.shown {
-            Shown::Server(server) => server.responses(),
-            _ => &[],
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn peer_stapled_crl(&self) -> Option<&[u8]> {
         match &self.shown {
-            Shown::Server(server) => server.stapled().crl,
+            Shown::Server(server) => server.crl(),
             _ => None,
         }
     }

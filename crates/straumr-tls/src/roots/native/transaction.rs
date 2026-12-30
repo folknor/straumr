@@ -21,7 +21,7 @@ pub(super) fn run(
         left.entries = left
             .entries
             .checked_sub(count)
-            .ok_or(SkipReason::LoadLimit(RootLimit::Entries))?;
+            .ok_or(LoadStop::Limit(RootLimit::Entries))?;
         let resolved;
         let sources = if sources
             .files()
@@ -31,7 +31,7 @@ pub(super) fn run(
         {
             resolved = std::env::current_dir()
                 .and_then(|base| sources.clone().relative_to(&base))
-                .map_err(|e| SkipReason::Io(Arc::new(e)))?;
+                .map_err(|e| LoadStop::Resolve(Arc::new(e)))?;
             &resolved
         } else {
             sources
@@ -42,16 +42,13 @@ pub(super) fn run(
     match result {
         Ok(()) => *store = staged,
         Err(reason) => {
-            out.summary.aborted = true;
             out.stopped = Some(reason);
-            out.rolled_back = core::mem::take(&mut out.accepted);
-            out.loaded = 0;
         }
     }
-    if out.skipped_count() != 0 || out.summary.aborted {
+    if out.skipped_count() != 0 || out.stopped.is_some() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsInstalledRootsSkipped {
             count: out.skipped_count(),
-            load: out.summary
+            load: out.summary()
         });
     }
     out
@@ -63,14 +60,17 @@ fn failed(
     ordinal: usize,
     path: &Path,
     reason: SkipReason,
-) -> SkipReason {
+) -> LoadStop {
     let source = match &reason {
         SkipReason::Io(e) => Arc::clone(e),
         other => Arc::new(std::io::Error::new(ErrorKind::InvalidData, other.clone())),
     };
-    out.skip(path, None, reason.clone());
-    out.source_error = Some((setting, ordinal, source));
-    reason
+    out.skip(path, None, reason);
+    LoadStop::Unreadable {
+        setting,
+        ordinal,
+        source,
+    }
 }
 
 fn load_sources(
@@ -79,7 +79,7 @@ fn load_sources(
     sources: &RootPlan,
     requirement: RootRequirement,
     left: &mut Budget,
-) -> Result<(), SkipReason> {
+) -> Result<(), LoadStop> {
     let strict = requirement == RootRequirement::EachNamed;
     for path in sources.files() {
         match file::read(path, ROOT_BUNDLE_BYTES, left, file::open_root) {
@@ -88,13 +88,19 @@ fn load_sources(
                 let decoded = file::decode(store, out, path, &bytes, left);
                 out.summary.bundle = out.accepted;
                 decoded?;
-                if strict && sources.file_setting().is_some() && out.accepted == 0 {
-                    return Err(SkipReason::RequiredSource);
+                if strict
+                    && let Some(setting) = sources.file_setting()
+                    && out.accepted == 0
+                {
+                    return Err(LoadStop::Required {
+                        setting,
+                        ordinal: 0,
+                    });
                 }
                 break;
             }
-            Err(reason @ SkipReason::LoadLimit(_)) => return Err(reason),
-            Err(reason) => {
+            Err(file::ReadFailure::Limit(limit)) => return Err(LoadStop::Limit(limit)),
+            Err(file::ReadFailure::Entry(reason)) => {
                 if let Some(setting) = sources.file_setting() {
                     return Err(failed(out, setting, 0, path, reason));
                 }
@@ -121,7 +127,7 @@ fn load_sources(
             Ok(true)
         });
         match listed {
-            Ok(false) => return Err(SkipReason::LoadLimit(RootLimit::Entries)),
+            Ok(false) => return Err(LoadStop::Limit(RootLimit::Entries)),
             Ok(true) => {}
             Err(e) => {
                 if let Some(setting) = sources.directory_setting() {
@@ -147,12 +153,15 @@ fn load_sources(
         for path in names {
             match file::read(&path, HASHED_ROOT_BYTES, left, file::open_root) {
                 Ok(bytes) => file::decode(store, out, &path, &bytes, left)?,
-                Err(reason @ SkipReason::LoadLimit(_)) => return Err(reason),
-                Err(reason) => out.skip(&path, None, reason),
+                Err(file::ReadFailure::Limit(limit)) => return Err(LoadStop::Limit(limit)),
+                Err(file::ReadFailure::Entry(reason)) => out.skip(&path, None, reason),
             }
         }
-        if strict && sources.directory_setting().is_some() && out.accepted == before {
-            return Err(SkipReason::RequiredSource);
+        if strict
+            && let Some(setting) = sources.directory_setting()
+            && out.accepted == before
+        {
+            return Err(LoadStop::Required { setting, ordinal });
         }
     }
     Ok(())

@@ -17,11 +17,17 @@ fn nc_rfc822_host_form_matches_exact_host_only() {
             &cn,
             &[Email("alice@sub.example.com".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("alice@example.org".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // One mailbox out of range poisons the certificate.
     assert_eq!(
@@ -33,12 +39,18 @@ fn nc_rfc822_host_form_matches_exact_host_only() {
                 Email("alice@example.org".into())
             ]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // A name without a domain part matches no subtree.
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("alice".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Other name forms in the same SAN are unaffected by an rfc822Name
     // permitted subtree.
@@ -62,7 +74,10 @@ fn nc_rfc822_leading_dot_form_matches_subdomains_not_apex() {
     leaf_under(nc(), &cn, &[Email("alice@a.b.example.com".into())]).unwrap();
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("alice@example.com".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Label boundary: "notexample.com" is not in ".example.com".
     assert_eq!(
@@ -71,7 +86,10 @@ fn nc_rfc822_leading_dot_form_matches_subdomains_not_apex() {
             &cn,
             &[Email("alice@notexample.com".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -84,12 +102,18 @@ fn nc_rfc822_mailbox_form_is_exact() {
     leaf_under(nc(), &cn, &[Email("alice@Example.COM".into())]).unwrap();
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("bob@example.com".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // The local part is compared verbatim (RFC 5321 §2.4).
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("Alice@example.com".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -104,7 +128,10 @@ fn nc_rfc822_excluded_subtree() {
             &cn,
             &[Email("x@mail.blocked.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // The apex is outside a leading-dot exclusion...
     leaf_under(nc(), &cn, &[Email("x@blocked.example".into())]).unwrap();
@@ -122,7 +149,10 @@ fn nc_rfc822_excluded_subtree() {
             &cn,
             &[Email("x@mail.blocked.example".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -141,7 +171,10 @@ fn nc_rfc822_falls_back_to_subject_email_address() {
     leaf_under(nc(), &inside, &dns_only).unwrap();
     assert_eq!(
         why(leaf_under(nc(), &outside, &dns_only)),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // An rfc822Name SAN takes over: the out-of-range subject attribute
     // is then ignored...
@@ -154,7 +187,10 @@ fn nc_rfc822_falls_back_to_subject_email_address() {
             &inside,
             &[Email("bob@example.org".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     // A subject without emailAddress presents no rfc822Name-form name:
     // unconstrained.
@@ -168,7 +204,10 @@ fn nc_rfc822_falls_back_to_subject_email_address() {
     let ex = nc_ext(&[], &[Email("example.org".into())], true);
     assert_eq!(
         why(leaf_under(ex, &outside, &dns_only)),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -194,11 +233,17 @@ fn nc_uri_host_form_matches_host_component() {
             &cn,
             &[Uri("https://sub.example.com/".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Uri("https://example.org/".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     // Userinfo cannot smuggle the host: the host here is example.org.
     assert_eq!(
@@ -207,7 +252,10 @@ fn nc_uri_host_form_matches_host_component() {
             &cn,
             &[Uri("https://example.com@example.org/".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -220,7 +268,10 @@ fn nc_uri_leading_dot_form_matches_subdomains_not_apex() {
     leaf_under(nc(), &cn, &[Uri("https://a.b.example.com/".into())]).unwrap();
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Uri("https://example.com/".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     assert_eq!(
         why(leaf_under(
@@ -228,7 +279,10 @@ fn nc_uri_leading_dot_form_matches_subdomains_not_apex() {
             &cn,
             &[Uri("https://notexample.com/".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
 }
 
@@ -257,13 +311,19 @@ fn nc_uri_without_host_name_is_refused_under_any_uri_constraint() {
         let pm = nc_ext(&[Uri("example.com".into())], &[], true);
         assert_eq!(
             why(leaf_under(pm, &cn, &[Uri(uri.into())])),
-            Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Uri),
+                crate::tls::ChainIndex(0)
+            ),
             "permitted: {uri}"
         );
         let ex = nc_ext(&[], &[Uri("example.com".into())], true);
         assert_eq!(
             why(leaf_under(ex, &cn, &[Uri(uri.into())])),
-            Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Uri),
+                crate::tls::ChainIndex(0)
+            ),
             "excluded: {uri}"
         );
         let other = nc_ext(&[], &[Dns("example.com".into())], true);
@@ -314,7 +374,7 @@ fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
             &int_name.to_der(),
             &subject,
             &validity(),
-            leaf.spki_der().unwrap(),
+            leaf.spki_der().unwrap().as_bytes(),
             &algorithm,
             &leaf.extensions().unwrap(),
         )
@@ -337,7 +397,10 @@ fn nc_non_ascii_mail_host_cannot_escape_excluded_subtree() {
         );
         assert_eq!(
             why(under(nc(excluded), &alloc::format!("a@{host}"))),
-            Fault::at(Reason::NameConstraint(NameForm::Email), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Email),
+                crate::tls::ChainIndex(0)
+            ),
             "{host}"
         );
     }
@@ -354,7 +417,10 @@ fn nc_uri_excluded_subtree() {
             &cn,
             &[Uri("https://x.blocked.example/".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     leaf_under(nc(), &cn, &[Uri("https://blocked.example/".into())]).unwrap();
     leaf_under(nc(), &cn, &[Uri("https://ok.example/".into())]).unwrap();
@@ -461,7 +527,10 @@ fn nc_trailing_dot_email_and_uri_cannot_escape_excluded_subtree() {
     let nc = || nc_ext(&[], &[Email("victim.example".into())], true);
     assert_eq!(
         why(leaf_under(nc(), &cn, &[Email("a@victim.example.".into())])),
-        Fault::at(Reason::NameConstraint(NameForm::Email), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Email),
+            crate::tls::ChainIndex(0)
+        )
     );
     leaf_under(nc(), &cn, &[Email("a@other.example.".into())]).unwrap();
     let nc = || nc_ext(&[], &[Uri("victim.example".into())], true);
@@ -471,7 +540,10 @@ fn nc_trailing_dot_email_and_uri_cannot_escape_excluded_subtree() {
             &cn,
             &[Uri("https://victim.example./".into())]
         )),
-        Fault::at(Reason::NameConstraint(NameForm::Uri), 0)
+        Fault::at(
+            Reason::NameConstraint(NameForm::Uri),
+            crate::tls::ChainIndex(0)
+        )
     );
     leaf_under(nc(), &cn, &[Uri("https://other.example./".into())]).unwrap();
 }
@@ -535,7 +607,10 @@ fn nc_uri_backslash_authority_fails_closed() {
         let nc = nc_ext(&[], &[Uri(excluded.into())], true);
         assert_eq!(
             why(leaf_under(nc, &cn, &ambiguous())),
-            Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Uri),
+                crate::tls::ChainIndex(0)
+            ),
             "excluded {excluded}"
         );
     }
@@ -543,7 +618,10 @@ fn nc_uri_backslash_authority_fails_closed() {
         let nc = nc_ext(&[Uri(permitted.into())], &[], true);
         assert_eq!(
             why(leaf_under(nc, &cn, &ambiguous())),
-            Fault::at(Reason::NameConstraint(NameForm::Uri), 0),
+            Fault::at(
+                Reason::NameConstraint(NameForm::Uri),
+                crate::tls::ChainIndex(0)
+            ),
             "permitted {permitted}"
         );
     }

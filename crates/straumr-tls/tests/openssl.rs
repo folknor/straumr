@@ -302,7 +302,9 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         .alpn(vec![b"http/1.1".to_vec()])
         .require_extended_master_secret(case != Case::Legacy);
     if mutual {
-        ours = ours.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
+        ours = ours.client_auth(
+            ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+        );
     }
     let ours = ours.build();
     for server in [false, true] {
@@ -825,7 +827,8 @@ fn openssl_staples_for_the_whole_chain() {
             let tls = handshake.unwrap();
             for (index, staple) in staples.iter().enumerate() {
                 assert_eq!(
-                    tls.connection().peer_ocsp_response(index),
+                    tls.connection()
+                        .peer_ocsp_response(straumr_tls::tls::OcspIndex(index)),
                     Some(&staple[..])
                 );
             }
@@ -1070,7 +1073,9 @@ fn openssl_ed25519_identities_find_no_scheme() {
         let socket = bound(listener.accept().unwrap().0);
         let identity = Identity::new(vec![cert.to_der().to_vec()], key.clone()).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public().versions(&[version]), identity)
-            .client_auth(ClientAuth::new(roots.clone(), true).unwrap());
+            .client_auth(
+                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+            );
         let server = Connection::server(&server.build().unwrap());
         assert_eq!(
             cause(TlsStream::new(socket, server).expect_err("no certificate")),

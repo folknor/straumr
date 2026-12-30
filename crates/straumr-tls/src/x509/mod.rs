@@ -39,6 +39,7 @@ pub mod extension;
 pub mod fault;
 pub(crate) mod limits;
 pub use limits::ParseBudget;
+mod encoded;
 mod name;
 mod name_constraints;
 pub mod ocsp;
@@ -49,6 +50,7 @@ pub mod sct;
 mod serial;
 mod sigalg;
 mod signed;
+pub use encoded::{EncodedName, EncodedSpki, NameRef, SpkiRef};
 pub use signed::Unverified;
 pub(crate) use signed::{AdmissionFailure, Admitted, Exhausted, SignatureBudget};
 mod signer;
@@ -69,10 +71,10 @@ impl<'a> StrictCertificate<'a> {
     pub fn is_self_issued(&self) -> bool {
         self.0.fields.self_issued()
     }
-    pub fn issuer_der(&self) -> &'a [u8] {
+    pub fn issuer_der(&self) -> NameRef<'a> {
         self.0.fields.issuer_der()
     }
-    pub fn subject_der(&self) -> &'a [u8] {
+    pub fn subject_der(&self) -> NameRef<'a> {
         self.0.fields.subject_der()
     }
     pub fn validity(&self) -> &Validity {
@@ -93,8 +95,8 @@ pub use csr::{
     AuthorizedRequest, CertificationRequest, PreparedRequest, RequestReview, VerifiedRequest,
 };
 pub use extension::{
-    ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage,
-    KeyUsageBit, KeyUsageBits, PolicyOid, Subtree,
+    ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyIdentifier,
+    KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits, PolicyOid, Subtree,
 };
 pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};
@@ -161,7 +163,10 @@ pub enum Error {
     /// so the caller also knows which list and which entry exceeded the bound.
     LimitExceeded(ParseLimit),
     /// The document exceeds the selected byte or record allowance.
-    DocumentLimit { bytes: usize, records: usize },
+    DocumentLimit {
+        bytes: usize,
+        records: usize,
+    },
     /// The first excess extension, by enclosing field and zero-based index.
     ExtensionLimit(fault::ExtensionsField, usize),
     /// There is a name that this crate does not read: one with an attribute whose

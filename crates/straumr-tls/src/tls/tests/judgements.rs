@@ -200,7 +200,9 @@ fn a_list_that_is_refused_unread_is_told_once() {
             };
             let server = server_builder(v, v, vec![leaf.clone()], key.clone())
                 .identity(sent(true).clone())
-                .client_auth(ClientAuth::new(ca.roots(), true).unwrap())
+                .client_auth(
+                    ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap(),
+                )
                 .verification_time(now())
                 .build()
                 .unwrap();
@@ -260,7 +262,7 @@ fn a_refused_client_is_told_by_the_server() {
     let (theirs, their_key) = stranger.issue(b"told-client", "client.example", 3, &validity());
     for v in [V12, V13] {
         let server = server_builder(v, v, vec![leaf.clone()], key.clone())
-            .client_auth(ClientAuth::new(ca.roots(), true).unwrap())
+            .client_auth(ClientAuth::new(ca.roots(), crate::tls::ClientAuthMode::Required).unwrap())
             .verification_time(now())
             .build()
             .unwrap();
@@ -273,7 +275,10 @@ fn a_refused_client_is_told_by_the_server() {
             run(&mut client, &mut Connection::server(&server))
         });
         let error = out.server.unwrap_err();
-        assert_eq!(why_err(&error), Fault::at(Reason::UnknownIssuer, 0));
+        assert_eq!(
+            why_err(&error),
+            Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+        );
         refused_once(&events, TlsRole::Server, &error);
     }
 }
@@ -310,8 +315,11 @@ impl CertificateVerifier for Either {
         let [first, second] = &self.0;
         let check = |policy| peer.verify_with(policy);
         let refused = check(first).expect_err("only the second accepts");
-        assert!(refused.certificate().unwrap().judgement().is_some());
-        Ok(check(second)?)
+        assert!(
+            matches!(refused,crate::tls::PeerCheckError::Certificate(error) if error.judgement().is_some())
+        );
+        check(second)?;
+        Ok(())
     }
 }
 
@@ -329,7 +337,7 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
 
     let server = server_builder(V13, V13, vec![leaf.clone()], key.clone());
     let mutual = server
-        .client_auth(ClientAuth::new(s.ca.roots(), true).unwrap())
+        .client_auth(ClientAuth::new(s.ca.roots(), crate::tls::ClientAuthMode::Required).unwrap())
         .verification_time(now())
         .build()
         .unwrap();
@@ -354,8 +362,8 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
                 judgement,
                 search,
                 list: TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)),
-                child_index: Some(0),
-                issuer: 0,
+                child_index: Some(straumr_diagnostics::ChainIndex(0)),
+                issuer: straumr_diagnostics::IssuerOrdinal(0),
                 cause: CrlRejection::OutsideValidity,
             } => (judgement, search),
             other => panic!("{other:?}"),
@@ -367,9 +375,9 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
         let expected = Event::TlsPathRejected {
             judgement,
             search: first,
-            child_index: 0,
+            child_index: straumr_diagnostics::ChainIndex(0),
             anchor: true,
-            issuer: 0,
+            issuer: straumr_diagnostics::IssuerOrdinal(0),
             cause: Cause::RevocationUndetermined,
         };
         assert_eq!(path, expected);
@@ -467,7 +475,10 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let rule = straumr_diagnostics::CertificateFault::Der(
             straumr_diagnostics::certificate::Der::Truncated,
         );
-        assert_eq!((index, cause), (at + 1, Cause::Malformed(rule)));
+        assert_eq!(
+            (index, cause),
+            (crate::tls::ChainIndex(at + 1), Cause::Malformed(rule))
+        );
     }
 
     let name = crate::tls::ReferenceName::parse(HOST).unwrap();
@@ -479,10 +490,10 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
         let number = judgement_of(&events[0]);
         assert!(events.iter().all(|event| judgement_of(event) == number));
         match result {
-            Ok(()) => assert!(holds),
+            Ok(_) => assert!(holds),
             Err(error) => {
                 assert!(!holds);
-                assert_eq!(error.certificate().unwrap().judgement(), Some(number));
+                assert_eq!(error.judgement(), Some(number));
             }
         }
     }

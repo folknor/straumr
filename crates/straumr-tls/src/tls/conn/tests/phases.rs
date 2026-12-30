@@ -15,7 +15,8 @@ fn mutual12(seed: &[u8]) -> (ClientConnection12, ServerConnection12<FixtureDrbg<
     server_roots.add_der(client_cert.clone()).unwrap();
     let server_config = server_config.configure(|opts| {
         opts.verification_time = Some(fixture_time());
-        opts.client_auth = Some(ClientAuth::new(server_roots, true).unwrap());
+        opts.client_auth =
+            Some(ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required).unwrap());
     });
     let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert], client_key);
     let config = client_config12(roots).configure(|opts| opts.identity = Some(Arc::new(identity)));
@@ -88,7 +89,8 @@ fn a_required_certificate_cannot_be_passed_over() {
     let mut roots = RootCertStore::new();
     roots.add_der(client_cert).unwrap();
     let config = config.configure(|opts| {
-        opts.client_auth = Some(ClientAuth::new(roots, true).unwrap());
+        opts.client_auth =
+            Some(ClientAuth::new(roots, crate::tls::ClientAuthMode::Required).unwrap());
     });
     let (mut client, mut server) = pair13(config, cert, b"passed-over");
     server.read_tls(&client.write_tls());

@@ -128,7 +128,7 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             why(out.client.clone()),
-            Fault::at(Reason::DisallowedKey, 0),
+            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
             "{v:?}: {:?}",
             out.client
         );
@@ -171,7 +171,13 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 vec![server_leaf.clone()],
                 SigningKey::Ecdsa(server_key.clone()),
             )
-            .client_auth(crate::tls::ClientAuth::new(roots_of(&client_leaf), true).unwrap())
+            .client_auth(
+                crate::tls::ClientAuth::new(
+                    roots_of(&client_leaf),
+                    crate::tls::ClientAuthMode::Required,
+                )
+                .unwrap(),
+            )
             .verification_time(now());
             if relax {
                 b = b.policy(|p| p.with_rsa_from(1024));
@@ -199,7 +205,7 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 let refusal = out.refused_by(End::Server, AlertDescription::BadCertificate);
                 assert_eq!(
                     why_err(refusal),
-                    Fault::at(Reason::DisallowedKey, 0),
+                    Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
                     "{v:?}"
                 );
             }
@@ -392,7 +398,7 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
             } else {
                 assert_eq!(
                     why(out.client.clone()),
-                    Fault::at(Reason::DisallowedKey, 0),
+                    Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
                     "floor {floor:?} verify={verify}: {:?}",
                     out.client
                 );
@@ -432,7 +438,10 @@ impl crate::tls::CertificateVerifier for Delegate {
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
-        let verdict = peer.verify_with(&self.policy);
+        let verdict = peer
+            .verify_with(&self.policy)
+            .map(|_| ())
+            .map_err(Error::from);
         self.verdicts.lock().unwrap().push(verdict.clone());
         Ok(verdict?)
     }

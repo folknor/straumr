@@ -301,7 +301,9 @@ fn a_staple_is_renewed_under_the_same_device() {
                 shown.peer_certificates(),
                 Some(straumr_tls::tls::Identity::from(id.clone()).chain())
             );
-            shown.peer_ocsp_response(0).map(<[u8]>::to_vec)
+            shown
+                .peer_ocsp_response(straumr_tls::tls::OcspIndex(0))
+                .map(<[u8]>::to_vec)
         };
         assert_eq!(stapled(), None);
         for year in [2025, 2026] {
@@ -378,7 +380,9 @@ fn new_crls_count_for_clients_that_come_later() {
     for kind in ALL {
         let id = identity();
         let config = ServerConfig::builder(ServerPolicy::public(), id.clone())
-            .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
+            .client_auth(
+                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+            )
             .crls(crls(&[]))
             .build()
             .unwrap();

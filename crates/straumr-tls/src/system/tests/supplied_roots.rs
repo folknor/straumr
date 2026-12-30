@@ -20,7 +20,8 @@ fn judge_both(
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let now = wall();
     // The name is not checked here, exempt or not.
-    let peer = peer(&sent, &name, true, ocsp, Some(&now));
+    let with_status = sent.with_responses(ocsp);
+    let peer = peer(&with_status, &name, true, Some(&now));
     let policy = crate::signature_registry::SignaturePolicy::modern();
     let rules = crate::tls::pki::ChainRules::new(policy, Some(issuers.clone())).unwrap();
     let judge = |accepted| super::judge(&server(&peer), &accepted, &rules);
@@ -65,9 +66,7 @@ fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
         };
         let verifier = PlatformVerifier::System(alloc::sync::Arc::new(Machine::new(Pin, extras)));
         let before = STRICT_READS.get();
-        let result = verifier.verify(&peer(&chain, &name, true, &[], Some(&now)), &rules, |_| {
-            Ok(())
-        });
+        let result = verifier.verify(&peer(&chain, &name, true, Some(&now)), &rules, |_| Ok(()));
         assert_eq!(STRICT_READS.get() - before, 1);
         if supplied {
             result.unwrap();
@@ -101,7 +100,7 @@ fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
         let path = [&leaf, &middle, &pki.root];
         let judged = judge_both(&path[..2], &[], &path, &any);
         let expected = if serial == 0 {
-            refused_at(Reason::InvalidSerial, 1)
+            refused_at(Reason::InvalidSerial, crate::tls::ChainIndex(1))
         } else {
             Ok(())
         };
@@ -180,9 +179,12 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let mut roots = crate::tls::RootCertStore::new();
     roots.add_der(pki.root.to_der()).unwrap();
     let search = crate::tls::CertificatePolicy::new(roots);
-    assert_eq!(search.verify_server_path(&ders, &wall()), Ok(()));
+    assert_eq!(search.verify_server_path(&ders, &wall()).map(drop), Ok(()));
     let judged = judge_both(&path[..3], &[], &path, &any);
-    assert_eq!(judged.supplied, refused_at(Reason::Purpose, 1));
+    assert_eq!(
+        judged.supplied,
+        refused_at(Reason::Purpose, crate::tls::ChainIndex(1))
+    );
     assert_eq!(judged.machine, Ok(()));
 
     // Those that the server did not send count as well, and have no place to name.
@@ -194,10 +196,16 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     *forged.last_mut().unwrap() ^= 1;
     let forged = Certificate::from_der(forged).unwrap();
     let judged = judge_both(&[&forged], &[], &[&forged, &pki.middle, &pki.root], &any);
-    assert_eq!(judged.supplied, refused_at(not_by_the_issuer(), 0));
+    assert_eq!(
+        judged.supplied,
+        refused_at(not_by_the_issuer(), crate::tls::ChainIndex(0))
+    );
     // One that is not the issuer by its name.
     let judged = judge_both(&[&leaf], &[], &[&leaf, &pki.root], &any);
-    assert_eq!(judged.supplied, refused_at(Reason::UnknownIssuer, 0));
+    assert_eq!(
+        judged.supplied,
+        refused_at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+    );
 
     // The bounds of the search hold too for what the server did not send. What it did send is
     // held to them before the platform is asked.
@@ -229,7 +237,10 @@ fn a_supplied_root_vouches_for_the_whole_path() {
 
     // The rule for issuers is part of it.
     let strict = IssuerPolicy::refuse_p256();
-    for (sent, position) in [(&path[..2], Some(1)), (&path[..1], None)] {
+    for (sent, position) in [
+        (&path[..2], Some(crate::tls::ChainIndex(1))),
+        (&path[..1], None),
+    ] {
         let judged = judge_both(sent, &[], &path, &strict);
         assert_eq!(judged.supplied, refused_at(Reason::P256Issuer, position));
     }
@@ -247,7 +258,7 @@ fn a_supplied_root_needs_a_path() {
     let (leaf, middle, root) = (&leaf, &pki.middle, &pki.root);
     let judge = |path: &[&Certificate]| {
         super::judge(
-            &server(&peer(&sent, &name, false, &[], Some(&now))),
+            &server(&peer(&sent, &name, false, Some(&now))),
             &PlatformPath::Supplied {
                 path: path.iter().map(|c| c.to_der().to_vec()).collect(),
                 anchor: &extra.anchor,
@@ -410,7 +421,10 @@ fn a_supplied_root_that_did_not_sign_itself() {
 
     let server = by_another_key(&[subject_alt_name(&[San::Dns("server.example".into())]).unwrap()]);
     let judged = judge_both(&[&server], &[], &[&server], &any);
-    assert_eq!(judged.supplied, refused_at(not_by_the_issuer(), 0));
+    assert_eq!(
+        judged.supplied,
+        refused_at(not_by_the_issuer(), crate::tls::ChainIndex(0))
+    );
     let server = own_ca(&key());
     assert_eq!(
         judge_both(&[&server], &[], &[&server], &any).supplied,

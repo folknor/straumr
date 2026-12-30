@@ -137,10 +137,10 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         )
         .unwrap()
     };
-    let identifier = |key| subject_key_identifier(&public(key)).unwrap();
+    let identifier =
+        |key| subject_key_identifier(&straumr_tls::x509::KeyIdentifier::of(&public(key)).unwrap());
     let ca_key = identifier(&keys.ca);
-    // What is in the extension is an OCTET STRING, and its contents identify the key.
-    let ca_identifier = ca_key.value[2..].to_vec();
+    let ca_identifier = straumr_tls::x509::KeyIdentifier::of(&public(&keys.ca)).unwrap();
     let dns = |name: &str| GeneralName::Dns(name.into());
 
     let signs = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
@@ -189,7 +189,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let data = reconstruct_precert_tbs(&precertificate).unwrap();
     let issuer = ca_certificate.spki_der().unwrap();
     let vouched = sct(|sct| sct.signed_data_for_precert(issuer, &data).unwrap());
-    let leaf = server(sct_list(&framed(&framed(&vouched))));
+    let leaf = server(sct_list(&parse_sct_list(&framed(&framed(&vouched))).unwrap()).unwrap());
 
     let limits = [
         basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
@@ -280,7 +280,7 @@ fn sct(data: impl Fn(&Sct) -> Vec<u8>) -> Vec<u8> {
     let timestamp = 1_700_000_000_000u64.to_be_bytes();
     // Without extensions, by ECDSA with SHA-256, and still without a signature.
     let rest = [0, 0, 4, 3, 0, 0];
-    let unsigned = [&[0][..], &LOG.log_id().0, &timestamp, &rest].concat();
+    let unsigned = [&[0][..], LOG.log_id().as_bytes(), &timestamp, &rest].concat();
     signed_sct(&unsigned, data).expect("one of version 1")
 }
 

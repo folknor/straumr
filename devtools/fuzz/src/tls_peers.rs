@@ -342,7 +342,15 @@ impl Setup {
             .verification_time(now())
             .rng(Arc::new(Fixed(0x22)));
         if let Some(required) = self.client_auth {
-            let mut auth = ClientAuth::new(roots(&parties.ca), required).unwrap();
+            let mut auth = ClientAuth::new(
+                roots(&parties.ca),
+                if required {
+                    straumr_tls::tls::ClientAuthMode::Required
+                } else {
+                    straumr_tls::tls::ClientAuthMode::Optional
+                },
+            )
+            .unwrap();
             if let Some(limit) = limit {
                 auth = auth.max_certificate_message(limit);
             }

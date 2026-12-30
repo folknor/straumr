@@ -267,10 +267,7 @@ fn mixed_issuance_and_revocation() {
                 .with_crls(lists)
                 .verify_server_path(&chain, &now)
                 .unwrap_err();
-            assert_eq!(
-                error.certificate().unwrap().reason(),
-                &CertificateReason::Revoked
-            );
+            assert_eq!(error.reason(), &CertificateReason::Revoked);
             let options = OcspCheckOptions::new(&policy, &now);
             let response = || OcspResponseBuilder::good(&leaf, &root, now, None).unwrap();
             let good = response().sign(issuer).unwrap();
@@ -380,10 +377,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         let error = verify
             .verify_server_path(&[bad], &Time::from_unix(100))
             .unwrap_err();
-        assert_eq!(
-            error.certificate().unwrap().reason(),
-            &CertificateReason::ForbiddenKeyUsage(bit)
-        );
+        assert_eq!(error.reason(), &CertificateReason::ForbiddenKeyUsage(bit));
     }
 }
 
@@ -444,7 +438,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
                 Err(OcspCheckError::X509(Error::Malformed(Fault::KeyUsageBits)))
             );
             let fault = ConfigError::IdentityCertificate {
-                index: 1,
+                index: crate::tls::IdentityIndex(1),
                 cause: Error::Malformed(Fault::KeyUsageBits),
             };
             assert_eq!(identity, Some(fault));
@@ -509,16 +503,11 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         let sig = sign(cert.tbs(), change);
         let leaf = cert.finish(&sig).unwrap();
         let result = verifier.verify_server_path(&[leaf.to_der().to_vec()], &now);
-        assert_eq!(
-            result
-                .err()
-                .map(|err| err.certificate().unwrap().reason().clone()),
-            reason
-        );
+        assert_eq!(result.err().map(|err| err.reason().clone()), reason);
 
         let list = CrlBuilder::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap()
-            .prepare(alg, &[1])
+            .prepare(alg, &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap())
             .unwrap();
         let sig = sign(list.tbs(), change);
         let crl = list.finish(&sig).unwrap();

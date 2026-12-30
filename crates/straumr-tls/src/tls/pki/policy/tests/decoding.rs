@@ -47,7 +47,7 @@ fn policy_extension_entry_caps() {
         why(verify(&roots(&[]), &chain)),
         Fault::at(
             Reason::RejectedIssuerCandidate(Reason::Malformed(Some(TOO_MANY_MAPPINGS)).into()),
-            1
+            crate::tls::ChainIndex(1)
         )
     );
 

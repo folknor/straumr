@@ -37,8 +37,8 @@ pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
     CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
-    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PeerKind, PlatformConflict,
-    RecordSizeLimit, ServerConfig, ServerConfigBuilder,
+    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PeerCheckError, PeerKind,
+    PlatformConflict, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
 pub(crate) use connection::StreamStop;
 pub use connection::{AlertOutcome, Connection, HandshakeInfo, SignatureRequest, Step};
@@ -55,15 +55,16 @@ pub use fault::{
 };
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{
-    Identity, IdentityExclusion, IdentityProblem, NotSigningKey, ServerIdentity, SigningKey,
+    Identity, IdentityExclusion, IdentityIndex, IdentityProblem, NotSigningKey, ServerIdentity,
+    SigningKey,
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
-    Admission, CertChain, CertificatePolicy, CertificateReason, CrlLimits, CrlRefreshError,
-    CrlSkips, CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit, PemCrls, PemCrlsError,
-    RootCertStore, StoreError, registry_suffix,
+    Admission, CertChain, CertificatePolicy, CertificateReason, CrlInputIndex, CrlLimits,
+    CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit,
+    PemBlockIndex, PemCrls, PemCrlsError, RootCertStore, StoreError, VerifiedPath, registry_suffix,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
@@ -72,6 +73,6 @@ pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure
 pub(crate) use straumr_diagnostics::TlsRole as Role;
 pub use straumr_diagnostics::{ChainIndex, OcspIndex};
 pub use straumr_time::{SystemClock, WallClock};
-pub use trust::{ClientAuth, Trust};
+pub use trust::{ClientAuth, ClientAuthMode, Trust};
 pub(crate) use version::ContentType;
 pub use version::ProtocolVersion;

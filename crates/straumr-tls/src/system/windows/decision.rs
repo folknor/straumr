@@ -1,7 +1,7 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
 use crate::system::machine::CheckedTime;
-use crate::system::{Extra, PlatformError, PlatformOperation};
+use crate::system::{Extra, PlatformError};
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use alloc::vec::Vec;
 
@@ -37,7 +37,7 @@ pub(in crate::system) mod trust {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::system) struct ChainIndex(pub u32);
+pub(in crate::system) struct SimpleChain(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::system) struct ElementIndex(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub(in crate::system) struct TrustBits(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::system) struct Refusal {
     pub code: core::num::NonZeroU32,
-    pub place: Option<(ChainIndex, ElementIndex)>,
+    pub place: Option<(SimpleChain, ElementIndex)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl Answer {
         };
         let place = u32::try_from(chain)
             .ok()
-            .map(ChainIndex)
+            .map(SimpleChain)
             .zip(u32::try_from(element).ok().map(ElementIndex));
         Self::Refused(Refusal { code, place })
     }
@@ -81,9 +81,9 @@ pub(in crate::system) struct Report<'a> {
     /// Everything found wrong with the path.
     pub status: TrustBits,
     /// Simple chains in the context. More than one means a trust list.
-    pub chains: usize,
+    pub single_chain: bool,
     /// Certificates on the path, leaf and root included.
-    pub length: usize,
+    pub leaf_only: bool,
     /// DER of the last certificate on the path.
     pub last: &'a [u8],
 }
@@ -129,10 +129,10 @@ pub(in crate::system) fn verdict<'a>(
     // certificate cannot authorize a second chain in the same report.
     let single = report.status.0 & trust::UNTRUSTED_ROOT != 0
         && report.status.0 & !forgivable == 0
-        && report.chains == 1;
+        && report.single_chain;
     let supplied = extras
         .iter()
-        .find(|e| single && e.der == report.last && e.anchor.allows_extra(report.length == 1));
+        .find(|e| single && e.der == report.last && e.anchor.grant(report.leaf_only).is_some());
     let mut allowed = Allowed::default();
     let mut answer = report.policy;
     loop {
@@ -154,10 +154,13 @@ pub(in crate::system) fn verdict<'a>(
 /// A refusal by the SSL policy. The reason is what the code says and no more
 /// than that. Where it leaves open what is wrong, the code itself is the reason.
 pub(in crate::system) fn refusal(code: u32) -> CertificateError {
+    classify(code).with_platform_code(crate::PlatformCode::Windows(code))
+}
+fn classify(code: u32) -> CertificateError {
     use AlertDescription as Alert;
     use CertificateReason as Reason;
     let other = Reason::Verifier {
-        code: Some(code.into()),
+        code: Some(crate::PlatformCode::Windows(code)),
     };
     let reason = match code {
         code::EXPIRED => Reason::OutsideValidity,
@@ -222,7 +225,9 @@ impl WideName {
 /// final dot or a NUL in it is a mistake.
 pub(in crate::system) fn wide(name: &str) -> Result<WideName, VerifierError> {
     if name.is_empty() || name.ends_with('.') || name.contains('\0') {
-        return Err(PlatformError::failed(PlatformOperation::ServerName, None));
+        return Err(VerifierError::from(PlatformError::Input(
+            crate::PlatformInput::ServerName,
+        )));
     }
     Ok(WideName(name.encode_utf16().chain([0]).collect()))
 }

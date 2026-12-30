@@ -88,7 +88,7 @@ use straumr_crypto::der::{
     pem_encode, tag,
 };
 use straumr_crypto::hash::{Digest, HashId, sha1};
-use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rng::CryptoRng;
 
 const PEM_LABEL: PemLabel = PemLabel::OcspResponse;
@@ -312,11 +312,19 @@ pub(crate) enum CandidateSigner<'a> {
     Delegate(Embedded<'a>),
 }
 
+/// Position of a delegated responder certificate in a BasicOCSPResponse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedIndex(pub usize);
+impl core::fmt::Display for EmbeddedIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 /// A certificate that came with a response.
 #[derive(Clone, Copy)]
 pub(crate) struct Embedded<'a> {
     /// Among all that came, whether they can be read or not.
-    pub(crate) index: usize,
+    pub(crate) index: EmbeddedIndex,
     pub(crate) der: &'a [u8],
 }
 
@@ -377,7 +385,9 @@ impl<'a> Basic<'a> {
             let mut list = Reader::only_sequence(fields.read_tlv(tag::context::<0>())?)?;
             while !list.is_empty() {
                 budget.admit(0, certs.len() + 1)?;
-                let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
+                let at = |e: straumr_crypto::der::Error| {
+                    OcspError::Embedded(EmbeddedIndex(certs.len()), e.into())
+                };
                 let cert = list
                     .read_element()
                     .map(straumr_crypto::der::DerElement::encoded)
@@ -439,10 +449,6 @@ impl<'a> Basic<'a> {
     }
 }
 
-fn key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
-    Ok(SubjectPublicKeyInfo::from_der(spki_der)?.key())
-}
-
 /// The nonce in the value of its extension. RFC 9654 §2.1 wraps it in an OCTET STRING of
 /// its own and gives it 1 to 128 octets. Any other shape is refused, so that a
 /// responder cannot smuggle arbitrary DER through the nonce slot.
@@ -497,7 +503,7 @@ pub enum OcspError {
     /// Zero-based position of a malformed SingleResponse.
     Row(usize, Error),
     /// Zero-based position of a malformed embedded certificate.
-    Embedded(usize, Error),
+    Embedded(EmbeddedIndex, Error),
 }
 
 impl From<Error> for OcspError {
@@ -558,7 +564,7 @@ where
 #[non_exhaustive]
 pub enum OcspCheckError {
     /// Position among all embedded certificates, counting from zero.
-    Embedded(usize, Error),
+    Embedded(EmbeddedIndex, Error),
     /// A certificate, a key or a signature algorithm that the check needs cannot be read or
     /// is not supported.
     X509(Error),
@@ -1131,14 +1137,12 @@ impl OcspHash {
 
 // RFC 6960 §4.1.1 hashes the leaf's complete issuer Name TLV and the
 // original subjectPublicKey bits of the issuer, excluding the unused count.
-#[derive(Clone, Debug)]
-struct IssuerName<T>(T);
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct KeyBits<T>(T);
 
 #[derive(Clone, Debug)]
 struct Target<T> {
-    issuer: IssuerName<T>,
+    issuer: super::EncodedName<T>,
     key: KeyBits<T>,
     serial: SerialNumber,
 }
@@ -1151,7 +1155,7 @@ struct IssuerDigests {
 impl<'a> Target<&'a [u8]> {
     fn from_certificates(leaf: &'a Certificate, issuer: &'a Certificate) -> Result<Self, Error> {
         Ok(Self {
-            issuer: IssuerName(leaf.issuer_der()?),
+            issuer: leaf.issuer_der()?,
             key: KeyBits(issuer.subject_public_key_bits()?),
             serial: leaf.serial_number()?,
         })
@@ -1159,7 +1163,7 @@ impl<'a> Target<&'a [u8]> {
 
     fn into_owned(self) -> Target<Vec<u8>> {
         Target {
-            issuer: IssuerName(self.issuer.0.to_vec()),
+            issuer: self.issuer.owned(),
             key: KeyBits(self.key.0.to_vec()),
             serial: self.serial,
         }

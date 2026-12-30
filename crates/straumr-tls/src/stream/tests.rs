@@ -610,7 +610,7 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der()).unwrap();
     let server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own)
-        .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
+        .client_auth(ClientAuth::new(roots.clone(), crate::tls::ClientAuthMode::Required).unwrap())
         .certificate_verifier(Arc::new(Anyone {
             blocks: blocks && at_server,
         }))

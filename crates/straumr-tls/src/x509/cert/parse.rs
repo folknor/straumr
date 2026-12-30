@@ -14,15 +14,15 @@ use crate::x509::fault::{ExtensionsField, NameField, NameRule, PartyNameField, T
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
 use crate::x509::signed::{Envelope, Signed};
 use crate::x509::{
-    EMPTY_NAME, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints, PolicyOid,
-    SerialNumber, SignatureAlgorithmIdentifier, Validity, check_directory_string, oid,
+    EncodedName, EncodedSpki, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints,
+    NameRef, PolicyOid, SerialNumber, SignatureAlgorithmIdentifier, SpkiRef, Validity,
+    check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
     AlgorithmIdentifier, Oid, OidBuf, PemLabel, Reader, is_canonical_bit_string, pem_decode,
     pem_encode, tag,
 };
-use straumr_crypto::keys::SubjectPublicKeyInfo;
 
 #[cfg(test)]
 std::thread_local! {
@@ -42,18 +42,18 @@ pub(crate) use checked::{
 };
 use inspection::IndexedExtensions;
 
-const SUBJECT_KEY: Codec<Vec<u8>> = Codec {
+const SUBJECT_KEY: Codec<crate::x509::KeyIdentifier> = Codec {
     kind: Kind::SubjectKey,
     decode: |value| {
         let mut reader = Reader::new(value);
         let identifier = reader.read_octet_string()?;
         reader.finish()?;
-        Ok(identifier.to_vec())
+        crate::x509::KeyIdentifier::from_bytes(identifier)
     },
 };
-const SCT: Codec<Vec<u8>> = Codec {
+const SCT: Codec<crate::x509::SctList> = Codec {
     kind: Kind::Sct,
-    decode: |value| Ok(value.to_vec()),
+    decode: crate::x509::sct::sct_list_from_extension,
 };
 const BASIC_CONSTRAINTS: Codec<CaStatus> = Codec {
     kind: Kind::Basic,
@@ -108,10 +108,10 @@ pub(crate) struct Located<'a, V, A> {
     version: V,
     pub(crate) serial: &'a [u8],
     pub(crate) algorithm: A,
-    pub(crate) issuer: &'a [u8],
+    pub(crate) issuer: NameRef<'a>,
     validity: &'a [u8],
-    pub(crate) subject: &'a [u8],
-    pub(crate) spki: &'a [u8],
+    pub(crate) subject: NameRef<'a>,
+    pub(crate) spki: SpkiRef<'a>,
     fields: &'a [u8],
     pub(crate) rest: Reader<'a>,
 }
@@ -128,16 +128,16 @@ impl<'a, V, A> Located<'a, V, A> {
             version: version(&mut seq)?,
             serial: serial(&mut seq)?,
             algorithm: algorithm(&mut seq)?,
-            issuer: seq.read_element()?.encoded(),
+            issuer: EncodedName(seq.read_element()?.encoded()),
             validity: seq.read_element()?.encoded(),
-            subject: seq.read_element()?.encoded(),
-            spki: seq.read_element()?.encoded(),
+            subject: EncodedName(seq.read_element()?.encoded()),
+            spki: EncodedSpki(seq.read_element()?.encoded()),
             rest: seq,
         })
     }
 }
 
-fn same_name(issuer: &[u8], subject: &[u8]) -> bool {
+fn same_name(issuer: NameRef<'_>, subject: NameRef<'_>) -> bool {
     issuer == subject
 }
 
@@ -191,7 +191,7 @@ impl<'a> Tbs<'a> {
     }
 
     fn validity(&self) -> Result<Validity, Error> {
-        read_dates(check_issuer(self.issuer), self.validity)
+        read_dates(check_issuer(self.issuer.as_bytes()), self.validity)
     }
 
     /// The bytes before the extensions, and the extensions.
@@ -288,13 +288,13 @@ impl Certificate {
     }
 
     /// SHA-256 fingerprint over the original DER.
-    pub fn sha256_thumbprint(&self) -> [u8; 32] {
-        straumr_crypto::hash::sha256(self.to_der())
+    pub fn fingerprint(&self) -> crate::CertSha256 {
+        crate::CertSha256::of_der(self.to_der())
     }
 
     /// Legacy SHA-1 identifier for JWT x5t. Use SHA-256 for trust decisions.
-    pub fn sha1_thumbprint(&self) -> [u8; 20] {
-        straumr_crypto::hash::sha1(self.to_der())
+    pub fn sha1_thumbprint(&self) -> crate::CertSha1 {
+        self.into()
     }
 
     /// Parses a PEM `CERTIFICATE` document. The decoded body goes through the
@@ -354,8 +354,8 @@ impl Certificate {
     /// `Name` TLV (`30 LL ...`). Used for byte-exact chain-building matches
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
     // Consumed by the path validator (`tls::pki`).
-    pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
-        Ok(self.tbs()?.issuer_der())
+    pub(crate) fn issuer_der(&self) -> Result<NameRef<'_>, Error> {
+        Ok(EncodedName(self.tbs()?.issuer_der()))
     }
 
     /// Uses the same exact Name comparison as chain building. A rollover
@@ -372,8 +372,8 @@ impl Certificate {
 
     /// The raw DER bytes of the certificate's `subject` field - the full
     /// `Name` TLV. Used for byte-exact chain-building matches.
-    pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
-        Ok(self.tbs()?.subject_der())
+    pub(crate) fn subject_der(&self) -> Result<NameRef<'_>, Error> {
+        Ok(EncodedName(self.tbs()?.subject_der()))
     }
 
     /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
@@ -386,7 +386,7 @@ impl Certificate {
     /// [`AnyPublicKey::RsaPss`]: straumr_crypto::keys::AnyPublicKey::RsaPss
     pub fn subject_public_key(&self) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
         Ok(straumr_crypto::keys::AnyPublicKey::from_spki_der(
-            self.spki_der()?,
+            self.spki_der()?.as_bytes(),
         )?)
     }
 
@@ -404,7 +404,7 @@ impl Certificate {
     ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
         Ok(
             straumr_crypto::keys::AnyPublicKey::from_spki_der_with_rsa_policy(
-                self.spki_der()?,
+                self.spki_der()?.as_bytes(),
                 rsa,
             )?,
         )
@@ -454,8 +454,8 @@ impl Certificate {
     /// certificate - this returns the original on-the-wire bytes. Hash these
     /// directly for public-key pinning (e.g. curl/OpenSSL
     /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
-    pub fn spki_der(&self) -> Result<&[u8], Error> {
-        self.tbs()?.spki_der()
+    pub fn spki_der(&self) -> Result<SpkiRef<'_>, Error> {
+        self.tbs()?.spki_der().map(EncodedSpki)
     }
 
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
@@ -465,7 +465,7 @@ impl Certificate {
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
-        Ok(SubjectPublicKeyInfo::from_der(self.spki_der()?)?.key())
+        self.spki_der()?.key_bits()
     }
 
     /// The subject and the key bits of a certificate that is only looked at, as
@@ -473,14 +473,14 @@ impl Certificate {
     /// [`subject_public_key_bits`](Self::subject_public_key_bits) give them, without a copy of
     /// it. It says nothing about whether the rest of the certificate is in order, and there may
     /// even be no signature.
-    pub(crate) fn subject_and_key_bits(der: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    pub(crate) fn subject_and_key_bits(der: &[u8]) -> Result<(NameRef<'_>, &[u8]), Error> {
         let tbs = Tbs::read(Envelope::from_der(der)?.tbs)?;
-        check_subject(tbs.validity(), tbs.subject)?;
-        Ok((tbs.subject, SubjectPublicKeyInfo::from_der(tbs.spki)?.key()))
+        check_subject(tbs.validity(), tbs.subject.as_bytes())?;
+        Ok((tbs.subject, tbs.spki.key_bits()?))
     }
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
-    pub fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, Error> {
+    pub fn subject_key_identifier(&self) -> Result<Option<crate::x509::KeyIdentifier>, Error> {
         self.read_extension(&SUBJECT_KEY)
     }
 
@@ -734,12 +734,8 @@ impl Certificate {
         self.read_extension(&INHIBIT_ANY_POLICY)
     }
 
-    /// Returns the raw inner DER (the `extnValue` body) of the
-    /// `SignedCertificateTimestampList` extension (RFC 6962 §3.3), or `None`
-    /// if the certificate carries no embedded-SCT extension. The body is the
-    /// DER OCTET STRING wrapping the TLS-serialized SCT list - see
-    /// [`crate::x509::sct`] for parsing.
-    pub fn sct_list_extension(&self) -> Result<Option<Vec<u8>>, Error> {
+    /// Parses the embedded SCT list, including entries of unknown versions.
+    pub fn embedded_scts(&self) -> Result<Option<crate::x509::SctList>, Error> {
         self.read_extension(&SCT)
     }
 
@@ -1211,7 +1207,7 @@ fn directory_san_name(value: &[u8]) -> Result<&[u8], Error> {
     let mut reader = Reader::new(value);
     let name = reader.read_element()?.encoded();
     reader.finish()?;
-    if name == EMPTY_NAME {
+    if EncodedName(name).is_empty() {
         return Err(NameField::AltName.breaks(NameRule::Empty));
     }
     Name::skip(NameField::AltName, &mut Reader::new(name))?;

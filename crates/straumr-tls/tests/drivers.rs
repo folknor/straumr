@@ -319,7 +319,7 @@ fn drivers_tell_certificate_failures_apart() {
             let mut client = Connection::client(&client).unwrap();
             server.feed(&client.pop()).unwrap();
             let got = client.feed(&server.pop()).unwrap_err();
-            assert_eq!(got, alone);
+            assert_eq!(got, Error::from(alone));
             let refusal = got.certificate().unwrap();
             assert_eq!(refusal.reason(), &reason);
             assert_eq!(refusal.position().map(|i| i.0), Some(0));
@@ -625,7 +625,9 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
         let (key, cert, _, roots) = support::identity("p384");
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public(), own.clone())
-            .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
+            .client_auth(
+                ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+            )
             .certificate_verifier(Arc::new(Anyone))
             .build()
             .unwrap();
@@ -689,8 +691,9 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
         (TLSv1_3, true, false),
         (TLSv1_3, false, true),
     ] {
-        let mut server = ServerConfig::builder(ServerPolicy::public(), own.clone())
-            .client_auth(ClientAuth::new(roots.clone(), true).unwrap());
+        let mut server = ServerConfig::builder(ServerPolicy::public(), own.clone()).client_auth(
+            ClientAuth::new(roots.clone(), straumr_tls::tls::ClientAuthMode::Required).unwrap(),
+        );
         let mut client = ClientConfig::builder(
             ClientPolicy::public().versions(&[version]),
             Trust::roots(roots.clone()).unwrap(),

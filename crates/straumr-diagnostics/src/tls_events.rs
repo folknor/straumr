@@ -28,8 +28,8 @@ pub enum TlsSystemVerdict {
     ExtraRoot,
     /// The error of the SSL policy and the status bits of the path.
     WindowsRefused { policy: u32, status: u32 },
-    /// The code of the error, if there was one.
-    MacOsRefused { code: Option<i64> },
+    /// The Security.framework evaluation code.
+    MacOsRefused { code: isize },
 }
 
 /// Which limit on the threads for verifiers that block.
@@ -173,16 +173,16 @@ pub struct TlsRootLoad {
 pub enum TlsSystemDetail {
     /// The response is absent, omitted with this entry, or supplied separately.
     IntermediateOmitted {
-        index: usize,
-        response_forwarded: Option<bool>,
+        index: crate::ChainIndex,
+        response: Option<ResponseRoute>,
     },
     SettingsPresent {
-        index: usize,
-        domain: u32,
+        index: crate::ExtraRootIndex,
+        domain: TrustDomain,
     },
     SettingsFailed {
-        index: usize,
-        domain: u32,
+        index: crate::ExtraRootIndex,
+        domain: TrustDomain,
         status: i32,
     },
     ExceptionsMissing,
@@ -211,4 +211,29 @@ pub enum KeyLogFailure {
         flush: std::io::ErrorKind,
     },
     Ended(KeyLogEnd),
+}
+
+/// Native code together with its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlatformCode {
+    Windows(u32),
+    MacStatus(i32),
+    MacEvaluation(isize),
+    OtherDomain(isize),
+}
+
+/// How the platform receives OCSP responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseRoute {
+    WithEntry,
+    Separately,
+}
+/// Security.framework trust settings domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrustDomain {
+    User = 0,
+    Admin = 1,
+    System = 2,
 }

@@ -177,16 +177,14 @@ impl<'a> ParsedCert<'a> {
 /// The key moves to the handshake independently of the authenticated fields.
 pub(crate) struct CertFields<'a> {
     pub der: &'a [u8],
-    pub tbs: &'a [u8],
-    pub algorithm: SignatureAlgorithmIdentifier<'a>,
-    pub signature: &'a [u8],
+    pub signed: crate::x509::signed::SignatureInput<'a>,
     pub serial: SerialNumber,
     names: Names<'a>,
     pub validity: Validity,
 
     pub common_names: Vec<String>,
     pub subject_emails: Vec<String>,
-    spki: SubjectKeyInfo<'a>,
+    spki: SpkiRef<'a>,
     pub usage: KeyUsage,
     pub constraints: CaConstraints,
     pub policies: Policies,
@@ -197,21 +195,19 @@ pub(crate) struct CertFields<'a> {
 
 /// Constructed only after the two Name elements have been validated.
 struct Names<'a> {
-    issuer: ValidatedName<'a>,
-    subject: ValidatedName<'a>,
+    issuer: NameRef<'a>,
+    subject: NameRef<'a>,
 }
-struct ValidatedName<'a>(&'a [u8]);
-struct SubjectKeyInfo<'a>(&'a [u8]);
 
 impl<'a> CertFields<'a> {
-    pub(crate) fn issuer_der(&self) -> &'a [u8] {
-        self.names.issuer.0
+    pub(crate) fn issuer_der(&self) -> NameRef<'a> {
+        self.names.issuer
     }
-    pub(crate) fn subject_der(&self) -> &'a [u8] {
-        self.names.subject.0
+    pub(crate) fn subject_der(&self) -> NameRef<'a> {
+        self.names.subject
     }
-    pub(crate) fn spki_der(&self) -> &'a [u8] {
-        self.spki.0
+    pub(crate) fn spki_der(&self) -> SpkiRef<'a> {
+        self.spki
     }
     pub(crate) fn self_issued(&self) -> bool {
         super::same_name(self.issuer_der(), self.subject_der())
@@ -230,12 +226,12 @@ impl core::fmt::Debug for CertFields<'_> {
 pub(super) struct Frame<'a> {
     version: Version,
     serial: SerialNumber,
-    issuer: &'a [u8],
+    issuer: NameRef<'a>,
     validity: Validity,
-    subject: &'a [u8],
+    subject: NameRef<'a>,
     common_names: Vec<String>,
     subject_emails: Vec<String>,
-    spki: &'a [u8],
+    spki: SpkiRef<'a>,
     pub(super) extensions: Extensions<'a>,
 }
 
@@ -263,7 +259,7 @@ impl<'a> Frame<'a> {
                 .or_else(|error| faulty(Kind::of(extension.id), error))?;
         }
         let status = contents.status.unwrap_or_else(|| self.version.unstated());
-        if self.subject == EMPTY_NAME {
+        if self.subject.is_empty() {
             check_empty_subject(status, contents.usage)?;
         }
         Ok((contents, status))
@@ -277,18 +273,19 @@ impl<'a> Frame<'a> {
             return Err(Error::Malformed(Fault::SignatureAlgorithms));
         }
         let validity = tbs.validity()?;
-        if tbs.issuer == EMPTY_NAME {
+        if tbs.issuer.is_empty() {
             return Err(NameField::Issuer.breaks(NameRule::Empty));
         }
         if !validity.is_ordered() {
             return Err(Error::Malformed(Fault::ValidityOrder));
         }
-        let (common_names, subject_emails) = read_subject(&mut Reader::new(tbs.subject))?;
-        if SubjectPublicKeyInfo::from_der(tbs.spki)?.key().is_empty() {
+        let (common_names, subject_emails) =
+            read_subject(&mut Reader::new(tbs.subject.as_bytes()))?;
+        if tbs.spki.key_bits()?.is_empty() {
             return Err(Error::Malformed(Fault::EmptyPublicKey));
         }
         let extensions = tbs.extensions()?;
-        if tbs.subject == EMPTY_NAME {
+        if tbs.subject.is_empty() {
             let names = extensions.get(Kind::San.oid());
             if !names.is_some_and(|names| names.critical) {
                 return Err(Error::Malformed(Fault::EmptySubject));
@@ -348,9 +345,9 @@ fn check_empty_subject(status: CaStatus, usage: KeyUsage) -> Result<(), Error> {
 }
 
 /// The caller applies its active key policy after structural decoding.
-fn read_subject_key(spki: &[u8]) -> Result<AnyPublicKey, Error> {
+fn read_subject_key(spki: SpkiRef<'_>) -> Result<AnyPublicKey, Error> {
     Ok(AnyPublicKey::from_spki_der_with_rsa_policy(
-        spki,
+        spki.as_bytes(),
         &straumr_crypto::rsa::RsaPolicy::LEGACY,
     )?)
 }
@@ -414,7 +411,7 @@ pub(crate) struct SubjectAltNames<'a> {
     pub ips: Vec<IpAddr>,
     pub emails: Vec<&'a str>,
     pub uris: Vec<&'a str>,
-    pub directory: Vec<&'a [u8]>,
+    pub directory: Vec<NameRef<'a>>,
 }
 
 impl core::fmt::Debug for SubjectAltNames<'_> {
@@ -434,7 +431,7 @@ impl<'a> SubjectAltNames<'a> {
                 DecodedName::Ip(ip) => self.ips.push(ip),
                 DecodedName::Email(name) => self.emails.push(name),
                 DecodedName::Uri(name) => self.uris.push(name),
-                DecodedName::Directory(name) => self.directory.push(name),
+                DecodedName::Directory(name) => self.directory.push(EncodedName(name)),
                 DecodedName::Unsupported => all = Processing::Unsupported,
             }
             Ok(())
@@ -469,7 +466,7 @@ impl<'a> CertFields<'a> {
     /// [`Certificate::verify_signature_with`] without reading the certificate again. That the
     /// two algorithms are the same, and that there is a signature, is settled by now.
     pub(crate) fn verify_signature_with(&self, issuer: &AnyPublicKey) -> Result<(), Error> {
-        crate::signature_registry::verify(issuer, &self.algorithm, self.tbs, self.signature)
+        self.signed.verify(issuer)
     }
 
     pub(crate) fn into_certificate(self) -> Certificate {
@@ -566,18 +563,16 @@ impl Certificate {
         let (contents, status) = frame.contents(|_, error| Err(error))?;
         Ok(CertFields {
             der,
-            tbs: signed.tbs(),
-            algorithm: signed.algorithm()?,
-            signature: signed.signature(),
+            signed: signed.input()?,
             serial: frame.serial,
             names: Names {
-                issuer: ValidatedName(frame.issuer),
-                subject: ValidatedName(frame.subject),
+                issuer: frame.issuer,
+                subject: frame.subject,
             },
             validity: frame.validity,
             common_names: frame.common_names,
             subject_emails: frame.subject_emails,
-            spki: SubjectKeyInfo(frame.spki),
+            spki: frame.spki,
             usage: contents.usage,
             constraints: CaConstraints {
                 status,

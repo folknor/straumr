@@ -113,7 +113,10 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
                 let config =
                     ServerConfig::builder(ServerPolicy::public().versions(&[version]), server)
                         .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-                        .client_auth(ClientAuth::new(other, true).unwrap())
+                        .client_auth(
+                            ClientAuth::new(other, straumr_tls::tls::ClientAuthMode::Required)
+                                .unwrap(),
+                        )
                         .build()
                         .unwrap();
                 // Closing the socket at once could discard the alert.

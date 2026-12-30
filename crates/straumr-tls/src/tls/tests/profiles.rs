@@ -512,7 +512,8 @@ fn server(policy: ServerPolicy, identity: Identity) -> ServerConfigBuilder {
 }
 
 fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
-    let server = server.client_auth(ClientAuth::new(roots.clone(), true).unwrap());
+    let server = server
+        .client_auth(ClientAuth::new(roots.clone(), crate::tls::ClientAuthMode::Required).unwrap());
     server.build().unwrap()
 }
 
@@ -641,7 +642,9 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
             assert_eq!(
                 error,
                 Some(ConfigError::IdentityNotPermitted {
-                    tls12: Some(crate::tls::IdentityExclusion::Chain { index }),
+                    tls12: Some(crate::tls::IdentityExclusion::Chain {
+                        index: crate::tls::IdentityIndex(index)
+                    }),
                     tls13: None
                 })
             );
@@ -788,16 +791,18 @@ fn judge_issuers(of_servers: bool) {
                 } else {
                     reason
                 };
-                Err(Fault::at(reason, at).into())
+                Err(Fault::at(reason, at.map(crate::tls::ChainIndex)).into())
             };
             match (policy, kind) {
                 (_, P384) | (Public, P256) => Ok(()),
-                (StrictIssuers, P256) => Err(Fault::at(Reason::P256Issuer, at).into()),
+                (StrictIssuers, P256) => {
+                    Err(Fault::at(Reason::P256Issuer, at.map(crate::tls::ChainIndex)).into())
+                }
                 (Public | StrictIssuers | NoAuth | NoCurve256, P521 | Rsa) => Ok(()),
                 // The anchor is not looked at before it is tried, and then the algorithm
                 // comes first. None of these profiles permits ML-DSA or private RSA.
                 (_, MlDsa(_)) | (Private, Rsa) if !intermediate => {
-                    Err(Fault::at(Reason::DisallowedAlgorithm, 0).into())
+                    Err(Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0)).into())
                 }
                 _ => refused(Reason::DisallowedKey),
             }
@@ -952,7 +957,11 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         for (who, response, expected) in cases {
             let expected = expected.map_err(|check| {
                 let refusal = OcspRefusal::Check(check);
-                stapled(Reason::OcspResponse(refusal), 0, 0)
+                stapled(
+                    Reason::OcspResponse(refusal),
+                    crate::tls::ChainIndex(0),
+                    crate::tls::OcspIndex(0),
+                )
             });
             for &(version, versions) in policy.ways() {
                 let what = format!("{policy:?} {version:?} of {versions:?}: {who}");
@@ -965,7 +974,11 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
                 assert_eq!(out.client, expected, "{what}");
                 if expected.is_ok() {
                     assert_eq!(out.server, Ok(()), "{what}");
-                    assert_eq!(client.peer_ocsp_response(0), Some(&response[..]), "{what}");
+                    assert_eq!(
+                        client.peer_ocsp_response(crate::tls::OcspIndex(0)),
+                        Some(&response[..]),
+                        "{what}"
+                    );
                 }
             }
         }

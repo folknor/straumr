@@ -203,7 +203,7 @@ mod tests {
     use super::*;
     use crate::{
         tls::{
-            CertificatePolicy, CrlStore, Error, RootCertStore, pki::test_support::validity,
+            CertificatePolicy, CrlStore, RootCertStore, pki::test_support::validity,
             refusal::expect::*,
         },
         x509::{
@@ -226,7 +226,11 @@ mod tests {
         let empty = IssuerPolicy::only_private_p256([]);
         assert_eq!(empty, IssuerPolicy::refuse_p256());
         assert!(empty.rule(None).restricts() && empty.refuses_p256_always());
-        assert!(empty.rule(Some(&crate::CertSha256([0; 32]))).restricts());
+        assert!(
+            empty
+                .rule(Some(&crate::CertSha256::of_der(&[0; 32])))
+                .restricts()
+        );
         assert_eq!(IssuerPolicy::default(), IssuerPolicy::accept_p256());
     }
 
@@ -306,13 +310,16 @@ mod tests {
             .unwrap()
     }
 
-    fn judge(policy: &CertificatePolicy, sent: &[Vec<u8>]) -> Result<(), Error> {
-        policy.verify_server_path(sent, &Time::fixture())
+    fn judge(
+        policy: &CertificatePolicy,
+        sent: &[Vec<u8>],
+    ) -> Result<(), crate::tls::CertificateError> {
+        policy.verify_server_path(sent, &Time::fixture()).map(drop)
     }
 
     /// Whether they hold with P-256 issuers, and the verdict without.
     #[track_caller]
-    fn strictly(roots: &[Vec<u8>], sent: &[Vec<u8>]) -> Result<(), Error> {
+    fn strictly(roots: &[Vec<u8>], sent: &[Vec<u8>]) -> Result<(), crate::tls::CertificateError> {
         assert_eq!(judge(&policy(IssuerPolicy::default(), roots), sent), Ok(()));
         let refused = judge(&policy(IssuerPolicy::refuse_p256(), roots), sent);
         let nobody = IssuerPolicy::only_private_p256([]);
@@ -320,7 +327,9 @@ mod tests {
         refused
     }
 
-    fn issuer(position: Option<usize>) -> Result<(), Error> {
+    fn issuer(
+        position: Option<crate::tls::ChainIndex>,
+    ) -> Result<(), crate::tls::CertificateError> {
         Err(Fault::at(Reason::P256Issuer, position).into())
     }
 
@@ -338,10 +347,10 @@ mod tests {
 
         for (root, ca, expected) in [
             (&strong, &strong_ca, Ok(())),
-            (&strong, &weak_ca, issuer(Some(1))),
+            (&strong, &weak_ca, issuer(Some(crate::tls::ChainIndex(1)))),
             (&weak, &strong_ca, issuer(None)),
             // The one nearest to the leaf.
-            (&weak, &weak_ca, issuer(Some(1))),
+            (&weak, &weak_ca, issuer(Some(crate::tls::ChainIndex(1)))),
         ] {
             let sent = [ca.leaf(&leaf), root.ca(ca)];
             assert_eq!(strictly(&[root.root()], &sent), expected);
@@ -356,7 +365,9 @@ mod tests {
         let clients = policy(IssuerPolicy::refuse_p256(), &[weak.root()]);
         let now = Time::fixture();
         assert_eq!(
-            clients.verify_client_chain(&[weak.leaf(&leaf)], &now),
+            clients
+                .verify_client_chain(&[weak.leaf(&leaf)], &now)
+                .map(drop),
             issuer(None)
         );
     }
@@ -367,9 +378,7 @@ mod tests {
     fn a_private_authority_is_exempt_only_as_the_named_anchor() {
         let leaf = party("leaf", P256);
         let below = |anchor: &[u8], roots: &[Vec<u8>], sent: &[Vec<u8>]| {
-            let private = IssuerPolicy::only_private_p256([crate::CertSha256(
-                straumr_crypto::hash::sha256(anchor),
-            )]);
+            let private = IssuerPolicy::only_private_p256([crate::CertSha256::of_der(anchor)]);
             judge(&policy(private, roots), sent)
         };
         let (weak, strong) = (party("weak root", P256), party("strong root", P384));
@@ -396,11 +405,17 @@ mod tests {
         // Named, and an intermediate of somebody else here.
         let cross = strong.ca(&weak);
         let sent = [weak.leaf(&leaf), cross.clone()];
-        assert_eq!(below(&cross, &[strong.root()], &sent), issuer(Some(1)));
+        assert_eq!(
+            below(&cross, &[strong.root()], &sent),
+            issuer(Some(crate::tls::ChainIndex(1)))
+        );
         assert_eq!(below(&cross, core::slice::from_ref(&cross), &sent), Ok(()));
         // It grants no trust.
         let unknown = below(&weak.root(), &[strong.root()], &[weak.leaf(&leaf)]);
-        assert_eq!(why(unknown), Fault::at(Reason::UnknownIssuer, 0));
+        assert_eq!(
+            why(unknown),
+            Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+        );
     }
 
     /// A certificate trusted as itself has no issuer, whoever signed it.
@@ -474,9 +489,8 @@ mod tests {
                 )
             })
             .collect();
-        let private = IssuerPolicy::only_private_p256([crate::CertSha256(
-            straumr_crypto::hash::sha256(again.last().unwrap()),
-        )]);
+        let private =
+            IssuerPolicy::only_private_p256([crate::CertSha256::of_der(again.last().unwrap())]);
         assert_eq!(judge(&policy(private, &again), &[weak.leaf(&leaf)]), Ok(()));
     }
 
@@ -516,9 +530,7 @@ mod tests {
             IssuerPolicy::refuse_p256(),
             // Nor if the good one is exempt: the refused certificate leads there
             // only below the other, which is not.
-            IssuerPolicy::only_private_p256([crate::CertSha256(straumr_crypto::hash::sha256(
-                &roots[1],
-            ))]),
+            IssuerPolicy::only_private_p256([crate::CertSha256::of_der(&roots[1])]),
         ] {
             assert_eq!(judge(&policy(issuers, &roots), &sent), Ok(()));
         }
@@ -561,13 +573,18 @@ mod tests {
                 ChainPurpose::Server,
                 super::super::Judgement::begin(),
             )
-            .presented(&crate::tls::pki::Presentation::new(&sent, responses).unwrap())
+            .presented(&crate::tls::pki::Presentation::fixture(&sent, responses).unwrap())
             .map(|_| ())
+            .map_err(crate::tls::Error::from)
         };
         for issuers in [IssuerPolicy::accept_p256(), IssuerPolicy::refuse_p256()] {
             assert_eq!(
                 judge_staples(issuers, &staples),
-                Err(stapled(Reason::Revoked, 0, 0))
+                Err(stapled(
+                    Reason::Revoked,
+                    crate::tls::ChainIndex(0),
+                    crate::tls::OcspIndex(0)
+                ))
             );
         }
         let good = OcspResponseBuilder::good(&of(&sent[0]), &of(&weak.root()), now, None)
@@ -590,13 +607,13 @@ mod tests {
             let trust = rules.trust();
             let anchor = trust
                 .roots
-                .anchors_with_subject(&weak.name.to_der())
+                .anchors_with_subject(crate::x509::NameRef::from_der(&weak.name.to_der()).unwrap())
                 .next()
                 .unwrap();
             let chain = vec![sent[0].clone(); 64];
             let mut responses = vec![control[0].clone(); 64];
             responses[62] = staples[0].clone();
-            let shown = Presentation::new(&chain, &responses).unwrap();
+            let shown = Presentation::fixture(&chain, &responses).unwrap();
             let chosen = shown.supplied(&path, anchor).unwrap().unwrap();
             let verifier = Verifier::of(&trust, &now, ChainPurpose::Server, Judgement::begin());
             assert_eq!(
@@ -606,12 +623,16 @@ mod tests {
                         &chain[0],
                         &crate::tls::ReferenceName::parse("leaf.example").unwrap(),
                         crate::tls::config::NameCheck::Exempt,
-                        false,
+                        crate::tls::pki::LeafSource::Peer,
                         &SignaturePolicy::modern()
                     )
                     .unwrap()
                 ),
-                Err(Fault::stapled(Reason::Revoked, 0, 62))
+                Err(Fault::stapled(
+                    Reason::Revoked,
+                    crate::tls::ChainIndex(0),
+                    crate::tls::OcspIndex(62)
+                ))
             );
         }
     }
@@ -644,9 +665,7 @@ mod tests {
         }));
         assert_eq!(strictly(&roots, &sent), Ok(()));
         for root in &roots {
-            let private = IssuerPolicy::only_private_p256([crate::CertSha256(
-                straumr_crypto::hash::sha256(root),
-            )]);
+            let private = IssuerPolicy::only_private_p256([crate::CertSha256::of_der(root)]);
             assert_eq!(judge(&policy(private, &roots), &sent), Ok(()));
         }
     }
@@ -670,7 +689,10 @@ mod tests {
             .collect();
         roots.push(strong.root());
         let sent = [ca.leaf(&leaf), strong.ca(&ca)];
-        assert_eq!(strictly(&roots, &sent), issuer(Some(1)));
+        assert_eq!(
+            strictly(&roots, &sent),
+            issuer(Some(crate::tls::ChainIndex(1)))
+        );
     }
 
     /// The refusal over an issuer is for a path that has nothing else wrong with it.
@@ -688,7 +710,7 @@ mod tests {
                 Reason::InvalidSignature(Some(crate::x509::Error::Ec(
                     straumr_crypto::ec::VerificationFailed
                 ))),
-                0
+                crate::tls::ChainIndex(0)
             )
         );
         // Revoked as well.
@@ -697,7 +719,7 @@ mod tests {
         let revoking = strict(&[weak.root()]).with_crls(crls);
         assert_eq!(
             why(judge(&revoking, &[weak.leaf(&leaf)])),
-            Fault::at(Reason::Revoked, 0)
+            Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
         );
         // One of two ways below the same root is revoked, the leaf below any of
         // more than can be tried.
@@ -714,22 +736,34 @@ mod tests {
         crls.add_der(weak.crl(Some(10))).unwrap();
         let sent = [ca.leaf(&leaf), again(10), again(11)];
         let revoking = strict(&[weak.root()]).with_crls(crls);
-        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 1));
+        assert_eq!(
+            why(judge(&revoking, &sent)),
+            Fault::at(Reason::Revoked, crate::tls::ChainIndex(1))
+        );
         let sent = [ca.leaf(&leaf), again(11), again(10)];
-        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 2));
+        assert_eq!(
+            why(judge(&revoking, &sent)),
+            Fault::at(Reason::Revoked, crate::tls::ChainIndex(2))
+        );
         let mut crls = CrlStore::new();
         crls.add_der(ca.crl(Some(7))).unwrap();
         let mut sent = vec![ca.leaf(&leaf)];
         sent.extend((10..73).map(again));
         let revoking = strict(&[weak.root()]).with_crls(crls);
-        assert_eq!(why(judge(&revoking, &sent)), Fault::at(Reason::Revoked, 0));
+        assert_eq!(
+            why(judge(&revoking, &sent)),
+            Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
+        );
 
         // Revoked on the path that is permitted, and fine on the other.
         let mut crls = CrlStore::new();
         crls.add_der(strong.crl(Some(2))).unwrap();
         let sent = [ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
         let both = strict(&[weak.root(), strong.root()]).with_crls(crls);
-        assert_eq!(why(judge(&both, &sent)), Fault::at(Reason::Revoked, 2));
+        assert_eq!(
+            why(judge(&both, &sent)),
+            Fault::at(Reason::Revoked, crate::tls::ChainIndex(2))
+        );
 
         // Paths that were tried are not tried again. The issuer is found if there
         // is work left to look for it, and otherwise what was found stays.
@@ -748,7 +782,10 @@ mod tests {
             (31, Fault::at(Reason::P256Issuer, None)),
             (
                 32,
-                Fault::at(Reason::NameConstraint(crate::tls::pki::NameForm::Dns), 0),
+                Fault::at(
+                    Reason::NameConstraint(crate::tls::pki::NameForm::Dns),
+                    crate::tls::ChainIndex(0),
+                ),
             ),
         ] {
             let mut sent = vec![ca.leaf(&leaf)];

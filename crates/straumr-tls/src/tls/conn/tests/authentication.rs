@@ -74,7 +74,7 @@ fn rejects_wrong_hostname() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::BadCertificate)
         ),
-        Fault::at(Reason::NameMismatch, 0)
+        Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
     );
 }
 
@@ -99,7 +99,7 @@ fn rejects_not_yet_valid_certificate() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateExpired)
         ),
-        Fault::at(Reason::NotYetValid, 0)
+        Fault::at(Reason::NotYetValid, crate::tls::ChainIndex(0))
     );
 }
 
@@ -181,7 +181,7 @@ fn stapled_crl_revokes_leaf() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateRevoked)
         ),
-        Fault::at(Reason::Revoked, 0)
+        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 }
 
@@ -280,7 +280,7 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
 
 /// Server staples a `good` OCSP response for the leaf's serial → handshake
 /// completes and the client surfaces the response via
-/// [`ClientConnection::peer_ocsp_responses`].
+/// [`CertChain::ocsp_response`].
 #[test]
 fn stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
@@ -317,7 +317,13 @@ fn stapled_ocsp_good() {
 
     drive_pair(&mut client, &mut server);
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-    assert_eq!(client.peer_ocsp_responses()[0], Some(der));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .unwrap()
+            .ocsp_response(crate::tls::OcspIndex(0)),
+        Some(der.as_slice())
+    );
 }
 
 /// Server staples a `revoked` OCSP response → client rejects with
@@ -358,7 +364,11 @@ fn stapled_ocsp_revoked() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateRevoked)
         ),
-        why_err(stapled(Reason::Revoked, 0, 0))
+        why_err(stapled(
+            Reason::Revoked,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
+        ))
     );
 }
 
@@ -402,8 +412,8 @@ fn stapled_ocsp_expired_rejected() {
         ),
         why_err(stapled(
             Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::Stale)),
-            0,
-            0
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
         ))
     );
 }
@@ -440,7 +450,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
 }
 
 /// TLS 1.2: server staples a `good` OCSP response - handshake completes
-/// and the client surfaces the response via `peer_ocsp_responses`.
+/// and the client surfaces the response via `ocsp_response`.
 #[test]
 fn tls12_stapled_ocsp_good() {
     use crate::x509::OcspResponseBuilder;
@@ -477,7 +487,13 @@ fn tls12_stapled_ocsp_good() {
     drive_pair(&mut client, &mut server);
     // The verifier ran after CertificateStatus, so it saw the staple.
     assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-    assert_eq!(client.peer_ocsp_responses()[0], Some(der));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .unwrap()
+            .ocsp_response(crate::tls::OcspIndex(0)),
+        Some(der.as_slice())
+    );
 }
 
 /// TLS 1.2: server staples a `revoked` OCSP response → client rejects
@@ -518,7 +534,11 @@ fn tls12_stapled_ocsp_revoked() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateRevoked)
         ),
-        why_err(stapled(Reason::Revoked, 0, 0))
+        why_err(stapled(
+            Reason::Revoked,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0)
+        ))
     );
 }
 
@@ -669,7 +689,7 @@ fn tls12_chain_that_expires_before_the_judgement_is_refused() {
         client.read_tls(&records[2..].concat());
         assert_eq!(
             why(client.process_new_packets()),
-            Fault::at(Reason::Expired, 0),
+            Fault::at(Reason::Expired, crate::tls::ChainIndex(0)),
             "{staple:?}"
         );
         assert!(verifier.0.lock().unwrap().is_empty(), "{staple:?}");
@@ -859,12 +879,15 @@ fn ed25519_is_refused_from_either_role() {
     let mut roots = RootCertStore::new();
     roots.add_der(root).unwrap();
     for (chain, expected) in [
-        (alloc::vec![leaf], Fault::at(Reason::DisallowedKey, 0)),
+        (
+            alloc::vec![leaf],
+            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
+        ),
         (
             alloc::vec![issued, intermediate],
             Fault::at(
                 Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
-                1,
+                crate::tls::ChainIndex(1),
             ),
         ),
     ] {

@@ -424,7 +424,11 @@ fn tls12_no_flight_follows_an_early_close_notify() {
         let (config, der) = rsa_server12();
         let config = config.configure(|opts| {
             opts.client_auth = Some(
-                crate::tls::ClientAuth::new(crate::tls::trust::a_strangers_root(), false).unwrap(),
+                crate::tls::ClientAuth::new(
+                    crate::tls::trust::a_strangers_root(),
+                    crate::tls::ClientAuthMode::Optional,
+                )
+                .unwrap(),
             );
         });
         let mut roots = RootCertStore::new();

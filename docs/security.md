@@ -38,7 +38,7 @@ drivers.
   performs a full handshake. Clients verify the server certificate afresh
   unless configured with a [verification opt-out](tls-trust.md). Servers
   do not request a client certificate by default, even with `ServerPolicy::private()`.
-  Use `ServerConfigBuilder::client_auth` with `ClientAuth::new(roots, true)?`
+  Use `ServerConfigBuilder::client_auth` with `ClientAuth::new(roots, ClientAuthMode::Required)?`
   to require one. With `false`, the server verifies a certificate if supplied
   and accepts clients that send none.
 

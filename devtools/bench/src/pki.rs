@@ -41,8 +41,8 @@ use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
 use straumr_crypto::mldsa::ParameterSet;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::tls::{
-    CertificatePolicy, CertificateReason, ClientPolicy, CrlStore, Error, IssuerPolicy,
-    ReferenceName, RootCertStore,
+    CertificateError, CertificatePolicy, CertificateReason, ClientPolicy, CrlStore, IssuerPolicy,
+    ReferenceName, RootCertStore, VerifiedPath,
 };
 use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
 
@@ -157,13 +157,12 @@ impl Case {
     }
 
     /// Whether `result` is this case's one accepted outcome.
-    fn accepts(self, result: &Result<(), Error>) -> bool {
+    fn accepts(self, result: &Result<VerifiedPath, CertificateError>) -> bool {
         match self {
             Self::Absent => result.is_ok(),
             Self::Revoked => result
                 .as_ref()
                 .err()
-                .and_then(Error::certificate)
                 .is_some_and(|refusal| *refusal.reason() == CertificateReason::Revoked),
         }
     }
@@ -386,7 +385,7 @@ fn check_once(
     chain: &[Vec<u8>],
     name: &ReferenceName,
     time: &Time,
-    accepts: impl Fn(&Result<(), Error>) -> bool,
+    accepts: impl Fn(&Result<VerifiedPath, CertificateError>) -> bool,
     expected: &str,
 ) -> Outcome {
     let result = policy.verify_server_chain(chain, name, time);

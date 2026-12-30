@@ -64,11 +64,18 @@ Call `relative_to(base)` with an absolute directory to pin relative locations.
 Each `plan.load(&mut store)` reads the files again and adds to the store.
 For a replacement, load a fresh store and check the report before switching.
 
-Check `report.outcome()` even when `report.loaded` is zero. A duplicate-only
-load succeeds. `accepted` includes duplicates, and `rolled_back` counts
+Check `report.outcome()` even when `report.loaded()` is zero. A duplicate-only
+load succeeds. `accepted()` includes duplicates, and `rolled_back()` counts
 usable occurrences discarded after a source failed. `RootsError::report()`
-provides the failed load's details when available. Treat paths in the report
-as private.
+provides the failed load's details when available. `stopped()` identifies the
+cause of a rollback. `summary()` counts all failures and `skipped()` samples
+the first 64. Treat paths in `sources()` and `skipped()` as private.
+
+`RootCertStore::native`, `add_native_roots` and `SystemTrust::new` return
+`RootsError` on failure. With `SystemTrust::with_extra_roots`, match
+`SystemTrustError::Roots` for an installed source failure and
+`SystemTrustError::Extra` for a rejected input. The latter identifies the
+zero-based position in the original input, including duplicates.
 
 Duplicates across sources are added once. Unparseable or unsupported entries
 (such as OpenSSL `TRUSTED CERTIFICATE` blocks) are skipped and listed by
@@ -190,7 +197,7 @@ are enforced, on every platform (see
   Use `SpkiSha256` for a key and `CertSha256` for a certificate. Both parse
   64 hexadecimal digits and display lowercase hex.
 - **Mutual TLS on `straumr-server`:** with the `tls` feature, pass a
-  `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, required)?` to
+  `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, ClientAuthMode::Required)?` to
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
   certificates from `request.info().tls` or `Context::tls()`. Without a certificate in
   `roots` it is `ConfigError::NoTrust`, also where clients may stay anonymous.
@@ -494,10 +501,34 @@ revoked the certificate. Keep exact pins in a
 store of pins hits the same issue if built-in verification is turned off,
 because an unchecked client always requests OCSP.
 
+### Checking a certificate chain offline
+
+`CertificatePolicy::verify_server_chain` checks the requested host as well as
+the path. `verify_server_path` alone cannot authenticate a host.
+`verify_client_chain` checks the client purpose and leaves authorization to
+the application. All three return `Result<VerifiedPath, CertificateError>`.
+On success, `anchor` is the certificate fingerprint of the selected root or
+exact pin. `crl_checked` counts certificates whose status a current CRL
+established on that path. Attempts on discarded paths contribute nothing.
+
+Use `cert.fingerprint()` for a `CertSha256` and
+`cert.spki_der()?.fingerprint()` for a `SpkiSha256` over the original
+SubjectPublicKeyInfo. Both types parse 64 hexadecimal digits for configured
+pins. A key identifier in an SKI or AKI extension has its own type,
+`KeyIdentifier`.
+
+On refusal, `position()` identifies the first occurrence of a certificate
+in the peer chain. Pass `ocsp_position()`'s `OcspIndex` to
+`PeerCertificates::ocsp_response` or `Connection::peer_ocsp_response` to
+retrieve the response. A repeated certificate can carry a response at a
+different position. `platform_code()` retains the Windows or macOS code
+even when the verifier can give a more precise certificate reason.
+
 ### CRLs and private CRL stapling
 
 CRLs are opt-in per issuer via `CrlStore`. Use `add_der` or `add_pem` for one
-list, or `add` for one that you have read. For a bundle, `add_all_pem` reports admitted lists, new
+list, or `add` for one that you have read. Each returns `CrlError` on failure.
+For a bundle, `add_all_pem` reports admitted lists, new
 lists and the zero-based block index and cause of every refusal. Check the skipped blocks
 even on success. If no list was admitted, it returns `PemCrlsError` and
 leaves the store unchanged.
@@ -578,7 +609,7 @@ checks `with_issuer_policy(...)` against `with_signature_policy(...)` in either 
   delegated OCSP responders.
 - `IssuerPolicy::refuse_p256()` allows no exceptions (and is mandatory under
   `private()` and `no_256_bit_authentication()`).
-- `IssuerPolicy::only_private_p256([CertSha256(sha256_fingerprint)])` exempts everything
+- `IssuerPolicy::only_private_p256([anchor.fingerprint()])` exempts everything
   below each named trust anchor certificate. Match is by exact certificate
   SHA-256 (not public key), grants no trust on its own, and must be updated if
   the anchor is reissued.
@@ -697,7 +728,10 @@ To add application-specific certificate checks beside built-in verification,
 implement `CertificateVerifier` and pass it to `certificate_verifier(...)`,
 calling `PeerCertificates::verify_with(&policy)`. That re-evaluates the chain and its staples at
 the handshake's verification time against your `CertificatePolicy`, and can only
-refuse a peer that passed the preceding checks. Propagate the result with `?`.
+refuse a peer that passed the preceding checks. The returned `VerifiedPath`
+counts authenticated responses in `ocsp_checked`, including separate responses
+on duplicate entries. `PeerCheckError` distinguishes a missing name or time
+from a certificate refusal. Propagate the error with `?`.
 The server check needs a name and a verification time. It respects the explicit
 hostname exemption, but disabling certificate verification alone still leaves
 this check comparing the name.

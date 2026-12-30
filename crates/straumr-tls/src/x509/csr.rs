@@ -21,7 +21,7 @@ use straumr_crypto::der::{
     Oid, PemLabel, Reader, encode_context, encode_integer, encode_oid, encode_sequence, encode_tlv,
     pem_decode, pem_encode, tag,
 };
-use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::rng::{CryptoRng, OsRng};
 
 const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
@@ -54,7 +54,7 @@ struct Frame<'a> {
     signed: Signed<'a>,
     subject: Name,
     /// The `SubjectPublicKeyInfo` element, framed as one.
-    spki: &'a [u8],
+    spki: crate::x509::SpkiRef<'a>,
     /// What is asked for in the `extensionRequest`.
     extensions: Extensions<'a>,
 }
@@ -70,7 +70,7 @@ impl<'a> Frame<'a> {
         }
         let subject = Name::decode(NameField::Subject, &mut info)?;
         let spki = info.read_element()?.encoded();
-        SubjectPublicKeyInfo::from_der(spki)?;
+        let spki = crate::x509::SpkiRef::from_der(spki)?;
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
         // when there are no attributes. Both SET levels use DER ordering.
         let attributes = info.read_tagged_set_of(tag::context::<0>())?;
@@ -389,7 +389,7 @@ impl CertificationRequest {
         Ok(Self {
             signed: KeptSignature::of(&der, signed),
             subject,
-            spki: place(&der, spki),
+            spki: place(&der, spki.as_bytes()),
             extensions: extensions.iter().map(Extension::from).collect(),
         })
     }
@@ -1262,7 +1262,7 @@ mod tests {
             7,
         )
         .unwrap();
-        assert_eq!(cert.subject_der().unwrap(), subject);
+        assert_eq!(cert.subject_der().unwrap().as_bytes(), subject);
         // Whoever authorizes the request sees all three.
         let requested = request.subject();
         let listed: Vec<_> = requested.attributes().map(|a| a.value()).collect();

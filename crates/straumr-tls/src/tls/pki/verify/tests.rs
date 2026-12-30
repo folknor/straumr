@@ -64,7 +64,7 @@ fn a_serial_of_zero_is_for_anchors_only() {
     for (serial, own, small_key) in [
         (
             0u64,
-            Some(Fault::at(Reason::InvalidSerial, 0)),
+            Some(Fault::at(Reason::InvalidSerial, crate::tls::ChainIndex(0))),
             Reason::InvalidSerial,
         ),
         (1, None, Reason::DisallowedKey),
@@ -92,13 +92,22 @@ fn a_serial_of_zero_is_for_anchors_only() {
             Verifier::new(&store, &crls, time, policy, ChainPurpose::Server)
                 .verify(&[der.to_vec()])
                 .err()
-                .map(why_err)
         };
         assert_eq!(verify(&policy(), leaf.to_der()), None);
         assert_eq!(verify(&policy(), &root), own);
         let reference = ReferenceName::parse("leaf.example").unwrap();
         for supplied in [false, true] {
-            let result = platform_leaf(&root, &reference, NameCheck::Exempt, supplied, &policy());
+            let result = platform_leaf(
+                &root,
+                &reference,
+                NameCheck::Exempt,
+                if supplied {
+                    crate::tls::pki::LeafSource::Extra
+                } else {
+                    crate::tls::pki::LeafSource::Peer
+                },
+                &policy(),
+            );
             if serial == 0 {
                 assert_eq!(result.unwrap_err().reason(), &Reason::InvalidSerial);
             } else {
@@ -111,7 +120,7 @@ fn a_serial_of_zero_is_for_anchors_only() {
         } else {
             unchecked.unwrap();
         }
-        let refused = Some(Fault::at(small_key, 0));
+        let refused = Some(Fault::at(small_key, crate::tls::ChainIndex(0)));
         assert_eq!(verify(&policy().with_min_rsa_bits(4096), &root), refused);
     }
 }
@@ -242,7 +251,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
                 der,
                 &ReferenceName::parse("leaf.example").unwrap(),
                 NameCheck::Required,
-                false,
+                crate::tls::pki::LeafSource::Peer,
                 &policy()
             )
             .is_ok(),
@@ -250,9 +259,25 @@ fn platform_and_builtin_leaf_profiles_agree() {
         );
         // An exemption is about the name and nothing else.
         let other = ReferenceName::parse("other.example").unwrap();
-        assert!(platform_leaf(der, &other, NameCheck::Required, false, &policy()).is_err());
+        assert!(
+            platform_leaf(
+                der,
+                &other,
+                NameCheck::Required,
+                crate::tls::pki::LeafSource::Peer,
+                &policy()
+            )
+            .is_err()
+        );
         assert_eq!(
-            platform_leaf(der, &other, NameCheck::Exempt, false, &policy()).is_ok(),
+            platform_leaf(
+                der,
+                &other,
+                NameCheck::Exempt,
+                crate::tls::pki::LeafSource::Peer,
+                &policy()
+            )
+            .is_ok(),
             accepted
         );
         assert_eq!(
@@ -306,7 +331,18 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
         for supplied in [false, true] {
             let ask = |name| {
                 let name = ReferenceName::parse(name).unwrap();
-                platform_leaf(&pinned, &name, NameCheck::Required, supplied, &policy()).is_ok()
+                platform_leaf(
+                    &pinned,
+                    &name,
+                    NameCheck::Required,
+                    if supplied {
+                        crate::tls::pki::LeafSource::Extra
+                    } else {
+                        crate::tls::pki::LeafSource::Peer
+                    },
+                    &policy(),
+                )
+                .is_ok()
             };
             assert_eq!(ask("leaf.example"), !ca || supplied);
             assert!(!ask("other.example"));
@@ -423,12 +459,17 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
     let issues = signs | KeyUsageBits::KEY_CERT_SIGN;
     // Self-issued, or by the root. `alone` and `beside` are the refusals with the certificate
     // alone in the store, and with the root there too.
-    let not_itself = || Some(Fault::at(Reason::ExactAnchorRequired, 0));
-    let unknown = || Some(Fault::at(Reason::UnknownIssuer, 0));
+    let not_itself = || {
+        Some(Fault::at(
+            Reason::ExactAnchorRequired,
+            crate::tls::ChainIndex(0),
+        ))
+    };
+    let unknown = || Some(Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0)));
     let forbidden = || {
         Some(Fault::at(
             Reason::ForbiddenKeyUsage(KeyUsageBit::KeyCertSign),
-            0,
+            crate::tls::ChainIndex(0),
         ))
     };
     let by_root = Some(&root);
@@ -479,7 +520,6 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
                 Verifier::new(roots, &CrlStore::new(), &now(), &policy(), purpose)
                     .verify(&[sent.to_vec()])
                     .err()
-                    .map(why_err)
             };
             assert_eq!(ask(&roots, &der), alone, "{what}");
             assert_eq!(ask(&both, &der), beside, "{what}");
@@ -515,7 +555,7 @@ fn rejects_untrusted_and_empty() {
             ChainPurpose::Server
         )
         .verify(&[root.to_der().to_vec()])),
-        Fault::at(Reason::SelfSigned, 0)
+        Fault::at(Reason::SelfSigned, crate::tls::ChainIndex(0))
     );
 
     // Empty chain.
@@ -574,7 +614,7 @@ fn rejects_broken_signature() {
             Reason::InvalidSignature(Some(crate::x509::Error::Rsa(
                 straumr_crypto::rsa::VerifyError::Verification
             ))),
-            0
+            crate::tls::ChainIndex(0)
         )
     );
 }
@@ -631,7 +671,10 @@ fn rejects_non_ca_as_intermediate() {
             ChainPurpose::Server
         )
         .verify(&chain)),
-        Fault::at(Reason::RejectedIssuerCandidate(Reason::NotCa.into()), 1)
+        Fault::at(
+            Reason::RejectedIssuerCandidate(Reason::NotCa.into()),
+            crate::tls::ChainIndex(1)
+        )
     );
 }
 
@@ -667,7 +710,7 @@ fn rejects_expired_certificate() {
             ChainPurpose::Server
         )
         .verify(&[cert.to_der().to_vec()])),
-        Fault::at(Reason::Expired, 0)
+        Fault::at(Reason::Expired, crate::tls::ChainIndex(0))
     );
     // Nothing but the time was wrong with it.
     let then = Time::utc(2020, 6, 1, 0, 0, 0);
@@ -770,6 +813,7 @@ fn verify_chain_now(store: &RootCertStore, chain: &[alloc::vec::Vec<u8>]) -> Res
     )
     .verify(chain)
     .map(|_| ())
+    .map_err(Into::into)
 }
 
 #[test]
@@ -786,7 +830,6 @@ fn intermediate_with_no_eku_is_unconstrained() {
 /// in the path leave verification untouched.
 #[test]
 fn distrust_list_refuses_listed_keys_and_certificates() {
-    use straumr_crypto::hash::sha256;
     let (store, chain) = build_chain_with_int_eku(&[]);
     verify_chain_now(&store, &chain).unwrap();
     let leaf = Certificate::from_der(chain[0].clone()).unwrap();
@@ -795,7 +838,7 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
         .anchors_with_subject(int.issuer_der().unwrap())
         .next()
         .unwrap();
-    let root_spki_hash = sha256(&root.spki_der);
+    let root_spki_hash = root.spki_der.borrow().fingerprint();
 
     let with = |f: &dyn Fn(&mut RootCertStore)| {
         let mut s = store.clone();
@@ -807,25 +850,25 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
         (
             "intermediate key",
             with(&|s| {
-                s.distrust_spki_sha256(crate::SpkiSha256(sha256(int.spki_der().unwrap())));
+                s.distrust_spki_sha256(int.spki_der().unwrap().fingerprint());
             }),
-            Fault::at(candidate.clone(), 1),
+            Fault::at(candidate.clone(), crate::tls::ChainIndex(1)),
         ),
         (
             "intermediate cert",
-            with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1])))),
-            Fault::at(candidate, 1),
+            with(&|s| s.distrust_cert_sha256(crate::CertSha256::of_der(&chain[1]))),
+            Fault::at(candidate, crate::tls::ChainIndex(1)),
         ),
         (
             "leaf key",
             with(&|s| {
-                s.distrust_spki_sha256(crate::SpkiSha256(sha256(leaf.spki_der().unwrap())));
+                s.distrust_spki_sha256(leaf.spki_der().unwrap().fingerprint());
             }),
-            Fault::at(Reason::Distrusted, 0),
+            Fault::at(Reason::Distrusted, crate::tls::ChainIndex(0)),
         ),
         (
             "root key",
-            with(&|s| s.distrust_spki_sha256(crate::SpkiSha256(root_spki_hash))),
+            with(&|s| s.distrust_spki_sha256(root_spki_hash)),
             Fault::from(Reason::Distrusted),
         ),
     ] {
@@ -839,14 +882,14 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
     // Unrelated entries change nothing; the original store is untouched
     // by the clones above (copy-on-write).
     let s = with(&|s| {
-        s.distrust_spki_sha256(crate::SpkiSha256([0x11; 32]));
-        s.distrust_cert_sha256(crate::CertSha256([0x22; 32]));
+        s.distrust_spki_sha256("11".repeat(32).parse().unwrap());
+        s.distrust_cert_sha256(crate::CertSha256::of_der(&[0x22; 32]));
     });
     verify_chain_now(&s, &chain).unwrap();
     verify_chain_now(&store, &chain).unwrap();
 
     // `is_distrusted` reports the same thing for a single certificate.
-    let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256(sha256(&chain[1]))));
+    let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256::of_der(&chain[1])));
     assert!(s.is_distrusted(&chain[1]).unwrap());
     assert!(!s.is_distrusted(&chain[0]).unwrap());
     assert!(!store.is_distrusted(&chain[1]).unwrap());
@@ -855,7 +898,6 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
 #[test]
 fn distrust_ec_key_in_either_point_encoding() {
     use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
-    use straumr_crypto::hash::sha256;
     let (store, chain) = build_chain_with_int_eku(&[]);
     let leaf = Certificate::parse_der(&chain[0]).unwrap();
     let int = Certificate::parse_der(&chain[1]).unwrap();
@@ -873,20 +915,27 @@ fn distrust_ec_key_in_either_point_encoding() {
         encode_sequence(&[alg, &encode_bit_string(&short)].concat())
     };
     for (spki, fault) in [
-        (leaf.spki_der().unwrap(), Fault::at(Reason::Distrusted, 0)),
+        (
+            leaf.spki_der().unwrap(),
+            Fault::at(Reason::Distrusted, crate::tls::ChainIndex(0)),
+        ),
         (
             int.spki_der().unwrap(),
             Fault::at(
                 Reason::RejectedIssuerCandidate(Reason::Distrusted.into()),
-                1,
+                crate::tls::ChainIndex(1),
             ),
         ),
-        (root.spki_der.as_slice(), Fault::from(Reason::Distrusted)),
+        (root.spki_der.borrow(), Fault::from(Reason::Distrusted)),
     ] {
         let mut listed = store.clone();
-        listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&compressed(spki))));
+        listed.distrust_spki_sha256(
+            crate::x509::SpkiRef::from_der(&compressed(spki.as_bytes()))
+                .unwrap()
+                .fingerprint(),
+        );
         assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
-        assert_eq!(listed.has_issuer(), spki != root.spki_der);
+        assert_eq!(listed.has_issuer(), spki != root.spki_der.borrow());
         assert_eq!(
             listed.is_distrusted(&chain[0]).unwrap(),
             spki == leaf.spki_der().unwrap()
@@ -937,11 +986,11 @@ fn distrust_ec_key_in_either_point_encoding() {
         Fault::from(Reason::ExactAnchorRequired)
     );
 
-    listed.distrust_spki_sha256(crate::SpkiSha256(sha256(&spki)));
+    listed.distrust_spki_sha256(crate::x509::SpkiRef::from_der(&spki).unwrap().fingerprint());
     assert!(listed.is_distrusted(&chain[0]).unwrap());
     assert_eq!(
         why(verify_chain_now(&listed, &chain)),
-        Fault::at(Reason::Distrusted, 0)
+        Fault::at(Reason::Distrusted, crate::tls::ChainIndex(0))
     );
 }
 
@@ -956,7 +1005,6 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
         extension::{basic_constraints, key_usage},
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    use straumr_crypto::hash::sha256;
 
     let mut rng = crate::test_util::drbg(b"distrust-root", b"n");
     let root_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -1021,7 +1069,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
 
     // Distrusted after it was added.
     let mut s = store.clone();
-    s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+    s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
     assert!(s.is_distrusted(&root_der).unwrap());
     assert_eq!(
         why(verify_chain_now(&s, &chain)),
@@ -1038,7 +1086,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
 
     // Distrusted before it was added: the order does not matter.
     let mut s = RootCertStore::new();
-    s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+    s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
     s.add_der(root_der.clone()).unwrap();
     assert_eq!(
         why(verify_chain_now(&s, &chain)),
@@ -1050,7 +1098,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     // the chain, whichever of the two was added first.
     for first_is_distrusted in [true, false] {
         let mut s = RootCertStore::new();
-        s.distrust_cert_sha256(crate::CertSha256(sha256(&root_der)));
+        s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
         if first_is_distrusted {
             s.add_der(root_der.clone()).unwrap();
             s.add_der(reissued_root_der.clone()).unwrap();
@@ -1087,6 +1135,6 @@ fn intermediate_eku_without_serverauth_is_rejected() {
     let (store, chain) = build_chain_with_int_eku(&[oid::ID_KP_CLIENT_AUTH]);
     assert_eq!(
         why(verify_chain_now(&store, &chain)),
-        Fault::at(Reason::Purpose, 1)
+        Fault::at(Reason::Purpose, crate::tls::ChainIndex(1))
     );
 }

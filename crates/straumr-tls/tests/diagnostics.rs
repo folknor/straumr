@@ -216,7 +216,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
     let (count, told) = observed(|| {
         let mut roots = straumr_tls::tls::RootCertStore::new();
         let report = roots.add_native_roots_from(Some(&bundle), Some(&[]));
-        report.skipped.len()
+        report.skipped().len()
     });
     assert_eq!(count, 2);
     assert_eq!(
@@ -251,7 +251,7 @@ fn installed_roots_report_duplicates_and_rollback() {
     );
     std::fs::write(&bundle, &pem).unwrap();
     let duplicate = store.add_native_roots_from(Some(&bundle), Some(&[]));
-    assert_eq!((duplicate.accepted, duplicate.outcome().unwrap()), (1, 0));
+    assert_eq!((duplicate.accepted(), duplicate.outcome().unwrap()), (1, 0));
     std::fs::write(
         &bundle,
         format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
@@ -260,8 +260,8 @@ fn installed_roots_report_duplicates_and_rollback() {
     let mixed = store.add_native_roots_from(Some(&bundle), Some(&[]));
     assert_eq!(
         (
-            mixed.accepted,
-            mixed.skipped.len(),
+            mixed.accepted(),
+            mixed.skipped().len(),
             mixed.outcome().unwrap()
         ),
         (1, 1, 0)
@@ -270,7 +270,7 @@ fn installed_roots_report_duplicates_and_rollback() {
         store.add_native_roots_from(Some(&bundle), Some(&[scratch.path().join("missing")]));
     assert!(failed.outcome().is_err());
     assert_eq!(
-        (failed.loaded, failed.accepted, failed.rolled_back),
+        (failed.loaded(), failed.accepted(), failed.rolled_back()),
         (0, 0, 1)
     );
 }

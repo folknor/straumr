@@ -40,7 +40,7 @@ fn critical_extension_is_local_to_the_refusal() {
         refusal.reason.diagnostic(),
         CertificateRejection::UnsupportedCritical
     );
-    assert_eq!(refusal.position, Some(0));
+    assert_eq!(refusal.position, Some(crate::tls::ChainIndex(0)));
 }
 
 #[test]
@@ -68,7 +68,10 @@ fn verified_hostname_uses_the_selected_leaf() {
         .unwrap();
     assert_eq!(
         path.verify_hostname(&crate::tls::ReferenceName::parse("ignored.example").unwrap()),
-        Err(Fault::at(CertificateReason::NameMismatch, 0).into())
+        Err(Fault::at(
+            CertificateReason::NameMismatch,
+            crate::tls::ChainIndex(0)
+        ))
     );
 }
 
@@ -99,7 +102,10 @@ fn spent_signature_budget_preserves_unknown_issuer() {
     work.signatures.budget.0 = 0;
     assert_eq!(
         verifier.search_anchors(&[leaf], &[], kind, &mut work),
-        Err(Fault::at(CertificateReason::UnknownIssuer, 0))
+        Err(Fault::at(
+            CertificateReason::UnknownIssuer,
+            crate::tls::ChainIndex(0)
+        ))
     );
 }
 
@@ -115,7 +121,7 @@ fn signature_cache_preserves_refusal_and_budget() {
     .unwrap();
     let key = IssuerKey::new(
         SignaturePolicy::modern()
-            .key_from_spki(Use::Chain, cert.spki_der().unwrap())
+            .key_from_spki(Use::Chain, cert.spki_der().unwrap().as_bytes())
             .unwrap(),
     );
     let roots = RootCertStore::new();
@@ -174,7 +180,7 @@ fn untrusted_self_signature_cannot_override_anchor_distrust() {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(ca.to_der()).unwrap();
-    roots.distrust_cert_sha256(crate::CertSha256(ca.sha256_thumbprint()));
+    roots.distrust_cert_sha256(ca.fingerprint());
     let crls = CrlStore::new();
     let policy = SignaturePolicy::modern();
     let now = now();
@@ -186,7 +192,7 @@ fn untrusted_self_signature_cannot_override_anchor_distrust() {
         refusal.reason.diagnostic(),
         CertificateRejection::Distrusted
     );
-    assert_eq!(verifier.verify(&chain).unwrap_err(), refusal.into());
+    assert_eq!(verifier.verify(&chain).unwrap_err(), refusal);
 }
 
 /// A CA of these tests, or a leaf that signs nothing.
@@ -260,10 +266,13 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     // Where the peer did send a certificate of that name it can be that one,
     // or the leaf again, if it is only a namesake.
     let unknown = |sent: &[&Party]| fault(&[], &none, &modern, sent);
-    assert_eq!(unknown(&[&leaf]), Fault::at(Reason::UnknownIssuer, 0));
+    assert_eq!(
+        unknown(&[&leaf]),
+        Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+    );
     assert_eq!(
         unknown(&[&leaf, &root]),
-        Fault::at(Reason::UnknownIssuer, 0)
+        Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
     );
     assert_eq!(unknown(&[&leaf, &middle]), Reason::UnknownIssuer.into());
     let namesake = Party::new("middle", P384, Some(&root), true, None);
@@ -284,14 +293,14 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     let sha384 = SignaturePolicy::empty().permit(Id::EcdsaP384Sha384);
     assert_eq!(
         fault(&[&root], &none, &sha384, &[&strong]),
-        Fault::at(Reason::DisallowedAlgorithm, 0)
+        Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0))
     );
     let below = Party::new("below", P384, Some(&middle), false, None);
     assert_eq!(
         fault(&[&root], &none, &strict, &[&below, &middle]),
         Fault::at(
             Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
-            1
+            crate::tls::ChainIndex(1)
         )
     );
 
@@ -299,7 +308,7 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     let ca = Party::new("ca", P256, Some(&middle), true, None);
     assert_eq!(
         fault(&[&root], &none, &modern, &[&ca, &middle]),
-        Fault::at(Reason::ExactAnchorRequired, 0)
+        Fault::at(Reason::ExactAnchorRequired, crate::tls::ChainIndex(0))
     );
 
     // An issuer that may not sign the CRL that names it: an anchor, and a
@@ -327,7 +336,10 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
         }
         assert_eq!(
             fault(&[anchor], &crls, &modern, &sent),
-            Fault::at(Reason::MissingKeyUsage(KeyUsageBit::CrlSign), position)
+            Fault::at(
+                Reason::MissingKeyUsage(KeyUsageBit::CrlSign),
+                position.map(crate::tls::ChainIndex)
+            )
         );
     }
 }
@@ -345,8 +357,17 @@ fn signature_budget_stays_exhausted() {
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 #[test]
 fn platform_positions_do_not_identify_peer_entries() {
-    assert_ne!(CandidateId::Platform(1), CandidateId::Presented(1));
-    assert_eq!(CandidateId::Platform(1).position(), None);
-    assert_eq!(CandidateId::Presented(1).position(), Some(1));
-    assert_eq!(CandidateId::Leaf.position(), Some(0));
+    assert_ne!(
+        CandidateId::Platform(PathHeight(1)),
+        CandidateId::Presented(crate::tls::ChainIndex(1))
+    );
+    assert_eq!(CandidateId::Platform(PathHeight(1)).position(), None);
+    assert_eq!(
+        CandidateId::Presented(straumr_diagnostics::ChainIndex(1)).position(),
+        Some(crate::tls::ChainIndex(1))
+    );
+    assert_eq!(
+        CandidateId::Leaf.position(),
+        Some(crate::tls::ChainIndex(0))
+    );
 }

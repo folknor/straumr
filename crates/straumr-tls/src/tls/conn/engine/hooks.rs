@@ -92,11 +92,6 @@ impl<S: Side> Engine<S> {
         self.established()?.peer_certificates()
     }
 
-    pub(crate) fn peer_ocsp_responses(&self) -> &[Option<Vec<u8>>] {
-        self.established()
-            .map_or(&[], Established::peer_ocsp_responses)
-    }
-
     pub(crate) fn peer_stapled_crl(&self) -> Option<&[u8]> {
         self.established()?.peer_stapled_crl()
     }

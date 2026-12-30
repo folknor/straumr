@@ -262,7 +262,11 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
-    assert!(client.peer_ocsp_response(0).is_none());
+    assert!(
+        client
+            .peer_ocsp_response(crate::tls::OcspIndex(0))
+            .is_none()
+    );
     // Only the server signed.
     assert_eq!(
         client.handshake_info().unwrap().peer_signature_scheme(),

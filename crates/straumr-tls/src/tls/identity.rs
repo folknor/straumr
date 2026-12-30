@@ -91,7 +91,10 @@ impl TryFrom<AnyPrivateKey> for SigningKey {
 pub enum IdentityProblem {
     MissingChain,
     Chain(ConfigError),
-    Certificate { index: usize, cause: ConfigError },
+    Certificate {
+        index: IdentityIndex,
+        cause: ConfigError,
+    },
     LeafUsage,
     Mismatch,
 }
@@ -146,7 +149,7 @@ pub struct Identity {
 fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error> {
     use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
-    let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?)?;
+    let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?.as_bytes())?;
     let subject = spki.algorithm().oid();
     Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
 }
@@ -161,12 +164,12 @@ pub enum IdentityExclusion {
     /// A known algorithm cannot be sent in this version.
     Chain {
         /// Zero-based position, leaf first.
-        index: usize,
+        index: IdentityIndex,
     },
     /// A chain member did not supply readable eligibility evidence.
     Unreadable {
         /// Zero-based position, leaf first.
-        index: usize,
+        index: IdentityIndex,
     },
 }
 
@@ -272,7 +275,7 @@ impl Identity {
         }
         // Reject empty entries before allocating or checking issuer links.
         if let Some(index) = chain.iter().position(Vec::is_empty) {
-            return Err(unreadable(index)(
+            return Err(unreadable(IdentityIndex(index))(
                 straumr_crypto::der::Error::Truncated.into(),
             ));
         }
@@ -294,6 +297,7 @@ impl Identity {
         let mut read = read_chain(chain.as_slice());
         let shown = ShownChain::of(&read).map_err(IdentityProblem::Chain)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
+            let index = IdentityIndex(index);
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
             if let Err(error) = strict {
                 error
@@ -320,7 +324,7 @@ impl Identity {
             key: leaf, fields, ..
         } = read
             .swap_remove(0)
-            .map_err(|error| unreadable(0)(error.x509()))?;
+            .map_err(|error| unreadable(IdentityIndex(0))(error.x509()))?;
         if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
             return Err(IdentityProblem::LeafUsage);
         }
@@ -430,7 +434,7 @@ impl Identity {
 
     /// The certificate whose issuer, as the chain shows it, `policy` does not permit. Neither
     /// end can authenticate with less than it asks for.
-    pub(crate) fn forbidden_issuer(&self, policy: &SignaturePolicy) -> Option<usize> {
+    pub(crate) fn forbidden_issuer(&self, policy: &SignaturePolicy) -> Option<IdentityIndex> {
         #[cfg(test)]
         if self.insists.is_some() {
             return None;
@@ -635,6 +639,15 @@ impl ServerIdentity {
     }
 }
 
+/// Zero-based position in the configured local identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityIndex(pub usize);
+impl core::fmt::Display for IdentityIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,7 +740,7 @@ mod tests {
             assert_eq!(
                 of(chain, &right),
                 Some(ConfigError::IdentityCertificate {
-                    index,
+                    index: IdentityIndex(index),
                     cause: Certificate::from_der(vec![]).err().unwrap(),
                 })
             );
@@ -741,11 +754,17 @@ mod tests {
         );
         assert!(matches!(
             of(vec![vec![0x30, 0]], &right),
-            Some(ConfigError::IdentityCertificate { index: 0, .. })
+            Some(ConfigError::IdentityCertificate {
+                index: crate::tls::IdentityIndex(0),
+                ..
+            })
         ));
         assert!(matches!(
             of(vec![leaf, vec![0x30, 0]], &right),
-            Some(ConfigError::IdentityCertificate { index: 1, .. })
+            Some(ConfigError::IdentityCertificate {
+                index: crate::tls::IdentityIndex(1),
+                ..
+            })
         ));
     }
 
@@ -793,7 +812,7 @@ mod tests {
             assert_eq!(
                 Identity::new(chain, SigningKey::Ecdsa(key.clone())).err(),
                 Some(ConfigError::IdentityCertificate {
-                    index,
+                    index: IdentityIndex(index),
                     cause: crate::x509::Error::Malformed(Fault::SerialZero),
                 })
             );
@@ -838,7 +857,12 @@ mod tests {
             let chain = chain.iter().map(|&der| der.clone()).collect();
             Identity::new(chain, SigningKey::Ecdsa(key.clone()))
         };
-        let fault = |index, cause| Some(ConfigError::IdentityCertificate { index, cause });
+        let fault = |index, cause| {
+            Some(ConfigError::IdentityCertificate {
+                index: IdentityIndex(index),
+                cause,
+            })
+        };
         let ecdsa = algorithm_identifier(
             algorithm_oid::ECDSA_WITH_SHA384,
             straumr_crypto::der::Parameters::Absent,
@@ -855,7 +879,10 @@ mod tests {
         let later = of(&[&odd, &junk]).err();
         assert!(matches!(
             later,
-            Some(ConfigError::IdentityCertificate { index: 1, .. })
+            Some(ConfigError::IdentityCertificate {
+                index: crate::tls::IdentityIndex(1),
+                ..
+            })
         ));
 
         // The usage of an ML-DSA key counts, whatever else is wrong, if there is such a key.
@@ -895,7 +922,9 @@ mod tests {
             algorithm_oid::SHA1_WITH_RSA,
             straumr_crypto::der::Parameters::Null,
         );
-        let weak = Some(ConfigError::IdentityWeakSignature { index: 1 });
+        let weak = Some(ConfigError::IdentityWeakSignature {
+            index: crate::tls::IdentityIndex(1),
+        });
         for (extensions, expected) in [(vec![], None), (vec![unreadable(oid::EXT_KEY_USAGE)], weak)]
         {
             let sign = |tbs: &[u8]| rsa.sign_pkcs1v15::<Sha1>(tbs).unwrap();
@@ -937,7 +966,7 @@ mod tests {
     fn an_identity_can_have_a_small_key() {
         let small = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
         let small = Certificate::from_pem(small).unwrap();
-        let spki = small.spki_der().unwrap().to_vec();
+        let spki = small.spki_der().unwrap().as_bytes().to_vec();
         let small = small.to_der().to_vec();
         let device = |spki| Arc::new(Device(Some(spki)));
         Identity::with_signer(vec![small.clone()], device(spki.clone())).unwrap();

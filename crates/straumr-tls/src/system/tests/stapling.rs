@@ -16,7 +16,8 @@ fn system_staples_veto_a_revoked_path() {
     let revoked = |sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[Vec<u8>]| {
         let sent = crate::tls::CertChain::new(sent.to_vec()).unwrap();
         let policy = crate::signature_registry::SignaturePolicy::modern();
-        let peer = peer(&sent, &name, false, ocsp, Some(&now));
+        let with_status = sent.with_responses(ocsp);
+        let peer = peer(&with_status, &name, false, Some(&now));
         let server = server(&peer);
         let paths = [path.to_vec()];
         let path = super::super::path::MachinePath::new(&server, &paths).unwrap();
@@ -49,11 +50,14 @@ fn system_staples_veto_a_revoked_path() {
         der(&pki.middle),
     ];
     let sent_at = |cert: &Certificate| {
-        crate::tls::pki::Presentation::new(&shuffled, &[])
+        crate::tls::pki::Presentation::fixture(&shuffled, &[])
             .unwrap()
             .first_sent(cert.to_der())
     };
-    assert_eq!((sent_at(&pki.middle), sent_at(&pki.root)), (Some(2), None));
+    assert_eq!(
+        (sent_at(&pki.middle), sent_at(&pki.root)),
+        (Some(crate::tls::ChainIndex(2)), None)
+    );
     // Sent twice, or behind something else.
     let twice = [der(&leaf), der(&pki.middle), der(&pki.middle)];
     assert_eq!(
@@ -116,7 +120,8 @@ fn vet_under(
     let path: Vec<_> = path.iter().map(|chain| chain.to_vec()).collect();
     let now = wall();
     let ((verdict, spent), events) = observed(|| {
-        let peer = peer(&chain, &name, false, ocsp, Some(&now));
+        let with_status = chain.with_responses(ocsp);
+        let peer = peer(&with_status, &name, false, Some(&now));
         let server = server(&peer);
         let mut checks = crate::tls::pki::StapleChecks::of(
             &server.sent,
@@ -130,7 +135,7 @@ fn vet_under(
         (verdict, checks.spent())
     });
     let skipped = events.into_iter().map(|event| match event {
-        Event::TlsStapleSkipped { index, cause, .. } => (index, cause),
+        Event::TlsStapleSkipped { index, cause, .. } => (index.0, cause),
         other => panic!("{other:?}"),
     });
     (verdict, skipped.collect(), spent)
@@ -141,7 +146,7 @@ fn vet(sent: &[Vec<u8>], ocsp: &[Option<Vec<u8>>], path: &[&[Vec<u8>]]) -> Vette
     vet_under(&policy, sent, ocsp, path)
 }
 
-fn revoked_by(position: usize, entry: usize) -> Result<(), Fault> {
+fn revoked_by(position: crate::tls::ChainIndex, entry: crate::tls::OcspIndex) -> Result<(), Fault> {
     Err(Fault {
         ocsp_position: Some(entry),
         ..Fault::at(Reason::Revoked, position)
@@ -204,7 +209,11 @@ fn the_staples_of_a_path_share_one_allowance() {
     assert_eq!(ask(31, 1, &of_middle(true)), (Ok(()), vec![], 64));
     assert_eq!(
         ask(31, 1, &of_middle(false)),
-        (revoked_by(32, 32), vec![], 64)
+        (
+            revoked_by(crate::tls::ChainIndex(32), crate::tls::OcspIndex(32)),
+            vec![],
+            64
+        )
     );
     for last in [of_middle(true), of_middle(false)] {
         assert_eq!(ask(32, 0, &last), (limit(), vec![], 64));
@@ -227,7 +236,7 @@ fn the_staples_of_a_path_share_one_allowance() {
     let ocsp = vec![Some(delegated); 33];
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let said = super::judge(
-        &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
+        &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
         &PlatformPath::Machine(vec![first.to_vec(), second.to_vec()]),
         &crate::tls::pki::ChainRules::new(
             crate::signature_registry::SignaturePolicy::modern(),
@@ -274,7 +283,14 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let odd = odd_time(&pki.middle);
     let path = [leaf_der.clone(), odd, root.clone()];
     let vetted = vet(&path[..1], std::slice::from_ref(&of_leaf), &[&path]);
-    assert_eq!(vetted, (revoked_by(0, 0), vec![], 1));
+    assert_eq!(
+        vetted,
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
 
     // Its serial number is negative, which only matters to a response about itself.
     let serial = [0xa0, 3, 2, 1, 2, 2, 1];
@@ -288,7 +304,14 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let vetted = vet(&path[..2], &[None, of_middle.clone()], &[&path]);
     assert_eq!(vetted, (Ok(()), vec![(1, Cause::Certificate)], 0));
     let vetted = vet(&path[..2], &[of_leaf, of_middle], &[&path]);
-    assert_eq!(vetted, (revoked_by(0, 0), vec![], 1));
+    assert_eq!(
+        vetted,
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
 
     // An ML-DSA key may sign a response only if its certificate says so.
     let policy = crate::signature_registry::SignaturePolicy::modern().permit(AlgorithmId::MlDsa44);
@@ -327,8 +350,22 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     };
     let both = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
     let same = |cert: &Certificate| cert.to_der().to_vec();
-    assert_eq!(vet_below(both, &same), (revoked_by(0, 0), vec![], 1));
-    assert_eq!(vet_below(both, &odd_time), (revoked_by(0, 0), vec![], 1));
+    assert_eq!(
+        vet_below(both, &same),
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
+    assert_eq!(
+        vet_below(both, &odd_time),
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
     let issues = vet_below(Ku::KEY_CERT_SIGN, &same);
     assert_eq!(issues, (Ok(()), vec![(0, Cause::Signer)], 0));
     // Not to be read is not the same as absent, which would permit it.
@@ -392,7 +429,7 @@ fn a_staple_that_is_passed_over_is_told() {
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let (said, events) = observed(|| {
         super::judge(
-            &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
+            &server(&peer(&sent.with_responses(&ocsp), &name, false, Some(&now))),
             // The second time around there is nothing new to tell.
             &PlatformPath::Machine(vec![path.to_vec(), path.to_vec()]),
             &crate::tls::pki::ChainRules::new(
@@ -413,9 +450,9 @@ fn a_staple_that_is_passed_over_is_told() {
     let expected = expected.map(|(index, cause)| Event::TlsStapleSkipped {
         judgement,
         search,
-        index,
-        child_index: 0,
-        issuer: Some(0),
+        index: straumr_diagnostics::OcspIndex(index),
+        child_index: straumr_diagnostics::ChainIndex(0),
+        issuer: Some(straumr_diagnostics::IssuerOrdinal(0)),
         cause,
     });
     assert_eq!(events, expected.collect::<Vec<_>>());
@@ -424,7 +461,13 @@ fn a_staple_that_is_passed_over_is_told() {
     ocsp.push(Some(sign(current(), &pki.issuer)));
     let last = ocsp.len() - 1;
     let (verdict, skipped, _) = vet(&vec![der(&leaf); ocsp.len()], &ocsp, &[&path]);
-    assert_eq!((verdict, skipped.len()), (revoked_by(0, last), last));
+    assert_eq!(
+        (verdict, skipped.len()),
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(last)),
+            last
+        )
+    );
 }
 
 /// Nobody can tell what a malformed response says, though it is signed and says "revoked". A
@@ -474,13 +517,27 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
         let bytes = encode_context::<0>(&encode_sequence(&bytes.concat()));
         encode_sequence(&[&[0x0a, 1, 0][..], &bytes].concat())
     };
-    assert_eq!(ask(with_extensions(1)), (revoked_by(0, 0), vec![], 1));
+    assert_eq!(
+        ask(with_extensions(1)),
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
     let twice = ask(with_extensions(2));
     assert_eq!(twice, (Ok(()), vec![(0, Cause::Unreadable)], 0));
 
     let junk = vec![0x30, 0];
     let direct = revoked().embed(junk.clone()).sign(&signer).unwrap();
-    assert_eq!(ask(direct.to_der().to_vec()), (revoked_by(0, 0), vec![], 1));
+    assert_eq!(
+        ask(direct.to_der().to_vec()),
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            1
+        )
+    );
     let theirs = key();
     let delegated = revoked()
         .delegated_responder_cert(responder(&pki, &theirs, &current()))
@@ -489,6 +546,10 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
         .unwrap();
     assert_eq!(
         ask(delegated.to_der().to_vec()),
-        (revoked_by(0, 0), vec![], 2)
+        (
+            revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0)),
+            vec![],
+            2
+        )
     );
 }

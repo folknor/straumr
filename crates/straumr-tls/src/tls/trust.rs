@@ -130,9 +130,9 @@ impl PlatformVerifier {
         let name = server.name.ok_or(Error::MissingServerName)?;
         let der = peer.chain.leaf();
         let supplied = match self {
-            Self::Opaque(_) => false,
+            Self::Opaque(_) => super::pki::LeafSource::Peer,
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            Self::System(machine) => machine.is_extra_leaf(der),
+            Self::System(machine) => machine.leaf_source(der),
         };
         let leaf = super::pki::platform_leaf(der, name, server.check, supplied, rules.signatures())
             .map_err(Error::Certificate)?;
@@ -359,18 +359,25 @@ impl core::fmt::Debug for Trust {
     }
 }
 
+/// What to do if a client sends no certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuthMode {
+    Required,
+    Optional,
+}
+
 /// Client-authentication policy for a server (mTLS).
 #[derive(Clone)]
 pub struct ClientAuth {
     pub(crate) roots: RootCertStore,
-    pub(crate) required: bool,
+    mode: ClientAuthMode,
     pub(crate) certificate_message: CertificateMessageLimit,
 }
 
 impl ClientAuth {
     /// Whether a client without a certificate is refused.
     pub fn required(&self) -> bool {
-        self.required
+        self.mode == ClientAuthMode::Required
     }
 
     /// Changes the anchors while preserving the request mode and message limit.
@@ -381,14 +388,14 @@ impl ClientAuth {
 
     /// Asks clients for a certificate that leads to one of `roots`.
     ///
-    /// If `required`, a client without one is refused, with `certificate_required` in
+    /// In required mode, a client without one is refused, with `certificate_required` in
     /// TLS 1.3 and `handshake_failure` in TLS 1.2. Otherwise it is served as an anonymous one.
     /// A certificate that is shown has to be good in either case, so a store that holds none
     /// is [`ConfigError::NoTrust`] in either case.
-    pub fn new(roots: RootCertStore, required: bool) -> Result<Self, ConfigError> {
+    pub fn new(roots: RootCertStore, mode: ClientAuthMode) -> Result<Self, ConfigError> {
         Ok(Self {
             roots: anchored(roots)?,
-            required,
+            mode,
             certificate_message: CertificateMessageLimit::DEFAULT,
         })
     }
@@ -444,12 +451,23 @@ mod tests {
     #[test]
     fn a_store_without_an_anchor_is_no_trust() {
         let mut distrusting = RootCertStore::new();
-        distrusting.distrust_cert_sha256(crate::CertSha256([1; 32]));
+        distrusting.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));
         for empty in [RootCertStore::new(), distrusting] {
             let refused = Some(ConfigError::NoTrust);
             assert_eq!(Trust::roots(empty.clone()).err(), refused);
             for required in [true, false] {
-                assert_eq!(ClientAuth::new(empty.clone(), required).err(), refused);
+                assert_eq!(
+                    ClientAuth::new(
+                        empty.clone(),
+                        if required {
+                            crate::tls::ClientAuthMode::Required
+                        } else {
+                            crate::tls::ClientAuthMode::Optional
+                        }
+                    )
+                    .err(),
+                    refused
+                );
             }
         }
     }

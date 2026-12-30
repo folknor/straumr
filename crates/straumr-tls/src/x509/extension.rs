@@ -521,41 +521,46 @@ pub fn subject_alt_name(names: &[GeneralName]) -> Result<Extension, Error> {
     })
 }
 
-/// `subjectKeyIdentifier` (RFC 5280 §4.2.1.2). Non-critical.
-///
-/// The identifier of `key` is computed by method 1 of the RFC: SHA-1 over the
-/// public key bits alone, without the rest of the `SubjectPublicKeyInfo`.
-///
-/// # Errors
-///
-/// The error of reading those bits back out of the key's own encoding.
-pub fn subject_key_identifier(key: &AnyPublicKey) -> Result<Extension, Error> {
-    let spki = key.to_spki_der();
-    Ok(identifier_from_bits(
-        SubjectPublicKeyInfo::from_der(&spki)?.key(),
-    ))
+/// Nonempty identifier shared by subject and authority extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyIdentifier(Vec<u8>);
+impl KeyIdentifier {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.is_empty() {
+            return Err(straumr_crypto::der::Error::Malformed.into());
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+    /// RFC 5280 method 1, over the public key bits alone.
+    pub fn of(key: &AnyPublicKey) -> Result<Self, Error> {
+        let spki = key.to_spki_der();
+        Ok(Self::from_bits(
+            SubjectPublicKeyInfo::from_der(&spki)?.key(),
+        ))
+    }
+    fn from_bits(bits: &[u8]) -> Self {
+        Self(Sha1::digest(bits).to_vec())
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-fn identifier_from_bits(bits: &[u8]) -> Extension {
-    let hash = Sha1::digest(bits);
-    subject_key_identifier_raw(&hash)
-}
-
-/// Wraps an existing identifier such as one read by [`super::Certificate::subject_key_identifier`].
-pub fn subject_key_identifier_raw(ski: &[u8]) -> Extension {
+/// Non-critical subjectKeyIdentifier (RFC 5280 §4.2.1.2).
+pub fn subject_key_identifier(ski: &KeyIdentifier) -> Extension {
     Extension {
         oid: OidBuf::from_static(Kind::SubjectKey.oid()),
         critical: false,
-        value: encode_octet_string(ski),
+        value: encode_octet_string(ski.as_bytes()),
     }
 }
 
 /// `authorityKeyIdentifier` (RFC 5280 §4.2.1.1) carrying just the issuer's
 /// keyIdentifier. Non-critical.
-pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
+pub fn authority_key_identifier(issuer_ski: &KeyIdentifier) -> Extension {
     // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... }
     // [0] IMPLICIT OCTET STRING is a primitive context-specific tag 0x80.
-    let ki = encode_tlv(tag::context_primitive::<0>(), issuer_ski);
+    let ki = encode_tlv(tag::context_primitive::<0>(), issuer_ski.as_bytes());
     Extension {
         oid: OidBuf::from_static(Kind::AuthorityKey.oid()),
         critical: false,
@@ -927,18 +932,13 @@ pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
     })
 }
 
-/// `SignedCertificateTimestampList` embedded-SCT extension
-/// (1.3.6.1.4.1.11129.2.4.2, RFC 6962 §3.3). `tls_sct_list` is the
-/// TLS-serialized `SignedCertificateTimestampList` (its own 2-byte total
-/// length prefix included); this wraps it in the DER `OCTET STRING` the
-/// extension's `extnValue` carries. Non-critical (RFC 6962 §3.3). Primarily a
-/// test / tooling helper - CAs normally obtain this list from the logs.
-pub fn sct_list(tls_sct_list: &[u8]) -> Extension {
-    Extension {
+/// Non-critical embedded SCT list (RFC 6962 §3.3).
+pub fn sct_list(list: &super::SctList) -> Result<Extension, Error> {
+    Ok(Extension {
         oid: OidBuf::from_static(Kind::Sct.oid()),
         critical: false,
-        value: encode_octet_string(tls_sct_list),
-    }
+        value: encode_octet_string(&super::sct::serialize_sct_list(list)?),
+    })
 }
 
 /// `CT Precertificate Poison` extension (1.3.6.1.4.1.11129.2.4.3, RFC 6962

@@ -171,7 +171,7 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
     if let Ok(log) = CtLog::from_spki_der(data) {
         // It goes by a hash of the encoding, so there may only be one.
         assert_eq!(default.map(|key| key.to_spki_der()).as_deref(), Ok(data));
-        assert_eq!(log.log_id().0, sha256(data));
+        assert_eq!(*log.log_id().as_bytes(), sha256(data));
         marks.reached("log");
     }
 
