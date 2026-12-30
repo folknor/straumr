@@ -6,6 +6,74 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+/// Where the TCP socket of a connection is, for the options that change while it is served.
+/// Each connection has one descriptor, unless a hook has hidden the socket.
+pub(super) enum Below<S> {
+    /// There is none, or it belongs to the caller.
+    Nothing,
+    Within(fn(&S) -> Option<&TcpStream>),
+    /// Another descriptor of it.
+    Beside(socket2::Socket),
+}
+impl<S> Below<S> {
+    pub(super) fn apply_write(
+        &self,
+        stream: &S,
+        options: crate::TcpOptions,
+        timeout: straumr_time::Timeout,
+    ) -> io::Result<()> {
+        match self {
+            Self::Nothing => Ok(()),
+            Self::Within(find) => match find(stream) {
+                Some(tcp) => options.apply_write(&socket2::SockRef::from(tcp), timeout),
+                None => Ok(()),
+            },
+            Self::Beside(socket) => options.apply_write(socket, timeout),
+        }
+    }
+    /// What there is besides the stream.
+    pub(super) fn beside(self) -> Option<socket2::Socket> {
+        match self {
+            Self::Beside(socket) => Some(socket),
+            Self::Nothing | Self::Within(_) => None,
+        }
+    }
+}
+impl<S: 'static> Below<S> {
+    pub(super) fn of(beside: Option<socket2::Socket>) -> Self {
+        beside.map_or(Self::Within(|stream| within(stream)), Self::Beside)
+    }
+}
+
+/// The TCP socket in one of the streams that a listener makes by itself.
+fn within(stream: &dyn Any) -> Option<&TcpStream> {
+    if let Some(Stream(inner, _)) = stream.downcast_ref() {
+        let inner: &dyn Any = &**inner;
+        return within(inner);
+    }
+    #[cfg(feature = "tls")]
+    if let Some(tls) = stream.downcast_ref::<crate::tls::AsyncStream>() {
+        return Some(tls.get_ref());
+    }
+    stream.downcast_ref()
+}
+
+/// Whether a stream of this type keeps the socket below it to itself, if it has one. It has to
+/// agree with [`within`].
+pub(super) fn hides<S: 'static>() -> bool {
+    use std::any::TypeId;
+    let known = [
+        TypeId::of::<TcpStream>(),
+        TypeId::of::<Stream>(),
+        #[cfg(feature = "tls")]
+        TypeId::of::<crate::tls::AsyncStream>(),
+        #[cfg(unix)]
+        TypeId::of::<super::UnixStream>(),
+    ];
+    !known.contains(&TypeId::of::<S>())
+}
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
@@ -23,7 +91,8 @@ pub struct Stream(Box<dyn Io>, Option<Box<Output>>);
 struct Output {
     pace: crate::pace::Pace,
     alarm: straumr_time::Alarm,
-    tcp: Option<socket2::Socket>,
+    /// Of a socket that a hook has hidden.
+    beside: Option<socket2::Socket>,
     options: crate::TcpOptions,
 }
 impl Stream {
@@ -37,12 +106,12 @@ impl Stream {
     pub(super) fn taken(
         mut self,
         cfg: &crate::TransportConfig,
-        tcp: Option<socket2::Socket>,
+        beside: Option<socket2::Socket>,
     ) -> Self {
         self.1 = Some(Box::new(Output {
             pace: crate::pace::Pace::new(cfg.write_timeout),
             alarm: straumr_time::Alarm::off(std::sync::Arc::clone(cfg.clocks.clock())),
-            tcp,
+            beside,
             options: cfg.tcp,
         }));
         self
@@ -54,8 +123,14 @@ impl Stream {
         let Some(output) = &mut self.1 else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        if let Some(socket) = &output.tcp {
+        if let Some(socket) = &output.beside {
             output.options.apply_write(socket, timeout)?;
+        } else {
+            let inner: &dyn Any = &*self.0;
+            if let Some(tcp) = within(inner) {
+                let socket = socket2::SockRef::from(tcp);
+                output.options.apply_write(&socket, timeout)?;
+            }
         }
         output.pace.set_timeout(timeout);
         output.alarm.disarm();

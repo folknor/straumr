@@ -190,6 +190,118 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
         .unwrap();
 }
 
+/// How many descriptors of this process are the socket from `local` to `remote`. Other tests
+/// have sockets of their own.
+#[cfg(target_os = "linux")]
+fn descriptors(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> usize {
+    let ends = [local, remote].map(|end| {
+        let std::net::SocketAddr::V4(end) = end else {
+            panic!("{end}");
+        };
+        let address = u32::from_ne_bytes(end.ip().octets());
+        format!("{address:08X}:{:04X}", end.port())
+    });
+    let table = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+    let inode = table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|fields| fields[1..3] == ends)
+        .expect("the connection is in the table")[9]
+        .to_owned();
+    let socket = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        // One that another test has closed meanwhile is none.
+        .filter_map(|entry| std::fs::read_link(entry.unwrap().path()).ok())
+        .filter(|target| *target == socket)
+        .count()
+}
+
+/// What a second one would cost is half of the connections that the limit of the process allows.
+/// The options still change with each reply, and with a takeover.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_has_one_descriptor() {
+    use straumr_server::{
+        BodyLimit, FinalStatus, Method, Response,
+        web::{Reply, runtime::Listener},
+    };
+    use straumr_time::Timeout;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        Tcp,
+        Mixed,
+        Hook,
+    }
+    let read_head = async |peer: &mut TcpStream| {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        head
+    };
+    for way in [Way::Tcp, Way::Mixed, Way::Hook] {
+        let (tx, mut timers) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::default();
+        app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
+            Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
+        });
+        app.route(Method::GET, "/takeover", BodyLimit(0), move |_| {
+            let tx = tx.clone();
+            async move {
+                let head = Response::switching_protocols("test");
+                Reply::takeover_tokio(head, move |mut up| async move {
+                    up.stream.try_set_write_timeout(Timeout::Off)?;
+                    let stream = up.stream.downcast::<TcpStream>().unwrap();
+                    let time = socket2::SockRef::from(&*stream).tcp_user_timeout()?;
+                    let _sent = tx.send((time, stream));
+                    Ok(())
+                })
+            }
+        });
+        let listener = TcpListener::loopback();
+        let local = listener.local_addr().unwrap();
+        let mut peer = TcpStream::dial(local).await.unwrap();
+        let remote = peer.local_addr().unwrap();
+        let server = Server::new(app);
+        let forever = std::future::pending::<()>();
+        let serving = async {
+            match way {
+                Way::Tcp => server.tcp(listener, forever).await,
+                Way::Mixed => server.serve([Listener::Tcp(listener)], forever).await,
+                Way::Hook => server.tcp_with(listener, forever, async |s| Ok(s)).await,
+            }
+        };
+        let check = async {
+            peer.write_all(b"GET /pause HTTP/1.1\r\nHost: a\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(read_head(&mut peer).await.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(descriptors(local, remote), 1, "{way:?}");
+            peer.write_all(
+                b"GET /takeover HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            assert!(read_head(&mut peer).await.starts_with(b"HTTP/1.1 101"));
+            let (time, _stream) = timers.recv().await.unwrap();
+            assert_eq!(time, None, "{way:?}");
+            assert_eq!(descriptors(local, remote), 1, "{way:?}");
+        };
+        let run = async {
+            tokio::select! {
+                ended = serving => panic!("{ended:?}"),
+                () = check => {}
+            }
+        };
+        straumr_test_support::woken_within(straumr_test_support::patience(), run)
+            .await
+            .unwrap();
+    }
+}
+
 /// The system may hold the end of it for as long as the client pauses, though the server has
 /// written it all, and is done with the connection.
 #[cfg(target_os = "linux")]

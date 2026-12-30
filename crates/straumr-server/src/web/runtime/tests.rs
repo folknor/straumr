@@ -244,7 +244,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         let place = Held::alone(crate::test_key(1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
         let host = Host {
-            tcp: None,
+            tcp: Below::Nothing,
             total: Deadline::Never,
             place: &place,
             ends: Arc::default(),
@@ -775,7 +775,7 @@ async fn an_interruption_is_no_error_to_http2() {
     let info = ContextInfo::default();
     let place = Held::alone(info.connection.seat_key(), system());
     let socket = Socket {
-        tcp: None,
+        tcp: Below::Nothing,
         stream: Fickle(false),
         cfg: &Config::default(),
         total: Deadline::Never,
@@ -817,7 +817,7 @@ async fn h2_eviction_is_visible_before_notification() {
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
     let socket = Socket {
-        tcp: None,
+        tcp: Below::Nothing,
         stream: tokio::io::duplex(1).0,
         cfg: &cfg,
         total: Deadline::Never,
@@ -858,7 +858,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
     let place = Held::alone(info.connection.seat_key(), system());
     let (mut peer, stream) = tokio::io::duplex(16);
     let mut socket = Socket {
-        tcp: None,
+        tcp: Below::Nothing,
         stream,
         cfg: &Config::default(),
         total: Deadline::Never,

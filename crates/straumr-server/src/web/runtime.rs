@@ -228,7 +228,7 @@ struct Socket<'a, S, O> {
     stop: Stopped,
     place: &'a Held,
     ends: Arc<Ends>,
-    tcp: Option<socket2::Socket>,
+    tcp: Below<S>,
     owner: O,
     head: bool,
     inlet: Inlet,
@@ -641,10 +641,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
         }
     }
     fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
-        if let Some(socket) = &self.tcp {
-            self.cfg.transport.tcp.apply_write(socket, timeout)?;
-        }
-        Ok(())
+        self.tcp
+            .apply_write(&self.stream, self.cfg.transport.tcp, timeout)
     }
     async fn write(&mut self, mut b: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         let clock = self.cfg.transport.clocks.clock();
@@ -940,25 +938,26 @@ enum Ended {
     Cut,
 }
 /// What a connection borrows from whoever accepted it.
-struct Host<'a, O> {
+struct Host<'a, S, O> {
     total: Deadline,
     place: &'a Held,
     ends: Arc<Ends>,
-    tcp: Option<socket2::Socket>,
+    tcp: Below<S>,
     owner: O,
     threads: &'a Threads,
     phase: &'a mut Phase,
     ended: &'a mut Ending,
     whose: Whose,
 }
-/// A connection that is to be handed over, if it is.
+/// A connection that is to be handed over, if it is, with the other descriptor of a socket that
+/// is hidden in it.
 type Over<S, O> = Option<(Upgraded<S>, <O as Owner>::Handoff, Option<socket2::Socket>)>;
 fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     stream: S,
     app: &'a App,
     cfg: &'a Config,
     mut info: ContextInfo,
-    host: Host<'a, O>,
+    host: Host<'a, S, O>,
 ) -> impl Future<Output = Result<Over<S, O>, Failed>> {
     let wire = Socket {
         stream,
@@ -984,7 +983,7 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
                 leftover,
                 info,
             };
-            (up, handoff, wire.tcp)
+            (up, handoff, wire.tcp.beside())
         }))
     }
 }
@@ -1033,7 +1032,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let ends = Arc::<Ends>::default();
     let served = {
         let host = Host {
-            tcp: None,
+            tcp: Below::Nothing,
             total,
             place: &place,
             ends: Arc::clone(&ends),
@@ -1132,6 +1131,7 @@ mod stream;
 #[cfg(unix)]
 pub use straumr_time::UnixStream;
 pub use stream::Stream;
+use stream::{Below, hides};
 
 /// Serves an [`App`] on listeners. A reply made with
 /// [`Reply::takeover_tokio`](super::Reply::takeover_tokio) can take the connection over on
@@ -1230,6 +1230,12 @@ impl Server {
     /// comes directly from a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
     /// wrap the error of any other. Return a Unix socket as a `runtime::UnixStream`.
+    ///
+    /// On Linux and Android a reply can change `TCP_USER_TIMEOUT`, see
+    /// [`TcpOptions::user_timeout_floor`](crate::TcpOptions::user_timeout_floor). In a
+    /// `TcpStream` or a `tls::AsyncStream` the server finds the socket. For a stream of any other
+    /// type it keeps a second descriptor of each connection, so half as many fit under the limit
+    /// of the process.
     pub async fn tcp_with<S, H, F>(
         self,
         listeners: impl Into<Listeners<TcpListener>>,
@@ -1412,8 +1418,8 @@ impl Server {
                 let total = Deadline::after(start, cfg.transport.connection_timeout);
                 let result = std::panic::AssertUnwindSafe(async {
                     let task = std::pin::pin!(async {
-                        let setup = stream.setup(tcp, cfg.transport.write_timeout);
-                        let tcp = setup.map_err(Failed::wire)?;
+                        let setup = stream.setup(tcp, cfg.transport.write_timeout, hides::<S>());
+                        let beside = setup.map_err(Failed::wire)?;
                         *phase = Phase::Handshake;
                         // The hook goes no further once it is not wanted any more.
                         let ready = tokio::select! {
@@ -1442,7 +1448,7 @@ impl Server {
                             ..info
                         };
                         let host = Host {
-                            tcp,
+                            tcp: Below::of(beside),
                             total,
                             place: &place,
                             ends: Arc::clone(&ends),
@@ -1456,11 +1462,11 @@ impl Server {
                             whose: whose.clone(),
                         };
                         let served = connection(ready.stream, &app, &cfg, info, host).await?;
-                        if let Some((up, session, tcp)) = served {
+                        if let Some((up, session, beside)) = served {
                             connected(total, straumr_time::now(clock.as_ref()))?;
                             *phase = Phase::Upgrade;
                             let up = Upgraded {
-                                stream: Stream::new(up.stream).taken(&cfg.transport, tcp),
+                                stream: Stream::new(up.stream).taken(&cfg.transport, beside),
                                 leftover: up.leftover,
                                 info: up.info,
                             };

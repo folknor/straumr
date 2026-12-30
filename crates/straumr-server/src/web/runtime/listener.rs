@@ -128,14 +128,15 @@ impl Setup for Accepted {
         &self,
         tcp: crate::TcpOptions,
         write_timeout: straumr_time::Timeout,
+        hidden: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         match self {
             #[cfg(feature = "tls")]
-            Self::Tcp(s) | Self::Tls(s, _) => s.setup(tcp, write_timeout),
+            Self::Tcp(s) | Self::Tls(s, _) => s.setup(tcp, write_timeout, hidden),
             #[cfg(not(feature = "tls"))]
-            Self::Tcp(s) => s.setup(tcp, write_timeout),
+            Self::Tcp(s) => s.setup(tcp, write_timeout, hidden),
             #[cfg(unix)]
-            Self::Unix(s) => s.setup(tcp, write_timeout),
+            Self::Unix(s) => s.setup(tcp, write_timeout, hidden),
         }
     }
 }
@@ -201,10 +202,14 @@ impl crate::admission::AcceptedSocket for UnixStream {
 }
 
 pub(super) trait Setup: crate::admission::AcceptedSocket {
+    /// Set the options of the socket. If it is about to be `hidden` in a stream that nobody here
+    /// can look into, a second descriptor of it comes back for the options that change later,
+    /// where there are any.
     fn setup(
         &self,
         tcp: crate::TcpOptions,
         write_timeout: straumr_time::Timeout,
+        hidden: bool,
     ) -> io::Result<Option<socket2::Socket>>;
 }
 impl Setup for TcpStream {
@@ -212,13 +217,13 @@ impl Setup for TcpStream {
         &self,
         tcp: crate::TcpOptions,
         write_timeout: straumr_time::Timeout,
+        hidden: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         let socket = socket2::SockRef::from(self);
         tcp.apply(&socket, write_timeout)?;
-        // The handshake hook can wrap the stream in an opaque transport.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        return socket.try_clone().map(Some);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if hidden && cfg!(any(target_os = "linux", target_os = "android")) {
+            return socket.try_clone().map(Some);
+        }
         Ok(None)
     }
 }
@@ -228,6 +233,7 @@ impl Setup for UnixStream {
         &self,
         _: crate::TcpOptions,
         _: straumr_time::Timeout,
+        _: bool,
     ) -> io::Result<Option<socket2::Socket>> {
         Ok(None)
     }
