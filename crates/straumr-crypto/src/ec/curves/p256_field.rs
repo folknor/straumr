@@ -46,6 +46,7 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
+use super::{CurveParams, P256Params};
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::barrier::mask_from_bit;
@@ -57,57 +58,29 @@ pub(crate) type Fe = super::Field<super::P256Params, 4>;
 /// The prime `p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1` as little-endian 64-bit limbs.
 pub(crate) const P_LIMBS: [u64; 4] = *P.as_limbs();
 
-/// The prime `p` as a [`Uint`].
-pub(crate) const P: Uint<4> = Uint::from_be_hex_const(super::CurveId::P256.params().p);
-
-/// `R mod p = 2²⁵⁶ − p = 2²²⁴ − 2¹⁹² − 2⁹⁶ + 1`: the Montgomery form of `1`.
-const R_LIMBS: [u64; 4] = [
-    0x0000_0000_0000_0001,
-    0xFFFF_FFFF_0000_0000,
-    0xFFFF_FFFF_FFFF_FFFF,
-    0x0000_0000_FFFF_FFFE,
-];
-
-/// The field element `1` in Montgomery form (`R mod p`).
+// Use the same public Montgomery constants as the point formulas and tables.
+const P: Uint<4> = P256Params::P;
+const R_LIMBS: [u64; 4] = *P256Params::ONE_MONT.as_limbs();
 #[cfg(test)]
-pub(crate) const ONE: Fe = Fe::from_limbs(R_LIMBS);
-
-/// `R² mod p`, the [`to_mont`] multiplier, derived at compile time by 256
-/// modular doublings of `R mod p`.
-const R2: Uint<4> = {
-    let mut x = R_LIMBS;
-    let mut i = 0;
-    while i < 256 {
-        x = double_mod_p(&x);
-        i += 1;
-    }
-    Uint::from_limbs(x)
-};
-
-/// `R³ mod p`: turns the safegcd inverse of a Montgomery representative
-/// (`(aR)⁻¹ = a⁻¹R⁻¹`) back into Montgomery form (`a⁻¹R`) with one
-/// multiplication (`a⁻¹R⁻¹ · R³ · R⁻¹`).
-const R3: Uint<4> = mul_const(&R2, &R2);
+const ONE: Fe = P256Params::ONE_MONT;
+const R2: Uint<4> = P256Params::R2_P;
+const R3: Uint<4> = P256Params::R3_P;
 
 /// Computes `r - p` over four limbs plus an incoming high bit `hi` (so the
 /// operand is `hi·2²⁵⁶ + r`, `hi ∈ {0, 1}`), returning the difference limbs
 /// and a 0/1 bit that is 1 iff `hi·2²⁵⁶ + r >= p` (i.e. the subtraction did
-/// not underflow). The caller applies the runtime or const barrier.
+/// not underflow). The caller applies the mask barrier.
 #[inline(always)]
-const fn sub_p_bit(r: &[u64; 4], hi: u64) -> ([u64; 4], u64) {
+fn sub_p_bit(r: &[u64; 4], hi: u64) -> ([u64; 4], u64) {
     // Add 2^256 - p. The low limbs are r - p modulo 2^256
     // and the carry is exactly [r >= p]. With an incoming high
     // bit the subtraction always succeeds.
     let mut out = [0u64; 4];
-    let mut carry = 0u128;
-    let mut i = 0;
-    while i < 4 {
-        let sum = r[i] as u128 + R_LIMBS[i] as u128 + carry;
-        out[i] = sum as u64;
-        carry = sum >> 64;
-        i += 1;
+    let mut carry = false;
+    for i in 0..4 {
+        (out[i], carry) = r[i].carrying_add(R_LIMBS[i], carry);
     }
-    (out, hi | carry as u64)
+    (out, hi | u64::from(carry))
 }
 
 /// Selects the first argument for a set mask.
@@ -133,29 +106,9 @@ fn reduce_once(r: [u64; 4], hi: u64) -> [u64; 4] {
     select(&diff, &r, mask_from_bit(ge))
 }
 
-/// [`reduce_once`] for the compile-time constant chain.
-#[inline(always)]
-const fn reduce_once_const(r: [u64; 4], hi: u64) -> [u64; 4] {
-    let (diff, ge) = sub_p_bit(&r, hi);
-    select(&diff, &r, crate::ct::barrier::Mask::public_const(ge))
-}
-
-/// `2a mod p` for `a < p` (compile-time constant derivation only).
-const fn double_mod_p(a: &[u64; 4]) -> [u64; 4] {
-    let mut r = [0u64; 4];
-    let mut carry = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        r[i] = (a[i] << 1) | carry;
-        carry = a[i] >> 63;
-        i += 1;
-    }
-    reduce_once_const(r, carry)
-}
-
 /// Schoolbook 256×256→512 multiply of two little-endian 4-limb operands.
 #[inline(always)]
-const fn mul_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
+fn mul_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     let mut t = [0u64; 8];
     let mut i = 0;
     while i < 4 {
@@ -178,7 +131,7 @@ const fn mul_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
 /// four diagonal squares are added in. Saves six of the sixteen schoolbook
 /// word multiplies versus `mul_wide(a, a)`.
 #[inline(always)]
-const fn sqr_wide(a: &[u64; 4]) -> [u64; 8] {
+fn sqr_wide(a: &[u64; 4]) -> [u64; 8] {
     let mut t = [0u64; 8];
 
     // Cross products a[i]·a[j] for i < j, accumulated at position i + j.
@@ -214,18 +167,12 @@ const fn sqr_wide(a: &[u64; 4]) -> [u64; 8] {
         i += 1;
     }
 
-    // Add the diagonal squares a[i]² at position 2i.
-    let mut carry: u128 = 0;
-    let mut i = 0;
-    while i < 4 {
+    // Add the diagonal squares as one carry chain.
+    let mut carry = false;
+    for i in 0..4 {
         let sq = (a[i] as u128) * (a[i] as u128);
-        let acc = (t[2 * i] as u128) + (sq & 0xFFFF_FFFF_FFFF_FFFF) + carry;
-        t[2 * i] = acc as u64;
-        carry = acc >> 64;
-        let acc = (t[2 * i + 1] as u128) + (sq >> 64) + carry;
-        t[2 * i + 1] = acc as u64;
-        carry = acc >> 64;
-        i += 1;
+        (t[2 * i], carry) = t[2 * i].carrying_add(sq as u64, carry);
+        (t[2 * i + 1], carry) = t[2 * i + 1].carrying_add((sq >> 64) as u64, carry);
     }
     t
 }
@@ -252,17 +199,10 @@ fn mont_reduce(t: &[u64; 8]) -> [u64; 4] {
     reduce_once(r, hi)
 }
 
-/// [`mont_reduce`] for the compile-time constant chain.
-#[inline(always)]
-const fn mont_reduce_const(t: &[u64; 8]) -> [u64; 4] {
-    let (r, hi) = mont_reduce_raw(t);
-    reduce_once_const(r, hi)
-}
-
 /// The reduction proper, up to (not including) the final masked `−p`:
 /// returns the value as four limbs plus a high bit, `< 2p`.
 #[inline(always)]
-const fn mont_reduce_raw(t: &[u64; 8]) -> ([u64; 4], u64) {
+fn mont_reduce_raw(t: &[u64; 8]) -> ([u64; 4], u64) {
     let mut acc = *t;
     let mut carry: u128 = 0;
     let mut i = 0;
@@ -291,16 +231,7 @@ pub(crate) fn add(a: &Fe, b: &Fe) -> Fe {
     // a + b = a − (p − b): `p − b` is in [1, p] and needs no reduction, and
     // the subtraction's masked +p is cheaper than a sum's masked −p
     // (which needs a full compare-and-select after the carry chain).
-    let b = b.as_limbs();
-    let mut nb = [0u64; 4];
-    let mut borrow: u128 = 0;
-    let mut i = 0;
-    while i < 4 {
-        let tmp = (P_LIMBS[i] as u128).wrapping_sub(b[i] as u128 + borrow);
-        nb[i] = tmp as u64;
-        borrow = (tmp >> 64) & 1;
-        i += 1;
-    }
+    let (nb, _) = difference(&P_LIMBS, b.as_limbs());
     sub_limbs(a.as_limbs(), &nb)
 }
 
@@ -313,27 +244,23 @@ pub(crate) fn sub(a: &Fe, b: &Fe) -> Fe {
 /// `(a − b) mod p` on raw limbs, for `a < p` and `b <= p`.
 #[inline(always)]
 fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> Fe {
-    let mut r = [0u64; 4];
-    let mut borrow: u128 = 0;
-    let mut i = 0;
-    while i < 4 {
-        let tmp = (a[i] as u128).wrapping_sub(b[i] as u128 + borrow);
-        r[i] = tmp as u64;
-        borrow = (tmp >> 64) & 1;
-        i += 1;
+    let (mut r, borrow) = difference(a, b);
+    let mask = mask_from_bit(u64::from(borrow));
+    let mut carry = false;
+    for i in 0..4 {
+        (r[i], carry) = r[i].carrying_add(P_LIMBS[i] & mask.word(), carry);
     }
-    // On underflow, add p back (constant-time, mask-driven).
-    let mask = mask_from_bit(borrow as u64);
-    let mut out = [0u64; 4];
-    let mut carry: u128 = 0;
-    let mut j = 0;
-    while j < 4 {
-        let acc = (r[j] as u128) + ((P_LIMBS[j] & mask.word()) as u128) + carry;
-        out[j] = acc as u64;
-        carry = acc >> 64;
-        j += 1;
+    Fe::from_limbs(r)
+}
+
+#[inline(always)]
+fn difference(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0; 4];
+    let mut borrow = false;
+    for i in 0..4 {
+        (out[i], borrow) = a[i].borrowing_sub(b[i], borrow);
     }
-    Fe::from_limbs(out)
+    (out, borrow)
 }
 
 /// Returns `(c·a) mod p` for a small constant `1 <= c <= 8` (representation
@@ -374,15 +301,7 @@ pub(crate) fn mul_small(a: &Fe, c: u64) -> Fe {
 pub(crate) fn negate(a: &Fe) -> Fe {
     let a = a.as_limbs();
     // p - a, then select 0 when a == 0 (since p - 0 == p is non-canonical).
-    let mut r = [0u64; 4];
-    let mut borrow: u128 = 0;
-    let mut i = 0;
-    while i < 4 {
-        let tmp = (P_LIMBS[i] as u128).wrapping_sub(a[i] as u128 + borrow);
-        r[i] = tmp as u64;
-        borrow = (tmp >> 64) & 1;
-        i += 1;
-    }
+    let (r, _) = difference(&P_LIMBS, a);
     // Branch-free zero test: OR the limbs, fold to a 0/1 bit, build a mask.
     let or = a[0] | a[1] | a[2] | a[3];
     let zero_mask = crate::ct::barrier::eq_mask(or, 0);
@@ -394,12 +313,6 @@ pub(crate) fn negate(a: &Fe) -> Fe {
 #[inline(always)]
 pub(crate) fn mul(a: &Fe, b: &Fe) -> Fe {
     Fe::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), b.as_limbs())))
-}
-
-/// Montgomery reduction for public compile-time constants.
-#[inline]
-const fn mul_const(a: &Uint<4>, b: &Uint<4>) -> Uint<4> {
-    Uint::from_limbs(mont_reduce_const(&mul_wide(a.as_limbs(), b.as_limbs())))
 }
 
 /// Montgomery square `a²·R⁻¹ mod p`. The operand must be in `[0, p)`.

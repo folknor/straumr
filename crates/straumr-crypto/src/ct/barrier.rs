@@ -68,9 +68,6 @@ impl Mask {
     pub(crate) const fn signed(self) -> i32 {
         (self.0 as u32).cast_signed()
     }
-    pub(crate) const fn public_const(bit: u64) -> Self {
-        Self(core::hint::black_box(0u64.wrapping_sub(bit & 1)))
-    }
     /// Hide the difference before testing it, then hide the verdict before selection.
     #[inline(always)]
     pub(crate) fn nonzero(x: u64) -> Self {
