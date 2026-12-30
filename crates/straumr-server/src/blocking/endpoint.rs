@@ -432,7 +432,10 @@ impl Bell {
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
         let (read, write) = wake_pair().map_err(|error| {
-            if error.get_ref().is_some_and(|e| e.is::<WakeError>()) {
+            if error
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<WakeError>)
+            {
                 error
             } else {
                 WakeError::wrap("create TCP wake sockets on loopback", error)
