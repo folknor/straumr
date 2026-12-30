@@ -124,7 +124,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   `idle_timeout`, `total_timeout`, `continue_timeout`, and `ping_timeout` on
   `Config::clock` (OS clock for blocking, runtime clock for Tokio). Setting any
   timeout to `Timeout::Off` disables it without arming a timer, and there is no
-  other way to say so. Those that cannot be zero take a `NonZeroDuration`. Pass a caller
+  other way to say so. Those that cannot be zero take a `Timeout<NonZeroDuration>`. Pass a caller
   deadline with `BlockingClient::send_within` or `Client::send_within` on Tokio.
   For Tokio, use `Driver::Tokio.clock()` in the same runtime or share an explicit clock.
 - **Threads for blocking calls**: Every name lookup by the system and every load of the

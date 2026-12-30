@@ -305,6 +305,30 @@ async fn a_route_is_remembered_from_its_last_use() {
     assert!(ways.is_known("/a"));
 }
 
+/// The pool does not keep the clock of a runtime. Once all are gone who had it, the next request
+/// there has another one.
+#[tokio::test]
+async fn a_route_from_a_clock_that_is_gone_is_asked_for_again() {
+    let mut ways = Ways::new(Config::default());
+    let way = RouteId::new();
+    let asked = ways.ask("/a");
+    ways.open(&way).await;
+    ways.learn(asked, &way);
+    assert!(ways.is_known("/a"));
+    ways.pool
+        .lock()
+        .get_mut(&ways.key)
+        .unwrap()
+        .connections
+        .clear();
+    ways.clock = straumr_test_support::HandClock::new();
+    ways.end = Cutoff::after(ways.clock.handle(), straumr_time::Timeout::Off);
+    let asked = ways.ask("/a");
+    ways.open(&way).await;
+    ways.learn(asked, &way);
+    assert!(ways.is_known("/a"));
+}
+
 #[tokio::test]
 async fn no_route_is_remembered_that_is_of_no_use() {
     let long = "/".repeat(KNOWN_PATH_BYTES + 1);

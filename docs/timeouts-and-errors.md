@@ -48,7 +48,7 @@ the sizes of its buffers, is in a file `tuning.rs` or `limits.rs` of its source.
 Configured on `Config` (validated with `Config::validate`, `BlockingClient::try_new`,
 or `Client::try_tokio`). Set a timeout to `Timeout::Off` to turn it off.
 `connect_timeout`, `ping_interval`, `ping_timeout` and `IdlePool::timeout` are of the type
-`NonZeroDuration`, so none of them can be zero.
+`Timeout<NonZeroDuration>`, so none of them can be zero.
 
 | Setting | Default | What it counts |
 | --- | --- | --- |

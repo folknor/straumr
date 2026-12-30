@@ -137,9 +137,9 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 
 ## Shared conventions
 
-**Timeouts.** A timeout of `Duration::MAX` is off in every configuration that
-takes one. `straumr-sftp` is the exception: its sessions always have a limit,
-and it refuses one longer than a day. See [straumr-time](crates/straumr-time).
+**Timeouts.** `Timeout::Off` turns a time limit off, and every
+`Timeout::After(duration)` is finite. `straumr-sftp` is the exception: its sessions
+always have a limit, and it refuses one longer than a day. See [straumr-time](crates/straumr-time).
 
 **Diagnostics.** All networking crates report through
 [straumr-diagnostics](crates/straumr-diagnostics). By default, dispatch

@@ -421,10 +421,9 @@ impl ProxyConnector {
     /// An HTTP client's own setting takes precedence.
     ///
     /// ```
-    /// use std::time::Duration;
-    /// use straumr_proxy::{ProxyConnector, Resolver};
+    /// use straumr_proxy::{ProxyConnector, Resolver, Timeout};
     ///
-    /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(straumr_time::Timeout::Off);
+    /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(Timeout::Off);
     /// ```
     pub fn with_keepalive(mut self, keepalive: straumr_time::Timeout) -> Self {
         self.keepalive = keepalive;
@@ -690,14 +689,8 @@ impl ProxyConnector {
         self.resolver
             .check_blocking()
             .map_err(ConnectError::without_route)?;
-        if self
-            .clock
-            .as_deref()
-            .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
-        {
-            return Err(ConnectError::without_route(Error::Unsupported(
-                crate::UnsupportedFeature::BlockingClock,
-            )));
+        if let Some(clock) = &self.clock {
+            crate::work::check_blocking(clock.as_ref()).map_err(ConnectError::without_route)?;
         }
         // A losing route may own the next lookup permit or root load. Let the
         // search drop every such claim before a synchronous logger can join it.

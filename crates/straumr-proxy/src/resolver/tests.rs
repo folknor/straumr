@@ -452,6 +452,53 @@ fn system_read_failure_is_shared_and_expires() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// Such a clock cannot wake a thread that waits for a program or a script.
+#[test]
+fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
+    struct OfRuntime(straumr_time::Timeline);
+    // own clock: nobody may wait by it.
+    impl straumr_time::Clock for OfRuntime {
+        fn base(&self) -> straumr_time::TimeBase {
+            straumr_time::TimeBase::Runtime(self.0)
+        }
+        fn now(&self) -> std::time::Instant {
+            crate::testing::monotonic_now()
+        }
+        fn sleep_until(&self, _: std::time::Instant) -> straumr_time::Sleep {
+            panic!("a wait by the clock of a runtime")
+        }
+    }
+    let refused = |result: Result<()>| {
+        assert!(matches!(
+            result,
+            Err(Error::Unsupported(crate::UnsupportedFeature::BlockingClock))
+        ));
+    };
+    let clock: Arc<dyn straumr_time::Clock> =
+        Arc::new(OfRuntime(straumr_time::Timeline::unique()));
+    let builder = || {
+        Resolver::builder()
+            .environment([("", ""); 0])
+            .clock(Arc::clone(&clock))
+    };
+    let target = Target::parse("http://o.example/").unwrap();
+    let live = builder()
+        .settings(SettingsSource::reader(|_| panic!("it is read")))
+        .build();
+    refused(live.settings().map(drop));
+    refused(live.lookup(&target).map(drop));
+    refused(block_on(live.lookup_async(&target)).map(drop));
+    refused(live.validate_with_settings().1);
+    let end = Cutoff::after(Arc::clone(&clock), Duration::from_secs(1));
+    refused(SystemSettings::read(&end).map(drop));
+    // An async caller that needs neither is served.
+    let none = builder().settings(SettingsSource::Disabled).build();
+    assert_eq!(
+        block_on(none.lookup_async(&target)).unwrap(),
+        [Route::Direct]
+    );
+}
+
 /// Everyone who joined a read gets its result, also when nothing is kept.
 /// A route that needs no read is given meanwhile, on the same resolver.
 #[test]

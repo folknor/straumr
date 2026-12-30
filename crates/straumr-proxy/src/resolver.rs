@@ -343,13 +343,7 @@ impl Resolver {
     }
 
     pub(crate) fn check_blocking(&self) -> Result<()> {
-        if straumr_time::BlockingClock::supports(self.0.clock.as_ref()) {
-            Ok(())
-        } else {
-            Err(crate::Error::Unsupported(
-                crate::UnsupportedFeature::BlockingClock,
-            ))
-        }
+        crate::work::check_blocking(self.0.clock.as_ref())
     }
 
     /// The same with what blocks on threads of its own. Only that needs a
@@ -404,6 +398,11 @@ impl Resolver {
         let Some(plan) = self.0.plan.for_target(target) else {
             return Ok(vec![Route::Direct]);
         };
+        // Reading settings and running a script block a thread by this clock, also for a
+        // caller that is async.
+        if self.0.plan.live().is_some() || self.0.plan.runs() {
+            self.check_blocking()?;
+        }
         let mut time = self.allowance();
         match plan {
             Plan::Fixed(routes) => routes.clone().map_err(Error::Invalid),
@@ -476,6 +475,7 @@ impl Resolver {
 
     /// The system settings in use, read again once they are old enough.
     pub fn settings(&self) -> Result<Option<Arc<SystemSettings>>> {
+        self.check_blocking()?;
         let _caller = self.0.callers.enter()?;
         block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
             .map(|s| s.map(|s| Arc::clone(&s.settings)))
@@ -628,8 +628,10 @@ impl ResolverBuilder {
     /// Supplies the clock for what is kept here and for the time a lookup may
     /// take, and for a [`ProxyConnector`](crate::ProxyConnector) made with
     /// this resolver. All of these outlive a connection, and a lookup can
-    /// block the thread that asked, so a clock whose timers need that thread
-    /// will not do.
+    /// block a thread, so a clock whose timers need a runtime will not do: what
+    /// reads settings or runs a script fails then with
+    /// [`UnsupportedFeature::BlockingClock`](crate::UnsupportedFeature::BlockingClock), and so
+    /// does every call that blocks.
     pub fn clock(mut self, clock: Arc<dyn straumr_time::Clock>) -> Self {
         self.options.clock = Some(clock);
         self

@@ -292,11 +292,7 @@ impl PacScript {
     fn load_inline(text: &str, timeout: straumr_time::Timeout, runtime: Runtime) -> Result<Self> {
         let text = crate::ScriptText::checked(text, crate::pac::Backend::Portable)
             .ok_or(Error::Script(crate::ScriptFailure::TooLong))?;
-        if !straumr_time::BlockingClock::supports(runtime.clock.as_ref()) {
-            return Err(crate::Error::Unsupported(
-                crate::UnsupportedFeature::BlockingClock,
-            ));
-        }
+        crate::work::check_blocking(runtime.clock.as_ref())?;
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
         Ok(Self {
             clock: Arc::clone(&runtime.clock),

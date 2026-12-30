@@ -144,6 +144,10 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
             if answered {
                 s.write_all(&frame(1, 4, 1, b"\x88")).unwrap();
             } else {
+                // The peer can have the request before the client's write has returned, and
+                // until then it is only maybe sent. The client reads, and so acknowledges
+                // the SETTINGS, after that.
+                while read_frame(s).0 != 4 {}
                 timer.advance(T * 2);
             }
             hold(s);
@@ -186,6 +190,10 @@ fn driver_h2_ping_timeout() {
         loop {
             let (ty, mut bytes) = read_frame(s);
             if ty == 6 {
+                // The time for the answer runs from when the client's write has returned,
+                // which can be after the PING is here.
+                let end = timer.time() + T;
+                until("the ping timeout", || waiting_for(&timer, end) > 0, || {});
                 bytes[0] ^= 1;
                 s.write_all(&frame(6, 1, 0, &bytes)).unwrap();
                 timer.advance(T);

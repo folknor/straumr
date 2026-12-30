@@ -13,6 +13,10 @@ pub(super) struct Known {
     /// The last use in the same order, which holds across runtimes, and on the clock of its own.
     used: Stamp,
     at: straumr_time::Reading,
+    /// Which clock that was. That of a runtime goes when no request, dial or connection has it
+    /// any more, and the next one cannot be compared with it. No connection was left then
+    /// either, so nothing is lost if the connector is asked again.
+    base: straumr_time::TimeBase,
 }
 pub(super) type PathKey = (session::HomeId, Arc<str>);
 
@@ -21,6 +25,8 @@ pub(in crate::client) struct Asked {
     pub(super) origin: url::Origin,
     pub(super) path: PathKey,
     pub(super) lookup: Stamp,
+    /// Of the clock of the request that asks, which is also the one that tells.
+    base: straumr_time::TimeBase,
 }
 
 impl Pool {
@@ -46,6 +52,7 @@ impl Pool {
         if deadline.end().passed(now) {
             return Err(Error::timeout(ConnectStage::Pool, deadline.end()));
         }
+        let base = straumr_base::ambient::foreign(|| deadline.clock().base());
         let path = (home.id(), path);
         let mut origins = self.lock();
         let number = self.number(&mut origins);
@@ -55,6 +62,7 @@ impl Pool {
                 origin: key.clone(),
                 path,
                 lookup: number,
+                base,
             }))
         };
         let Some(origin) = origins.get_mut(key) else {
@@ -62,6 +70,9 @@ impl Pool {
         };
         origin.last_checkout = number;
         let known = origin.paths.get(&path).filter(|known| {
+            if known.base != base {
+                return false;
+            }
             let idle = now.saturating_duration_since(known.at);
             self.idle_time
                 .is_some_and(|time| straumr_time::Timeout::After(idle) < time)
@@ -98,7 +109,9 @@ impl Pool {
         used: Stamp,
         now: straumr_time::Reading,
     ) {
-        let Asked { path, lookup, .. } = asked;
+        let Asked {
+            path, lookup, base, ..
+        } = asked;
         if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
             return;
         }
@@ -121,6 +134,7 @@ impl Pool {
             lookup,
             used,
             at: now,
+            base,
         };
         origin.paths.insert(path, known);
     }

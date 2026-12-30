@@ -54,7 +54,19 @@ impl<T> Owned<T> {
     }
 }
 
-/// What is left of the time for one lookup, `straumr_time::Timeout::Off` without a limit.
+/// Asked before work that can block a thread by `clock`. One that needs its runtime cannot
+/// wake such a thread.
+pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::Result<()> {
+    if straumr_time::BlockingClock::supports(clock) {
+        Ok(())
+    } else {
+        Err(crate::Error::Unsupported(
+            crate::UnsupportedFeature::BlockingClock,
+        ))
+    }
+}
+
+/// What is left of the time for one lookup, [`Remaining::Unlimited`] without a limit.
 /// Only blocking work counts, one's own or shared. Waiting for a place or for
 /// a script's turn does not, so a busy process is not taken for a slow source.
 #[derive(Clone)]

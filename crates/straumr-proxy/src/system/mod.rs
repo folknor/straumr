@@ -199,7 +199,11 @@ impl SystemSettings {
     /// desktop environment on each call. A resolver instead captures desktop
     /// selection and KDE variables at construction. Helpers receive the session
     /// variables from the same snapshot with the usual locale overrides.
+    ///
+    /// Fails with [`UnsupportedFeature::BlockingClock`](crate::UnsupportedFeature::BlockingClock)
+    /// if the clock of the cutoff needs a runtime to go on.
     pub fn read(end: &Cutoff) -> Result<Option<Self>> {
+        crate::work::check_blocking(end.clock().as_ref())?;
         crate::work::told_after(|| Self::read_now(end))
     }
     fn read_now(end: &Cutoff) -> Result<Option<Self>> {
