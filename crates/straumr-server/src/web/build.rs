@@ -111,8 +111,11 @@ impl RequestBuilder {
             return Err(UsageError::ReservedHeader);
         }
         let body = body.into();
-        if !body.is_empty() || straumr_http_core::announce_empty(&self.method) {
-            self = self.header("content-length", body.len().to_string());
+        if let Some(n) = straumr_http_core::OutgoingBody::Full(body.len() as u64)
+            .request_length(&self.method)
+            .map_err(UsageError::InvalidRequest)?
+        {
+            self = self.header("content-length", n.to_string());
         }
         let fields = self.fields.iter().map(|(name, value)| (&**name, &**value));
         OwnedRequestHead::build(&self.method, &self.target, fields, &self.limits)

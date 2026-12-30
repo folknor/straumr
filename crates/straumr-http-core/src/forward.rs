@@ -224,7 +224,9 @@ mod tests {
         let borrowed = req.hop_by_hop();
         assert_eq!(borrowed.listed.len(), 5);
         for hop in [borrowed.clone(), borrowed.into_owned()] {
-            for name in crate::fields::HOP_BY_HOP {
+            for name in crate::fields::forbidden_trailer_names()
+                .filter(|n| crate::fields::is_standard_hop_by_hop(n.as_bytes()))
+            {
                 assert!(hop.contains(name), "{name}");
                 let upper = name.to_ascii_uppercase();
                 assert!(hop.contains(&upper), "{upper}");

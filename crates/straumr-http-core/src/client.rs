@@ -2,22 +2,21 @@
 
 mod prepare;
 mod scan;
-use prepare::{RequestSetup, UpgradeOffer, write_request};
+use prepare::UpgradeOffer;
 use scan::ResponseScanner;
 use std::collections::VecDeque;
 
 use crate::{
-    CloseReason, HandOff, Headers, Limits, OutgoingBody, PeerError, Persistence, Progress, Request,
-    ResponseHead, TargetForm, UsageError,
+    CloseReason, ContinueState, HandOff, Headers, Limits, PeerError, Persistence, Progress,
+    Request, ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Received, TrailerMode},
     buffer::Buffer,
-    fields::{check_request_field, is_continue},
-    grammar::{Protocol, Selection, list_elements},
+    grammar::{Protocol, Selection},
     memchr::find_byte,
     method::Kind,
     out::{OutBody, request::Continue},
     parse::{
-        interpret::{ResponseInfo, check_target, interpret_response},
+        interpret::{ResponseInfo, interpret_response},
         scanner::{HeadKind, HeadScanner, Scan},
     },
     wire::{field_layout, push_framing, request_line_len, write_field, write_request_line},
@@ -232,50 +231,6 @@ impl InterimBudget {
 enum Admission {
     Idle,
     Pipeline,
-}
-
-/// The state of a request's Expect handshake. A timer permits an attempt,
-/// but only accepted data or successful finalization starts the upload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContinueState {
-    /// No wait was requested.
-    Open,
-    /// No body has been accepted.
-    Waiting,
-    /// The peer sent 100 Continue.
-    Continued,
-    /// The sender has committed body data or framing.
-    Started,
-    /// A final response arrived while the sender still waited.
-    Declined,
-}
-
-impl ContinueState {
-    /// Decide once when preparing the upload.
-    pub fn new(wait: bool) -> Self {
-        if wait { Self::Waiting } else { Self::Open }
-    }
-    /// Whether this 100 releases a wait.
-    pub fn continued(&mut self) -> bool {
-        if *self != Self::Waiting {
-            return false;
-        }
-        *self = Self::Continued;
-        true
-    }
-    /// Record accepted bytes or final framing.
-    pub fn started(&mut self) {
-        if *self != Self::Declined {
-            *self = Self::Started;
-        }
-    }
-    /// Whether the final response declines an unstarted, uninvited upload.
-    pub fn final_response(&mut self) -> bool {
-        if *self == Self::Waiting {
-            *self = Self::Declined;
-        }
-        *self == Self::Declined
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,38 +542,12 @@ impl ClientConn {
     /// conn.send_request(&Request::post("/f").header("host", "a").body(&b"xyz"[..]), &mut out).unwrap();
     /// assert_eq!(out, b"POST /f HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nxyz");
     /// ```
-    pub fn send_request(
+    pub fn send_request<'a>(
         &mut self,
-        request: &Request,
-        out: &mut Vec<u8>,
+        input: impl Into<crate::Submission<'a>>,
+        out: &mut impl crate::Output,
     ) -> Result<Option<BodyToken>, UsageError> {
-        self.send_with_login(request, None, out)
-    }
-
-    /// As [`Self::send_request`], with a borrowed generated Proxy-Authorization
-    /// field. Its bytes go directly into `out` after the last reservation.
-    /// The caller owns wiping that buffer before it grows or is released.
-    ///
-    /// # Errors
-    /// As for [`Self::send_request`] with the extra generated field.
-    pub fn send_request_with_proxy_authorization(
-        &mut self,
-        request: &Request,
-        authorization: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<Option<BodyToken>, UsageError> {
-        self.send_with_login(request, Some(authorization), out)
-    }
-
-    fn send_with_login(
-        &mut self,
-        request: &Request,
-        authorization: Option<&[u8]>,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<BodyToken>, UsageError> {
-        request.validate()?;
-        let admission = self.admission()?;
-        let plan = write_request(request, admission, authorization, out)?;
+        let (admission, plan) = self.write_request(input.into(), out)?;
         let token = match plan.upload {
             ReqWrite::Streaming(token, _, _) => Some(token),
             ReqWrite::Sent => None,
@@ -628,95 +557,6 @@ impl ClientConn {
             Admission::Pipeline => self.queue.push_back(plan),
         }
         Ok(token)
-    }
-
-    /// Writes a `CONNECT` for `authority` with these fields after `Host`, and
-    /// starts waiting for its response. It writes the bytes and has the errors
-    /// that [`send_request`](Self::send_request) has for
-    /// [`Request::connect`] with the same fields, but goes straight to `out`:
-    /// there is no [`Request`] with a copy of a proxy login in between. `out`
-    /// is told the whole length before the first byte, so that one which
-    /// follows it does not grow with half a login inside. Nothing is written
-    /// on an error.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`send_request`](Self::send_request) for a request without a
-    /// body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Authority, ClientConn, ClientEvent};
-    ///
-    /// let mut conn = ClientConn::new();
-    /// let mut out = Vec::new();
-    /// let host = Authority::parse("example.com:443").unwrap();
-    /// conn.send_connect(host, &[("Proxy-Authorization", b"Basic dTpw")], &mut out)?;
-    /// assert_eq!(
-    ///     out,
-    ///     b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\
-    ///       Proxy-Authorization: Basic dTpw\r\n\r\n"
-    /// );
-    /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\n\r\n");
-    /// assert!(matches!(conn.poll()?, ClientEvent::Response(_)));
-    /// assert!(conn.is_upgraded());
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn send_connect(
-        &mut self,
-        authority: crate::Authority<'_>,
-        fields: &[(&str, &[u8])],
-        out: &mut impl crate::Output,
-    ) -> Result<(), UsageError> {
-        const METHOD: &[u8] = b"CONNECT";
-        let target = authority.as_str().as_bytes();
-        check_target(Kind::Connect, target).map_err(|_| UsageError::InvalidTarget)?;
-        let host = ("Host", target);
-        let (mut has_host, mut expects) = (false, false);
-        let mut len = 0usize;
-        for (index, &(name, value)) in std::iter::once(&host).chain(fields).enumerate() {
-            let locate = |e: UsageError| {
-                if index == 0 {
-                    e.at(crate::FieldSection::Generated, 0)
-                } else {
-                    e.at(crate::FieldSection::Connect, index - 1)
-                }
-            };
-            has_host |= check_request_field(name, value, has_host).map_err(locate)?;
-            len = field_layout(len, name.len(), value.len(), usize::MAX)
-                .map_err(locate)?
-                .1;
-            expects |= name.eq_ignore_ascii_case("expect") && list_elements(value).any(is_continue);
-        }
-        let admission = self.admission()?;
-        let (plan, _) = RequestSetup {
-            context: crate::Method::CONNECT.into(),
-            has_host,
-            expect: if expects {
-                Continue::Header
-            } else {
-                Continue::Absent
-            },
-            complete: true,
-            body: OutgoingBody::Empty,
-            close: false,
-            offer: UpgradeOffer::default(),
-        }
-        .prepare(admission)?;
-        let total = request_line_len(METHOD.len(), target.len())
-            .checked_add(len)
-            .and_then(|n| n.checked_add(b"\r\n".len()))
-            .filter(|&n| n <= out.remaining_capacity())
-            .ok_or(UsageError::HeadersTooLarge)?;
-        out.reserve(total);
-        write_request_line(out, METHOD, target);
-        for &(name, value) in std::iter::once(&host).chain(fields) {
-            write_field(out, name, value);
-        }
-        out.put(b"\r\n");
-        self.start_response(plan);
-        Ok(())
     }
 
     fn start_response(&mut self, plan: RequestPlan) {
@@ -1099,7 +939,7 @@ impl ClientConn {
             if current.persistence.is_keep_alive() {
                 current.persistence = info.persistence;
             }
-            if let Persistence::HandOff(kind) = info.persistence {
+            if let crate::status::ResponseKind::HandOff(kind) = info.kind {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
                 let head =
@@ -1115,13 +955,11 @@ impl ClientConn {
                     }
                 }
                 self.state = State::Upgraded(info);
-            } else if let disposition @ (crate::status::Disposition::Continue
-            | crate::status::Disposition::Interim(_)) = info.status.disposition()
-            {
+            } else if info.kind.is_interim() {
                 if let Err(e) = budget.charge(len, &self.limits) {
                     return Err(self.fail(e));
                 }
-                if disposition == crate::status::Disposition::Continue
+                if info.kind == crate::status::ResponseKind::Continue
                     && let ReqWrite::Streaming(_, _, state) = &mut current.upload
                     && state.continued()
                 {

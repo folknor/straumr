@@ -106,12 +106,8 @@ pub enum Event<'a> {
         /// Who ended it, and with which code.
         outcome: ResetOutcome,
     },
-    /// A field section that broke a rule or a limit. On a server it is that of
-    /// a request, which the connection has reset before any [`Event::Request`].
-    /// Nothing is left to be done for it. On a client it is a response head or
-    /// trailers, and the request may well have been processed; its
-    /// [`Event::Reset`] follows, except where there were too many informational
-    /// responses ([`LimitKind::Interim`](crate::LimitKind::Interim)).
+    /// Server only. A request refused before any stream was admitted.
+    /// Field errors on live streams are reported once, through [Event::Reset].
     Rejected {
         /// The stream.
         stream: StreamId,

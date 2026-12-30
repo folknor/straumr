@@ -266,8 +266,10 @@ pub struct HeaderValues<'a, 'n> {
 impl<'a, 'n> HeaderValues<'a, 'n> {
     pub(crate) fn elements(self) -> ListElements<'a, 'n> {
         ListElements {
-            connection: self.name.eq_ignore_ascii_case(b"connection")
-                || self.name.eq_ignore_ascii_case(b"proxy-connection"),
+            connection: matches!(
+                crate::fields::Role::of(self.name),
+                crate::fields::Role::Connection | crate::fields::Role::ProxyConnection
+            ),
             values: self,
             current: list_elements(&[]),
             protocols_only: false,

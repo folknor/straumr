@@ -245,7 +245,7 @@ enum Admission {
 impl sealed::Sealed for Server {
     type StreamState = ServerStream;
     fn forbids_request_content(state: &ServerStream) -> bool {
-        matches!(state.method(), Some(Kind::Trace | Kind::Connect))
+        state.method().and_then(Kind::content_refusal).is_some()
     }
     fn sending_trace(_: &ServerStream) -> bool {
         false
@@ -504,7 +504,7 @@ impl Connection<Server> {
         )?;
         // The section may end the stream where the caller did not ask to.
         let end_stream = self.write_section(stream, section)?;
-        if status.status.is_informational() {
+        if framing == ResponseFraming::Interim {
             return Ok(ResponsePlan::Interim);
         }
         if let Some(s) = self.streams.get_mut(&stream) {

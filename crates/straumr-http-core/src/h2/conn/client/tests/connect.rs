@@ -3,14 +3,7 @@ use super::*;
 #[test]
 fn test_connect_success_keeps_data_open_in_both_directions() {
     let (mut c, mut s) = pair(Config::new());
-    let request = RequestParts {
-        target: crate::h2::conn::RequestTarget::connect(
-            crate::Authority::parse("example.com:443").unwrap(),
-        )
-        .unwrap(),
-        fields: &[HeaderField::new(b"content-length", b"0")],
-        ..get("/")
-    };
+    let request = tunnel_request();
     let bad = RequestParts {
         fields: &[HeaderField::new(b"content-length", b"1")],
         ..request.clone()
@@ -245,4 +238,18 @@ fn empty_offers_distinguish_a_noop_from_an_end() {
         c.send_data(id, DataOffer::End(&[])),
         Ok(SendProgress::Ended(0))
     );
+}
+
+#[test]
+fn declared_zero_is_still_framing_on_connect() {
+    let mut client = ClientConn::new(Config::new());
+    let request = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"0")],
+        ..tunnel_request()
+    };
+    let before = client.output().to_vec();
+    for after in [AfterHeaders::More, AfterHeaders::End] {
+        assert_eq!(client.send_request(&request, after), Err(SendError::Body));
+        assert_eq!(client.output(), before);
+    }
 }

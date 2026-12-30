@@ -68,7 +68,9 @@ pub(crate) fn check_regular(f: &HeaderField<'_>) -> Result<(), Malformed> {
     if is_connection_specific(f.name) {
         return Err(Malformed::ConnectionSpecific);
     }
-    if f.name == b"te" && !f.value.eq_ignore_ascii_case(b"trailers") {
+    if crate::fields::Role::of(f.name) == crate::fields::Role::Te
+        && !f.value.eq_ignore_ascii_case(b"trailers")
+    {
         return Err(Malformed::Te);
     }
     Ok(())
@@ -77,7 +79,7 @@ pub(crate) fn check_regular(f: &HeaderField<'_>) -> Result<(), Malformed> {
 /// Only requests can advertise support for receiving trailers.
 pub(super) fn check_response_field(field: &HeaderField<'_>) -> Result<(), Malformed> {
     check_regular(field)?;
-    if field.name == b"te" {
+    if crate::fields::Role::of(field.name) == crate::fields::Role::Te {
         return Err(Malformed::Te);
     }
     Ok(())
@@ -254,12 +256,14 @@ fn map(
         }
         regular = true;
         check_regular(&f)?;
-        if f.name == b"host" && host.replace(f.value).is_some() {
+        if crate::fields::Role::of(f.name) == crate::fields::Role::Host
+            && host.replace(f.value).is_some()
+        {
             // The HTTP/1.1 parser would find only the one `host` written for
             // it, and the authority check below needs one value.
             return Err(Malformed::Authority);
         }
-        if f.name == b"content-length" {
+        if crate::fields::Role::of(f.name) == crate::fields::Role::Length {
             has_content_length = true;
         }
     }
@@ -343,7 +347,7 @@ fn map(
     }
     let mut cookies = 0usize;
     for f in list.regular() {
-        if f.name == b"host" {
+        if crate::fields::Role::of(f.name) == crate::fields::Role::Host {
             continue;
         }
         if f.name == b"cookie" {
@@ -412,14 +416,15 @@ fn map(
 /// 8.1.1 and 8.5). Both sides use the same length for stream accounting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ResponseFraming {
+    Interim,
     Body(Option<u64>),
     Empty,
     Tunnel,
 }
 
 impl ResponseFraming {
-    pub(super) fn status(status: crate::Status, end: bool) -> Result<(), Malformed> {
-        if status == 101 || (status.is_informational() && end) {
+    pub(super) fn status(kind: ResponseKind, end: bool) -> Result<(), Malformed> {
+        if kind == ResponseKind::HandOff(crate::HandOff::Upgrade) || (kind.is_interim() && end) {
             Err(Malformed::Status)
         } else {
             Ok(())
@@ -437,6 +442,7 @@ impl ResponseFraming {
         match kind {
             ResponseKind::Body => Self::Body(length),
             ResponseKind::HandOff(_) => Self::Tunnel,
+            ResponseKind::Continue | ResponseKind::Interim => Self::Interim,
             ResponseKind::Head | ResponseKind::NotModified | ResponseKind::NoBody => Self::Empty,
         }
     }
@@ -444,7 +450,7 @@ impl ResponseFraming {
     pub(super) fn data_length(self) -> Option<u64> {
         match self {
             Self::Body(length) => length,
-            Self::Empty => Some(0),
+            Self::Empty | Self::Interim => Some(0),
             Self::Tunnel => None,
         }
     }
@@ -476,7 +482,7 @@ impl From<crate::Status> for StatusField {
 pub(super) fn check_response(
     list: CompleteSection<'_>,
     method: Kind,
-) -> Result<(StatusField, ResponseFraming), Malformed> {
+) -> Result<(StatusField, ResponseKind, ResponseFraming), Malformed> {
     let mut status = None;
     let mut regular = false;
     let mut content_length = None;
@@ -498,18 +504,21 @@ pub(super) fn check_response(
                 .filter(|_| digits)
                 .and_then(crate::Status::new);
             let code = value.ok_or(Malformed::Status)?;
-            ResponseFraming::status(code, false)?;
+            let kind = response_kind(method, code);
+            ResponseFraming::status(kind, false)?;
             let field = StatusField {
                 status: code,
                 sensitive: f.sensitive,
             };
-            status = Some((field, response_kind(method, code)));
+            status = Some((field, kind));
             continue;
         }
         regular = true;
         check_response_field(&f)?;
         // RFC 9110 section 9.3.6 ignores Content-Length on a tunnel.
-        if f.name == b"content-length" && !matches!(status, Some((_, ResponseKind::HandOff(_)))) {
+        if crate::fields::Role::of(f.name) == crate::fields::Role::Length
+            && !matches!(status, Some((_, ResponseKind::HandOff(_))))
+        {
             crate::grammar::add_content_length(&mut content_length, f.value)
                 .map_err(|_| Malformed::ContentLength)?;
         }
@@ -520,10 +529,10 @@ pub(super) fn check_response(
     // have no content, with the 204 as an example, that it may have a length other than zero. So
     // the length of a 204 is accepted and has no effect, as in HTTP/1.1. The same words can be
     // read to cover a 1xx, which has no content either. Refusing that one is our choice.
-    if field.status.is_informational() && content_length.is_some() {
+    if kind.is_interim() && content_length.is_some() {
         return Err(Malformed::ContentLength);
     }
-    Ok((field, ResponseFraming::new(kind, content_length)))
+    Ok((field, kind, ResponseFraming::new(kind, content_length)))
 }
 
 // The missing stream end takes precedence, even if HPACK discarded fields.
@@ -686,6 +695,26 @@ mod tests {
             (b"host", b"example.com"),
         ];
         assert_eq!(map(connect, false).err(), Some(Malformed::Authority));
+    }
+
+    #[test]
+    fn trace_requires_an_empty_request() {
+        let trace: &[(&[u8], &[u8])] = &[
+            (b":method", b"TRACE"),
+            (b":scheme", b"https"),
+            (b":authority", b"a"),
+            (b":path", b"/"),
+        ];
+        assert!(map(trace, true).is_ok());
+        assert_eq!(
+            map(trace, false).err(),
+            Some(Malformed::Http(PeerError::TraceBody))
+        );
+        for length in [b"0", b"1"] {
+            let mut fields = trace.to_vec();
+            fields.push((b"content-length", length));
+            assert_eq!(map(&fields, false).is_ok(), length == b"0");
+        }
     }
 
     #[test]

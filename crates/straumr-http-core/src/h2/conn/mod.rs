@@ -2494,14 +2494,6 @@ impl<R: Role> Connection<R> {
     /// at fault also ended the stream, so that nothing can follow it.
     fn reset_for_peer(&mut self, stream: StreamId, error: StreamError, ended: bool) -> Handled {
         let code = error.code();
-        let rejection_only = if let StreamError::Fields(reason) = error
-            && R::CLIENT
-        {
-            self.events.push_back(Queued::Rejected { stream, reason });
-            code == ErrorCode::CANCEL
-        } else {
-            false
-        };
         let paid = self.charge_reset(stream);
         self.answer(&Frame::RstStream { stream, code })?;
         if let Some(mut s) = self.streams.remove(&stream) {
@@ -2510,12 +2502,10 @@ impl<R: Role> Connection<R> {
             }
             self.remember(stream, &s);
             self.release_connection(s.credit.retire());
-            if !rejection_only {
-                self.events.push_back(Queued::Reset {
-                    stream,
-                    outcome: ResetOutcome::Other(ResetCause::Local(error)),
-                });
-            }
+            self.events.push_back(Queued::Reset {
+                stream,
+                outcome: ResetOutcome::Other(ResetCause::Local(error)),
+            });
         }
         Ok((Step::Nothing, paid))
     }

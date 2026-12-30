@@ -52,121 +52,150 @@ impl UpgradeOffer {
     }
 }
 
-pub(super) struct RequestSetup {
-    pub(super) context: crate::ResponseContext,
-    pub(super) has_host: bool,
-    pub(super) expect: Continue,
-    pub(super) complete: bool,
-    pub(super) body: OutgoingBody,
-    pub(super) close: bool,
-    pub(super) offer: UpgradeOffer,
-}
-impl RequestSetup {
-    pub(super) fn prepare(
-        self,
-        admission: Admission,
-    ) -> Result<(RequestPlan, Encoder), UsageError> {
-        if !self.has_host {
-            return Err(UsageError::MissingHost);
+impl crate::Submission<'_> {
+    fn check(self) -> Result<(crate::out::request::RequestFacts, usize), UsageError> {
+        use crate::FieldSection;
+        let request = self.request;
+        request.validate()?;
+        let mut facts = request.facts;
+        let mut size = request.fields().len();
+        for (group, section, offset) in [
+            (self.fields, request.section(), request.field_count()),
+            (
+                self.generated,
+                FieldSection::Generated,
+                request.generated as usize,
+            ),
+        ] {
+            for (i, f) in group.iter().enumerate() {
+                let locate = |e: UsageError| e.at(section, offset + i);
+                let name = std::str::from_utf8(f.name)
+                    .map_err(|_| locate(UsageError::InvalidHeaderName))?;
+                facts
+                    .observe(request.method(), name, f.value, f.sensitive)
+                    .map_err(locate)?;
+                size = field_layout(size, f.name.len(), f.value.len(), usize::MAX)
+                    .map_err(locate)?
+                    .1;
+            }
         }
-        if self.expect == Continue::Wait && self.complete {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ExpectNeedsStream,
-            ));
-        }
-        let method = self.context.method;
-        let expects_body = method.announce_empty();
-        let encoder = match self.body {
-            OutgoingBody::Empty | OutgoingBody::Full(0) if !expects_body => Encoder::Discard,
-            OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
-            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
-            OutgoingBody::Chunked => Encoder::Chunked,
-        };
-        // RFC 9110 section 9.3.6: a CONNECT request has no content. One proxy
-        // would read it as a body, another as the start of the tunnel or, once it
-        // has refused the tunnel, as the next request.
-        // TRACE also forbids content (RFC 9110 section 9.3.8).
-        if (method == Kind::Connect && encoder != Encoder::Discard)
-            || (method == Kind::Trace && !encoder.is_empty())
-        {
-            return Err(UsageError::BodyNotAllowed);
-        }
-        // RFC 9110 section 10.1.1 also applies to a manually supplied Expect.
-        if self.expect != Continue::Absent && encoder.is_empty() {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ContinueNeedsBody,
-            ));
-        }
-        let upload = if self.complete {
-            ReqWrite::Sent
-        } else {
-            ReqWrite::Streaming(
-                BodyToken::issue(),
-                encoder,
-                ContinueState::new(self.expect == Continue::Wait),
-            )
-        };
-        let plan = RequestPlan {
-            context: self.context,
-            persistence: if self.close {
-                Persistence::CloseAfter(CloseReason::Connection)
-            } else {
-                Persistence::KeepAlive
-            },
-            offer: self.offer,
-            upload,
-        };
-        if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::NotPipelinable,
-            ));
-        }
-        Ok((plan, encoder))
+        Ok((facts, size))
     }
 }
 
-pub(super) fn write_request(
+fn prepare(
     request: &Request,
+    facts: crate::out::request::RequestFacts,
     admission: Admission,
-    authorization: Option<&[u8]>,
-    out: &mut Vec<u8>,
-) -> Result<RequestPlan, UsageError> {
-    let login = authorization
-        .map(|value| {
-            request
-                .check_proxy_authorization(value)
-                .map(|len| (value, len))
-        })
-        .transpose()?;
+) -> Result<(RequestPlan, Encoder), UsageError> {
     let form = request.form.ok_or(UsageError::InvalidTarget)?;
-    let (plan, mut encoder) = RequestSetup {
-        context: crate::ResponseContext::new(request.method().into(), form == TargetForm::Absolute),
-        has_host: request.has_host,
-        expect: request.expect_continue,
-        complete: request.body.bytes().is_some(),
-        body: request.body.outgoing(),
-        close: request.close,
+    let context =
+        crate::ResponseContext::new(request.method().into(), form == TargetForm::Absolute);
+    let complete = request.body.bytes().is_some();
+    if !facts.has_host {
+        return Err(UsageError::MissingHost);
+    }
+    if facts.expect == Continue::Wait && complete {
+        return Err(UsageError::InvalidState(
+            crate::InvalidState::ExpectNeedsStream,
+        ));
+    }
+    let method = context.method;
+    use crate::message::Announced;
+    let encoder = match request
+        .body
+        .outgoing()
+        .announce_request(method, facts.expect != Continue::Absent)?
+    {
+        Announced::Nothing => Encoder::Discard,
+        Announced::Length(n) => Encoder::Length(BodyLength::new(n)),
+        Announced::Unmeasured => Encoder::Chunked,
+    };
+    let upload = if complete {
+        ReqWrite::Sent
+    } else {
+        ReqWrite::Streaming(
+            BodyToken::issue(),
+            encoder,
+            ContinueState::new(facts.expect == Continue::Wait),
+        )
+    };
+    let plan = RequestPlan {
+        context,
+        persistence: if request.close {
+            Persistence::CloseAfter(CloseReason::Connection)
+        } else {
+            Persistence::KeepAlive
+        },
         offer: UpgradeOffer::from_request(request),
+        upload,
+    };
+    if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
+        return Err(UsageError::InvalidState(
+            crate::InvalidState::NotPipelinable,
+        ));
     }
-    .prepare(admission)?;
-    write_request_line(
-        out,
-        request.method().as_str().as_bytes(),
-        request.target().as_bytes(),
-    );
-    out.extend_from_slice(request.fields());
-    push_framing(out, encoder);
-    if request.close {
-        out.extend_from_slice(crate::wire::CLOSE);
+    Ok((plan, encoder))
+}
+
+impl ClientConn {
+    pub(super) fn write_request(
+        &self,
+        input: crate::Submission<'_>,
+        out: &mut impl crate::Output,
+    ) -> Result<(Admission, RequestPlan), UsageError> {
+        let (facts, size) = input.check()?;
+        let admission = self.admission()?;
+        let crate::Submission {
+            request,
+            fields,
+            generated,
+        } = input;
+        let (plan, encoder) = prepare(request, facts, admission)?;
+        // Measure the framing through the writer itself. Even an output
+        // with exactly enough space can accept the head without growing
+        // while a borrowed credential is in its storage.
+        struct Count(usize);
+        impl crate::Output for Count {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+        }
+        let mut framing = Count(0);
+        push_framing(&mut framing, encoder);
+        let close = if request.close {
+            crate::wire::CLOSE.len()
+        } else {
+            0
+        };
+        let total = request_line_len(request.method().as_str().len(), request.target().len())
+            .checked_add(size)
+            .and_then(|n| n.checked_add(framing.0 + close + 2))
+            .and_then(|n| n.checked_add(request.body_bytes().map_or(0, <[u8]>::len)))
+            .filter(|&n| n <= out.remaining_capacity())
+            .ok_or(UsageError::HeadersTooLarge)?;
+        out.reserve(total);
+        write_request_line(
+            out,
+            request.method().as_str().as_bytes(),
+            request.target().as_bytes(),
+        );
+        out.put(request.fields());
+        for f in fields {
+            write_field(out, f.name, f.value);
+        }
+        push_framing(out, encoder);
+        if request.close {
+            out.put(crate::wire::CLOSE);
+        }
+        for f in generated {
+            write_field(out, f.name, f.value);
+        }
+        out.put(b"\r\n");
+        if let OutBody::Full(b) = &request.body {
+            // A buffered request is measured from this very slice.
+            out.put(b);
+        }
+        Ok((admission, plan))
     }
-    if let Some((value, len)) = login {
-        // A buffered request body always uses fixed length framing.
-        out.reserve(len + 2 + request.body_bytes().map_or(0, <[u8]>::len));
-        write_field(out, crate::fields::PROXY_AUTHORIZATION, value);
-    }
-    out.extend_from_slice(b"\r\n");
-    if let OutBody::Full(b) = &request.body {
-        encoder.write(b, out)?;
-    }
-    Ok(plan)
 }

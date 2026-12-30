@@ -1,7 +1,6 @@
-//! The Tier-3 writer and the standalone chunked decoder against the paths
-//! they share code with.
+//! Borrowed and stored fields, and the standalone chunked decoder.
 //!
-//! - `ServerConn::write_head` (borrowed fields, any `Output`) must write the
+//! - `ServerConn::prepare_response` (borrowed fields, any `Output`) must write the
 //!   same bytes as `respond` for the equivalent `Response`, fail with the
 //!   same error, and leave the connection in the same state.
 //! - `ChunkedDecoder` must decode exactly what a `ServerConn` decodes from a
@@ -149,17 +148,19 @@ proptest! {
 
         let (mut a, mut b) = (ready(request), ready(request));
         let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
-        let ra = a.respond_into(&response, date, &mut out_a);
-        let rb = b.write_head(&head, date, &mut out_b);
+        let ra = a.prepare_response(&response).map(|prepared| prepared.commit(date, &mut out_a));
+        let rb = b.prepare_response(&head).map(|prepared| prepared.commit(date, &mut out_b));
         prop_assert_eq!(ra.is_ok(), rb.is_ok(), "{:?} vs {:?}", ra, rb);
         if let (Err(ea), Err(eb)) = (&ra, &rb) {
             prop_assert_eq!(ea, eb);
             prop_assert!(out_b.is_empty());
         }
-        if let Ok(BodyPlan::Raw(n)) = rb && let Body::Full(bytes) = &body {
-prop_assert_eq!(n,bytes.len() as u64);
-                out_b.extend_from_slice(bytes);
-
+        if let Ok(BodyPlan::Raw(n)) = rb {
+            prop_assert_eq!(ra, Ok(BodyPlan::Raw(n)));
+            let bytes = response.body_bytes().unwrap();
+            prop_assert_eq!(n, bytes.len() as u64);
+            out_a.extend_from_slice(bytes);
+            out_b.extend_from_slice(bytes);
         }
         if let Ok(BodyPlan::Stream(token_b)) = rb {
             let Ok(BodyPlan::Stream(token_a)) = ra else { panic!("expected stream") };
@@ -206,8 +207,8 @@ prop_assert_eq!(n,bytes.len() as u64);
         };
         let (mut a, mut b) = (ready(request), ready(request));
         let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
-        let ra = a.respond_into(&response, None, &mut out_a);
-        let rb = b.write_head(&head, None, &mut out_b);
+        let ra = a.respond(&response,&mut out_a);
+        let rb = b.prepare_response(&head).map(|prepared|prepared.commit(None,&mut out_b));
         prop_assert_eq!(ra.err(), rb.err());
         prop_assert_eq!(&out_a, &out_b);
         prop_assert_eq!(a.is_upgraded(), b.is_upgraded());

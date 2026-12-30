@@ -19,14 +19,22 @@ impl Drop for Output {
 // Body bytes can queue before the head has left. Keep a single contiguous
 // queue for dispatch accounting, wiping the old storage on every growth.
 impl h1::Output for Output {
-    fn put(&mut self, bytes: &[u8]) {
-        if self.protected && bytes.len() > self.bytes.capacity() - self.bytes.len() {
-            let capacity = (self.bytes.len() + bytes.len()).max(self.bytes.capacity() * 2);
+    fn remaining_capacity(&self) -> usize {
+        isize::MAX as usize - self.bytes.len()
+    }
+    fn reserve(&mut self, additional: usize) {
+        if self.protected && additional > self.bytes.capacity() - self.bytes.len() {
+            let capacity = (self.bytes.len() + additional).max(self.bytes.capacity() * 2);
             let mut grown = Vec::with_capacity(capacity);
             grown.extend_from_slice(&self.bytes);
             straumr_base::wipe::slice(&mut self.bytes);
             self.bytes = grown;
+        } else {
+            self.bytes.reserve(additional);
         }
+    }
+    fn put(&mut self, bytes: &[u8]) {
+        self.reserve(bytes.len());
         self.bytes.extend_from_slice(bytes);
     }
 }
@@ -333,17 +341,9 @@ impl Engine for H1Engine {
             Forward::To(through) => Some(through.authorize(job, &r.method, target)?),
             Forward::Over => return Err(Error::invariant()),
         };
-        // The builder checks each field and keeps the lines, which are then
-        // copied to the output. Repeated in place on an x86-64 desktop, the
-        // build took about 0.4 us with 8 fields and 1 us with 32, in loopback
-        // requests of 15 and 17 us. Part of that is checks any writer needs.
-        // Saving the rest takes a second, borrowed input to the core's writer
-        // that can undo a partly written head; it was not judged worth that.
+        let fields: Vec<_> = r.headers.iter().map(h1::HeaderField::from).collect();
         let mut head = h1::Request::new(r.method.clone(), target)
             .generated_header("host", host.authority().as_str());
-        for (k, v) in &r.headers {
-            head = head.header(k.as_str(), v);
-        }
         if let Some(plan) = r.upload {
             // HTTP/1 can omit framing for an empty request body.
             head = match plan.length {
@@ -354,18 +354,14 @@ impl Engine for H1Engine {
                 head = head.expect_continue();
             }
         }
-        let token = match prepared.as_ref().and_then(|p| p.header.as_ref()) {
-            Some(value) => {
-                self.out.protected = true;
-                self.conn.send_request_with_proxy_authorization(
-                    &head,
-                    value.as_bytes(),
-                    &mut self.out.bytes,
-                )
-            }
-            None => self.conn.send_request(&head, &mut self.out.bytes),
-        }
-        .map_err(not_begun)?;
+        let login = prepared.as_ref().and_then(|p| p.header.as_ref()).map(|v| {
+            h1::HeaderField::sensitive(h1::fields::PROXY_AUTHORIZATION.as_bytes(), v.as_bytes())
+        });
+        self.out.protected = login.is_some();
+        let token = self
+            .conn
+            .send_request(head.with_fields(&fields, login.as_slice()), &mut self.out)
+            .map_err(not_begun)?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }

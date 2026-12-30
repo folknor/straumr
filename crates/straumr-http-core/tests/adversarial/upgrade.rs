@@ -278,7 +278,9 @@ fn upgrade_required_has_the_same_contract_on_each_response_path() {
             }
             let result = match path {
                 0 => conn.respond(&owned, out),
-                1 => conn.write_head(&borrowed, None, out),
+                1 => conn
+                    .prepare_response(&borrowed)
+                    .map(|prepared| prepared.commit(None, out)),
                 _ => conn.prepare_response(&owned).map(|p| p.commit(None, out)),
             };
             assert_eq!(result, expected, "{list:?} path {path}");

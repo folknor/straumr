@@ -138,9 +138,11 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
             .value();
         c.consume_output(usize::MAX);
         let events = headers(&mut c, &mut enc, id, &early, false);
-        let rejected = C::Rejected {
+        let rejected = C::Reset {
             stream: id,
-            reason: Rejection::OverLimit(OverLimit::interim(0)),
+            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+                Rejection::OverLimit(OverLimit::interim(0)),
+            ))),
         };
         if last {
             assert_eq!(events, [C::ResetsSpent, rejected]);
@@ -168,14 +170,7 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
     let bad = [(&b":status"[..], &b"20"[..])];
     let events = headers(&mut c, &mut enc, ids[0], &bad, true);
     assert!(
-        matches!(
-            events[..],
-            [
-                C::ResetsSpent,
-                C::Rejected { .. },
-                C::Reset { stream: 1, .. }
-            ]
-        ),
+        matches!(events[..], [C::ResetsSpent, C::Reset { stream: 1, .. }]),
         "{events:?}"
     );
     assert!(!c.can_open());
@@ -186,7 +181,7 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
     // No other word of it, whatever else is wrong or right.
     let events = headers(&mut c, &mut enc, ids[1], &bad, true);
     assert!(
-        matches!(events[..], [C::Rejected { .. }, C::Reset { stream: 3, .. }]),
+        matches!(events[..], [C::Reset { stream: 3, .. }]),
         "{events:?}"
     );
     assert!(!c.is_done());

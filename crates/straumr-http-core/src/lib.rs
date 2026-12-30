@@ -64,6 +64,7 @@ pub use http_types::{HeaderInput, HeaderMapError};
 mod limits;
 mod memchr;
 mod message;
+pub use message::ContinueState;
 mod method;
 pub use message::{HeaderField, OutgoingBody};
 mod out;
@@ -86,7 +87,7 @@ pub use straumr_base::WithCauses;
 pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
-pub use client::{ClientConn, ClientEvent, ClientLeniency, ContinueState};
+pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
@@ -99,9 +100,9 @@ mod scheme;
 pub use forward::HopByHop;
 pub use headers::{HeaderValues, Headers, ListElements};
 pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits, OverLimit, Setting};
-pub use method::{Method, MethodSet, announce_empty, fallback_method};
+pub use method::{Method, MethodSet, fallback_method};
 #[cfg(feature = "client")]
-pub use out::request::Request;
+pub use out::request::{Request, Submission};
 pub use out::response::Response;
 #[cfg(feature = "client")]
 pub use parse::response::{ParsedResponse, ResponseContext, ResponseHead, parse_response_head};
@@ -118,7 +119,7 @@ pub use raw::{
     parse_request_head,
 };
 pub use scheme::{Scheme, Transport, WebScheme};
-pub use server::{PreparedResponse, Progress, ServerConn, ServerEvent};
+pub use server::{PreparedResponse, Progress, ResponseSource, ServerConn, ServerEvent};
 pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};
 pub use write::{BodyPlan, Output, ResponseHeadRef};
 

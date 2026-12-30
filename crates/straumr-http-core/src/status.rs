@@ -4,15 +4,6 @@ use std::num::NonZeroU16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Status(NonZeroU16);
-/// HTTP/1 handling of the response head before method-specific tunnel checks.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Disposition {
-    Continue,
-    Interim(InterimStatus),
-    Switch,
-    Final(FinalStatus),
-}
-
 /// Method policy applicable when following a redirect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RedirectKind {
@@ -22,15 +13,17 @@ pub enum RedirectKind {
 }
 
 impl Status {
-    pub const fn disposition(self) -> Disposition {
+    const fn handoff_candidate(self) -> Option<HandOff> {
         match self {
-            CONTINUE => Disposition::Continue,
-            SWITCHING_PROTOCOLS => Disposition::Switch,
-            _ => match InterimStatus::new(self.as_u16()) {
-                Some(status) => Disposition::Interim(status),
-                None => Disposition::Final(FinalStatus::new(self.as_u16()).unwrap()),
-            },
+            SWITCHING_PROTOCOLS => Some(HandOff::Upgrade),
+            _ if matches!(self.class(), StatusClass::Success) => Some(HandOff::Tunnel),
+            _ => None,
         }
+    }
+
+    /// Semantics of this response to the given request.
+    pub fn response_to(self, method: &crate::Method) -> ResponseKind {
+        response_kind(Kind::from(method), self)
     }
     pub const fn redirect(self) -> Option<RedirectKind> {
         match self {
@@ -74,12 +67,6 @@ impl Status {
     }
     pub const fn has_complete_representation(self) -> bool {
         self.allows_content() && self.as_u16() != PARTIAL_CONTENT.as_u16()
-    }
-    pub fn hands_off(self, method: &crate::Method) -> bool {
-        matches!(
-            response_kind(Kind::from(method), self),
-            ResponseKind::HandOff(_)
-        )
     }
     /// Empty for unassigned and reserved codes.
     pub const fn reason(self) -> &'static str {
@@ -137,10 +124,7 @@ subset!(RefusalStatus, 400..=599);
 impl FinalStatus {
     /// A candidate still needs the actual request and protocol checked.
     pub const fn handoff_candidate(self) -> Option<HandOff> {
-        match response_kind(Kind::Connect, self.0) {
-            ResponseKind::HandOff(kind) => Some(kind),
-            _ => None,
-        }
+        self.0.handoff_candidate()
     }
     pub const fn switches_protocols(self) -> bool {
         matches!(self.handoff_candidate(), Some(HandOff::Upgrade))
@@ -151,12 +135,9 @@ impl FinalStatus {
 fn disposition_and_content_cover_all_statuses() {
     for code in 100..=599 {
         let status = Status::new(code).unwrap();
-        match status.disposition() {
-            Disposition::Continue => assert_eq!(code, 100),
-            Disposition::Switch => assert_eq!(code, 101),
-            Disposition::Interim(i) => assert!((102..200).contains(&code) && i == code),
-            Disposition::Final(f) => assert!(code >= 200 && f == code),
-        }
+        let kind = status.response_to(&crate::Method::GET);
+        assert_eq!(kind.is_interim(), matches!(code, 100 | 102..=199));
+        assert_eq!(kind == ResponseKind::Continue, code == 100);
         if let Some(f) = FinalStatus::new(code) {
             assert_eq!(f.switches_protocols(), code == 101);
             assert_eq!(
@@ -313,13 +294,20 @@ pub enum ResponseKind {
     Head,
     /// A 304 can describe the length of the selected representation.
     NotModified,
-    /// A 1xx other than 101, or a 204.
+    /// A 100 that may release an upload.
+    Continue,
+    /// Other provisional responses.
+    Interim,
+    /// A 204, or a 304 outside a retrieval request.
     NoBody,
     /// A protocol change on the connection (HTTP/1) or stream (HTTP/2).
     HandOff(HandOff),
 }
 
 impl ResponseKind {
+    pub const fn is_interim(self) -> bool {
+        matches!(self, Self::Continue | Self::Interim)
+    }
     /// Whether the sender may supply Content-Length (RFC 9110 section 8.6)
     /// or, on HTTP/1.1, Transfer-Encoding (RFC 9112 section 6.1).
     #[must_use]
@@ -332,11 +320,18 @@ impl ResponseKind {
 /// A successful CONNECT establishes a tunnel even for status 204.
 #[must_use]
 pub(crate) const fn response_kind(method: Kind, status: Status) -> ResponseKind {
+    match status.handoff_candidate() {
+        Some(HandOff::Upgrade) => return ResponseKind::HandOff(HandOff::Upgrade),
+        Some(HandOff::Tunnel) if matches!(method, Kind::Connect) => {
+            return ResponseKind::HandOff(HandOff::Tunnel);
+        }
+        _ => {}
+    }
     match (method, status.as_u16()) {
-        (_, 101) => ResponseKind::HandOff(HandOff::Upgrade),
-        (Kind::Connect, 200..=299) => ResponseKind::HandOff(HandOff::Tunnel),
-        (_, 100..=199 | 204) => ResponseKind::NoBody,
-        (_, 304) => ResponseKind::NotModified,
+        (_, 100) => ResponseKind::Continue,
+        (_, 102..=199) => ResponseKind::Interim,
+        (Kind::Get | Kind::Head, 304) => ResponseKind::NotModified,
+        (_, 204 | 304) => ResponseKind::NoBody,
         (Kind::Head, _) => ResponseKind::Head,
         _ => ResponseKind::Body,
     }

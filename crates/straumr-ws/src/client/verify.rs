@@ -80,15 +80,15 @@ impl ClientHandshake {
         let status = response.status();
         let headers = response.headers();
         let expected = &self.opening.1;
-        use straumr_http_core::status::Disposition;
-        match status.disposition() {
-            Disposition::Continue | Disposition::Interim(_) => return Ok(None),
-            Disposition::Final(_) => {
+        use straumr_http_core::{HandOff, status::ResponseKind};
+        match response.kind() {
+            ResponseKind::Continue | ResponseKind::Interim => return Ok(None),
+            ResponseKind::HandOff(HandOff::Upgrade) => {}
+            _ => {
                 return Ok(Some(OpeningResponse::Refused(Refusal::new(
                     status, headers,
                 )?)));
             }
-            Disposition::Switch => {}
         }
         let mut upgrade = false;
         let mut connection = Listed::default();

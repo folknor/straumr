@@ -1,21 +1,11 @@
-//! The allocation-free response writer: where serialized bytes go
-//! ([`Output`]), a borrowed description of a response head
-//! ([`ResponseHeadRef`]), and the [`ServerConn`] methods that write into any
-//! `Output`.
-//!
-//! [`ServerConn::respond`] and this writer share one code path, so a head
-//! written here is byte for byte the head `respond` would write for the same
-//! response, with the same validation and framing rules.
+//! Output for HTTP/1 messages and borrowed fields for response preparation.
 
 use std::fmt;
 
 use crate::{
-    OutgoingBody, Response,
+    OutgoingBody,
     body::BodyToken,
-    date::HttpDate,
-    error::UsageError,
     redact::{Hidden, Name},
-    server::ServerConn,
 };
 
 /// Where serialized bytes go.
@@ -94,7 +84,7 @@ impl<O: Output + ?Sized> Output for &mut O {
     }
 }
 
-/// What the caller must do after [`ServerConn::write_head`].
+/// What the caller must do after [`crate::PreparedResponse::commit`].
 ///
 /// # Examples
 ///
@@ -116,22 +106,22 @@ pub enum BodyPlan {
     /// Write the [`OutgoingBody::Full`] bytes as they are, right after the
     /// head; the connection already counts the response as complete.
     Raw(u64),
-    /// Pass this token to [`ServerConn::send_body`] and finish with
-    /// [`ServerConn::end_body`] or [`ServerConn::end_body_with_trailers`].
+    /// Pass this token to [`crate::ServerConn::send_body`] and finish with
+    /// [`crate::ServerConn::end_body`] or [`crate::ServerConn::end_body_with_trailers`].
     Stream(BodyToken),
 }
 
 /// A response head described with borrowed data, for
-/// [`ServerConn::write_head`]: nothing is copied into an owned builder and
+/// [`crate::ServerConn::prepare_response`]: nothing is copied into an owned builder and
 /// nothing is allocated.
 ///
-/// The fields are validated when the head is written, with the same rules as
-/// [`Response::header`]: token names, no framing or connection fields (the
+/// The fields are validated when the head is prepared, with the same rules as
+/// [`crate::Response::header`]: token names, no framing or connection fields (the
 /// connection writes those), no control bytes or surrounding whitespace in
-/// values. A `date` field among them stops a date passed to `write_head`
+/// values. A `date` field among them stops a date passed to `commit`
 /// from being added. `upgrade` names the protocol of a `101 Switching
-/// Protocols`, as [`Response::switching_protocols`] does, or those of a `426
-/// Upgrade Required`, as [`Response::upgrade_required`] does.
+/// Protocols`, as [`crate::Response::switching_protocols`] does, or those of a `426
+/// Upgrade Required`, as [`crate::Response::upgrade_required`] does.
 ///
 /// The struct is built with a literal, so its fields are public and it is
 /// not `#[non_exhaustive]`; use [`ResponseHeadRef::new`] to start from the
@@ -219,130 +209,11 @@ impl<'a> ResponseHeadRef<'a> {
     }
 }
 
-impl ServerConn {
-    /// Writes a response head described by borrowed data into any
-    /// [`Output`] and says how to send the body. Nothing is allocated; the
-    /// validation, framing fields, `connection` handling, and state changes
-    /// are those of [`respond`](Self::respond), and the bytes are the same
-    /// as `respond` would write for the equivalent [`Response`]. `date`, when
-    /// given and the fields set no `date`, is written as `date: <date>`.
-    ///
-    /// After [`BodyPlan::Raw`] write the [`OutgoingBody::Full`] bytes
-    /// yourself (for example with one vectored write of head and body); the
-    /// response then counts as complete. After [`BodyPlan::Stream`] use
-    /// [`send_body`](Self::send_body) and
-    /// [`end_body`](Self::end_body).
-    ///
-    /// # Errors
-    ///
-    /// As [`respond`](Self::respond), with the field errors of
-    /// [`Response::header`] for `fields` and those of
-    /// [`Response::switching_protocols`] for `upgrade`
-    /// ([`UsageError::InvalidHeaderValue`] when it is not a protocol token,
-    /// [`UsageError::UpgradeNotOffered`] for a protocol the request did not offer,
-    /// [`UsageError::DeprecatedProtocol`] for `h2c`), or on a `426` those of
-    /// [`Response::upgrade_required`].
-    /// An `upgrade` on any other status, or a `101` without one, is
-    /// [`UsageError::InvalidState`]. Nothing is written on error.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{BodyPlan, OutgoingBody, ResponseHeadRef, ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET /app.js HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    ///
-    /// let body: &[u8] = b"console.log(1)";
-    /// let fields: &[(&str, &[u8])] = &[("content-type", b"text/javascript")];
-    /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, fields, OutgoingBody::Full(body.len() as u64));
-    /// let mut out = Vec::with_capacity(256);
-    /// let plan = conn.write_head(&head, None, &mut out)?;
-    /// assert_eq!(plan, BodyPlan::Raw(body.len() as u64));
-    /// assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 14\r\ncontent-type: text/javascript\r\n\r\n");
-    /// out.extend_from_slice(body); // or one vectored write of both
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    ///
-    /// ```
-    /// use straumr_http_core::{BodyPlan, OutgoingBody, ResponseHeadRef, ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET /log HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    /// let mut out = Vec::new();
-    /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, &[], OutgoingBody::Chunked);
-    /// let BodyPlan::Stream(token) = conn.write_head(&head, None, &mut out)? else { panic!("expected stream") };
-    /// conn.send_body(token, b"line\n", &mut out)?;
-    /// conn.end_body_with_trailers(token, &[], &mut out)?;
-    /// assert!(out.ends_with(b"5\r\nline\n\r\n0\r\n\r\n"));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn write_head<O: Output + ?Sized>(
-        &mut self,
-        head: &ResponseHeadRef<'_>,
-        date: Option<&HttpDate>,
-        out: &mut O,
-    ) -> Result<BodyPlan, UsageError> {
-        self.start_response(head, date.map(HttpDate::as_bytes).map(|d| &d[..]), out)
-    }
-
-    /// [`respond`](Self::respond) into any [`Output`], with an optional
-    /// `date` as in [`respond_with_date`](Self::respond_with_date). A full
-    /// body is written after the head; after a [`BodyPlan::Stream`] the
-    /// body continues with
-    /// [`send_body`](Self::send_body) and
-    /// [`end_body`](Self::end_body).
-    ///
-    /// # Errors
-    ///
-    /// As [`respond`](Self::respond).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Output, Response, ServerConn, ServerEvent};
-    ///
-    /// /// A bounded output that refuses to grow past its capacity.
-    /// struct Slab { buf: [u8; 512], len: usize, overflow: bool }
-    ///
-    /// impl Output for Slab {
-    ///     fn put(&mut self, bytes: &[u8]) {
-    ///         match self.buf.get_mut(self.len..self.len + bytes.len()) {
-    ///             Some(dst) => {
-    ///                 dst.copy_from_slice(bytes);
-    ///                 self.len += bytes.len();
-    ///             }
-    ///             None => self.overflow = true, // the owner closes the connection
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    /// let mut slab = Slab { buf: [0; 512], len: 0, overflow: false };
-    /// conn.respond_into(&Response::text(straumr_http_core::FinalStatus::OK, "hi"), None, &mut slab)?;
-    /// assert!(!slab.overflow);
-    /// assert!(slab.buf[..slab.len].ends_with(b"\r\n\r\nhi"));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn respond_into<O: Output + ?Sized>(
-        &mut self,
-        response: &Response,
-        date: Option<&HttpDate>,
-        out: &mut O,
-    ) -> Result<BodyPlan, UsageError> {
-        self.respond_dated(response, date.map(|d| &d.as_bytes()[..]), out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
     use super::*;
-    use crate::{ServerEvent, UsageError};
+    use crate::{HttpDate, Response, ServerConn, ServerEvent, UsageError};
 
     fn conn_after(request: &[u8]) -> ServerConn {
         let mut conn = ServerConn::new();
@@ -366,7 +237,11 @@ mod tests {
             &[("x", b"1")],
             OutgoingBody::Full(3),
         );
-        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::Raw(3)));
+        assert_eq!(
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
+            Ok(BodyPlan::Raw(3))
+        );
         assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nx: 1\r\n\r\n");
         assert_eq!(conn.requests_served(), 1);
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
@@ -377,19 +252,28 @@ mod tests {
         let mut conn = conn_after(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut out = Vec::new();
         let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Full(9));
-        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::None));
+        assert_eq!(
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
+            Ok(BodyPlan::None)
+        );
         assert!(out.ends_with(b"content-length: 9\r\n\r\n"));
 
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
         let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);
-        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::None));
+        assert_eq!(
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
+            Ok(BodyPlan::None)
+        );
         assert_eq!(out, b"HTTP/1.1 204 No Content\r\n\r\n");
         let mut conn = conn_after(GET);
         let head =
             ResponseHeadRef::new(crate::FinalStatus::NOT_MODIFIED, &[], OutgoingBody::Full(1));
         assert_eq!(
-            conn.write_head(&head, None, &mut Vec::new()),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut Vec::new())),
             Err(UsageError::BodyNotAllowed)
         );
     }
@@ -413,7 +297,8 @@ mod tests {
             let mut out = Vec::new();
             let head = ResponseHeadRef::new(crate::FinalStatus::OK, fields, OutgoingBody::Empty);
             assert_eq!(
-                conn.write_head(&head, None, &mut out),
+                conn.prepare_response(&head)
+                    .map(|prepared| prepared.commit(None, &mut out)),
                 Err(err.at(crate::FieldSection::Response, 0)),
                 "{fields:?}"
             );
@@ -443,7 +328,8 @@ mod tests {
             head.upgrade = Some(protocols);
             let mut borrowed = Vec::new();
             conn_after(request)
-                .write_head(&head, None, &mut borrowed)
+                .prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut borrowed))
                 .unwrap();
             assert_eq!(owned, borrowed);
             for field in ["upgrade", "connection"] {
@@ -472,33 +358,42 @@ mod tests {
             OutgoingBody::Empty,
         );
         assert!(matches!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::InvalidState(_))
         ));
         head.upgrade = Some("irc");
         assert_eq!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::UpgradeNotOffered)
         );
         head.upgrade = Some("h2c");
         assert_eq!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::DeprecatedProtocol)
         );
         head.upgrade = Some("a b");
         assert_eq!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::InvalidHeaderValue)
         );
         let mut on_200 = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Empty);
         on_200.upgrade = Some("websocket");
         assert!(matches!(
-            conn.write_head(&on_200, None, &mut out),
+            conn.prepare_response(&on_200)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::InvalidState(_))
         ));
         assert!(out.is_empty());
         head.upgrade = Some("WebSocket");
-        assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::None));
+        assert_eq!(
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
+            Ok(BodyPlan::None)
+        );
         assert_eq!(
             out,
             b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: WebSocket\r\n\r\n"
@@ -572,7 +467,11 @@ mod tests {
                     OutgoingBody::Full(2),
                 )
             };
-            if conn.write_head(&head, None, &mut out) == Ok(BodyPlan::Raw(2)) {
+            if conn
+                .prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out))
+                == Ok(BodyPlan::Raw(2))
+            {
                 out.extend_from_slice(b"no");
             }
             assert_eq!(out, expected.as_bytes(), "{request}");
@@ -587,7 +486,8 @@ mod tests {
         );
         let mut out = Vec::new();
         assert_eq!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::InvalidState(
                 crate::InvalidState::MissingUpgrade
             ))
@@ -607,7 +507,11 @@ mod tests {
             ("a, h2c", UsageError::DeprecatedProtocol),
         ] {
             head.upgrade = Some(protocols);
-            assert_eq!(conn.write_head(&head, None, &mut out), Err(error));
+            assert_eq!(
+                conn.prepare_response(&head)
+                    .map(|prepared| prepared.commit(None, &mut out)),
+                Err(error)
+            );
         }
         assert!(out.is_empty());
     }
@@ -619,7 +523,8 @@ mod tests {
         let mut out = Vec::new();
         let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);
         assert_eq!(
-            conn.write_head(&head, Some(&date), &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(Some(&date), &mut out)),
             Ok(BodyPlan::None)
         );
         assert!(
@@ -633,7 +538,8 @@ mod tests {
         let head =
             ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, fields, OutgoingBody::Empty);
         assert_eq!(
-            conn.write_head(&head, Some(&date), &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(Some(&date), &mut out)),
             Ok(BodyPlan::None)
         );
         assert!(!out.windows(4).any(|w| w == b"1970"));
@@ -654,7 +560,11 @@ mod tests {
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(h)) if h.path() == "/b"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
         let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Chunked);
-        let BodyPlan::Stream(second) = conn.write_head(&head, None, &mut out).unwrap() else {
+        let BodyPlan::Stream(second) = conn
+            .prepare_response(&head)
+            .map(|prepared| prepared.commit(None, &mut out))
+            .unwrap()
+        else {
             panic!("expected stream")
         };
         out.clear();
@@ -685,7 +595,11 @@ mod tests {
         assert!(conn.response_body_length().is_none());
         let mut out = Vec::new();
         let response = Response::new(crate::FinalStatus::OK).content_length(3);
-        let BodyPlan::Stream(token) = conn.respond_head_only(&response, &mut out).unwrap() else {
+        let BodyPlan::Stream(token) = conn
+            .prepare_response(&response)
+            .map(|prepared| prepared.commit(None, &mut out))
+            .unwrap()
+        else {
             panic!("expected stream")
         };
         let mut pending = conn.response_body_length().unwrap();
@@ -715,8 +629,10 @@ mod tests {
     fn test_body_token_rejects_replaced_and_foreign_streams() {
         fn start(conn: &mut ServerConn) -> BodyToken {
             let response = Response::new(crate::FinalStatus::OK).content_length(1);
-            let BodyPlan::Stream(token) =
-                conn.respond_head_only(&response, &mut Vec::new()).unwrap()
+            let BodyPlan::Stream(token) = conn
+                .prepare_response(&response)
+                .map(|prepared| prepared.commit(None, &mut Vec::new()))
+                .unwrap()
             else {
                 panic!("expected stream")
             };
@@ -767,11 +683,16 @@ mod tests {
             Err(UsageError::InvalidState(_))
         ));
         let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Length(3));
-        let BodyPlan::Stream(token) = conn.write_head(&head, None, &mut out).unwrap() else {
+        let BodyPlan::Stream(token) = conn
+            .prepare_response(&head)
+            .map(|prepared| prepared.commit(None, &mut out))
+            .unwrap()
+        else {
             panic!("expected stream")
         };
         assert!(matches!(
-            conn.write_head(&head, None, &mut out),
+            conn.prepare_response(&head)
+                .map(|prepared| prepared.commit(None, &mut out)),
             Err(UsageError::InvalidState(_))
         ));
         conn.send_body(token, b"ab", &mut out).unwrap();

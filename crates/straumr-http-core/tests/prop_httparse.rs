@@ -134,16 +134,18 @@ fn stricter_reason(e: PeerError, head: &Head) -> Option<&'static str> {
         PeerError::ConflictingFraming => {
             "Content-Length with Transfer-Encoding refused (RFC 9112 6.1)"
         }
-        PeerError::ConnectBody
-            if head.method == b"CONNECT"
-                && head.fields.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case(b"transfer-encoding")
-                        || (name.eq_ignore_ascii_case(b"content-length")
-                            && value.iter().all(u8::is_ascii_digit)
-                            && value.iter().any(|&digit| digit != b'0'))
-                }) =>
+        PeerError::ConnectBody | PeerError::TraceBody
+            if matches!(
+                (e, head.method.as_slice()),
+                (PeerError::ConnectBody, b"CONNECT") | (PeerError::TraceBody, b"TRACE")
+            ) && head.fields.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"transfer-encoding")
+                    || (name.eq_ignore_ascii_case(b"content-length")
+                        && value.iter().all(u8::is_ascii_digit)
+                        && value.iter().any(|&digit| digit != b'0'))
+            }) =>
         {
-            "CONNECT requests have no content (RFC 9110 9.3.6)"
+            "CONNECT and TRACE requests have no content (RFC 9110 9.3.6 and 9.3.8)"
         }
         PeerError::InvalidTransferEncoding => {
             "Transfer-Encoding must end in one chunked (RFC 9112 6.3)"
@@ -313,6 +315,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
                 "DuplicateContentLength",
                 "ConflictingFraming",
                 "ConnectBody",
+                "TraceBody",
                 "InvalidTransferEncoding",
                 "UnsupportedTransferEncoding",
                 "TransferEncodingInHttp10",

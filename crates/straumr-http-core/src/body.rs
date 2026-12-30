@@ -550,11 +550,6 @@ pub(crate) enum Encoder {
 }
 
 impl Encoder {
-    #[cfg(feature = "client")]
-    pub(crate) fn is_empty(self) -> bool {
-        matches!(self, Self::Discard | Self::Length(BodyLength(0)))
-    }
-
     pub(crate) fn write<O: Output + ?Sized>(
         &mut self,
         data: &[u8],

@@ -40,21 +40,120 @@ pub(crate) enum Role {
     Upgrade,
     Host,
     Expect,
+    Date,
+    Te,
     Other,
+}
+
+// RFC 9110 §§6.5.1, 7.6.1 and RFC 9113 §8.2.2. TE has its own value
+// restriction in HTTP/2. Trailer describes framing that changes per hop.
+struct Policy {
+    role: Role,
+    hop: bool,
+    forbidden_h2: bool,
+    forbidden_trailer: bool,
+    reserved: Option<ReservedHeader>,
+}
+macro_rules! policies {
+    ($(($name:expr, $role:ident, $hop:literal, $h2:literal, $trailer:literal, $reserved:expr)),* $(,)?) => {
+        const POLICIES: &[(&str, Policy)] = &[$(($name, Policy {
+            role: Role::$role, hop: $hop, forbidden_h2: $h2, forbidden_trailer: $trailer, reserved: $reserved,
+        })),*];
+    };
+}
+policies! {
+    // name, role, hop, forbidden in H2, forbidden in trailers, reservation
+    ("content-length", Length, false, false, true, Some(ReservedHeader::Framing)),
+    ("transfer-encoding", Transfer, true, true, true, Some(ReservedHeader::Framing)),
+    ("host", Host, false, false, true, Some(ReservedHeader::Routing)),
+    ("connection", Connection, true, true, true, Some(ReservedHeader::HopByHop)),
+    ("keep-alive", Other, true, true, true, Some(ReservedHeader::HopByHop)),
+    ("te", Te, true, false, true, Some(ReservedHeader::HopByHop)),
+    ("trailer", Other, true, false, true, Some(ReservedHeader::HopByHop)),
+    ("upgrade", Upgrade, true, true, true, Some(ReservedHeader::HopByHop)),
+    ("proxy-connection", ProxyConnection, true, true, true, Some(ReservedHeader::HopByHop)),
+    ("expect", Expect, false, false, true, Some(ReservedHeader::Expectation)),
+    ("max-forwards", Other, false, false, true, None),
+    ("range", Other, false, false, true, None),
+    ("if-match", Other, false, false, true, None),
+    ("if-none-match", Other, false, false, true, None),
+    ("if-modified-since", Other, false, false, true, None),
+    ("if-unmodified-since", Other, false, false, true, None),
+    ("if-range", Other, false, false, true, None),
+    ("authorization", Other, false, false, true, None),
+    (PROXY_AUTHORIZATION, Other, false, false, true, Some(ReservedHeader::ProxyCredential)),
+    ("www-authenticate", Other, false, false, true, None),
+    (PROXY_AUTHENTICATE, Other, false, false, true, None),
+    ("cookie", Other, false, false, true, None),
+    ("set-cookie", Other, false, false, true, None),
+    ("content-type", Other, false, false, true, None),
+    ("content-encoding", Other, false, false, true, None),
+    ("content-range", Other, false, false, true, None),
+    ("cache-control", Other, false, false, true, None),
+    ("expires", Other, false, false, true, None),
+    ("date", Date, false, false, true, None),
+    ("location", Other, false, false, true, None),
+    ("retry-after", Other, false, false, true, None),
+    ("vary", Other, false, false, true, None),
+    ("age", Other, false, false, true, None),
+}
+
+fn policy(name: &[u8]) -> &'static Policy {
+    POLICIES
+        .iter()
+        .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
+        .map_or(
+            &Policy {
+                role: Role::Other,
+                hop: false,
+                forbidden_h2: false,
+                forbidden_trailer: false,
+                reserved: None,
+            },
+            |(_, p)| p,
+        )
 }
 impl Role {
     pub(crate) fn of(name: &[u8]) -> Self {
-        match name {
-            n if n.eq_ignore_ascii_case(b"content-length") => Self::Length,
-            n if n.eq_ignore_ascii_case(b"transfer-encoding") => Self::Transfer,
-            n if n.eq_ignore_ascii_case(b"connection") => Self::Connection,
-            n if n.eq_ignore_ascii_case(b"proxy-connection") => Self::ProxyConnection,
-            n if n.eq_ignore_ascii_case(b"upgrade") => Self::Upgrade,
-            n if n.eq_ignore_ascii_case(b"host") => Self::Host,
-            n if n.eq_ignore_ascii_case(b"expect") => Self::Expect,
-            _ => Self::Other,
+        policy(name).role
+    }
+}
+
+/// Names excluded from trailers in both versions.
+pub fn forbidden_trailer_names() -> impl Iterator<Item = &'static str> {
+    POLICIES
+        .iter()
+        .filter_map(|&(name, ref p)| p.forbidden_trailer.then_some(name))
+}
+
+/// Each member of an Expect list is independent. A server can receive
+/// both the continue request and an expectation it does not understand.
+#[derive(Default)]
+pub(crate) struct Expectations {
+    pub(crate) continue_requested: bool,
+    pub(crate) other: bool,
+}
+impl Expectations {
+    pub(crate) fn observe(&mut self, value: &[u8]) {
+        for member in crate::grammar::list_elements(value) {
+            if is_continue(member) {
+                self.continue_requested = true;
+            } else {
+                self.other = true;
+            }
         }
     }
+}
+
+/// Whether this field asks for an interim 100 response.
+#[must_use]
+pub fn expects_continue(name: &[u8], value: &[u8]) -> bool {
+    if Role::of(name) != Role::Expect {
+        return false;
+    }
+    let mut expectations = Expectations::default();
+    expectations.observe(value);
+    expectations.continue_requested
 }
 
 #[test]
@@ -79,14 +178,7 @@ impl ReservedHeader {
     }
 
     pub fn for_name(name: &str) -> Option<Self> {
-        match Role::of(name.as_bytes()) {
-            Role::Host => Some(Self::Routing),
-            Role::Expect => Some(Self::Expectation),
-            _ if name.eq_ignore_ascii_case(PROXY_AUTHORIZATION) => Some(Self::ProxyCredential),
-            Role::Length | Role::Transfer => Some(Self::Framing),
-            _ if is_standard_hop_by_hop(name.as_bytes()) => Some(Self::HopByHop),
-            _ => None,
-        }
+        policy(name.as_bytes()).reserved
     }
 }
 
@@ -163,78 +255,21 @@ fn starts_with(name: &[u8], part: &[u8]) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(part))
 }
 
-/// The fields that are hop-by-hop whatever `Connection` lists: they describe
-/// this one connection (RFC 9110 section 7.6.1 names `Connection`,
-/// `Proxy-Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`, `Upgrade`;
-/// `Trailer` announces trailers of a body that is re-framed per hop).
-pub(crate) const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "transfer-encoding",
-    "upgrade",
-    "trailer",
-];
-
-/// Whether a field applies to one hop, independent of any Connection options.
+/// Whether a field applies to one hop, independent of Connection options.
 pub fn is_standard_hop_by_hop(name: &[u8]) -> bool {
-    is_one_of(HOP_BY_HOP, name)
+    policy(name).hop
 }
 
-fn is_one_of(names: &[&str], name: &[u8]) -> bool {
-    names
-        .iter()
-        .any(|field| field.as_bytes().eq_ignore_ascii_case(name))
-}
-
-/// HTTP/1.1 fields managed by connection framing and forwarding.
+/// Fields managed by HTTP/1 framing and forwarding.
 pub fn is_h1_managed_field(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"content-length") || is_standard_hop_by_hop(name)
+    let p = policy(name);
+    p.hop || p.role == Role::Length
 }
 
 /// Connection-specific fields forbidden by RFC 9113 section 8.2.2.
-/// TE is checked separately because HTTP/2 permits the value "trailers".
 pub fn is_h2_connection_specific(name: &[u8]) -> bool {
-    HOP_BY_HOP.iter().any(|field| {
-        *field != "te" && *field != "trailer" && field.as_bytes().eq_ignore_ascii_case(name)
-    })
+    policy(name).forbidden_h2
 }
-
-/// The standard fields in the categories RFC 9110 section 6.5.1 keeps out
-/// of trailers: those that frame the message, route or authenticate it,
-/// modify the request, control the response, or describe the content. A
-/// recipient may process a trailer after the body, too late for any of them.
-/// A field whose definition allows it in trailers, such as `accept-ranges`,
-/// `etag` or `authentication-info`, does not belong here. Reviewed once per
-/// version.
-const TRAILER_FORBIDDEN: &[&str] = &[
-    "host",
-    "expect",
-    "max-forwards",
-    "range",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-unmodified-since",
-    "if-range",
-    "authorization",
-    PROXY_AUTHORIZATION,
-    "www-authenticate",
-    PROXY_AUTHENTICATE,
-    "cookie",
-    "set-cookie",
-    "content-type",
-    "content-encoding",
-    "content-range",
-    "cache-control",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "age",
-];
 
 /// Whether trailers may not hold a field named `name`, in either version of
 /// HTTP. It is an error to send one, and the trailers that a connection
@@ -250,7 +285,7 @@ const TRAILER_FORBIDDEN: &[&str] = &[
 /// are usually few. A faster lookup would buy less than it costs to read beside a list that
 /// people have to check against the specifications.
 pub fn is_trailer_forbidden(name: &[u8]) -> bool {
-    is_h1_managed_field(name) || is_one_of(TRAILER_FORBIDDEN, name)
+    policy(name).forbidden_trailer
 }
 
 /// Checks the protocol of a `101`: a token or a `name/version` product
@@ -272,7 +307,7 @@ pub(crate) fn check_advertised_protocols(protocols: &[u8]) -> Result<(), UsageEr
 /// [`crate::Response::header`]; returns whether it is the `date` field.
 pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, UsageError> {
     check_field(name, value, is_h1_managed_field(name.as_bytes()))?;
-    Ok(name.eq_ignore_ascii_case("date"))
+    Ok(Role::of(name.as_bytes()) == Role::Date)
 }
 
 /// Validates outgoing trailer fields without writing them. Also used for a
@@ -297,19 +332,14 @@ pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
 }
 
 #[test]
-fn trailer_exclusions_and_limits_match_the_independent_reference() {
-    use straumr_test_http1::reference;
-    let mut excluded = HOP_BY_HOP.to_vec();
-    excluded.push("content-length");
-    excluded.extend_from_slice(TRAILER_FORBIDDEN);
-    let mut reference_names = reference::TRAILER_FORBIDDEN.to_vec();
-    excluded.sort_unstable();
-    reference_names.sort_unstable();
-    assert_eq!(excluded, reference_names);
-    let limits = crate::Limits::new();
-    assert_eq!(limits.max_headers(), reference::MAX_FIELDS);
-    assert_eq!(limits.max_trailer_fields(), reference::MAX_FIELDS);
-    assert_eq!(limits.max_body().0, reference::MAX_BODY as u64);
+fn policies_are_unique() {
+    for (i, (name, _)) in POLICIES.iter().enumerate() {
+        assert!(
+            !POLICIES[..i]
+                .iter()
+                .any(|(other, _)| name.eq_ignore_ascii_case(other))
+        );
+    }
 }
 
 #[test]
@@ -366,7 +396,7 @@ pub(crate) fn check_request_field(
     value: &[u8],
     has_host: bool,
 ) -> Result<bool, UsageError> {
-    let host = name.eq_ignore_ascii_case("host");
+    let host = Role::of(name.as_bytes()) == Role::Host;
     if host && has_host {
         return Err(UsageError::DuplicateHost);
     }

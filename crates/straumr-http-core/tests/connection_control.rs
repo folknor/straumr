@@ -462,7 +462,7 @@ fn test_client_is_reusable_rules() {
     );
 }
 
-/// `respond_with_date` adds the date, a caller-set `date`
+/// `commit` adds the date, a caller-set `date`
 /// wins, and the cache returns the formatted value.
 #[test]
 fn test_server_respond_with_date_and_caller_date_wins() {
@@ -474,19 +474,18 @@ fn test_server_respond_with_date_and_caller_date_wins() {
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    conn.respond_with_date(
-        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
-        &date,
-        &mut out,
-    )
-    .unwrap();
+    conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT))
+        .map(|prepared| prepared.commit(Some(&date), &mut out))
+        .unwrap();
     let line = format!("date: {date}\r\n");
     assert!(String::from_utf8_lossy(&out).contains(&line));
     at_request_end(&mut conn);
     let mut out = Vec::new();
     let own = Response::new(straumr_http_core::FinalStatus::NO_CONTENT)
         .header("date", "Tue, 15 Nov 1994 08:12:31 GMT");
-    conn.respond_with_date(&own, &date, &mut out).unwrap();
+    conn.prepare_response(&own)
+        .map(|prepared| prepared.commit(Some(&date), &mut out))
+        .unwrap();
     let text = String::from_utf8_lossy(&out);
     assert_eq!(text.matches("date: ").count(), 1, "{text}");
     assert!(text.contains("date: Tue, 15 Nov 1994 08:12:31 GMT"));
@@ -604,7 +603,8 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
                 OutgoingBody::Empty,
             );
             assert_eq!(
-                conn.write_head(&head, None, &mut out),
+                conn.prepare_response(&head)
+                    .map(|prepared| prepared.commit(None, &mut out)),
                 Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response, 0)),
                 "borrowed {spelled}"
             );
@@ -716,7 +716,9 @@ fn a_205_is_declared_empty_or_refused() {
             assert_eq!(conn.feed(request.as_bytes()), request.len());
             at_request_end(&mut conn);
             let mut out = Vec::new();
-            let plan = conn.write_head(&ResponseHeadRef::new(RESET, &[], body), None, &mut out);
+            let plan = conn
+                .prepare_response(&ResponseHeadRef::new(RESET, &[], body))
+                .map(|prepared| prepared.commit(None, &mut out));
             let Some(streams) = streams else {
                 assert_eq!(plan, Err(UsageError::BodyNotAllowed), "{request} {body:?}");
                 assert!(out.is_empty());

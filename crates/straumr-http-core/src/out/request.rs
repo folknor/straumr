@@ -26,6 +26,34 @@ pub(crate) enum Continue {
     Wait,
 }
 
+/// Accumulated across stored and borrowed lines, in wire order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestFacts {
+    pub(crate) has_host: bool,
+    pub(crate) expect: Continue,
+}
+
+impl RequestFacts {
+    pub(crate) fn observe(
+        &mut self,
+        method: &Method,
+        name: &str,
+        value: &[u8],
+        sensitive: bool,
+    ) -> Result<(), UsageError> {
+        self.has_host |= check_request_field(name, value, self.has_host)?;
+        if method == Method::TRACE && crate::fields::trace_credential(name.as_bytes(), sensitive) {
+            return Err(UsageError::TraceCredential);
+        }
+        if self.expect == Continue::Absent
+            && crate::fields::expects_continue(name.as_bytes(), value)
+        {
+            self.expect = Continue::Header;
+        }
+        Ok(())
+    }
+}
+
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
 ///
 /// HTTP/1.1 requires a `Host` field; the connection refuses to send a
@@ -50,16 +78,42 @@ pub struct Request {
     target: String,
     pub(crate) form: Option<crate::TargetForm>,
     fields: FieldLines,
-    generated: u32,
+    pub(crate) generated: u32,
 
     pub(crate) body: OutBody,
     pub(crate) close: bool,
-    pub(crate) has_host: bool,
-    pub(crate) expect_continue: Continue,
+    pub(crate) facts: RequestFacts,
     error: Option<UsageError>,
 }
 
+/// A request with additional fields borrowed until the head is written.
+/// These bytes are copied only to the caller's output.
+#[derive(Clone, Copy)]
+pub struct Submission<'a> {
+    pub(crate) request: &'a Request,
+    pub(crate) fields: &'a [crate::HeaderField<'a>],
+    pub(crate) generated: &'a [crate::HeaderField<'a>],
+}
+impl<'a> From<&'a Request> for Submission<'a> {
+    fn from(request: &'a Request) -> Self {
+        request.with_fields(&[], &[])
+    }
+}
 impl Request {
+    /// Append borrowed fields and driver-generated fields without retaining
+    /// their values. Use a wiping output for credentials.
+    pub fn with_fields<'a>(
+        &'a self,
+        fields: &'a [crate::HeaderField<'a>],
+        generated: &'a [crate::HeaderField<'a>],
+    ) -> Submission<'a> {
+        Submission {
+            request: self,
+            fields,
+            generated,
+        }
+    }
+
     /// A request with `method` and `target`, validated when it is sent:
     /// the method must be a token and the target must be in a form the
     /// method allows (`/path?query`, an absolute URI, `host:port` for
@@ -88,8 +142,10 @@ impl Request {
 
             body: OutBody::Unbuffered(Framing::Empty),
             close: false,
-            has_host: false,
-            expect_continue: Continue::Absent,
+            facts: RequestFacts {
+                has_host: false,
+                expect: Continue::Absent,
+            },
             error,
         }
     }
@@ -273,10 +329,7 @@ impl Request {
             if !hop.forward_request_field(name) {
                 continue;
             }
-            if name.eq_ignore_ascii_case("expect")
-                && !head.expects_continue()
-                && list_elements(value).any(crate::fields::is_continue)
-            {
+            if !head.expects_continue() && crate::fields::expects_continue(name.as_bytes(), value) {
                 // The server side ignored it, so nobody may act on it now.
                 // Extra spaces between compact list members can put the
                 // forwarded line over the same limit it just passed.
@@ -325,38 +378,26 @@ impl Request {
     /// ```
     #[must_use]
     pub fn header(self, name: &str, value: impl crate::HeaderInput) -> Self {
-        let section = if self.method == Method::CONNECT {
+        let section = self.section();
+        self.add_field(section, name, value)
+    }
+
+    pub(crate) fn section(&self) -> crate::FieldSection {
+        if self.method == Method::CONNECT {
             crate::FieldSection::Connect
         } else {
             crate::FieldSection::Request
-        };
-        self.add_field(section, name, value)
+        }
+    }
+
+    pub(crate) fn field_count(&self) -> usize {
+        (self.fields.count() - self.generated) as usize
     }
     /// Add a driver-generated field. These fields are numbered separately
     /// from application fields and undergo the same validation.
     #[must_use]
     pub fn generated_header(self, name: &str, value: impl crate::HeaderInput) -> Self {
         self.add_field(crate::FieldSection::Generated, name, value)
-    }
-
-    fn check_field(&self, name: &str, value: &[u8], sensitive: bool) -> Result<bool, UsageError> {
-        let host = check_request_field(name, value, self.has_host)?;
-        if self.method == Method::TRACE
-            && crate::fields::trace_credential(name.as_bytes(), sensitive)
-        {
-            return Err(UsageError::TraceCredential);
-        }
-        Ok(host)
-    }
-
-    pub(crate) fn check_proxy_authorization(&self, value: &[u8]) -> Result<usize, UsageError> {
-        let name = crate::fields::PROXY_AUTHORIZATION;
-        self.check_field(name, value, true)
-            .and_then(|_| {
-                crate::wire::field_layout(self.fields().len(), name.len(), value.len(), usize::MAX)
-            })
-            .map(|(_, end)| end - self.fields().len())
-            .map_err(|error| error.at(crate::FieldSection::Generated, self.generated as usize))
     }
 
     fn add_field(
@@ -367,19 +408,11 @@ impl Request {
     ) -> Self {
         if self.error.is_none() {
             let value = input.as_ref();
-            match self.check_field(name, value, input.is_sensitive()) {
-                Err(e) => self.error = Some(e),
-                Ok(host) => {
-                    self.error = self.fields.push(name, value).err();
-                    self.has_host |= host;
-                    if self.expect_continue == Continue::Absent
-                        && name.eq_ignore_ascii_case("expect")
-                        && list_elements(value).any(crate::fields::is_continue)
-                    {
-                        self.expect_continue = Continue::Header;
-                    }
-                }
-            }
+            self.error = self
+                .facts
+                .observe(&self.method, name, value, input.is_sensitive())
+                .and_then(|()| self.fields.push(name, value))
+                .err();
             let generated = section == crate::FieldSection::Generated;
             if let Some(error) = self.error {
                 let index = if generated {
@@ -490,10 +523,10 @@ impl Request {
     /// ```
     #[must_use]
     pub fn expect_continue(mut self) -> Self {
-        if self.expect_continue == Continue::Absent {
+        if self.facts.expect == Continue::Absent {
             self = self.header("expect", crate::fields::CONTINUE_EXPECTATION);
         }
-        self.expect_continue = Continue::Wait;
+        self.facts.expect = Continue::Wait;
         self
     }
 
@@ -665,9 +698,14 @@ mod tests {
                 .validate()
                 .unwrap_err();
             let mut out = Vec::new();
-            let result = ClientConn::new().send_request_with_proxy_authorization(
-                &request,
-                value.as_bytes(),
+            let result = ClientConn::new().send_request(
+                request.with_fields(
+                    &[],
+                    &[crate::HeaderField::sensitive(
+                        name.as_bytes(),
+                        value.as_bytes(),
+                    )],
+                ),
                 &mut out,
             );
             assert_eq!(result, Err(expected));
@@ -678,7 +716,16 @@ mod tests {
             .body(b"abc".to_vec());
         let mut out = Vec::new();
         ClientConn::new()
-            .send_request_with_proxy_authorization(&request, b"Basic dTpw", &mut out)
+            .send_request(
+                request.with_fields(
+                    &[],
+                    &[crate::HeaderField::sensitive(
+                        name.as_bytes(),
+                        b"Basic dTpw",
+                    )],
+                ),
+                &mut out,
+            )
             .unwrap();
         assert!(out.ends_with(b"proxy-authorization: Basic dTpw\r\n\r\nabc"));
     }
@@ -752,7 +799,7 @@ mod tests {
             Request::get("/").header("host", "a b").error(),
             Some(UsageError::InvalidHost.at(crate::FieldSection::Request, 0))
         );
-        assert!(Request::get("/").header("host", "a").has_host);
+        assert!(Request::get("/").header("host", "a").facts.has_host);
         assert_eq!(
             Request::get("/").upgrade("a b").error(),
             Some(UsageError::InvalidHeaderValue)

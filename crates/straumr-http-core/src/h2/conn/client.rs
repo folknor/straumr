@@ -13,7 +13,7 @@ pub struct ClientStream {
 impl sealed::Sealed for Client {
     type StreamState = ClientStream;
     fn forbids_request_content(state: &ClientStream) -> bool {
-        matches!(state.method, Kind::Trace | Kind::Connect)
+        state.method.content_refusal().is_some()
     }
     fn sending_trace(state: &ClientStream) -> bool {
         state.method == Kind::Trace
@@ -82,16 +82,16 @@ impl Connection<Client> {
         let Some(section) = self.list.complete() else {
             return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
         };
-        let (status, framing) = match fields::check_response(section, s.role.method) {
+        let (status, kind, framing) = match fields::check_response(section, s.role.method) {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
-        if let Err(reason) = ResponseFraming::status(status.status, end_stream)
-            .and_then(|()| framing.check_end(end_stream))
+        if let Err(reason) =
+            ResponseFraming::status(kind, end_stream).and_then(|()| framing.check_end(end_stream))
         {
             return reject(self, Rejection::Malformed(reason));
         }
-        if status.status.is_informational() {
+        if kind.is_interim() {
             if s.role.interim == self.config.max_interim {
                 let reason = Rejection::OverLimit(OverLimit::interim(self.config.max_interim));
                 return reject(self, reason);
@@ -151,7 +151,9 @@ impl Connection<Client> {
     /// no body follows; otherwise send it with
     /// [`send_data`](Connection::send_data), whose total must match a
     /// `content-length` given here. CONNECT and TRACE have no content.
-    /// Wait for a 2xx response to CONNECT before sending tunnel bytes.
+    /// Empty POST, PUT and PATCH requests get a zero length if omitted.
+    /// CONNECT refuses any declared length. Wait for its 2xx response
+    /// before sending tunnel bytes. An open TRACE requires an explicit zero.
     /// An empty DATA frame can still end the request. TRACE refuses a field
     /// that is marked sensitive or whose name says that it carries credentials,
     /// see [`trace_credential`](crate::fields::trace_credential). Leave out any

@@ -114,10 +114,15 @@ impl Connect {
             .map(|value| (CONNECT_AUTHORIZATION, value.as_bytes()))
             .into_iter()
             .chain(own.map(|(name, value)| (name.as_str(), value.as_bytes())))
+            .map(|(name, value)| straumr_http_core::HeaderField::sensitive(name.as_bytes(), value))
             .collect();
         let mut out = SecretBuf::default();
         self.conn
-            .send_connect(self.authority.view(), &fields, &mut out)
+            .send_request(
+                straumr_http_core::Request::connect(self.authority.view())
+                    .with_fields(&fields, &[]),
+                &mut out,
+            )
             .map_err(Error::InvalidConnect)?;
         Ok(out)
     }

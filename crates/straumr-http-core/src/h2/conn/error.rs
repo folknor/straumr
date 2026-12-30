@@ -236,25 +236,31 @@ impl fmt::Display for Violation {
     }
 }
 
-/// A field section the connection refused, without the application: see
-/// [`Event::Rejected`](super::Event::Rejected).
+/// Why a section was refused. An active stream ends with
+/// [`Event::Reset`](super::Event::Reset). A request refused before admission
+/// is reported by [`Event::Rejected`](super::Event::Rejected).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     /// The message was malformed (RFC 9113 section 8.1.1): reset with
     /// `PROTOCOL_ERROR`.
     Malformed(Malformed),
-    /// A section was over a limit of this side. On both sides that can be
-    /// [`max_header_list_size`](super::Config::try_max_header_list_size). On a client it can
-    /// be [`max_interim`](super::Config::max_interim), for which the stream is reset with
-    /// `CANCEL`. On a server it can be one of the
-    /// [`request_limits`](super::Config::request_limits) for the section written as
-    /// HTTP/1.1, and is what the same request gets there. For a request head see
-    /// [`OversizedHead`](super::OversizedHead). Otherwise the stream is reset with
-    /// `PROTOCOL_ERROR`.
+    /// A local field or interim limit. Reset with CANCEL, unless a
+    /// request is admitted for an oversized-head response.
     OverLimit(crate::OverLimit),
     /// Server: over `SETTINGS_MAX_CONCURRENT_STREAMS`, reset with
     /// `REFUSED_STREAM`.
     TooManyStreams,
+}
+
+impl Rejection {
+    /// The reset code for a refused section.
+    pub const fn code(self) -> ErrorCode {
+        match self {
+            Self::Malformed(_) => ErrorCode::PROTOCOL_ERROR,
+            Self::OverLimit(_) => ErrorCode::CANCEL,
+            Self::TooManyStreams => ErrorCode::REFUSED_STREAM,
+        }
+    }
 }
 
 impl std::fmt::Display for Rejection {
@@ -423,16 +429,10 @@ impl StreamError {
     pub const fn code(self) -> ErrorCode {
         match self {
             Self::Frame(error) => error.code(),
-            Self::Fields(Rejection::TooManyStreams) => ErrorCode::REFUSED_STREAM,
-            Self::Fields(Rejection::OverLimit(over))
-                if matches!(over.limit(), crate::LimitKind::Interim) =>
-            {
-                ErrorCode::CANCEL
+            Self::Fields(reason) => reason.code(),
+            Self::DataBeforeResponse | Self::LengthExceeded | Self::PrematureEnd => {
+                ErrorCode::PROTOCOL_ERROR
             }
-            Self::Fields(_)
-            | Self::DataBeforeResponse
-            | Self::LengthExceeded
-            | Self::PrematureEnd => ErrorCode::PROTOCOL_ERROR,
             Self::StreamClosed => ErrorCode::STREAM_CLOSED,
             Self::FlowControl => ErrorCode::FLOW_CONTROL_ERROR,
         }

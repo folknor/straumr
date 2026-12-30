@@ -423,10 +423,10 @@ fn test_server_reported_trailers_steady_state_allocates_nothing() {
     assert_eq!(m.allocations, 0, "requests with trailers allocated {m:?}");
 }
 
-/// `write_head` writes five borrowed fields into a reused `Vec` without
+/// `commit` writes five borrowed fields into a reused `Vec` without
 /// allocating, request after request.
 #[test]
-fn test_write_head_into_reused_vec_allocates_nothing() {
+fn test_prepare_borrowed_head_into_reused_vec_allocates_nothing() {
     let mut conn = ServerConn::new();
     let fields: [(&str, &[u8]); 5] = [
         ("content-type", b"application/json"),
@@ -453,8 +453,13 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
                 Ok(ServerEvent::Request(_)) => {}
                 Ok(ServerEvent::RequestEnd) => {
                     out.clear();
-                    let plan = conn.write_head(&head, Some(&date), &mut out);
-                    assert!(plan == Ok(BodyPlan::Raw(13)), "write_head failed");
+                    let plan = conn
+                        .prepare_response(&head)
+                        .map(|prepared| prepared.commit(Some(&date), &mut out));
+                    assert!(
+                        plan == Ok(BodyPlan::Raw(13)),
+                        "prepare_borrowed_head failed"
+                    );
                     out.extend_from_slice(b"{\"ok\":true}\r\n");
                     return;
                 }
@@ -471,13 +476,13 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
             run(&mut conn);
         }
     });
-    assert_eq!(m.allocations, 0, "write_head allocated {m:?}");
+    assert_eq!(m.allocations, 0, "prepare_borrowed_head allocated {m:?}");
 }
 
 /// Writing only the head of a prebuilt full-body response, for a
 /// vectored send, allocates nothing and never copies the body.
 #[test]
-fn test_respond_head_only_allocates_nothing() {
+fn test_prepare_stored_head_allocates_nothing() {
     let mut conn = ServerConn::new();
     let response = Response::new(straumr_http_core::FinalStatus::OK)
         .header("content-type", "application/octet-stream")
@@ -491,10 +496,12 @@ fn test_respond_head_only_allocates_nothing() {
                 Ok(ServerEvent::Request(_)) => {}
                 Ok(ServerEvent::RequestEnd) => {
                     out.clear();
-                    let plan = conn.respond_head_only(&response, &mut out);
+                    let plan = conn
+                        .prepare_response(&response)
+                        .map(|prepared| prepared.commit(None, &mut out));
                     assert!(
                         plan == Ok(BodyPlan::Raw(64 * 1024)),
-                        "respond_head_only failed"
+                        "prepare_stored_head failed"
                     );
                     assert!(out.len() < 4096, "the body was copied");
                     return;
@@ -512,7 +519,7 @@ fn test_respond_head_only_allocates_nothing() {
             run(&mut conn);
         }
     });
-    assert_eq!(m.allocations, 0, "respond_head_only allocated {m:?}");
+    assert_eq!(m.allocations, 0, "prepare_stored_head allocated {m:?}");
 }
 
 /// The head of a response on HTTP/2 is two blocks, one for its bytes and one for where they

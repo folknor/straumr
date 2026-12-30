@@ -233,9 +233,7 @@ impl ServerHandshake {
                 upgrade.read(value, fields::WEBSOCKET.as_bytes(), grammar::is_protocol);
             } else if connection.connection_field(name, value) {
                 continue;
-            } else if name.eq_ignore_ascii_case("expect")
-                && grammar::list_elements(value).any(straumr_http_core::fields::is_continue)
-            {
+            } else if straumr_http_core::fields::expects_continue(name.as_bytes(), value) {
                 // RFC 9110 sections 7.8 and 10.1.1. A 100 would have
                 // to precede the 101, but this GET cannot have content.
                 return Err(RequestRefusal::UnexpectedBody);

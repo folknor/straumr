@@ -349,7 +349,9 @@ impl Response {
         self
     }
 
-    /// Streams a body of exactly `len` bytes, sent with `content-length`;
+    /// On HEAD or 304 this declares the length a corresponding 200 GET
+    /// would have sent. No body follows (RFC 9110 section 8.6).
+    /// Otherwise streams a body of exactly `len` bytes, sent with `content-length`;
     /// sending more or fewer is [`UsageError::BodyOverrun`] or [`UsageError::BodyIncomplete`].
     ///
     /// # Examples
@@ -526,7 +528,10 @@ impl<S: Copy> Response<S> {
     /// ```
     #[must_use]
     pub fn without_header(mut self, name: &str) -> Self {
-        if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade") {
+        if matches!(
+            crate::fields::Role::of(name.as_bytes()),
+            crate::fields::Role::Connection | crate::fields::Role::Upgrade
+        ) {
             self.fields.remove_upgrade();
         } else {
             self.fields.remove(name);

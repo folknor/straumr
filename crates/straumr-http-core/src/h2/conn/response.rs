@@ -5,9 +5,9 @@ use super::{ResponsePlan, SendError, ServerConn};
 use crate::headers::LowercaseFields;
 use crate::message::Announced;
 use crate::method::Kind;
-use crate::status::{ResponseKind, response_kind};
 use crate::wire::{Digits, decimal};
 use crate::{HttpDate, InvalidState, Response, Status, UsageError};
+use crate::{message::ResponseRules, status::ResponseKind};
 
 /// A [`Response`] that has been checked, as an HTTP/2 head.
 ///
@@ -30,14 +30,8 @@ pub struct ResponseHead {
     status: Status,
     fields: LowercaseFields,
     reply_to: ReplyTo,
-    content: Content,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Content {
-    Suppressed,
-    Empty,
-    Body,
+    rules: ResponseRules,
+    announced: Announced,
 }
 
 impl ResponseHead {
@@ -61,21 +55,24 @@ impl ResponseHead {
             return Err(error);
         }
         let status = response.status().as_status();
-        let kind = response_kind(method.unwrap_or(Kind::Head), status);
-        if matches!(kind, ResponseKind::HandOff(_)) {
+        let rules = ResponseRules::new(method.unwrap_or(Kind::Head), status);
+        if matches!(rules.kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
         response.validate()?;
-        let announced = response.outgoing_body().announce(kind, status)?;
+        let declared = rules.announce(response.outgoing_body())?;
+        let announced = if method.is_some() {
+            declared
+        } else {
+            Announced::Nothing
+        };
         // The longest lines that come beside those of the response, whichever do.
         let added = "content-length: 18446744073709551615\r\n".len()
             + "date: Sun, 06 Nov 1994 08:49:37 GMT\r\n".len();
         let own = response.header_fields();
         let mut fields =
             LowercaseFields::with_capacity(response.fields().len() + added, own.size_hint().0 + 2);
-        if method.is_some()
-            && let Announced::Length(length) = announced
-        {
+        if let Announced::Length(length) = announced {
             fields.push("content-length", decimal(length, &mut Digits::default()))?;
         }
         if let Some(date) = date.filter(|_| !response.has_date()) {
@@ -84,7 +81,10 @@ impl ResponseHead {
         for (name, value) in own {
             // HTTP/2 has neither. No other field has to go with them: `connection`
             // says `upgrade` here and can name nothing else.
-            if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"upgrade") {
+            if matches!(
+                crate::fields::Role::of(name),
+                crate::fields::Role::Connection | crate::fields::Role::Upgrade
+            ) {
                 continue;
             }
             let name = std::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
@@ -94,13 +94,8 @@ impl ResponseHead {
             status,
             fields,
             reply_to,
-            content: if kind != ResponseKind::Body {
-                Content::Suppressed
-            } else if announced == Announced::Length(0) {
-                Content::Empty
-            } else {
-                Content::Body
-            },
+            rules,
+            announced,
         })
     }
 
@@ -109,7 +104,7 @@ impl ResponseHead {
     /// as it does for `HEAD` and for a status without content.
     #[must_use]
     pub fn has_body(&self) -> bool {
-        self.content == Content::Body
+        self.takes_body() && self.announced.has_content()
     }
 
     /// Whether the body that the response declares is the one that goes out,
@@ -117,7 +112,7 @@ impl ResponseHead {
     /// whatever would produce it is not to run.
     #[must_use]
     pub fn takes_body(&self) -> bool {
-        self.content != Content::Suppressed
+        self.rules.kind == ResponseKind::Body
     }
 
     /// Sends the head.
@@ -133,7 +128,7 @@ impl ResponseHead {
         {
             return Err(SendError::Status);
         }
-        let fields = (&self.fields).into();
+        let fields = super::outgoing::Fields::Prepared(&self.fields, self.rules, self.announced);
         conn.send_head(stream, self.status.into(), fields, !self.has_body())
     }
 }
@@ -190,7 +185,9 @@ mod tests {
                     assert_eq!(one.feed(request.as_bytes()), request.len());
                     while !matches!(one.poll().unwrap(), crate::ServerEvent::RequestEnd) {}
                     let mut out = Vec::new();
-                    let plan = one.respond_head_only(&response, &mut out);
+                    let plan = one
+                        .prepare_response(&response)
+                        .map(|prepared| prepared.commit(None, &mut out));
                     match (head, plan) {
                         (Ok(head), Ok(plan)) => {
                             let out = String::from_utf8(out).unwrap();

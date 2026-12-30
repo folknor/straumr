@@ -34,32 +34,15 @@ impl ServerConn {
     /// ```
     pub fn prepare_response<'a>(
         &'a mut self,
-        response: &'a Response,
+        response: impl Into<ResponseSource<'a>>,
     ) -> Result<PreparedResponse<'a>, UsageError> {
-        let plan = self.plan_response(response)?;
+        let response = response.into();
+        let plan = self.plan_response(&response)?;
         Ok(PreparedResponse {
             conn: self,
             response,
             plan,
         })
-    }
-
-    #[inline]
-    pub(crate) fn respond_dated<O: Output + ?Sized>(
-        &mut self,
-        response: &Response,
-        date: Option<&[u8]>,
-        out: &mut O,
-    ) -> Result<BodyPlan, UsageError> {
-        let plan = self.start_response(response, date, out)?;
-        if matches!(plan, BodyPlan::Raw(_)) {
-            if let OutBody::Full(body) = &response.body {
-                out.put(body);
-            }
-            // The body is in `out`: nothing is left for the caller.
-            return Ok(BodyPlan::None);
-        }
-        Ok(plan)
     }
 
     /// The method a response answers: the request's, for a failed head that of
@@ -120,36 +103,20 @@ impl ServerConn {
         }
     }
 
-    /// Validates and writes a response head, and moves the connection to
-    /// the state it implies: the one code path behind `respond`,
-    /// `respond_into`, and `write_head`. Nothing is written on error.
-    // Forced inline, with both its halves: with several entry points it
-    // otherwise stays out of line, which measurably slows `respond`.
-    #[inline(always)]
-    pub(crate) fn start_response<S: HeadSource + ?Sized, O: Output + ?Sized>(
-        &mut self,
-        spec: &S,
-        date: Option<&[u8]>,
-        out: &mut O,
-    ) -> Result<BodyPlan, UsageError> {
-        let plan = self.plan_response(spec)?;
-        Ok(self.commit_response(spec, plan, date, out))
-    }
-
     /// Everything that can refuse a response, without touching the
     /// connection. The plan holds for as long as neither changes.
     #[inline(always)]
-    fn plan_response<S: HeadSource + ?Sized>(&self, spec: &S) -> Result<HeadPlan, UsageError> {
+    fn plan_response(&self, spec: &ResponseSource<'_>) -> Result<HeadPlan, UsageError> {
         // Builder errors (a Response) or field errors (a borrowed head)
         // come first, as when a Response is written.
         let has_date = spec.check()?;
         let version = self.response_version()?;
-        let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
+        let (status, body, upgrade, close) = (spec.status, spec.body, spec.upgrade, spec.close);
         let selection = Selection::check(status, upgrade)?;
-        let kind = response_kind(self.answer_method(), status.as_status());
-        let announced = body.announce(kind, status.as_status())?;
-        let mut persistence =
-            self.response_persistence(kind, selection.protocol(), spec.close())?;
+        let rules = crate::message::ResponseRules::new(self.answer_method(), status.as_status());
+        let kind = rules.kind;
+        let announced = rules.announce(body)?;
+        let mut persistence = self.response_persistence(kind, selection.protocol(), close)?;
         let framing = match announced {
             Announced::Nothing => None,
             Announced::Length(n) => Some(Encoder::Length(BodyLength::new(n))),
@@ -189,9 +156,9 @@ impl ServerConn {
 
     /// Writes the head `plan` was made for and moves the connection on.
     #[inline(always)]
-    fn commit_response<S: HeadSource + ?Sized, O: Output + ?Sized>(
+    fn commit_response<O: Output + ?Sized>(
         &mut self,
-        spec: &S,
+        spec: &ResponseSource<'_>,
         plan: HeadPlan,
         date: Option<&[u8]>,
         out: &mut O,
@@ -202,7 +169,7 @@ impl ServerConn {
             delivery,
             persistence,
         } = plan;
-        write_status_line(out, spec.status().as_status());
+        write_status_line(out, spec.status.as_status());
         if let Some(encoder) = delivery.framing() {
             push_framing(out, encoder);
         }
@@ -328,7 +295,7 @@ impl<'a> Selection<'a> {
 #[must_use]
 pub struct PreparedResponse<'a> {
     conn: &'a mut ServerConn,
-    response: &'a Response,
+    response: ResponseSource<'a>,
     plan: HeadPlan,
 }
 
@@ -365,96 +332,68 @@ impl PreparedResponse<'_> {
         self.plan.persistence = self.plan.persistence.restrict(CloseReason::Disabled);
     }
 
-    /// Writes the head, as [`ServerConn::respond_head_only`] does, with
+    /// Writes the head with
     /// `date`, if given, as its `date` field unless the response has its own.
-    pub fn commit(self, date: Option<&HttpDate>, out: &mut Vec<u8>) -> BodyPlan {
+    pub fn commit(self, date: Option<&HttpDate>, out: &mut (impl Output + ?Sized)) -> BodyPlan {
         let date = date.map(|d| &d.as_bytes()[..]);
         self.conn
-            .commit_response(self.response, self.plan, date, out)
+            .commit_response(&self.response, self.plan, date, out)
     }
 }
 
-/// A response head to write: a [`Response`], whose fields its builder
-/// already serialized and checked, or a
-/// [`ResponseHeadRef`](crate::ResponseHeadRef), whose borrowed fields are
-/// checked here. `start_response` is generic over it, so each source gets
-/// its own compiled path with no runtime dispatch.
-pub(crate) trait HeadSource {
-    fn status(&self) -> crate::FinalStatus;
-    fn body(&self) -> OutgoingBody;
-    fn close(&self) -> bool;
-    /// The protocol of a 101, or those a 426 names.
-    fn upgrade(&self) -> Option<&[u8]>;
-    /// Validates what the builder did not: returns whether a `date` field
-    /// is set.
-    fn check(&self) -> Result<bool, UsageError>;
-    fn write_fields<O: Output + ?Sized>(&self, out: &mut O);
+/// The immutable input to response preparation. Both representations
+/// supply the same metadata. Only the storage of their fields differs.
+pub struct ResponseSource<'a> {
+    status: crate::FinalStatus,
+    body: OutgoingBody,
+    close: bool,
+    upgrade: Option<&'a [u8]>,
+    fields: Lines<'a>,
 }
-
-impl HeadSource for Response {
-    #[inline]
-    fn status(&self) -> crate::FinalStatus {
-        Response::status(self)
+enum Lines<'a> {
+    Built(&'a Response),
+    Borrowed(&'a [(&'a str, &'a [u8])], Option<&'a str>),
+}
+impl<'a> From<&'a Response> for ResponseSource<'a> {
+    fn from(r: &'a Response) -> Self {
+        Self {
+            status: r.status(),
+            body: r.outgoing_body(),
+            close: r.close,
+            upgrade: r.upgrade_protocol(),
+            fields: Lines::Built(r),
+        }
     }
-
-    #[inline]
-    fn body(&self) -> OutgoingBody {
-        self.outgoing_body()
+}
+impl<'a> From<&'a ResponseHeadRef<'a>> for ResponseSource<'a> {
+    fn from(r: &'a ResponseHeadRef<'a>) -> Self {
+        Self {
+            status: r.status,
+            body: r.body,
+            close: r.close,
+            upgrade: r.upgrade.map(str::as_bytes),
+            fields: Lines::Borrowed(r.fields, r.upgrade),
+        }
     }
-
-    #[inline]
-    fn close(&self) -> bool {
-        self.close
-    }
-
-    #[inline]
-    fn upgrade(&self) -> Option<&[u8]> {
-        self.upgrade_protocol()
-    }
-
-    #[inline]
+}
+impl ResponseSource<'_> {
     fn check(&self) -> Result<bool, UsageError> {
-        self.validate()?;
-        Ok(self.has_date())
-    }
-
-    #[inline]
-    fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
-        out.put(self.fields());
-    }
-}
-
-impl HeadSource for ResponseHeadRef<'_> {
-    #[inline]
-    fn status(&self) -> crate::FinalStatus {
-        self.status
-    }
-
-    #[inline]
-    fn body(&self) -> OutgoingBody {
-        self.body
-    }
-
-    #[inline]
-    fn close(&self) -> bool {
-        self.close
-    }
-
-    #[inline]
-    fn upgrade(&self) -> Option<&[u8]> {
-        self.upgrade.map(str::as_bytes)
-    }
-
-    fn check(&self) -> Result<bool, UsageError> {
+        let fields = match self.fields {
+            Lines::Built(r) => {
+                r.validate()?;
+                return Ok(r.has_date());
+            }
+            Lines::Borrowed(fields, _) => fields,
+        };
         if let Some(protocol) = self.upgrade {
             if self.status == 426 {
-                check_advertised_protocols(protocol.as_bytes())?;
+                check_advertised_protocols(protocol)?;
             } else {
-                check_upgrade_protocol(protocol.as_bytes())?;
+                check_upgrade_protocol(protocol)?;
             }
         }
         let mut has_date = false;
-        for (index, &(name, value)) in self.fields.iter().enumerate() {
+        for (index, &(name, value)) in fields.iter().enumerate() {
             has_date |= check_response_field(name, value)
                 .map_err(|e| e.at(crate::FieldSection::Response, index))?;
         }
@@ -462,14 +401,18 @@ impl HeadSource for ResponseHeadRef<'_> {
     }
 
     fn write_fields<O: Output + ?Sized>(&self, out: &mut O) {
-        if let Some(protocol) = self.upgrade {
+        let (fields, upgrade) = match self.fields {
+            Lines::Built(r) => return out.put(r.fields()),
+            Lines::Borrowed(fields, upgrade) => (fields, upgrade),
+        };
+        if let Some(protocol) = upgrade {
             // The same lines, in the same place, as
             // Response::switching_protocols and upgrade_required write.
             for (name, value) in crate::headers::upgrade_fields(protocol) {
                 write_field(out, name, value);
             }
         }
-        for &(name, value) in self.fields {
+        for &(name, value) in fields {
             write_field(out, name, value);
         }
     }

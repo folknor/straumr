@@ -657,9 +657,11 @@ tells of the others.
 When the HTTP/2 engine resets an open stream for a peer fault, `ResetCause::Local`
 keeps the `StreamError` that decided the wire code. A frame error or a rejected field
 section stays in its source chain. This includes request trailers, which can fail
-after the application has the request. A client is told of a refused field section by
-`Event::Rejected` first. straumr-http takes that `Rejection` as the source of its error, and
-the reset that follows adds nothing.
+after the application has the request. For an admitted stream a refused section produces one
+`Event::Reset`. straumr-http takes the `Rejection` from `StreamError::Fields` as the
+source of its error. Malformed sections get `PROTOCOL_ERROR` and local limits get
+`CANCEL`. A server reports `Event::Rejected` only for a request it never admitted.
+An oversized head admitted for a refusal response still arrives as `Event::Request`.
 
 A `GOAWAY` resets only the streams that it leaves out. What ends another one after it, an
 orderly close, a reset, a failed write or a timeout, has its own kind and its own source, and

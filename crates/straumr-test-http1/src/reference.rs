@@ -60,14 +60,23 @@ pub enum Stop {
 }
 
 /// The body budget both sides use (the default `Limits::max_body`).
-pub const MAX_BODY: usize = 1 << 20;
+pub const MAX_BODY: usize = {
+    let bytes = straumr_http_core::Limits::new().max_body().0;
+    assert!(bytes <= usize::MAX as u64);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked above for the target"
+    )]
+    let count = bytes as usize;
+    count
+};
 
 /// The field-count budget both sides use (the default
 /// `Limits::max_headers`), applied to the header section and the trailer
 /// section separately. The byte budgets (8 KiB start line, 16 KiB header
 /// section and chunk extensions) are not modelled: callers keep inputs
 /// shorter than 8 KiB so they cannot be reached.
-pub const MAX_FIELDS: usize = 100;
+pub const MAX_FIELDS: usize = straumr_http_core::Limits::new().max_headers();
 
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -400,50 +409,8 @@ pub fn name_values(input: &[u8], fields: &[FieldRanges]) -> Vec<NameValue> {
         .collect()
 }
 
-/// Every name kept out of trailers (RFC 9110 section 6.5.1): it cannot be sent
-/// there, and a connection does not report it.
-pub const TRAILER_FORBIDDEN: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "connection",
-    "keep-alive",
-    "te",
-    "trailer",
-    "upgrade",
-    "proxy-connection",
-    "expect",
-    "max-forwards",
-    "range",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-unmodified-since",
-    "if-range",
-    "authorization",
-    "proxy-authorization",
-    "www-authenticate",
-    "proxy-authenticate",
-    "cookie",
-    "set-cookie",
-    "content-type",
-    "content-encoding",
-    "content-range",
-    "cache-control",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "age",
-];
-
-/// Whether a connection hides a trailer with this name.
-pub fn is_dropped_trailer(name: &[u8]) -> bool {
-    TRAILER_FORBIDDEN
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
-}
+/// The reference parser shares the field registry with the engines.
+pub use straumr_http_core::fields::is_trailer_forbidden as is_dropped_trailer;
 
 fn ws_len(s: &[u8]) -> usize {
     s.iter().take_while(|&&b| b == b' ' || b == b'\t').count()
@@ -702,7 +669,11 @@ pub fn response_verdict(
     };
     let codings = named(fields, b"transfer-encoding");
     let interim_or_empty = status / 100 == 1 || status == 204;
-    if !codings.is_empty() && (length.is_some() || interim_or_empty) {
+    if !codings.is_empty()
+        && (length.is_some()
+            || interim_or_empty
+            || (status == 304 && !matches!(method, b"GET" | b"HEAD")))
+    {
         return ResponseVerdict::Refused;
     }
     let chunked = match codings[..] {
@@ -760,7 +731,7 @@ fn judge(start: &[u8], fields: Vec<NameValue>, at: Range<usize>, max_body: u64) 
         }
     }
     let framing = framing(&fields)?;
-    if *method == b"CONNECT" && framing != Framing::Length(0) {
+    if matches!(*method, b"CONNECT" | b"TRACE") && framing != Framing::Length(0) {
         return None;
     }
     match framing {
@@ -844,6 +815,26 @@ fn body(
             [b'\r', b'\n', ..] => *pos += 2,
             [] | [b'\r'] => return Err(Stop::Incomplete),
             _ => return Err(Stop::Refused),
+        }
+    }
+}
+
+#[test]
+fn bodyless_methods_reject_framing_that_can_carry_content() {
+    for (line, error) in [
+        ("CONNECT a:443", PeerError::ConnectBody),
+        ("TRACE /", PeerError::TraceBody),
+    ] {
+        for (framing, refused) in [
+            ("", false),
+            ("Content-Length: 0\r\n", false),
+            ("Content-Length: 1\r\n", true),
+            ("Transfer-Encoding: chunked\r\n", true),
+        ] {
+            let head = format!("{line} HTTP/1.1\r\nHost: a:443\r\n{framing}\r\n");
+            let input = head.as_bytes();
+            assert_eq!(request_head(input, u64::MAX).is_none(), refused);
+            assert_eq!(crate::server_error(input), refused.then_some(error));
         }
     }
 }

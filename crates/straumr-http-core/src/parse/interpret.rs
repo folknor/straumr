@@ -44,11 +44,7 @@ struct FieldFacts {
     host: HostField,
 }
 
-#[derive(Default)]
-struct Expectations {
-    continue_requested: bool,
-    other: bool,
-}
+use crate::fields::Expectations;
 
 #[derive(Default)]
 enum HostField {
@@ -182,17 +178,8 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
                     _ => HostField::Duplicate,
                 };
             }
-            Role::Expect => {
-                // RFC 9110 section 10.1.1: the expectation is case-insensitive.
-                for e in list_elements(value) {
-                    if crate::fields::is_continue(e) {
-                        facts.expectations.continue_requested = true;
-                    } else {
-                        facts.expectations.other = true;
-                    }
-                }
-            }
-            Role::Other | Role::Length | Role::Transfer => {}
+            Role::Expect => facts.expectations.observe(value),
+            Role::Te | Role::Date | Role::Other | Role::Length | Role::Transfer => {}
         }
     }
     Ok(facts)
@@ -388,12 +375,12 @@ pub(crate) fn interpret_request(
     let (authority, origin) = target.spans(target_span);
 
     let facts = scan_fields(head, fields, Message::Request)?;
-    // RFC 9110 section 9.3.6. Decide at the head, before applying body
+    // RFC 9110 sections 9.3.6 and 9.3.8. Decide at the head, before applying body
     // limits or asking the sender to continue. A zero length is harmless.
-    if method == Kind::Connect
+    if let Some(error) = method.content_refusal()
         && (facts.transfer != Transfer::Absent || facts.content_length.unwrap_or(0) != 0)
     {
-        return Err(PeerError::ConnectBody);
+        return Err(error);
     }
     let framing = body_framing(&facts, version, limits, Message::Request)?;
     let host = match facts.host {
@@ -435,6 +422,7 @@ pub(crate) fn interpret_request(
 /// Everything learned from a response head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponseInfo {
+    pub(crate) kind: ResponseKind,
     pub(crate) status: crate::Status,
     /// The length of the status line, which the head starts with, without its
     /// CRLF.
@@ -499,6 +487,7 @@ pub(crate) fn interpret_response(
         _ => facts.persistence(version, framing),
     };
     Ok(ResponseInfo {
+        kind,
         status,
         start_line: whole.end,
         head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,

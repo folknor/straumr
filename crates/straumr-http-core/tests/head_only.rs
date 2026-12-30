@@ -1,4 +1,4 @@
-//! The head from `ServerConn::respond_head_only` and the body the caller
+//! The head from `ServerConn::prepare_response` and the body the caller
 //! sends after a `Raw` plan match the output of `respond` byte for byte.
 //! Both methods leave the connection in the same state.
 
@@ -93,7 +93,7 @@ proptest! {
 
         let mut split = ready(REQUESTS[request]);
         let mut got = Vec::new();
-        let plan = split.respond_head_only(&r, &mut got);
+        let plan = split.prepare_response(&r).map(|prepared|prepared.commit(None,&mut got));
 
         // Prepared, given up and prepared again, it is the same once more.
         let mut kept = ready(REQUESTS[request]);
@@ -113,13 +113,19 @@ proptest! {
             (a, b) => prop_assert_eq!(a.err(), b.err()),
         }
 
+        if status == 304 && kind == 3 {
+            prop_assert_eq!(plan, Ok(BodyPlan::None));
+            let length = format!("content-length: {}\r\n", body.len());
+            prop_assert!(got.windows(length.len()).any(|line| line == length.as_bytes()));
+            prop_assert!(got.ends_with(b"\r\n\r\n"));
+        }
         match (full, plan) {
             (Ok(full), Ok(plan)) => {
                 let head = request == 1;
                 match plan {
                     BodyPlan::Raw(_) => got.extend_from_slice(r.body_bytes().expect("full body")),
                     BodyPlan::None => {
-                        prop_assert!(kind <= 1 || head, "None for a streamed GET body");
+                        prop_assert!(kind <= 1 || head || (status == 304 && kind == 3), "None for a streamed GET body");
                     }
                     BodyPlan::Stream(_) => {
                         prop_assert!(kind >= 2 && !head, "Stream for a full or HEAD body");
@@ -156,10 +162,8 @@ fn test_head_only_plans() {
     let mut conn = ready(REQUESTS[0]);
     let mut out = Vec::new();
     assert_eq!(
-        conn.respond_head_only(
-            &Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()),
-            &mut out
-        ),
+        conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()))
+            .map(|prepared| prepared.commit(None, &mut out)),
         Ok(BodyPlan::Raw(10000))
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
@@ -168,10 +172,8 @@ fn test_head_only_plans() {
     let mut conn = ready(REQUESTS[1]);
     let mut out = Vec::new();
     assert_eq!(
-        conn.respond_head_only(
-            &Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()),
-            &mut out
-        ),
+        conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()))
+            .map(|prepared| prepared.commit(None, &mut out)),
         Ok(BodyPlan::None)
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
@@ -183,7 +185,8 @@ fn test_head_only_plans() {
     ] {
         let mut conn = ready(REQUESTS[1]);
         assert_eq!(
-            conn.respond_head_only(&r, &mut Vec::new()),
+            conn.prepare_response(&r)
+                .map(|prepared| prepared.commit(None, &mut Vec::new())),
             Ok(BodyPlan::None)
         );
         assert!(!ready(REQUESTS[1]).prepare_response(&r).unwrap().streams());
@@ -201,13 +204,16 @@ fn test_head_only_plans() {
         ),
     ] {
         let mut conn = ready(REQUESTS[0]);
-        assert_eq!(conn.respond_head_only(&r, &mut Vec::new()), Ok(plan));
+        assert_eq!(
+            conn.prepare_response(&r)
+                .map(|prepared| prepared.commit(None, &mut Vec::new())),
+            Ok(plan)
+        );
     }
     assert!(matches!(
-        ready(REQUESTS[0]).respond_head_only(
-            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
-            &mut Vec::new()
-        ),
+        ready(REQUESTS[0])
+            .prepare_response(&Response::new(straumr_http_core::FinalStatus::OK).chunked())
+            .map(|prepared| prepared.commit(None, &mut Vec::new())),
         Ok(BodyPlan::Stream(_))
     ));
 }
@@ -218,7 +224,8 @@ fn test_head_only_errors_write_nothing() {
     let mut conn = ServerConn::new();
     let mut out = Vec::new();
     assert!(matches!(
-        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
+        conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::OK))
+            .map(|prepared| prepared.commit(None, &mut out)),
         Err(UsageError::InvalidState(_))
     ));
     assert!(out.is_empty());
@@ -226,20 +233,22 @@ fn test_head_only_errors_write_nothing() {
     // A body on a 204, and a second response.
     let mut conn = ready(REQUESTS[0]);
     assert_eq!(
-        conn.respond_head_only(
-            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT).body(&b"x"[..]),
-            &mut out
-        ),
+        conn.prepare_response(
+            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT).body(&b"x"[..])
+        )
+        .map(|prepared| prepared.commit(None, &mut out)),
         Err(UsageError::BodyNotAllowed)
     );
     assert!(out.is_empty());
     assert_eq!(
-        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
+        conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::OK))
+            .map(|prepared| prepared.commit(None, &mut out)),
         Ok(BodyPlan::None)
     );
     let len = out.len();
     assert!(matches!(
-        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
+        conn.prepare_response(&Response::new(straumr_http_core::FinalStatus::OK))
+            .map(|prepared| prepared.commit(None, &mut out)),
         Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out.len(), len);

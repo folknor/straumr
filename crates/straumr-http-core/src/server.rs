@@ -9,7 +9,6 @@ use crate::{
     memchr::find_byte,
     message::{Announced, OutgoingBody},
     method::Kind,
-    out::OutBody,
     parse::{
         interpret::{RequestInfo, interpret_request, parse_version},
         scanner::{FieldSpan, HeadKind, HeadScanner, Scan},
@@ -113,7 +112,7 @@ impl std::fmt::Debug for ServerEvent<'_> {
 }
 
 mod plan;
-pub use plan::PreparedResponse;
+pub use plan::{PreparedResponse, ResponseSource};
 
 enum RequestPhase {
     Preface,
@@ -825,86 +824,14 @@ impl ServerConn {
     pub fn respond(
         &mut self,
         response: &Response,
-        out: &mut Vec<u8>,
+        out: &mut (impl Output + ?Sized),
     ) -> Result<BodyPlan, UsageError> {
-        self.respond_dated(response, None, out)
-    }
-
-    /// As [`respond`](Self::respond), adding `date: <date>` unless the
-    /// response set its own `date` field. Keep a
-    /// [`DateCache`](crate::DateCache) per driver thread and pass
-    /// `cache.update(now)`: the value is reformatted once per second, not
-    /// once per response.
-    ///
-    /// # Errors
-    ///
-    /// As [`respond`](Self::respond).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{DateCache, Response, ServerConn, ServerEvent};
-    ///
-    /// let mut dates = DateCache::new();
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    /// let mut out = Vec::new();
-    /// conn.respond_with_date(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT), dates.update(784_111_777), &mut out)?;
-    /// assert!(out.windows(35).any(|w| w == b"date: Sun, 06 Nov 1994 08:49:37 GMT"));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn respond_with_date(
-        &mut self,
-        response: &Response,
-        date: &HttpDate,
-        out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, UsageError> {
-        self.respond_dated(response, Some(date.as_bytes()), out)
-    }
-
-    /// As [`respond`](Self::respond), but writes only the head: for a
-    /// full-body response the caller then sends
-    /// [`Response::body_bytes`] itself, so head and body can leave in one
-    /// vectored write (`write_vectored`) without the body being copied into
-    /// `out`. The returned [`BodyPlan`] says what follows:
-    ///
-    /// - [`BodyPlan::Raw`]: send the body bytes, exactly as they are, right
-    ///   after the head; the response already counts as sent.
-    /// - [`BodyPlan::None`]: nothing (an empty body, `HEAD` whatever body
-    ///   the response declares, 1xx, 204, 304, a tunnel); the response is
-    ///   complete.
-    /// - [`BodyPlan::Stream`]: a streamed response; continue with
-    ///   [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
-    ///
-    /// # Errors
-    ///
-    /// As [`respond`](Self::respond); nothing is written on error.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{BodyPlan, Response, ServerConn, ServerEvent};
-    ///
-    /// let mut conn = ServerConn::new();
-    /// let _ = conn.feed(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n");
-    /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
-    /// let response = Response::new(straumr_http_core::FinalStatus::OK).body(vec![b'x'; 64 * 1024]);
-    /// let mut head = Vec::new();
-    /// let plan = conn.respond_head_only(&response, &mut head)?;
-    /// assert_eq!(plan, BodyPlan::Raw(64*1024));
-    /// assert!(head.ends_with(b"content-length: 65536\r\n\r\n"));
-    /// // Send `head` and `response.body_bytes()` together, e.g. with
-    /// // `std::io::Write::write_vectored`.
-    /// assert_eq!(response.body_bytes().map(<[u8]>::len), Some(64 * 1024));
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn respond_head_only(
-        &mut self,
-        response: &Response,
-        out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, UsageError> {
-        self.start_response(response, None, out)
+        let plan = self.prepare_response(response)?.commit(None, out);
+        if let BodyPlan::Raw(_) = plan {
+            out.put(response.body_bytes().expect("a raw body is buffered"));
+            return Ok(BodyPlan::None);
+        }
+        Ok(plan)
     }
 
     /// Writes an interim (1xx) response other than `100` and `101`, for
@@ -940,7 +867,7 @@ impl ServerConn {
     pub fn send_informational(
         &mut self,
         interim: &Response<crate::InterimStatus>,
-        out: &mut Vec<u8>,
+        out: &mut (impl Output + ?Sized),
     ) -> Result<(), UsageError> {
         if let Some(e) = interim.error() {
             return Err(e);
@@ -949,8 +876,8 @@ impl ServerConn {
         let exchange = self.state.exchange()?;
         check_interim(exchange.info.version, exchange.response)?;
         write_status_line(out, status.as_status());
-        out.extend_from_slice(interim.fields());
-        out.extend_from_slice(b"\r\n");
+        out.put(interim.fields());
+        out.put(b"\r\n");
         Ok(())
     }
 
@@ -1340,7 +1267,7 @@ impl ServerConn {
     /// assert_eq!(out, b"HTTP/1.1 100 Continue\r\n\r\n");
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn send_continue(&mut self, out: &mut Vec<u8>) -> Result<(), UsageError> {
+    pub fn send_continue(&mut self, out: &mut (impl Output + ?Sized)) -> Result<(), UsageError> {
         let exchange = self.state.exchange()?;
         check_interim(exchange.info.version, exchange.response)?;
         let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
@@ -1368,7 +1295,7 @@ impl ServerConn {
         }
         *interim = ContinueState::Sent;
         write_status_line(out, crate::status::CONTINUE);
-        out.extend_from_slice(b"\r\n");
+        out.put(b"\r\n");
         Ok(())
     }
 

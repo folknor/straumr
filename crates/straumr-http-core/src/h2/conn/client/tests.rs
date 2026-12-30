@@ -37,10 +37,6 @@ enum C {
         stream: u32,
         outcome: ResetOutcome,
     },
-    Rejected {
-        stream: u32,
-        reason: Rejection,
-    },
     GoAway(ErrorCode),
     ResetsSpent,
     Writable(u32),
@@ -115,10 +111,6 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
                 Event::Reset { stream, outcome } => C::Reset {
                     stream: stream.value(),
                     outcome,
-                },
-                Event::Rejected { stream, reason } => C::Rejected {
-                    stream: stream.value(),
-                    reason,
                 },
                 Event::GoAway { code } => C::GoAway(code),
                 Event::ResetsSpent => C::ResetsSpent,
@@ -977,18 +969,12 @@ fn headers(
 }
 
 fn rejected(reason: Malformed) -> Vec<C> {
-    vec![
-        C::Rejected {
-            stream: 1,
-            reason: Rejection::Malformed(reason),
-        },
-        C::Reset {
-            stream: 1,
-            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
-                Rejection::Malformed(reason),
-            ))),
-        },
-    ]
+    vec![C::Reset {
+        stream: 1,
+        outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+            Rejection::Malformed(reason),
+        ))),
+    }]
 }
 
 #[test]
@@ -1535,9 +1521,11 @@ fn informational_cap_is_per_stream() {
     }
     assert_eq!(
         headers(&mut c, &mut enc, first, &[(b":status", b"100")], false),
-        [C::Rejected {
+        [C::Reset {
             stream: first,
-            reason: Rejection::OverLimit(OverLimit::interim(1))
+            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+                Rejection::OverLimit(OverLimit::interim(1))
+            )))
         }]
     );
     assert_eq!(
@@ -1570,7 +1558,15 @@ fn informational_heads_share_the_size_of_one() {
                 assert_eq!(events, [C::Informational { stream, status }]);
             } else {
                 let reason = Rejection::OverLimit(OverLimit::interim_lists(limit));
-                assert_eq!(events[0], C::Rejected { stream, reason });
+                assert_eq!(
+                    events,
+                    [C::Reset {
+                        stream,
+                        outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+                            reason
+                        )))
+                    }]
+                );
             }
         }
     }
@@ -1709,6 +1705,14 @@ fn trace_never_sends_content_or_credentials() {
         Err(SendError::Body)
     );
     assert_eq!(client.output().len(), before);
+    assert_eq!(
+        client.send_request(&trace, AfterHeaders::More),
+        Err(SendError::Body)
+    );
+    let trace = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"0")],
+        ..trace
+    };
     let stream = client.send_request(&trace, AfterHeaders::More).unwrap();
     assert_eq!(
         client
@@ -1729,6 +1733,14 @@ fn trace_checks_credentials_in_request_trailers() {
     let (mut client, mut server) = pair(Config::new());
     let trace = RequestParts {
         ..with_method(crate::Method::TRACE, "/")
+    };
+    assert_eq!(
+        client.send_request(&trace, AfterHeaders::More),
+        Err(SendError::Body)
+    );
+    let trace = RequestParts {
+        fields: &[HeaderField::new(b"content-length", b"0")],
+        ..trace
     };
     let stream = client.send_request(&trace, AfterHeaders::More).unwrap();
     let before = client.output().to_vec();

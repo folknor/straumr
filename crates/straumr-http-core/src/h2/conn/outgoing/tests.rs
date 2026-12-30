@@ -546,3 +546,67 @@ fn the_first_fault_is_the_one_reported() {
         Err(SendError::PrematureEnd)
     );
 }
+
+#[test]
+fn empty_requests_announce_the_method_default_once() {
+    for method in [
+        crate::Method::POST,
+        crate::Method::PUT,
+        crate::Method::PATCH,
+        crate::Method::GET,
+    ] {
+        for explicit in [false, true] {
+            let mut conn = client();
+            let zero = plain(b"content-length", b"0");
+            let mut request = get(if explicit {
+                std::slice::from_ref(&zero)
+            } else {
+                &[]
+            });
+            request.target = crate::h2::conn::RequestTarget::origin(
+                method.clone(),
+                Scheme::Https,
+                crate::Authority::parse("a.example").unwrap(),
+                crate::OriginForm::parse("/").unwrap(),
+            )
+            .unwrap();
+            let _ = conn.send_request(&request, AfterHeaders::End).unwrap();
+            let (block, end) = sent(&mut conn);
+            assert!(end);
+            let list = decode(&mut initial_decoder(), &block);
+            let fields: Vec<_> = list.complete().unwrap().regular().collect();
+            assert_eq!(
+                fields,
+                (explicit || method != crate::Method::GET)
+                    .then_some(zero)
+                    .as_slice()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_304_can_describe_only_a_retrieved_representation() {
+    let fields = [plain(b"content-length", b"25")];
+    for method in [Kind::Get, Kind::Head] {
+        let (section, framing) = Section::response(
+            method,
+            status::NOT_MODIFIED.into(),
+            fields.as_slice(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(framing, ResponseFraming::Empty);
+        assert!(section.end_stream());
+    }
+    assert_eq!(
+        Section::response(
+            Kind::Post,
+            status::NOT_MODIFIED.into(),
+            fields.as_slice(),
+            false
+        )
+        .err(),
+        Some(SendError::Field(Malformed::ContentLength))
+    );
+}

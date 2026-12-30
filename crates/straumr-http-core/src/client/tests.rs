@@ -55,11 +55,10 @@ fn test_terminal_phases_retire_upload_tokens() {
     }
 }
 
-/// The direct way to write a CONNECT and the one through a [`Request`]
-/// give the same bytes, the same error of several, and the same
-/// connection afterwards.
+/// Borrowed and stored fields have the same validation order, including
+/// when pipeline admission will also fail.
 #[test]
-fn a_connect_without_a_request_is_the_same_connect() {
+fn connect_fields_are_checked_before_admission() {
     type Fields<'a> = &'a [(&'a str, &'a [u8])];
     const CASES: &[(&str, Fields<'static>)] = &[
         ("a.example:443", &[]),
@@ -112,9 +111,19 @@ fn a_connect_without_a_request_is_the_same_connect() {
                     request.header(name, value)
                 });
             let results = [
-                direct.send_connect(authority, fields, &mut outs[0]),
+                direct
+                    .send_request(
+                        Request::connect(authority).with_fields(
+                            &fields
+                                .iter()
+                                .map(|(n, v)| crate::HeaderField::new(n.as_bytes(), v))
+                                .collect::<Vec<_>>(),
+                            &[],
+                        ),
+                        &mut outs[0],
+                    )
+                    .map(|_| ()),
                 built.send_request(&request, &mut outs[1]).map(|token| {
-                    // What the direct call does by itself.
                     if let Some(token) = token {
                         built.end_body(token, &mut Vec::new()).unwrap();
                     }
@@ -150,7 +159,11 @@ fn a_connect_without_a_request_is_the_same_connect() {
                             conn.end_body(token, &mut out).unwrap();
                         }
                     } else {
-                        conn.send_connect(authority, &[], &mut out).unwrap();
+                        conn.send_request(
+                            Request::connect(authority).with_fields(&[], &[]),
+                            &mut out,
+                        )
+                        .unwrap();
                     }
                     assert!(!conn.can_send());
                     assert_eq!(conn.feed(answer.as_bytes()), answer.len());
@@ -364,4 +377,48 @@ fn test_eof_before_response_is_an_error() {
     conn.send_request(&get(), &mut Vec::new()).unwrap();
     conn.feed_eof();
     assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
+}
+
+#[test]
+fn borrowed_fields_and_buffered_body_are_reserved_before_writing() {
+    struct Exact {
+        remaining: usize,
+        reserved: bool,
+        bytes: Vec<u8>,
+    }
+    impl crate::Output for Exact {
+        fn remaining_capacity(&self) -> usize {
+            self.remaining
+        }
+        fn reserve(&mut self, additional: usize) {
+            assert!(!self.reserved);
+            assert_eq!(additional, self.remaining);
+            self.reserved = true;
+        }
+        fn put(&mut self, bytes: &[u8]) {
+            assert!(self.reserved);
+            self.remaining -= bytes.len();
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+    let request = Request::post("/").body(&b"abc"[..]).close();
+    let host = [crate::HeaderField::new(b"host", b"a")];
+    let login = [crate::HeaderField::sensitive(b"x-private", b"abc")];
+    let input = request.with_fields(&host, &login);
+    let wire=b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\nconnection: close\r\nx-private: abc\r\n\r\nabc";
+    let mut out = Exact {
+        remaining: wire.len() - 1,
+        reserved: false,
+        bytes: Vec::new(),
+    };
+    let mut conn = ClientConn::new();
+    assert_eq!(
+        conn.send_request(input, &mut out),
+        Err(UsageError::HeadersTooLarge)
+    );
+    assert!(out.bytes.is_empty());
+    assert_eq!(conn.outstanding(), 0);
+    out.remaining += 1;
+    assert_eq!(conn.send_request(input, &mut out), Ok(None));
+    assert_eq!(out.bytes, wire);
 }

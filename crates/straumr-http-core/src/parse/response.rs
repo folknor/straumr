@@ -101,6 +101,12 @@ impl<'a> ResponseHead<'a> {
         self.info.status
     }
 
+    /// The semantics computed with the original request method.
+    #[must_use]
+    pub fn kind(&self) -> crate::status::ResponseKind {
+        self.info.kind
+    }
+
     /// The reason phrase, if it is UTF-8 (it carries no meaning; RFC 9112
     /// tells clients to ignore it). Empty for a status line without one,
     /// including `HTTP/1.1 200` with no space after the code.

@@ -174,10 +174,12 @@ impl RequestPolicy {
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
             return Err(AdmissionFailure::Reserved(reason));
         }
-        // RFC 9110 section 9.3.8. The engines refuse both too, but only once
-        // there is a connection, and HTTP/2 a body of unknown length only after
-        // its head.
-        if request.method == Method::TRACE && request.body.length() != Some(0) {
+        use straumr_http_core::OutgoingBody;
+        let body = request
+            .body
+            .length()
+            .map_or(OutgoingBody::Chunked, OutgoingBody::Full);
+        if body.request_length(&request.method).is_err() {
             return Err(AdmissionFailure::Request(InvalidRequest::TraceBody));
         }
         if request.url.url().as_str().len() > cfg.limits.url_bytes.get() {

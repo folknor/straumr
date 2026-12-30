@@ -107,6 +107,8 @@ pub enum PeerError {
     ConflictingFraming,
     /// A CONNECT request declares a body (RFC 9110 section 9.3.6).
     ConnectBody,
+    /// A TRACE request declares content (RFC 9110 section 9.3.8).
+    TraceBody,
     /// `Transfer-Encoding` is forbidden on this response, malformed, or
     /// cannot frame the body with one final `chunked` coding. A repeated
     /// `chunked` is refused even where no body follows (`HEAD` and 304).
@@ -163,6 +165,7 @@ impl PeerError {
             | Self::InvalidContentLength
             | Self::DuplicateContentLength
             | Self::ConflictingFraming
+            | Self::TraceBody
             | Self::ConnectBody
             | Self::InvalidTransferEncoding
             | Self::TransferEncodingInHttp10
@@ -205,6 +208,7 @@ impl PeerError {
             Self::InvalidContentLength => "Content-Length is not a single decimal number",
             Self::DuplicateContentLength => "Content-Length appears more than once",
             Self::ConflictingFraming => "both Content-Length and Transfer-Encoding are present",
+            Self::TraceBody => "a TRACE request cannot carry a body",
             Self::ConnectBody => "a CONNECT request cannot carry a body",
             Self::InvalidTransferEncoding => {
                 "Transfer-Encoding is malformed or does not end in a single chunked"
@@ -560,6 +564,7 @@ mod tests {
         PeerError::DuplicateContentLength,
         PeerError::ConflictingFraming,
         PeerError::ConnectBody,
+        PeerError::TraceBody,
         PeerError::InvalidTransferEncoding,
         PeerError::UnsupportedTransferEncoding,
         PeerError::TransferEncodingInHttp10,

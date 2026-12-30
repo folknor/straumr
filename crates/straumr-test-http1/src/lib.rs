@@ -321,7 +321,7 @@ pub fn drive_client_heads(
     conn.set_report_informational(opts.report_informational);
     conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(opts.unfold));
     let mut out = Vec::new();
-    for request in requests {
+    for &request in requests {
         conn.send_request(request, &mut out).expect("send");
     }
     let mut events = Vec::new();

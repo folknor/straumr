@@ -2551,7 +2551,7 @@ fn oversized_trailers_keep_the_limit_in_the_reset() {
     );
     assert!(reader.read(&mut conn).contains(&Out::Rst {
         stream: 1,
-        code: ErrorCode::PROTOCOL_ERROR
+        code: ErrorCode::CANCEL
     }));
 }
 
@@ -2560,6 +2560,14 @@ fn a_refused_section_has_the_code_that_its_rejection_documents() {
     for (reason, code) in [
         (
             Rejection::OverLimit(OverLimit::header_list(1)),
+            ErrorCode::CANCEL,
+        ),
+        (
+            Rejection::OverLimit(OverLimit::interim_lists(10)),
+            ErrorCode::CANCEL,
+        ),
+        (
+            Rejection::Malformed(Malformed::Status),
             ErrorCode::PROTOCOL_ERROR,
         ),
         (Rejection::TooManyStreams, ErrorCode::REFUSED_STREAM),

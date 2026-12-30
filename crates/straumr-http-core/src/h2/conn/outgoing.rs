@@ -12,8 +12,8 @@ use super::{RequestParts, SendError, StatusField};
 use crate::{HeaderField, h2::hpack::Encoder};
 use crate::{
     headers::LowercaseFields,
+    message::{Announced, ResponseRules},
     method::Kind,
-    status::{must_be_empty, response_kind},
 };
 
 /// A field section the peer may be sent.
@@ -27,6 +27,7 @@ pub(super) struct Section<'a> {
     /// Where a name with uppercase in it is lowercased, one at a time.
     name: Vec<u8>,
     end_stream: bool,
+    add_zero: bool,
 }
 
 /// Regular fields, in order.
@@ -34,18 +35,12 @@ pub(super) struct Section<'a> {
 pub(super) enum Fields<'a> {
     /// With names in any case.
     Any(&'a [HeaderField<'a>]),
-    Lowercase(&'a LowercaseFields),
+    Prepared(&'a LowercaseFields, ResponseRules, Announced),
 }
 
 impl<'a> From<&'a [HeaderField<'a>]> for Fields<'a> {
     fn from(fields: &'a [HeaderField<'a>]) -> Self {
         Self::Any(fields)
-    }
-}
-
-impl<'a> From<&'a LowercaseFields> for Fields<'a> {
-    fn from(fields: &'a LowercaseFields) -> Self {
-        Self::Lowercase(fields)
     }
 }
 
@@ -60,7 +55,7 @@ impl Fields<'_> {
             Self::Any(fields) => fields
                 .iter()
                 .try_for_each(|&field| to(lowered(field, name))),
-            Self::Lowercase(fields) => fields
+            Self::Prepared(fields, ..) => fields
                 .iter()
                 .try_for_each(|(name, value)| to(HeaderField::new(name.as_bytes(), value))),
         }
@@ -120,33 +115,36 @@ impl<'a> Section<'a> {
             },
             fields: request.fields.into(),
             name: Vec::new(),
+            add_zero: false,
             end_stream,
         };
         let trace = kind == Kind::Trace;
         let mut expects_continue = false;
         let length = section.check(|field| {
             fields::check_regular(field)?;
-            if field.name == b"expect" {
-                expects_continue |=
-                    crate::grammar::list_elements(field.value).any(crate::fields::is_continue);
-            }
+            expects_continue |= crate::fields::expects_continue(field.name, field.value);
             check_trace(trace, field)?;
             // The authority has its own pseudo-field.
-            if field.name == b"host" {
+            if crate::fields::Role::of(field.name) == crate::fields::Role::Host {
                 return Err(Malformed::Authority);
             }
             Ok(())
         })?;
-        let bodyless = end_stream || connect || trace;
-        if bodyless && length.is_some_and(|n| n > 0) {
+        use crate::OutgoingBody;
+        // An open CONNECT reserves the stream for a tunnel, not an upload.
+        let body = match length {
+            Some(n) => OutgoingBody::Length(n),
+            None if end_stream || connect => OutgoingBody::Empty,
+            None => OutgoingBody::Chunked,
+        };
+        let announcement = body
+            .announce_request(kind, expects_continue)
+            .map_err(|_| SendError::Body)?;
+        if end_stream && announcement.has_content() {
             return Err(SendError::Body);
         }
-        if expects_continue && (bodyless || length == Some(0)) {
-            return Err(SendError::Body);
-        }
-        // An open TRACE or CONNECT has no request content. The stream lifts
-        // this limit only when a successful CONNECT switches to tunnel mode.
-        Ok((section, if trace || connect { Some(0) } else { length }))
+        section.add_zero = length.is_none() && announcement == Announced::Length(0);
+        Ok((section, if connect { Some(0) } else { length }))
     }
 
     /// The head of a response to `method`, and what may follow it. The
@@ -159,11 +157,15 @@ impl<'a> Section<'a> {
         end_stream: bool,
     ) -> Result<(Self, ResponseFraming), SendError> {
         let StatusField { status, sensitive } = field;
-        let informational = status.is_informational();
-        if ResponseFraming::status(status, end_stream).is_err() {
+        let fields = fields.into();
+        let rules = match fields {
+            Fields::Prepared(_, rules, _) => rules,
+            Fields::Any(_) => ResponseRules::new(method, status),
+        };
+        let kind = rules.kind;
+        if ResponseFraming::status(kind, end_stream).is_err() {
             return Err(SendError::Status);
         }
-        let kind = response_kind(method, status);
         let code = status.as_u16();
         let digit = |n: u16| b'0' + (n % 10) as u8;
         let mut section = Self {
@@ -171,27 +173,43 @@ impl<'a> Section<'a> {
                 [digit(code / 100), digit(code / 10), digit(code)],
                 sensitive,
             ),
-            fields: fields.into(),
+            fields,
             name: Vec::new(),
+            add_zero: false,
             end_stream,
         };
-        let length = section.check(|field| {
-            fields::check_response_field(field)?;
-            if field.name == b"content-length" && !kind.allows_framing_fields() {
-                return Err(Malformed::ContentLength);
+        let length = match fields {
+            // The immutable builder has checked the fields and generated the
+            // only length. Do not parse it back out of its decimal spelling.
+            Fields::Prepared(_, _, announcement) => announcement.length(),
+            Fields::Any(_) => {
+                let length = section.check(|field| {
+                    fields::check_response_field(field)?;
+                    if crate::fields::Role::of(field.name) == crate::fields::Role::Length
+                        && !kind.allows_framing_fields()
+                    {
+                        return Err(Malformed::ContentLength);
+                    }
+                    Ok(())
+                })?;
+                // Raw fields declare only an optional length. If omitted,
+                // DATA and END_STREAM delimit any content.
+                if let Some(n) = length {
+                    rules
+                        .announce(crate::OutgoingBody::Length(n))
+                        .map_err(|_error| SendError::Body)?
+                        .length()
+                } else {
+                    None
+                }
             }
-            Ok(())
-        })?;
-        let framing = if must_be_empty(kind, status) {
-            // Asked here: the framing of a HEAD no longer says what it declared.
-            if length.is_some_and(|n| n > 0) {
-                return Err(SendError::Body);
-            }
+        };
+        let framing = if rules.empty_only {
             ResponseFraming::Empty
         } else {
             ResponseFraming::new(kind, length)
         };
-        section.end_stream |= !informational && framing == ResponseFraming::Empty;
+        section.end_stream |= framing == ResponseFraming::Empty;
         if framing.check_end(section.end_stream).is_err() {
             return Err(SendError::Body);
         }
@@ -204,6 +222,7 @@ impl<'a> Section<'a> {
             pseudo: Pseudo::Trailers,
             fields: fields.into(),
             name: Vec::new(),
+            add_zero: false,
             end_stream: true,
         };
         // The rule leaves no content-length to report.
@@ -223,7 +242,7 @@ impl<'a> Section<'a> {
         let mut length = None;
         let checked = self.fields.each(&mut self.name, |field| {
             rule(&field)?;
-            if field.name == b"content-length" {
+            if crate::fields::Role::of(field.name) == crate::fields::Role::Length {
                 crate::grammar::add_content_length(&mut length, field.value)
                     .map_err(|_| Malformed::ContentLength)?;
             }
@@ -275,6 +294,9 @@ impl<'a> Section<'a> {
                 sensitive: *sensitive,
             }),
             Pseudo::Trailers => {}
+        }
+        if self.add_zero {
+            visit(HeaderField::new(b"content-length", b"0"));
         }
         let Ok(()) = self.fields.each(&mut self.name, |field| {
             visit(field);

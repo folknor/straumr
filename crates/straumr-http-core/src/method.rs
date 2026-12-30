@@ -47,12 +47,6 @@ methods! {
     Query QUERY false,
 }
 
-/// Whether an empty request without explicit framing gets Content-Length: 0.
-#[must_use]
-pub fn announce_empty(method: &Method) -> bool {
-    Kind::from(method).announce_empty()
-}
-
 /// Handler to try after an exact method match fails on the same path.
 #[must_use]
 pub fn fallback_method(method: &Method) -> Option<Method> {
@@ -60,6 +54,15 @@ pub fn fallback_method(method: &Method) -> Option<Method> {
 }
 
 impl Kind {
+    /// RFC 9110 sections 9.3.6 and 9.3.8. A tunnel is not request content.
+    pub(crate) fn content_refusal(self) -> Option<crate::PeerError> {
+        match self {
+            Self::Connect => Some(crate::PeerError::ConnectBody),
+            Self::Trace => Some(crate::PeerError::TraceBody),
+            _ => None,
+        }
+    }
+
     fn bit(self) -> Option<usize> {
         (self != Self::Other).then_some(self as usize)
     }
@@ -143,7 +146,7 @@ mod tests {
         for m in &REGISTERED {
             assert!(set.contains(m));
             assert_eq!(
-                announce_empty(m),
+                Kind::from(m).announce_empty(),
                 matches!(m.as_str(), "POST" | "PUT" | "PATCH")
             );
             assert!(!MethodSet::default().contains(m));

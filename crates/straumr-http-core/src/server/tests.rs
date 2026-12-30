@@ -529,9 +529,16 @@ fn test_rewritten_upgrade_requires_both_fields_and_can_be_retried() {
     let response = Response::new(crate::FinalStatus::NO_CONTENT)
         .header("Date", "old")
         .without_header("date");
-    conn.respond_dated(&response, Some(b"replacement"), &mut out)
-        .unwrap();
-    assert_eq!(out, b"HTTP/1.1 204 No Content\r\ndate: replacement\r\n\r\n");
+    let date = HttpDate::from_unix_seconds(0);
+    let plan = conn
+        .prepare_response(&response)
+        .unwrap()
+        .commit(Some(&date), &mut out);
+    assert_eq!(plan, BodyPlan::None);
+    assert_eq!(
+        out,
+        format!("HTTP/1.1 204 No Content\r\ndate: {date}\r\n\r\n").as_bytes()
+    );
 }
 
 #[test]
@@ -660,4 +667,23 @@ fn test_connect_tunnel() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Upgraded)));
     assert_eq!(conn.remaining_input(), b"TLS");
     assert!(conn.request().is_some());
+}
+
+#[test]
+fn continuation_is_due_only_until_an_invitation_or_content() {
+    for invite in [false, true] {
+        let mut conn = ServerConn::new();
+        let input =
+            b"POST / HTTP/1.1\r\nHost: a\r\nExpect: a, 100-Continue\r\nContent-Length: 3\r\n\r\n";
+        assert_eq!(conn.feed(input), input.len());
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+        assert!(conn.continue_due());
+        if invite {
+            conn.send_continue(&mut Vec::new()).unwrap();
+            assert!(!conn.continue_due());
+        }
+        assert_eq!(conn.feed(b"x"), 1);
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Body(b"x"))));
+        assert!(!conn.continue_due());
+    }
 }

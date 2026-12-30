@@ -105,10 +105,7 @@ impl Engine for H2Engine {
     fn begin_prepared(&mut self, _: JobId, r: &Prepared) -> Result<(StreamId, Option<StreamId>)> {
         let host = &r.host;
         let empty = r.upload.is_none();
-        let length = match r.upload {
-            Some(plan) => plan.length,
-            None => straumr_http_core::announce_empty(&r.method).then_some(0),
-        };
+        let length = r.upload.and_then(|plan| plan.length);
 
         // The core reads the fields twice, to check them all before the HPACK
         // table changes and then to encode them, so it takes a slice. The Vec
@@ -291,7 +288,11 @@ impl Engine for H2Engine {
                 },
             ),
             Event::Trailers { stream, .. } => Step::Exchange(stream, ExchangeEvent::End),
-            Event::Rejected { stream, reason } => {
+            Event::Reset {
+                stream,
+                outcome:
+                    conn::ResetOutcome::Other(ResetCause::Local(conn::StreamError::Fields(reason))),
+            } => {
                 // A refused section is a response too.
                 seen(stream);
                 let kind = match reason {
@@ -335,7 +336,9 @@ impl Engine for H2Engine {
             // before the GOAWAY is out, which says nothing that a server needs.
             Event::ResetsSpent => Step::Retire(Retirement::ResetsSpent),
             Event::Writable { .. } => Step::Control,
-            Event::Request { .. } | Event::Priority { .. } => return Err(Error::invariant()),
+            Event::Rejected { .. } | Event::Request { .. } | Event::Priority { .. } => {
+                return Err(Error::invariant());
+            }
         })
     }
 

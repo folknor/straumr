@@ -1084,110 +1084,6 @@ one would not be noticed in the other.
 that owns all budgets of a poll and is borrowed by `Polled`. The atomics are there only so that the future
 is `Send`. A `Turn` that is owned by the future and passed by `&mut` would not need them.
 
-## CON-074 - "What does a valid outgoing request look like?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`ClientConn` has three ways to send one:
-
-| Path | Host, duplicate host | `Expect` | Lengths | Output |
-|---|---|---|---|---|
-| `send_request` with `Request` | `Request::add_field` | `add_field`, enum `Continue` | `FieldLines::push` | `&mut Vec<u8>` |
-| `send_request_with_proxy_authorization` | as above, then `check_proxy_authorization` | as above | a second `field_layout` by hand | `&mut Vec<u8>` |
-| `send_connect` | its own loop over `check_request_field` | its own `expects \|= ..` | its own `field_layout` sum | `impl Output` |
-
-`client/tests.rs::a_connect_without_a_request_is_the_same_connect` compares the first and the third over 15 cases and
-6 states. That is the test of two copies that this review was asked to look for. The two production users are
-`H1Engine::begin_prepared` (paths 1 and 2) and the proxy's `Connect::request` (path 3).
-
-Paths 2 and 3 exist because `Request` owns a copy of its fields and `send_request` takes a `Vec`, so a login would be
-copied into memory that nobody wipes. The cause is the signature. A borrowed request head
-`RequestHeadRef { method, target, fields: &[HeaderField], generated: &[HeaderField], body, .. }`, written to any `Output`,
-with check, measure, reserve, write as four steps, covers all three:
-
-- `H1Engine` would no longer copy a `HeaderMap` into `FieldLines` and then into the output. Its comment says that this
-  was judged not worth "a second, borrowed input to the core's writer that can undo a partly written head". With the
-  check before the write there is nothing to undo, and `send_connect` already works that way.
-- `H1Engine::Output` already wipes on growth. It could be passed as it is, and not as `&mut self.out.bytes`, which goes
-  around that wiping and relies on `write_request` reserving at the right moment.
-
-The server has exactly this for responses (`ResponseHeadRef`, the trait `HeadSource`), and nobody in the family uses it
-there. The client needs it twice and does not have it.
-
-## CON-075 - Six ways to send a response head
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`respond`, `respond_with_date`, `respond_into`, `respond_head_only`, `write_head`, `prepare_response(..).commit(..)`, and the
-internal `respond_dated` / `start_response` under them. The server drivers use only `prepare_response` and `commit`
-(`straumr-server/src/exchange.rs`, `web/drive.rs`). `respond` is used in tests and examples. The other four have no
-production caller, and with `write_head` goes `ResponseHeadRef`, the trait `HeadSource`, the generic `plan_response` and
-`commit_response`, and `prop_writer.rs` and `head_only.rs`, which prove that the variants agree.
-
-Keep `prepare(&head)?.commit(date, out: &mut impl Output)` and a convenience `respond`. `commit` takes a `Vec<u8>` today
-while `write_head` takes an `Output`; `send_continue` and `send_informational` take a `Vec` too, `send_body` an `Output`.
-
-## CON-076 - May this request have a body, and what is said of it?
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Responses have one owner, `OutgoingBody::announce`, and h1 and h2 both use it. Requests have none:
-
-- `RequestSetup::prepare` (`client/prepare.rs`): body to encoder, `content-length: 0` for POST/PUT/PATCH, CONNECT and
-  TRACE.
-- `Section::request` (`h2/conn/outgoing.rs`): CONNECT and TRACE again, from the `content-length` field and `end_stream`.
-- `H2Engine::begin_prepared` (`straumr-http/src/session/http2.rs`): `announce_empty(..).then_some(0)`, written by the
-  driver, since the h2 engine does not do it. A direct user of `h2::conn::ClientConn` gets no `content-length` on an
-  empty POST.
-- `RequestBuilder::body` (`straumr-server/src/web/build.rs`): `!body.is_empty() || announce_empty(..)`.
-
-**They already disagree.** CONNECT declared with length zero (`Request::content_length(0)`) is `BodyNotAllowed` in h1,
-where any encoder but `Discard` is refused, and accepted by h2, which tests `n > 0`. TRACE with a body of unknown length is
-refused at the head by h1; h2 sends the head and stops the first data byte.
-
-Owner: `OutgoingBody::announce_request(kind) -> Result<Announced, UsageError>` in `message.rs`, beside `announce`. h2 should
-get a request head made from the same outgoing request type, as `h2::conn::ResponseHead` is made from `Response`.
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- **Does a request without a body say `content-length: 0`?** In HTTP/1.1 the engine decides
-  (`client/prepare.rs`, `RequestSetup::prepare`). In HTTP/2 the driver does (`announce_empty` in
-  `session/http2.rs`), and the engine does not know the rule. Anybody else who drives the HTTP/2 client
-  sends `POST` without a length.
-- **May `CONNECT` or `TRACE` have content, and may `Expect: 100-continue` go without?**
-  `RequestSetup::prepare` for HTTP/1.1, `Section::request` for HTTP/2, and `RequestPolicy::check` for
-  `TRACE` before both. Same answers, with different errors: `BodyNotAllowed` and `ContinueNeedsBody` against
-  one `SendError::Body`.
-- **Which fields may TRACE carry?** One owner for the name rule (`fields::trace_credential`). Three
-  callers, which is a deliberate re-check and fine.
-
-Owner: a version-neutral outgoing request plan in `straumr-http-core`, with a writer for each version. See
-STR-118.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`UploadPlan` holds length and expectation, then each engine turns it into fields. HTTP/1 calls `content_length`/`chunked`/`expect_continue` on the core's builder, and the core decides about an empty body with `announce_empty`. `H2Engine::begin_prepared` builds `content-length` and `expect` by hand and calls `announce_empty` itself. `Prepared` should carry the decision (`Announce::{Nothing, Length(n), Unknown}` plus expectation) so the engines only write it.
-
-## CON-077 - "Does this request expect a 100, and does that mean anything?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-Recognising it (`name == expect` and any element `is_continue`) is spelled out in `parse/interpret.rs::scan_fields`,
-`Request::add_field`, `Request::forward_from`, `ClientConn::send_connect`, `h2/conn/outgoing.rs`, and
-`straumr-ws/src/server/request.rs`. A lint in `brokkr.toml` guards the spelling of the constant, not the decision.
-
-"An expectation without content is void" is decided in `interpret_request` (`framing != None`, ignore),
-`RequestSetup::prepare` (`ContinueNeedsBody`, refuse), `Section::request` in h2 (`SendError::Body`, refuse), `forward_from`
-(drop) and `UploadPlan::new` in `straumr-http` (no plan, so no expectation).
-
-The state after that has four machines: the public `ContinueState` in `client.rs`, a private `ContinueState` in `server.rs`
-with other variants, the `Continue` enum of the builder, and `UploadPump::expect: bool` in the server. The pump keeps its
-own answer to "is a 100 still due" beside the engine's, and if they differ the connection dies with `Failed::internal`.
-The engine should answer: `ServerConn::continue_due()`.
-
-Owner: a module `expect` with `Expectation::of(fields)`, `Expectation::meaningful(body)` and the two state machines. The
-client's `ContinueState` is used by `straumr-http` for HTTP/2 as well, so `client.rs` of HTTP/1.1 is the wrong home for it.
-
 ## CON-078 - "How does a section of field lines spend its budgets?"
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -1200,43 +1096,6 @@ of it.
 
 Give `SectionBudget` the cursor: `admit(line_len) -> Result<(), OverLimit>` and `end() -> Result<(), OverLimit>`.
 `LineScan` keeps only `allowance()`, which it needs before the line has ended.
-
-## CON-080 - "What kind of response is this status?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`response_kind(method, status) -> ResponseKind` is the intended owner, and beside it are:
-
-- `Status::disposition() -> Disposition`, which ignores the method and so cannot see a tunnel.
-- `Status::hands_off`, `FinalStatus::handoff_candidate` (which asks `response_kind(Kind::Connect, ..)` as a trick),
-  `FinalStatus::switches_protocols`, `ServerConn::would_hand_off`, `Persistence::hand_off`, `Status::is_informational`
-  (includes 101), `InterimStatus` (does not, nor 100).
-
-`interpret_response` computes the `ResponseKind`, uses it and drops it. `ClientConn::poll_head` then works it out again from
-`info.persistence` (is it a handoff?) and `info.status.disposition()` (is it interim?). Two classifications of one status
-decide one branch.
-
-Give `ResponseKind` the variants `Continue` and `Interim`, keep it in `ResponseInfo`, and delete `Disposition`. `straumr-ws`
-would match on the same type. `Informational`, `Interim` and the event `Informational` should become one word.
-
-## CON-081 - "Which class does this field name belong to?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`fields.rs` is the home, but the answer is spread over a partial enum and several lists: `Role::of` (8 names), `HOP_BY_HOP`,
-`TRAILER_FORBIDDEN`, `is_h1_managed_field` (hop-by-hop plus `content-length`), `is_h2_connection_specific` (hop-by-hop
-except two names, filtered by string comparison), `ReservedHeader::for_name` (which mixes `Role` with the list and a
-special case), `HopByHop::forward_request_field` (three `ReservedHeader` variants), and `eq_ignore_ascii_case` of `host`,
-`expect`, `date`, `connection` and `upgrade` in place in `fields.rs`, `out/request.rs`, `out/response.rs`, `client.rs` and
-`raw.rs`. Adding a hop-by-hop field to `HOP_BY_HOP` silently makes it forbidden in HTTP/2, because the exceptions are what
-is listed there.
-
-One `const` table, a row per name, columns for hop-by-hop, HTTP/2-forbidden, trailer-forbidden, reserved reason and role,
-would make each decision visible at the name. `credential_bytes` is a substring policy and stays apart.
-
-The list also exists as `reference::TRAILER_FORBIDDEN` in `straumr-test-http1`, and a unit test asserts that both are the
-same set. So the reference cannot disagree with the crate about it: it is a copy and no second opinion. `MAX_FIELDS` and
-`MAX_BODY` there are the same.
 
 ## CON-082 - Is this an upgrade, and to what?
 
@@ -1322,47 +1181,6 @@ there:
 Make it a public `OutputPosition` with no arithmetic but comparison, minted only by the engine. this entry has the
 other half: the engine should answer the questions these numbers are kept for.
 
-## CON-088 - What becomes of a refused field section?
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-The question: which code goes to the peer, which events the caller sees, and whether it is charged.
-
-| Case | Code | Events |
-|---|---|---|
-| Client, malformed head or trailers | `PROTOCOL_ERROR` | `Rejected`, then `Reset` |
-| Client, too many interim heads (`Interim`) | `CANCEL` | `Rejected` alone |
-| Client, interim heads too large together (`InterimListSize`) | `PROTOCOL_ERROR` | `Rejected`, then `Reset` |
-| Client, head over the list size | `PROTOCOL_ERROR` | `Rejected`, then `Reset` |
-| Server, malformed request | `PROTOCOL_ERROR` | `Rejected` alone |
-| Server, bad trailers | `PROTOCOL_ERROR` | `Reset` alone |
-| Server, oversized request head | none, answered | `Request(Err(..))` |
-
-They already disagree. Two limits on the same thing, the interim responses to one request, get different
-codes and different event sequences, depending on whether the count or the bytes ran out first. And a peer
-that exceeds a local, advisory limit is told `PROTOCOL_ERROR`, although `OverLimit` itself is documented as
-"the peer need not have broken any rule".
-
-The sites are `StreamError::code` (`conn/error.rs`), `reset_for_peer` and its `rejection_only`
-(`conn/mod.rs`), `refuse` and `request_block` (`conn/server.rs`), and the docs of `Event::Rejected`,
-which have to describe the exception.
-
-Owner: `Rejection`. It says its code and whether it is a violation or a limit. There is one event for the
-end of a stream, with `Local(StreamError::Fields(rejection))` as its cause. `Event::Rejected` goes.
-A request that never became a stream is the one distinct case, and needs one variant of its own.
-
-`reset_for_peer` in `conn/mod.rs` does this:
-
-```rust
-let rejection_only = if let StreamError::Fields(reason) = error && R::CLIENT {
-    self.events.push_back(Queued::Rejected { stream, reason });
-    code == ErrorCode::CANCEL
-}
-```
-
-Whether an `Event::Reset` follows is read back from the number that goes to the peer. Change the code
-for too many interim responses and the event stream of the public API changes with it. See this entry.
-
 ## CON-089 - Is there room for one more request, and what is a refusal?
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -1434,24 +1252,6 @@ as one function with one exhaustive match, `fn stray(kind, identity, end, len) -
 turns the class of bug the tests hunt case by case
 (`late_frames_on_a_forgotten_stream_do_not_end_the_connection`, `a_frame_on_an_even_stream_is_on_an_idle_one`)
 into a missing arm.
-
-## CON-093 - May this response have a body, and what does its head say?
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- `OutgoingBody::announce` (`message.rs`), for HTTP/1.1 and for `h2::conn::ResponseHead::make`.
-- `Section::response` (`conn/outgoing.rs`), with `allows_framing_fields`, `must_be_empty` and
-  `ResponseFraming`.
-- `response_kind(method, status)` is evaluated three times for one HTTP/2 response: in
-  `ResponseHead::make`, in `ResponseHead::send`, and in `Section::response`.
-
-`test_it_agrees_with_http_1` in `conn/response.rs` holds `ResponseHead` in step with HTTP/1.1 over
-methods, statuses and body kinds, which is the "copies held by a test" case. That test does not cover raw
-`send_headers`, which goes by other rules: a 304 may declare a non-zero `content-length` there, and through
-a `Response` it may not.
-
-Owner: one `ResponsePlan`, computed once from the method, status and declared body, consumed by both
-versions' writers. `Section` then takes a plan and cannot disagree with it.
 
 ## CON-094 - Is the body over its limit?
 
