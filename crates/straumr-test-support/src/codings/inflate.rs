@@ -221,7 +221,7 @@ pub(super) fn stream(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Res
 
 /// A stream without content, in a block that describes so many distance codes, from 11 on, and
 /// uses none.
-pub(super) fn describes(distances: usize) -> Vec<u8> {
+pub fn describes(distances: usize) -> Vec<u8> {
     let mut bits = Vec::new();
     let mut number = |number: usize, len: usize| bits.extend((0..len).map(|at| number >> at & 1));
     number(1, 1);

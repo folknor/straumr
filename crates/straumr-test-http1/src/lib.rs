@@ -2,13 +2,13 @@
 //! fuzz targets: run a connection over input
 //! split into arbitrary pieces and record what it reports, with body runs
 //! merged so the record does not depend on where the input was split. Beside them is a reading of
-//! the same input that has nothing from the crate, in [`mod@reference`], and in [`sections`] what holds
+//! the same input that has nothing from the crate, in [`straumr_test_support::http1`], and in [`sections`] what holds
 //! every parser to it.
 //!
 //! This stands on the finished library. The unit tests of straumr-http-core have other types than it.
 #![forbid(unsafe_code)]
 
-pub mod reference;
+use straumr_test_support::http1 as reference;
 pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};
@@ -431,4 +431,58 @@ pub fn over_start_line(max: usize) -> HttpRule {
     let error = conn.poll().unwrap_err();
     assert_eq!(error.limit(), Some(LimitKind::StartLine));
     error
+}
+
+// Keep the translation on the observation side of the comparison.
+pub fn field_rule(error: reference::FieldError) -> HttpRule {
+    match error {
+        reference::FieldError::BareLf => HttpRule::BareLf,
+        reference::FieldError::BareCr => HttpRule::BareCr,
+        reference::FieldError::ObsFold => HttpRule::ObsFold,
+        reference::FieldError::WhitespaceBeforeColon => HttpRule::WhitespaceBeforeColon,
+        reference::FieldError::InvalidHeaderName => HttpRule::InvalidHeaderName,
+        reference::FieldError::InvalidHeaderValue => HttpRule::InvalidHeaderValue,
+    }
+}
+
+/// The reference omits byte budgets. Keep the same prefix on replay even
+/// when a generator changes the lengths it produces.
+pub const REFERENCE_BYTES: usize = 4096;
+
+pub fn reference_input(data: &[u8]) -> &[u8] {
+    &data[..data.len().min(REFERENCE_BYTES)]
+}
+
+const _: () = {
+    let limits = Limits::new();
+    assert!(REFERENCE_BYTES < limits.max_head_bytes());
+    assert!(REFERENCE_BYTES < limits.max_start_line());
+    assert!(REFERENCE_BYTES < limits.max_field_line());
+    assert!(REFERENCE_BYTES < limits.max_header_bytes());
+    assert!(REFERENCE_BYTES < limits.max_trailer_bytes());
+    assert!(REFERENCE_BYTES < limits.max_chunk_line());
+    assert!(REFERENCE_BYTES < limits.max_chunk_extension_bytes());
+    assert!(limits.max_body().0 == reference::MAX_BODY as u64);
+    assert!(limits.max_headers() == reference::MAX_FIELDS);
+    assert!(limits.max_trailer_fields() == reference::MAX_FIELDS);
+};
+
+#[test]
+fn bodyless_methods_reject_framing_that_can_carry_content() {
+    for (line, error) in [
+        ("CONNECT a:443", HttpRule::ConnectBody),
+        ("TRACE /", HttpRule::TraceBody),
+    ] {
+        for (framing, refused) in [
+            ("", false),
+            ("Content-Length: 0\r\n", false),
+            ("Content-Length: 1\r\n", true),
+            ("Transfer-Encoding: chunked\r\n", true),
+        ] {
+            let head = format!("{line} HTTP/1.1\r\nHost: a:443\r\n{framing}\r\n");
+            let input = head.as_bytes();
+            assert_eq!(reference::request_head(input, u64::MAX).is_none(), refused);
+            assert_eq!(crate::server_error(input), refused.then_some(error));
+        }
+    }
 }

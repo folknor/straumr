@@ -1,4 +1,4 @@
-//! Apart from the encoder, since the fuzzers take that module as it is.
+//! Raw DEFLATE block and stream tests.
 use super::deflate::{BLOCK, Deflater};
 use proptest::prelude::*;
 use zlib_rs::{Inflate, InflateFlush, Status};

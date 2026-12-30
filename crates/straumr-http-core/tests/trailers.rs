@@ -12,9 +12,8 @@ use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Request, Response,
     ServerConn, ServerEvent, UsageError,
 };
-use straumr_test_http1::{
-    Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split,
-};
+use straumr_test_http1::{Ev, Opts, drive_server_opts, split};
+use straumr_test_support::http1::TRAILER_FORBIDDEN as FORBIDDEN;
 
 const REPORT: Opts = Opts {
     report_trailers: true,

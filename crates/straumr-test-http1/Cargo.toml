@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-test-support.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 
 [lints]

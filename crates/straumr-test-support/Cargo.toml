@@ -15,7 +15,13 @@ observer = ["straumr-diagnostics/observer"]
 # Tests on a runtime of Tokio, with time that stands still or runs.
 tokio = ["straumr-test-wait/tokio"]
 
+[dev-dependencies]
+zlib-rs.workspace = true
+
 [dependencies]
+crc32fast.workspace = true
+twox-hash.workspace = true
+mbrotli.workspace = true
 straumr-diagnostics.workspace = true
 # How a test waits. It is apart for the crates that this one is built on.
 straumr-test-wait.workspace = true

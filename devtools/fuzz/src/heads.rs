@@ -6,13 +6,14 @@
 //! has to read the same from it, and the reference has to say the same of it. What the
 //! scanner has to answer is worked out line by line, with the reference's field lines.
 
-use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
+use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{
     BodyFraming, FieldSpan, HandOff, HttpRule, LimitKind, Limits, Method, OwnedRequestHead,
     OwnedResponseHead, ParseError, Parsed, Persistence, ResponseHead, Status, UpgradeHeadScan,
     UsageError, Version, parse_request_head, parse_response_head,
 };
-use straumr_test_http1::reference::{
+use straumr_test_http1::reference_input;
+use straumr_test_support::http1::{
     Framing, ResponseBody, ResponseVerdict, Section, Seen, Then, field_section, request_head,
     response_verdict, target_ok,
 };
@@ -27,10 +28,6 @@ const GROUP: u8 = 0x1d;
 const PATH: u8 = 0x1c;
 
 type NameValue<'a> = (&'a str, &'a [u8]);
-
-fn capped(data: &[u8]) -> &[u8] {
-    &data[..data.len().min(MAX_INPUT)]
-}
 
 /// What is before the first `at`, and what is behind it if there is one.
 fn cut(data: &[u8], at: u8) -> (&[u8], Option<&[u8]>) {
@@ -320,7 +317,7 @@ fn assert_whole(head: &OwnedRequestHead) {
 
 /// A request and a response with the same fields, under limits that the first bytes set.
 fn built_head(data: &[u8], marks: &mut Marks) {
-    let Some((setup, data)) = capped(data).split_first_chunk::<8>() else {
+    let Some((setup, data)) = reference_input(data).split_first_chunk::<8>() else {
         return;
     };
     let [flags, line, head, count, field, total, high, low] = setup.map(usize::from);
@@ -514,7 +511,7 @@ fn moved_text(head: &[u8], path: &str) -> Option<Vec<u8>> {
 /// and then the head is as it was.
 fn changed_head(data: &[u8], marks: &mut Marks) {
     let limits = Limits::ceilings();
-    let (wire, changes) = cut(capped(data), GROUP);
+    let (wire, changes) = cut(reference_input(data), GROUP);
     let mut slots = slots(wire);
     let Ok(Parsed::Complete { head, len }) = parse_request_head(wire, &limits, &mut slots) else {
         return;
@@ -628,7 +625,9 @@ fn head_end(bytes: &[u8], room: usize) -> Result<Option<usize>, Refusal> {
         };
         if started {
             match field_section(line) {
-                Section::Refused { error, .. } => return Err(Refusal::Peer(error)),
+                Section::Refused { error, .. } => {
+                    return Err(Refusal::Peer(straumr_test_http1::field_rule(error)));
+                }
                 Section::Complete { .. } => return Ok(Some(at)),
                 // One field line, and no empty one yet.
                 Section::Incomplete { .. } => {}
@@ -746,7 +745,7 @@ impl Call<'_> {
 /// parsers give for the bytes that are there, and once it has read them the scanner is no
 /// other than a new one that was given the same.
 fn upgrade_scan(data: &[u8], marks: &mut Marks) {
-    let Some((&steps, data)) = capped(data).split_first() else {
+    let Some((&steps, data)) = reference_input(data).split_first() else {
         return;
     };
     let (script, buffers) = data.split_at(data.len().min(usize::from(steps % 32) * 3));

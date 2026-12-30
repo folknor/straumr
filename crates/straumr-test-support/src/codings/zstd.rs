@@ -701,3 +701,4 @@ impl Blocks {
 
 #[cfg(test)]
 mod tests;
+pub mod vectors;

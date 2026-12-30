@@ -3730,41 +3730,19 @@ runs and a finer source set for the reuse of logged passes. If the latter matter
 derive the sources per **target** and not per package. That would be a better rule than today's, where a
 change to the server already invalidates the passes of every X.509 target.
 
-## STR-352 - The references belong beside the tests, as HTTP/1.1 already shows
+## STR-352 - Second readings still private to their drivers
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
+The HTTP/1.1, multipart, date, HPACK, HTTP/2 frame and content coding references
+now live in straumr-test-support, outside the dependency graph of the HTTP engines
+they judge. The HTTP/2 server observers use the independent HPACK reader. The
+standalone HPACK target still checks the budget alone.
 
-`straumr-test-http1::reference` is used by the fuzzers **and** by property tests, conformance tests and
-smuggling tests of `straumr-http-core`. Every other second reading is private to a binary crate:
-
-| Oracle | Where it is | Who else could use it |
-|---|---|---|
-| RFC 5280 path judgement | `path/reference.rs` | tests of `straumr-tls` |
-| TLS records, key schedule, hello parser | `tls_wire.rs` | tests of `straumr-tls` |
-| HTTP/2 frames, client and server observers | `server/h2.rs` | `straumr-http`, `straumr-server`, `straumr-bench` |
-| DEFLATE and zstd readers | `bodies/{inflate,zstd}.rs` | `straumr-http`, `straumr-server` |
-| Multipart reader | `forms.rs::plain` | `straumr-server` |
-| Challenges and the login policy | `challenge.rs` | `straumr-proxy` |
-| Dates | `date.rs` | `straumr-http-core` |
-
-A reference that only runs in the seeds and in timed runs earns much less than it could. Move them to
-unpublished crates in the pattern that exists: `straumr-test-http2`, `straumr-test-tls-wire`,
-`straumr-test-pki`, `straumr-test-codings`. The targets shrink to a decoder, a run and a comparison. It
-also makes the independence of an oracle visible as a dependency edge.
-
-That independence is not complete today, and not always disclosed:
-
-- **`forms.rs`** takes `is_token` from `straumr_http_core::grammar`, the very function that
-  `web/multipart.rs` uses. A wrong `is_token` is invisible. `challenge.rs` wrote its own `in_token`; use
-  that.
-- **`server/h2.rs`** decodes both directions with `straumr_http_core`'s HPACK `Decoder`, and `talk.rs`
-  encodes with its `Encoder`. The module comment claims readers "that know nothing of the state of the
-  server", which is true of the state and not of the codec. The `hpack` target checks only that a list
-  stays within its budget. So within the fuzzers HPACK and its Huffman code have **no** independent
-  second reading at all. A small table-and-integer decoder from RFC 7541 would close the most obvious
-  oracle gap in the scope, and would give `hpack` a differential property.
-- **`server/h1.rs`** reads the server's answers with `straumr_http_core::ClientConn`, so a framing mistake
-  shared by both halves of that crate cancels out. `response_verdict` in the reference covers heads only.
+Still private to devtools/fuzz are the RFC 5280 path judgement in path/reference.rs,
+the TLS record and handshake reading in tls_wire.rs, the proxy challenges and login
+policy in challenge.rs, and the application-specific parts of the HTTP/2 observers
+in server/h2.rs. Check independence and share the readings with the corresponding
+crate tests. In particular, keep observation of the implementation outside the
+reference, including conversions between error types.
 
 ## STR-353 - The engine crate holds a transport, and depends on the code under test for it
 
@@ -3839,14 +3817,12 @@ It is careful code, and most of it exists to decide whether an old pass still co
   from both sides (`test_protocol.py`, and the re-entrant `runner_protocol` test in `cli.rs`), and BUG-152 would
   not have become "missing record".
 
-## STR-357 - Only one CPU path is fuzzed
+## STR-357 - Only one CPU path is exercised by a general run
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-**Only one CPU path is fuzzed.** Fast paths are chosen at run time, so a run exercises those of the host.
-The mask `STRAUMR_TEST_CPU` applies, by the comment in `straumr-crypto/src/bench.rs`, to benchmark builds
-and tests only. Enabling it for fuzz builds would let the portable paths of AEAD, hashes and big
-numbers be reached by the TLS and key targets.
+The general build configuration in devtools/fuzz does not enable CPU masking.
+straumr-crypto also has a straumr_probe configuration that applies the mask,
+in addition to the benchmark and test builds. The bench.rs description alone
+is incomplete. The gate already has portable and Sandy Bridge test sweeps.
 
 ## STR-358 - Coverage of the fuzzers counts the oracles
 
@@ -3859,14 +3835,12 @@ numbers be reached by the TLS and key targets.
 - `run.rs` picks "the newer half" of the corpus with preference but gives no weight to rare edges, size or
   time. Fine for its size. Worth knowing before anyone concludes that a target has run dry.
 
-## STR-359 - Fuzz targets for HTTP that judge or tell too little
+## STR-359 - Direct HTTP/2 drivers have limited observations
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-- `http2.rs::h2_client` and `h2_server` check almost nothing beyond the absence of a panic. The much
-  stronger observers of `server/h2.rs` exist in the same package and could judge them.
-- In `bodies.rs`, `Verdict::Disputed` has a mark ("not compared"), so a run says how often it happened.
-  `Verdict::Unknown`, which waives even more, only prints a line.
+The h2_client and h2_server drivers in devtools/fuzz/src/http2.rs still have
+few observations beyond successful execution. The server observer uses the new
+independent HPACK reader. In bodies.rs, both Unknown and Disputed now contribute
+to the "not compared" mark.
 
 ## STR-362 - Distinguish a failed run from an unavailable measurement
 

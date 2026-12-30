@@ -1,7 +1,8 @@
 //! Host dependencies, filesystem isolation, connected peers and servers of them, heads of HTTP,
 //! closed ports, a clock moved by hand, Tokio time that stands still, the dates of certificates, hang
 //! guards, allocation counts, a look at what is freed, the diagnostics that one thread hears, hex
-//! and streams of numbers for workspace tests.
+//! and streams of numbers for workspace tests. The HTTP references here are shared
+//! by conformance tests and drivers without depending on any HTTP implementation.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
@@ -18,6 +19,7 @@ fn freed_memory_evidence_unavailable() {
 }
 
 mod clock;
+pub mod codings;
 pub mod compiler;
 pub use straumr_test_wait::panic_text;
 mod roles;
@@ -27,9 +29,14 @@ mod dates;
 mod full;
 mod head;
 mod hex;
+pub mod hpack;
+pub mod http1;
+pub mod http2;
+pub mod http_date;
 #[cfg(target_os = "linux")]
 pub mod limits;
 mod machine;
+pub mod multipart;
 mod net;
 #[cfg(feature = "observer")]
 mod observed;

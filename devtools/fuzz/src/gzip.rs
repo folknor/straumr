@@ -10,22 +10,9 @@ use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
 use straumr_server::{
     FinalStatus, Response,
-    web::{Compression, Reply},
+    web::{BodyFilter, Compression, EncoderPool, Reply},
 };
 use zlib_rs::{Inflate, InflateFlush, Status};
-
-/// The encoder of the server, compiled here once more. It is private there, and nothing of a
-/// published crate is made public for a fuzz target. With it comes the code builder that it has.
-///
-/// `gzip` holds what the server sends to the bytes that this gives, for the bodies that it makes. That
-/// says nothing about the code builder, so whoever gives the server another encoder, or the
-/// encoder another builder, has to bring this along.
-#[expect(
-    dead_code,
-    reason = "what one takes in memory is for the server to count"
-)]
-#[path = "../../../crates/straumr-server/src/web/compress/deflate/mod.rs"]
-mod deflate;
 
 /// Of all the bodies of an input. Several blocks, so that positions wrap.
 const MAX_BYTES: usize = 256 * 1024;
@@ -208,27 +195,36 @@ fn packed(reply: Reply, head: &RequestHead<'_>) -> io::Result<Sink> {
     reply.write_to(&mut sink).map(|()| sink)
 }
 
-/// What has to come of these pieces, by an encoder that nobody else has.
-fn expected(body: &[u8], pieces: &[(usize, bool)]) -> Vec<u8> {
-    let mut enc = deflate::Deflater::new();
-    // Whatever is left of another body has to go, and this reaches every field of it.
-    enc.push(body, &mut Vec::new());
-    enc.flush(&mut Vec::new());
-    enc.reset();
-    let mut out = vec![31, 139, 8, 0, 0, 0, 0, 0, 4, 255];
+/// Compare the reply writer with direct calls to the shipping filter. The
+/// independent reading of the resulting member is by zlib below.
+fn filtered(body: &[u8], pieces: &[(usize, bool)]) -> Vec<u8> {
+    let options = Compression {
+        pool: EncoderPool::new(usize::MAX, None),
+        ..Compression::default()
+    };
+    let start = || options.gzip_filter().expect("an unlimited pool");
+    // Drop a partially used encoder so the next checkout has to reset it.
+    if !body.is_empty() {
+        let mut previous = start();
+        let mut discard = Vec::new();
+        previous.push(body, &mut discard).expect("push");
+        previous.flush(&mut discard).expect("flush");
+    }
+    let mut enc = start();
+    let mut out = Vec::new();
     let mut rest = body;
     for &(len, flush) in pieces {
         let (piece, after) = rest.split_at(len);
-        enc.push(piece, &mut out);
+        enc.push(piece, &mut out).expect("push");
         if flush {
-            enc.flush(&mut out);
+            enc.flush(&mut out).expect("flush");
         }
         rest = after;
     }
-    enc.push(rest, &mut out);
-    enc.finish(&mut out);
-    out.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
-    out.extend_from_slice(&enc.len().to_le_bytes());
+    if !rest.is_empty() {
+        enc.push(rest, &mut out).expect("push");
+    }
+    enc.finish(&mut out).expect("finish");
     out
 }
 
@@ -281,11 +277,12 @@ fn gzip(data: &[u8], marks: &mut Marks) {
             other => panic!("{:?}", other.map(|sink| sink.out.len())),
         };
         let out = sink.out;
+        assert!(out.starts_with(&[31, 139, 8, 0, 0, 0, 0, 0, 4, 255]));
         let flushes = pieces.iter().filter(|(_, flush)| *flush).count();
         // Each cuts a block in two and has an empty one of its own. The last one of all may
         // be empty as well.
         let cuts = if flushes == 0 { 0 } else { 2 * flushes + 1 };
-        let blocks = bytes.len().div_ceil(deflate::BLOCK).max(1) + cuts;
+        let blocks = bytes.len().div_ceil(Compression::gzip_block_size()).max(1) + cuts;
         assert!(out.len() <= 18 + bytes.len() + 5 * blocks);
 
         // The last flush is that of `write_to`.
@@ -320,8 +317,8 @@ fn gzip(data: &[u8], marks: &mut Marks) {
         plain.truncate(bytes.len());
         assert!(plain == bytes, "another body");
 
-        assert!(out == expected(&bytes, &pieces), "cuts or reuse show");
-        let without = expected(&bytes, &[]);
+        assert!(out == filtered(&bytes, &pieces), "cuts or reuse show");
+        let without = filtered(&bytes, &[]);
         let some = !bytes.is_empty();
         let whole = Response::new(FinalStatus::OK).body(bytes);
         let whole = packed(whole.into(), &head).expect("a whole body");
@@ -345,9 +342,8 @@ fn huffman(data: &[u8], marks: &mut Marks) {
         }
     }
     let mut lens = vec![0xFF; symbols];
-    deflate::huffman::lengths(&freq, limit, &mut lens);
     let mut codes = vec![0xFFFF; symbols];
-    deflate::huffman::codes(&lens, &mut codes);
+    Compression::gzip_codebook(&freq, limit, &mut lens, &mut codes);
 
     for symbol in 0..symbols {
         assert_eq!(lens[symbol] == 0, freq[symbol] == 0, "{symbol}");

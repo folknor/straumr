@@ -8,121 +8,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use straumr_fuzz_engine::Seed;
-use straumr_http_core::{
-    H2_PREFACE,
-    h2::hpack::{Decoder, HeaderList},
-};
-
 use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
-
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const RESET: u8 = 3;
-const SETTINGS: u8 = 4;
-const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW: u8 = 8;
-const CONTINUATION: u8 = 9;
-const ACK: u8 = 1;
-const END_STREAM: u8 = 1;
-const END_HEADERS: u8 = 4;
-const PADDED: u8 = 8;
-const PRIORITY: u8 = 0x20;
+use straumr_fuzz_engine::Seed;
+use straumr_test_support::http2::{
+    ACK, CONTINUATION, DATA, END_HEADERS, END_STREAM, Frame, GOAWAY, HEADERS, PING, RESET,
+    SETTINGS, Sections, WINDOW, built, frame, number,
+};
 
 const FRAME: usize = 16_384;
 const WINDOW_SIZE: u64 = 65_535;
 const REFUSED_STREAM: u32 = 7;
 
-struct Frame<'a> {
-    kind: u8,
-    flags: u8,
-    stream: u32,
-    payload: &'a [u8],
-    /// With its header.
-    len: usize,
-}
-
-/// The frame at the start of the bytes, if all of it is there.
-fn frame(bytes: &[u8]) -> Option<Frame<'_>> {
-    let (&[a, b, c, kind, flags, s1, s2, s3, s4], rest) = bytes.split_first_chunk::<9>()?;
-    let size = usize::try_from(u32::from_be_bytes([0, a, b, c])).expect("24 bits");
-    Some(Frame {
-        kind,
-        flags,
-        stream: u32::from_be_bytes([s1, s2, s3, s4]) & (u32::MAX >> 1),
-        payload: rest.get(..size)?,
-        len: 9 + size,
-    })
-}
-
-fn number(bytes: &[u8]) -> Option<u32> {
-    Some(u32::from_be_bytes(*bytes.first_chunk()?))
-}
-
-impl<'a> Frame<'a> {
-    /// The payload without its padding and the priority. None if they do not fit.
-    fn content(&self) -> Option<&'a [u8]> {
-        let mut content = self.payload;
-        if self.flags & PADDED != 0 {
-            let (&pad, rest) = content.split_first()?;
-            content = &rest[..rest.len().checked_sub(usize::from(pad))?];
-        }
-        if self.kind == HEADERS && self.flags & PRIORITY != 0 {
-            content = content.get(5..)?;
-        }
-        Some(content)
-    }
-    fn settings(&self) -> impl Iterator<Item = (u16, u32)> + use<'a> {
-        let (settings, _) = self.payload.as_chunks();
-        settings.iter().map(|&[a, b, c, d, e, f]| {
-            let id = u16::from_be_bytes([a, b]);
-            (id, u32::from_be_bytes([c, d, e, f]))
+fn named(fields: Vec<straumr_test_support::hpack::Field>) -> Fields {
+    fields
+        .into_iter()
+        .map(|field| {
+            let name = String::from_utf8_lossy(&field.name).into_owned();
+            (name, field.value)
         })
-    }
-}
-
-/// Field sections in the order of the connection, each of them one block.
-struct Sections {
-    decoder: Decoder,
-    list: HeaderList,
-    /// The stream, the flags of its first frame, and the block as far as it goes.
-    open: Option<(u32, u8, Vec<u8>)>,
-}
-impl Sections {
-    fn new() -> Self {
-        Self {
-            decoder: Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL),
-            list: HeaderList::new(1 << 24),
-            open: None,
-        }
-    }
-    /// None if this ends the connection, or says no more that can be relied on. Otherwise the
-    /// section that is whole with this frame.
-    fn take(&mut self, frame: &Frame<'_>) -> Option<Option<(u32, u8, Fields)>> {
-        match (&mut self.open, frame.kind) {
-            (None, HEADERS) => {
-                let block = frame.content()?.to_vec();
-                self.open = Some((frame.stream, frame.flags, block));
-            }
-            (Some((stream, _, block)), CONTINUATION) if *stream == frame.stream => {
-                block.extend_from_slice(frame.payload);
-            }
-            (None, kind) if kind != CONTINUATION => return Some(None),
-            _ => return None,
-        }
-        if frame.flags & END_HEADERS == 0 {
-            return Some(None);
-        }
-        let (stream, flags, block) = self.open.take()?;
-        self.list.clear();
-        self.decoder.decode(&block, &mut self.list).ok()?;
-        let fields = self.list.complete()?.iter().map(|field| {
-            let name = String::from_utf8_lossy(field.name).into_owned();
-            (name, field.value.to_vec())
-        });
-        Some(Some((stream, flags, fields.collect())))
-    }
+        .collect()
 }
 
 /// A stream as the client has sent it. The numbers are places in the input.
@@ -151,8 +55,8 @@ impl Client {
             max_frame: FRAME,
             ..Self::default()
         };
-        let mut sections = Sections::new();
-        let mut at = H2_PREFACE.len();
+        let mut sections = Sections::default();
+        let mut at = 24; // Client connection preface (RFC 9113 section 3.4).
         while let Some(frame) = input.get(at..).and_then(frame) {
             at += frame.len;
             let Some(section) = sections.take(&frame) else {
@@ -166,7 +70,7 @@ impl Client {
                 // The later ones are trailers, or nothing.
                 let asked = all.streams.entry(stream).or_insert_with(|| Asked {
                     head: at,
-                    fields,
+                    fields: named(fields),
                     ..Asked::default()
                 });
                 if flags & END_STREAM != 0 {
@@ -305,7 +209,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             at: 0,
-            sections: Sections::new(),
+            sections: Sections::default(),
             answers: BTreeMap::new(),
             data: Vec::new(),
             credit: Vec::new(),
@@ -335,19 +239,19 @@ impl Server {
         let mut all = Self::new();
         all.read(output);
         let whole = all.answers.values().filter(|answer| answer.got.complete);
-        let clean = all.at == output.len() && all.sections.open.is_none();
+        let clean = all.at == output.len() && !all.sections.pending();
         (whole.count(), clean)
     }
     fn take(&mut self, frame: &Frame<'_>) {
         let stream = frame.stream;
         if let Some(answer) = self.answers.get(&stream) {
             assert_eq!(answer.reset, None, "a frame behind the reset of {stream}");
-            let more = matches!(frame.kind, RESET | WINDOW) || self.sections.open.is_some();
+            let more = matches!(frame.kind, RESET | WINDOW) || self.sections.pending();
             assert!(!answer.ended || more, "a frame behind the end of {stream}");
         }
         let section = self.sections.take(frame).expect("sound field sections");
         if let Some((stream, flags, fields)) = section {
-            self.section(stream, flags & END_STREAM != 0, fields);
+            self.section(stream, flags & END_STREAM != 0, named(fields));
         }
         match frame.kind {
             HEADERS | CONTINUATION => {}
@@ -484,38 +388,6 @@ pub fn check(run: &Outcome) -> BTreeMap<u32, Got> {
             (stream, got)
         })
         .collect()
-}
-
-/// A frame with its header.
-pub fn built(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0, 0, 0, kind, flags];
-    frame.extend(stream.to_be_bytes());
-    resize(&mut frame, payload.len());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-pub fn resize(frame: &mut [u8], size: usize) {
-    let size = u32::try_from(size).expect("a short frame").to_be_bytes();
-    frame[..3].copy_from_slice(&size[1..]);
-}
-
-/// The frames of an input, for whoever changes them. What is left at the end is one more, made
-/// whole.
-pub fn frames(mut input: &[u8]) -> Vec<Vec<u8>> {
-    let mut all = Vec::new();
-    while let Some(frame) = frame(input) {
-        let (this, rest) = input.split_at(frame.len);
-        all.push(this.to_vec());
-        input = rest;
-    }
-    if let Some((header, rest)) = input.split_first_chunk::<9>() {
-        let mut last = header.to_vec();
-        resize(&mut last, rest.len());
-        last.extend_from_slice(rest);
-        all.push(last);
-    }
-    all
 }
 
 pub const WORDS: &[&[u8]] = &[

@@ -1,13 +1,12 @@
 //! Frames made by hand, at the rules that decoders differ in. What the `zstd` of the zstd project
-//! (1.6.0) makes of them was looked up once, and [`Case::reference`] has it.
-use super::super::{Coding, HEAD, bodies};
+//! (1.6.0) makes of them was looked up once, and `Case::reference` has it.
+use super::super::Coding;
 use super::*;
-use straumr_fuzz_engine::Marks;
 
 type Bits = (usize, u32);
 
 /// A stream that is read from its end, with what is read first in front.
-fn backward(fields: &[Bits]) -> Vec<u8> {
+pub(super) fn backward(fields: &[Bits]) -> Vec<u8> {
     let mut bits = vec![1];
     for &(value, len) in fields {
         bits.extend((0..len).rev().map(|at| value >> at & 1));
@@ -479,16 +478,8 @@ fn reading(content: &[u8]) -> (Verdict, Vec<u8>, String) {
     let verdict = reading.run(Coding::Zstd);
     (verdict, reading.bytes, reading.why)
 }
-/// The client reads it too, and the target compares them.
-fn compared(content: &[u8]) {
-    let settings = [2, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(settings.len(), HEAD);
-    bodies(&[&settings, content].concat(), &mut Marks::default());
-}
-
 /// A frame that the reference refuses is one that the client has to refuse.
-#[test]
-fn both_readings_know_the_rules() {
+pub fn check_frames(compared: impl Fn(&[u8])) {
     for case in cases() {
         let content = [&MAGIC, case.header, &case.blocks].concat();
         let (verdict, bytes, why) = reading(&content);
@@ -518,8 +509,7 @@ fn both_readings_know_the_rules() {
     }
 }
 
-#[test]
-fn what_to_skip_has_a_limit() {
+pub fn check_skips(compared: impl Fn(&[u8])) {
     let skipped = |len: u32| [&[0x5f, 0x2a, 0x4d, 0x18], &len.to_le_bytes()[..]].concat();
     let large = Verdict::Stricter("too much to skip");
     for (len, verdict) in [
@@ -532,201 +522,4 @@ fn what_to_skip_has_a_limit() {
         assert_eq!(reading(&skipped(len)).0, verdict, "{len}");
         compared(&skipped(len));
     }
-}
-
-/// Appendix A.
-#[test]
-fn the_tables_are_those_of_the_rfc() {
-    let literals = [
-        (0, 4, 0),
-        (0, 4, 16),
-        (1, 5, 32),
-        (3, 5, 0),
-        (4, 5, 0),
-        (6, 5, 0),
-        (7, 5, 0),
-        (9, 5, 0),
-        (10, 5, 0),
-        (12, 5, 0),
-        (14, 6, 0),
-        (16, 5, 0),
-        (18, 5, 0),
-        (19, 5, 0),
-        (21, 5, 0),
-        (22, 5, 0),
-        (24, 5, 0),
-        (25, 5, 32),
-        (26, 5, 0),
-        (27, 6, 0),
-        (29, 6, 0),
-        (31, 6, 0),
-        (0, 4, 32),
-        (1, 4, 0),
-        (2, 5, 0),
-        (4, 5, 32),
-        (5, 5, 0),
-        (7, 5, 32),
-        (8, 5, 0),
-        (10, 5, 32),
-        (11, 5, 0),
-        (13, 6, 0),
-        (16, 5, 32),
-        (17, 5, 0),
-        (19, 5, 32),
-        (20, 5, 0),
-        (22, 5, 32),
-        (23, 5, 0),
-        (25, 4, 0),
-        (25, 4, 16),
-        (26, 5, 32),
-        (28, 6, 0),
-        (30, 6, 0),
-        (0, 4, 48),
-        (1, 4, 16),
-        (2, 5, 32),
-        (3, 5, 32),
-        (5, 5, 32),
-        (6, 5, 32),
-        (8, 5, 32),
-        (9, 5, 32),
-        (11, 5, 32),
-        (12, 5, 32),
-        (15, 6, 0),
-        (17, 5, 32),
-        (18, 5, 32),
-        (20, 5, 32),
-        (21, 5, 32),
-        (23, 5, 32),
-        (24, 5, 32),
-        (35, 6, 0),
-        (34, 6, 0),
-        (33, 6, 0),
-        (32, 6, 0),
-    ];
-    let offsets = [
-        (0, 5, 0),
-        (6, 4, 0),
-        (9, 5, 0),
-        (15, 5, 0),
-        (21, 5, 0),
-        (3, 5, 0),
-        (7, 4, 0),
-        (12, 5, 0),
-        (18, 5, 0),
-        (23, 5, 0),
-        (5, 5, 0),
-        (8, 4, 0),
-        (14, 5, 0),
-        (20, 5, 0),
-        (2, 5, 0),
-        (7, 4, 16),
-        (11, 5, 0),
-        (17, 5, 0),
-        (22, 5, 0),
-        (4, 5, 0),
-        (8, 4, 16),
-        (13, 5, 0),
-        (19, 5, 0),
-        (1, 5, 0),
-        (6, 4, 16),
-        (10, 5, 0),
-        (16, 5, 0),
-        (28, 5, 0),
-        (27, 5, 0),
-        (26, 5, 0),
-        (25, 5, 0),
-        (24, 5, 0),
-    ];
-    let matches = [
-        (0, 6, 0),
-        (1, 4, 0),
-        (2, 5, 32),
-        (3, 5, 0),
-        (5, 5, 0),
-        (6, 5, 0),
-        (8, 5, 0),
-        (10, 6, 0),
-        (13, 6, 0),
-        (16, 6, 0),
-        (19, 6, 0),
-        (22, 6, 0),
-        (25, 6, 0),
-        (28, 6, 0),
-        (31, 6, 0),
-        (33, 6, 0),
-        (35, 6, 0),
-        (37, 6, 0),
-        (39, 6, 0),
-        (41, 6, 0),
-        (43, 6, 0),
-        (45, 6, 0),
-        (1, 4, 16),
-        (2, 4, 0),
-        (3, 5, 32),
-        (4, 5, 0),
-        (6, 5, 32),
-        (7, 5, 0),
-        (9, 6, 0),
-        (12, 6, 0),
-        (15, 6, 0),
-        (18, 6, 0),
-        (21, 6, 0),
-        (24, 6, 0),
-        (27, 6, 0),
-        (30, 6, 0),
-        (32, 6, 0),
-        (34, 6, 0),
-        (36, 6, 0),
-        (38, 6, 0),
-        (40, 6, 0),
-        (42, 6, 0),
-        (44, 6, 0),
-        (1, 4, 32),
-        (1, 4, 48),
-        (2, 4, 16),
-        (4, 5, 32),
-        (5, 5, 32),
-        (7, 5, 32),
-        (8, 5, 32),
-        (11, 6, 0),
-        (14, 6, 0),
-        (17, 6, 0),
-        (20, 6, 0),
-        (23, 6, 0),
-        (26, 6, 0),
-        (29, 6, 0),
-        (52, 6, 0),
-        (51, 6, 0),
-        (50, 6, 0),
-        (49, 6, 0),
-        (48, 6, 0),
-        (47, 6, 0),
-        (46, 6, 0),
-    ];
-    for (kind, rows) in [
-        (&LITERALS, &literals[..]),
-        (&OFFSETS, &offsets),
-        (&MATCHES, &matches),
-    ] {
-        let (log, shares) = kind.default;
-        assert_eq!(States::new(&Shares::of(log, shares)).rows, rows);
-    }
-    let base = |kind: &Kind, symbol| {
-        let zeros = backward(&[(0, 20), (0, 20)]);
-        kind.value(symbol, &mut Backward::new(&zeros).unwrap())
-    };
-    for (symbol, value) in [
-        (15, 15),
-        (16, 16),
-        (24, 48),
-        (25, 64),
-        (26, 128),
-        (35, 65536),
-    ] {
-        assert_eq!(base(&LITERALS, symbol), value);
-    }
-    for (symbol, value) in [(0, 3), (31, 34), (32, 35), (42, 99), (43, 131), (52, 65539)] {
-        assert_eq!(base(&MATCHES, symbol), value);
-    }
-    assert_eq!((base(&OFFSETS, 0), base(&OFFSETS, 31)), (1, 1 << 31));
 }

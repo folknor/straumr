@@ -1,6 +1,6 @@
 //! One arbitrary field section, read by every parser in every place a field
 //! section can be, against the reference reading of it
-//! ([`crate::reference::field_section`]). Used by the property test in
+//! ([`straumr_test_support::http1::field_section`]). Used by the property test in
 //! `tests/prop_reference.rs` of straumr-http-core and the `field_section` fuzz target.
 //!
 //! The parsers scan a head before they interpret it. A section the reference
@@ -21,11 +21,11 @@ use straumr_http_core::{
     parse_request_head, parse_response_head,
 };
 
-use crate::reference::{
+use crate::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
+use straumr_test_support::http1::{
     FieldRanges, Framing, NameValue, ResponseVerdict, Section, Then, field_section, framing,
     is_dropped_trailer, name_values, response_verdict, unfold,
 };
-use crate::{Ev, Opts, drive_client_heads, drive_client_opts, drive_server_opts};
 
 const REPORT: Opts = Opts {
     report_trailers: true,
@@ -65,7 +65,7 @@ fn expected(section: &Section, prefix: usize, injected: &[FieldRanges]) -> Read 
                 prefix + len,
             )))
         }
-        Section::Refused { error, .. } => Err(*error),
+        Section::Refused { error, .. } => Err(crate::field_rule(*error)),
         Section::Incomplete { .. } => Ok(None),
     }
 }
@@ -244,7 +244,7 @@ fn check_decoder_trailers(data: &[u8], section: &Section, limits: &Limits) {
             Ok(ChunkStep::Done { consumed: 3 + len })
         }
         Section::Complete { len, .. } => Ok(ChunkStep::Trailers { skip: 3, len: *len }),
-        Section::Refused { error, .. } => Err(*error),
+        Section::Refused { error, .. } => Err(crate::field_rule(*error)),
         Section::Incomplete { .. } => Ok(ChunkStep::NeedMore { consumed: 3 }),
     };
     assert_eq!(
@@ -270,7 +270,7 @@ impl<'a> Reading<'a> {
     fn new(data: &'a [u8], section: &Section, said: &'a [NameValue]) -> Self {
         let (wire, error) = match section {
             Section::Complete { len, .. } => (&data[..*len], None),
-            Section::Refused { error, .. } => (data, Some(*error)),
+            Section::Refused { error, .. } => (data, Some(crate::field_rule(*error))),
             Section::Incomplete { .. } => (data, Some(HttpRule::UnexpectedEof)),
         };
         let fields = said

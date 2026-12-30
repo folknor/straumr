@@ -737,3 +737,25 @@ fn only_a_single_valid_weak_tag_allows_compression() {
         assert_eq!(reply.body_bytes(), Some(text.as_bytes()));
     }
 }
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_replies_match_the_whole_body_reading() {
+    use straumr_test_support::codings::{Coding, Reading, Verdict};
+    for (name, coding) in [("gzip", Coding::Gzip), ("zstd", Coding::Zstd)] {
+        let h = head(&format!("Accept-Encoding: {name}, identity;q=0\r\n"));
+        let data = b"independent reading".repeat(10000);
+        let mut out = Vec::new();
+        let reply = Reply::from(Response::new(straumr_server::FinalStatus::OK).body(data.clone()))
+            .compress(&h.view());
+        assert_eq!(
+            reply.response().header_value("content-encoding"),
+            Some(name.as_bytes())
+        );
+        block_on(reply.into_reader().unwrap().read_to_end(&mut out)).unwrap();
+        let mut reading = Reading::new(&out);
+        assert_eq!(reading.run(coding), Verdict::Whole, "{}", reading.why);
+        assert_eq!(reading.parts, 1);
+        assert!(reading.bytes == data);
+    }
+}

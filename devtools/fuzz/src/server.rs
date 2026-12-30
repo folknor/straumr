@@ -44,7 +44,7 @@ use std::{
 
 use futures_lite::{AsyncReadExt as _, Stream};
 use straumr_fuzz_engine::{
-    MAX_INPUT, Marks, Rng, Seed, Target, edit,
+    Marks, Rng, Seed, Target, edit,
     wire::{Answer, Break, End, Found, Full, Side, Wire},
 };
 use straumr_http_core::{H2_PREFACE, grammar::is_protocol};
@@ -797,7 +797,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
         delivered,
         trace: Vec::new(),
     }));
-    let (tx, events) = mpsc::sync_channel(4 * MAX_INPUT);
+    let (tx, events) = mpsc::sync_channel(4 * straumr_test_http1::REFERENCE_BYTES);
     let info = ContextInfo {
         stop: stop.token(),
         ..ContextInfo::default()
@@ -1018,7 +1018,7 @@ fn raw(setup: &Setup, content: &[u8], marks: &mut Marks) {
 }
 
 fn connection(data: &[u8], marks: &mut Marks) {
-    let data = &data[..data.len().min(MAX_INPUT)];
+    let data = straumr_test_http1::reference_input(data);
     let Some((setup, content)) = data.split_first_chunk() else {
         return;
     };
@@ -1040,7 +1040,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
     if rng.below(3) == 0 {
         setup[rng.below(SETUP)] = rng.byte();
     } else if Setup(setup).http2() && !Setup(setup).talks() {
-        let mut frames = h2::frames(&content);
+        let mut frames = straumr_test_support::http2::frames(&content);
         let at = rng.below(frames.len());
         let from = rng.below(frames.len());
         match rng.below(6) {
@@ -1050,7 +1050,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
             3 if !frames.is_empty() => {
                 let mut payload = frames[at].split_off(9);
                 edit(&mut payload, other, h2::WORDS, rng);
-                h2::resize(&mut frames[at], payload.len());
+                straumr_test_support::http2::resize(&mut frames[at], payload.len());
                 frames[at].extend(payload);
             }
             4 if !frames.is_empty() => {

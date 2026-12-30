@@ -6,21 +6,16 @@
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, Request};
 use straumr_test_http1::{
-    Ev, Opts, drive_client_opts, drive_server_opts, observe_server,
-    reference::{Section, Seen, Stop, chunk_size, field_section, reference, unfold},
-    sections, split,
+    Ev, Opts, drive_client_opts, drive_server_opts, observe_server, reference_input, sections,
+    split,
 };
-
-/// What a target reads of its input: less than any default byte budget, which
-/// the reference does not model. The engine's own inputs are no longer; a file to
-/// replay can be.
-fn capped(data: &[u8]) -> &[u8] {
-    &data[..data.len().min(straumr_fuzz_engine::MAX_INPUT)]
-}
+use straumr_test_support::http1::{
+    Section, Seen, Stop, chunk_size, field_section, reference, unfold,
+};
 
 /// One field section, everywhere one can be.
 fn everywhere(data: &[u8], marks: &mut Marks) {
-    let data = capped(data);
+    let data = reference_input(data);
     sections::check(data);
     complete(data, marks);
 }
@@ -36,7 +31,7 @@ fn complete(section: &[u8], marks: &mut Marks) {
 
 /// One field section, everywhere a client that undoes folds reads one.
 fn obs_fold(data: &[u8], marks: &mut Marks) {
-    let data = capped(data);
+    let data = reference_input(data);
     sections::check_folded(data);
     let unfolded = unfold(data);
     if unfolded != data {
@@ -47,7 +42,7 @@ fn obs_fold(data: &[u8], marks: &mut Marks) {
 /// Every request of a connection: accepted or not, its fields, body and
 /// trailers, where it ends, and what follows it.
 fn reference_diff(data: &[u8], marks: &mut Marks) {
-    let data = capped(data);
+    let data = reference_input(data);
     let seen = observe_server(data);
     assert_eq!(seen, reference(data));
     for seen in seen {
@@ -64,7 +59,10 @@ fn reference_diff(data: &[u8], marks: &mut Marks) {
 /// A chunk-size line, whole and one byte at a time. The size is read back
 /// from the decoder, so every 64-bit size is checked without its data.
 fn chunk_line(data: &[u8], marks: &mut Marks) {
-    let line = capped(data).split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let line = reference_input(data)
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or(&[]);
     let wire = [line, b"\r\n"].concat();
     let limits = Limits::new().with_max_body(BodyLimit(u64::MAX));
     let mut pieces = ChunkedDecoder::new(&limits);
@@ -119,7 +117,7 @@ struct Setup<'a> {
 
 impl<'a> Setup<'a> {
     fn new(data: &'a [u8]) -> Option<Self> {
-        let (setup, input) = capped(data).split_first_chunk::<14>()?;
+        let (setup, input) = reference_input(data).split_first_chunk::<14>()?;
         let [
             flags,
             line,

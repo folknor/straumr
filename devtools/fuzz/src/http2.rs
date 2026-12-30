@@ -1,6 +1,7 @@
 //! HTTP/2 without a stream under it: the blocks of HPACK, and either end of a connection.
 
 use std::time::Duration;
+use straumr_test_support::http2 as wire;
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::Scheme;
@@ -137,7 +138,7 @@ fn expand_data(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     };
     let (before, after) = frames.split_at_checked(usize::from(*split))?;
-    let block = frame(0, 0, 3, &[*fill; 16_384]);
+    let block = wire::built(wire::DATA, 0, 3, &[*fill; 16_384]);
     Some(h2_script(&[
         before.to_vec(),
         block.repeat(usize::from(*count & 7)),
@@ -260,19 +261,11 @@ const WORDS: &[&[u8]] = &[
     b"\x7f\xff\xff\xff\x0f",
 ];
 
-/// A frame of HTTP/2.
-fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
-    let [_, len @ ..] = u32::try_from(payload.len())
-        .expect("a short frame")
-        .to_be_bytes();
-    [&len[..], &[kind, flags, 0, 0, 0, stream], payload].concat()
-}
-
 /// All of the frames at once, or as much of them as a script can say, with the output drained
 /// after each part. The first part is short: nobody can acknowledge a `SETTINGS` that has
 /// yet to leave.
 fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
-    let settings = frame(4, 0, 0, &[]);
+    let settings = wire::built(wire::SETTINGS, 0, 0, &[]);
     let wire = [settings, frames.concat()].concat();
     let (first, rest) = wire.split_at(1 + 7);
     let parts = rest
@@ -286,8 +279,12 @@ fn h2_script(frames: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn growing_window() -> Vec<u8> {
-    let heads = [frame(4, 1, 0, &[]), frame(1, 4, 3, &[0x88])].concat();
-    let ping = frame(6, 1, 0, b"straum\x00\x02");
+    let heads = [
+        wire::built(wire::SETTINGS, wire::ACK, 0, &[]),
+        wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
+    ]
+    .concat();
+    let ping = wire::built(wire::PING, wire::ACK, 0, b"straum\x00\x02");
     let split = u8::try_from(heads.len()).unwrap();
     [REPEAT_DATA, &[3, 0, split], &heads, &ping].concat()
 }
@@ -299,18 +296,26 @@ fn repeated_data_keeps_the_window_script_mutable() {
     for fill in [0, 1] {
         seed[REPEAT_DATA.len() + 1] = fill;
         let expected = h2_script(&[
-            frame(4, 1, 0, &[]),
-            frame(1, 4, 3, &[0x88]),
-            frame(0, 0, 3, &[fill; 16_384]).repeat(3),
-            frame(6, 1, 0, b"straum\x00\x02"),
+            wire::built(wire::SETTINGS, wire::ACK, 0, &[]),
+            wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
+            wire::built(wire::DATA, 0, 3, &[fill; 16_384]).repeat(3),
+            wire::built(wire::PING, wire::ACK, 0, b"straum\x00\x02"),
         ]);
         assert_eq!(expand_data(&seed).unwrap(), expected);
     }
 }
 
 fn h2_responses() -> Vec<Seed> {
-    let empty = frame(1, 5, 1, &[0x88]);
-    let whole = [frame(1, 4, 3, &[0x88]), frame(0, 1, 3, b"hello")];
+    let empty = wire::built(
+        wire::HEADERS,
+        wire::END_HEADERS | wire::END_STREAM,
+        1,
+        &[0x88],
+    );
+    let whole = [
+        wire::built(wire::HEADERS, wire::END_HEADERS, 3, &[0x88]),
+        wire::built(wire::DATA, wire::END_STREAM, 3, b"hello"),
+    ];
     vec![
         Seed::new("without a body", h2_script(&[empty]), &["response"]),
         Seed::new("with a body", h2_script(&whole), &["response", "data"]),
@@ -333,20 +338,42 @@ fn h2_requests() -> Vec<Seed> {
     // More than the whole list may have. With less, no method is a mistake and no excess.
     let nameless = [&large[1..], &[0xbe; 10]].concat();
     vec![
-        Seed::new("get", h2_script(&[frame(1, 5, 1, get)]), &["request"]),
+        Seed::new(
+            "get",
+            h2_script(&[wire::built(
+                wire::HEADERS,
+                wire::END_HEADERS | wire::END_STREAM,
+                1,
+                get,
+            )]),
+            &["request"],
+        ),
         Seed::new(
             "post",
-            h2_script(&[frame(1, 4, 1, post), frame(0, 1, 1, b"hello")]),
+            h2_script(&[
+                wire::built(wire::HEADERS, wire::END_HEADERS, 1, post),
+                wire::built(wire::DATA, wire::END_STREAM, 1, b"hello"),
+            ]),
             &["request", "data"],
         ),
         Seed::new(
             "large fields",
-            h2_script(&[frame(1, 5, 1, &large)]),
+            h2_script(&[wire::built(
+                wire::HEADERS,
+                wire::END_HEADERS | wire::END_STREAM,
+                1,
+                &large,
+            )]),
             &["oversized"],
         ),
         Seed::new(
             "large fields without a method",
-            h2_script(&[frame(1, 5, 1, &nameless)]),
+            h2_script(&[wire::built(
+                wire::HEADERS,
+                wire::END_HEADERS | wire::END_STREAM,
+                1,
+                &nameless,
+            )]),
             &["unknown method"],
         ),
     ]

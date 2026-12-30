@@ -1625,44 +1625,27 @@ same name do not agree.
 the process ID and the time, where the kit has a counter and exclusive creation. Harmless, but the
 same question.
 
-## CON-197 - "When is this taken for work without an end?"
+## CON-197 - One rule for work without an end
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
+The engine owns the five-second watchdog. Poll and step budgets are still local
+to bodies, server, TLS stream, TLS tunnel, proxy and the WebSocket drivers.
+The proxy driver now fails when its allowance runs out and charges only steps
+that do not consume input. The old claim that exhaustion passes is obsolete.
 
-| Site | Answer |
-|---|---|
-| `bodies.rs` | 1,000,000 looks at the clock, and 1,000,000 polls |
-| `server.rs` | 400,000 polls, answers made plain after 20,000, no wait past 48 h |
-| `forms.rs::arrive` | not woken is a failure; no limit if it is woken forever |
-| `tls_stream` | `Script::calls()`, worked out from the script |
-| `tls_tunnel.rs` | 200,000 steps |
-| `fuzz-ws` `drivers.rs` | 200,000 loops, twice as a literal |
-| `fuzz-ws` `line.rs` | 200,000 calls |
-| `fuzz-ws` `losses.rs` | 10,000 turns, 10,000 records |
-| `pool.rs`, `pump.rs` | a paused Tokio sleep that wins the race |
-| `proxy.rs` | 10,000 steps, **and then it passes** |
-| `http2.rs`, `challenge.rs` | none, only the watchdog |
+Centralize reporting and accounting for progress across drivers. Distinguish
+finite scripts and input-consuming steps from repeated wakes or polls without
+progress. Preserve the supervisor for a call that never returns.
 
-They disagree today (BUG-155). Where there is none, an endless loop shows after 5 seconds as a killed worker
-without a stack trace. One owner in the harness: `Steps::new(n)` with a `tick()` that panics with a common
-message, and one executor (STR-353) that has the rule "only polled when woken; asleep with nothing pending is a
-hang".
+## CON-198 - Input limits outside HTTP/1.1
 
-## CON-198 - "How long may an input be?"
+The HTTP/1.1 reference input bound now belongs to straumr-test-http1, with constant
+assertions against default budgets. The general HTTP head, HTTP/1.1 and server
+drivers use that bound independently of the mutation length.
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`MAX_INPUT` is applied by `mutation.rs`. Files may have 16 MiB, on purpose. So these six cut again, each
-by itself: `basic.rs` (one half of the target only), `fields.rs::lines`, `forms.rs`, `heads.rs::capped`,
-`http1.rs::capped`, `server.rs::connection`. The rest do not.
-
-The two `capped` have a second meaning. `http1.rs` says the reference parser does not model the default
-byte budgets, and the cap keeps inputs below them. So the correctness of an oracle depends on a constant
-for mutation speed in another crate. Raise `MAX_INPUT` past the smallest default budget and the
-differential targets report false bugs. Nothing states the relation, not even a `const` assertion.
-
-Owner: `Target::max_len`, enforced in `execution::execute` for every way an input can get there, with
-seeds checked against it (BUG-154). The dependence on the budgets becomes an assertion next to the reference.
+The engine's mutation limit still differs from the file limit. basic.rs (one
+part only), fields.rs and forms.rs still cut at MAX_INPUT themselves. Reconcile
+per-target bounds, seed checks and replay semantics without truncating inputs to
+targets that intentionally accept larger files.
 
 ## CON-199 - Who states the longest fuzz run, the names of targets and the version of the rules?
 
@@ -1677,30 +1660,12 @@ seeds checked against it (BUG-154). The dependence on the budgets becomes an ass
   subcommands (`run NAME`), no name is reserved and the rule can go.
 - The version `RULES = 3` and the file `rules`: two copies compared at run time. Read the file.
 
-## CON-200 - The gzip envelope and its encoder, compiled in from the server's private source
+## CON-201 - HTTP/2 frame helpers outside the general drivers
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-`gzip.rs` includes `crates/straumr-server/src/web/compress/deflate/mod.rs` by `#[path]`, and
-`expected` rebuilds the envelope (the ten header bytes, CRC, length, order of calls) beside it. The
-comment says what is wrong: "whoever gives the server another encoder, or the encoder another builder, has
-to bring this along." The `huffman` target would go on testing a builder that nobody ships, and pass.
-
-The encoder knows nothing of HTTP and has a clean interface (`push`, `flush`, `finish`, `reset`). It wants
-to be a crate of its own, or a public module, which the server and the fuzzer both depend on. The policy
-against making things public for a fuzz target is reasonable, but it is met better by a real boundary
-than by a file path. `straumr-crypto` has a `bench` module for its instruments, so there is precedent for a
-declared door.
-
-## CON-201 - HTTP/2 framing on the test side
-
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
-
-Writers and readers of frames, each on its own: `http2.rs::frame` (stream as `u8`), `server/h2.rs`
-(`frame`, `built`, `resize`, `frames`), `pump.rs` (`Script::frame`, `streams`), two in `devtools/bench`,
-and four in `crates/straumr-http/tests`. The code is small and that alone would not matter. What does is
-that the frame numbers are named only in `server/h2.rs`, and privately. Its own neighbour `talk.rs` writes
-`h2::built(8, 0, stream, ..)` and `h2::built(1, 5, ..)`. STR-352 has the home for it.
+straumr-test-support::http2 now owns the frame reader, writer and names used by
+devtools/fuzz and HTTP core conformance tests. Check the remaining separate helpers
+in devtools/bench, the HTTP client tests and devtools/fuzz-ws. The former pump.rs
+is no longer in devtools/fuzz/src.
 
 ## CON-202 - Smaller decisions of the fuzzers with two owners
 

@@ -1,17 +1,20 @@
-//! An independent reference parser for one server connection, written straight
-//! from the RFC 9112 / RFC 9110 ABNF with no incremental state and its own
-//! character classes, and the obsolete line folding a lenient client undoes.
-//! The property tests (`tests/prop_reference.rs` of straumr-http-core) and the `field_section`,
-//! `obs_fold`, `reference_diff` and `chunk_line` fuzz targets and those for
-//! single heads (`devtools/fuzz`)
-//! all use this one module, so they test one contract; it must follow the crate
-//! when the crate's rules change. Nothing here may call the crate's own parsing
-//! code: what the crate reads is observed next to it, in
-//! [`observe_server`](crate::observe_server).
+//! Whole HTTP/1.1 requests and answers, read from the RFC 9112 and RFC 9110
+//! grammar. This module owns its character classes, field errors and framing
+//! decisions. The drivers in straumr-test-http1 translate those observations
+//! and check that the default limits still match the ones modelled here.
 
 use std::ops::Range;
 
-use straumr_http_core::HttpRule;
+/// The first grammatical failure in a field line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldError {
+    BareLf,
+    BareCr,
+    ObsFold,
+    WhitespaceBeforeColon,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+}
 
 /// A field's name and value.
 pub type NameValue = (Vec<u8>, Vec<u8>);
@@ -60,29 +63,21 @@ pub enum Stop {
 }
 
 /// The body budget both sides use (the default `Limits::max_body`).
-pub const MAX_BODY: usize = {
-    let bytes = straumr_http_core::Limits::new().max_body().0;
-    assert!(bytes <= usize::MAX as u64);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "checked above for the target"
-    )]
-    let count = bytes as usize;
-    count
-};
+pub const MAX_BODY: usize = 1024 * 1024;
 
 /// The field-count budget both sides use (the default
 /// `Limits::max_headers`), applied to the header section and the trailer
 /// section separately. The byte budgets (8 KiB start line, 16 KiB header
 /// section and chunk extensions) are not modelled: callers keep inputs
 /// shorter than 8 KiB so they cannot be reached.
-pub const MAX_FIELDS: usize = straumr_http_core::Limits::new().max_headers();
+pub const MAX_FIELDS: usize = 100;
 
-fn is_tchar(b: u8) -> bool {
+/// A token character in RFC 9110 section 5.6.2.
+pub fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn is_token(s: &[u8]) -> bool {
+pub fn is_token(s: &[u8]) -> bool {
     !s.is_empty() && s.iter().copied().all(is_tchar)
 }
 
@@ -335,7 +330,7 @@ pub enum Section {
         len: usize,
     },
     /// The line at `line` breaks a rule; `error` is the first it breaks.
-    Refused { error: HttpRule, line: usize },
+    Refused { error: FieldError, line: usize },
     /// The input ends in the line at `line`.
     Incomplete { line: usize },
 }
@@ -350,7 +345,7 @@ pub fn field_section(input: &[u8]) -> Section {
         };
         let refused = |error| Section::Refused { error, line: start };
         let Some(l) = input[start..start + lf].strip_suffix(b"\r") else {
-            return refused(HttpRule::BareLf);
+            return refused(FieldError::BareLf);
         };
         if l.is_empty() {
             return Section::Complete {
@@ -370,20 +365,20 @@ pub fn field_section(input: &[u8]) -> Section {
 }
 
 /// One field line without its CRLF.
-fn field(l: &[u8]) -> Result<FieldRanges, HttpRule> {
+fn field(l: &[u8]) -> Result<FieldRanges, FieldError> {
     if matches!(l, [b' ' | b'\t', ..]) {
-        return Err(HttpRule::ObsFold);
+        return Err(FieldError::ObsFold);
     }
     let colon = l.iter().position(|&b| b == b':');
     let name = &l[..colon.unwrap_or(l.len())];
     if colon.is_some() && matches!(name, [.., b' ' | b'\t']) {
-        return Err(HttpRule::WhitespaceBeforeColon);
+        return Err(FieldError::WhitespaceBeforeColon);
     }
     let (Some(colon), true) = (colon, is_token(name)) else {
         return Err(if name.contains(&b'\r') {
-            HttpRule::BareCr
+            FieldError::BareCr
         } else {
-            HttpRule::InvalidHeaderName
+            FieldError::InvalidHeaderName
         });
     };
     let rest = &l[colon + 1..];
@@ -392,8 +387,8 @@ fn field(l: &[u8]) -> Result<FieldRanges, HttpRule> {
         .iter()
         .find(|&&b| !(b == b' ' || b == b'\t' || is_vchar_or_obs(b)));
     match bad {
-        Some(b'\r') => Err(HttpRule::BareCr),
-        Some(_) => Err(HttpRule::InvalidHeaderValue),
+        Some(b'\r') => Err(FieldError::BareCr),
+        Some(_) => Err(FieldError::InvalidHeaderValue),
         None => {
             let start = colon + 1 + ws_len(rest);
             Ok((0..colon, start..start + value.len()))
@@ -862,22 +857,98 @@ fn body(
     }
 }
 
-#[test]
-fn bodyless_methods_reject_framing_that_can_carry_content() {
-    for (line, error) in [
-        ("CONNECT a:443", HttpRule::ConnectBody),
-        ("TRACE /", HttpRule::TraceBody),
-    ] {
-        for (framing, refused) in [
-            ("", false),
-            ("Content-Length: 0\r\n", false),
-            ("Content-Length: 1\r\n", true),
-            ("Transfer-Encoding: chunked\r\n", true),
-        ] {
-            let head = format!("{line} HTTP/1.1\r\nHost: a:443\r\n{framing}\r\n");
-            let input = head.as_bytes();
-            assert_eq!(request_head(input, u64::MAX).is_none(), refused);
-            assert_eq!(crate::server_error(input), refused.then_some(error));
+/// A final answer, including any body prefix received before EOF.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub fields: Vec<NameValue>,
+    pub framing: ResponseBody,
+    pub closes: bool,
+    pub data: Vec<u8>,
+    pub trailers: Vec<NameValue>,
+    pub complete: bool,
+    pub consumed: usize,
+}
+
+/// Read the first answer, skipping interim heads. An incomplete head has
+/// no answer yet. An incomplete body belongs to the final head already read.
+pub fn answer(input: &[u8], method: &[u8], offered: Option<&[u8]>) -> Result<Answer, Stop> {
+    let mut pos = 0;
+    loop {
+        let start = line(input, &mut pos)?;
+        let [version @ .., b' ', a, b, c, b' '] = start.get(..13).ok_or(Stop::Refused)? else {
+            return Err(Stop::Refused);
+        };
+        if !matches!(version, b"HTTP/1.1" | b"HTTP/1.0")
+            || !start[13..]
+                .iter()
+                .all(|&b| is_vchar_or_obs(b) || matches!(b, b' ' | b'\t'))
+            || ![*a, *b, *c].iter().all(u8::is_ascii_digit)
+        {
+            return Err(Stop::Refused);
         }
+        let status = [a, b, c]
+            .into_iter()
+            .fold(0u16, |n, d| n * 10 + u16::from(d - b'0'));
+        if status < 100 {
+            return Err(Stop::Refused);
+        }
+        let fields = counted_section(input, &mut pos)?;
+        let ResponseVerdict::Read {
+            body: framing,
+            then,
+        } = response_verdict(method, status, &fields, MAX_BODY as u64)
+        else {
+            return Err(Stop::Refused);
+        };
+        if status < 200 && status != 101 {
+            continue;
+        }
+        let option = |name: &[u8]| {
+            named(&fields, b"connection")
+                .into_iter()
+                .flat_map(connection_options)
+                .any(|v| v.eq_ignore_ascii_case(name))
+        };
+        if then == Then::Upgrade
+            && (!option(b"upgrade")
+                || named(&fields, b"upgrade").as_slice() != [offered.ok_or(Stop::Refused)?])
+        {
+            return Err(Stop::Refused);
+        }
+        let closes = then == Then::Close || (version == b"HTTP/1.0" && !option(b"keep-alive"));
+        let mut data = Vec::new();
+        let result = match framing {
+            ResponseBody::None => Ok(Vec::new()),
+            ResponseBody::Length(n) => body(input, &mut pos, Framing::Length(n), &mut data),
+            ResponseBody::Chunked => body(input, &mut pos, Framing::Chunked, &mut data),
+            ResponseBody::UntilClose => {
+                data.extend_from_slice(&input[pos..]);
+                pos = input.len();
+                Ok(Vec::new())
+            }
+        };
+        let complete = result.is_ok();
+        let trailers = match result {
+            Ok(fields) => fields
+                .into_iter()
+                .filter(|(name, _)| !is_dropped_trailer(name))
+                .collect(),
+            Err(Stop::Incomplete) => {
+                pos = input.len();
+                Vec::new()
+            }
+            Err(other) => return Err(other),
+        };
+        return Ok(Answer {
+            status,
+            fields,
+            framing,
+            closes,
+            data,
+            trailers,
+            complete,
+            consumed: pos,
+        });
     }
 }

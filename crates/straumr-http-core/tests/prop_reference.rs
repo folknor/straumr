@@ -1,6 +1,6 @@
 //! Differential test against a reference parser.
 //!
-//! The reference (`straumr_test_http1::reference`, shared with the fuzz
+//! The reference (`straumr_test_support::http1`, shared with the fuzz
 //! targets in `devtools/fuzz`) is written straight from the RFC 9112 / RFC 9110
 //! ABNF, independently of the crate's code: it takes everything a connection
 //! receives, splits it into lines, and checks each rule in the most obvious
@@ -13,10 +13,8 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{FieldSpan, Limits, Parsed, parse_request_head};
-use straumr_test_http1::{
-    observe_server,
-    reference::{Seen, Stop, ip_literal_ok, reference},
-};
+use straumr_test_http1::observe_server;
+use straumr_test_support::http1::{Seen, Stop, ip_literal_ok, reference};
 
 const SEEDS: &[&[u8]] = &[
     b"GET /index.html?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
@@ -289,7 +287,7 @@ const FOLDED_LINES: &[&[u8]] = &[
 #[test]
 fn test_folded_sections_read_as_the_rules_say() {
     use straumr_http_core::HttpRule;
-    use straumr_test_http1::reference::{Section, field_section, name_values, unfold};
+    use straumr_test_support::http1::{Section, field_section, name_values, unfold};
     let one = |value: &[u8]| Ok(Some(vec![(b"X".to_vec(), value.to_vec())]));
     for (data, expected) in [
         (&b"Bad\r\n"[..], Err(HttpRule::InvalidHeaderName)),
@@ -308,7 +306,7 @@ fn test_folded_sections_read_as_the_rules_say() {
         let unfolded = unfold(data);
         let read = match field_section(&unfolded) {
             Section::Complete { fields, .. } => Ok(Some(name_values(&unfolded, &fields))),
-            Section::Refused { error, .. } => Err(error),
+            Section::Refused { error, .. } => Err(straumr_test_http1::field_rule(error)),
             Section::Incomplete { .. } => Ok(None),
         };
         assert_eq!(read, expected, "{:?}", String::from_utf8_lossy(data));

@@ -16,15 +16,44 @@ enum Offer {
     Encode(Setup),
 }
 impl Compression {
+    fn gzip_setup(&self) -> Setup {
+        Setup::Gzip {
+            mtime: self.gzip_mtime,
+            os: self.gzip_os,
+        }
+    }
+
+    /// Reserve a gzip filter for a body whose coding has already been negotiated.
+    /// The filter uses this configuration's header and encoder pool.
+    pub fn gzip_filter(&self) -> Result<impl BodyFilter + use<>, super::NoPlace> {
+        Ok(Encoder::new(self.gzip_setup(), self.pool.reserve()?))
+    }
+
+    /// Block size of the gzip filter, for checking the stored-block size bound.
+    #[doc(hidden)]
+    pub const fn gzip_block_size() -> usize {
+        deflate::BLOCK
+    }
+
+    /// Exercise the same code construction used for dynamic blocks.
+    #[doc(hidden)]
+    pub fn gzip_codebook(freq: &[u32], limit: u32, lengths: &mut [u8], codes: &mut [u16]) {
+        assert!(matches!(
+            (freq.len(), limit),
+            (286, 14) | (30, 15) | (19, 7)
+        ));
+        assert_eq!(freq.len(), lengths.len());
+        assert_eq!(freq.len(), codes.len());
+        deflate::huffman::lengths(freq, limit, lengths);
+        deflate::huffman::codes(lengths, codes);
+    }
+
     fn offer(&self, coding: ContentCoding) -> Option<Offer> {
         match coding {
             ContentCoding::Br => None,
             ContentCoding::Identity => Some(Offer::Identity),
             ContentCoding::Zstd => Some(Offer::Encode(Setup::Zstd(self.zstd_level))),
-            ContentCoding::Gzip => Some(Offer::Encode(Setup::Gzip {
-                mtime: self.gzip_mtime,
-                os: self.gzip_os,
-            })),
+            ContentCoding::Gzip => Some(Offer::Encode(self.gzip_setup())),
         }
     }
 }

@@ -418,3 +418,38 @@ fn web_contract_multipart_debug_shows_only_lengths() {
         "Part { name_len: 5, filename_len: Some(9), raw_content_type_len: Some(9), .. }"
     );
 }
+
+#[cfg(feature = "multipart")]
+#[test]
+fn multipart_matches_the_whole_body_reading() {
+    use straumr_test_support::multipart::{self as plain, End};
+    let limits = multipart::Limits::default();
+    let bounds = plain::Limits {
+        parts: limits.parts.0,
+        header: limits.header.0,
+        part: limits.part.0,
+        total: limits.total.0,
+    };
+    for name in ["x", "!#$%&'*+-.^_\u{60}|~", "\"a;b\"", "a b", "a:b", ""] {
+        let wire = format!(
+            "--abc\r\nContent-Disposition: form-data; name={name}; filename=\"a;b\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--abc--\r\n"
+        );
+        let expected = plain::read(wire.as_bytes(), "abc", bounds, |_| {
+            plain::Collection::default()
+        });
+        let mut reader = form(&wire, limits);
+        if expected.end == End::Malformed {
+            assert!(reader.next_blocking().is_err(), "{name}");
+            continue;
+        }
+        assert_eq!(expected.end, End::Good);
+        for item in expected.parts {
+            let part = reader.next_blocking().unwrap().unwrap();
+            assert_eq!(part.name, item.head.name);
+            assert_eq!(part.filename, item.head.filename);
+            assert_eq!(part.raw_content_type, item.head.content_type);
+            assert_eq!(part.collect_blocking(BodyLimit(5)).unwrap(), item.content);
+        }
+        assert!(reader.next_blocking().unwrap().is_none());
+    }
+}

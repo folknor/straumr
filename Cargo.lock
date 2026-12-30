@@ -1607,7 +1607,6 @@ dependencies = [
  "straumr-time",
  "straumr-tls",
  "tokio",
- "twox-hash",
  "zlib-rs",
 ]
 
@@ -1745,17 +1744,22 @@ name = "straumr-test-http1"
 version = "0.0.2"
 dependencies = [
  "straumr-http-core",
+ "straumr-test-support",
 ]
 
 [[package]]
 name = "straumr-test-support"
 version = "0.0.2"
 dependencies = [
+ "crc32fast",
+ "mbrotli",
  "rustix",
  "socket2",
  "straumr-diagnostics",
  "straumr-test-wait",
  "straumr-time",
+ "twox-hash",
+ "zlib-rs",
 ]
 
 [[package]]

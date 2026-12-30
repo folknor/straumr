@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 use straumr_fuzz_engine::{Marks, Seed};
 use straumr_http_core::{H2_PREFACE, HeaderField, h2::hpack::Encoder};
 use straumr_server::FailureCause;
+use straumr_test_support::http2 as wire;
 
 use super::{Act, Entry, Got, Mute, Outcome, Peer, SETUP, Setup, UPGRADE, h1, h2, long, run};
 
@@ -266,12 +267,17 @@ impl Client2 {
                 let paid = u32::try_from(payload.len()).expect("a frame");
                 upload.credit -= paid;
                 self.credit -= paid;
-                let flags = if upload.pad { end | 8 } else { end };
-                out.extend(h2::built(0, flags, stream, &payload));
+                let flags = if upload.pad { end | wire::PADDED } else { end };
+                out.extend(wire::built(wire::DATA, flags, stream, &payload));
                 if n == left
                     && let Some(block) = upload.trailers.take()
                 {
-                    out.extend(h2::built(1, 5, stream, &block));
+                    out.extend(wire::built(
+                        wire::HEADERS,
+                        wire::END_HEADERS | wire::END_STREAM,
+                        stream,
+                        &block,
+                    ));
                 }
             }
         }
@@ -289,7 +295,7 @@ impl Peer for Client2 {
         if !self.begun && self.server.begun() {
             self.begun = true;
             // For the settings of the server.
-            out.extend(h2::built(4, 1, 0, &[]));
+            out.extend(wire::built(wire::SETTINGS, wire::ACK, 0, &[]));
         }
         let (data, credit, pings) = &mut self.dealt;
         for &(_, stream, size) in &self.server.data[*data..] {
@@ -310,7 +316,7 @@ impl Peer for Client2 {
         }
         *credit = self.server.credit.len();
         for ping in &self.server.pings[*pings..] {
-            out.extend(h2::built(6, 1, 0, ping));
+            out.extend(wire::built(wire::PING, wire::ACK, 0, ping));
         }
         *pings = self.server.pings.len();
         // Nobody wants the rest of these.
@@ -327,7 +333,7 @@ impl Peer for Client2 {
             let open = self.streams.iter().filter(|stream| !over(stream));
             let open: Vec<_> = open.copied().collect();
             for stream in open.into_iter().chain([0]) {
-                out.extend(h2::built(8, 0, stream, &MUCH.to_be_bytes()));
+                out.extend(wire::built(wire::WINDOW, 0, stream, &MUCH.to_be_bytes()));
             }
             self.ended = true;
             return vec![Act::Say(out), Act::End];
@@ -340,7 +346,7 @@ impl Peer for Client2 {
                     self.stalled |= *given == 0;
                     let more = 30_000_u32;
                     *given += i64::from(more);
-                    out.extend(h2::built(8, 0, stream, &more.to_be_bytes()));
+                    out.extend(wire::built(wire::WINDOW, 0, stream, &more.to_be_bytes()));
                 }
             }
         }
@@ -359,7 +365,7 @@ impl Peer for Client2 {
 fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
     let mut wire = H2_PREFACE.to_vec();
     let settings = [&[0, 4][..], &window.to_be_bytes()].concat();
-    wire.extend(h2::built(4, 0, 0, &settings));
+    wire.extend(wire::built(wire::SETTINGS, 0, 0, &settings));
     let mut encoder = Encoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut client = Client2 {
         server: h2::Server::new(),
@@ -394,10 +400,20 @@ fn wire2(wanted: &[Wanted], window: u32, leaves: bool) -> (Vec<u8>, Client2) {
         let end = u8::from(!upload);
         if ask.shape & 16 != 0 {
             let (first, rest) = block.split_at(block.len() / 2);
-            wire.extend(h2::built(1, end, stream, first));
-            wire.extend(h2::built(9, 4, stream, rest));
+            wire.extend(wire::built(wire::HEADERS, end, stream, first));
+            wire.extend(wire::built(
+                wire::CONTINUATION,
+                wire::END_HEADERS,
+                stream,
+                rest,
+            ));
         } else {
-            wire.extend(h2::built(1, end | 4, stream, &block));
+            wire.extend(wire::built(
+                wire::HEADERS,
+                end | wire::END_HEADERS,
+                stream,
+                &block,
+            ));
         }
         client.streams.push(stream);
         let _new = client.given.insert(stream, i64::from(window));

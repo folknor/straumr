@@ -310,10 +310,6 @@ fn lower(name: &[u8]) -> String {
         .collect()
 }
 
-fn in_token(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 #[derive(Clone, Copy)]
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
@@ -335,7 +331,7 @@ impl<'a> Cursor<'a> {
         matches!(self.0.first(), None | Some(b','))
     }
     fn name(&mut self) -> Option<&'a [u8]> {
-        Some(self.run(in_token)).filter(|name| !name.is_empty())
+        Some(self.run(straumr_test_support::http1::is_tchar)).filter(|name| !name.is_empty())
     }
     /// What follows the name of a parameter.
     fn value(&mut self) -> Option<String> {

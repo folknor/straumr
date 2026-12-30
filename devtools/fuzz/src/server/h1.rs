@@ -1,13 +1,11 @@
 //! What a connection of HTTP/1.1 may have come to, by the reference parser of
 //! straumr-http-core's tests.
 
-use straumr_fuzz_engine::Seed;
-use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, HttpRule, Request};
-use straumr_server::Method;
-
 use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
-pub use straumr_test_http1::reference::MAX_BODY;
-use straumr_test_http1::reference::{Seen, Stop, reference};
+use straumr_fuzz_engine::Seed;
+pub use straumr_test_support::http1::MAX_BODY;
+use straumr_test_support::http1::{self as plain, ResponseBody};
+use straumr_test_support::http1::{Seen, Stop, reference};
 
 /// A request in the input.
 struct Asked {
@@ -96,60 +94,33 @@ fn framed<'a>(output: &'a [u8], log: &[Entry]) -> Vec<(Got, &'a [u8])> {
 }
 
 fn answer(output: &[u8], entry: Option<&Entry>) -> (Got, usize) {
-    let mut conn = ClientConn::new();
-    conn.set_report_trailers(true);
     let method = entry.map_or(&b"GET"[..], |entry| entry.method.as_bytes());
-    let method = Method::from_bytes(method).expect("it was read");
-    let target = if method == Method::CONNECT {
-        "a:443"
-    } else {
-        "/"
+    let offered = entry
+        .and_then(|entry| entry.protocol.as_deref())
+        .map(str::as_bytes);
+    let answer = match plain::answer(output, method, offered) {
+        Ok(answer) => answer,
+        Err(Stop::Incomplete) => return (Got::default(), output.len()),
+        Err(error) => panic!("the answer is malformed: {error:?}"),
     };
-    let mut request = Request::new(method, target).header("host", "a");
-    if let Some(protocol) = entry.and_then(|entry| entry.protocol.as_ref()) {
-        request = request.upgrade(protocol);
+    let mut got = Got {
+        status: answer.status,
+        chunked: answer.framing == ResponseBody::Chunked,
+        closes: answer.closes,
+        until_close: answer.framing == ResponseBody::UntilClose,
+        body: answer.data,
+        complete: answer.complete,
+        trailers: answer
+            .trailers
+            .into_iter()
+            .map(|(name, value)| (String::from_utf8(name).expect("a token"), value))
+            .collect::<Fields>(),
+        ..Got::default()
+    };
+    for (name, value) in answer.fields {
+        got.field(std::str::from_utf8(&name).expect("a token"), &value);
     }
-    conn.send_request(&request, &mut Vec::new())
-        .expect("a sound request");
-    let mut got = Got::default();
-    let mut fed = 0;
-    let mut eof = false;
-    loop {
-        match conn.poll() {
-            Ok(ClientEvent::Response(head)) => {
-                got.status = head.status().as_u16();
-                got.chunked = head.framing() == BodyFraming::Chunked;
-                got.closes = !head.persistence().is_keep_alive();
-                got.until_close = head.framing() == BodyFraming::UntilClose;
-                for (name, value) in head.headers() {
-                    got.field(name, value);
-                }
-            }
-            Ok(ClientEvent::Body(body)) => got.body.extend_from_slice(body),
-            Ok(ClientEvent::Trailers(trailers)) => {
-                got.trailers = trailers
-                    .map(|(name, value)| (name.to_owned(), value.to_vec()))
-                    .collect::<Fields>();
-            }
-            Ok(ClientEvent::ResponseEnd | ClientEvent::Upgraded) => {
-                got.complete = true;
-                let left = conn.remaining_input().len();
-                return (got, fed - left);
-            }
-            Ok(ClientEvent::NeedInput) if fed < output.len() => {
-                let n = conn.feed(&output[fed..]);
-                assert!(n > 0, "an answer without an end");
-                fed += n;
-            }
-            Ok(ClientEvent::NeedInput) if !eof => {
-                conn.feed_eof();
-                eof = true;
-            }
-            Err(HttpRule::UnexpectedEof) => return (got, output.len()),
-            Ok(event) => panic!("{event:?}"),
-            Err(error) => panic!("the answer is malformed: {error}"),
-        }
-    }
+    (got, answer.consumed)
 }
 
 /// What must hold however the connection has ended.

@@ -1075,3 +1075,172 @@ fn test_conformance_table_is_not_trivial() {
         assert!(!row.statement.is_empty());
     }
 }
+
+#[test]
+fn http_dates_match_the_calendar_reading() {
+    use straumr_http_core::{HttpDate, RetryAfter};
+    use straumr_test_support::http_date::{DAY, Form, LAST, clock, date, delay, write};
+    for second in [0, 951_782_400, 4_107_542_400, LAST] {
+        for form in [Form::Fixdate, Form::Asctime, Form::Rfc850] {
+            let text = write(form, second / DAY, &clock(second % DAY));
+            assert_eq!(date(text.as_bytes(), Some(second)), Some((form, second)));
+            assert_eq!(
+                HttpDate::parse_unix_seconds(&text, Some(second)),
+                Some(second)
+            );
+            assert_eq!(
+                RetryAfter::parse(&text, second),
+                Some(RetryAfter::UnixSeconds(second))
+            );
+        }
+    }
+    for text in [
+        " 0001\t",
+        "18446744073709551615",
+        "18446744073709551616",
+        "+1",
+    ] {
+        assert_eq!(
+            RetryAfter::parse(text, 0),
+            delay(text.as_bytes()).map(RetryAfter::DelaySeconds)
+        );
+    }
+}
+
+#[test]
+fn hpack_matches_the_independent_reading() {
+    use straumr_http_core::{
+        HeaderField,
+        h2::hpack::{Decoder, Encoder, HeaderList, TableSize, huffman},
+    };
+    use straumr_test_support::hpack as reference;
+
+    let alphabet: Vec<_> = (0..=255).collect();
+    let mut coded = Vec::new();
+    huffman::encode(&alphabet, &mut coded);
+    assert_eq!(reference::huffman(&coded), Some(alphabet));
+
+    // RFC 7541 C.4.1 through C.4.3 use one connection.
+    let mut reader = reference::Reader::default();
+    let mut decoder = Decoder::new(TableSize::INITIAL);
+    for block in [
+        &b"\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"[..],
+        b"\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf",
+        b"\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf",
+    ] {
+        let mut list = HeaderList::new(4096);
+        decoder.decode(block, &mut list).unwrap();
+        let fields = reader.read(block,4096).unwrap();
+        assert_eq!(fields[3].value,b"www.example.com");
+        assert_eq!(reader.size(), decoder.table_size());
+        assert!(list.complete().unwrap().iter().eq(fields.iter().map(|field| HeaderField::new(&field.name,&field.value))));
+    }
+
+    let mut reader = reference::Reader::default();
+    let mut encoder = Encoder::new(TableSize::INITIAL);
+    for limit in [4096, 4096, 64, 0, 4096] {
+        encoder.set_peer_max_size(limit);
+        let fields = [
+            HeaderField::new(b"x-test", b"sample"),
+            HeaderField::new(b"authorization", b"private"),
+        ];
+        let mut block = Vec::new();
+        encoder.encode(fields, &mut block).unwrap();
+        let observed = reader.read(&block, 4096).unwrap();
+        assert_eq!(reader.size(), encoder.table_size());
+        assert_eq!(observed.len(), fields.len());
+        for (got, sent) in observed.iter().zip(fields) {
+            assert_eq!(got.name, sent.name);
+            assert_eq!(got.value, sent.value);
+            assert_eq!(got.sensitive, sent.name == b"authorization");
+        }
+    }
+}
+
+#[test]
+fn http2_frame_layout_agrees_for_full_width_streams() {
+    use straumr_http_core::h2::frame::{self, Frame, StreamId};
+    use straumr_test_support::http2 as wire;
+    for stream in [1, 257, 0x7fff_ffff] {
+        let data = Frame::Data {
+            stream: StreamId::new(stream).unwrap(),
+            end_stream: true,
+            data: b"abc",
+            padding: None,
+        };
+        let mut out = Vec::new();
+        frame::encode(&data, frame::DEFAULT_MAX_FRAME_SIZE, &mut out).unwrap();
+        assert_eq!(
+            out,
+            wire::built(wire::DATA, wire::END_STREAM, stream, b"abc")
+        );
+        let frame = wire::frame(&out).unwrap();
+        assert_eq!(frame.stream, stream);
+        assert_eq!(frame.content(), Some(&b"abc"[..]));
+    }
+}
+
+#[test]
+fn answer_boundaries_include_interim_heads_and_trailers() {
+    use straumr_test_support::http1::{Stop, answer};
+    let first = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nx-t: 1\r\n\r\n";
+    let second = b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n";
+    let both = [&first[..], second].concat();
+    let got = answer(&both, b"GET", None).unwrap();
+    assert!(got.complete);
+    assert_eq!(got.data, b"abc");
+    assert_eq!(got.trailers, [(b"x-t".to_vec(), b"1".to_vec())]);
+    assert_eq!(got.consumed, first.len());
+    let events = straumr_test_http1::drive_client_opts(
+        &Request::get("/").header("host", "a"),
+        &[&both[..got.consumed]],
+        Limits::new(),
+        straumr_test_http1::Opts {
+            report_trailers: true,
+            ..Default::default()
+        },
+    );
+    assert!(events.contains(&Ev::Body(got.data)));
+    let trailers = got
+        .trailers
+        .into_iter()
+        .map(|(name, value)| (String::from_utf8(name).unwrap(), value))
+        .collect();
+    assert!(events.contains(&Ev::Trailers(trailers)));
+    assert!(events.contains(&Ev::End));
+    assert!(
+        answer(&both[got.consumed..], b"HEAD", None)
+            .unwrap()
+            .complete
+    );
+    assert!(!answer(second, b"GET", None).unwrap().complete);
+    assert!(matches!(
+        answer(&first[..20], b"GET", None),
+        Err(Stop::Incomplete)
+    ));
+    assert!(
+        !answer(&first[..first.len() - 1], b"GET", None)
+            .unwrap()
+            .complete
+    );
+}
+
+#[test]
+fn field_sections_keep_the_flags_and_table_across_frames() {
+    use straumr_test_support::http2 as wire;
+    let mut reader = wire::Sections::default();
+    let head = wire::built(wire::HEADERS, wire::END_STREAM, 1, b"\x40\x01a");
+    let tail = wire::built(wire::CONTINUATION, wire::END_HEADERS, 1, b"\x01b");
+    let next = wire::built(wire::HEADERS, wire::END_HEADERS, 3, b"\xbe");
+    let read = |bytes: &[u8], reader: &mut wire::Sections| {
+        reader.take(&wire::frame(bytes).unwrap()).unwrap()
+    };
+    assert!(read(&head, &mut reader).is_none());
+    assert!(reader.pending());
+    let (stream, flags, fields) = read(&tail, &mut reader).unwrap();
+    assert_eq!((stream, flags), (1, wire::END_STREAM));
+    assert_eq!(fields[0].name, b"a");
+    assert_eq!(fields[0].value, b"b");
+    assert!(!reader.pending());
+    assert_eq!(read(&next, &mut reader).unwrap().2, fields);
+}
