@@ -285,6 +285,57 @@ fn a_failed_write_is_known_before_its_observer_runs() {
     assert!(seen.get());
 }
 
+/// The caller sees at once that the pipe is broken, but has the failure to tell of only when
+/// the observer has heard of it, or has panicked.
+#[test]
+fn a_failure_is_not_handed_out_before_its_observer_returns() {
+    for panics in [false, true] {
+        watched(move || {
+            let pipes = Pipes::new(Arc::new(SystemClock), next_id());
+            let shared = Arc::clone(&pipes.shared);
+            let (called, call) = mpsc::channel();
+            let (go, wait) = mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || {
+                straumr_test_support::observe(
+                    move |_| {
+                        called.send(()).unwrap();
+                        wait.recv().unwrap();
+                        assert!(!panics, "observer");
+                    },
+                    || {
+                        let read = PipeFailure::untold(
+                            PipeOp::ReadOutput,
+                            io::ErrorKind::ConnectionReset.into(),
+                        );
+                        straumr_base::panics::contain(|| {
+                            shared.fail(Some(read), |state| state.read_ended = true);
+                        });
+                    },
+                );
+            });
+            call.recv().unwrap();
+            assert!(pipes.is_broken());
+            let (asks, asked) = mpsc::channel();
+            let (told, tells) = mpsc::channel();
+            let caller = std::thread::spawn(move || {
+                asks.send(()).unwrap();
+                told.send(pipes.pipe_failure().unwrap().operation).unwrap();
+            });
+            asked.recv().unwrap();
+            assert_eq!(tells.try_recv(), Err(mpsc::TryRecvError::Empty));
+            go.send(()).unwrap();
+            assert_eq!(tells.recv(), Ok(PipeOp::ReadOutput));
+            for thread in [worker, caller] {
+                straumr_test_support::joined(
+                    "failure report",
+                    straumr_test_support::patience(),
+                    thread,
+                );
+            }
+        });
+    }
+}
+
 #[test]
 fn a_full_receive_buffer_does_not_delay_the_end_of_input() {
     watched(|| {

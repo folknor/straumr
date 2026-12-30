@@ -1,5 +1,4 @@
-//! Interruptible child pipes and the exit wait on the writer thread.
-#[cfg(unix)]
+//! Interruptible child pipes.
 use super::*;
 /// A pipe to the child whose calls end with the session.
 ///
@@ -7,13 +6,11 @@ use super::*;
 /// `ssh` that a shell script runs. A blocked call would last as long as that one
 /// does. So the pipe is non-blocking, and waiting is done in poll(2) on the pipe
 /// and on `wake`, whose only writer `Pipes::stop` drops.
-#[cfg(unix)]
 pub(super) struct ChildPipe<T> {
     pipe: T,
     pub(super) wake: Arc<io::PipeReader>,
 }
 
-#[cfg(unix)]
 impl<T: std::os::fd::AsFd> ChildPipe<T> {
     pub(super) fn new(pipe: T, wake: &Arc<io::PipeReader>) -> io::Result<Self> {
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -64,7 +61,6 @@ impl<T: std::os::fd::AsFd> ChildPipe<T> {
     }
 }
 
-#[cfg(unix)]
 impl<T: Read + std::os::fd::AsFd> PipeRead for ChildPipe<T> {
     /// Nothing, as at the end of the pipe, once the session has stopped.
     fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize> {
@@ -73,7 +69,6 @@ impl<T: Read + std::os::fd::AsFd> PipeRead for ChildPipe<T> {
     }
 }
 
-#[cfg(unix)]
 impl<T: Write + std::os::fd::AsFd> PipeWrite for ChildPipe<T> {
     /// Interrupted once the session has stopped. The writer looks at that before
     /// it tries again.

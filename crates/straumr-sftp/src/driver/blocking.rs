@@ -84,6 +84,8 @@ struct State {
     /// Nothing more will be received. Bytes already received still count.
     read_ended: bool,
     failure: Option<PipeFailure>,
+    /// How many threads are telling the observer of a failure that is known here already.
+    reporting: usize,
     /// On its way to the writer.
     outgoing: Vec<u8>,
     written: crate::session::OutputPosition,
@@ -204,17 +206,39 @@ impl Shared {
     /// Keep the first failure. An error of the caller's own reader or writer can
     /// do anything when it is dropped, so that happens without the lock.
     ///
-    /// All that a failure means is said at once, so nobody sees half of it.
+    /// All that a failure means is said at once, so nobody sees half of it. The observer
+    /// hears of it after that and without the lock. See [`Self::reported_failure`].
     fn fail(&self, mut failure: Option<PipeFailure>, end: impl FnOnce(&mut State)) {
+        /// Also if the observer panics.
+        struct Reported<'a>(&'a Shared);
+        impl Drop for Reported<'_> {
+            fn drop(&mut self) {
+                self.0.lock().reporting -= 1;
+                self.0.changed.notify_all();
+            }
+        }
         let report = failure.clone();
         self.tell(|state| {
+            state.reporting += usize::from(report.is_some());
             failure = PipeFailure::record(&mut state.failure, failure.take());
             end(state);
         });
         if let Some(report) = report {
+            let _reported = Reported(self);
             report.report(self.session);
         }
         drop(failure);
+    }
+
+    /// The first failure, once the observer has heard of all that are known. Otherwise it
+    /// could hear of the end of the session before it hears why, and the caller could have
+    /// the error before the event.
+    fn reported_failure(&self) -> Option<PipeFailure> {
+        let mut state = self.lock();
+        while state.reporting != 0 {
+            state = self.wait(state);
+        }
+        state.failure.clone()
     }
 
     fn hand_over(&self, state: &mut State, session: &mut Session) {
@@ -427,8 +451,10 @@ impl Shared {
     }
 }
 
+#[cfg(unix)]
 mod pipes;
-use pipes::*;
+#[cfg(unix)]
+use pipes::ChildPipe;
 type PipeResult<T> = std::result::Result<T, crate::LocalFault>;
 trait PipeRead {
     fn read_pipe(&mut self, buf: &mut [u8]) -> PipeResult<usize>;
@@ -780,7 +806,7 @@ impl ProcessLink for Pipes {
         }
     }
     fn pipe_failure(&self) -> Option<PipeFailure> {
-        self.shared.lock().failure.clone()
+        self.shared.reported_failure()
     }
     fn interrupt(&mut self) {
         self.disarm();
