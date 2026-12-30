@@ -25,6 +25,10 @@ pub(crate) const READ_BLOCK: usize = 16 * 1024;
 pub(crate) const UPLOAD_BLOCK: usize = 16 * 1024;
 /// Pause admission and uploads at this output queue depth.
 pub(crate) const OUTPUT_HIGH_WATER: usize = 16 * 1024;
+/// The same depth on HTTP/2, where DATA has to fit with its frame header. Without room for
+/// that, each full block of an upload leaves a few bytes behind for a frame and a write of
+/// their own.
+pub(crate) const H2_OUTPUT_HIGH_WATER: usize = OUTPUT_HIGH_WATER + h2::frame::HEADER_LEN;
 /// Maximum decoded chunk and body budget probe.
 pub(crate) const CHUNK: usize = 16 * 1024;
 // Local work boundaries for blocking adaptation and cooperative polling.
@@ -286,7 +290,7 @@ impl Default for ClientLimits {
         let mut limits = Self {
             h1: h1::Limits::new().with_max_body(h1::BodyLimit(u64::MAX)),
             h2: h2::conn::ClientConfig::new()
-                .try_max_output(u32::try_from(OUTPUT_HIGH_WATER).unwrap())
+                .try_max_output(u32::try_from(H2_OUTPUT_HIGH_WATER).unwrap())
                 .unwrap(),
             origins: OriginCount::new(MAX_ORIGINS).unwrap(),
             request_fields: RequestFields(MAX_REQUEST_FIELDS),

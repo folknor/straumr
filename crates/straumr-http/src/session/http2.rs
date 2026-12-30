@@ -406,7 +406,10 @@ mod tests {
             .h2_connection_window(crate::ConnectionWindow(654_321))
             .unwrap();
         let settings = SessionConfig::from(&cfg);
-        assert_eq!(settings.h2.get_max_output() as usize, OUTPUT_HIGH_WATER);
+        assert_eq!(
+            settings.h2.get_max_output() as usize,
+            crate::limits::H2_OUTPUT_HIGH_WATER
+        );
         let engine = H2Engine::new(&settings, connection(), Reading::system());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {

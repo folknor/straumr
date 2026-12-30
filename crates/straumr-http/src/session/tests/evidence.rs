@@ -220,6 +220,27 @@ fn a_failed_write_is_remembered_when_the_request_is_given_up() {
     }
 }
 
+/// Whatever the peer says of the request, or the queue: an answer shows that somebody
+/// has acted on it.
+#[test]
+fn a_request_with_an_answer_is_never_unprocessed() {
+    for answered in [false, true] {
+        for refused in [false, true] {
+            let progress = Progress::new(connection());
+            if answered {
+                progress.observed_head();
+            }
+            if refused {
+                progress.refused();
+            } else {
+                progress.finish(Dispatch::NotSent);
+            }
+            assert_eq!(progress.loss().unprocessed(), !answered);
+            assert_eq!(progress.snapshot().unprocessed, !answered);
+        }
+    }
+}
+
 /// Whoever gave up on the answer still learns that the peer refused, or
 /// that there was a response, even if nothing of the request had gone out.
 #[test]

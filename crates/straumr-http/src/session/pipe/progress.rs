@@ -53,8 +53,8 @@ impl Record {
     }
     /// Nobody acted on the request of this one exchange.
     fn unprocessed(&self) -> bool {
-        self.refused
-            || (self.observation != Observation::Head && self.dispatch() == Dispatch::NotSent)
+        self.observation != Observation::Head
+            && (self.refused || self.dispatch() == Dispatch::NotSent)
     }
 }
 /// What there is to know of an exchange that has failed, for whoever would make

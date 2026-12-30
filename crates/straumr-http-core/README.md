@@ -70,14 +70,6 @@ Use `Response::switching_protocols(product)` for a 101 and
 with `Response::upgrade_required(products)`. Inspect products with
 `upgrade_protocol()`. Only the HTTP/1 writer generates the paired fields.
 
-## License and acknowledgements
-
-Dual-licensed under MIT or Apache-2.0, at your option.
-
-The HTTP engines include adapted code from `http-net`, `parse-net`, `h2-net`,
-and `rama` (including `hyper`). See [NOTICE](NOTICE) for details and upstream
-commit attribution.
-
 ## Driving HTTP/2
 
 Choose `ClientConfig` or `ServerConfig` in `h2::conn`. Ask `send_state` for
@@ -91,3 +83,11 @@ stream IDs to `reserve_work` before polling. The engine counts each slot
 once, even when the last response bytes also await a write.
 After the transport flushes, call `flushed` so `reply_pending` and
 `reply_timeouts` reflect what remains in the transport.
+
+## License and acknowledgements
+
+Dual-licensed under MIT or Apache-2.0, at your option.
+
+The HTTP engines include adapted code from `http-net`, `parse-net`, `h2-net`,
+and `rama` (including `hyper`). See [NOTICE](NOTICE) for details and upstream
+commit attribution.

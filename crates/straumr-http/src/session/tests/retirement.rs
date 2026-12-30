@@ -302,6 +302,24 @@ fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
     assert_eq!(call.place.stage(), Stage::Admitted);
 }
 
+/// Otherwise its last bytes would cost a frame and a write of their own, for each block.
+#[test]
+fn a_full_upload_block_goes_into_one_h2_frame() {
+    let (mut w, first) = wired(h2);
+    let _call = w.queue(
+        first,
+        Deadline::Never,
+        Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
+    );
+    let (s, now) = (&mut w.work.session, w.now);
+    assert!(s.take(now));
+    s.written(s.wire.output().len(), now);
+    assert!(s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| now));
+    let whole = straumr_http_core::h2::frame::HEADER_LEN + UPLOAD_BLOCK;
+    assert_eq!(s.wire.output().len(), whole);
+    assert!(s.active.values().all(|x| x.upload.is_none()));
+}
+
 /// The connection still has an exchange, and a peer that does not read.
 #[test]
 fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
