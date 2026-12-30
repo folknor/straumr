@@ -143,8 +143,16 @@ impl Clock {
     fn set(&mut self, k: Keepalive) {
         self.ping = Timeout::from_duration(k.ping_interval());
         self.idle = Timeout::from_duration(k.idle_timeout());
-        if let CloseTimer::Waiting(delay) = &mut self.close {
-            *delay = Timeout::from_duration(k.close_timeout());
+        let close = Timeout::from_duration(k.close_timeout());
+        match self.close {
+            CloseTimer::Waiting(_) => self.close = CloseTimer::Waiting(close),
+            // The connection is ending with the timeout off. The new one
+            // counts from now.
+            CloseTimer::Running(None) => {
+                self.close = CloseTimer::Waiting(close);
+                self.end();
+            }
+            CloseTimer::Running(Some(_)) => {}
         }
         self.message = Timeout::from_duration(k.message_timeout());
     }
@@ -175,7 +183,8 @@ impl Connection {
     /// Replaces the keepalive and timeout rules at `now`, the time of
     /// [`on_time`](Self::on_time). They count from then on: silence before that is
     /// forgotten, and so is the time that an unfinished message has taken, and a Ping can
-    /// go out again. A close deadline that runs stays fixed, and the write timeout is not
+    /// go out again. A close deadline that runs stays fixed. If the connection is already
+    /// ending with the close timeout off, a new one starts now. The write timeout is not
     /// touched. Ask [`next_deadline`](Self::next_deadline) again after it.
     ///
     /// # Examples
@@ -195,8 +204,8 @@ impl Connection {
     pub fn set_keepalive(&mut self, keepalive: Keepalive, elapsed: impl Into<Duration>) {
         let elapsed = elapsed.into();
         let clock = &mut self.writer.clock;
-        clock.set(keepalive);
         let now = clock.sample(elapsed);
+        clock.set(keepalive);
         clock.input();
         self.reader.restart(now);
     }

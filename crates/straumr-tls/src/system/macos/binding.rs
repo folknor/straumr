@@ -328,11 +328,12 @@ fn evaluated(trust: &Owned<Trust>, server: &Server<'_>) -> Result<Vec<Vec<u8>>, 
     // pointer is valid for its length. A certificate is never empty.
     unsafe {
         let count = SecTrustGetCertificateCount(trust.get());
-        if count < 1 {
+        let certificates = usize::try_from(count).unwrap_or(0);
+        if certificates == 0 {
             return Err(failed(PlatformOperation::SecTrustGetCertificateCount));
         }
         let mut meter = crate::tls::pki::Collection::default();
-        meter.room(count as usize).map_err(CertificateError::from)?;
+        meter.room(certificates).map_err(CertificateError::from)?;
         (0..count)
             .map(|index| {
                 let cert = Borrowed::<Cert>::from_owner(

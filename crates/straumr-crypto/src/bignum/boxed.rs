@@ -160,7 +160,7 @@ impl SecretInt {
     }
     /// Writes exactly the requested length into a buffer guarded even on error.
     pub fn to_be_bytes(&self, len: usize) -> Result<crate::zeroize::SecretBytes, WidthError> {
-        let mut out = crate::zeroize::Zeroizing::new(vec![0; len]);
+        let mut out = crate::zeroize::Zeroizing::new(vec![0u8; len]);
         self.0.write_be_bytes(&mut out)?;
         Ok(crate::zeroize::SecretBytes::new(out))
     }

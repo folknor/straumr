@@ -193,8 +193,6 @@ fn body<'a>(
         ctr = ctr.advance(rest.len().div_ceil(64) as u32);
         rest = &mut [];
     }
-    // `init[4..12]` is the key broadcast across lanes and `v` the
-    // pre-feed-forward state (key-equivalent).
     super::Progress {
         prefix: (),
         tail: rest,

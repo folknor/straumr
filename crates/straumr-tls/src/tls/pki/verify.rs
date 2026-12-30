@@ -64,7 +64,13 @@ impl<'a> Trust<'a> {
         }
     }
 
-    #[cfg(test)]
+    pub(super) fn policies(self) -> (&'a SignaturePolicy, &'a IssuerPolicy) {
+        (self.policy, self.issuers)
+    }
+}
+
+#[cfg(test)]
+impl<'a> Trust<'a> {
     pub(super) fn implicit(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,
@@ -76,10 +82,6 @@ impl<'a> Trust<'a> {
             policy,
             issuers: IssuerPolicy::implicit(policy),
         }
-    }
-
-    pub(super) fn policies(self) -> (&'a SignaturePolicy, &'a IssuerPolicy) {
-        (self.policy, self.issuers)
     }
 }
 

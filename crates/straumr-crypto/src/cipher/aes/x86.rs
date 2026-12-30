@@ -173,9 +173,6 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
         s = _mm_aesdeclast_si128(s, ks[0]);
         cpu::to_array(block, s);
     }
-    // This is the only copy of the AESIMC-transformed inverse schedule
-    // anywhere - the cipher struct keeps just the forward keys - so its
-    // spill slots are the only place it could survive.
 }
 
 #[cfg(test)]

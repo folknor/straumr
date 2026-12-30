@@ -491,6 +491,15 @@ fn judge(
     super::judge(server, path, leaf, rules)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn modern_rules(issuers: &IssuerPolicy) -> crate::tls::pki::ChainRules {
+    crate::tls::pki::ChainRules::new(
+        crate::signature_registry::SignaturePolicy::modern(),
+        Some(issuers.clone()),
+    )
+    .unwrap()
+}
+
 /// Asks the platform below the roots given.
 #[cfg(any(windows, target_os = "macos"))]
 fn platform(
@@ -508,11 +517,7 @@ fn platform(
     let machine = Machine::new(super::macos::binding::Verifier, extras);
     machine.verify(
         peer,
-        &crate::tls::pki::ChainRules::new(
-            crate::signature_registry::SignaturePolicy::modern(),
-            Some(issuers.clone()),
-        )
-        .unwrap(),
+        &modern_rules(issuers),
         crate::tls::pki::platform_leaf(
             peer.chain.leaf(),
             peer.server_name().unwrap(),

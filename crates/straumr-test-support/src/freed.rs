@@ -45,7 +45,7 @@ impl Drop for Registration {
 }
 
 /// The system's allocator, which looks at every block that is freed while a [`search`]
-/// runs, and hands out none meanwhile with old bytes in it. It leaves `realloc` as it is by default:
+/// runs, and never hands one out with old bytes in it. It leaves `realloc` as it is by default:
 /// an allocation, a copy, and a free of the old block, which is looked at like any other.
 ///
 /// It is for a test binary with one test, since it sees the blocks of every thread.
@@ -55,15 +55,11 @@ pub struct Freed;
 // before that only reads it.
 unsafe impl GlobalAlloc for Freed {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // What somebody else left in the memory before is not of this block. Also while
+        // nobody looks: another thread can free the block during a later search, and the
+        // markers of an earlier one can be in it.
         // SAFETY: as the caller promises.
-        unsafe {
-            if MARKERS.load(SeqCst).is_null() {
-                System.alloc(layout)
-            } else {
-                // What somebody else left in the memory before is not of this block.
-                System.alloc_zeroed(layout)
-            }
-        }
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {

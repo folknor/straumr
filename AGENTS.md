@@ -118,6 +118,16 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
   you; if you need a change elsewhere, say so in your report.
 - Work on main. No branches, no worktrees, no stashing, no resetting, and never
   discard changes you did not make.
+- **Fix the class, not the instance.** When you find a defect, ask what allowed
+  it, and make that impossible in the same change: find every site by searching
+  the code, convert them all, and delete the old way. Prefer the language: a type
+  with private fields, an exhaustive enum, a visibility or crate boundary. Only
+  for what the language cannot express, add a lint, the strongest that fits:
+  Cargo.toml lints, then `clippy.toml`, then a brokkr textlint, then a script
+  check. A lint takes its scope from a directory or crate, never from a hand-kept
+  list, and has a test case that it must reject. If the class reaches beyond your
+  paths, fix your instance and report the class: the rule, the sites and the
+  shape you propose.
 - Builds and tests go through `brokkr` (`brokkr man` lists the topics); raw
   cargo is blocked. Its lock queues concurrent runs, so wait, and do not kill
   other runs.

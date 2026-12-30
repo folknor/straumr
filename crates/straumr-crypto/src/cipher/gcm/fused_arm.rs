@@ -113,9 +113,6 @@ fn fused_kernel<S: Schedule, D: Operation>(
 
         let mut out = [0u8; 16];
         cpu::to_array(&mut out, acc);
-        // The GHASH key powers (H alone forges tags) and the last
-        // keystream group are key material. The round keys
-        // were read from the schedule in place and never copied.
         u128::from_le_bytes(out)
     }
 }

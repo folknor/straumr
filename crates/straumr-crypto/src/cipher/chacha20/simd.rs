@@ -167,8 +167,6 @@ fn apply<'a>(
             }
             crate::zeroize::Zeroize::zeroize(&mut tmp);
         }
-        // An array in the frame here (see the AVX-512 kernel): this
-        // pass's 512 bytes of raw keystream. Once per call.
         ctr = ctr.advance(rest_len.div_ceil(64) as u32);
         rest = &mut [];
     }

@@ -315,7 +315,7 @@ impl RootCertStore {
         }
     }
 
-    #[cfg(feature = "system-trust")]
+    #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
     pub(crate) fn add_anchor(&mut self, anchor: TrustAnchor) {
         if let Some(&index) = self.anchors.by_fingerprint.get(&anchor.cert_sha256) {
             self.merge(index, anchor.imposed.is_none());

@@ -203,7 +203,6 @@ fn apply<'a>(
         ctr = ctr.advance(rest.len().div_ceil(64) as u32);
         rest = &mut [];
     }
-    // The key broadcast across lanes, and key-equivalent state.
     super::Progress {
         prefix: (),
         tail: rest,

@@ -178,10 +178,6 @@ fn apply<'a>(
             }
             crate::zeroize::Zeroize::zeroize(&mut tmp);
         }
-        // Indexed by a run-time block count, so unlike a full pass's
-        // (consumed from registers) this pass's 1 KiB of raw
-        // keystream is an array in the frame, lanes past the end of
-        // the buffer included.
         ctr = ctr.advance(rest_len.div_ceil(64) as u32);
         rest = &mut [];
     }

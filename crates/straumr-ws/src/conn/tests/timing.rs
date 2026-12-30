@@ -62,6 +62,24 @@ fn test_ending_without_a_timeout_never_expires() {
 }
 
 #[test]
+fn a_close_timeout_set_while_ending_starts_then() {
+    let rules = |ms| Keepalive::new().with_close_timeout(Duration::from_millis(ms));
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
+    conn.at(Duration::from_millis(5))
+        .close(CloseCode::NORMAL, "")
+        .unwrap();
+    assert_eq!(conn.close_deadline(), None);
+
+    conn.set_keepalive(rules(100), Millis(30));
+    assert_eq!(conn.close_deadline(), Some(Millis(130)));
+    // It runs now, so later rules do not move it.
+    conn.set_keepalive(rules(500), Millis(40));
+    assert_eq!(conn.close_deadline(), Some(Millis(130)));
+    assert!(conn.ending_expired(Duration::from_millis(130)));
+}
+
+#[test]
 fn test_ending_retains_a_saturated_deadline() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));

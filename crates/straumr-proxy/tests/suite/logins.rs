@@ -134,8 +134,11 @@ impl DigestProxy {
                             drop(s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"));
                             be_target(s);
                         } else {
-                            let _write_result =
-                                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin");
+                            // The connection ends here. Unannounced, the next request could
+                            // still be given it.
+                            let _write_result = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\norigin",
+                            );
                         }
                         return;
                     }
