@@ -191,7 +191,10 @@ impl<F> Default for ManualProxies<F> {
 }
 impl<F: Copy> ManualProxies<F> {
     pub(crate) fn names_https(&self) -> bool {
-        RouteSlot::ALL.iter().any(|&key|matches!(self.get(key), ProxySlot::Set(list) if list.as_slice().iter().any(|p|p.scheme().secure())))
+        RouteSlot::ALL.iter().any(|&key| match self.get(key) {
+            ProxySlot::Set(list) => list.as_slice().iter().any(|p| p.scheme().secure()),
+            ProxySlot::Unset | ProxySlot::Invalid(_) => false,
+        })
     }
     pub(crate) fn is_empty(&self) -> bool {
         RouteSlot::ALL.iter().all(|&slot| self.get(slot).is_unset())

@@ -49,7 +49,8 @@ impl Resolver {
         let failure = self.0.options.failure.unwrap_or_default();
         let work = move |end: &Cutoff| {
             let (result, events) = straumr_diagnostics::gather(|| {
-                reader(end)
+                reader
+                    .read(end)
                     .map(|s| s.map(|s| Snapshot::new(s, failure)))
                     .map_err(Arc::new)
             });

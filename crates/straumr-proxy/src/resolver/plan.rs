@@ -20,11 +20,33 @@ pub(super) struct System {
 pub(super) enum Settings {
     Fixed(Arc<Snapshot>),
     Live {
-        selected: SourceKind,
-        reader: Arc<SettingsReader>,
+        reader: Arc<Live>,
         read: crate::locks::SettingsLock<Arc<SettingsRead>>,
         news: Arc<News>,
     },
+}
+pub(super) enum Live {
+    Desktop {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        environment: crate::input::DesktopEnvironment,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        helpers: HelperEnvironment,
+    },
+    Reader(Arc<SettingsReader>),
+}
+impl Live {
+    pub fn read(&self, end: &Cutoff) -> Result<Option<SystemSettings>> {
+        match self {
+            Self::Reader(reader) => reader(end),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::Desktop {
+                environment,
+                helpers,
+            } => crate::system::read_posix(end, environment, helpers),
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            Self::Desktop {} => SystemSettings::read(end),
+        }
+    }
 }
 impl System {
     pub fn given(&self) -> Option<&Snapshot> {
@@ -203,11 +225,11 @@ impl Plan {
             _ => Some(self),
         }
     }
-    pub fn live(&self) -> Option<SourceKind> {
+    pub fn live(&self) -> Option<&Live> {
         if let Self::System(s) = self
-            && let Settings::Live { selected, .. } = &s.source
+            && let Settings::Live { reader, .. } = &s.source
         {
-            Some(*selected)
+            Some(reader)
         } else {
             None
         }
@@ -240,7 +262,7 @@ impl Plan {
     }
     pub fn helpers(&self) -> bool {
         cfg!(all(unix, not(target_os = "macos")))
-            && (self.live() == Some(SourceKind::Desktop)
+            && (matches!(self.live(), Some(Live::Desktop { .. }))
                 || self
                     .uses()
                     .any(|u| u.backend == Backend::Portable && u.kind == ScriptKind::Detect))

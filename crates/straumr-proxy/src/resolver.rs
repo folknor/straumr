@@ -141,7 +141,7 @@ impl Table {
     }
 }
 mod plan;
-use plan::{Plan, Settings, Snapshot, Stage, System};
+use plan::{Live, Plan, Settings, Snapshot, Stage, System};
 mod store;
 #[cfg(test)]
 use crate::work::{Budget, Retention};
@@ -472,7 +472,6 @@ impl Resolver {
 }
 #[derive(Default)]
 struct Options {
-    desktop_issues: Vec<crate::DesktopIssue>,
     ignored: Vec<ConfigOption>,
     refresh: Option<Duration>,
     failure_ttl: Option<Duration>,
@@ -542,14 +541,6 @@ impl Options {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-    Desktop,
-    Disabled,
-    Fixed,
-    Reader,
-}
-
 /// Where to look when no proxy variable is set. The default is Desktop.
 #[derive(Default)]
 pub enum SettingsSource {
@@ -584,12 +575,12 @@ impl SettingsSource {
     ) -> Self {
         Self::Reader(Arc::new(read))
     }
-    fn kind(&self) -> SourceKind {
+    fn name(&self) -> &'static str {
         match self {
-            Self::Desktop => SourceKind::Desktop,
-            Self::Disabled => SourceKind::Disabled,
-            Self::Fixed(_) => SourceKind::Fixed,
-            Self::Reader(_) => SourceKind::Reader,
+            Self::Desktop => "Desktop",
+            Self::Disabled => "Disabled",
+            Self::Fixed(_) => "Fixed",
+            Self::Reader(_) => "Reader",
         }
     }
 }
@@ -784,10 +775,8 @@ impl ResolverBuilder {
         } else {
             self.source.unwrap_or_default()
         };
-        let selected = source.kind();
         let live = |reader| Settings::Live {
-            selected,
-            reader,
+            reader: Arc::new(reader),
             read: Default::default(),
             news: Arc::default(),
         };
@@ -801,20 +790,13 @@ impl ResolverBuilder {
                 }
                 Settings::Fixed(Snapshot::new(s, options.failure.unwrap_or_default()))
             }
-            SettingsSource::Reader(reader) => live(reader),
-            SettingsSource::Desktop => {
+            SettingsSource::Reader(reader) => live(Live::Reader(reader)),
+            SettingsSource::Desktop => live(Live::Desktop {
                 #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    let desktop = crate::input::DesktopEnvironment::from_snapshot(vars);
-                    options.desktop_issues = desktop.issues.clone();
-                    let helpers = options.helpers.clone();
-                    live(Arc::new(move |end| {
-                        crate::system::read_posix(end, &desktop, &helpers)
-                    }))
-                }
-                #[cfg(not(all(unix, not(target_os = "macos"))))]
-                live(Arc::new(SystemSettings::read))
-            }
+                environment: crate::input::DesktopEnvironment::from_snapshot(vars),
+                #[cfg(all(unix, not(target_os = "macos")))]
+                helpers: options.helpers.clone(),
+            }),
         };
         let plan = Plan::System(Box::new(System {
             bypass: table.bypass,

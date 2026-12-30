@@ -67,7 +67,7 @@ impl fmt::Debug for ResolverBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolverBuilder")
             .field("custom_environment", &self.environment.is_some())
-            .field("source", &self.source.as_ref().map(SettingsSource::kind))
+            .field("source", &self.source.as_ref().map(SettingsSource::name))
             .field("requested", &self.options)
             .finish()
     }
@@ -98,8 +98,12 @@ impl fmt::Debug for Resolver {
                 slots(&mut d, &t.proxies);
             }
             Plan::System(s) => {
-                d.field("source", &self.0.plan.live().unwrap_or(SourceKind::Fixed))
-                    .field("bypass", &s.bypass);
+                let source = match self.0.plan.live() {
+                    None => "Fixed",
+                    Some(Live::Reader(_)) => "Reader",
+                    Some(Live::Desktop { .. }) => "Desktop",
+                };
+                d.field("source", &source).field("bypass", &s.bypass);
                 if let Some(snapshot) = s.given() {
                     d.field("origin", &snapshot.settings.origin())
                         .field("stages", &snapshot.stages);
@@ -200,8 +204,11 @@ impl Resolver {
         }
         let live = plan.live().is_some();
         let lookup = live || plan.runs();
-        issues.extend(o.desktop_issues.iter().copied().map(Desktop));
-        if cfg!(not(any(unix, windows))) && plan.live() == Some(SourceKind::Desktop) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(Live::Desktop { environment, .. }) = plan.live() {
+            issues.extend(environment.issues.iter().copied().map(Desktop));
+        }
+        if cfg!(not(any(unix, windows))) && matches!(plan.live(), Some(Live::Desktop { .. })) {
             issues.push(UnsupportedDesktop);
         }
         let helpers = plan.helpers();
