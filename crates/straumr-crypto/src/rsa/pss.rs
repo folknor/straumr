@@ -1,6 +1,10 @@
 //! Parameterized RSA-PSS signatures.
-use super::emsa;
+use super::{PssHasher, RsaPrivateKey, RsaPublicKey, emsa};
 use crate::hash::HashId;
+use crate::rng::CryptoRng;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
 /// The exact salt length in a signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExactSalt;
@@ -13,7 +17,7 @@ pub struct PssParams<S = ExactSalt> {
     hash: HashId,
     mgf1_hash: HashId,
     salt_len: u32,
-    role: core::marker::PhantomData<S>,
+    role: PhantomData<S>,
 }
 impl PssParams {
     /// A signature with these exact parameters.
@@ -22,7 +26,7 @@ impl PssParams {
             hash,
             mgf1_hash,
             salt_len,
-            role: core::marker::PhantomData,
+            role: PhantomData,
         }
     }
     /// Require these hashes and at least this salt length on a key.
@@ -31,13 +35,13 @@ impl PssParams {
             hash: self.hash,
             mgf1_hash: self.mgf1_hash,
             salt_len: self.salt_len,
-            role: core::marker::PhantomData,
+            role: PhantomData,
         }
     }
     /// The TLS 1.3 / X.509 profile for `hash`: MGF1 with the same digest and
     /// a salt as long as the digest output.
     pub fn for_hash(hash: HashId) -> Self {
-        crate::with_digest!(hash,D=>crate::rsa::DigestPss::<D>::parameters())
+        crate::with_digest!(hash, D => DigestPss::<D>::parameters())
     }
 }
 impl<S> PssParams<S> {
@@ -55,11 +59,6 @@ impl<S> PssParams<S> {
         self.salt_len as usize
     }
 }
-
-use super::{PssHasher, RsaPrivateKey, RsaPublicKey};
-use crate::rng::CryptoRng;
-use alloc::vec::Vec;
-use core::marker::PhantomData;
 
 /// Salt policy for PSS. Only verification can recover a salt length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,7 +159,8 @@ impl<S: PssHasher> PssSpec<S> {
     /// # Errors
     /// * [`crate::rsa::SignError::PssCapacity`] if the modulus has no room for a salt of this length.
     ///   Nothing is drawn then.
-    /// * [`crate::rsa::SignError::Entropy`] if `rng` fails, or no usable value to blind with was found.
+    /// * [`crate::rsa::SignError::Entropy`] if `rng` fails.
+    /// * [`crate::rsa::SignError::BlindingExhausted`] if no usable blinder was found.
     /// * [`crate::rsa::SignError::SelfCheck`] if the result fails its check with the public key, and so
     ///   does that of a second computation.
     pub fn sign_with_salt(

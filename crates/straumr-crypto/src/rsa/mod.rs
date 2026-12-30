@@ -220,8 +220,8 @@ impl From<crate::der::Error> for Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SignError {
-    /// No suitable value was found within the operation's bounds.
-    Search(Search),
+    /// The blinding search exhausted its attempt limit.
+    BlindingExhausted,
     /// The random source failed.
     Entropy(crate::rng::RngError),
     /// PKCS#1 v1.5 encoding capacity and minimum length, in bytes.
@@ -247,7 +247,7 @@ impl core::fmt::Display for SignError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Self::Entropy(_) => "no usable randomness for the RSA operation",
-            Self::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
+            Self::BlindingExhausted => "RSA blinding search exhausted",
             Self::Pkcs1Capacity {
                 available,
                 required,
@@ -320,7 +320,7 @@ impl core::fmt::Display for VerifyError {
     }
 }
 
-impl core::error::Error for VerifyError {}
+impl core::error::Error for VerifyError where Self: Send + Sync + 'static {}
 
 /// RSA key generation, including the pairwise consistency check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

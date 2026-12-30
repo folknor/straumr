@@ -190,7 +190,7 @@ pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
 ///   "ciphertext / message representative out of range").
 /// * [`Error::SelfCheck`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
-/// * [`Error::Search`] - there is no blinder.
+/// * [`Error::BlindingExhausted`] - there is no blinder.
 pub(super) fn raw_private(
     salt: &[u8; 16],
     key: &RsaPrivateKey,

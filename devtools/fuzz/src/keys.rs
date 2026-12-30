@@ -208,12 +208,16 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
         assert_eq!(signature.to_der(), data);
         marks.reached("signature");
     }
-    if let Ok(curve) =
-        CurveId::from_ec_parameters_der(straumr_crypto::ec::EcParameterFormat::Private, data)
-    {
+    if let Ok(curve) = CurveId::from_ec_parameters_der(
+        straumr_crypto::ec::EcParameterFormat::NamedOrExplicit,
+        data,
+    ) {
         let named = curve.to_ec_parameters_der();
         assert_eq!(
-            CurveId::from_ec_parameters_der(straumr_crypto::ec::EcParameterFormat::Private, &named),
+            CurveId::from_ec_parameters_der(
+                straumr_crypto::ec::EcParameterFormat::NamedOrExplicit,
+                &named
+            ),
             Ok(curve)
         );
         marks.reached("curve");

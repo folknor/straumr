@@ -99,7 +99,10 @@ impl core::fmt::Display for VerifierError {
         })
     }
 }
-impl core::error::Error for VerifierError {
+impl core::error::Error for VerifierError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Rsa(e) => Some(e),
@@ -235,6 +238,11 @@ mod tests {
             assert_eq!(refused(&both), because(PemError::Several));
         }
 
+        let wrong_label = pkcs8.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+        assert_eq!(
+            refused(&wrong_label),
+            Some(PrivateKeyError::PemLabelMismatch)
+        );
         let ec = p384_key(b"ps256").to_sec1_pem();
         assert_eq!(refused(&ec), Some(PrivateKeyError::WrongKind));
         assert!(refused(&small().to_pkcs1_pem()).is_some());

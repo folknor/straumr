@@ -327,6 +327,9 @@ fn every_public_reader_is_reached() {
 
 #[test]
 fn a_reader_is_found_by_its_name() {
+    assert!(is_reader("src/keys/private.rs", "read_der_as"));
+    assert!(is_reader("src/keys/private.rs", "read_pem"));
+    assert!(!is_reader("src/keys/private.rs", "read_header"));
     let source = "
 impl<'a, T: Into<Vec<u8>>> From<Thing<'a>> for Other<T> {
 }

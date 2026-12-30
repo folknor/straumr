@@ -368,7 +368,7 @@ fn find_blinder<T>(
             return Ok(r);
         }
     }
-    Err(crate::rsa::SignError::Search(crate::rsa::Search::Blinder))
+    Err(crate::rsa::SignError::BlindingExhausted)
 }
 
 /// The per-operation multiplier index `t ∈ 0..16` of the cached blinding
@@ -394,8 +394,5 @@ fn blinder_search_stops_after_repeated_rejection() {
     assert_eq!(calls, BLINDER_ATTEMPTS);
     let last = BLINDER_ATTEMPTS - 1;
     assert_eq!(find_blinder(|i| (i == last).then_some(i)).unwrap(), last);
-    assert_eq!(
-        result.err(),
-        Some(crate::rsa::SignError::Search(crate::rsa::Search::Blinder))
-    );
+    assert_eq!(result.err(), Some(crate::rsa::SignError::BlindingExhausted));
 }

@@ -170,7 +170,7 @@ macro_rules! pkcs8_writers {
         }
     };
 }
-pub(crate) use pkcs8_writers;
+pub(super) use pkcs8_writers;
 
 #[cfg(test)]
 mod tests {

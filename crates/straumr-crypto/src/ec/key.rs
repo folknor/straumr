@@ -363,8 +363,10 @@ impl EcdsaPrivateKey {
         let priv_bytes = seq.read_octet_string()?;
         let curve = if seq.peek_tag() == Some(tag::context::<0>()) {
             let params = seq.read_tlv(tag::context::<0>())?;
-            let inner =
-                CurveId::from_ec_parameters_der(crate::ec::EcParameterFormat::Private, params)?;
+            let inner = CurveId::from_ec_parameters_der(
+                crate::ec::EcParameterFormat::NamedOrExplicit,
+                params,
+            )?;
             if outer_curve.is_some_and(|outer| outer != inner) {
                 return Err(Error::ConflictingCurves);
             }

@@ -112,7 +112,7 @@ pub(super) fn generate<R: CryptoRng>(
             .map_err(|_| Error::SelfCheck)?;
             check(&key, rng).map_err(|e| match e {
                 super::SignError::Entropy(e) => Error::Entropy(e),
-                super::SignError::Search(s) => Error::Search(s),
+                super::SignError::BlindingExhausted => Error::Search(Search::Blinder),
                 _ => Error::SelfCheck,
             })?;
             return Ok(key);

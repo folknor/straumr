@@ -21,12 +21,17 @@ impl RsaPublicKey {
             .recover(sig)?
             .to_be_bytes(self.k)
             .map_err(|_| crate::rsa::VerifyError::Verification)?;
-        let expected = emsa::pkcs1_encode::<D>(msg, self.k).map_err(|_| {
-            crate::rsa::VerifyError::Pkcs1Capacity {
-                available: self.k,
-                required: emsa::pkcs1_required::<D>(),
-            }
-        })?;
+        let expected = emsa::pkcs1_encode::<D>(msg, self.k).map_err(
+            |emsa::Pkcs1Capacity {
+                 available,
+                 required,
+             }| {
+                crate::rsa::VerifyError::Pkcs1Capacity {
+                    available,
+                    required,
+                }
+            },
+        )?;
         if em.ct_eq(&expected).declassify() {
             Ok(())
         } else {
@@ -55,7 +60,17 @@ impl RsaPrivateKey {
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, crate::rsa::SignError> {
-        let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
+        let em = emsa::pkcs1_encode::<D>(msg, self.public.k).map_err(
+            |emsa::Pkcs1Capacity {
+                 available,
+                 required,
+             }| {
+                crate::rsa::SignError::Pkcs1Capacity {
+                    available,
+                    required,
+                }
+            },
+        )?;
         self.sign_encoded(em, rng)
     }
 }

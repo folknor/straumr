@@ -33,7 +33,7 @@ pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
     k >= pkcs1_required::<D>()
 }
 
-pub(super) fn pkcs1_required<D: Pkcs1Digest>() -> usize {
+fn pkcs1_required<D: Pkcs1Digest>() -> usize {
     D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
@@ -70,14 +70,16 @@ impl PssLayout {
     }
 }
 
+pub(super) struct Pkcs1Capacity {
+    pub available: usize,
+    pub required: usize,
+}
+
 /// EMSA-PKCS1-v1_5 (RFC 8017 §9.2) in `k` octets:
 /// `0x00 || 0x01 || PS(0xff...) || 0x00 || DigestInfo`.
-pub(super) fn pkcs1_encode<D: Pkcs1Digest>(
-    msg: &[u8],
-    k: usize,
-) -> Result<Vec<u8>, crate::rsa::SignError> {
+pub(super) fn pkcs1_encode<D: Pkcs1Digest>(msg: &[u8], k: usize) -> Result<Vec<u8>, Pkcs1Capacity> {
     if !pkcs1_fits::<D>(k) {
-        return Err(crate::rsa::SignError::Pkcs1Capacity {
+        return Err(Pkcs1Capacity {
             available: k,
             required: pkcs1_required::<D>(),
         });

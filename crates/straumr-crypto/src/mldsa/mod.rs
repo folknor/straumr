@@ -68,7 +68,7 @@ impl core::fmt::Display for Error {
         write!(f, "invalid {set:?} {form:?} key ({fault:?})")
     }
 }
-impl core::error::Error for Error {}
+impl core::error::Error for Error where Self: Send + Sync + 'static {}
 /// Failures of randomized signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignError {
@@ -84,7 +84,10 @@ impl core::fmt::Display for SignError {
         })
     }
 }
-impl core::error::Error for SignError {
+impl core::error::Error for SignError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(e) => Some(e),
@@ -101,7 +104,7 @@ impl core::fmt::Display for MalformedSignature {
         f.write_str("Malformed ML-DSA signature")
     }
 }
-impl core::error::Error for MalformedSignature {}
+impl core::error::Error for MalformedSignature where Self: Send + Sync + 'static {}
 
 /// The signature encoding or the verification equation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +120,7 @@ impl core::fmt::Display for VerifyError {
         })
     }
 }
-impl core::error::Error for VerifyError {}
+impl core::error::Error for VerifyError where Self: Send + Sync + 'static {}
 impl From<MalformedSignature> for VerifyError {
     fn from(_: MalformedSignature) -> Self {
         Self::MalformedSignature

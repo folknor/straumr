@@ -414,27 +414,27 @@ fn enforce_pbkdf2_salt_limits() {
     };
     assert_eq!(
         decrypt(&build(&[]), Password(b"x")).map(|_| ()),
-        Err(Error::SaltLength {
+        Err(Error::Parameters(ParameterError::SaltLength {
             actual: 0,
             min: 8,
             max: 1024
-        })
+        }))
     );
     assert_eq!(
         decrypt(&build(&[0; 7]), Password(b"x")).map(|_| ()),
-        Err(Error::SaltLength {
+        Err(Error::Parameters(ParameterError::SaltLength {
             actual: 7,
             min: 8,
             max: 1024
-        })
+        }))
     );
     assert_eq!(
         decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), Password(b"x")).map(|_| ()),
-        Err(Error::SaltLength {
+        Err(Error::Parameters(ParameterError::SaltLength {
             actual: 1025,
             min: 8,
             max: 1024
-        })
+        }))
     );
     let legacy = Pbes2Limits {
         min_salt_len: 7,
@@ -460,11 +460,11 @@ fn reject_pbkdf2_iterations_above_ceiling() {
         let blob = iteration_envelope(iterations);
         assert_eq!(
             decrypt(&blob, Password(b"x")).map(|_| ()),
-            Err(Error::IterationsOutOfRange {
+            Err(Error::Parameters(ParameterError::IterationsOutOfRange {
                 iterations,
                 min: limits.min_iterations,
                 max: limits.max_iterations,
-            })
+            }))
         );
     }
 }

@@ -102,7 +102,7 @@ impl core::fmt::Display for InvalidLimits {
         f.write_str("invalid PBES2 reader limits")
     }
 }
-impl core::error::Error for InvalidLimits {}
+impl core::error::Error for InvalidLimits where Self: Send + Sync + 'static {}
 
 /// Bounds shared by the writer and reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,25 +146,13 @@ impl core::fmt::Display for ParameterError {
     }
 }
 
-impl core::error::Error for ParameterError {}
+impl core::error::Error for ParameterError where Self: Send + Sync + 'static {}
 impl From<ParameterError> for Error {
-    fn from(e: ParameterError) -> Self {
-        match e {
-            ParameterError::SaltLength { actual, min, max } => {
-                Self::SaltLength { actual, min, max }
-            }
-            ParameterError::IterationsOutOfRange {
-                iterations,
-                min,
-                max,
-            } => Self::IterationsOutOfRange {
-                iterations,
-                min,
-                max,
-            },
-        }
+    fn from(cause: ParameterError) -> Self {
+        Self::Parameters(cause)
     }
 }
+
 /// Failures while writing an encrypted key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncryptError {
@@ -187,7 +175,10 @@ impl core::fmt::Display for EncryptError {
         }
     }
 }
-impl core::error::Error for EncryptError {
+impl core::error::Error for EncryptError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Entropy(e) => Some(e),
@@ -228,24 +219,8 @@ pub enum Error {
     /// from another, on purpose: see the module docs on padding oracles. Check
     /// the password, and the file for damage.
     Decryption,
-    /// The PBKDF2 salt is outside the accepted range.
-    SaltLength {
-        /// Observed salt length.
-        actual: usize,
-        /// Minimum allowed length.
-        min: usize,
-        /// Maximum allowed length.
-        max: usize,
-    },
-    /// The PBKDF2 iteration count lies outside the accepted range.
-    IterationsOutOfRange {
-        /// The count the envelope carries.
-        iterations: u32,
-        /// The smallest count accepted.
-        min: u32,
-        /// The largest count accepted.
-        max: u32,
-    },
+    /// A PBKDF2 parameter falls outside the reader's limits.
+    Parameters(ParameterError),
 }
 
 impl From<crate::der::Error> for Error {
@@ -269,18 +244,7 @@ impl core::fmt::Display for Error {
             Error::CbcDisabled => f.write_str("CBC is disabled by the reader policy"),
             Error::IterationOverflow => f.write_str("PBKDF2 iteration count exceeds 4294967295"),
             Error::Decryption => f.write_str("PBES2 decryption failed"),
-            Error::SaltLength { actual, min, max } => write!(
-                f,
-                "PBKDF2 salt length {actual} outside the accepted {min}..={max}"
-            ),
-            Error::IterationsOutOfRange {
-                iterations,
-                min,
-                max,
-            } => write!(
-                f,
-                "PBES2 iteration count {iterations} outside the accepted {min}..={max}"
-            ),
+            Error::Parameters(_) => f.write_str("PBKDF2 parameters outside the reader's limits"),
         }
     }
 }
@@ -292,6 +256,7 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
+            Self::Parameters(cause) => Some(cause),
             _ => None,
         }
     }
@@ -583,11 +548,11 @@ pub(crate) fn test_params(cipher: CipherChoice) -> Pbes2Params {
 pub(crate) fn weak_iteration_envelope() -> (Vec<u8>, Error) {
     let limits = Pbes2Limits::DEFAULT;
     let iterations = limits.min_iterations - 1;
-    let expected = Error::IterationsOutOfRange {
+    let expected = Error::Parameters(ParameterError::IterationsOutOfRange {
         iterations,
         min: limits.min_iterations,
         max: limits.max_iterations,
-    };
+    });
     (iteration_envelope(iterations), expected)
 }
 

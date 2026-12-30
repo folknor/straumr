@@ -221,7 +221,7 @@ fn a_refresh_that_fails_leaves_no_walk() {
     let c = BoxedUint::from_u64(7);
     let sig = key.sign_pkcs1v15::<Sha256>(b"m").unwrap();
     key.blinding.cache.discard();
-    let failure = || crate::rsa::SignError::Search(crate::rsa::Search::Blinder);
+    let failure = || crate::rsa::SignError::BlindingExhausted;
     let result = blinding_pair(&key, crate::bignum::Digit::low(0), || Err(failure()));
     assert_eq!(result.err(), Some(failure()));
     assert!(key.blinding.cache.is_empty());

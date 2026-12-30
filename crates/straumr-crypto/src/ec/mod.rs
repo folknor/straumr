@@ -70,7 +70,9 @@ impl core::fmt::Display for Error {
             }
             Error::Sec1Version => f.write_str("SEC 1 private key version must be 1"),
             Error::MissingCurve => f.write_str("EC private key has no curve parameters"),
-            Error::ConflictingCurves => f.write_str("SEC 1 and PKCS#8 name different curves"),
+            Error::ConflictingCurves => {
+                f.write_str("SEC 1 names a different curve from the one supplied")
+            }
             Error::Der(_) => f.write_str("the elliptic-curve key cannot be read"),
             Self::PointLength => f.write_str("wrong SEC 1 point length"),
             Self::PointTag => f.write_str("unknown SEC 1 point tag"),
@@ -106,7 +108,7 @@ impl core::fmt::Display for CurveMismatch {
         f.write_str("The keys are on different elliptic curves")
     }
 }
-impl core::error::Error for CurveMismatch {}
+impl core::error::Error for CurveMismatch where Self: Send + Sync + 'static {}
 
 /// ECDSA signature verification failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +118,7 @@ impl core::fmt::Display for VerificationFailed {
         f.write_str("ECDSA signature verification failed")
     }
 }
-impl core::error::Error for VerificationFailed {}
+impl core::error::Error for VerificationFailed where Self: Send + Sync + 'static {}
 
 /// ECDSA signature decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +134,10 @@ impl core::fmt::Display for SignatureError {
         })
     }
 }
-impl core::error::Error for SignatureError {
+impl core::error::Error for SignatureError
+where
+    Self: Send + Sync + 'static,
+{
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),

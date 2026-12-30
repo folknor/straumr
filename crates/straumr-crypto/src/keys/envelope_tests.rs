@@ -544,9 +544,9 @@ fn every_type_of_key_is_written_in_every_form() {
             for read in [strict.read_der(&sealed), strict.read_pem(&sealed_pem)] {
                 assert!(matches!(
                     read,
-                    Err(PrivateKeyError::Decryption(
-                        pbes2::Error::IterationsOutOfRange { .. }
-                    ))
+                    Err(PrivateKeyError::Decryption(pbes2::Error::Parameters(
+                        pbes2::ParameterError::IterationsOutOfRange { .. }
+                    )))
                 ));
             }
             let options = || PrivateKeyReadOptions::new().password(b"p");

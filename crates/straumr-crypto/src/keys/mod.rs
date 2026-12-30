@@ -11,6 +11,9 @@ mod formats;
 mod identifier;
 pub use formats::PrivateFormat;
 use formats::only_private_key;
+#[cfg(not(test))]
+use identifier::Codec;
+#[cfg(test)]
 pub(crate) use identifier::Codec;
 pub mod pbes2;
 pub mod pkcs8;

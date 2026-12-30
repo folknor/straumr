@@ -127,7 +127,7 @@ impl AnyPublicKey {
         }
     }
     pub(super) fn matches_bits(&self, bits: &[u8]) -> bool {
-        bits == self.bits() || matches!(self,Self::Ecdsa(k) if bits==k.compressed_sec1())
+        bits == self.bits() || matches!(self, Self::Ecdsa(k) if bits == k.compressed_sec1())
     }
 
     /// Writes a PUBLIC KEY document.
@@ -190,7 +190,7 @@ impl AnyPublicKey {
             }
             Codec::Ec => {
                 let curve = CurveId::from_ec_parameters_der(
-                    crate::ec::EcParameterFormat::Spki,
+                    crate::ec::EcParameterFormat::NamedOnly,
                     algorithm.raw_parameters().unwrap_or_default(),
                 )?;
                 Ok(Self::Ecdsa(EcPublicKey::from_sec1(curve, key)?))

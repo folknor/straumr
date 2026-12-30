@@ -496,7 +496,7 @@ impl PrivateKeyReadOptions<'_> {
             )?),
             Codec::Ec => {
                 let curve = crate::ec::CurveId::from_ec_parameters_der(
-                    crate::ec::EcParameterFormat::Private,
+                    crate::ec::EcParameterFormat::NamedOrExplicit,
                     algorithm.raw_parameters().unwrap_or_default(),
                 )?;
                 AnyPrivateKey::Ecdsa(EcdsaPrivateKey::parse_sec1(bytes, Some(curve))?)
@@ -992,13 +992,13 @@ x2dqVh/sT12MnE=\n\
                 .limits(strict)
                 .read_der(&der)
                 .map(|loaded| loaded.key),
-            Err(PrivateKeyError::Decryption(
-                pbes2::Error::IterationsOutOfRange {
+            Err(PrivateKeyError::Decryption(pbes2::Error::Parameters(
+                pbes2::ParameterError::IterationsOutOfRange {
                     iterations: 2048,
                     min: 10_000,
                     ..
                 }
-            ))
+            )))
         ));
         let gcm_only = Pbes2Limits::DEFAULT.gcm_only();
         for (pem, expected) in [(DEFAULT, false), (PLAIN, true)] {

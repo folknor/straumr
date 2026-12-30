@@ -29,7 +29,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
     let all = [
         Error::Internal(InternalFault::HandshakeState),
         Error::Exporter(ExporterFault::Ended),
-        Error::RsaSigning(rsa::SignError::Search(rsa::Search::Blinder)),
+        Error::RsaSigning(rsa::SignError::BlindingExhausted),
         Error::MlDsaSigning(mldsa::SignError::Search(
             straumr_crypto::mldsa::Search::Candidate,
         )),

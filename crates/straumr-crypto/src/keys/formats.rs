@@ -5,7 +5,7 @@ macro_rules! private_formats {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum PrivateFormat { $($format,)+ }
         impl PrivateFormat {
-            pub(crate) const fn label(self) -> PemLabel {
+            pub(super) const fn label(self) -> PemLabel {
                 match self { $(Self::$format => PemLabel::$label,)+ }
             }
         }
@@ -19,25 +19,25 @@ macro_rules! private_formats {
 private_formats!(Pkcs8 PrivateKey, Encrypted EncryptedPrivateKey, Sec1 EcPrivateKey, Pkcs1 RsaPrivateKey);
 
 /// A selected private key has no unguarded decoding operation.
-pub(crate) struct PrivateBlock<'a> {
+pub(super) struct PrivateBlock<'a> {
     block: PemBlock<'a>,
-    pub(crate) format: PrivateFormat,
+    pub(super) format: PrivateFormat,
 }
 
 impl PrivateBlock<'_> {
-    pub(crate) fn decoded_len(&self) -> Result<usize, PemError> {
+    pub(super) fn decoded_len(&self) -> Result<usize, PemError> {
         self.block.decoded_len()
     }
-    pub(crate) fn decode_secret(&self) -> Result<SecretBytes, PemError> {
+    pub(super) fn decode_secret(&self) -> Result<SecretBytes, PemError> {
         self.block.decode_secret()
     }
-    pub(crate) fn unwanted(&self) -> PemError {
+    pub(super) fn unwanted(&self) -> PemError {
         self.block.unwanted()
     }
 }
 
 /// Count even damaged and unknown private labels before choosing a decoder.
-pub(crate) fn only_private_key(text: &str) -> Result<PrivateBlock<'_>, PemError> {
+pub(super) fn only_private_key(text: &str) -> Result<PrivateBlock<'_>, PemError> {
     let block = private_candidate(text)?;
     let format = block
         .known()

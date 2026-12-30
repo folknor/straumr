@@ -28,8 +28,8 @@ fn rsa_signing_keeps_the_local_cause() {
     );
     // A failed blinding search stays a local signing failure.
     assert_eq!(
-        rsa_signing_error(Rsa::Search(straumr_crypto::rsa::Search::Blinder)),
-        Error::RsaSigning(Rsa::Search(straumr_crypto::rsa::Search::Blinder))
+        rsa_signing_error(Rsa::BlindingExhausted),
+        Error::RsaSigning(Rsa::BlindingExhausted)
     );
     let cause = Rsa::PssCapacity {
         available: 64,
