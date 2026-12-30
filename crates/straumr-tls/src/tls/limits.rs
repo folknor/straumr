@@ -232,6 +232,20 @@ pub(crate) const MAX_READ_KEY_RECORDS: Bound<u64> = Bound::new(u64::MAX, TlsLimi
 /// Content type, legacy version and fragment length.
 pub(crate) const RECORD_HEADER_LEN: usize = 5;
 
+/// HKDF limits the number of blocks independently of the negotiated digest.
+pub(super) const EXPORTER_BLOCKS: usize = {
+    use straumr_crypto::{
+        hash::{Digest, Sha256},
+        kdf::Prk,
+    };
+    Prk::<Sha256>::MAX_OUTPUT_LEN / Sha256::OUTPUT_LEN
+};
+
+/// RFC 8446 §7.1 counts this prefix in the one-octet label length.
+pub(super) const TLS13_LABEL_PREFIX: &[u8] = b"tls13 ";
+/// Space left for the caller's label after the prefix.
+pub(super) const EXPORTER_LABEL_BYTES: usize = u8::MAX as usize - TLS13_LABEL_PREFIX.len();
+
 /// Maximum plaintext fragment length: `2^14` (RFC 5246 §6.2.1 / RFC 8446
 /// §5.1). A sender whose message is longer - a certificate chain of several
 /// post-quantum certificates easily is - MUST split it across records; the

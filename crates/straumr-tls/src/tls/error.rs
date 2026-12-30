@@ -428,14 +428,14 @@ impl core::fmt::Display for ExporterFault {
                 return write!(
                     f,
                     "the TLS 1.3 exporter output exceeds {} hash outputs",
-                    super::crypto::EXPORTER_BLOCKS
+                    super::limits::EXPORTER_BLOCKS
                 );
             }
             Self::LabelLength => {
                 return write!(
                     f,
                     "the TLS 1.3 exporter label is outside 1 to {} bytes",
-                    super::crypto::EXPORTER_LABEL_BYTES
+                    super::limits::EXPORTER_LABEL_BYTES
                 );
             }
         })

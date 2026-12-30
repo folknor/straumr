@@ -204,22 +204,15 @@ schedule_labels! {
     FINISHED = b"finished",
 }
 
-// HKDF limits the number of blocks independently of the negotiated digest.
-pub(in crate::tls) const EXPORTER_BLOCKS: usize = {
-    use straumr_crypto::hash::Sha256;
-    Prk::<Sha256>::MAX_OUTPUT_LEN / Sha256::OUTPUT_LEN
-};
-pub(in crate::tls) const EXPORTER_LABEL_BYTES: usize = u8::MAX as usize - Label::PREFIX.len();
+use crate::tls::limits::{EXPORTER_LABEL_BYTES, TLS13_LABEL_PREFIX};
 
 impl<'a> Label<'a> {
-    const PREFIX: &'static [u8] = b"tls13 ";
-
     /// RFC 8446 §7.1 counts the prefix in `opaque label<7..255>`.
     const fn checked(text: &'a [u8]) -> Option<Self> {
         if text.is_empty() || text.len() > EXPORTER_LABEL_BYTES {
             return None;
         }
-        let [.., len] = (Self::PREFIX.len() + text.len()).to_be_bytes();
+        let [.., len] = (TLS13_LABEL_PREFIX.len() + text.len()).to_be_bytes();
         Some(Self { text, len })
     }
 
@@ -237,7 +230,7 @@ impl<'a> Label<'a> {
         let mut info = Vec::with_capacity(4 + usize::from(self.len) + hash.len());
         info.extend_from_slice(&length);
         info.push(self.len);
-        info.extend_from_slice(Self::PREFIX);
+        info.extend_from_slice(TLS13_LABEL_PREFIX);
         info.extend_from_slice(self.text);
         info.push(context.map_or(0, TranscriptHash::len));
         info.extend_from_slice(hash);
