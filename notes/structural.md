@@ -1105,7 +1105,7 @@ A direction that holds:
 
 *Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
 
-- `codec/extension.rs`: builders and parsers for a dozen extensions, the rule for placement, validation of the configuration, two parsers for a record limit by role, and PSK checks. Split by message or by extension once CON-055 is done.
+- `codec/extension.rs`: builders and parsers for a dozen extensions, the rule for placement, validation of the configuration, two parsers for a record limit by role, and PSK checks. Split by message or by extension.
 - `conn/engine.rs`: the record layer trait, the acceptance of messages, observations and the engine. `Input`/`Received` are a module of their own.
 - `RecordLayer` has some twenty methods, and `Observed`/`SessionEngine` in `connection/engine.rs` repeat most of them one level up. A close state returned as one value (`sent`, `received`, `mutual`) replaces three methods in each. `reply_required` now passes through five layers to say one thing about TLS 1.2.
 - `conn/common.rs` holds SNI, ALPN and `ServerSetup`, which have nothing in common.
