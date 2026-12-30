@@ -18,6 +18,7 @@
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::io::{self, Write};
+use straumr_bench::figure::field;
 use straumr_server::web::{App, Compression, Reply, Request};
 use straumr_server::{BodyLimit, FinalStatus, Method};
 
@@ -57,23 +58,11 @@ fn coding_of(reply: &Reply) -> Result<&str, Failure> {
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let path = args.path("body")?;
-    let coding = args.choice("coding", &["gzip", "zstd"])?;
+    let coding = args.string("coding")?;
     let requests = args.u64("requests")?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
     let length = args.optional("bytes")?;
-    let mut optional = |name: &str, choices: &[&str]| -> Result<String, Failure> {
-        let first = choices.first().copied().unwrap_or_default();
-        let value = args.optional(name)?.unwrap_or_else(|| first.to_owned());
-        if choices.contains(&value.as_str()) {
-            Ok(value)
-        } else {
-            Err(args.reject(format!("--{name} {value:?}: expected one of {choices:?}")))
-        }
-    };
-    let kind = optional("type", &["json", "png"])?;
-    let source = optional("reply", &["buffered", "stream", "writer"])?;
+    let kind = args.optional("type")?.unwrap_or_else(|| "json".into());
+    let source = args.optional("reply")?.unwrap_or_else(|| "buffered".into());
     args.finish()?;
 
     let mut phases = Phases::start(markers);
@@ -163,21 +152,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let window = phases.close_window();
     phases.finish(report);
-    report.put("coding", &coding);
-    report.put("observed_coding", observed);
-    report.put("type", kind);
-    report.put("reply", source);
-    report.put("requests", requests);
-    report.put("body_bytes", body.len());
-    report.put("reply_bytes", first.len());
+    report.describe(field::CODING, &coding);
+    report.describe(field::OBSERVED_CODING, observed);
+    report.describe(field::TYPE, kind);
+    report.describe(field::REPLY, source);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::BODY_BYTES, body.len());
+    report.measure(field::REPLY_BYTES, first.len());
     let megabytes = body.len() as f64 * requests as f64 / 1e6;
-    report.put(
-        "mb_per_s",
-        format!("{:.1}", megabytes / window.as_secs_f64()),
-    );
-    report.put(
-        "us_per_request",
-        format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64),
+    report.measure(field::MB_PER_S, megabytes / window.as_secs_f64());
+    report.measure(
+        field::US_PER_REQUEST,
+        window.as_secs_f64() * 1e6 / requests as f64,
     );
     Ok(())
 }

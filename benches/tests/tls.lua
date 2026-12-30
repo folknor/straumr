@@ -140,7 +140,7 @@ test("tls-stream refuses combinations that do not exist", function()
     for _, params in ipairs({
         { "--flow", "duplex" },
         { "--flow", "duplex", "--driver", "futures-io" },
-        { "--flow", "duplex", "--driver", "tokio", "--transport", "choppy" },
+        { "--flow", "duplex", "--driver", "tokio-io", "--transport", "choppy" },
         { "--write-bytes", "1000", "--bytes", "1001" },
     }) do
         local r = run { bench = "tls-stream", params = params, files = inputs() }
@@ -150,7 +150,7 @@ end)
 
 test("tls-stream fails a child that did other or less work", function()
     for _, changes in ipairs({
-        { driver = "tokio" },
+        { driver = "tokio-io" },
         { transport = "tcp" },
         { flow = "echo" },
         { suite = "TLS_AES_256_GCM_SHA384" },
@@ -179,7 +179,7 @@ end)
 -- tls-connect
 
 local CONNECT = with(PHASES, {
-    driver = "tokio", side = "server", client_auth = "no", signer = "in-process",
+    driver = "tokio-io", side = "server", client_auth = "no", signer = "in-process",
     verifier = "built-in", wait_us = 1000, concurrent = 1, handshakes = 100, refused = 0,
     timed_out = 0, not_run = 0, handshake_polls = 100, reads = 200, writes = 200, flushes = 200,
     records = 600, signatures = 0, signer_resumes = 0, verifier_calls = 0, verifier_threads = 0,
@@ -363,13 +363,13 @@ test("tls-idle fails connections that died, did not wait or saw other certificat
         { {}, { connections = 100, live_connections = 100 } },
         { {}, { protocol = "tls12" } },
         { {}, { received_chain_bytes = 365 } },
-        { { "--driver", "tokio" }, { driver = "tokio" } },
+        { { "--driver", "tokio-io" }, { driver = "tokio-io" } },
         { { "--side", "client" }, { side = "client" } },
     }) do
         assert(idle(case[1], case[2]).outcome == "failed", "accepted")
     end
-    local waits = idle({ "--driver", "tokio" }, { driver = "tokio", reads_pending = 4000 })
+    local waits = idle({ "--driver", "tokio-io" }, { driver = "tokio-io", reads_pending = 4000 })
     assert(waits.outcome == "completed", waits.reason)
-    local unread = idle({ "--driver", "tokio", "--history", "unread" }, { driver = "tokio", history = "unread" })
+    local unread = idle({ "--driver", "tokio-io", "--history", "unread" }, { driver = "tokio-io", history = "unread" })
     assert(unread.outcome == "completed", unread.reason)
 end)

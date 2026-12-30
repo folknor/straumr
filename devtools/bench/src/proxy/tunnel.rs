@@ -30,17 +30,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_http::socket::{DialContext, DialOptions, DialWaitObserver};
 use straumr_proxy::{
     Cutoff, Dial, Dialling, Driver, Found, Looking, Lookup, Network, NetworkStream, ProxyConnector,
     Resolver, Route, SystemClock, Target, TimedSocket, WithCauses,
 };
 
-const MAX_CHUNK: u64 = 1 << 20;
 /// Bytes moved before the window.
 const WARMUP: u64 = 1 << 30;
-/// For opening a connection.
-const LIMIT: Duration = Duration::from_secs(10);
 
 /// Takes and gives everything at once.
 struct Memory;
@@ -266,7 +264,7 @@ impl Way {
             return measure(&mut Futures(Memory), work, phases).await;
         }
         if self.is_bare() {
-            let end = Cutoff::after(Arc::new(SystemClock), LIMIT);
+            let end = Cutoff::after(Arc::new(SystemClock), crate::process::Step::Drain.limit());
             let context = DialContext::new(DialOptions::default());
             let list = straumr_http::socket::Addresses::try_from(vec![self.address])
                 .map_err(|e| WithCauses(&e).to_string())?;
@@ -319,25 +317,16 @@ impl Way {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let path = args.choice(
-        "path",
-        &["socket", "direct", "connect", "memory", "memory-tunnel"],
-    )?;
-    let api = args.choice("api", &["async", "blocking", "tokio-current"])?;
-    let direction = args.choice("direction", &["down", "up"])?;
+    let path = args.string("path")?;
+    let api = args.string("api")?;
+    let direction = args.string("direction")?;
     let chunk = args.u64("chunk")?;
-    if !(1..=MAX_CHUNK).contains(&chunk) {
-        return Err(args.reject(format!("--chunk {chunk}: 1 to {MAX_CHUNK}")));
-    }
     let chunks = args.u64("chunks")?;
     let total = chunk
         .checked_mul(chunks)
         .filter(|total| *total > 0)
         .ok_or_else(|| args.reject("--chunks: no work, or too much"))?;
     let in_memory = path.starts_with("memory");
-    if in_memory && api == "blocking" {
-        return Err(args.reject("a blocking tunnel takes sockets only"));
-    }
 
     let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(Duration::ZERO)?;
@@ -366,7 +355,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let (counts, window) = match &*api {
         "async" => block_on(way.over_async(work, &mut phases))?,
         "blocking" => way.over_blocking(work, &mut phases)?,
-        _ => tokio::runtime::Builder::new_current_thread()
+        _ => crate::runtime::current()
             .enable_all()
             .build()
             .map_err(failed)?
@@ -383,22 +372,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     peer.finish()?;
     phases.finish(report);
-    report.put("path", way.path);
-    report.put("api", api);
-    report.put("direction", direction);
-    report.put("chunk", chunk);
-    report.put("chunks", chunks);
-    report.put("bytes", total);
-    report.put("calls", counts.calls);
-    report.put("partial_calls", counts.partial);
-    report.put("pending_polls", counts.pending);
+    report.describe(field::PATH, way.path);
+    report.describe(field::API, api);
+    report.describe(field::DIRECTION, direction);
+    report.measure(field::CHUNK, chunk);
+    report.measure(field::CHUNKS, chunks);
+    report.measure(field::DERIVED_BYTES, total);
+    report.measure(field::CALLS, counts.calls);
+    report.measure(field::PARTIAL_CALLS, counts.partial);
+    report.measure(field::PENDING_POLLS, counts.pending);
     let seconds = window.as_secs_f64();
-    report.put(
-        "ns_per_call",
-        format!("{:.3}", seconds * 1e9 / counts.calls as f64),
-    );
+    report.measure(field::NS_PER_CALL, seconds * 1e9 / counts.calls as f64);
     if !in_memory {
-        report.put("mb_per_s", format!("{:.1}", total as f64 / 1e6 / seconds));
+        report.measure(field::MB_PER_S, total as f64 / 1e6 / seconds);
     }
     Ok(())
 }

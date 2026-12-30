@@ -55,6 +55,7 @@
 //! pin the instant inside the certificate and CRL validity windows.
 
 use crate::common::{Args, Failure, Outcome, Report};
+use crate::common::{Origin, Unit};
 use crate::manifest::{Expect, Issuers, Manifest};
 use std::fmt::Debug;
 use std::path::Path;
@@ -102,8 +103,8 @@ pub fn generate(args: &mut Args, report: &mut Report) -> Outcome {
     let out = args.path("out")?;
     args.finish()?;
     let written = stage(&out, build)?;
-    report.put("files_written", written);
-    report.text("out", out.display());
+    report.number("files_written", Origin::Observed, Unit::Count, written);
+    report.label("out", Origin::Observed, out.display());
     Ok(())
 }
 

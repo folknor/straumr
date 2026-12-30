@@ -13,10 +13,12 @@ use super::peer::{self, Peer};
 use super::shape::{self, Content, Flow, Plan, Side};
 use super::wire::{Counted, Counts};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Origin, Unit};
 use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_bench::procfs::{cpu_ticks, resident_kib};
 use straumr_ws::blocking::{TimedSocket, WebSocket};
 use straumr_ws::{ClientHandshake, Connection, Keepalive, Message, NonZeroDuration};
@@ -25,9 +27,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{Instant as At, MissedTickBehavior, interval_at};
 
-const MAX_CONNECTIONS: u64 = 4096;
-const MAX_SIZE: u64 = 1 << 16;
-const MAX_BURST: u64 = 1024;
 /// A turn this long before the end has to be answered.
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -52,8 +51,8 @@ struct Quiet {
 impl Quiet {
     fn parse(args: &mut Args) -> Result<Self, Failure> {
         let side = Side::parse(args)?;
-        let traffic = args.choice("traffic", &["silent", "ping", "messages"])?;
-        let quiet = Self {
+        let traffic = args.string("traffic")?;
+        Ok(Self {
             side,
             traffic: match traffic.as_str() {
                 "ping" => Traffic::Ping,
@@ -64,18 +63,7 @@ impl Quiet {
             interval: args.u64("interval")?,
             burst: args.u64("burst")?,
             size: args.u64("size")?,
-        };
-        for (name, value, most) in [
-            ("connections", quiet.connections, MAX_CONNECTIONS),
-            ("interval", quiet.interval, 600_000),
-            ("burst", quiet.burst, MAX_BURST),
-            ("size", quiet.size, MAX_SIZE),
-        ] {
-            if !(1..=most).contains(&value) {
-                return Err(args.reject(format!("--{name} {value}: 1 to {most}")));
-            }
-        }
-        Ok(quiet)
+        })
     }
 
     fn traffic(&self) -> &'static str {
@@ -84,16 +72,6 @@ impl Quiet {
             Traffic::Ping => "ping",
             Traffic::Messages => "messages",
         }
-    }
-
-    fn args(&self) -> Vec<String> {
-        let mut args: Vec<String> = ["--side", self.side.name(), "--traffic", self.traffic()]
-            .map(str::to_owned)
-            .into();
-        for (name, value) in self.numbers() {
-            args.extend([format!("--{name}"), value.to_string()]);
-        }
-        args
     }
 
     fn numbers(&self) -> [(&'static str, u64); 4] {
@@ -147,18 +125,18 @@ fn sums(counts: &[Arc<Counts>], received: &Received) -> Sums {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let peer_command = crate::process::Role::WsBlockingPeer.with_plan(args)?;
     if !cfg!(target_os = "linux") {
         return Err("ws-blocking-idle requires Linux process counters in /proc".to_owned());
     }
     let quiet = Quiet::parse(args)?;
     let read_timeout = args.u64("read-timeout")?;
     let ping_interval = args.u64("ping-interval")?;
-    let seconds = args.bounded("seconds", 2, 600)?;
+    let seconds = args.u64("seconds")?;
     args.finish()?;
-    crate::network::own(report)?;
 
     let mut phases = Phases::start(markers);
-    let mut peer = Peer::start("ws-blocking-peer", &quiet.args())?;
+    let mut peer = Peer::start(peer_command)?;
     let before = resident_kib()?;
     let received = Arc::new(Received::default());
     let over = Arc::new(AtomicBool::new(false));
@@ -230,24 +208,36 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .map_err(|_| "a connection's thread panicked".to_owned())??;
     }
     phases.finish(report);
-    report.put("side", quiet.side.name());
-    report.put("traffic", quiet.traffic());
+    report.describe(field::SIDE, quiet.side.name());
+    report.describe(field::TRAFFIC, quiet.traffic());
     for (name, value) in quiet.numbers() {
-        report.put(name, value);
+        report.number(
+            name,
+            Origin::Asked,
+            match name {
+                "size" => Unit::Bytes,
+                "interval" => Unit::Millis,
+                _ => Unit::Count,
+            },
+            value,
+        );
     }
-    report.put("read_timeout", read_timeout);
-    report.put("ping_interval", ping_interval);
-    report.put("observation_s", seconds);
-    report.put("live_connections", alive);
+    report.measure(field::READ_TIMEOUT, read_timeout);
+    report.measure(field::PING_INTERVAL, ping_interval);
+    report.measure(field::OBSERVATION_S, window.as_secs_f64());
+    report.measure(field::LIVE_CONNECTIONS, alive);
     let connections = quiet.connections;
     let per_connection = |now: usize| {
         let bytes = now.saturating_sub(before) as u64 * 1024;
         bytes / connections
     };
-    report.put("unused_bytes_per_connection", per_connection(at_rest));
-    report.put("resident_bytes_per_connection", per_connection(resident));
-    report.put("offered_bytes_per_connection", offered / connections);
-    report.put("cpu_ticks", ticks);
+    report.measure(field::UNUSED_BYTES_PER_CONNECTION, per_connection(at_rest));
+    report.measure(
+        field::RESIDENT_BYTES_PER_CONNECTION,
+        per_connection(resident),
+    );
+    report.measure(field::OFFERED_BYTES_PER_CONNECTION, offered / connections);
+    report.measure(field::CPU_TICKS, ticks);
     let connection_seconds = connections as f64 * window.as_secs_f64();
     let [reads, empty_reads, writes, messages, pings, pongs] = sums;
     for (name, count) in [
@@ -255,15 +245,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ("empty_reads", empty_reads),
         ("writes", writes),
     ] {
-        report.put(name, count);
-        report.put(
+        report.number(name, Origin::Observed, Unit::Count, count);
+        report.number(
             &format!("{name}_per_conn_s"),
-            format!("{:.4}", count as f64 / connection_seconds),
+            Origin::Derived,
+            Unit::PerConnectionSecond,
+            count as f64 / connection_seconds,
         );
     }
-    report.put("messages_received", messages);
-    report.put("pings_answered", pings);
-    report.put("keepalive_pongs", pongs);
+    report.measure(field::MESSAGES_RECEIVED, messages);
+    report.measure(field::PINGS_ANSWERED, pings);
+    report.measure(field::KEEPALIVE_PONGS, pongs);
     Ok(())
 }
 
@@ -314,7 +306,7 @@ pub fn peer(args: &mut Args) -> Outcome {
         tell.send_replace(Phase::Over(At::now()));
         std::io::copy(&mut stdin, &mut std::io::sink()).ok();
     });
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = crate::runtime::current()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;

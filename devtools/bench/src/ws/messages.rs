@@ -30,12 +30,14 @@ use super::peer::{self, Peer};
 use super::shape::{ACK, Content, Flow, Plan, Side};
 use super::wire::{Counted, Counts, Impatient, Memory, wire_limit};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use crate::common::{Origin, Unit};
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_ws::{
     Connection, Keepalive, Limits, Message, MessageKind, NonZeroDuration, PreparedMessage,
     Received, blocking, tokio as ws,
@@ -182,16 +184,17 @@ impl Window<'_> {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let peer_command = crate::process::Role::WsPeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
-    let driver_name = args.choice("driver", &["blocking", "tokio", "tokio-split"])?;
+    let driver_name = args.string("driver")?;
     let driver = match driver_name.as_str() {
-        "tokio" => Driver::Tokio,
+        "tokio-current" => Driver::Tokio,
         "tokio-split" => Driver::Split,
         "blocking" => Driver::Blocking,
         _ => return Err(args.reject("unknown driver")),
     };
-    let recv = args.choice("recv", &["owned", "into"])?;
-    let send = args.choice("send", &["each", "queued", "prepared"])?;
+    let recv = args.string("recv")?;
+    let send = args.string("send")?;
     let sending = match send.as_str() {
         "queued" => Sending::Queued,
         "prepared" => Sending::Prepared,
@@ -199,24 +202,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         "each" => Sending::Each,
         _ => return Err(args.reject("unknown send mode")),
     };
-    let (low, high) = super::domain::EMPTY;
-    let empty = args.bounded("empty", low, high)?;
-    let keepalive = args.choice("keepalive", &["off", "armed"])?;
-    let transport = args.choice("transport", &["tcp", "memory"])?;
-    super::domain::driver(
-        plan.flow.name(),
-        plan.content.name(),
-        plan.side.name(),
-        &send,
-        &recv,
-        empty,
-    )
-    .map_err(|e| args.reject(e))?;
+    let empty = args.u64("empty")?;
+    let keepalive = args.string("keepalive")?;
+    let transport = args.string("transport")?;
     args.finish()?;
     let empty = usize::try_from(empty).map_err(|e| args.reject(e.to_string()))?;
-    if transport == "tcp" {
-        crate::network::own(report)?;
-    }
 
     let phases = Phases::start(markers);
     let limits = Load::limits(&plan)?;
@@ -250,7 +240,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         took: Duration::ZERO,
     };
     let peer = if transport == "tcp" {
-        Some(Peer::start("ws-peer", &load.plan.args())?)
+        Some(Peer::start(peer_command)?)
     } else {
         None
     };
@@ -264,7 +254,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     } else {
         let split = driver == Driver::Split;
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = crate::runtime::current()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
@@ -292,29 +282,36 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ..
     } = window;
     phases.finish(report);
-    report.put("driver", driver_name);
-    report.put("recv", recv);
-    report.put("send", send);
-    report.put("empty", empty);
-    report.put("keepalive", keepalive);
-    report.put("transport", transport);
-    for [name, value] in plan.args().as_chunks::<2>().0 {
-        report.put(name.trim_start_matches('-'), value);
-    }
-    report.put("warmup_messages", plan.warmup());
+    report.describe(field::DRIVER, driver_name);
+    report.describe(field::RECV, recv);
+    report.describe(field::SEND, send);
+    report.measure(field::EMPTY, empty);
+    report.describe(field::KEEPALIVE, keepalive);
+    report.describe(field::TRANSPORT, transport);
+    report.describe(field::SIDE, plan.side.name());
+    report.describe(field::FLOW, plan.flow.name());
+    report.describe(field::CONTENT, plan.content.name());
+    report.measure(field::SIZE, plan.size);
+    report.measure(
+        field::FRAME,
+        plan.frame.map_or(0, std::num::NonZeroUsize::get),
+    );
+    report.measure(field::DEPTH, plan.depth);
+    report.measure(field::ASKED_MESSAGES, plan.messages);
+    report.measure(field::WARMUP_MESSAGES, plan.warmup());
     let messages = plan.messages as f64;
     let seconds = took.as_secs_f64();
-    report.put("us_per_message", format!("{:.4}", seconds * 1e6 / messages));
-    report.put(
-        "payload_mb_per_s",
-        format!("{:.1}", messages * plan.size as f64 / seconds / 1e6),
+    report.measure(field::US_PER_MESSAGE, seconds * 1e6 / messages);
+    report.measure(
+        field::PAYLOAD_MB_PER_S,
+        messages * plan.size as f64 / seconds / 1e6,
     );
     for (name, calls) in [
         ("reads_per_message", reads),
         ("empty_reads_per_message", empty_reads),
         ("writes_per_message", writes),
     ] {
-        report.put(name, format!("{:.4}", calls as f64 / messages));
+        report.number(name, Origin::Derived, Unit::Ratio, calls as f64 / messages);
     }
     Ok(())
 }

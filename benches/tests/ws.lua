@@ -39,7 +39,7 @@ end
 local MESSAGES = {
     { "peer_checked", "105000" }, { "round_p50_us", "12.1" }, { "round_p99_us", "20.5" },
     { "setup_ms", "30.5" }, { "window_ms", "1500.25" }, { "teardown_ms", "1.5" },
-    { "driver", "tokio" }, { "recv", "owned" }, { "send", "queued" }, { "empty", "3" },
+    { "driver", "tokio-current" }, { "recv", "owned" }, { "send", "queued" }, { "empty", "3" },
     { "keepalive", "off" }, { "transport", "tcp" }, { "side", "client" }, { "flow", "echo" },
     { "content", "wide" }, { "size", "300" }, { "frame", "200" }, { "depth", "4" },
     { "messages", "100000" }, { "warmup_messages", "5000" }, { "us_per_message", "15.0" },
@@ -48,7 +48,7 @@ local MESSAGES = {
 }
 
 local MESSAGES_PARAMS = {
-    "--driver", "tokio", "--side", "client", "--content", "wide", "--size", "300",
+    "--driver", "tokio-current", "--side", "client", "--content", "wide", "--size", "300",
     "--frame", "200", "--send", "queued", "--depth", "4", "--empty", "3",
     "--messages", "100000",
 }
@@ -126,19 +126,19 @@ end)
 local HANDSHAKE = {
     { "round_p50_us", "20.0" }, { "round_p99_us", "30.0" }, { "peer_checked", "1010" },
     { "setup_ms", "3.0" }, { "window_ms", "25.0" }, { "teardown_ms", "1.0" },
-    { "driver", "tokio" }, { "transport", "tcp" }, { "side", "server" }, { "entries", "8" },
+    { "driver", "tokio-current" }, { "transport", "tcp" }, { "side", "server" }, { "entries", "8" },
     { "offers", "2" }, { "handshakes", "1000" }, { "warmup_handshakes", "10" },
     { "selected", "chat.v2" }, { "us_per_handshake", "25.000" }, { "handshakes_per_s", "40000" },
 }
 
 test("ws-handshake passes its params and keeps the block", function()
-    local params = { "--driver", "tokio", "--entries", "8", "--handshakes", "1000" }
+    local params = { "--driver", "tokio-current", "--entries", "8", "--handshakes", "1000" }
     local r = run_one("ws-handshake", params, block(HANDSHAKE))
     assert(r.outcome == "completed", r.reason)
     local call = r.calls[1]
     assert(call.argv[1] == "ws-handshake", call.argv[1])
     assert(given(call, "entries") == "8" and given(call, "offers") == "2", "lists")
-    assert(given(call, "driver") == "tokio" and given(call, "side") == "server", "driver")
+    assert(given(call, "driver") == "tokio-current" and given(call, "side") == "server", "driver")
     assert(call.measured == true, "the instrument is the measured call")
     assert(r.record.child.handshakes_per_s == 40000, "handshakes_per_s")
     for name, value in pairs({
@@ -151,7 +151,7 @@ test("ws-handshake passes its params and keeps the block", function()
 end)
 
 test("ws-handshake selects nothing without lists and refuses them for a client", function()
-    local params = { "--driver", "tokio", "--handshakes", "1000" }
+    local params = { "--driver", "tokio-current", "--handshakes", "1000" }
     local none = run_one("ws-handshake", params, block(HANDSHAKE, { entries = "0", selected = "none" }))
     assert(none.outcome == "completed", none.reason)
     local some = run_one("ws-handshake", params, block(HANDSHAKE, { entries = "0" }))

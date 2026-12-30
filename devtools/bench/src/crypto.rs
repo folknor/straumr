@@ -30,9 +30,12 @@ mod negotiation;
 mod parts;
 mod signature;
 
+#[cfg(straumr_bench)]
+use crate::common::Origin;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::hint::black_box;
 use std::path::Path;
+use straumr_bench::figure::field;
 use straumr_crypto::ct::ConstantTimeEq as _;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{
@@ -45,23 +48,12 @@ use straumr_tls::tls::{
     RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
 };
 
+#[path = "generated/crypto.rs"]
+mod commands;
+
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    let outcome = match name {
-        "tls-bulk" => tls_bulk(args, report, markers),
-        "tls-handshake" => tls_handshake(args, report, markers),
-        "tls-key-exchange" => tls_key_exchange(args, report, markers),
-        "tls-negotiation" => negotiation::run(args, report, markers),
-        "signature" => signature::signature(args, report, markers),
-        "key-agreement" => signature::agreement(args, report, markers),
-        "p256-arithmetic" => arithmetic(args, report, markers),
-        "digest" => digest(args, report, markers),
-        "chacha20poly1305" => parts::run(args, report, markers),
-        "mlkem" => mlkem(args, report, markers),
-        "ct-eq" => ct_eq(args, report, markers),
-        _ => return None,
-    };
-    Some(outcome)
+    commands::run(name, args, report, markers)
 }
 
 /// Puts `kernel_NAME=KERNEL` for every accelerated primitive: what the
@@ -70,7 +62,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 fn put_kernels(report: &mut Report) {
     #[cfg(straumr_bench)]
     for (name, kernel) in straumr_crypto::kernels() {
-        report.put(&format!("kernel_{name}"), kernel);
+        report.label(&format!("kernel_{name}"), Origin::Observed, kernel);
     }
     #[cfg(not(straumr_bench))]
     let _unused = report;
@@ -84,8 +76,8 @@ fn arithmetic(_: &mut Args, _: &mut Report, _: &Markers) -> Outcome {
 #[cfg(straumr_bench)]
 fn arithmetic(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     use straumr_crypto::bench::P256Work;
-    let part = args.choice("part", &["multiply", "square", "add", "double"])?;
-    let count = args.bounded("count", 1, u64::from(u32::MAX))?;
+    let part = args.string("part")?;
+    let count = args.u64("count")?;
     args.finish()?;
     let mut phases = Phases::start(markers);
     let work = P256Work::checked().ok_or("P-256 arithmetic check failed")?;
@@ -107,8 +99,8 @@ fn arithmetic(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         _ => return Err("unknown P-256 operation".to_owned()),
     }
     phases.finish(report);
-    report.put("part", part);
-    report.put("count", count);
+    report.describe(field::PART, part);
+    report.measure(field::COUNT, count);
     Ok(())
 }
 
@@ -120,17 +112,6 @@ fn peer_public_arithmetic_agrees() {
 
 fn to_usize(args: &mut Args, name: &str, value: u64) -> Result<usize, Failure> {
     usize::try_from(value).map_err(|e| args.reject(format!("--{name} {value}: {e}")))
-}
-
-/// `total / unit`, refusing a zero unit or a total that is not a whole
-/// number of units, so the work done is exactly what was asked for.
-fn whole_units(args: &mut Args, total: u64, unit: u64, what: &str) -> Result<u64, Failure> {
-    if unit == 0 || total == 0 || !total.is_multiple_of(unit) {
-        return Err(args.reject(format!(
-            "{what}: {total} is not a positive multiple of {unit}"
-        )));
-    }
-    Ok(total / unit)
 }
 
 /// A filler byte for position `i`: a pattern with no short period.
@@ -154,7 +135,7 @@ struct Identity {
     own: tls::Identity,
     key: SigningKey,
     roots: RootCertStore,
-    kind: &'static str,
+    kind: String,
 }
 
 impl Identity {
@@ -166,10 +147,11 @@ impl Identity {
             .read_der(&key_der)
             .map(|loaded| loaded.key)
             .map_err(|e| format!("{}: {e:?}", key.display()))?;
-        let (key, kind) = match parsed {
-            AnyPrivateKey::Rsa(k) => (SigningKey::Rsa(k), "rsa"),
-            AnyPrivateKey::Ecdsa(k) => (SigningKey::Ecdsa(k), "ecdsa"),
-            AnyPrivateKey::MlDsa(k) => (SigningKey::MlDsa(k), "mldsa"),
+        let kind = crate::plan::key_name(&parsed.public_key());
+        let key = match parsed {
+            AnyPrivateKey::Rsa(k) => SigningKey::Rsa(k),
+            AnyPrivateKey::Ecdsa(k) => SigningKey::Ecdsa(k),
+            AnyPrivateKey::MlDsa(k) => SigningKey::MlDsa(k),
             other @ AnyPrivateKey::X25519(_) => {
                 return Err(format!("{}: {other:?} cannot sign", key.display()));
             }
@@ -283,7 +265,7 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     let suite_name = args.choice("suite", &names)?;
     let record_bytes = args.u64("record-bytes")?;
     let bytes = args.u64("bytes")?;
-    let sends = whole_units(args, bytes, record_bytes, "--bytes")?;
+    let sends = bytes / record_bytes;
     let record_len = to_usize(args, "record-bytes", record_bytes)?;
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
@@ -328,10 +310,10 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     if plain != data {
         return Err("the first record arrived changed".to_owned());
     }
-    report.put("suite", suite.name());
-    report.text("protocol", format!("{version:?}"));
-    report.put("identity", identity.kind);
-    report.put("record_bytes", record_bytes);
+    report.describe(field::SUITE, suite.name());
+    report.describe(field::OBSERVED_PROTOCOL, format!("{version:?}"));
+    report.describe(field::IDENTITY, &identity.kind);
+    report.measure(field::RECORD_BYTES, record_bytes);
     put_kernels(report);
 
     let mut wire_bytes = 0u64;
@@ -360,11 +342,11 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         }
     }
     phases.close_window();
-    report.put("bytes", bytes);
-    report.put("sends", sends);
-    report.put("records", records);
-    report.put("wire_bytes", wire_bytes);
-    report.put("reverse_bytes", reverse_bytes);
+    report.measure(field::ASKED_BYTES, bytes);
+    report.measure(field::SENDS, sends);
+    report.measure(field::RECORDS, records);
+    report.measure(field::WIRE_BYTES, wire_bytes);
+    report.measure(field::REVERSE_BYTES, reverse_bytes);
     phases.finish(report);
     Ok(())
 }
@@ -372,15 +354,12 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
 fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     const AES: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaAes128GcmSha256;
     const CHACHA: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaChaCha20Poly1305Sha256;
-    let order = args.choice("order", &["aes-first", "chacha-first"])?;
+    let order = args.string("order")?;
     let count = args.u64("count")?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     args.finish()?;
-    if identity.kind != "ecdsa" {
+    if identity.kind != "ecdsa-p256" {
         return Err(format!(
             "the ECDHE-ECDSA suites need an ECDSA identity, not {}",
             identity.kind
@@ -400,9 +379,9 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
         .versions(&[version])
         .key_exchange_groups(&[NamedGroup::X25519]);
     let server = server_config(&identity, policy)?;
-    report.put("order", order.as_str());
-    report.put(
-        "offered",
+    report.describe(field::ORDER, order.as_str());
+    report.describe(
+        field::OFFERED,
         offer
             .iter()
             .copied()
@@ -410,7 +389,7 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
             .collect::<Vec<_>>()
             .join(":"),
     );
-    report.put("identity", identity.kind);
+    report.describe(field::IDENTITY, &identity.kind);
     put_kernels(report);
 
     let mut wire = Vec::new();
@@ -430,9 +409,9 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
         }
     }
     phases.close_window();
-    report.put("handshakes", count);
-    report.put("selected_aes128gcm", aes);
-    report.put("selected_chacha20", chacha);
+    report.measure(field::ASKED_HANDSHAKES, count);
+    report.measure(field::SELECTED_AES128GCM, aes);
+    report.measure(field::SELECTED_CHACHA20, chacha);
     phases.finish(report);
     Ok(())
 }
@@ -457,15 +436,12 @@ const ACCEPTED: &[(&str, NamedGroup)] = &[
 
 fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     const SUITE: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
-    let work = args.choice("work", &["client-hello", "handshake"])?;
+    let work = args.string("work")?;
     let share_names: Vec<&str> = SHARES.iter().map(|(name, _)| *name).collect();
     let shares_name = args.choice("shares", &share_names)?;
     let server_names: Vec<&str> = ACCEPTED.iter().map(|(name, _)| *name).collect();
     let server_name = args.choice("server", &server_names)?;
     let count = args.u64("count")?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
     args.finish()?;
@@ -486,10 +462,10 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
         .cipher_suites(&[SUITE])
         .key_exchange_groups(&[accepted]);
     let server = server_config(&identity, policy)?;
-    report.put("work", work.as_str());
-    report.put("shares", shares_name.as_str());
-    report.put("server", server_name.as_str());
-    report.put("identity", identity.kind);
+    report.describe(field::WORK, work.as_str());
+    report.describe(field::SHARES, shares_name.as_str());
+    report.describe(field::SERVER, server_name.as_str());
+    report.describe(field::IDENTITY, &identity.kind);
     put_kernels(report);
 
     let mut wire = Vec::new();
@@ -519,9 +495,9 @@ fn tls_key_exchange(args: &mut Args, report: &mut Report, markers: &Markers) -> 
     if retried != expected {
         return Err(format!("{retried} retries, want {expected}"));
     }
-    report.put("count", count);
-    report.put("retried", retried);
-    report.put("hello_bytes", hello_bytes);
+    report.measure(field::COUNT, count);
+    report.measure(field::RETRIED, retried);
+    report.measure(field::HELLO_BYTES, hello_bytes);
     phases.finish(report);
     Ok(())
 }
@@ -538,20 +514,17 @@ fn hash_with<D: Digest>(chunk: &[u8], updates: u64) -> Vec<u8> {
 }
 
 fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let algo = args.choice(
-        "algo",
-        &["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"],
-    )?;
+    let algo = args.string("algo")?;
     let chunk_bytes = args.u64("chunk")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let updates = whole_units(args, bytes, chunk_bytes, "--bytes")?;
+    let updates = bytes / chunk_bytes;
     let mut phases = Phases::start(markers);
     let chunk: Vec<u8> = (0..to_usize(args, "chunk", chunk_bytes)?)
         .map(filler)
         .collect();
-    report.put("algo", algo.as_str());
-    report.put("chunk", chunk_bytes);
+    report.describe(field::ALGO, algo.as_str());
+    report.measure(field::CHUNK, chunk_bytes);
     put_kernels(report);
 
     phases.open_window();
@@ -573,12 +546,12 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let out = black_box(out);
     phases.close_window();
-    report.put("bytes", bytes);
-    report.put("updates", updates);
+    report.measure(field::ASKED_BYTES, bytes);
+    report.measure(field::UPDATES, updates);
     // Prefixed, so the record keeps it as text even when every digit is
     // decimal.
-    report.put(
-        "digest_prefix",
+    report.describe(
+        field::DIGEST_PREFIX,
         format!("x{}", hex(out.get(..8).unwrap_or(&out))),
     );
     phases.finish(report);
@@ -613,8 +586,8 @@ macro_rules! mlkem_set {
             if dk.decapsulate(&ct)[..] != shared[..] {
                 return Err("decapsulation did not recover the shared secret".to_owned());
             }
-            report.put("op", op);
-            report.put("public_key_bytes", ek.to_bytes().len());
+            report.describe(field::OP, op);
+            report.measure(field::PUBLIC_KEY_BYTES, ek.to_bytes().len());
             put_kernels(report);
 
             let mut fold = 0u8;
@@ -647,8 +620,8 @@ macro_rules! mlkem_set {
                 }
             }
             phases.close_window();
-            report.put("count", count);
-            report.put("fold", black_box(fold));
+            report.measure(field::COUNT, count);
+            report.measure(field::FOLD, black_box(fold));
             phases.finish(report);
             Ok(())
         }
@@ -659,11 +632,8 @@ mlkem_set!(mlkem_768, MlKem768DecapsKey);
 mlkem_set!(mlkem_1024, MlKem1024DecapsKey);
 
 fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let op = args.choice("op", &["keygen", "encapsulate", "decapsulate"])?;
+    let op = args.string("op")?;
     let count = args.u64("count")?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
     // Without --set it is the one that this instrument had before it had two.
     let set = args.optional("set")?;
     args.finish()?;
@@ -681,12 +651,9 @@ const CT_PAIRS: usize = 64;
 
 fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let len_arg = args.u64("len")?;
-    let equal = args.choice("equal", &["yes", "no"])? == "yes";
+    let equal = args.string("equal")? == "yes";
     let count = args.u64("count")?;
     args.finish()?;
-    if len_arg == 0 || count == 0 {
-        return Err(args.reject("--len and --count must be positive"));
-    }
     let len = to_usize(args, "len", len_arg)?;
     let mut phases = Phases::start(markers);
     let mut a = Vec::with_capacity(CT_PAIRS);
@@ -704,8 +671,8 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         a.push(x);
         b.push(y);
     }
-    report.put("len", len_arg);
-    report.put("equal", if equal { "yes" } else { "no" });
+    report.measure(field::LEN, len_arg);
+    report.describe(field::EQUAL, if equal { "yes" } else { "no" });
 
     let mut matched = 0u64;
     let mut p = 0;
@@ -723,9 +690,9 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "{matched} of {count} comparisons matched, want {want}"
         ));
     }
-    report.put("count", count);
-    report.put("bytes", count.saturating_mul(len_arg));
-    report.put("matched", matched);
+    report.measure(field::COUNT, count);
+    report.measure(field::DERIVED_BYTES, count.saturating_mul(len_arg));
+    report.measure(field::MATCHED, matched);
     phases.finish(report);
     Ok(())
 }
@@ -733,8 +700,17 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 #[test]
 fn incomplete_work_is_usage() {
     for (bytes, unit) in [(0, 1), (1, 0), (7, 4)] {
-        let mut args = Args::parse(&[]).unwrap();
-        assert!(whole_units(&mut args, bytes, unit, "--bytes").is_err());
+        let words = [
+            "--algo".to_owned(),
+            "sha256".into(),
+            "--chunk".into(),
+            unit.to_string(),
+            "--bytes".into(),
+            bytes.to_string(),
+        ]
+        .map(Into::into);
+        let mut args = Args::parse(&words).unwrap();
+        assert!(crate::plan::preflight("digest", &mut args, &mut Report::default()).is_err());
         assert_eq!(args.failure_code(), 2.into());
     }
 }

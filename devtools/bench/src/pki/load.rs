@@ -6,6 +6,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use crate::manifest::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use straumr_bench::figure::field;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::RootCertStore;
@@ -60,9 +61,9 @@ impl Source {
 
 pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
-    let name = args.choice("source", &["bundled", "pem", "directory", "again"])?;
+    let name = args.string("source")?;
     let manifest = args.path("manifest")?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     let bundle = if name == "bundled" {
         None
     } else {
@@ -120,10 +121,10 @@ pub fn roots(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("source", name);
-    report.put("roots", store.len());
-    report.put("skipped", skipped);
+    report.measure(field::COUNT, count);
+    report.describe(field::SOURCE, name);
+    report.measure(field::ROOTS, store.len());
+    report.measure(field::SKIPPED, skipped);
     Ok(())
 }
 
@@ -153,8 +154,8 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let plain = args.path("plain")?;
     let encrypted = args.path("encrypted")?;
-    let form = args.choice("form", &["plain", "encrypted"])?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let form = args.string("form")?;
+    let count = args.u64("count")?;
     args.finish()?;
     let options = || match form.as_str() {
         "plain" => PrivateKeyReadOptions::new(),
@@ -179,10 +180,10 @@ pub fn key(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("form", form);
-    report.put("key", key_name(&public));
-    report.put("input_bytes", input.len());
+    report.measure(field::COUNT, count);
+    report.describe(field::FORM, form);
+    report.describe(field::OBSERVED_KEY, key_name(&public));
+    report.measure(field::INPUT_BYTES, input.len());
     Ok(())
 }
 
@@ -195,8 +196,8 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let mut phases = Phases::start(markers);
     let template = read_fixture(&args.path("template")?)?;
     let key = load_key(&args.path("key")?)?;
-    let work = args.choice("work", &["issue", "prepare"])?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let work = args.string("work")?;
+    let count = args.u64("count")?;
     args.finish()?;
 
     let read = |e| format!("template: {e:?}");
@@ -268,10 +269,10 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("work", work);
-    report.put("issuer_key", key_name(&signer.public_key()));
-    report.put("extensions", extensions.len());
-    report.put("tbs_bytes", prepared.tbs().len());
+    report.measure(field::COUNT, count);
+    report.describe(field::WORK, work);
+    report.describe(field::ISSUER_KEY, key_name(&signer.public_key()));
+    report.measure(field::EXTENSIONS, extensions.len());
+    report.measure(field::TBS_BYTES, prepared.tbs().len());
     Ok(())
 }

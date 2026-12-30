@@ -11,7 +11,6 @@
 //!   the other ends, each in a process of its own so that the sidecar's figures
 //!   are those of the measured side; no benches.
 
-mod domain;
 mod handshake;
 mod idle;
 mod messages;
@@ -22,17 +21,10 @@ mod wire;
 
 use crate::common::{Args, Markers, Outcome, Report};
 
+#[path = "generated/ws.rs"]
+mod commands;
+
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
-        "ws-messages" => messages::run(args, report, markers),
-        "ws-peer" => peer::run(args),
-        "ws-handshake" => handshake::run(args, report, markers),
-        "ws-opening-peer" => handshake::peer(args),
-        "ws-blocking-idle" => rest::run(args, report, markers),
-        "ws-blocking-peer" => rest::peer(args),
-        "ws-idle" => idle::run(name, args, report, markers),
-        "ws-client" => idle::run(name, args, report, markers),
-        _ => return None,
-    })
+    commands::run(name, args, report, markers)
 }

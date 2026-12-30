@@ -12,23 +12,24 @@
 --   brokkr bench rsa-public-key --bits all
 
 local result = require("result")
+local contract = require("catalog")("rsa-public-key")
 
 local DEFAULT_COUNT = { ["2048"] = 6300000, ["3072"] = 3000000, ["4096"] = 1750000 }
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.bits]
     if count == nil then
         fail("no default count for " .. keys.bits .. " bits; give --count")
     end
-    local r = binary_with(result.options(nil), "rsa-public-key", {
-        key = params.key.file,
+    local r = contract.run(result.options(nil), params, keys, {
         bits = keys.bits,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "modulus_bits" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " clones, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.modulus_bits ~= tonumber(keys.bits) then
         fail("the key has " .. tostring(child.modulus_bits) .. " bits, not " .. keys.bits)
     end

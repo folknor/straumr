@@ -26,29 +26,20 @@
 -- connection that was used up cost one further attempt and one dial. The client or the
 -- application made all of those attempts, as --replay says.
 --
---   brokkr bench http-stale --driver blocking,tokio
---   brokkr bench http-stale --close behind --driver tokio
+--   brokkr bench http-stale --driver blocking,tokio-multi
+--   brokkr bench http-stale --close behind --driver tokio-multi
 --   brokkr bench http-stale --close unanswered,behind --replay no,yes
 
 local result = require("result")
+local contract = require("catalog")("http-stale")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "close", "replay", "requests",
-    "failures", "replays",
-    "failures_not_sent", "failures_unprocessed", "connections_used_up", "p50_us", "p99_us",
-    "window_dials", "peer_requests", "peer_responses",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-stale", {
-        driver = params.driver,
-        protocol = params.protocol,
-        close = params.close,
-        replay = params.replay,
-        after = params.after,
-        requests = params.requests,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local requests = tonumber(params.requests)
     if child.requests ~= requests or child.peer_responses ~= requests then
         fail("the origin gave " .. tostring(child.peer_responses) .. " answers, not " .. params.requests)

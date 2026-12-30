@@ -10,6 +10,8 @@
 //! Every input follows from the number of the operation and not from the thread
 //! that runs it, so each thread count does the same work.
 
+#[path = "../generated/signature.rs"]
+mod keys;
 use super::{put_kernels, seed};
 use crate::common::{
     Args, Failure, Markers, Outcome, Phases, Report, needs_observer, observe, read_fixture,
@@ -17,6 +19,7 @@ use crate::common::{
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
+use straumr_bench::figure::field;
 #[path = "../../../../crates/straumr-crypto/src/fixture_drbg.rs"]
 mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
@@ -24,7 +27,6 @@ use straumr_crypto::ec::{
     CurveId, EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey, X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
-use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rng::{EntropySource, OsRng, RngError};
@@ -50,17 +52,6 @@ enum Kind {
     Rsa,
     MlDsa(ParameterSet),
 }
-
-const KINDS: &[(&str, Kind)] = &[
-    ("ecdsa-p256", Kind::Ecdsa(CurveId::P256)),
-    ("ecdsa-p384", Kind::Ecdsa(CurveId::P384)),
-    ("rsa2048", Kind::Rsa),
-    ("rsa3072", Kind::Rsa),
-    ("rsa4096", Kind::Rsa),
-    ("mldsa44", Kind::MlDsa(ParameterSet::MlDsa44)),
-    ("mldsa65", Kind::MlDsa(ParameterSet::MlDsa65)),
-    ("mldsa87", Kind::MlDsa(ParameterSet::MlDsa87)),
-];
 
 /// The key of number `i`: always the same one, on any revision.
 fn ecdsa_key(curve: CurveId, i: u64) -> Result<EcdsaPrivateKey, Failure> {
@@ -90,14 +81,7 @@ fn load(kind: Kind, args: &mut Args) -> Result<SigningKey, Failure> {
     })
 }
 
-pub(super) fn key_name(key: &AnyPublicKey) -> String {
-    match key {
-        AnyPublicKey::Rsa(k) => format!("rsa{}", k.modulus().bit_len()),
-        AnyPublicKey::Ecdsa(k) => format!("ecdsa-{:?}", k.curve()).to_ascii_lowercase(),
-        AnyPublicKey::MlDsa(k) => format!("{:?}", k.parameter_set()).to_ascii_lowercase(),
-        AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) => "unknown".to_owned(),
-    }
-}
+pub(super) use crate::plan::key_name;
 
 /// 64 spaces, the context, a zero and a hash of 32 bytes: that of number `i`.
 fn message(i: u64) -> [u8; 130] {
@@ -121,20 +105,6 @@ impl EntropySource for Drawn<'_> {
         let from = self.bytes.get(at..at + dest.len());
         dest.copy_from_slice(from.ok_or(RngError::Unavailable)?);
         Ok(())
-    }
-}
-
-impl Kind {
-    /// What the key signs with, by its number. Another would be other work.
-    fn scheme(self) -> u16 {
-        match self {
-            Self::Ecdsa(CurveId::P256) => 0x0403,
-            Self::Ecdsa(CurveId::P384 | CurveId::P521) => 0x0503,
-            Self::Rsa => 0x0804,
-            Self::MlDsa(ParameterSet::MlDsa44) => 0x0904,
-            Self::MlDsa(ParameterSet::MlDsa65) => 0x0905,
-            Self::MlDsa(ParameterSet::MlDsa87) => 0x0906,
-        }
     }
 }
 
@@ -302,24 +272,11 @@ fn spread(
 pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     // For every key, so that all kinds are timed in one build.
     needs_observer()?;
-    let op = args.choice("op", &["sign", "verify", "keygen"])?;
-    let names: Vec<&str> = KINDS.iter().map(|(name, _)| *name).collect();
-    let name = args.choice("key", &names)?;
-    let kind = KINDS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, kind)| *kind)
-        .ok_or("unknown key")?;
-    if matches!(kind, Kind::Rsa) && op == "keygen" {
-        return Err(args.reject("RSA key generation has unpredictable work"));
-    }
+    let op = args.string("op")?;
+    let name = args.string("key")?;
+    let (kind, expected) = keys::resolve(args, &name)?;
     let threads = args.u64("threads")?;
     let count = args.u64("count")?;
-    if threads == 0 || count == 0 || !count.is_multiple_of(threads) {
-        return Err(args.reject(format!(
-            "--count {count} is not a positive multiple of --threads {threads}"
-        )));
-    }
     let mut phases = Phases::start(markers);
     let key = load(kind, args)?;
     let public = key.public_key().ok_or("the key has no public half")?;
@@ -331,7 +288,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
         observe(count_busy)?;
     }
     let signing = Signing::new(key)?;
-    if signing.scheme.codepoint() != kind.scheme() {
+    if signing.scheme.codepoint() != expected {
         return Err(format!(
             "{name} signs with {:#06x}",
             signing.scheme.codepoint()
@@ -349,11 +306,14 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     if verify(1, &first).is_ok() {
         return Err("a signature verifies for another message".to_owned());
     }
-    report.put("op", op.as_str());
-    report.put("key", name.as_str());
-    report.text("scheme", format!("x{:04x}", signing.scheme.codepoint()));
-    report.put("signature_bytes", first.len());
-    report.put("threads", threads);
+    report.describe(field::OP, op.as_str());
+    report.describe(field::ASKED_KEY, name.as_str());
+    report.describe(
+        field::SCHEME,
+        format!("x{:04x}", signing.scheme.codepoint()),
+    );
+    report.measure(field::SIGNATURE_BYTES, first.len());
+    report.measure(field::ASKED_THREADS, threads);
     put_kernels(report);
 
     let head = |bytes: &[u8]| bytes.last().copied().unwrap_or(0);
@@ -394,11 +354,11 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
     if threads == 1 && busy > 0 {
         return Err(format!("{busy} times the cache was in use, by one thread"));
     }
-    report.put("count", count);
+    report.measure(field::COUNT, count);
     if rsa {
-        report.put("cache_busy", busy);
+        report.measure(field::CACHE_BUSY, busy);
     }
-    report.put("fold", fold);
+    report.measure(field::FOLD, fold);
     phases.finish(report);
     Ok(())
 }
@@ -427,12 +387,9 @@ fn agree(curve: Option<CurveId>, peer: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Fail
 type Agree = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, Failure>>;
 
 pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let group = args.choice("group", &["x25519", "p256", "p384"])?;
+    let group = args.string("group")?;
     let count = args.u64("count")?;
     args.finish()?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
     let mut phases = Phases::start(markers);
     let curve = match group.as_str() {
         "p256" => Some(CurveId::P256),
@@ -472,8 +429,8 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
     if theirs(&share)? != secret {
         return Err("the two ends have different secrets".to_owned());
     }
-    report.put("group", group.as_str());
-    report.put("share_bytes", share.len());
+    report.describe(field::GROUP, group.as_str());
+    report.measure(field::SHARE_BYTES, share.len());
     put_kernels(report);
 
     let mut fold = 0u8;
@@ -483,8 +440,8 @@ pub(super) fn agreement(args: &mut Args, report: &mut Report, markers: &Markers)
         fold ^= black_box(&share)[1] ^ black_box(&secret)[0];
     }
     phases.close_window();
-    report.put("count", count);
-    report.put("fold", fold);
+    report.measure(field::COUNT, count);
+    report.measure(field::FOLD, fold);
     phases.finish(report);
     Ok(())
 }

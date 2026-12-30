@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use straumr_bench::figure::field;
 
 use straumr_sftp::proto::{StatusCode, kinds};
 use straumr_sftp::{
@@ -147,10 +148,10 @@ fn check_names(listing: &[straumr_sftp::DirEntry], entries: u64) -> Outcome {
 pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let phases = Phases::start(markers);
     let opener = Opener::take(args, report)?;
-    let op = args.choice("op", &["stat", "chmod", "rename"])?;
-    let count = positive(args, "count")?;
-    report.put("op", op.as_str());
-    report.put("count", count);
+    let op = args.string("op")?;
+    let count = args.u64("count")?;
+    report.describe(field::OP, op.as_str());
+    report.measure(field::COUNT, count);
     let work = match op.as_str() {
         "stat" => Work::Stat { count },
         "chmod" => Work::Chmod { count },
@@ -170,10 +171,10 @@ pub fn ops(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 pub fn list(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let phases = Phases::start(markers);
     let mut opener = Opener::take(args, report)?;
-    let entries = positive(args, "entries")?;
-    let lists = positive(args, "lists")?;
-    report.put("entries", entries);
-    report.put("lists", lists);
+    let entries = args.u64("entries")?;
+    let lists = args.u64("lists")?;
+    report.measure(field::ENTRIES, entries);
+    report.measure(field::LISTS, lists);
     opener.plan.entries = entries;
     let wanted = [(kinds::OPENDIR, lists), (kinds::CLOSE, lists)];
     go(
@@ -190,14 +191,14 @@ pub fn list(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
 pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let phases = Phases::start(markers);
     let opener = Opener::take(args, report)?;
-    let how = args.choice("how", &["close", "drop"])?;
-    let held = positive(args, "held")?;
-    let batches = positive(args, "batches")?;
+    let how = args.string("how")?;
+    let held = args.u64("held")?;
+    let batches = args.u64("batches")?;
     let files = held * batches;
-    report.put("how", how.as_str());
-    report.put("held", held);
-    report.put("batches", batches);
-    report.put("files", files);
+    report.describe(field::HOW, how.as_str());
+    report.measure(field::HELD, held);
+    report.measure(field::BATCHES, batches);
+    report.measure(field::DERIVED_FILES, files);
     let held = usize::try_from(held).map_err(say)?;
     let work = if how == "close" {
         Work::Close { batches, held }
@@ -210,15 +211,6 @@ pub fn release(args: &mut Args, report: &mut Report, markers: &Markers) -> Outco
         (kinds::STAT, batches),
     ];
     go(args, opener, work, &wanted, report, phases)
-}
-
-fn positive(args: &mut Args, name: &str) -> Result<u64, Failure> {
-    let max = match name {
-        "entries" => 1_000_000,
-        "held" => 512,
-        _ => u64::from(u32::MAX),
-    };
-    args.bounded(name, 1, max)
 }
 
 /// Runs `work`, and checks that the in-process server was asked `wanted` times
@@ -258,7 +250,7 @@ fn go(
     if let Some(server) = server {
         let served = server.join()?;
         served.put(report);
-        report.put("server_listing_pages", served.count(kinds::READDIR));
+        report.measure(field::SERVER_LISTING_PAGES, served.count(kinds::READDIR));
         // Only the closes of those can be missed.
         let releases = matches!(work, Work::Close { .. } | Work::Drop { .. });
         if releases && served.write_opens != served.count(kinds::OPEN) {
@@ -291,7 +283,10 @@ fn go(
                 Ok::<_, Failure>((tokio::refused(sftp, &place.files[0]).await?, server))
             })?,
         };
-        report.put("refused_close", refused_close(result, &place.files[0])?);
+        report.describe(
+            field::REFUSED_CLOSE,
+            refused_close(result, &place.files[0])?,
+        );
     }
     phases.finish(report);
     Ok(())
@@ -404,9 +399,9 @@ macro_rules! loops {
                 check_names(&listing, entries)?;
             }
             if matches!(work, Work::Close { .. } | Work::Drop { .. }) {
-                report.put("listed_closes", told.done);
-                report.put("listed_other", told.other);
-                report.put("listed_forgotten", told.forgotten);
+                report.measure(field::LISTED_CLOSES, told.done);
+                report.measure(field::LISTED_OTHER, told.other);
+                report.measure(field::LISTED_FORGOTTEN, told.forgotten);
             }
             sftp.close() $($wait)* .map_err(say)
         }
@@ -440,10 +435,19 @@ fn peer_operation_ranges_bound_the_work_products() {
         ("batches", u64::from(u32::MAX)),
     ] {
         for value in [0, 1, max, max + 1, u64::MAX] {
-            let mut args =
-                Args::parse(&[format!("--{name}").into(), value.to_string().into()]).unwrap();
+            let (bench, extra) = match name {
+                "entries" => ("sftp-list", "--lists 1"),
+                "held" => ("sftp-release", "--how close --batches 1"),
+                "batches" => ("sftp-release", "--how close --held 1"),
+                _ => ("sftp-ops", "--op stat"),
+            };
+            let input = format!(
+                "--driver blocking --transport io --clock own --rtt-ms 0 --scratch work {extra} --{name} {value}"
+            );
+            let args =
+                Args::parse(&input.split_whitespace().map(Into::into).collect::<Vec<_>>()).unwrap();
             assert_eq!(
-                positive(&mut args, name).is_ok(),
+                crate::plan::validate(bench, &args, &mut Report::default()).is_ok(),
                 (1..=max).contains(&value)
             );
         }

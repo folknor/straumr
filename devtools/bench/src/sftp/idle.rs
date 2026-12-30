@@ -31,6 +31,7 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 
 use ::tokio::runtime::Handle;
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp, tokio};
@@ -44,14 +45,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if !cfg!(target_os = "linux") {
         return Err("sftp-idle requires Linux thread counters in /proc".to_owned());
     }
-    let case = args.choice("case", &["idle", "stop-to-join"])?;
+    let case = args.string("case")?;
     let driver = Driver::take(args, report)?;
     let server = sftp_server(args)?;
-    let sessions = args.bounded("sessions", 1, 256)?;
-    report.put("case", case.as_str());
-    report.put("sessions", sessions);
+    let sessions = args.u64("sessions")?;
+    report.describe(field::CASE, case.as_str());
+    report.measure(field::SESSIONS, sessions);
     if case == "idle" {
-        let seconds = args.bounded("seconds", 1, 3600)?;
+        let seconds = args.u64("seconds")?;
         args.finish()?;
         match driver {
             Driver::Blocking => idle(&server, sessions, seconds, report, markers),
@@ -60,7 +61,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             }
         }
     } else {
-        let hold = args.bounded("hold", 1, 600)?;
+        let hold = args.u64("hold")?;
         args.finish()?;
         match driver {
             Driver::Blocking => stop_to_join(&server, sessions, hold, report, markers),
@@ -123,9 +124,9 @@ fn idle(
     let threads = threads_named(&WORKER.thread_name())?;
 
     let live = sessions.iter().filter(|s| s.is_usable()).count();
-    report.put("observation_s", format!("{:.3}", window.as_secs_f64()));
-    report.put("live_sessions", live);
-    report.put("stderr_threads", threads);
+    report.measure(field::OBSERVATION_S, window.as_secs_f64());
+    report.measure(field::LIVE_SESSIONS, live);
+    report.measure(field::STDERR_THREADS, threads);
     if live != sessions.len() {
         return Err(format!(
             "{} of {count} sessions ended during the window",
@@ -168,22 +169,23 @@ fn stop_to_join(
 /// session. Closing the control sockets releases all holders even on failure or
 /// instrument exit.
 fn held_command(server: &Path, address: &str, hold: u64) -> Result<Command, Failure> {
-    let exe = std::env::current_exe().map_err(say)?;
+    let exe = crate::process::executable()?;
     let mut command = Command::new(straumr_test_support::require_path("sh"));
     command
         .arg("-c")
-        .arg(r#""$2" stderr-holder --address "$3" --hold "$4" --start barrier </dev/null >/dev/null & exec "$1""#)
+        .arg(r#""$2" --peer "$5" --address "$3" --hold "$4" --start barrier </dev/null >/dev/null & exec "$1""#)
         .env_remove("BROKKR_MARKER_FIFO")
         .arg("sftp-idle-holder")
         .arg(server)
         .arg(exe)
         .arg(address)
-        .arg(hold.to_string());
+        .arg(hold.to_string())
+        .arg(crate::process::Role::StderrHolder.name());
     Ok(command)
 }
 
 fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
-    if start.elapsed() < straumr_test_support::patience() * 3 {
+    if start.elapsed() < crate::process::Step::Reply.limit() {
         return Ok(());
     }
     Err(format!(
@@ -195,11 +197,15 @@ fn started_late(start: Instant, holders: &[TcpStream], count: u64) -> Outcome {
 /// In the server's descendant, keep stderr open until teardown or the hold limit.
 pub(super) fn holder(args: &mut Args) -> Outcome {
     let address = args.string("address")?;
-    let hold = args.bounded("hold", 1, 600)?;
     let barrier = match args.optional("start")?.as_deref() {
         Some("barrier") => true,
         None => false, // The sessions workload starts its holder after stdin closes.
         Some(_) => return Err("unknown holder start mode".to_owned()),
+    };
+    let hold = if barrier {
+        args.u64("hold")?
+    } else {
+        crate::common::DISTANT.as_secs()
     };
     args.finish()?;
     let mut socket = TcpStream::connect(address).map_err(|e| e.to_string())?;
@@ -243,7 +249,7 @@ fn measure(
             WORKER.thread_name()
         ));
     }
-    report.put("stderr_threads", baseline);
+    report.measure(field::STDERR_THREADS, baseline);
     let limit = Duration::from_secs(hold);
     release(holders)?;
     phases.open_window();
@@ -263,13 +269,13 @@ fn measure(
     let joined = opened.elapsed();
     phases.close_window();
 
-    report.put("hold_s", hold);
-    report.put("close_ms", crate::common::millis(closed));
-    report.put("workers_gone_ms", crate::common::millis(joined));
-    report.put("stderr_threads_left", left);
+    report.measure(field::HOLD_S, hold);
+    report.measure(field::CLOSE_MS, crate::common::millis(closed));
+    report.measure(field::WORKERS_GONE_MS, crate::common::millis(joined));
+    report.measure(field::STDERR_THREADS_LEFT, left);
     // Below the session count, some holder ended before the window did, and
     // the window may have waited for that rather than for a stop.
-    report.put("holders_alive", holders.alive()?);
+    report.measure(field::HOLDERS_ALIVE, holders.alive()?);
     failure.map_or(Ok(()), Err)
 }
 
@@ -312,9 +318,9 @@ async fn tokio_idle(
     let window = phases.close_window();
 
     let live = sessions.iter().filter(|s| s.is_usable()).count() as u64;
-    report.put("observation_s", format!("{:.3}", window.as_secs_f64()));
-    report.put("live_sessions", live);
-    report.put("stderr_tasks", tasks());
+    report.measure(field::OBSERVATION_S, window.as_secs_f64());
+    report.measure(field::LIVE_SESSIONS, live);
+    report.measure(field::STDERR_TASKS, tasks());
     if live != count {
         return Err(format!(
             "{} of {count} sessions ended during the window",
@@ -348,7 +354,7 @@ async fn tokio_stop(
         started_late(start, &holders.here, count)?;
         ::tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    report.put("stderr_tasks", tasks());
+    report.measure(field::STDERR_TASKS, tasks());
     release(&holders)?;
     phases.open_window();
     let opened = Instant::now();
@@ -367,11 +373,11 @@ async fn tokio_stop(
     let joined = opened.elapsed();
     phases.close_window();
 
-    report.put("hold_s", hold);
-    report.put("close_ms", crate::common::millis(closed));
-    report.put("workers_gone_ms", crate::common::millis(joined));
-    report.put("stderr_tasks_left", left);
-    report.put("holders_alive", holders.alive()?);
+    report.measure(field::HOLD_S, hold);
+    report.measure(field::CLOSE_MS, crate::common::millis(closed));
+    report.measure(field::WORKERS_GONE_MS, crate::common::millis(joined));
+    report.measure(field::STDERR_TASKS_LEFT, left);
+    report.measure(field::HOLDERS_ALIVE, holders.alive()?);
     drop(holders);
     phases.finish(report);
     failure.map_or(Ok(()), Err)

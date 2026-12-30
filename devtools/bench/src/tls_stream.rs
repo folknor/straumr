@@ -18,6 +18,8 @@ mod transport;
 use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(straumr_bench)]
+use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::{
     self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
@@ -25,20 +27,12 @@ use straumr_tls::tls::{
     ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
 };
 
+#[path = "generated/tls_stream.rs"]
+mod commands;
+
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
-        "tls-stream" => data::run(args, report, markers),
-        "tls-connect" | "tls-idle" if !cfg!(target_os = "linux") => {
-            Err(format!("{name} reads /proc, which only Linux has"))
-        }
-        "tls-connect" => connect::run(args, report, markers),
-        #[cfg(unix)]
-        "tls-idle" => idle::run(args, report, markers),
-        #[cfg(unix)]
-        "tls-idle-peer" => idle::peer(args),
-        _ => return None,
-    })
+    commands::run(name, args, report, markers)
 }
 
 /// The kernel for AES-GCM, which every payload here goes through.
@@ -46,7 +40,7 @@ fn put_kernel(report: &mut Report) {
     #[cfg(straumr_bench)]
     for (name, kernel) in straumr_crypto::kernels() {
         if name == "gcm" {
-            report.put("kernel_gcm", kernel);
+            report.describe(field::KERNEL_GCM, kernel);
         }
     }
     #[cfg(not(straumr_bench))]

@@ -13,6 +13,7 @@
 --   brokkr bench --dry-run ct-eq --len 47 --equal no
 
 local result = require("result")
+local contract = require("catalog")("ct-eq")
 
 local DEFAULT_BYTES = 240000000000
 
@@ -23,19 +24,16 @@ local function count_for(params)
     return math.floor(DEFAULT_BYTES / tonumber(params.len))
 end
 
+function validate(params, keys)
+    contract.check(params, keys, { count = count_for(params, keys) })
+end
+
 function bench(params, keys)
     local count = count_for(params)
-    local r = binary_with(result.options(), "ct-eq", {
-        len = params.len,
-        equal = params.equal,
+    local r = contract.run(result.options(), params, keys, {
         count = count,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "len", "equal", "count", "bytes", "matched",
-    }, keys)
-    if child.count ~= count then
-        fail("the child compared " .. tostring(child.count) .. " times, not " .. count)
-    end
+    local child = contract.parse(r, keys)
     if child.len ~= tonumber(params.len) or child.equal ~= params.equal then
         fail("the child compared other buffers than asked for")
     end

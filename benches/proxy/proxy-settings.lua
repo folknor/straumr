@@ -30,33 +30,21 @@
 --   brokkr bench proxy-settings --answer gnome --profiles 1 --linger-ms 20,300 --reads 50
 
 local result = require("result")
+local contract = require("catalog")("proxy-settings")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "answer", "profiles", "linger_ms",
-    "reads", "starts", "starts_per_read", "starts_gsettings", "starts_active",
-    "starts_methods", "starts_profile", "starts_other", "ms_per_read",
-    "overhead_ms_per_start",
-}
-
-function validate(params)
-    if (params.answer == "gnome" or params.answer == "idle") and params.profiles ~= "1" then
-        fail("--answer " .. params.answer .. " has no profiles: give --profiles 1")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     -- Up to four helpers a reading, each noticed up to a tenth of a second late.
     local each = 4 * (tonumber(params["linger-ms"]) + 100) / 1000
-    local r = binary_with(result.options(nil, {
+    local r = contract.run(result.options(nil, {
         deadline = 60 + each * tonumber(params.reads),
-    }), "proxy-settings", {
-        answer = params.answer,
-        profiles = params.profiles,
-        ["linger-ms"] = params["linger-ms"],
-        reads = params.reads,
+    }), params, keys, {
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     if child.answer ~= params.answer
         or child.profiles ~= tonumber(params.profiles)
         or child.linger_ms ~= tonumber(params["linger-ms"])

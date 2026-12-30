@@ -36,19 +36,15 @@
 -- request that has lost a field, and on a
 -- wrong number of chunks where that is certain.
 --
---   brokkr bench http-reply --driver blocking,tokio --depth 1,32 --requests 500000
---   brokkr bench http-reply --driver tokio --reply pieces,flushes
+--   brokkr bench http-reply --driver blocking,tokio-current --depth 1,32 --requests 500000
+--   brokkr bench http-reply --driver tokio-current --reply pieces,flushes
 --   brokkr bench --rounds 3 --versus reply http-reply --reply buffered,shared --bytes 4194304 --requests 20000
 --   brokkr bench http-reply --headers 0,8,32 --requests 500000
 --   brokkr bench http-reply --fields 0,8,32 --requests 500000
---   brokkr bench http-reply --driver blocking,tokio --reply async-chunked-pieces
+--   brokkr bench http-reply --driver blocking,tokio-current --reply async-chunked-pieces
 
 local result = require("result")
-
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "reply", "depth",
-    "requests", "body_bytes", "reply_headers", "request_fields", "us_per_request",
-}
+local contract = require("catalog")("http-reply")
 
 local CHUNKED = {
     writer = true, ["chunked-pieces"] = true, ["async-chunked-pieces"] = true, flushes = true,
@@ -57,26 +53,15 @@ local SMALL = { buffered = true, reader = true, writer = true, async = true }
 -- As in the instrument.
 local MAX_BATCH_FIELDS = 512
 
-function validate(params)
-    if tonumber(params.depth) * (tonumber(params.fields or "0") + 1) > MAX_BATCH_FIELDS then
-        fail("--depth times one more than --fields is " .. MAX_BATCH_FIELDS .. " at most")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-reply", {
-        bytes = params.bytes,
-        depth = params.depth,
-        driver = params.driver,
-        fields = params.fields,
-        headers = params.headers,
-        reply = params.reply,
-        requests = params.requests,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local expected = {
-        depth = params.depth,
-        requests = params.requests,
+        depth = params.depth, requests = params.requests,
         body_bytes = params.bytes or (SMALL[params.reply] and "2" or "65536"),
         reply_headers = params.headers or "0",
         request_fields = params.fields or "0",

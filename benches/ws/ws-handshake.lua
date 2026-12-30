@@ -16,42 +16,31 @@
 -- figures for the window are the measured side's, and most of the wall is the
 -- round trip. --transport memory has neither, and shows changes of a few
 -- percent. The blocking server accepts on a socket only, so in memory a server
--- takes --driver tokio, which runs the same opening. The other end answers a client's key with straumr_ws::accept_key,
+-- takes --driver tokio-current, which runs the same opening. The other end answers a client's key with straumr_ws::accept_key,
 -- once in setup in memory, for each opening over tcp.
 --
 -- The checks: every opening selected the subprotocol it should (selected; none
 -- without lists or offers), and asked for the right target; the other end
 -- checked every head.
 --
---   brokkr bench ws-handshake --driver tokio --entries 0,8,64 --transport memory
---   brokkr bench ws-handshake --driver blocking,tokio --side server,client
+--   brokkr bench ws-handshake --driver tokio-current --entries 0,8,64 --transport memory
+--   brokkr bench ws-handshake --driver blocking,tokio-current --side server,client
 --   brokkr bench --rounds 6 --commit A --commit B ws-handshake --entries 8
 
 local result = require("result")
+local contract = require("catalog")("ws-handshake")
 
 local WORDS = { "driver", "side", "transport" }
 local NUMBERS = { "entries", "offers", "handshakes" }
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "warmup_handshakes", "selected",
-    "us_per_handshake", "handshakes_per_s",
-}
-
-function validate(params)
-    if params.side == "client" and params.entries ~= "0" then
-        fail("--entries is for a server: a client has no such lists")
-    end
-    if params.side == "server" and params.driver == "blocking" and params.transport == "memory" then
-        fail("the blocking server accepts on a socket only: --transport tcp, or --driver tokio")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     local args = {}
-    for _, name in ipairs(WORDS) do args[name] = params[name] end
-    for _, name in ipairs(NUMBERS) do args[name] = params[name] end
-    local r = binary_with(result.options(nil, { deadline = 1800 }), "ws-handshake", args):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil, { deadline = 1800 }), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(WORDS) do
         if child[name] ~= params[name] then
             fail("the child reports " .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])

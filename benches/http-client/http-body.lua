@@ -27,7 +27,7 @@
 -- peer_data_in counts the client's frames (HTTP/1.1: its chunks, or the reads
 -- of the origin) and the origin gives --peer-window for each stream. A smaller
 -- one makes the client wait for credit. Pieces of an upload go through
--- Body::reader (blocking) or Body::tokio, so they are not its frames.
+-- Body::reader (blocking) or Body::tokio-multi, so they are not its frames.
 --
 -- socket_reads and socket_writes are the client's, above TLS. peer_cores says
 -- how busy the origin was: near 1 it may be what limits the run.
@@ -41,45 +41,15 @@
 --   brokkr bench http-body --read 1024,16384 --pause-us 20 --total 33554432
 
 local result = require("result")
+local contract = require("catalog")("http-body")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "tls", "direction", "bytes",
-    "transfers", "app_pieces", "mib_per_s", "window_dials", "socket_reads", "socket_writes",
-    "peer_accepted", "peer_requests", "peer_received", "peer_sent", "peer_data_in",
-    "peer_data_out", "peer_updates_stream", "peer_updates_connection", "updates_per_mib",
-    "writes_per_mib", "data_frames_per_mib", "client_window_last",
-}
-
-function validate(params)
-    local size, total = tonumber(params.size), tonumber(params.total)
-    if total % size ~= 0 then
-        fail("--total " .. params.total .. " is no multiple of --size " .. params.size)
-    end
-    if params.read == "0" and params["pause-us"] ~= "0" then
-        fail("--read 0 takes a body whole, with nothing to pause between")
-    end
-    if params.read == "0" and params.direction == "up" and params.length == "unknown" then
-        fail("--read 0 hands over a body whose length is known")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-body", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        direction = params.direction,
-        size = params.size,
-        total = params.total,
-        read = params.read,
-        ["pause-us"] = params["pause-us"],
-        length = params.length,
-        ["peer-window"] = params["peer-window"],
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local total = tonumber(params.total)
     local moved = child.peer_sent
     if params.direction == "up" then moved = child.peer_received end

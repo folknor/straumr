@@ -37,18 +37,11 @@ use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+
+use straumr_bench::figure::field;
 use straumr_server::web::{App, Reply, Request, blocking, runtime};
 use straumr_server::{BLOCK, BodyLimit, Bytes, FinalStatus, Method, Response};
 
-const MAX_DEPTH: u64 = 64;
-const MAX_FIELDS: u64 = 64;
-/// A batch is written before a reply is read, and a server that waits for a large
-/// reply to be read reads no more requests. So a batch has to fit into what the
-/// system holds for the connection. A request is no longer than 64 bytes for each
-/// field and 64 more, which makes this 32 KiB.
-const MAX_BATCH_FIELDS: u64 = 512;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PIECE: usize = 64;
 const LARGE: usize = 64 * 1024;
 const REQUEST: &str = "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n";
@@ -216,9 +209,7 @@ impl Running {
         let (stop, thread): (Box<dyn FnOnce()>, _) = if tokio {
             listener.set_nonblocking(true)?;
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
+            let runtime = crate::runtime::current().enable_all().build()?;
             let serve = async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let stopped = async { drop(rx.await) };
@@ -382,51 +373,23 @@ impl Client {
     }
 }
 
-/// An optional count, `otherwise` if it is not given.
-fn count(
-    args: &mut Args,
-    name: &str,
-    otherwise: u64,
-    allowed: std::ops::RangeInclusive<u64>,
-) -> Result<u64, Failure> {
-    let Some(value) = args.optional_u64(name)? else {
-        return Ok(otherwise);
-    };
-    if allowed.contains(&value) {
-        Ok(value)
-    } else {
-        Err(args.reject(format!("--{name} {value}: not in {allowed:?}")))
-    }
-}
-
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let driver = args.choice("driver", &["blocking", "tokio"])?;
-    let tokio = driver == "tokio";
+    let driver = args.string("driver")?;
+    let tokio = driver == "tokio-current";
     let name = args.string("reply")?;
     let kind = KINDS
         .iter()
         .find_map(|(known, kind)| (*known == name).then_some(*kind))
         .ok_or_else(|| args.reject(format!("--reply {name:?}: no such kind")))?;
     let depth = args.u64("depth")?;
-    if !(1..=MAX_DEPTH).contains(&depth) {
-        return Err(args.reject(format!("--depth {depth}: 1 to {MAX_DEPTH}")));
-    }
     let requests = args.u64("requests")?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
-    let bytes = count(args, "bytes", kind.natural_length() as u64, 1..=MAX_BYTES)?;
+    let bytes = args
+        .optional_u64("bytes")?
+        .unwrap_or(kind.natural_length() as u64);
     let length = usize::try_from(bytes).map_err(|e| e.to_string())?;
-    let header_count = count(args, "headers", 0, 0..=MAX_FIELDS)?;
-    let field_count = count(args, "fields", 0, 0..=MAX_FIELDS)?;
+    let header_count = args.optional_u64("headers")?.unwrap_or(0);
+    let field_count = args.optional_u64("fields")?.unwrap_or(0);
     args.finish()?;
-    crate::network::own(report)?;
-    if depth * (field_count + 1) > MAX_BATCH_FIELDS {
-        return Err(args.reject(format!(
-            "--depth {depth} --fields {field_count}: the requests sent at a time are too long"
-        )));
-    }
-
     let mut phases = Phases::start(markers);
     // A period that is no power of two, unlike every block and piece.
     let content: Vec<u8> = (0..=250).cycle().take(length).collect();
@@ -443,7 +406,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             #[expect(clippy::disallowed_methods, reason = "the server here keeps it open")]
             peer.set_nodelay(true)?;
             // Not for ever, should a reply not end.
-            let limit = Some(Duration::from_secs(30));
+            let limit = Some(crate::process::Step::Reply.limit());
             #[expect(clippy::disallowed_methods, reason = "the server here keeps it open")]
             peer.set_read_timeout(limit)?; // held-peer
             #[expect(clippy::disallowed_methods, reason = "the server here keeps it open")]
@@ -479,23 +442,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     server.finish()?;
     phases.finish(report);
-    report.put("driver", driver);
-    report.put("reply", name);
-    report.put("depth", depth);
-    report.put("requests", requests);
-    report.put("warmup_requests", warmup);
-    report.put("body_bytes", length);
-    report.put("reply_headers", header_count);
-    report.put("request_fields", field_count);
+    report.describe(field::DRIVER, driver);
+    report.describe(field::REPLY, name);
+    report.measure(field::DEPTH, depth);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::WARMUP_REQUESTS, warmup);
+    report.measure(field::BODY_BYTES, length);
+    report.measure(field::REPLY_HEADERS, header_count);
+    report.measure(field::REQUEST_FIELDS, field_count);
     if kind.chunked() {
-        report.put(
-            "chunks_per_reply",
-            format!("{:.2}", chunks as f64 / requests as f64),
-        );
+        report.measure(field::CHUNKS_PER_REPLY, chunks as f64 / requests as f64);
     }
-    report.put(
-        "us_per_request",
-        format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64),
+    report.measure(
+        field::US_PER_REQUEST,
+        window.as_secs_f64() * 1e6 / requests as f64,
     );
     Ok(())
 }

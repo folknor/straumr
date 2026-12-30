@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp};
 
@@ -31,7 +32,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 /// How long the processes have to start, to see the end of their input, or to
 /// be gone.
 fn session_limit() -> Duration {
-    straumr_test_support::patience() * 3
+    crate::process::Step::Reply.limit()
 }
 const PAUSE: Duration = Duration::from_millis(5);
 
@@ -63,7 +64,7 @@ impl Tally {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn mean(&self, nanos: &AtomicU64) -> String {
+    fn mean(&self, nanos: &AtomicU64) -> f64 {
         let done = self.done.load(Ordering::Relaxed);
         millis(Duration::from_nanos(
             nanos.load(Ordering::Relaxed) / done.max(1),
@@ -84,24 +85,21 @@ struct Churn {
 pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let mut opener = Opener::take(args, report)?;
-    let sessions = args.bounded("sessions", 1, u64::from(u32::MAX))?;
-    let concurrency = args.bounded("concurrency", 1, 256)?;
-    let beside = args.bounded("beside", 0, 256)?;
-    let closing = args.choice("beside-as", &["idle", "closing"])? == "closing";
+    let sessions = args.u64("sessions")?;
+    let concurrency = args.u64("concurrency")?;
+    let beside = args.u64("beside")?;
+    let closing = args.string("beside-as")? == "closing";
     args.finish()?;
-    if !sessions.is_multiple_of(concurrency) {
-        return Err(args.reject("--sessions must be a multiple of --concurrency"));
-    }
     let server = match &opener.transport {
         Transport::Process(server) => server.clone(),
         Transport::Io if beside == 0 => std::path::PathBuf::new(),
         Transport::Io => return Err(args.reject("--beside is for --transport process")),
     };
     opener.start_clock()?;
-    report.put("sessions", sessions);
-    report.put("concurrency", concurrency);
-    report.put("beside", beside);
-    report.put("beside_as", if closing { "closing" } else { "idle" });
+    report.measure(field::SESSIONS, sessions);
+    report.measure(field::CONCURRENCY, concurrency);
+    report.measure(field::BESIDE, beside);
+    report.describe(field::BESIDE_AS, if closing { "closing" } else { "idle" });
     let work = Churn {
         sessions,
         concurrency,
@@ -121,10 +119,10 @@ pub fn churn(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     if done != sessions {
         return Err(format!("{done} sessions were closed"));
     }
-    report.put("sessions_done", done);
-    report.put("peak_sessions", tally.peak.load(Ordering::Relaxed));
-    report.put("open_ms_mean", tally.mean(&tally.open_nanos));
-    report.put("close_ms_mean", tally.mean(&tally.close_nanos));
+    report.measure(field::SESSIONS_DONE, done);
+    report.measure(field::PEAK_SESSIONS, tally.peak.load(Ordering::Relaxed));
+    report.measure(field::OPEN_MS_MEAN, tally.mean(&tally.open_nanos));
+    report.measure(field::CLOSE_MS_MEAN, tally.mean(&tally.close_nanos));
     opener.put_clock(report);
     phases.finish(report);
     Ok(())
@@ -153,7 +151,7 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let mut phases = Phases::start(markers);
     let driver = Driver::take(args, report)?;
     let server = sftp_server(args)?;
-    let count = args.bounded("sessions", 1, 256)?;
+    let count = args.u64("sessions")?;
     args.finish()?;
     let mut holders = Holders::listen(count)?;
     let address = holders.address.clone();
@@ -239,13 +237,13 @@ pub fn close(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let shortest = closed.iter().map(|c| c.took).min().unwrap_or_default();
     let longest = closed.iter().map(|c| c.took).max().unwrap_or_default();
     let last = closed.iter().map(|c| c.began).max().unwrap_or_default();
-    report.put("sessions", count);
-    report.put("shutdown_timeout_ms", millis(timeout));
-    report.put("close_ms_min", millis(shortest));
-    report.put("close_ms_max", millis(longest));
-    report.put("last_close_began_ms", millis(last));
-    report.put("inputs_ended", ended);
-    report.put("processes_left", left);
+    report.measure(field::SESSIONS, count);
+    report.measure(field::SHUTDOWN_TIMEOUT_MS, millis(timeout));
+    report.measure(field::CLOSE_MS_MIN, millis(shortest));
+    report.measure(field::CLOSE_MS_MAX, millis(longest));
+    report.measure(field::LAST_CLOSE_BEGAN_MS, millis(last));
+    report.measure(field::INPUTS_ENDED, ended);
+    report.measure(field::PROCESSES_LEFT, left);
     if ended != count {
         return Err(format!(
             "{ended} of {count} servers saw the end of their input"
@@ -365,7 +363,7 @@ macro_rules! churns {
             } else {
                 idle.iter().filter(|sftp| sftp.is_usable()).count() as u64
             };
-            report.put("beside_after", live);
+            report.measure(field::BESIDE_AFTER, live);
             if live != work.beside || holders.alive()? != closers {
                 return Err(format!("{live} of {} sessions beside are left", work.beside));
             }

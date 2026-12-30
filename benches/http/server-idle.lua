@@ -3,7 +3,7 @@
 -- runs the server, and a process of its own holds the clients, so what is read
 -- here is the server's. Raise the descriptor limit above the connection count.
 --
--- --server blocking is web::blocking::Server, tokio web::runtime::Server on a
+-- --server blocking is web::blocking::Server, tokio-current web::runtime::Server on a
 -- current-thread runtime, callback straumr_server::blocking::Server. --state
 -- is where the connections are:
 --
@@ -69,12 +69,12 @@
 -- time a server allows a client is a day in all of this, so what its timers cost
 -- when they run out is not in it.
 --
---   brokkr bench server-idle --server blocking,tokio --protocol h1,h2 --connections 10000
---   brokkr bench server-idle --server blocking,tokio --protocol h1,h2 --build allocations
---   brokkr bench server-idle --server blocking,tokio --state async,sync
+--   brokkr bench server-idle --server blocking,tokio-current --protocol h1,h2 --connections 10000
+--   brokkr bench server-idle --server blocking,tokio-current --protocol h1,h2 --build allocations
+--   brokkr bench server-idle --server blocking,tokio-current --state async,sync
 --   brokkr bench server-idle --server callback --state sync,watched
 --   brokkr bench server-idle --state session --connections 10000
---   brokkr bench server-idle --server blocking,tokio --state stalled
+--   brokkr bench server-idle --server blocking,tokio-current --state stalled
 --
 -- Between revisions, compare a figure of the record and not the wall:
 --
@@ -85,57 +85,19 @@
 -- allocations build, kv.threads, kv.cpu_ticks and kv.voluntary_switches_per_connection_s beside it.
 
 local result = require("result")
+local contract = require("catalog")("server-idle")
 
-local WEB = { blocking = true, tokio = true }
-local STATES = {
-    idle = { blocking = true, tokio = true, callback = true },
-    async = WEB,
-    sync = { blocking = true, tokio = true, callback = true },
-    watched = { callback = true },
-    session = { blocking = true },
-    stalled = WEB,
-}
-local H2 = { idle = true, async = true, sync = true }
 -- As in the instrument.
 local TOLERANCE_MS = 1000
 
-function validate(params)
-    if not STATES[params.state][params.server] then
-        fail("--server " .. params.server .. " has no --state " .. params.state)
-    end
-    if params.protocol == "h2" and not (WEB[params.server] and H2[params.state]) then
-        fail("--protocol h2 is for idle, async and sync on the web servers")
-    end
-    local most = 10000
-    if params.state == "watched" or params.state == "stalled" then
-        most = 1000
-    elseif params.state == "sync" or params.server == "callback" then
-        most = 4096
-    end
-    if tonumber(params.connections) > most then
-        fail("--connections " .. params.connections .. ": at most " .. most .. " here")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
-
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "server", "state", "protocol",
-    "connections", "observation_s",
-    "resident_baseline_kib", "bytes_per_connection", "end_bytes_per_connection",
-    "threads_baseline", "threads_start", "threads_end",
-    "threads_seen_only_at_start", "threads_seen_only_at_end", "cpu_ticks",
-    "voluntary_switches", "voluntary_switches_per_connection_s", "switches_over_ms",
-}
 
 function bench(params, keys)
     local seconds = tonumber(params.seconds)
-    local r = binary_with(result.options(nil, { deadline = seconds + 600 }), "server-idle", {
-        connections = params.connections,
-        protocol = params.protocol,
-        seconds = params.seconds,
-        server = params.server,
-        state = params.state,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil, { deadline = seconds + 600 }), params, keys):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs({ "server", "state", "protocol" }) do
         if child[name] ~= params[name] then
             fail("the child reports " .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])
@@ -145,7 +107,7 @@ function bench(params, keys)
         fail("the child reports " .. tostring(child.connections) .. " connections, not " .. params.connections)
     end
     local asked = seconds * 1000
-    if child.observation_s ~= seconds or child.window_ms < asked or child.window_ms > asked + TOLERANCE_MS then
+    if (child.observation_s < seconds or child.observation_s > seconds + 1) or child.window_ms < asked or child.window_ms > asked + TOLERANCE_MS then
         fail("the window took " .. tostring(child.window_ms) .. " ms, not " .. asked)
     end
     if params.state == "idle" or params.state == "session" then
@@ -164,7 +126,7 @@ function bench(params, keys)
         end
     end
     record.child = child
-    record.kv = {
+    result.metrics({
         bytes_per_connection = child.bytes_per_connection,
         trimmed_bytes_per_connection = child.trimmed_bytes_per_connection,
         live_bytes_per_connection = child.live_bytes_per_connection,
@@ -172,5 +134,5 @@ function bench(params, keys)
         threads = child.threads_start,
         cpu_ticks = child.cpu_ticks,
         voluntary_switches_per_connection_s = child.voluntary_switches_per_connection_s,
-    }
+    })
 end

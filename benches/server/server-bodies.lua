@@ -57,37 +57,22 @@
 --   brokkr bench server-bodies --protocol h1 --depth 1 --connections 400
 
 local result = require("result")
+local contract = require("catalog")("server-bodies")
 
 local NAMES = {
     "driver", "cores", "protocol", "tls", "route", "connections", "depth", "size",
     "places", "queue", "settle-ms",
 }
 
-function validate(params)
-    if params.protocol == "h1" and params.depth ~= "1" then
-        fail("--depth " .. params.depth .. ": an upload on HTTP/1.1 has its connection for itself")
-    end
-    local mib = tonumber(params.connections) * tonumber(params.depth) * tonumber(params.size) / 1048576
-    if mib > 4096 then
-        fail("the server could come to hold " .. math.floor(mib) .. " MiB")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     local argv = {
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }
-    for _, name in ipairs(NAMES) do argv[name] = params[name] end
-    local r = binary_with(result.options(nil), "server-bodies", argv):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "bodies", "answered", "refused_503", "late_408",
-        "held_heads", "held_complete", "held_sent_kib", "held_refused_503",
-        "held_connection_credit_kib", "held_stream_credit_kib", "rss_open_kib",
-        "rss_held_kib", "rss_peak_kib", "held_kib_per_body", "drain_ms",
-        "snapshot_to_release_ms",
-    }, keys)
+    local r = contract.run(result.options(nil), params, keys, argv):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(NAMES) do
         local got = child[string.gsub(name, "-", "_")]
         if tostring(got) ~= params[name] then

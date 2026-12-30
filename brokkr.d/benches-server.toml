@@ -1,3 +1,4 @@
+# Generated from devtools/bench/catalog by scripts/bench_inventory.py
 # -- server: the web servers under load and at rest
 #
 # The first four benches load web::blocking::Server and web::runtime::Server
@@ -10,7 +11,7 @@
 # thread. It has no load generator or CPU split.
 
 [bench_params.server_load]
-driver = { choices = ["blocking", "tokio", "tokio-multi"], default = "blocking", help = "blocking: web::blocking::Server; tokio: web::runtime::Server on a current-thread runtime; tokio-multi: the same on a runtime with a thread for each CPU of --cores" }
+driver = { choices = ["blocking", "tokio-current", "tokio-multi"], default = "blocking", help = "blocking: web::blocking::Server; tokio-current: web::runtime::Server on a current-thread runtime; tokio-multi: the same on a runtime with a thread for each CPU of --cores" }
 cores = { integer = "u32", min = 1, max = 1024, default = "4", help = "whole CPU cores for the server, out of the first half of this host's; the load generator always has the second half" }
 protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1; h2: HTTP/2, by ALPN with --tls yes and with prior knowledge without" }
 tls = { choices = ["no", "yes"], default = "no", help = "yes: TLS 1.3, with the identity of --identity" }
@@ -22,9 +23,10 @@ profile = "release"
 uses = ["build", "server_load", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Replies of a web server to many standing connections, by handler, kind of reply and layers"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.handler = { choices = ["ready", "wait", "sync"], default = "ready", help = "ready: async, answers at once; wait: async, woken by another thread after --wait-us; sync: a sync_route with --places" }
@@ -36,7 +38,7 @@ params.layers = { integer = "u32", min = 0, max = 256, default = "0", help = "la
 params.layer-kind = { choices = ["async", "sync"], default = "async", help = "async: App::layer; sync: App::sync_layer" }
 params.connections = { integer = "u32", min = 1, max = 4096, default = "64", help = "connections, open for the whole run" }
 params.depth = { integer = "u32", min = 1, max = 100, default = "1", help = "requests under way on each: HTTP/2 streams, or HTTP/1.1 requests sent ahead" }
-params.requests = { integer = "u64", min = 1, help = "requests in the window, a multiple of --connections; unset, the script's default for the size, the driver and the wait" }
+params.requests = { integer = "u64", max = 9007199254740991, min = 1, help = "requests in the window, a multiple of --connections; unset, the script's default for the size, the driver and the wait" }
 
 [bench.server-upload]
 script_file = "../benches/server/server-upload.lua"
@@ -45,9 +47,10 @@ profile = "release"
 uses = ["build", "server_load", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Uploads to a web server over many standing connections, by who reads them, framing and size"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.route = { choices = ["read", "read-sync", "collected", "multipart"], default = "read", help = "read: an async handler; read-sync: a sync_route; collected: a collected_route; multipart: an async handler that reads a form" }
@@ -57,7 +60,7 @@ params.places = { integer = "u32", min = 1, max = 128, default = "64", help = "h
 params.hold-us = { integer = "u32", min = 0, max = 10000000, default = "0", help = "microseconds that those two keep their place after the body, asleep" }
 params.connections = { integer = "u32", min = 1, max = 4096, default = "64", help = "connections, open for the whole run" }
 params.depth = { integer = "u32", min = 1, max = 100, default = "1", help = "uploads under way on each; 1 on HTTP/1.1" }
-params.requests = { integer = "u64", min = 1, help = "uploads in the window, a multiple of --connections; unset, the script's default for the size, the driver and the hold" }
+params.requests = { integer = "u64", max = 9007199254740991, min = 1, help = "uploads in the window, a multiple of --connections; unset, the script's default for the size, the driver and the hold" }
 
 [bench.server-connect]
 script_file = "../benches/server/server-connect.lua"
@@ -68,9 +71,10 @@ features = ["observer"]
 uses = ["build", "server_load", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 description = "Connections with one request each: accept, admission, the end, a wait for a place or an eviction"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.mode = { choices = ["churn", "queue", "evict"], default = "churn", help = "churn: places for all, the connection ends with its reply; queue: fewer places than clients, all busy; evict: every place is taken by an idle connection, of which one has to go each time" }
@@ -96,9 +100,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory a web server holds for uploads that come at once with few places to go to, and who is refused"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
 params.protocol = { choices = ["h1", "h2"], default = "h2", help = "h1: HTTP/1.1; h2: HTTP/2, by ALPN with --tls yes and with prior knowledge without" }
@@ -113,9 +118,11 @@ params.settle-ms = { integer = "u32", min = 1, max = 20000, default = "3000", he
 [bench.server-cancel]
 script_file = "../benches/server/server-cancel.lua"
 description = "In-memory HTTP/2 connection lifecycle including both endpoints, a response, cancellation and graceful retirement"
-version = 1
-date = 2026-12-29
-changelog = [{ version = 1, date = 2026-12-29, note = "One completed and one cancelled request per connection" }]
+version = 2
+date = 2026-12-30
+changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 1, date = 2026-12-29, note = "One completed and one cancelled request per connection" }]
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]

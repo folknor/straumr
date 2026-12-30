@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// How long either end waits for the other before it gives up.
 pub fn wire_limit() -> Duration {
-    straumr_test_support::patience() * 6
+    crate::process::Step::Progress.limit()
 }
 
 /// Calls of the driver on its stream, which one task or thread makes at a time.

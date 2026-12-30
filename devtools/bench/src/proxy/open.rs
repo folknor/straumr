@@ -28,11 +28,13 @@ use super::isolate;
 use super::peer::{CLOSE, Peer, ZONE, dropped, is_silent};
 use super::support::{client, config, exchange, through};
 use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
+use crate::common::{Origin, Unit};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_http::socket::DnsPool;
 use straumr_http::{BlockingClient, Config, DialOptions, Direct, Resolve};
 use straumr_proxy::{HttpConnector, ProxyConnector, Resolver, TlsPolicy};
@@ -46,7 +48,6 @@ const DNS_DELAY: Duration = Duration::from_millis(20);
 const ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 /// Rounds of setup, which start the threads that lookups run on.
 const WARMUP: u64 = 2;
-const MAX_ROUNDS: u64 = 5000;
 
 /// A resolver that has the answer.
 struct Known(Arc<AtomicU64>);
@@ -130,12 +131,9 @@ impl Lab {
 type Range = (Duration, Duration);
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let setting = args.choice("setting", &["resolver", "dns", "delay"])?;
-    let connector = args.choice("connector", &["http", "direct", "connect"])?;
+    let setting = args.string("setting")?;
+    let connector = args.string("connector")?;
     let rounds = args.u64("rounds")?;
-    if !(1..=MAX_ROUNDS).contains(&rounds) {
-        return Err(args.reject(format!("--rounds {rounds}: 1 to {MAX_ROUNDS}")));
-    }
 
     let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(DNS_DELAY)?;
@@ -219,27 +217,32 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     peer.finish()?;
     phases.finish(report);
-    report.put("setting", &lab.setting);
-    report.put("connector", &lab.connector);
-    report.put("rounds", rounds);
-    report.put("lanes", lanes.len());
-    report.put("opens", opens);
-    report.put(
-        "ms_per_round",
-        format!("{:.3}", window.as_secs_f64() * 1e3 / rounds as f64),
+    report.describe(field::SETTING, &lab.setting);
+    report.describe(field::CONNECTOR, &lab.connector);
+    report.measure(field::ROUNDS, rounds);
+    report.measure(field::LANES, lanes.len());
+    report.measure(field::OPENS, opens);
+    report.measure(
+        field::MS_PER_ROUND,
+        window.as_secs_f64() * 1e3 / rounds as f64,
     );
     let least = ranges.iter().map(|range| range.0).min().unwrap_or_default();
     let longest = ranges.iter().map(|range| range.1).max().unwrap_or_default();
-    report.put("open_ms_min", millis(least));
-    report.put("open_ms_max", millis(longest));
-    report.put("resolver_calls", lab.asked.load(Relaxed) - asked);
+    report.measure(field::OPEN_MS_MIN, millis(least));
+    report.measure(field::OPEN_MS_MAX, millis(longest));
+    report.measure(field::RESOLVER_CALLS, lab.asked.load(Relaxed) - asked);
     for name in ["dns_a", "dns_aaaa", "dns_other", "dns_names"] {
-        report.put(name, after.since(&before, name)?);
+        report.number(
+            name,
+            Origin::Observed,
+            Unit::Count,
+            after.since(&before, name)?,
+        );
     }
-    report.put("dns_most", most);
-    report.put("silent_drops", drops);
-    report.put("knob_dns_delay_ms", DNS_DELAY.as_millis());
-    report.put("knob_attempt_delay_ms", ATTEMPT_DELAY.as_millis());
+    report.measure(field::DNS_MOST, most);
+    report.measure(field::SILENT_DROPS, drops);
+    report.measure(field::KNOB_DNS_DELAY_MS, DNS_DELAY.as_millis());
+    report.measure(field::KNOB_ATTEMPT_DELAY_MS, ATTEMPT_DELAY.as_millis());
     Ok(())
 }
 

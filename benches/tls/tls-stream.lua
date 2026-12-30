@@ -54,12 +54,13 @@
 -- sending end writes_per_record, flushes_per_record and, of the other,
 -- reads_per_record.
 --
---   brokkr bench tls-stream --driver blocking,tokio,futures-io
---   brokkr bench tls-stream --read-bytes 1 --driver blocking,tokio
---   brokkr bench tls-stream --write-bytes 1 --driver blocking,tokio
---   brokkr bench tls-stream --transport tcp --driver blocking,tokio
+--   brokkr bench tls-stream --driver blocking,tokio-io,futures-io
+--   brokkr bench tls-stream --read-bytes 1 --driver blocking,tokio-io
+--   brokkr bench tls-stream --write-bytes 1 --driver blocking,tokio-io
+--   brokkr bench tls-stream --transport tcp --driver blocking,tokio-io
 
 local result = require("result")
+local contract = require("catalog")("tls-stream")
 
 local MIB = 1024 * 1024
 
@@ -95,36 +96,6 @@ local function bytes_for(params)
     return math.max(1, math.floor(bytes / unit)) * unit
 end
 
-function validate(params, keys)
-    if keys.identity == "mldsa65" then
-        fail("mldsa65 needs a private policy, which only tls-negotiation has")
-    end
-    if params.flow == "duplex" and (params.driver ~= "tokio" or params.transport == "choppy") then
-        fail("--flow duplex needs --driver tokio and --transport memory or tcp")
-    end
-    if params.bytes ~= nil and tonumber(params.bytes) % tonumber(params["write-bytes"]) ~= 0 then
-        fail("--bytes " .. params.bytes .. " is not a multiple of --write-bytes " .. params["write-bytes"])
-    end
-end
-
-local PER_END = {
-    "app_writes", "app_writes_again", "app_reads", "app_reads_again", "app_flushes",
-    "reads", "read_pending", "read_wire_bytes", "writes", "write_pending", "write_wire_bytes",
-    "partial_writes", "flushes", "flush_pending", "records", "both_pending", "key_updates",
-}
-
-local function required()
-    local keys = {
-        "setup_ms", "window_ms", "teardown_ms", "driver", "transport", "flow", "suite",
-        "write_bytes", "read_bytes", "bytes",
-    }
-    for _, key in ipairs(PER_END) do
-        keys[#keys + 1] = "client_" .. key
-        keys[#keys + 1] = "server_" .. key
-    end
-    return keys
-end
-
 -- That `from` sent `bytes` and `to` got them.
 local function check_direction(child, params, from, to, bytes)
     local write = tonumber(params["write-bytes"])
@@ -149,20 +120,16 @@ local function check_direction(child, params, from, to, bytes)
     return records
 end
 
+function validate(params, keys)
+    contract.check(params, keys, { bytes = bytes_for(params, keys) })
+end
+
 function bench(params, keys)
     local bytes = bytes_for(params)
-    local r = binary_with(result.options(nil, { deadline = 900 }), "tls-stream", {
-        driver = params.driver,
-        transport = params.transport,
-        flow = params.flow,
-        ["write-bytes"] = params["write-bytes"],
-        ["read-bytes"] = params["read-bytes"],
+    local r = contract.run(result.options(nil, { deadline = 900 }), params, keys, {
         bytes = bytes,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }):ok()
-    local child = result.parse(r, required(), keys)
+    local child = contract.parse(r, keys)
     for _, name in ipairs({ "driver", "transport", "flow" }) do
         if child[name] ~= params[name] then
             fail("the child ran --" .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])
@@ -170,9 +137,6 @@ function bench(params, keys)
     end
     if child.suite ~= "TLS_AES_128_GCM_SHA256" then
         fail("the child negotiated " .. tostring(child.suite))
-    end
-    if child.bytes ~= bytes then
-        fail("the child moved " .. tostring(child.bytes) .. " bytes, not " .. bytes)
     end
     if params.flow ~= "download" then
         check_direction(child, params, "client", "server", bytes)
@@ -193,7 +157,7 @@ function bench(params, keys)
     elseif (params.flow == "upload" or params.flow == "download") and params.transport ~= "tcp" then
         fail("the child did not tell the writer's time from the reader's")
     end
-    record.kv = kv
+    result.metrics(kv)
     record.child = child
     result.per_op(child, records)
 end

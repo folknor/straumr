@@ -21,22 +21,17 @@
 --   brokkr bench --dry-run mlkem --op decapsulate --mask none
 
 local result = require("result")
+local contract = require("catalog")("mlkem")
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(params.mask), "mlkem", {
-        op = params.op,
-        count = params.count,
-        set = params.set,
-    }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "op", "count", "fold",
-        "kernel_keccak_widest",
-    }, keys)
+    local r = contract.run(result.options(params.mask), params, keys):ok()
+    local child = contract.parse(r, keys)
     if child.op ~= params.op then
         fail("the child ran " .. tostring(child.op) .. ", not " .. params.op)
-    end
-    if child.count ~= tonumber(params.count) then
-        fail("the child ran " .. tostring(child.count) .. " operations, not " .. params.count)
     end
     if params.set ~= nil and child.public_key_bytes ~= 1568 then
         fail("the child did not run ML-KEM-1024")

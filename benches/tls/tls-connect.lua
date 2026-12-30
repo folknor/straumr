@@ -67,6 +67,7 @@
 --   brokkr bench tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000
 
 local result = require("result")
+local contract = require("catalog")("tls-connect")
 
 local WINDOW_US = 15e6
 -- Microseconds of work in a handshake in calibration, without and with the
@@ -92,53 +93,15 @@ local function count_for(params)
 end
 
 function validate(params, keys)
-    if keys.identity == "mldsa65" or keys["client-identity"] == "mldsa65" then
-        fail("mldsa65 needs a private policy, which only tls-negotiation has")
-    end
-    if params["client-auth"] == "no" and keys["client-identity"] ~= "ecdsa-p256" then
-        fail("--client-identity " .. keys["client-identity"] .. " needs --client-auth yes")
-    end
-    local auth = params["client-auth"] == "yes"
-    if params.side == "client" and params.signer ~= "in-process" and not auth then
-        fail("--signer " .. params.signer .. " at a client needs --client-auth yes")
-    end
-    if params.side == "server" and params.verifier == "blocking" and not auth then
-        fail("--verifier blocking at a server needs --client-auth yes")
-    end
-    if params.abandoned ~= "0" and (params.driver == "blocking" or params.verifier ~= "blocking") then
-        fail("--abandoned needs an asynchronous driver and --verifier blocking")
-    end
-    if params.count ~= nil and tonumber(params.count) < tonumber(params.concurrent) then
-        fail("--count " .. params.count .. " is less than --concurrent " .. params.concurrent)
-    end
+    contract.check(params, keys, { count = count_for(params, keys) })
 end
 
 function bench(params, keys)
     local count = count_for(params)
-    local r = binary_with(result.options(nil, { deadline = 900 }), "tls-connect", {
-        driver = params.driver,
-        side = params.side,
-        ["client-auth"] = params["client-auth"],
-        signer = params.signer,
-        verifier = params.verifier,
-        ["wait-us"] = params["wait-us"],
-        concurrent = params.concurrent,
+    local r = contract.run(result.options(nil, { deadline = 900 }), params, keys, {
         count = count,
-        abandoned = params.abandoned,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        ["client-root"] = params["client-root"].file,
-        ["client-leaf"] = params["client-leaf"].file,
-        ["client-key"] = params["client-key"].file,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "driver", "side", "client_auth", "signer",
-        "verifier", "wait_us", "concurrent", "handshakes", "refused", "timed_out", "not_run",
-        "handshake_polls", "reads", "writes", "flushes", "records", "signatures",
-        "signer_resumes", "verifier_calls", "verifier_threads", "verifier_most_at_once",
-        "threads_before", "threads_at_start", "threads_at_end", "abandoned",
-    }, keys)
+    local child = contract.parse(r, keys)
     for name, flag in pairs({
         driver = "driver", side = "side", client_auth = "client-auth",
         signer = "signer", verifier = "verifier",
@@ -182,7 +145,7 @@ function bench(params, keys)
         kv.writes_per_handshake = child.writes / done
         kv.flushes_per_handshake = child.flushes / done
         kv.resumes_per_handshake = child.signer_resumes / done
-        record.kv = kv
+        result.metrics(kv)
         result.per_op(child, done)
     end
     record.child = child

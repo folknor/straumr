@@ -25,26 +25,19 @@ mod sessions;
 mod transfer;
 
 use crate::common::{Args, Markers, Outcome, Report};
+use straumr_bench::figure::field;
+
+#[path = "generated/sftp.rs"]
+mod commands;
 
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    match name {
-        "sftp-decode" => Some(sftp_decode(args, report, markers)),
-        "sftp-idle" => Some(idle::run(args, report, markers)),
-        "sftp-transfer" => Some(transfer::run(args, report, markers)),
-        "sftp-ops" => Some(ops::ops(args, report, markers)),
-        "sftp-list" => Some(ops::list(args, report, markers)),
-        "sftp-release" => Some(ops::release(args, report, markers)),
-        "sftp-session" => Some(sessions::churn(args, report, markers)),
-        "sftp-close" => Some(sessions::close(args, report, markers)),
-        "stderr-holder" => Some(idle::holder(args)),
-        _ => None,
-    }
+    commands::run(name, args, report, markers)
 }
 
 fn sftp_decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let arm = args.choice("arm", &["decoder", "session"])?;
-    report.put("arm", arm.as_str());
+    let arm = args.string("arm")?;
+    report.describe(field::ARM, arm.as_str());
     if arm == "decoder" {
         decode::run(args, report, markers)
     } else {

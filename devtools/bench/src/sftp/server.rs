@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 
 use straumr_sftp::RemotePath;
 use straumr_sftp::proto::{MAX_PACKET, kinds};
@@ -154,19 +155,19 @@ impl Served {
     }
 
     pub fn put(&self, report: &mut Report) {
-        report.put("server_requests", self.requests());
-        report.put("server_opens", self.count(kinds::OPEN));
-        report.put("server_exclusive_opens", self.exclusive);
-        report.put("server_closes", self.count(kinds::CLOSE));
-        report.put("server_reads", self.count(kinds::READ));
-        report.put("server_writes", self.count(kinds::WRITE));
-        report.put("server_renames", self.renames);
-        report.put("server_read_bytes", self.read_bytes);
-        report.put("server_written_bytes", self.written_bytes);
-        report.put("server_largest_data", self.largest);
+        report.measure(field::SERVER_REQUESTS, self.requests());
+        report.measure(field::SERVER_OPENS, self.count(kinds::OPEN));
+        report.measure(field::SERVER_EXCLUSIVE_OPENS, self.exclusive);
+        report.measure(field::SERVER_CLOSES, self.count(kinds::CLOSE));
+        report.measure(field::SERVER_READS, self.count(kinds::READ));
+        report.measure(field::SERVER_WRITES, self.count(kinds::WRITE));
+        report.measure(field::SERVER_RENAMES, self.renames);
+        report.measure(field::SERVER_READ_BYTES, self.read_bytes);
+        report.measure(field::SERVER_WRITTEN_BYTES, self.written_bytes);
+        report.measure(field::SERVER_LARGEST_DATA, self.largest);
         let peak = |unanswered: &Unanswered| unanswered.peak.load(Ordering::Relaxed);
-        report.put("server_peak_data_requests", peak(&self.load.data));
-        report.put("server_peak_closes", peak(&self.load.closes));
+        report.measure(field::SERVER_PEAK_DATA_REQUESTS, peak(&self.load.data));
+        report.measure(field::SERVER_PEAK_CLOSES, peak(&self.load.closes));
     }
 }
 

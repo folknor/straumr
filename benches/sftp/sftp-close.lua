@@ -12,10 +12,11 @@
 -- which should be none. The sidecar's window phase has the cost of waiting:
 -- avg_cores, and vol_cs_delta over sessions x seconds.
 --
---   brokkr bench sftp-close --driver blocking,tokio
---   brokkr bench sftp-close --driver tokio --sessions 256
+--   brokkr bench sftp-close --driver blocking,tokio-current
+--   brokkr bench sftp-close --driver tokio-current --sessions 256
 
 local result = require("result")
+local contract = require("catalog")("sftp-close")
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -30,15 +31,14 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
-    local r = binary_with(result.options(), "sftp-close", {
-        driver = params.driver,
-        ["sftp-server"] = params.sftp_server,
-        sessions = params.sessions,
+    local r = contract.run(result.options(), params, keys, {
     }):ok()
-    local child = result.parse(r, { "window_ms", "sessions", "shutdown_timeout_ms",
-        "close_ms_min", "close_ms_max", "last_close_began_ms", "inputs_ended",
-        "processes_left" }, keys)
+    local child = contract.parse(r, keys)
     if child.sessions ~= tonumber(params.sessions) or child.inputs_ended ~= child.sessions then
         fail(child.inputs_ended .. " servers saw the end of their input")
     end

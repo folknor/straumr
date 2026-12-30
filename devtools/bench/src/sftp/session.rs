@@ -11,6 +11,7 @@
 
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::thread;
+use straumr_bench::figure::field;
 
 use straumr_sftp::proto::kinds;
 use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
@@ -59,11 +60,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             sink.position()
         ));
     }
-    report.put("bytes", bytes);
-    report.put(
-        "gib_per_s",
-        format!("{:.3}", super::decode::gib_per_s(bytes, window)),
-    );
+    report.measure(field::ASKED_BYTES, bytes);
+    report.measure(field::GIB_PER_S, super::decode::gib_per_s(bytes, window));
     sftp.close().map_err(|e| format!("close: {e}"))?;
     // A reply the client closed on is no failure: the download was whole.
     match server.join().map_err(|_| "the server thread panicked")? {

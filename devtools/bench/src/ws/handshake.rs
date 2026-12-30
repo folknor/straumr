@@ -30,6 +30,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_crypto::rng::entropy_source;
 use straumr_ws::blocking::TimedSocket;
 use straumr_ws::{
@@ -45,10 +46,6 @@ const KNOWN: &str = "chat.v2";
 /// The key of RFC 6455 section 1.3 and what it is answered with.
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
-
-const MAX_ENTRIES: u64 = 1024;
-/// The most a client may offer.
-const MAX_OFFERS: u64 = 64;
 
 #[derive(Clone, Copy)]
 struct Plan {
@@ -66,31 +63,8 @@ impl Plan {
             offers: args.u64("offers")?,
             handshakes: args.u64("handshakes")?,
         };
-        if plan.entries > MAX_ENTRIES || plan.offers > MAX_OFFERS {
-            return Err(args.reject(format!(
-                "at most {MAX_ENTRIES} --entries and {MAX_OFFERS} --offers"
-            )));
-        }
-        if plan.side == Side::Client && plan.entries > 0 {
-            return Err(args.reject("--entries is for a server: a client has no such lists"));
-        }
         crate::common::sample_budget::<Duration>(args, plan.handshakes, 1)?;
-        if plan.handshakes == 0 {
-            return Err(args.reject("--handshakes must be positive"));
-        }
         Ok(plan)
-    }
-
-    fn args(self) -> Vec<String> {
-        let mut args = vec!["--side".to_owned(), self.side.name().to_owned()];
-        for (name, value) in [
-            ("--entries", self.entries),
-            ("--offers", self.offers),
-            ("--handshakes", self.handshakes),
-        ] {
-            args.extend([name.to_owned(), value.to_string()]);
-        }
-        args
     }
 
     fn warmup(self) -> u64 {
@@ -327,19 +301,11 @@ impl AsyncWrite for Memory {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let peer_command = crate::process::Role::WsOpeningPeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
-    let driver = args.choice("driver", &["blocking", "tokio"])?;
-    let transport = args.choice("transport", &["tcp", "memory"])?;
+    let driver = args.string("driver")?;
+    let transport = args.string("transport")?;
     args.finish()?;
-    if transport == "tcp" {
-        crate::network::own(report)?;
-    }
-
-    if plan.side == Side::Server && driver == "blocking" && transport == "memory" {
-        return Err(
-            args.reject("the blocking server accepts on a socket only: use --transport tcp")
-        );
-    }
 
     let mut phases = Phases::start(markers);
     let work = Work {
@@ -352,7 +318,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         },
     };
     let peer = if transport == "tcp" {
-        Some(Peer::start("ws-opening-peer", &plan.args())?)
+        Some(Peer::start(peer_command)?)
     } else {
         None
     };
@@ -368,7 +334,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             work.blocking(Memory::new(plan)?, &mut phases, Work::connect_over)?
         }
     } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = crate::runtime::current()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
@@ -387,18 +353,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         peer.finish(report)?;
     }
     phases.finish(report);
-    report.put("driver", driver);
-    report.put("transport", transport);
-    report.put("side", plan.side.name());
-    report.put("entries", plan.entries);
-    report.put("offers", plan.offers);
-    report.put("handshakes", plan.handshakes);
-    report.put("warmup_handshakes", plan.warmup());
-    report.put("selected", plan.selected().unwrap_or("none"));
+    report.describe(field::DRIVER, driver);
+    report.describe(field::TRANSPORT, transport);
+    report.describe(field::SIDE, plan.side.name());
+    report.measure(field::ENTRIES, plan.entries);
+    report.measure(field::OFFERS, plan.offers);
+    report.measure(field::ASKED_HANDSHAKES, plan.handshakes);
+    report.measure(field::WARMUP_HANDSHAKES, plan.warmup());
+    report.describe(field::SELECTED, plan.selected().unwrap_or("none"));
     let seconds = took.as_secs_f64();
     let count = plan.handshakes as f64;
-    report.put("us_per_handshake", format!("{:.3}", seconds * 1e6 / count));
-    report.put("handshakes_per_s", format!("{:.0}", count / seconds));
+    report.measure(field::US_PER_HANDSHAKE, seconds * 1e6 / count);
+    report.measure(field::HANDSHAKES_PER_S, count / seconds);
     Ok(())
 }
 
@@ -602,10 +568,7 @@ mod tests {
                 work.blocking(memory, &mut phases, Work::connect_over)
                     .unwrap();
             } else {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                    .unwrap();
+                let runtime = crate::runtime::current().enable_time().build().unwrap();
                 runtime.block_on(work.tokio(memory, &mut phases)).unwrap();
             }
         }
@@ -614,7 +577,7 @@ mod tests {
 
 #[test]
 fn excessive_lists_are_usage() {
-    for (entries, offers) in [(MAX_ENTRIES + 1, 0), (0, MAX_OFFERS + 1)] {
+    for (entries, offers) in [(1025, 0), (0, 65)] {
         let mut args = Args::parse(&[
             "--side".into(),
             "server".into(),
@@ -626,7 +589,9 @@ fn excessive_lists_are_usage() {
             "1".into(),
         ])
         .unwrap();
-        assert!(Plan::parse(&mut args).is_err());
+        assert!(
+            crate::plan::preflight("ws-opening-peer", &mut args, &mut Report::default()).is_err()
+        );
         assert_eq!(args.failure_code(), 2.into());
     }
 }

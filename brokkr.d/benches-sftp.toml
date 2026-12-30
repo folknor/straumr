@@ -1,3 +1,4 @@
+# Generated from devtools/bench/catalog by scripts/bench_inventory.py
 # -- sftp: the decoder, transfers, requests about files, and sessions
 #
 # All but two are ranked on the measured child's wall over fixed work.
@@ -7,7 +8,7 @@
 #
 # What --driver, --transport, --clock and --rtt say is the same in every bench
 # that has them:
-#   driver     blocking, or tokio on one runtime on one thread
+#   driver     blocking, or tokio-current on one runtime on one thread
 #   transport  io: a server thread in the instrument that keeps no data and
 #              counts and checks what it is asked for; process: the installed
 #              OpenSSH sftp-server, with files in the iteration directory.
@@ -27,7 +28,7 @@
 sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }
 
 [bench_params.sftp_driver]
-driver = { choices = ["blocking", "tokio"], default = "blocking", help = "which driver of the crate" }
+driver = { choices = ["blocking", "tokio-current"], default = "blocking", help = "which driver of the crate" }
 
 [bench_params.sftp_clock]
 clock = { choices = ["own", "tokio"], default = "own", help = "own: the driver's time; tokio, blocking driver only: a runtime on another thread keeps the time" }
@@ -52,9 +53,10 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP reply decoding: the Decoder on a built stream, or a whole in-process download"
-version = 3
-date = 2026-12-29
+version = 4
+date = 2026-12-30
 changelog = [
+  { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-21, note = "First version" },
     { version = 2, date = 2026-12-21, note = "The decoder takes the feed itself and joins only cut bodies: planned_bodies_* and planned_bytes_* replace the compaction plan" },
     { version = 3, date = 2026-12-29, note = "Check both ends of each session write against the prime-period file used by sftp-transfer" },
@@ -73,15 +75,16 @@ uses = ["build", "sftp_server"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
 description = "Idle SFTP sessions: wake-ups and CPU, or how long what reads their stderr takes to stop"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-21, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Start stderr holds together after session setup" },
 ]
 params.case = { choices = ["idle", "stop-to-join"], default = "idle", help = "idle: hold sessions open and observe; stop-to-join: close sessions whose stderr a descendant holds" }
 # Without a default, so that runs from before it was there still pair.
-params.driver = { choices = ["blocking", "tokio"], help = "which driver of the crate (default blocking)" }
+params.driver = { choices = ["blocking", "tokio-current"], help = "which driver of the crate (default blocking)" }
 params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions held open" }
 params.seconds = { integer = "u32", min = 1, max = 3600, help = "idle case: observation seconds (default 60)" }
 params.hold = { integer = "u32", min = 1, max = 600, help = "stop-to-join case: seconds the descendant holds stderr, and the longest the window waits (default 20)" }
@@ -93,9 +96,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io", "sftp_transfer"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of large files, by driver, server, chunk size and window"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
 ]
@@ -111,9 +115,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_process", "sftp_transfer"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP uploads and downloads of many small files, one after another"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use explicit iteration scratch and synthetic names for memory transfers" },
 ]
@@ -129,9 +134,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP requests of one round trip each: stat, chmod or rename"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
@@ -146,9 +152,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP listings of a directory with many entries"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
@@ -163,9 +170,10 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_io"]
 rustflags = [{ from_param = "build" }]
 description = "Letting go of remote files that were open for writing: closed one by one, or dropped"
-version = 2
-date = 2026-12-29
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
     { version = 1, date = 2026-12-25, note = "First version" },
     { version = 2, date = 2026-12-29, note = "Use the explicit iteration scratch directory" },
 ]
@@ -181,9 +189,11 @@ profile = "release"
 uses = ["build", "sftp_driver", "sftp_server", "sftp_clock", "sftp_process"]
 rustflags = [{ from_param = "build" }]
 description = "SFTP sessions that open and close, one after another or many at once, beside others"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-30
+changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 1, date = 2026-12-25, note = "First version" }]
 params.sessions = { integer = "u32", min = 1, help = "sessions in all, a multiple of concurrency (default 20480)" }
 params.concurrency = { integer = "u32", min = 1, max = 256, default = "1", help = "how many go through this at once" }
 params.beside = { integer = "u32", min = 1, max = 256, help = "process transport: sessions that are there the whole time (default none)" }
@@ -197,7 +207,9 @@ uses = ["build", "sftp_driver", "sftp_server"]
 rustflags = [{ from_param = "build" }]
 iterations = 1
 description = "Closing SFTP sessions whose server ignores the end of its input, with the default options"
-version = 1
-date = 2026-12-25
-changelog = [{ version = 1, date = 2026-12-25, note = "First version" }]
+version = 2
+date = 2026-12-30
+changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 1, date = 2026-12-25, note = "First version" }]
 params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions closed at once" }

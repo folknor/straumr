@@ -15,12 +15,13 @@
 
 use super::app::{Helper, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_CONNECTIONS, Shape};
+use super::{Common, Shape};
 use crate::common::{Args, Markers, Outcome, Report, observe};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_diagnostics::Event;
 use straumr_server::web::App;
 use straumr_server::{BodyLimit, FinalStatus, ListenerEvent, Method, Response};
@@ -52,40 +53,18 @@ fn hear(event: Event) {
     }
 }
 
-/// As many as have a source address of their own, with some to spare.
-const MOST: u64 = 8_000_000;
-
 const CONTENT: &[u8] = &[super::wire::FILL; 64];
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
-    let mode = args.choice("mode", &["churn", "queue", "evict"])?;
-    let closer = args.choice("closer", &["client", "leaver", "server"])?;
-    let clients = args.bounded("clients", 1, 1024)?;
-    let places = args.bounded("places", 1, MAX_CONNECTIONS)?;
-    let connections = args.bounded("connections", 1, MOST)?;
-    let wait_us = args.bounded("wait-us", 1, 10_000_000)?;
+    let mode = args.string("mode")?;
+    let closer = args.string("closer")?;
+    let clients = args.u64("clients")?;
+    let places = args.u64("places")?;
+    let connections = args.u64("connections")?;
+    let wait_us = args.u64("wait-us")?;
     let evicts = mode == "evict";
-    if connections < clients {
-        return Err(args.reject(format!(
-            "--connections {connections}: at least one for each client"
-        )));
-    }
-    if mode == "queue" && places >= clients {
-        return Err(args.reject(format!("--places {places}: nobody queues among {clients}")));
-    }
-    if mode != "queue" && places < 2 * clients {
-        return Err(args.reject(format!("--places {places}: twice --clients or more")));
-    }
-    if closer == "server" && common.h2 {
-        return Err(args.reject("--closer server: for HTTP/1.1"));
-    }
-    if closer != "client" && evicts {
-        return Err(args.reject(format!("--closer {closer}: not where nobody closes")));
-    }
-
     args.finish()?;
-    crate::network::own(report)?;
     observe(hear)?;
     super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
@@ -173,20 +152,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
                 "{made} evictions, {closed} connections closed and {survivors} left"
             ));
         }
-        report.put("spare_evictions", closed - warmup - connections);
+        report.measure(field::SPARE_EVICTIONS, closed - warmup - connections);
     }
     if tally.placed.most() > places {
         return Err(format!("{} in {places} places", tally.placed.most()));
     }
-    report.put("mode", &mode);
-    report.put("closer", closer);
-    report.put("clients", clients);
-    report.put("places", places);
-    report.put("connections", connections);
-    report.put("evictions", evicted);
+    report.describe(field::MODE, &mode);
+    report.describe(field::CLOSER, closer);
+    report.measure(field::CLIENTS, clients);
+    report.measure(field::PLACES, places);
+    report.measure(field::ASKED_CONNECTIONS, connections);
+    report.measure(field::EVICTIONS, evicted);
     if mode == "queue" {
-        report.put("wait_us", wait_us);
-        report.put("most_placed", tally.placed.most());
+        report.measure(field::WAIT_US, wait_us);
+        report.measure(field::MOST_PLACED, tally.placed.most());
         serving::put_late(report, &helper);
     }
     Ok(())

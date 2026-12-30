@@ -21,6 +21,7 @@
 //! the decoder took.
 
 use std::time::Duration;
+use straumr_bench::figure::field;
 
 use straumr_sftp::proto::{Decoder, MAX_PACKET, Message, Reply, kinds};
 
@@ -40,14 +41,11 @@ const CYCLE: usize = 16 * 1024 * 1024;
 
 /// Runs the decoder arm.
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let feed = usize::try_from(args.bounded("feed", 64, 1048576)?).map_err(|e| e.to_string())?;
+    let feed = usize::try_from(args.u64("feed")?).map_err(|e| e.to_string())?;
     let packet = args.string("packet")?;
-    let offset = args.choice("offset", &["aligned", "straddle"])?;
+    let offset = args.string("offset")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    if !(64..=1024 * 1024).contains(&feed) {
-        return Err(args.reject(format!("--feed {feed}: expected 64 to 1048576 bytes")));
-    }
     let payloads = payloads(&packet).map_err(|e| args.reject(e))?;
     let straddle = offset == "straddle";
 
@@ -94,21 +92,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ));
     }
     let fed = cycle as u64 * cycles;
-    report.put("feed", feed);
-    report.put("packet", packet);
-    report.put("offset", offset);
-    report.put("bytes", fed);
-    report.put("payload_bytes", payload);
-    report.put("messages", messages);
-    report.put("feeds", feeds_per_cycle * cycles);
-    report.put("cycle_bytes", cycle);
-    report.put("cycle_packets", totals.len());
-    report.put("cycles", cycles);
-    report.put("planned_bodies_in_place", plan.in_place * cycles);
-    report.put("planned_bytes_in_place", plan.bytes_in_place * cycles);
-    report.put("planned_bodies_joined", plan.joined * cycles);
-    report.put("planned_bytes_joined", plan.bytes_joined * cycles);
-    report.put("gib_per_s", format!("{:.3}", gib_per_s(fed, window)));
+    report.measure(field::FEED, feed);
+    report.describe(field::PACKET, packet);
+    report.describe(field::OFFSET, offset);
+    report.measure(field::OBSERVED_BYTES, fed);
+    report.measure(field::PAYLOAD_BYTES, payload);
+    report.measure(field::OBSERVED_MESSAGES, messages);
+    report.measure(field::FEEDS, feeds_per_cycle * cycles);
+    report.measure(field::CYCLE_BYTES, cycle);
+    report.measure(field::CYCLE_PACKETS, totals.len());
+    report.measure(field::CYCLES, cycles);
+    report.measure(field::PLANNED_BODIES_IN_PLACE, plan.in_place * cycles);
+    report.measure(field::PLANNED_BYTES_IN_PLACE, plan.bytes_in_place * cycles);
+    report.measure(field::PLANNED_BODIES_JOINED, plan.joined * cycles);
+    report.measure(field::PLANNED_BYTES_JOINED, plan.bytes_joined * cycles);
+    report.measure(field::GIB_PER_S, gib_per_s(fed, window));
     phases.finish(report);
     Ok(())
 }

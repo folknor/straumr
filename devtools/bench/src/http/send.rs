@@ -29,14 +29,12 @@ use super::{ANSWER, PAYLOAD, Peer, Wire, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use straumr_bench::figure::field;
 use straumr_http::{BlockingClient, Body, HeaderMap, Method, Request};
 
 /// Requests sent in setup, once the session is up: the pool, the HPACK
 /// tables and the allocator's free lists settle before the window.
 const WARMUP: u64 = 1000;
-
-/// The most fields `--headers` takes.
-const MAX_HEADERS: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyKind {
@@ -99,9 +97,6 @@ impl Shape {
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
     let fields = args.u64("headers")?;
-    if fields > MAX_HEADERS {
-        return Err(args.reject(format!("--headers {fields}: at most {MAX_HEADERS}")));
-    }
     let body = match args.choice("body", super::SEND_BODIES)?.as_str() {
         "sized" => BodyKind::Sized,
         "expect" => BodyKind::Expect,
@@ -109,10 +104,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let requests = args.u64("requests")?;
     args.finish()?;
-    crate::network::own(report)?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
 
     let mut phases = Phases::start(markers);
     let peer = Peer::start(wire, "--send", body.name())?;
@@ -136,23 +127,23 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     peer.finish()?;
     phases.finish(report);
-    report.text("protocol", wire.name());
-    report.put("headers", fields);
-    report.put("body", body.name());
+    report.describe(field::ASKED_PROTOCOL, wire.name());
+    report.measure(field::HEADERS, fields);
+    report.describe(field::BODY, body.name());
     let body_bytes = if body == BodyKind::None {
         0
     } else {
         PAYLOAD.len()
     };
-    report.put("body_bytes", body_bytes);
-    report.put("response_bytes", ANSWER.len());
-    report.put("requests", requests);
-    report.put("warmup_requests", WARMUP);
-    report.put("connections_dialed", dialed_setup + dialed_window);
-    report.put("window_dials", dialed_window);
-    report.put(
-        "us_per_request",
-        format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64),
+    report.measure(field::BODY_BYTES, body_bytes);
+    report.measure(field::RESPONSE_BYTES, ANSWER.len());
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::WARMUP_REQUESTS, WARMUP);
+    report.measure(field::CONNECTIONS_DIALED, dialed_setup + dialed_window);
+    report.measure(field::WINDOW_DIALS, dialed_window);
+    report.measure(
+        field::US_PER_REQUEST,
+        window.as_secs_f64() * 1e6 / requests as f64,
     );
     Ok(())
 }

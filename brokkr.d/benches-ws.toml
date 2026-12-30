@@ -1,3 +1,4 @@
+# Generated from devtools/bench/catalog by scripts/bench_inventory.py
 # -- ws: WebSocket messages in volume, openings, and blocking connections at rest
 #
 # ws-messages and ws-handshake do fixed work through straumr_ws's drivers, the
@@ -13,13 +14,14 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "WebSocket messages over one connection, by driver, side, direction, size and way to receive and send"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
-params.driver = { choices = ["blocking", "tokio", "tokio-split"], default = "blocking", help = "blocking: over a TimedSocket; tokio: on a current-thread runtime; tokio-split: its two halves in two tasks" }
+params.driver = { choices = ["blocking", "tokio-current", "tokio-split"], default = "blocking", help = "blocking: over a TimedSocket; tokio-current: on a current-thread runtime; tokio-split: its two halves in two tasks" }
 params.side = { choices = ["server", "client"], default = "server", help = "the measured end; a client masks what it sends, a server unmasks what it receives" }
 params.flow = { choices = ["echo", "recv", "send"], default = "echo", help = "echo: a closed loop, latency; recv, send: one way, as fast as it goes" }
 params.content = { choices = ["text", "wide", "binary", "ping"], default = "text", help = "text: ASCII; wide: UTF-8 of two to four bytes a character; ping: Pings, answered by the connection itself" }
@@ -40,19 +42,20 @@ profile = "release"
 uses = ["build"]
 rustflags = [{ from_param = "build" }]
 description = "Opening handshakes of a WebSocket server or client, one after another over one stream"
-version = 3
-date = 2026-12-28
+version = 4
+date = 2026-12-30
 changelog = [
+  { version = 4, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 3, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 2, date = 2026-12-25, note = "No blocking server in memory: it accepts on a socket only" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]
-params.driver = { choices = ["blocking", "tokio"], default = "blocking", help = "the driver that accepts or connects" }
+params.driver = { choices = ["blocking", "tokio-current"], default = "blocking", help = "the driver that accepts or connects" }
 params.side = { choices = ["server", "client"], default = "server", help = "the measured end" }
 params.entries = { integer = "u32", min = 0, max = 1024, default = "0", help = "server: this many hosts, origins and subprotocols in the policy, the last of each matching; 0: the default policy" }
 params.offers = { integer = "u32", min = 0, max = 64, default = "2", help = "subprotocols the client offers, the last one known to the server" }
 params.transport = { choices = ["tcp", "memory"], default = "tcp", help = "tcp: a peer process over loopback; memory: no socket and no peer, not for the blocking server" }
-params.handshakes = { integer = "u64", min = 1, default = "1000000", help = "handshakes in the window (11 to 14 us each over tcp in calibration, 2 to 4 in memory, where ten million make a steady run)" }
+params.handshakes = { integer = "u64", max = 9007199254740991, min = 1, default = "1000000", help = "handshakes in the window (11 to 14 us each over tcp in calibration, 2 to 4 in memory, where ten million make a steady run)" }
 
 [bench.ws-blocking-idle]
 script_file = "../benches/ws/ws-blocking-idle.lua"
@@ -64,9 +67,10 @@ rustflags = [{ from_param = "build" }]
 # the result.
 iterations = 1
 description = "Memory, reads, wakes and answers of blocking WebSocket connections at rest over a fixed observation"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "TCP runs in a network of its own, without the host's firewall" },
   { version = 1, date = 2026-12-25, note = "First version" },
 ]

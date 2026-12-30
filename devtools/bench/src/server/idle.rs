@@ -28,6 +28,7 @@
 
 mod peer;
 use peer::peer;
+use straumr_bench::figure::field;
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 use crate::process::{Process as Child, SpawnPeer as _};
@@ -38,7 +39,7 @@ use std::net::TcpListener;
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
 use std::pin::Pin;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
@@ -64,10 +65,9 @@ const HELD: Duration = Duration::from_millis(2500);
 const SETTLE: Duration = Duration::from_millis(4500);
 /// For the server to be rid of the first connection, and at most for its thread.
 const RETIRE: Duration = Duration::from_secs(2);
-const RETIRED: Duration = Duration::from_secs(10);
 /// What any one step may take before the run fails.
 fn step_limit() -> Duration {
-    straumr_test_support::patience() * 12
+    crate::process::Step::Start.limit()
 }
 /// How much longer than asked for the observation may last.
 const TOLERANCE: Duration = Duration::from_secs(1);
@@ -80,14 +80,6 @@ const STALLED: usize = 1024 * 1024;
 /// What a handler that has waited answers.
 const DONE: &[u8] = b"done";
 
-/// Clients have one address, which has about 28,000 ports for them.
-const MAX_CONNECTIONS: usize = 10_000;
-/// Where each connection has a thread.
-const MAX_THREADS: usize = 4096;
-/// Where each of them also keeps 200 KiB in the system. A watched one woke many times a second
-/// when this was set.
-const MAX_BUSY: usize = 1000;
-
 const PROTOCOL: &str = "bench-echo";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,7 +90,7 @@ enum Kind {
 }
 const KINDS: &[(&str, Kind)] = &[
     ("blocking", Kind::Blocking),
-    ("tokio", Kind::Tokio),
+    ("tokio-current", Kind::Tokio),
     ("callback", Kind::Callback),
 ];
 
@@ -148,44 +140,12 @@ struct Plan {
 }
 impl Plan {
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let plan = Self {
+        Ok(Self {
             server: named(args, "server", KINDS)?,
             state: named(args, "state", STATES)?,
-            h2: args.choice("protocol", &["h1", "h2"])? == "h2",
+            h2: args.string("protocol")? == "h2",
             connections: usize::try_from(args.u64("connections")?).map_err(|e| e.to_string())?,
-        };
-        plan.check().map_err(|e| args.reject(e))?;
-        Ok(plan)
-    }
-    /// The script has the same rules, which refuse a run before it is built.
-    fn check(self) -> Outcome {
-        let web = self.server != Kind::Callback;
-        let there = match self.state {
-            State::Idle | State::Sync => true,
-            State::Async | State::Stalled => web,
-            State::Watched => !web,
-            State::Session => self.server == Kind::Blocking,
-        };
-        if !there {
-            return Err("this server has no such state".to_owned());
-        }
-        if self.h2 && !(web && matches!(self.state, State::Idle | State::Async | State::Sync)) {
-            return Err("HTTP/2 is for idle, async and sync on the web servers".to_owned());
-        }
-        let most = if matches!(self.state, State::Watched | State::Stalled) {
-            MAX_BUSY
-        } else if self.server == Kind::Callback || self.state == State::Sync {
-            MAX_THREADS
-        } else {
-            MAX_CONNECTIONS
-        };
-        if !(1..=most).contains(&self.connections) {
-            return Err(format!(
-                "--connections {}: 1 to {most} here",
-                self.connections
-            ));
-        }
-        Ok(())
+        })
     }
     /// Room for all connections, so that none has to make way for another.
     fn places(self) -> usize {
@@ -204,13 +164,12 @@ impl Plan {
     }
 }
 
+#[path = "../generated/server_idle.rs"]
+mod commands;
+
 /// This bench's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
-        "server-idle" => observe(args, report, markers),
-        "server-idle-peer" => peer(args),
-        _ => return None,
-    })
+    commands::run(name, args, report, markers)
 }
 
 /// Byte `at` of every long body. The period is no power of two, so a block that is
@@ -495,9 +454,7 @@ impl Running {
         server.admission = plan.admission();
         server.worker_idle_timeout = WORKER_IDLE;
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = crate::runtime::current().enable_all().build()?;
         let serve = async move {
             let stopped = async { drop(rx.await) };
             match door {
@@ -590,14 +547,9 @@ struct Clients {
     answers: crate::process::Lines,
 }
 impl Clients {
-    fn start(plan: Plan, address: &str) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut child = Command::new(exe)
-            .args(["server-idle-peer", "--address", address])
-            .args(["--server", name_of(KINDS, &plan.server)])
-            .args(["--state", name_of(STATES, &plan.state)])
-            .args(["--protocol", plan.protocol()])
-            .args(["--connections", &plan.connections.to_string()])
+    fn start(mut command: std::process::Command, address: &str) -> Result<Self, Failure> {
+        let mut child = command
+            .args(["--address", address])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -756,24 +708,24 @@ fn each(kib: usize, baseline: usize, connections: usize) -> Result<i64, Failure>
 }
 
 fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    let command = crate::process::Role::ServerIdlePeer.with_plan(args)?;
     let plan = Plan::parse(args)?;
-    let seconds = args.bounded("seconds", 1, 600)?;
+    let seconds = args.u64("seconds")?;
     args.finish()?;
-    crate::network::own(report)?;
     let observation = Duration::from_secs(seconds);
     let n = plan.connections;
 
     let mut phases = Phases::start(markers);
     let shared = Arc::new(Shared::default());
     let mut server = Running::start(plan, &shared).map_err(|e| format!("starting: {e}"))?;
-    let mut clients = Clients::start(plan, &server.address)?;
+    let mut clients = Clients::start(command, &server.address)?;
     std::thread::sleep(RETIRE);
     let fresh = switches()?.len();
     clients.order("warm")?;
     std::thread::sleep(RETIRE);
     // A thread that it has started for good is in the baseline.
     let start = Instant::now();
-    while switches()?.len() > fresh && start.elapsed() < RETIRED {
+    while switches()?.len() > fresh && start.elapsed() < crate::process::Step::Drain.limit() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let threads_baseline = switches()?.len();
@@ -865,62 +817,68 @@ fn observe(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     server.finish()?;
     phases.finish(report);
 
-    report.put("server", name_of(KINDS, &plan.server));
-    report.put("state", name_of(STATES, &plan.state));
-    report.text("protocol", plan.protocol());
-    report.put("connections", n);
-    report.put("observation_s", seconds);
-    report.put(
-        "knob_idle_buffer_bytes",
+    report.describe(field::SERVER, name_of(KINDS, &plan.server));
+    report.describe(field::STATE, name_of(STATES, &plan.state));
+    report.describe(field::ASKED_PROTOCOL, plan.protocol());
+    report.measure(field::ASKED_CONNECTIONS, n);
+    report.measure(field::OBSERVATION_S, window.as_secs_f64());
+    report.measure(
+        field::KNOB_IDLE_BUFFER_BYTES,
         Config::default().idle_buffer_bytes,
     );
-    report.put("resident_baseline_kib", baseline);
+    report.measure(field::RESIDENT_BASELINE_KIB, baseline);
     let share = |bytes: i64| Ok::<_, Failure>(bytes / i64::try_from(n).map_err(|e| e.to_string())?);
     if let Some(live) = &before.live {
-        report.put("live_bytes_per_connection", share(live.bytes)?);
-        report.put("live_sizes", &live.sizes);
+        report.measure(field::LIVE_BYTES_PER_CONNECTION, share(live.bytes)?);
+        report.describe(field::LIVE_SIZES, &live.sizes);
     }
     if let Some(((warm, live), threads, took)) = warm {
-        report.put("threads_warm", threads);
+        report.measure(field::THREADS_WARM, threads);
         if let Some(live) = live {
-            report.put("live_warm_bytes_per_connection", share(live.bytes)?);
-            report.put("live_warm_sizes", live.sizes);
+            report.measure(field::LIVE_WARM_BYTES_PER_CONNECTION, share(live.bytes)?);
+            report.describe(field::LIVE_WARM_SIZES, live.sizes);
         }
-        report.put("round_ms", millis(took));
-        report.put("resident_warm_kib", warm);
-        report.put("warm_bytes_per_connection", each(warm, baseline, n)?);
+        report.measure(field::ROUND_MS, millis(took));
+        report.measure(field::RESIDENT_WARM_KIB, warm);
+        report.measure(field::WARM_BYTES_PER_CONNECTION, each(warm, baseline, n)?);
     }
-    report.put("resident_start_kib", before.resident);
-    report.put("resident_end_kib", after.resident);
-    report.put("bytes_per_connection", each(before.resident, baseline, n)?);
-    report.put(
-        "end_bytes_per_connection",
+    report.measure(field::RESIDENT_START_KIB, before.resident);
+    report.measure(field::RESIDENT_END_KIB, after.resident);
+    report.measure(
+        field::BYTES_PER_CONNECTION,
+        each(before.resident, baseline, n)?,
+    );
+    report.measure(
+        field::END_BYTES_PER_CONNECTION,
         each(after.resident, baseline, n)?,
     );
     if let Some(trimmed) = trimmed {
-        report.put("trimmed_bytes_per_connection", each(trimmed, baseline, n)?);
+        report.measure(
+            field::TRIMMED_BYTES_PER_CONNECTION,
+            each(trimmed, baseline, n)?,
+        );
     }
-    report.put("threads_baseline", threads_baseline);
-    report.put("threads_start", before.switches.len());
-    report.put("threads_end", after.switches.len());
+    report.measure(field::THREADS_BASELINE, threads_baseline);
+    report.measure(field::THREADS_START, before.switches.len());
+    report.measure(field::THREADS_END, after.switches.len());
     let gone = |of: &Sample, from: &Sample| {
         let missing = |thread: &&Task| !from.switches.contains_key(*thread);
         of.switches.keys().filter(missing).count()
     };
-    report.put("threads_seen_only_at_start", gone(&before, &after));
-    report.put("threads_seen_only_at_end", gone(&after, &before));
-    report.put("cpu_ticks", after.ticks.saturating_sub(before.ticks));
+    report.measure(field::THREADS_SEEN_ONLY_AT_START, gone(&before, &after));
+    report.measure(field::THREADS_SEEN_ONLY_AT_END, gone(&after, &before));
+    report.measure(field::CPU_TICKS, after.ticks.saturating_sub(before.ticks));
     let switched: u64 = after
         .switches
         .iter()
         .filter_map(|(thread, count)| Some(count.saturating_sub(*before.switches.get(thread)?)))
         .sum();
     let scanned = after.at - before.at;
-    report.put("voluntary_switches", switched);
-    report.put("switches_over_ms", millis(scanned));
-    report.put(
-        "voluntary_switches_per_connection_s",
-        format!("{:.4}", switched as f64 / n as f64 / scanned.as_secs_f64()),
+    report.measure(field::VOLUNTARY_SWITCHES, switched);
+    report.measure(field::SWITCHES_OVER_MS, millis(scanned));
+    report.measure(
+        field::VOLUNTARY_SWITCHES_PER_CONNECTION_S,
+        switched as f64 / n as f64 / scanned.as_secs_f64(),
     );
     Ok(())
 }

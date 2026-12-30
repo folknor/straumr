@@ -50,13 +50,14 @@
 -- whole run, at least one for each new connection, and all others still answer after
 -- the window.
 --
---   brokkr bench server-connect --driver blocking,tokio,tokio-multi
+--   brokkr bench server-connect --driver blocking,tokio-current,tokio-multi
 --   brokkr bench server-connect --mode evict --places 64,1024,4096
 --   brokkr bench server-connect --mode queue --clients 256 --places 32
 --   brokkr bench server-connect --tls yes --protocol h1,h2
 --   brokkr bench server-connect --tls yes --closer client,leaver
 
 local result = require("result")
+local contract = require("catalog")("server-connect")
 
 local NAMES = {
     "driver", "cores", "protocol", "tls", "mode", "closer", "clients", "places",
@@ -72,7 +73,7 @@ local function connections_for(params)
     end
     local n = CONNECTIONS
     if params.tls == "yes" then n = n / 3 end
-    if params.driver == "tokio" then n = n / 2 end
+    if params.driver == "tokio-current" then n = n / 2 end
     if params.mode == "evict" then
         n = n / (1 + tonumber(params.places) / 1024)
     end
@@ -82,41 +83,16 @@ local function connections_for(params)
     return math.max(math.floor(n), tonumber(params.clients))
 end
 
-function validate(params)
-    local clients, places = tonumber(params.clients), tonumber(params.places)
-    if connections_for(params) < clients then
-        fail("--connections " .. params.connections .. ": at least one for each of --clients " .. clients)
-    end
-    if params.mode == "queue" and places >= clients then
-        fail("--mode queue: --places " .. places .. " leaves none of --clients " .. clients .. " waiting")
-    end
-    if params.mode ~= "queue" and places < 2 * clients then
-        fail("--mode " .. params.mode .. ": --places has to be twice --clients or more")
-    end
-    if params.closer == "server" and params.protocol == "h2" then
-        fail("--closer server is for HTTP/1.1")
-    end
-    if params.closer ~= "client" and params.mode == "evict" then
-        fail("--closer " .. params.closer .. ": not with --mode evict, where nobody closes")
-    end
+function validate(params, keys)
+    contract.check(params, keys, { connections = connections_for(params, keys) })
 end
 
 function bench(params, keys)
     local argv = {
         connections = string.format("%d", connections_for(params)),
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }
-    for _, name in ipairs(NAMES) do argv[name] = params[name] end
-    local r = binary_with(result.options(nil), "server-connect", argv):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "connections", "answered",
-        "evictions", "survivors", "requests_per_s", "server_cpu_us_per_request",
-        "client_cpu_ms", "client_busiest_thread", "latency_p50_us",
-        "latency_p99_us", "connect_p50_us", "handshake_p50_us", "request_p50_us",
-        "rss_open_kib", "rss_peak_kib",
-    }, keys)
+    local r = contract.run(result.options(nil), params, keys, argv):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(NAMES) do
         local got = child[string.gsub(name, "-", "_")]
         if (name ~= "wait-us" or params.mode == "queue") and tostring(got) ~= params[name] then

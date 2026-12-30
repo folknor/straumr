@@ -16,6 +16,7 @@
 //! what the instrument itself allocates between the two calls.
 
 use crate::alloc::{self, Allocated};
+use crate::figure::field;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -130,109 +131,7 @@ pub fn counters(
     Ok(values)
 }
 
-/// The result block, printed in insertion order when the instrument returns.
-/// A key given twice is a bug in the instrument and fails it.
-#[derive(Default)]
-pub struct Report {
-    lines: Vec<(String, String, bool)>,
-}
-
-impl Report {
-    /// Keep the original display precision of measured decimal quantities.
-    pub fn put(&mut self, key: &str, value: impl std::fmt::Display) {
-        self.lines.push((key.to_owned(), value.to_string(), false));
-    }
-
-    /// Labels retain their spelling and type even when they look numeric.
-    pub fn text(&mut self, key: &str, value: impl std::fmt::Display) {
-        self.lines.push((key.to_owned(), value.to_string(), true));
-    }
-
-    fn frame(&self) -> Result<String, Failure> {
-        use std::fmt::Write as _;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut block = String::from("@straumr-v1 begin\n");
-        for (key, value, label) in &self.lines {
-            if key.is_empty()
-                || key.len() > 128
-                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(format!("invalid report key {key:?}"));
-            }
-            if !seen.insert(key.as_str()) {
-                return Err(format!("report key {key} given twice"));
-            }
-            if value.contains(['\n', '\r', '\0']) {
-                return Err(format!("invalid value for {key}"));
-            }
-            let text = *label
-                || value
-                    .strip_prefix('0')
-                    .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit));
-            let tag = match value.parse::<f64>() {
-                _ if text => 's',
-                Ok(n) if n.is_finite() => 'n',
-                Ok(_) => return Err(format!("non-finite {key}")),
-                Err(_) => 's',
-            };
-            writeln!(block, "@straumr-v1 {tag} {key}={value}").map_err(|e| e.to_string())?;
-            if block.len() > 512 * 1024 {
-                return Err("instrument report exceeds 512 KiB".into());
-            }
-        }
-        writeln!(block, "@straumr-v1 end {}", seen.len()).map_err(|e| e.to_string())?;
-        Ok(block)
-    }
-
-    pub fn emit(self) -> Outcome {
-        if self.lines.is_empty() {
-            return Ok(());
-        }
-        let frame = self.frame()?;
-        std::io::stderr()
-            .lock()
-            .write_all(frame.as_bytes())
-            .map_err(|e| e.to_string())
-    }
-}
-
-#[test]
-fn explicit_labels_keep_their_type_for_every_cpu_count_and_float_spelling() {
-    for label in ["", "3", "0,12", "inf", "nan"] {
-        let mut report = Report::default();
-        report.text("label", label);
-        assert_eq!(
-            report.frame().unwrap(),
-            format!("@straumr-v1 begin\n@straumr-v1 s label={label}\n@straumr-v1 end 1\n")
-        );
-    }
-}
-
-#[test]
-fn peer_report_rejects_invalid_fields_before_printing() {
-    for (key, value) in [
-        ("", "x"),
-        ("a=b", "x"),
-        ("a", "one\ntwo"),
-        ("a", "one\rtwo"),
-        ("a", "NaN"),
-    ] {
-        let mut r = Report::default();
-        r.put(key, value);
-        assert!(r.frame().is_err());
-    }
-    let mut r = Report::default();
-    r.put("id", "001");
-    r.text("label", "123");
-    r.put("path", "a=b");
-    r.put("n", 2);
-    assert_eq!(
-        r.frame().unwrap(),
-        "@straumr-v1 begin\n@straumr-v1 s id=001\n@straumr-v1 s label=123\n@straumr-v1 s path=a=b\n@straumr-v1 n n=2\n@straumr-v1 end 4\n"
-    );
-    r.put("n", 3);
-    assert!(r.frame().is_err());
-}
+pub use crate::figure::{Origin, Report, Unit};
 
 /// The brokkr marker FIFO named in `BROKKR_MARKER_FIFO`, when there is one.
 /// Each marker is one whole line written with one `write`, or dropped:
@@ -365,17 +264,17 @@ impl<'a> Phases<'a> {
         };
         let teardown = (opened + window).elapsed();
         self.markers.mark("TEARDOWN_END");
-        report.put("markers_complete", u8::from(self.markers.complete()));
-        report.put("setup_ms", millis(opened - self.started));
-        report.put("window_ms", millis(window));
-        report.put("teardown_ms", millis(teardown));
+        report.measure(field::MARKERS_COMPLETE, u8::from(self.markers.complete()));
+        report.measure(field::SETUP_MS, millis(opened - self.started));
+        report.measure(field::WINDOW_MS, millis(window));
+        report.measure(field::TEARDOWN_MS, millis(teardown));
         if let Some((allocated, sizes)) = sample {
-            report.put("window_allocations", allocated.allocations);
-            report.put("window_reallocations", allocated.reallocations);
-            report.put("window_allocated_bytes", allocated.bytes);
-            report.put("window_peak_bytes", allocated.peak_bytes);
-            report.put("window_retained_bytes", allocated.retained_bytes);
-            report.text("window_sizes", sizes.made());
+            report.measure(field::WINDOW_ALLOCATIONS, allocated.allocations);
+            report.measure(field::WINDOW_REALLOCATIONS, allocated.reallocations);
+            report.measure(field::WINDOW_ALLOCATED_BYTES, allocated.bytes);
+            report.measure(field::WINDOW_PEAK_BYTES, allocated.peak_bytes);
+            report.measure(field::WINDOW_RETAINED_BYTES, allocated.retained_bytes);
+            report.describe(field::WINDOW_SIZES, sizes.made());
         }
     }
 }
@@ -411,8 +310,8 @@ pub fn observe(_observer: fn(straumr_diagnostics::Event)) -> Outcome {
 }
 
 /// Milliseconds with three decimals.
-pub fn millis(d: Duration) -> String {
-    format!("{:.3}", d.as_secs_f64() * 1e3)
+pub fn millis(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
 }
 
 /// Reads a fixture file the bench bound as an input.

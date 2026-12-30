@@ -8,7 +8,7 @@
 
 use super::shape::{self, Answers, Flow, Plan};
 use super::wire::wire_limit;
-use crate::common::{Args, Failure, Outcome, Report};
+use crate::common::{Args, Failure, Origin, Outcome, Report, Unit};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -24,11 +24,8 @@ pub struct Peer {
 }
 
 impl Peer {
-    pub fn start(name: &str, args: &[String]) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut child = Command::new(exe)
-            .arg(name)
-            .args(args)
+    pub fn start(mut command: Command) -> Result<Self, Failure> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -73,7 +70,34 @@ impl Peer {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| format!("the peer said {line:?}"))?;
-            report.put(key, value);
+            match key {
+                "peer_checked"
+                | "exchanges_due"
+                | "exchanges_done"
+                | "keepalive_pings"
+                | "neglected_connections" => {
+                    report.number(
+                        key,
+                        Origin::Observed,
+                        Unit::Count,
+                        value.parse::<u64>().map_err(|e| e.to_string())?,
+                    );
+                }
+                "first_answer_p50_us"
+                | "first_answer_p99_us"
+                | "last_answer_p50_us"
+                | "last_answer_p99_us"
+                | "round_p50_us"
+                | "round_p99_us" => {
+                    report.number(
+                        key,
+                        Origin::Derived,
+                        Unit::Micros,
+                        value.parse::<f64>().map_err(|e| e.to_string())?,
+                    );
+                }
+                _ => return Err(format!("unknown WebSocket peer field {key}")),
+            }
         }
         Ok(())
     }

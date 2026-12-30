@@ -1,3 +1,4 @@
+# Generated from devtools/bench/catalog by scripts/bench_inventory.py
 # -- crypto: handshakes and records in memory, public-key operations, digests
 # and constant-time comparison
 #
@@ -108,9 +109,10 @@ key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "
 [bench.tls-bulk]
 script_file = "../benches/crypto/tls-bulk.lua"
 description = "Application data one way through an in-memory TLS client/server pair, one forced suite"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: seal and open of a fixed byte count through Connection, suite forced on both sides" },
 ]
 target = "straumr-bench"
@@ -119,14 +121,15 @@ uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
 params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones; the script says which sizes reach which ChaCha20 and Poly1305 code" }
-params.bytes = { integer = "u64", min = 1, help = "plaintext bytes moved in the window, a multiple of record-bytes; unset, the script's per-suite default" }
+params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "plaintext bytes moved in the window, a multiple of record-bytes; unset, the script's per-suite default" }
 
 [bench.tls-handshake]
 script_file = "../benches/crypto/tls-handshake.lua"
 description = "Fresh full TLS 1.2 ECDHE-ECDSA handshakes offering AES-GCM and ChaCha20 in a chosen order"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: a fixed count of full handshakes, no resumption, counting the suite each selected" },
 ]
 target = "straumr-bench"
@@ -134,14 +137,15 @@ profile = "release"
 uses = ["crypto_build", "crypto_mask", "tls_identity"]
 rustflags = [{ from_param = "build" }]
 params.order = { choices = ["aes-first", "chacha-first"], default = "aes-first", help = "the client's offer order of the two ECDHE-ECDSA AEAD suites" }
-params.count = { integer = "u64", min = 1, default = "300000", help = "handshakes in the window (about a minute at the 200 us a handshake pair took in calibration)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "300000", help = "handshakes in the window (about a minute at the 200 us a handshake pair took in calibration)" }
 
 [bench.tls-key-exchange]
 script_file = "../benches/crypto/tls-key-exchange.lua"
 description = "TLS 1.3 ClientHellos or whole handshakes, by the groups the client sends key shares for"
-version = 1
-date = 2026-12-22
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-22, note = "Added: a fixed count of first ClientHellos or full handshakes against a server that takes one group" },
 ]
 target = "straumr-bench"
@@ -151,14 +155,15 @@ rustflags = [{ from_param = "build" }]
 params.work = { choices = ["client-hello", "handshake"], default = "client-hello", help = "client-hello: only what a client does before it connects; handshake: both sides, to the end" }
 params.shares = { choices = ["hybrid", "hybrid-p384", "p384"], default = "hybrid-p384", help = "the groups the first ClientHello has key shares for; the offer is the same for all" }
 params.server = { choices = ["hybrid", "p384", "x25519"], default = "hybrid", help = "the one group the server accepts; without a share for it there is a retry" }
-params.count = { integer = "u64", min = 1, default = "50000", help = "ClientHellos or handshakes in the window" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "50000", help = "ClientHellos or handshakes in the window" }
 
 [bench.tls-negotiation]
 script_file = "../benches/crypto/tls-negotiation.lua"
 description = "Whole TLS handshakes by the versions, group and identity of the ends, with client authentication, or refused"
-version = 2
-date = 2026-12-28
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-28, note = "Other certificates for the client" },
   { version = 1, date = 2026-12-25, note = "Added: a fixed count of handshakes between two Connections, each held to what the first one settled" },
 ]
@@ -172,14 +177,15 @@ params.client-auth = { choices = ["no", "yes"], default = "no", help = "yes: the
 params.outcome = { choices = ["completed", "no-group", "unknown-issuer", "no-certificate"], default = "completed", help = "how it ends: no-group (the client has P-256 alone), unknown-issuer (the client refuses the server) or no-certificate (the server refuses the client)" }
 params.client-root = { from = "data.tls_identity.{identity}.client-root", default_only = true, help = "the CA of the client (bound from identity)" }
 params.client-leaf = { from = "data.tls_identity.{identity}.client-leaf", default_only = true, help = "the client certificate (bound from identity)" }
-params.count = { integer = "u64", min = 1, help = "handshakes in the window; unset, the script's default for the outcome and identity" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "handshakes in the window; unset, the script's default for the outcome and identity" }
 
 [bench.signature]
 script_file = "../benches/crypto/signature.lua"
 description = "Sign, verify or generate a key as a TLS 1.3 handshake does, on one or more threads that share the key"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: LocalSigner and the signature registry over fixed keys, messages and randomness" },
 ]
 target = "straumr-bench"
@@ -192,7 +198,7 @@ params.op = { choices = ["sign", "verify", "keygen"], default = "sign", help = "
 params.key = { from = "data.signature_key", default = "ecdsa-p256", help = "the kind of key" }
 params.pem = { from = "data.signature_key.{key}", default_only = true, help = "the RSA key, none for the others (bound from key)" }
 params.threads = { integer = "u32", min = 1, max = 256, default = "1", help = "threads that share the key and split the count evenly" }
-params.count = { integer = "u64", min = 1, help = "operations of all threads together, a multiple of threads; unset, the script's default for the key and operation, the same for every number of threads" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "operations of all threads together, a multiple of threads; unset, the script's default for the key and operation, the same for every number of threads" }
 
 # The feature came with this commit. "The observer" in benches.toml says what older
 # builds have.
@@ -203,9 +209,10 @@ features = []
 [bench.key-agreement]
 script_file = "../benches/crypto/key-agreement.lua"
 description = "One end of an X25519, P-256 or P-384 key exchange: a new key, its share and the secret"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: straumr_crypto::ec, the only way to a P-256 exchange, which no server of straumr-tls takes" },
 ]
 target = "straumr-bench"
@@ -213,14 +220,16 @@ profile = "release"
 uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.group = { choices = ["x25519", "p256", "p384"], default = "p256", help = "the curve" }
-params.count = { integer = "u64", min = 1, help = "key exchanges in the window; unset, the script's default for the group" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "key exchanges in the window; unset, the script's default for the group" }
 
 [bench.p256-arithmetic]
 script_file = "../benches/crypto/p256-arithmetic.lua"
 description = "P-256 field multiplication and squaring or projective point addition and doubling"
-version = 1
-date = 2026-12-29
-changelog = [{ version = 1, date = 2026-12-29, note = "Fixed public operands with an independent fixed-base check" }]
+version = 2
+date = 2026-12-30
+changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
+  { version = 1, date = 2026-12-29, note = "Fixed public operands with an independent fixed-base check" }]
 target = "straumr-bench"
 profile = "release"
 uses = ["crypto_build", "crypto_mask"]
@@ -231,9 +240,10 @@ params.count = { integer = "u32", min = 1, default = "10000000", help = "operati
 [bench.digest]
 script_file = "../benches/crypto/digest.lua"
 description = "One streaming hash over a fixed byte count through straumr_crypto::hash"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: SHA-1, SHA-2, SHA3-256 and SHAKE128 over a fixed byte count in fixed-size updates" },
 ]
 target = "straumr-bench"
@@ -242,14 +252,15 @@ uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
 params.chunk = { integer = "u32", min = 1, default = "16384", help = "bytes per update call" }
-params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a multiple of chunk; unset, the script's per-algorithm default" }
+params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "bytes hashed in the window, a multiple of chunk; unset, the script's per-algorithm default" }
 
 [bench.chacha20poly1305]
 script_file = "../benches/crypto/chacha20poly1305.lua"
 description = "ChaCha20-Poly1305 over messages of one size, or its cipher or authenticator alone"
-version = 1
-date = 2026-12-28
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-28, note = "Added: the parts through straumr_crypto::bench and the AEAD through its public API" },
 ]
 target = "straumr-bench"
@@ -258,14 +269,15 @@ uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.part = { choices = ["chacha20", "poly1305", "both"], default = "poly1305", help = "what to run: the cipher, the authenticator, or the AEAD" }
 params.message = { integer = "u32", min = 1, default = "16384", help = "bytes per message; the script says which sizes reach which code" }
-params.bytes = { integer = "u64", min = 1, help = "bytes in the window, a multiple of message; unset, the script's default for the part" }
+params.bytes = { integer = "u64", max = 9007199254740991, min = 1, help = "bytes in the window, a multiple of message; unset, the script's default for the part" }
 
 [bench.mlkem]
 script_file = "../benches/crypto/mlkem.lua"
 description = "A fixed count of ML-KEM-768 or -1024 keygen, encapsulate or decapsulate through straumr_crypto::mlkem"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { date = 2026-12-25, note = "Added --set 1024. Without it the work, and what runs pair on, is as before" },
   { version = 1, date = 2026-12-21, note = "Added: deterministic ML-KEM-768 operations, the public caller of the multi-lane Keccak" },
 ]
@@ -275,14 +287,15 @@ uses = ["crypto_build", "crypto_mask"]
 rustflags = [{ from_param = "build" }]
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
 params.set = { choices = ["1024"], help = "ML-KEM-1024; unset, ML-KEM-768, whose runs then go on from the earlier ones" }
-params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
 
 [bench.ct-eq]
 script_file = "../benches/crypto/ct-eq.lua"
 description = "A fixed count of [u8]::ct_eq comparisons of one length, equal or not"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: ct_eq over a batch of opaque buffer pairs" },
 ]
 target = "straumr-bench"
@@ -291,4 +304,4 @@ uses = ["crypto_build"]
 rustflags = [{ from_param = "build" }]
 params.len = { integer = "u32", min = 1, default = "48", help = "bytes per comparison: 16, 32, 48, 64, or a tail length such as 47" }
 params.equal = { choices = ["yes", "no"], default = "yes", help = "yes: the pairs match; no: they differ in the last byte" }
-params.count = { integer = "u64", min = 1, help = "comparisons in the window; unset, 240e9 / len, so every length compares about the same bytes" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "comparisons in the window; unset, 240e9 / len, so every length compares about the same bytes" }

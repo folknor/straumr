@@ -3,6 +3,8 @@
 //! record layer.
 
 use crate::common::{Args, Markers, Outcome, Report};
+#[cfg(straumr_bench)]
+use straumr_bench::figure::field;
 
 /// The parts are reached through `straumr_crypto::bench`, which other builds do not have.
 #[cfg(not(straumr_bench))]
@@ -12,7 +14,7 @@ pub fn run(_args: &mut Args, _report: &mut Report, _markers: &Markers) -> Outcom
 
 #[cfg(straumr_bench)]
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    use super::{filler, put_kernels, seed, to_usize, whole_units};
+    use super::{filler, put_kernels, seed, to_usize};
     use crate::common::Phases;
     use std::hint::black_box;
     use straumr_crypto::Zeroizing;
@@ -22,11 +24,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     /// What a TLS 1.3 record has for associated data: its header.
     const AAD: [u8; 5] = [23, 3, 3, 0, 0];
 
-    let part = args.choice("part", &["chacha20", "poly1305", "both"])?;
+    let part = args.string("part")?;
     let message_bytes = args.u64("message")?;
     let bytes = args.u64("bytes")?;
     args.finish()?;
-    let messages = whole_units(args, bytes, message_bytes, "--bytes")?;
+    let messages = bytes / message_bytes;
     let len = to_usize(args, "message", message_bytes)?;
     let mut phases = Phases::start(markers);
     let nonce = |i: u64| {
@@ -47,10 +49,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err("the cipher alone gave another ciphertext than the AEAD".to_owned());
     }
     let [chacha20, poly1305] = ChaChaPoly1305Parts::kernels(len);
-    report.put("part", part.as_str());
-    report.put("message", message_bytes);
-    report.put("chacha20_at_size", chacha20);
-    report.put("poly1305_at_size", poly1305);
+    report.describe(field::PART, part.as_str());
+    report.measure(field::MESSAGE, message_bytes);
+    report.describe(field::CHACHA20_AT_SIZE, chacha20);
+    report.describe(field::POLY1305_AT_SIZE, poly1305);
     put_kernels(report);
 
     let mut fold = 0u8;
@@ -76,9 +78,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     }
     phases.close_window();
-    report.put("bytes", bytes);
-    report.put("messages", messages);
-    report.put("fold", black_box(fold ^ buffer[0]));
+    report.measure(field::ASKED_BYTES, bytes);
+    report.measure(field::DERIVED_MESSAGES, messages);
+    report.measure(field::FOLD, black_box(fold ^ buffer[0]));
     phases.finish(report);
     Ok(())
 }

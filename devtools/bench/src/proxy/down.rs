@@ -24,26 +24,14 @@ use super::support::{Counted, Dials, client, config, exchange, through};
 use crate::common::{Args, Markers, Outcome, Report, millis};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_http::Config;
 use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
 
-/// The connector's own limit is above it, or the deadline would not be the
-/// caller's.
-const MAX_DEADLINE_MS: u64 = 8900;
-const MAX_FOLLOWING: u64 = 100_000;
-
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let silence = args.choice("silence", &["connect", "reply"])?;
+    let silence = args.string("silence")?;
     let deadline = args.u64("deadline-ms")?;
-    if !(100..=MAX_DEADLINE_MS).contains(&deadline) {
-        return Err(args.reject(format!(
-            "--deadline-ms {deadline}: 100 to {MAX_DEADLINE_MS}"
-        )));
-    }
     let following = args.u64("following")?;
-    if !(1..=MAX_FOLLOWING).contains(&following) {
-        return Err(args.reject(format!("--following {following}: 1 to {MAX_FOLLOWING}")));
-    }
 
     let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(Duration::ZERO)?;
@@ -100,21 +88,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     peer.finish()?;
     phases.finish(report);
-    report.put("silence", silence);
-    report.put("deadline_ms", deadline);
-    report.put("following", following);
-    report.put("first_ms", millis(first));
+    report.describe(field::SILENCE, silence);
+    report.measure(field::DEADLINE_MS, deadline);
+    report.measure(field::FOLLOWING, following);
+    report.measure(field::FIRST_MS, millis(first));
     let rest = window.saturating_sub(first);
-    report.put(
-        "following_ms_mean",
-        format!("{:.3}", rest.as_secs_f64() * 1e3 / following as f64),
+    report.measure(
+        field::FOLLOWING_MS_MEAN,
+        rest.as_secs_f64() * 1e3 / following as f64,
     );
-    report.put("following_ms_min", millis(least));
-    report.put("following_ms_max", millis(most));
-    report.put("silent_dials_first", silent_first);
-    report.put("silent_dials_following", asked - silent_first);
+    report.measure(field::FOLLOWING_MS_MIN, millis(least));
+    report.measure(field::FOLLOWING_MS_MAX, millis(most));
+    report.measure(field::SILENT_DIALS_FIRST, silent_first);
+    report.measure(field::SILENT_DIALS_FOLLOWING, asked - silent_first);
     // The number of the last of the following requests that asked it, or 0.
-    report.put("silent_last_asked_by", last_wait);
-    report.put("live_dials", dials.to(ports.proxy));
+    report.measure(field::SILENT_LAST_ASKED_BY, last_wait);
+    report.measure(field::LIVE_DIALS, dials.to(ports.proxy));
     Ok(())
 }

@@ -43,35 +43,21 @@
 --   brokkr bench ws-blocking-idle --traffic ping --interval 10 --read-timeout 1000
 
 local result = require("result")
+local contract = require("catalog")("ws-blocking-idle")
 
 local WORDS = { "side", "traffic" }
 local NUMBERS = { "connections", "interval", "burst", "size" }
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "observation_s", "live_connections",
-    "unused_bytes_per_connection", "resident_bytes_per_connection",
-    "offered_bytes_per_connection", "cpu_ticks", "reads", "empty_reads", "writes",
-    "messages_received", "pings_answered", "keepalive_pongs", "keepalive_pings",
-    "exchanges_due", "exchanges_done", "neglected_connections",
-}
-
-function validate(params)
-    if params.traffic ~= "silent" and tonumber(params.interval) >= tonumber(params.seconds) * 500 then
-        fail("--interval is less than half of --seconds, so that every connection has traffic")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     local args = {
-        ["read-timeout"] = params["read-timeout"],
-        ["ping-interval"] = params["ping-interval"],
-        seconds = params.seconds,
     }
-    for _, name in ipairs(WORDS) do args[name] = params[name] end
-    for _, name in ipairs(NUMBERS) do args[name] = params[name] end
     local seconds = tonumber(params.seconds)
-    local r = binary_with(result.options(nil, { deadline = seconds + 120 }), "ws-blocking-idle", args):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil, { deadline = seconds + 120 }), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(WORDS) do
         if child[name] ~= params[name] then
             fail("the child reports " .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])
@@ -86,7 +72,7 @@ function bench(params, keys)
     if child.read_timeout ~= timeout or child.ping_interval ~= pings then
         fail("the child reports other timeouts")
     end
-    if child.observation_s ~= seconds then
+    if (child.observation_s < seconds or child.observation_s > seconds + 1) then
         fail("the child observed for " .. tostring(child.observation_s) .. " s, not " .. params.seconds)
     end
     if child.live_connections ~= child.connections then

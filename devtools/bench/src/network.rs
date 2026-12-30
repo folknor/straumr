@@ -17,6 +17,7 @@
 //! says so and the run fails.
 
 use crate::common::Outcome;
+use straumr_bench::figure::field;
 
 /// Starts this process again in a network of its own, unless it is there. It stays
 /// the same process, the one that is measured. Before anything else, since nothing
@@ -34,7 +35,7 @@ pub fn own(report: &mut crate::common::Report) -> Outcome {
             return Err("still in the network that was to be left".to_owned());
         }
         only_loopback()?;
-        report.put("isolation", "linux_net");
+        report.describe(field::ISOLATION, "linux_net");
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;

@@ -23,6 +23,7 @@
 --   brokkr bench --iterations 1 proxy-pac --work load --build allocations
 
 local result = require("result")
+local contract = require("catalog")("proxy-pac")
 
 -- What takes some seconds, by work and script.
 local COUNTS = {
@@ -32,24 +33,21 @@ local COUNTS = {
 
 -- What every run has to print. All that it prints is in the record, also load_us,
 -- which is there for --work load alone and is asked for below.
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "work", "count", "script_bytes",
-    "questions", "us_per_operation", "first_load_us", "start_rss_kib",
-    "load_peak_kib", "loaded_rss_kib", "window_start_kib", "window_peak_kib",
-}
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local count = params.count or COUNTS[params.work][keys.script]
     if count == nil then
         fail("--count is needed for the script " .. keys.script)
     end
-    local r = binary_with(result.options(nil, { deadline = 600 }), "proxy-pac", {
-        work = params.work,
-        script = params.script.file,
+    local r = contract.run(result.options(nil, { deadline = 600 }), params, keys, {
         count = count,
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     if child.work ~= params.work or child.count ~= tonumber(count) then
         fail("the child ran another workload")
     end

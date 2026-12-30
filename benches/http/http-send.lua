@@ -25,23 +25,15 @@
 --   brokkr bench http-send --protocol h1,h2 --headers 0,8,32
 
 local result = require("result")
+local contract = require("catalog")("http-send")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "protocol", "requests",
-    "connections_dialed", "window_dials", "us_per_request",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-send", {
-        protocol = params.protocol,
-        headers = params.headers,
-        body = params.body,
-        requests = params.requests,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
-    if child.requests ~= tonumber(params.requests) then
-        fail("the child made " .. tostring(child.requests) .. " requests, not " .. params.requests)
-    end
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     if child.protocol ~= params.protocol then
         fail("the child spoke " .. tostring(child.protocol) .. ", not " .. params.protocol)
     end

@@ -4,6 +4,7 @@
 use super::signature::key_name;
 use super::{Identity, put_kernels};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
+use straumr_bench::figure::field;
 use straumr_crypto::ec::CurveId;
 use straumr_tls::tls::{
     AlertDescription, CertificateReason, ClientAuth, ClientConfig, ClientPolicy, Connection, Error,
@@ -315,14 +316,8 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let versions_of = pick(args, "versions", VERSIONS, |v| v.name)?;
     let (group_name, group) = *pick(args, "group", GROUPS, |g| g.0)?;
     let (ending_name, ending) = *pick(args, "outcome", ENDINGS, |e| e.0)?;
-    let client_auth = args.choice("client-auth", &["no", "yes"])? == "yes";
+    let client_auth = args.string("client-auth")? == "yes";
     let count = args.u64("count")?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
-    if ending != Ending::Completed && (client_auth || group.is_some()) {
-        return Err(args.reject("a refusal needs the default groups and no client authentication"));
-    }
     let mut phases = Phases::start(markers);
     let (client_root, client_leaf) = (args.path("client-root")?, args.path("client-leaf")?);
     let key = args.path("key")?;
@@ -374,21 +369,24 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         .key
         .public_key()
         .ok_or("the key has no public half")?;
-    report.put("versions", versions_of.name);
-    report.put("group", group_name);
-    report.put("outcome", ending_name);
-    report.put("client_auth", if client_auth { "yes" } else { "no" });
-    report.put("identity", key_name(&public));
+    report.describe(field::VERSIONS, versions_of.name);
+    report.describe(field::GROUP, group_name);
+    report.describe(field::OUTCOME, ending_name);
+    report.describe(field::CLIENT_AUTH, if client_auth { "yes" } else { "no" });
+    report.describe(field::IDENTITY, key_name(&public));
     let profile = setting.private().map_or("public", |_| "private");
-    report.put("profile", profile);
+    report.describe(field::PROFILE, profile);
     let offer = client_config.offer();
-    report.put("client_versions", versions(offer.versions()));
-    report.put("client_groups", groups(&offer.groups));
-    report.put("client_shares", groups(&offer.first_shares));
-    report.put("server_versions", versions(server_config.versions()));
-    report.put("server_groups", groups(server_config.key_exchange_groups()));
-    report.put(
-        "server_asks_certificate",
+    report.describe(field::CLIENT_VERSIONS, versions(offer.versions()));
+    report.describe(field::CLIENT_GROUPS, groups(&offer.groups));
+    report.describe(field::CLIENT_SHARES, groups(&offer.first_shares));
+    report.describe(field::SERVER_VERSIONS, versions(server_config.versions()));
+    report.describe(
+        field::SERVER_GROUPS,
+        groups(server_config.key_exchange_groups()),
+    );
+    report.describe(
+        field::SERVER_ASKS_CERTIFICATE,
         if server_config.client_policy().is_some() {
             "yes"
         } else {
@@ -396,11 +394,11 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         },
     );
     if let Some(info) = &first.0 {
-        report.put("agreed_version", format!("{:?}", info.version()));
-        report.put("agreed_suite", info.cipher_suite().name());
-        report.put("agreed_group", info.group().name());
+        report.describe(field::AGREED_VERSION, format!("{:?}", info.version()));
+        report.describe(field::AGREED_SUITE, info.cipher_suite().name());
+        report.describe(field::AGREED_GROUP, info.group().name());
         if let Some(scheme) = info.peer_signature_scheme() {
-            report.put("server_scheme", format!("x{:04x}", scheme.codepoint()));
+            report.describe(field::SERVER_SCHEME, format!("x{:04x}", scheme.codepoint()));
         }
     }
     put_kernels(report);
@@ -421,10 +419,10 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         );
     }
     phases.close_window();
-    report.put("count", count);
-    report.put("retried", retried);
-    report.put("client_bytes", client_bytes);
-    report.put("server_bytes", server_bytes);
+    report.measure(field::COUNT, count);
+    report.measure(field::RETRIED, retried);
+    report.measure(field::CLIENT_BYTES, client_bytes);
+    report.measure(field::SERVER_BYTES, server_bytes);
     phases.finish(report);
     Ok(())
 }

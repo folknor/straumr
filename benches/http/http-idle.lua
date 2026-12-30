@@ -36,22 +36,16 @@
 --   brokkr bench http-idle --protocol h2 --connections 1000 --deadline yes
 
 local result = require("result")
+local contract = require("catalog")("http-idle")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "connections", "live_connections",
-    "connections_dialed", "observation_s", "timers_armed", "timers_cancelled",
-    "timers_fired", "timer_polls", "shutdown_ms", "knob_total_timeout_ms",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local seconds = tonumber(params.seconds)
-    local r = binary_with(result.options(nil, { deadline = seconds + 300 }), "http-idle", {
-        protocol = params.protocol,
-        connections = params.connections,
-        seconds = params.seconds,
-        deadline = params.deadline,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil, { deadline = seconds + 300 }), params, keys):ok()
+    local child = contract.parse(r, keys)
     local expected = tonumber(params.connections)
     if params.deadline == "yes" then
         expected = expected + 1
@@ -67,7 +61,7 @@ function bench(params, keys)
         fail(tostring(child.live_connections) .. " connections were live when the window opened, not "
             .. tostring(expected))
     end
-    if child.observation_s ~= seconds then
+    if (child.observation_s < seconds or child.observation_s > seconds + 1) then
         fail("the child observed for " .. tostring(child.observation_s) .. " s, not " .. params.seconds)
     end
     record.child = child

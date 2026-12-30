@@ -39,6 +39,7 @@
 --   brokkr bench server-upload --protocol h2 --connections 4 --depth 64 --route collected --places 4
 
 local result = require("result")
+local contract = require("catalog")("server-upload")
 
 local NAMES = {
     "driver", "cores", "protocol", "tls", "route", "framing", "size", "places",
@@ -65,7 +66,7 @@ local function requests_for(params)
     local slots = connections * tonumber(params.depth)
     local n = UPLOADS * BYTES_LIKE_AN_UPLOAD / (BYTES_LIKE_AN_UPLOAD + tonumber(params.size))
     if params.route == "multipart" then n = n / 3 end
-    if params.driver == "tokio" or slots < 16 or tonumber(params.cores) < 3 then
+    if params.driver == "tokio-current" or slots < 16 or tonumber(params.cores) < 3 then
         n = n / 3
     end
     local hold = tonumber(params["hold-us"])
@@ -76,40 +77,16 @@ local function requests_for(params)
     return each * connections
 end
 
-function validate(params)
-    local connections, depth = tonumber(params.connections), tonumber(params.depth)
-    local requests = requests_for(params)
-    if requests % connections ~= 0 or requests / connections < depth then
-        fail("--requests " .. requests .. " is no multiple of --connections with at least --depth for each")
-    end
-    if params.protocol == "h1" and depth > 1 then
-        fail("--depth " .. depth .. ": an upload on HTTP/1.1 has its connection for itself")
-    end
-    local slots, places = connections * depth, tonumber(params.places)
-    if params.route == "read-sync" and params.protocol == "h2" and places < slots
-        and depth * tonumber(params.size) >= CONNECTION_WINDOW then
-        fail("--route read-sync: uploads without a place could fill the window of their connection")
-    end
-    if params["hold-us"] ~= "0" and not has_places(params) then
-        fail("--hold-us: --route " .. params.route .. " has no place to hold")
-    end
+function validate(params, keys)
+    contract.check(params, keys, { requests = requests_for(params, keys) })
 end
 
 function bench(params, keys)
     local argv = {
         requests = string.format("%d", requests_for(params)),
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }
-    for _, name in ipairs(NAMES) do argv[name] = params[name] end
-    local r = binary_with(result.options(nil), "server-upload", argv):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "requests", "answered",
-        "mb_per_s", "server_cpu_us_per_request", "client_cpu_ms",
-        "client_busiest_thread", "first_done_ms", "latency_p50_us",
-        "latency_p99_us", "rss_open_kib", "rss_peak_kib",
-    }, keys)
+    local r = contract.run(result.options(nil), params, keys, argv):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(NAMES) do
         local got = child[string.gsub(name, "-", "_")]
         if (name ~= "places" or has_places(params)) and tostring(got) ~= params[name] then

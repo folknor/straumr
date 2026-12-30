@@ -14,6 +14,27 @@
 -- before that build does, whose wall would otherwise rank beside the others.
 
 local M = {}
+local metrics = require("metrics")
+
+local function metadata(key, value)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        fail("invalid metric " .. key)
+    end
+    if not metrics[key] then fail("undeclared metric " .. key) end
+    return metrics[key]
+end
+
+function M.metrics(values)
+    record.kv_figures = {}
+    for k, v in pairs(values) do record.kv_figures[k] = metadata(k, v) end
+    record.kv = values
+end
+
+function M.derive(child, key, value)
+    record.figures = record.figures or {}
+    record.figures[key] = metadata(key, value)
+    child[key] = value
+end
 
 -- What an instrument reports of its window in the allocations build.
 local COUNTED = {
@@ -22,7 +43,8 @@ local COUNTED = {
 }
 
 function M.parse(r, required, keys)
-    local child = {}
+    local child, figures = {}, {}
+    local version
     local tail = r.stderr_tail
     local framed = string.find(tail, "@straumr-", 1, true) ~= nil
     local started, ended, count = false, false, 0
@@ -35,19 +57,32 @@ function M.parse(r, required, keys)
         if not framed then
             local key, value = string.match(line, "^([%w_]+)=(.*)$")
             if key then add(key, tonumber(value) or value) end
-        elseif line == "@straumr-v1 begin" and not started then
+        elseif (line == "@straumr-v1 begin" or line == "@straumr-v2 begin") and not started then
+            version = string.sub(line, 11, 11)
             started = true
         elseif not started then
             if string.find(line, "@straumr-", 1, true) then fail("missing report start") end
         elseif ended then
             fail("output after final report")
         else
-            local total = string.match(line, "^@straumr%-v1 end (%d+)$")
+            local prefix = "^@straumr%-v" .. version .. " "
+            local total = string.match(line, prefix .. "end (%d+)$")
             if total then
                 if tonumber(total) ~= count then fail("incomplete report") end
                 ended = true
             else
-                local kind, key, value = string.match(line, "^@straumr%-v1 ([ns]) ([%w_]+)=(.*)$")
+                local kind, key, value
+                if version == "2" then
+                    local origin, unit
+                    origin, unit, key, value = string.match(line, prefix .. "(%a+) ([%w_]+) ([%w_]+)=(.*)$")
+                    if not key or (origin ~= "asked" and origin ~= "observed" and origin ~= "derived") then
+                        fail("invalid figure")
+                    end
+                    figures[key] = { origin = origin, unit = unit }
+                    kind = unit == "label" and "s" or "n"
+                else
+                    kind, key, value = string.match(line, prefix .. "([ns]) ([%w_]+)=(.*)$")
+                end
                 if not key then fail("invalid instrument report") end
                 if kind == "n" then
                     value = tonumber(value)
@@ -73,7 +108,8 @@ function M.parse(r, required, keys)
             end
         end
     end
-    return child
+    if version == "2" then record.figures = figures end
+    return child, version
 end
 
 -- The allocations of a window that did `ops` operations, for each of them, in
@@ -93,7 +129,7 @@ function M.per_op(child, ops)
     kv.bytes_per_op = child.window_allocated_bytes / ops
     kv.peak_bytes = child.window_peak_bytes
     kv.retained_bytes = child.window_retained_bytes
-    record.kv = kv
+    M.metrics(kv)
 end
 
 -- The instrument's options, for binary_with: the measured child, with the

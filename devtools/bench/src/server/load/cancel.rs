@@ -1,6 +1,7 @@
 //! One ordinary response and one cancelled handler per in-memory connection.
 //! Both endpoints run on one thread. No socket, external target or peer process.
 use crate::common::{Args, Markers, Outcome, Phases, Report};
+use crate::common::{Origin, Unit};
 use std::sync::{Arc, mpsc};
 use straumr_http_core::{
     Authority, OriginForm, Scheme,
@@ -19,7 +20,7 @@ use tokio::{
     sync::Notify,
 };
 
-async fn cycle(stage: &mut &'static str) -> Outcome {
+async fn cycle(stage: &mut &'static str) -> Result<(u64, u64), String> {
     let mut app = App::default();
     let ready = Arc::new(Notify::new());
     let started = std::sync::Arc::clone(&ready);
@@ -166,37 +167,48 @@ async fn cycle(stage: &mut &'static str) -> Outcome {
     if counts != (1, 1) {
         return Err(format!("cancellations and retirements: {counts:?}"));
     }
-    Ok(())
+    Ok(counts)
 }
 
-async fn checked_cycle() -> Outcome {
+async fn checked_cycle() -> Result<(u64, u64), String> {
     let mut stage = "setup";
-    tokio::time::timeout(straumr_test_support::patience(), cycle(&mut stage))
+    tokio::time::timeout(crate::process::Step::Drain.limit(), cycle(&mut stage))
         .await
         .map_err(|_| format!("server cancellation timed out during {stage}"))?
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let count = args.bounded("count", 1, 100000)?;
+    let count = args.u64("count")?;
     args.finish()?;
     let mut phases = Phases::start(markers);
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = crate::runtime::current()
         .enable_time()
         .build()
         .map_err(|e| e.to_string())?;
+    let mut completed = 0_u64;
+    let mut cancelled = 0;
+    let mut retired = 0;
     rt.block_on(async {
         checked_cycle().await?;
         phases.open_window();
         for _ in 0..count {
-            checked_cycle().await?;
+            let (resets, exhausted) = checked_cycle().await?;
+            completed += 1;
+            cancelled += resets;
+            retired += exhausted;
         }
         phases.close_window();
         Ok::<_, String>(())
     })?;
     drop(rt);
     phases.finish(report);
-    for field in ["connections", "completed", "cancelled", "retired"] {
-        report.put(field, count);
+    for (field, n) in [
+        ("connections", completed),
+        ("completed", completed),
+        ("cancelled", cancelled),
+        ("retired", retired),
+    ] {
+        report.number(field, Origin::Observed, Unit::Count, n);
     }
     Ok(())
 }

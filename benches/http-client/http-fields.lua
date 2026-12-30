@@ -19,27 +19,15 @@
 --   brokkr bench http-fields --huffman yes,no
 
 local result = require("result")
+local contract = require("catalog")("http-fields")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "fields", "requests", "heads",
-    "head_bytes", "us_per_request", "window_dials", "peer_requests",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-fields", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        fields = params.fields,
-        ["value-bytes"] = params["value-bytes"],
-        huffman = params.huffman,
-        index = params.index,
-        requests = params.requests,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local requests = tonumber(params.requests)
     if child.requests ~= requests or child.peer_requests ~= requests then
         fail("the child made " .. tostring(child.requests) .. " requests, not " .. params.requests)

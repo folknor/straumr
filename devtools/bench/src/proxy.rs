@@ -37,25 +37,18 @@ mod support;
 mod tunnel;
 
 use crate::common::{Args, Markers, Outcome, Report};
+use straumr_bench::figure::field;
+
+#[cfg(target_os = "linux")]
+#[path = "generated/proxy.rs"]
+mod commands;
 
 /// This family's subcommands.
 #[cfg(target_os = "linux")]
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    let result = match name {
-        "proxy-http" => http::run(args, report, markers),
-        "proxy-down" => down::run(args, report, markers),
-        "proxy-settings" => settings::run(args, report, markers),
-        #[cfg(feature = "pac")]
-        "proxy-pac" => pac::run(args, report, markers),
-        #[cfg(not(feature = "pac"))]
-        "proxy-pac" => Err("straumr-bench was built without its feature `pac`".to_owned()),
-        "proxy-tunnel" => tunnel::run(args, report, markers),
-        "proxy-open" => open::run(args, report, markers),
-        "proxy-peer" => peer::run(args),
-        _ => return None,
-    };
+    let result = commands::run(name, args, report, markers)?;
     if result.is_ok() && name != "proxy-peer" {
-        report.put("isolation", "linux_net_mount");
+        report.describe(field::ISOLATION, "linux_net_mount");
     }
     Some(result)
 }

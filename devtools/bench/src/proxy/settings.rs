@@ -23,16 +23,15 @@
 //! listed in, fails the run.
 
 use super::isolate;
+use crate::common::Unit;
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_proxy::{Origin, PacSource, Resolver, Route, SystemSettings, Target, WithCauses};
 
-const MAX_PROFILES: u64 = 256;
-/// Four helpers one after another have to be done within a lookup's 3 s.
-const MAX_LINGER_MS: u64 = 600;
 /// Readings of setup.
 const WARMUP: u64 = 5;
 
@@ -200,19 +199,10 @@ fn is_expected(answer: &str, profiles: u64, target: &Target, read: &SystemSettin
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let answer = args.choice("answer", &["gnome", "first", "last", "none", "idle"])?;
+    let answer = args.string("answer")?;
     let profiles = args.u64("profiles")?;
-    if !(1..=MAX_PROFILES).contains(&profiles) {
-        return Err(args.reject(format!("--profiles {profiles}: 1 to {MAX_PROFILES}")));
-    }
     let linger = args.u64("linger-ms")?;
-    if linger > MAX_LINGER_MS {
-        return Err(args.reject(format!("--linger-ms {linger}: at most {MAX_LINGER_MS}")));
-    }
     let reads = args.u64("reads")?;
-    if reads == 0 {
-        return Err(args.reject("--reads must be positive"));
-    }
 
     let (scratch, mut phases) = isolate::start(args, Some(HELPERS), markers)?;
     let shell = args.string("helper-shell")?;
@@ -273,7 +263,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     for (kind, (after, before)) in KINDS.iter().zip(after.iter().zip(before)) {
         let count = after - before;
         all += count;
-        report.put(&format!("starts_{kind}"), count);
+        report.number(
+            &format!("starts_{kind}"),
+            crate::common::Origin::Observed,
+            Unit::Count,
+            count,
+        );
     }
     if after[KINDS.len() - 1] > 0 {
         return Err("a helper was asked something that it does not know".to_owned());
@@ -281,17 +276,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     if all < reads {
         return Err(format!("{reads} readings with {all} starts"));
     }
-    report.put("answer", answer);
-    report.put("profiles", profiles);
-    report.put("linger_ms", linger);
-    report.put("reads", reads);
-    report.put("starts", all);
-    let per = |n: f64, of: u64| format!("{:.3}", n / of as f64);
-    report.put("starts_per_read", per(all as f64, reads));
+    report.describe(field::ANSWER, answer);
+    report.measure(field::PROFILES, profiles);
+    report.measure(field::LINGER_MS, linger);
+    report.measure(field::READS, reads);
+    report.measure(field::STARTS, all);
+    let per = |n: f64, of: u64| n / of as f64;
+    report.measure(field::STARTS_PER_READ, per(all as f64, reads));
     let ms = window.as_secs_f64() * 1e3;
-    report.put("ms_per_read", per(ms, reads));
-    report.put(
-        "overhead_ms_per_start",
+    report.measure(field::MS_PER_READ, per(ms, reads));
+    report.measure(
+        field::OVERHEAD_MS_PER_START,
         per(ms - (linger * all) as f64, all),
     );
     Ok(())

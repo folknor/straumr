@@ -17,34 +17,19 @@
 --   brokkr bench --dry-run tls-key-exchange --work handshake --server x25519
 
 local result = require("result")
+local contract = require("catalog")("tls-key-exchange")
 
 function validate(params, keys)
-    if keys.identity == "mldsa65" then
-        fail("--identity mldsa65 needs the private policy, which only tls-negotiation has")
-    end
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(params.mask), "tls-key-exchange", {
-        work = params.work,
-        shares = params.shares,
-        server = params.server,
-        count = params.count,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-    }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "work", "shares", "server", "identity",
-        "count", "retried", "hello_bytes",
-    }, keys)
+    local r = contract.run(result.options(params.mask), params, keys):ok()
+    local child = contract.parse(r, keys)
     if child.work ~= params.work or child.shares ~= params.shares or child.server ~= params.server then
         fail("the child ran other work than was asked for")
     end
     local count = tonumber(params.count)
-    if child.count ~= count then
-        fail("the child ran " .. tostring(child.count) .. " times, not " .. count)
-    end
     -- The names of the shares contain those of the groups in them.
     local shared = string.find(params.shares, params.server, 1, true) ~= nil
     local retried = (params.work == "handshake" and not shared) and count or 0

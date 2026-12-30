@@ -132,16 +132,16 @@ end)
 -- ---- http-callers
 
 local CALLERS = report {
-    driver = "tokio", protocol = "h2", callers = 64, requests = 2000, requests_per_caller_least = 3,
+    driver = "tokio-multi", protocol = "h2", callers = 64, requests = 2000, requests_per_caller_least = 3,
     requests_per_caller_most = 30, mean_in_flight = "63.50", dials_held = 1, p50_us = "90.0",
     p99_us = "400.0", max_us = "900.0", window_dials = 0, peer_accepted = 0, peer_requests = 2000,
     peer_peak_open = 4, peer_connections_used = 1, polls_per_send = "9.100",
 }
-local STALLED = { "--driver", "tokio", "--dial", "stalled", "--streams", "4", "--requests", "2000" }
+local STALLED = { "--driver", "tokio-multi", "--dial", "stalled", "--streams", "4", "--requests", "2000" }
 
 test("http-callers passes its params and keeps the latencies", function()
     local r = completes("http-callers", STALLED, CALLERS, {
-        driver = "tokio", protocol = "h2", callers = "64", streams = "4", idle = "8",
+        driver = "tokio-multi", protocol = "h2", callers = "64", streams = "4", idle = "8",
         dial = "stalled", size = "1024", requests = "2000",
     })
     assert(r.record.child.p99_us == 400, "p99_us")
@@ -224,7 +224,7 @@ test("http-cancel lets a budget end connections and HTTP/1.1 dial for each", fun
         { ["end"] = "fault", ended = 10, exchanges_lost = 90 }, "only 10")
     fails("http-cancel", { "--requests", "100", "--end", "fault", "--complete", "1" }, CANCEL,
         { ["end"] = "fault" }, "accounted for")
-    fails("http-cancel", { "--requests", "100", "--driver", "tokio" }, CANCEL, nil, "another workload")
+    fails("http-cancel", { "--requests", "100", "--driver", "tokio-multi" }, CANCEL, nil, "another workload")
     fails("http-cancel", { "--requests", "100", "--protocol", "h1" }, CANCEL,
         { protocol = "h1", window_dials = 50 }, "used again")
     fails("http-cancel", { "--requests", "100", "--protocol", "h1" }, CANCEL,
@@ -244,9 +244,9 @@ test("http-cancel has fewer exchanges where each takes a connection", function()
 end)
 
 test("http-cancel in rounds keeps its connection and accounts for every late frame", function()
-    local params = { "--end", "early", "--driver", "tokio", "--requests", "96", "--late", "10", "--lag", "300" }
+    local params = { "--end", "early", "--driver", "tokio-multi", "--requests", "96", "--late", "10", "--lag", "300" }
     local function told(changed)
-        local lines = { ["end"] = "early", driver = "tokio", requests = 96, ended = 96, peer_resets = 96,
+        local lines = { ["end"] = "early", driver = "tokio-multi", requests = 96, ended = 96, peer_resets = 96,
             peer_late_sent = 0, peer_late_pending = 960 }
         for key, value in pairs(changed) do lines[key] = value end
         return lines
@@ -260,8 +260,8 @@ test("http-cancel refuses parameters that do not go together", function()
     refuses("http-cancel", { "--protocol", "h1", "--end", "reset" }, "no streams")
     refuses("http-cancel", { "--protocol", "h1", "--requests", "25001" }, "a connection each")
     refuses("http-cancel", { "--end", "early" }, "Tokio driver")
-    refuses("http-cancel", { "--end", "early", "--driver", "tokio", "--requests", "17" }, "multiple")
-    refuses("http-cancel", { "--end", "early", "--driver", "tokio", "--complete", "1" }, "without --complete")
+    refuses("http-cancel", { "--end", "early", "--driver", "tokio-multi", "--requests", "17" }, "multiple")
+    refuses("http-cancel", { "--end", "early", "--driver", "tokio-multi", "--complete", "1" }, "without --complete")
     refuses("http-cancel", { "--end", "fault", "--late", "1" }, "head or early")
     refuses("http-cancel", { "--size", "65535", "--late", "1" }, "65535 bytes")
 end)
@@ -343,4 +343,12 @@ end)
 test("http-stale leaves the race of a close behind the answer open", function()
     completes("http-stale", { "--requests", "100", "--close", "behind" }, STALE, { close = "behind" },
         { close = "behind", failures = 3, peer_requests = 101 })
+end)
+
+test("http preflight rejects work before a child starts", function()
+    for _, ms in ipairs({ "800", "1000", "1200" }) do
+        refuses("http-burst", { "--pause-ms", ms }, "ambiguous")
+    end
+    refuses("http-burst", { "--callers", "1", "--bursts", "16777217" }, "256 MiB")
+    refuses("http-connect", { "--tls", "yes", "--identity", "mldsa65" }, "private policy")
 end)

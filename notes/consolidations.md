@@ -2298,78 +2298,14 @@ that the frame numbers are named only in `server/h2.rs`, and privately. Its own 
   the wire, asks, and puts it back, and `server.rs` works the room out by comparing `full.until`. Give
   `Wire` a `next(Way)`.
 
-## CON-203 - Which values and combinations a bench accepts
+## CON-205 - Keep legacy fixture directory names distinct from key identities
 
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-Owners today: `integer/min/max/choices` in TOML, `validate()` in Lua, `Args::bounded`/`choice` and hand-written checks in Rust, and for
-`ws-messages` `scripts/ws_workload.py`. `benches.toml` says so itself: "Keep parameter bounds and choices aligned with
-devtools/bench/src ... A mismatch rejects a value at one boundary."
-
-They already differ:
-
-| Bench | Only in TOML or Lua | Only in Rust |
-|---|---|---|
-| `http-burst` | `pause-ms` <= 50000 | a pause of 800 to 1200 ms is refused (`callers.rs::UNDECIDED`). The script's comment mentions it, `validate` does not, so it fails only after build and start |
-| `ws-blocking-idle` | `read-timeout`, `ping-interval` <= 600000; `interval` below half of `seconds` | |
-| `tls-connect` | `wait-us` <= 1000000, `abandoned` <= 1024 | |
-| `http-body` | `read` <= 1 MiB, `pause-us` <= 1 s, `peer-window` <= 16 MiB | |
-| `http-cancel` | `complete` <= 1000, `lag` <= 100000 | |
-| `http-callers`, `http-stale` | `size` <= 16 MiB, `after` <= 1000000 | |
-| `signature`, `tls-bulk` | `threads` <= 256, `record-bytes` <= 16384 | |
-| `server-bodies` | at most 4096 MiB held in all | |
-| `tls-handshake` | identity must be `ecdsa-p256` | any ECDSA identity will do, P-384 included |
-| `tls-negotiation` | all rules on private profiles and hybrid groups | checks only that the versions came out as asked |
-| `tls-bulk` and others | `mldsa65` refused by five scripts, each in its own `validate` | |
-| `http-*`, `server-*` | nothing: `--tls yes --identity mldsa65` passes validation and fails late | `http_client.rs::identity` refuses it |
-
-Rules written twice, in agreement for now: `server-idle` (state/server/protocol/connections), `http-reply` (512 fields a batch),
-`http-cancel` (25000, 65535, 1024), `server-connect`, `server-upload`, `http-callers`, `proxy-tunnel`, `tls-stream`, `ws-handshake`, all
-of `sftp-*`.
-
-What keeps them in step is weak. `bench_inventory.py::sftp_errors` looks for literal source text such as
-`args.bounded("rtt-ms", 0, 1000)` and `chunk = tonumber(params.chunk) * plan.kib,`. It covers one family and breaks on formatting. The projection for `ws-messages` is the right idea with the wrong owner: Python holds rules as strings, turns `&&` into `and` by
-replacement, and generates `ws/domain.rs` with `flow: &str, content: &str, side: &str`, so `Plan` turns its enums back into strings to have them
-judged.
-
-Single owner: STR-369.
-
-## CON-204 - What `--driver tokio` means
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-The same word selects different things, and every family decides for itself:
-
-| Family | `tokio` | other spellings |
-|---|---|---|
-| `http_client.rs` | multi-thread, 4 workers | `tokio-current` is one thread |
-| `server/load.rs` | current-thread | `tokio-multi` is multi-thread |
-| `server/idle.rs`, `http/reply.rs`, `sftp`, `ws/messages.rs`, `ws/handshake.rs` | current-thread | `tokio-split` |
-| `tls_stream/data.rs` | none in memory; 2 workers over TCP | `futures-io` |
-| `tls_stream/connect.rs` | up to 4 workers | `futures-io` |
-| `proxy/tunnel.rs` | current-thread, and the parameter is `--api` | `async` |
-| `ws/idle.rs` | all CPUs, no parameter | |
-
-So `tokio` in `http-callers` is what `server-reply` calls `tokio-multi`. There are seven enums named `Driver` or `Kind`, and four
-workloads that match on the raw string. Only the load benches and `ws-idle` report how many workers there were. Owner: one
-`Runtime { Blocking, CurrentThread, MultiThread { workers } }` beside the crate-specific interface axis, one spelling, one constructor, always in the
-record. Runs under the old spelling do not pair, so this goes with a version bump.
-
-## CON-205 - What kind of key this is, and what it is called
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-- `crypto/signature.rs::key_name` lowercases `Debug` output, unknown is `unknown`;
-- `pki.rs::key_name` spells the names out, unknown is `other`;
-- `crypto.rs::Identity::kind` says `ecdsa`, `rsa`, `mldsa`;
-- `fixtures.rs::Kind::name` says `ecdsa`, `ecdsa-p384`, `rsa`, `rsa3072`, `mldsa65`, where `rsa` is 2048 and `ecdsa` P-256;
-- directories, TOML keys, and tables in `signature.lua` (`SCHEMES`, also in `signature.rs::Kind::scheme`), `web-verify.lua` (`ISSUER_KEY`),
-  `tls-negotiation.lua`, `cert-issue.lua`, `key-load.lua`.
-
-They disagree now: `identity` in a record is `ecdsa` from `tls-bulk`, `tls-handshake` and `tls-key-exchange`, and `ecdsa-p256` from
-`tls-negotiation`, for the same file. The first cannot tell `rsa2048` from `rsa3072` runs. `tls-stream`, `tls-connect`, `tls-idle`, `http-*` and
-`server-*` do not say at all which key was used. Owner: `enum KeyKind` in the bench library, with name, scheme and fixture directory,
-derived from the loaded key.
+The instruments identify loaded keys consistently, and the signature workload shares its
+scheme and key table with Lua. The fixture generator still has historical names like rsa
+and ecdsa for directories and deterministic seed inputs. Those names cannot be changed
+as report labels without changing the generated files. Separate seed and directory
+identifiers from key identities in the generator, and check the PKI fixture-specific
+issuer and subject expectations against the generated manifest.
 
 ## CON-206 - Who may sign with a key, and how an identity is loaded
 
@@ -2391,17 +2327,6 @@ and `tls_key_exchange`), `crypto/negotiation.rs::Exchange::run` (until neither h
 completion), `pki/web.rs::Server::handshake` (until both are complete). So `tls-handshake` leaves whatever follows the handshake unsent and
 uncounted, while `tls-negotiation` includes it. Both call the result a whole handshake, and both report allocations and time for one.
 Whichever is meant should be decided once and named.
-
-## CON-208 - How long until a peer counts as stuck
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-`patience() * 6` (`http.rs`, `http_client.rs`, `proxy/peer.rs`, `ws/wire.rs`, `process.rs::Lines::rest`), `* 12` (`serving.rs`, `server/idle.rs`), `* 3`
-(`http_client/peer.rs`, `callers.rs`, `sftp/sessions.rs`, `sftp/idle.rs`), `* 1` (`Process::finish`, `cancel.rs`), 60 s fixed (`server/load/client.rs::STUCK`),
-90 s fixed (`ws/idle.rs`), 30 s fixed (`http/reply.rs`, `proxy/pac.rs`), 10 s fixed (`proxy/tunnel.rs`, `server/idle.rs::RETIRED`). The fixed ones ignore
-`STRAUMR_TEST_PATIENCE`. A longer patience meant for a slow machine leaves the generator's 60 s watchdog in force. BUG-163 is the case where the guard is
-applied to something that is not a step. Owner: `peer::Step { Start, Reply, Drain }` with a duration each, and "during the window" as a separate state
-judged by progress.
 
 ## CON-209 - Whether a run is isolated, and by what
 

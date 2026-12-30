@@ -31,6 +31,7 @@
 --   brokkr bench --iterations 1 x509-parse --case all --build allocations --count 100
 
 local result = require("result")
+local contract = require("catalog")("x509-parse")
 
 local DEFAULT_COUNT = {
     ["cert-leaf"] = 7600000,
@@ -44,20 +45,20 @@ local DEFAULT_COUNT = {
     ["ocsp-delegated"] = 5600000,
 }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.case]
     if count == nil then
         fail("no default count for " .. keys.case .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "x509-parse", {
+    local r = contract.run(result.options(nil), params, keys, {
         case = keys.case,
-        input = params.input.file,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "case", "input_bytes", "items" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.case ~= keys.case then
         fail("the instrument ran case " .. tostring(child.case) .. ", not " .. keys.case)
     end

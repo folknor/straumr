@@ -5,24 +5,18 @@ use super::content::Content;
 use super::heads::{HEADS, name, value};
 use super::{Bench, Driver, Files, WARMUP, Wire, get};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
-
-/// Below the 100 fields that the client takes by default.
-const MOST: u64 = 90;
+use straumr_bench::figure::field;
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let fields = super::count(args, "fields", MOST)?;
-    let len = super::count(args, "value-bytes", 512)?;
-    let huffman = args.choice("huffman", &["yes", "no"])?;
-    let index = args.choice("index", &["yes", "no"])?;
+    let fields = super::count(args, "fields")?;
+    let len = super::count(args, "value-bytes")?;
+    let huffman = args.string("huffman")?;
+    let index = args.string("index")?;
     let requests = args.u64("requests")?;
     args.finish()?;
-    crate::network::own(report)?;
-    if requests == 0 || len < 16 {
-        return Err(args.reject("--requests must be positive and --value-bytes at least 16"));
-    }
 
     let mut phases = Phases::start(markers);
     let script = [
@@ -77,17 +71,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let after = bench.edge(0)?;
     drop(agent);
     bench.put(report);
-    report.put("fields", fields);
-    report.put("value_bytes", len);
-    report.put("huffman", huffman);
-    report.put("index", index);
-    report.put("requests", requests);
-    report.put("heads", &bench.peer.heads);
+    report.measure(field::FIELDS, fields);
+    report.measure(field::VALUE_BYTES, len);
+    report.describe(field::HUFFMAN, huffman);
+    report.describe(field::INDEX, index);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.describe(field::HEADS, &bench.peer.heads);
     let each = window.as_secs_f64() * 1e6 / requests as f64;
-    report.put("us_per_request", format!("{each:.3}"));
+    report.measure(field::US_PER_REQUEST, each);
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
-    report.put("head_bytes", span.get("block_bytes") / requests);
+    report.measure(field::HEAD_BYTES, span.get("block_bytes") / requests);
     bench.finish()?;
     phases.finish(report);
     Ok(())

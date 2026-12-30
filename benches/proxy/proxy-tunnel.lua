@@ -12,7 +12,7 @@
 -- same as a tunnel: the difference of their ns_per_call is what the tunnel puts
 -- on each call, a few nanoseconds.
 --
--- --api: the futures-io traits, a BlockingTunnel (TCP only), or tokio's traits
+-- --api: the futures-io traits, a BlockingTunnel (TCP only), or tokio-current's traits
 -- on a current-thread runtime. The blocking tunnel without TLS and its socket arm
 -- are both a TimedSocket, so there a difference is noise or a new wrapper.
 --
@@ -23,10 +23,11 @@
 --
 -- A proxy with TLS puts records around the bytes, which tls-bulk measures.
 --
---   brokkr bench proxy-tunnel --path memory,memory-tunnel --api async,tokio
+--   brokkr bench proxy-tunnel --path memory,memory-tunnel --api async,tokio-current
 --   brokkr bench --rounds 6 --versus path proxy-tunnel --path socket,connect
 
 local result = require("result")
+local contract = require("catalog")("proxy-tunnel")
 
 -- Enough for some seconds. The number for TCP falls with larger chunks, whose
 -- bytes then are what takes the time.
@@ -40,29 +41,17 @@ local function chunks(path, chunk)
     return string.format("%d", math.floor(8000000 * 4096 / chunk))
 end
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "path", "api", "direction",
-    "chunk", "chunks", "bytes", "calls", "partial_calls", "pending_polls",
-    "ns_per_call",
-}
-
-function validate(params)
-    if params.api == "blocking" and string.find(params.path, "^memory") then
-        fail("--api blocking has no memory path: a blocking tunnel takes sockets only")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     local count = params.chunks or chunks(params.path, tonumber(params.chunk))
-    local r = binary_with(result.options(nil, { deadline = 600 }), "proxy-tunnel", {
-        path = params.path,
-        api = params.api,
-        direction = params.direction,
-        chunk = params.chunk,
+    local r = contract.run(result.options(nil, { deadline = 600 }), params, keys, {
         chunks = count,
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     for _, name in ipairs({ "path", "api", "direction" }) do
         if child[name] ~= params[name] then
             fail("the child ran --" .. name .. " " .. tostring(child[name]))

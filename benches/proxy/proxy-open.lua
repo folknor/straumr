@@ -29,21 +29,17 @@
 --   brokkr bench proxy-open --setting resolver,dns,delay --connector http,direct,connect
 
 local result = require("result")
+local contract = require("catalog")("proxy-open")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "setting", "connector", "rounds",
-    "opens", "ms_per_round", "open_ms_min", "open_ms_max", "resolver_calls",
-    "dns_a", "dns_aaaa", "dns_names", "dns_most", "silent_drops",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil, { deadline = 600 }), "proxy-open", {
-        setting = params.setting,
-        connector = params.connector,
-        rounds = params.rounds,
+    local r = contract.run(result.options(nil, { deadline = 600 }), params, keys, {
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     if child.setting ~= params.setting
         or child.connector ~= params.connector
         or child.rounds ~= tonumber(params.rounds) then

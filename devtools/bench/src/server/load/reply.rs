@@ -9,10 +9,11 @@
 
 use super::app::{self, Helper, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size};
+use super::{Common, Shape, Standing, size};
 use crate::common::{Args, Markers, Outcome, Report};
 use std::sync::Arc;
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_server::web::{App, Reply};
 use straumr_server::{BodyLimit, FinalStatus, Method};
 
@@ -46,31 +47,20 @@ impl Kind {
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let standing = Standing::parse(args)?;
-    let handler = args.choice("handler", &["ready", "wait", "sync"])?;
-    let wait_us = args.bounded("wait-us", 1, 10_000_000)?;
-    let places = args.bounded("places", 1, MAX_WORKERS)?;
-    let reply = args.choice("reply", &["buffered", "stream", "reader", "writer"])?;
-    let bytes = args.bounded("size", 1, MAX_SIZE)?;
-    let layers = args.bounded("layers", 0, 256)?;
-    let layer_kind = args.choice("layer-kind", &["async", "sync"])?;
+    let handler = args.string("handler")?;
+    let wait_us = args.u64("wait-us")?;
+    let places = args.u64("places")?;
+    let reply = args.string("reply")?;
+    let bytes = args.u64("size")?;
+    let layers = args.u64("layers")?;
+    let layer_kind = args.string("layer-kind")?;
     let kind = match reply.as_str() {
         "buffered" => Kind::Buffered,
         "stream" => Kind::Stream,
         "reader" => Kind::Reader,
         _ => Kind::Writer,
     };
-    let sync_body = matches!(kind, Kind::Reader | Kind::Writer);
-    let sync_layers = layers > 0 && layer_kind == "sync";
-    if (sync_body || sync_layers) && standing.callers() > MAX_WORKERS {
-        return Err(args.reject(format!(
-            "each of {} requests at once needs a worker for its {}, and there may be {MAX_WORKERS}",
-            standing.callers(),
-            if sync_body { "body" } else { "layers" }
-        )));
-    }
-
     args.finish()?;
-    crate::network::own(report)?;
     super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
     let helper = Helper::start(Duration::from_micros(wait_us))?;
@@ -150,21 +140,21 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(format!("{} in {places} places", tally.placed.most()));
     }
     standing.put(report);
-    report.put("handler", &handler);
-    report.put("reply", reply);
-    report.put("size", bytes);
-    report.put("layers", layers);
-    report.put("layer_kind", layer_kind);
+    report.describe(field::HANDLER, &handler);
+    report.describe(field::REPLY, reply);
+    report.measure(field::SIZE, bytes);
+    report.measure(field::LAYERS, layers);
+    report.describe(field::LAYER_KIND, layer_kind);
     let megabytes = (standing.requests * bytes) as f64 / 1e6;
     let rate = megabytes / ran.window.as_secs_f64();
-    report.put("mb_per_s", format!("{rate:.1}"));
+    report.measure(field::MB_PER_S, rate);
     if handler == "wait" {
-        report.put("wait_us", wait_us);
+        report.measure(field::WAIT_US, wait_us);
         serving::put_late(report, &helper);
     }
     if handler == "sync" {
-        report.put("places", places);
-        report.put("most_placed", tally.placed.most());
+        report.measure(field::PLACES, places);
+        report.measure(field::MOST_PLACED, tally.placed.most());
     }
     Ok(())
 }

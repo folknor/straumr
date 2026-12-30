@@ -30,7 +30,7 @@ use crate::process::{Process as Child, SpawnPeer as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -197,9 +197,9 @@ impl Reading {
 
 impl Peer {
     pub fn start(dns: Duration) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut child = Command::new(exe)
-            .args(["proxy-peer", "--dns-ms", &dns.as_millis().to_string()])
+        let mut child = crate::process::Role::ProxyPeer
+            .command()?
+            .args(["--dns-ms", &dns.as_millis().to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -241,7 +241,7 @@ impl Peer {
     fn line(&mut self, required: &[&str]) -> Result<Reading, Failure> {
         let line = self
             .stdout
-            .next("proxy peer record", straumr_test_support::patience() * 6)?;
+            .next("proxy peer record", crate::process::Step::Progress.limit())?;
         crate::common::counters(&line, required, &[]).map(Reading)
     }
 

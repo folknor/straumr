@@ -215,3 +215,27 @@ test("server-cancel requires every cancellation and retirement", function()
         assert(r.outcome == (field == "none" and "completed" or "failed"), tostring(r.reason))
     end
 end)
+
+test("server-cancel distinguishes the plan from observed work", function()
+    local function frame(origin, unit, requested)
+        return go("server-cancel", { "--count", "2" }, table.concat({
+            "@straumr-v2 begin",
+            "@straumr-v2 " .. origin .. " " .. unit .. " asked_count=" .. requested,
+            "@straumr-v2 observed ms setup_ms=1",
+            "@straumr-v2 observed ms window_ms=2",
+            "@straumr-v2 observed ms teardown_ms=3",
+            "@straumr-v2 observed count connections=2",
+            "@straumr-v2 observed count completed=2",
+            "@straumr-v2 observed count cancelled=2",
+            "@straumr-v2 observed count retired=2",
+            "@straumr-v2 end 8", "",
+        }, "\n"))
+    end
+    local r = frame("asked", "count", "2")
+    assert(r.outcome == "completed", r.reason)
+    assert(r.record.figures.cancelled.origin == "observed")
+    assert(r.record.figures.window_ms.unit == "ms")
+    assert(frame("observed", "count", "2").outcome ~= "completed")
+    assert(frame("asked", "bytes", "2").outcome ~= "completed")
+    assert(frame("asked", "count", "3").outcome ~= "completed")
+end)

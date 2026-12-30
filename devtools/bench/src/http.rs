@@ -32,26 +32,19 @@ mod send;
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::io::Read as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use straumr_http::{
     BlockingResponse, Config, Connect, Connector, Protocol, ProtocolPolicy, StatusCode, Target, Tcp,
 };
 
+#[path = "generated/http.rs"]
+mod commands;
+
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
-        "http-send" => send::run(args, report, markers),
-        "http-idle" if !cfg!(target_os = "linux") => {
-            Err("http-idle requires Linux thread counters in /proc".to_owned())
-        }
-        "http-idle" => idle::run(args, report, markers),
-        "http-reply" => reply::run(args, report, markers),
-        "http-compress" => compress::run(args, report, markers),
-        "hpack-decode" => hpack::run(args, report, markers),
-        _ => return None,
-    })
+    commands::run(name, args, report, markers)
 }
 
 /// The body every answered request gets.
@@ -74,7 +67,7 @@ enum Wire {
 impl Wire {
     /// `--protocol h1|h2`.
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        Ok(match args.choice("protocol", &["h1", "h2"])?.as_str() {
+        Ok(match args.string("protocol")?.as_str() {
             "h2" => Self::H2,
             _ => Self::H1,
         })
@@ -112,9 +105,9 @@ impl Peer {
     /// The origin uses the same independent wire machines as the other
     /// client workloads. These two need only the greeting and EOF.
     fn start(wire: Wire, option: &str, value: &str) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut child = Command::new(exe)
-            .args(["http-client-peer", "--protocol", wire.name(), option, value])
+        let mut child = crate::process::Role::HttpClientPeer
+            .command()?
+            .args(["--protocol", wire.name(), option, value])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -126,7 +119,7 @@ impl Peer {
 
     fn port(child: &mut Child) -> Result<u16, Failure> {
         let stdout = child.lines(|_| true)?;
-        let line = stdout.next("HTTP peer port", straumr_test_support::patience() * 6)?;
+        let line = stdout.next("HTTP peer port", crate::process::Step::Progress.limit())?;
         line.trim()
             .strip_prefix("port ")
             .and_then(|rest| rest.split_once(" heads "))

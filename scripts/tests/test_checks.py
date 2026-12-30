@@ -267,21 +267,25 @@ class Checks(unittest.TestCase):
 
     def test_sftp_domains(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
-        for source, replacement, expected in [
-            ("mib = 1048576", "mib = 1000000", "SFTP conversion for mib"),
-            ('plan.check_rtt(params, "lists")', "", "sftp-list: RTT work or bounds"),
-            ('bounded("chunk", 1024', 'bounded("chunk", 1', "SFTP chunk bounds"),
+        for name, pattern, replacement in [
+            ("sftp.lua", "mib = 1048576", "mib = 1000000"),
+            ("catalog.lua", '["sftp-list"] = "lists"', '["sftp-list"] = "count"'),
+            ("plan.rs", "1024, 261120", "1, 261120"),
         ]:
             def mutate(path):
-                return path.read_text(encoding="utf-8").replace(source, replacement)
-            self.assertEqual(list(workspace.registry_errors(config, text=mutate)), [expected])
+                source = path.read_text(encoding="utf-8")
+                return source.replace(pattern, replacement) if path.name == name else source
+            errors = list(workspace.registry_errors(config, text=mutate))
+            self.assertEqual(len(errors), 1)
+            self.assertIn(name + ": refresh", errors[0])
 
-    def test_ws_projections(self):
+    def test_bench_projections(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
-        for name in ("domain.rs", "ws_messages.lua", "benches-ws.toml"):
+        for name in ("ws.rs", "roles.rs", "lib/catalog.lua", "tests/catalog.lua", "plan.rs",
+                     "fields.rs", "needs.rs", "dispatch.rs", "schemes.lua", "benches-ws.toml"):
             def mutate(path):
                 source = path.read_text(encoding="utf-8")
-                return source + "drift" if path.name == name else source
+                return source + "drift" if path.match(name) else source
             errors = list(workspace.registry_errors(config, text=mutate))
             self.assertEqual(len(errors), 1)
             self.assertIn(name + ": refresh", errors[0])
@@ -291,10 +295,10 @@ class Checks(unittest.TestCase):
 
         def rename(path):
             source = path.read_text(encoding="utf-8")
-            return source.replace("sftp-transfer", "oops") if path.stem == "sftp-files" else source
+            return source.replace("sftp-files", "oops") if path.stem == "sftp-files" else source
 
         self.assertEqual(list(workspace.registry_errors(config, text=rename)),
-                         ["sftp-files: script does not invoke sftp-transfer"])
+                         ["sftp-files: script does not use its declaration"])
         config["include"].pop()
         self.assertEqual(list(workspace.registry_errors(config)),
                          ["bench include list differs from family tables"])

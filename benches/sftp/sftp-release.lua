@@ -27,17 +27,8 @@
 --   brokkr bench --rounds 6 --commit A --commit B sftp-release --how drop
 
 local result = require("result")
+local contract = require("catalog")("sftp-release")
 local plan = require("sftp")
-
-function validate(params)
-    if params.clock == "tokio" and params.driver == "tokio" then
-        fail("--clock tokio is for the blocking driver; the Tokio one keeps that time anyway")
-    end
-    if params.transport ~= "process" and params.sftp_server ~= nil then
-        fail("--sftp_server is for the process transport")
-    end
-    plan.check_rtt(params, "batches")
-end
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -48,21 +39,17 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local batches = params.batches or plan.batches
-    local r = binary_with(result.options(), "sftp-release", {
+    local r = contract.run(result.options(), params, keys, {
         scratch = scratch("sftp"),
-        how = params.how,
-        driver = params.driver,
-        transport = params.transport,
-        ["sftp-server"] = params.sftp_server,
-        clock = params.clock,
-        ["rtt-ms"] = params.rtt or "0",
-        held = params.held,
         batches = batches,
     }):ok()
-    local child = result.parse(r, { "window_ms", "how", "files", "listed_closes",
-        "listed_other", "listed_forgotten", "refused_close" }, keys)
+    local child = contract.parse(r, keys)
     if child.how ~= params.how or child.files ~= tonumber(params.held) * tonumber(batches) then
         fail("the child let go of " .. child.files .. " files by " .. child.how)
     end
@@ -72,7 +59,7 @@ function bench(params, keys)
     if params.how == "close" and child.listed_closes ~= 0 then
         fail("closes whose result the caller had were listed as dropped")
     end
-    child.us_per_file = child.window_ms * 1000 / child.files
+    result.derive(child, "us_per_file", child.window_ms * 1000 / child.files)
     record.child = child
     result.per_op(child, child.files)
 end

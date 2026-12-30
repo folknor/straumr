@@ -1,3 +1,4 @@
+# Generated from devtools/bench/catalog by scripts/bench_inventory.py
 # -- pki: path verification, certificates, CRLs, OCSP responses, roots and keys
 #
 # chain-verify and crl-verify measure the search and the revocation check on
@@ -277,9 +278,10 @@ file = "devtools/bench/fixtures/rsa/rsa4096.pem"
 [bench.crl-ingest]
 script_file = "../benches/pki/crl-ingest.lua"
 description = "Copy the CRL, build its serial index with CrlStore::add_der and drop the fresh store on each load"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-ingest instrument over the committed CRL fixtures" },
 ]
 target = "straumr-bench"
@@ -288,14 +290,15 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
-params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by CRL size)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "loads in the window (defaults by CRL size)" }
 
 [bench.crl-verify]
 script_file = "../benches/pki/crl-verify.lua"
 description = "Run verify_server_chain with a preloaded CRL, including signature checks and a binary search for the leaf serial"
-version = 2
-date = 2026-12-25
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-25, note = "The manifests lost entries that nothing read, so their digests are new; the work is the same" },
   { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-verify instrument; absent must verify, revoked must fail CertificateReason::Revoked" },
 ]
@@ -309,14 +312,15 @@ params.root = { from = "data.fixtures.pki.crl.{size}.root", default_only = true,
 params.intermediate = { from = "data.fixtures.pki.crl.{size}.intermediate", default_only = true, help = "the CRL issuer, sent after the leaf (bound from size)" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
 params.manifest = { from = "data.fixtures.pki.crl.{size}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from size)" }
-params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by CRL size)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "verifications in the window (defaults by CRL size)" }
 
 [bench.chain-verify]
 script_file = "../benches/pki/chain-verify.lua"
 description = "Run verify_server_chain on a linear, alternate-path or CRL-covered chain with a fresh signature cache per call"
-version = 2
-date = 2026-12-25
+version = 3
+date = 2026-12-30
 changelog = [
+  { version = 3, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 2, date = 2026-12-25, note = "The crl-covered manifest lost an entry that nothing read, so its digest is new; the work is the same" },
   { version = 1, date = 2026-12-21, note = "Added: the straumr-bench chain-verify instrument over the committed chain fixtures" },
 ]
@@ -330,14 +334,15 @@ params.roots = { from = "data.fixtures.pki.chain.{fixture}.{kind}.roots", defaul
 params.chain = { from = "data.fixtures.pki.chain.{fixture}.{kind}.chain", default_only = true, help = "the peer chain, leaf first (bound from fixture and kind)" }
 params.crls = { from = "data.fixtures.pki.chain.{fixture}.{kind}.crls", default_only = true, help = "the CRLs, possibly none (bound from fixture and kind)" }
 params.manifest = { from = "data.fixtures.pki.chain.{fixture}.{kind}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from fixture and kind)" }
-params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by fixture and key type)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "verifications in the window (defaults by fixture and key type)" }
 
 [bench.rsa-public-key]
 script_file = "../benches/pki/rsa-public-key.lua"
 description = "Clone the stored public key and Montgomery context with RsaPublicKey::clone and drop each clone"
-version = 1
-date = 2026-12-21
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-21, note = "Added: the straumr-bench rsa-public-key instrument over the committed RSA keys" },
 ]
 target = "straumr-bench"
@@ -346,14 +351,15 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
 params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
-params.count = { integer = "u64", min = 1, help = "clones in the window (defaults by modulus size)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "clones in the window (defaults by modulus size)" }
 
 [bench.web-verify]
 script_file = "../benches/pki/web-verify.lua"
 description = "Verify a server chain shaped as on the public web, with 10 extensions a leaf and an OCSP staple or none"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: verify_server_with inside the verifier of one handshake, over committed chains without P-256 issuers" },
 ]
 target = "straumr-bench"
@@ -369,14 +375,15 @@ params.key = { from = "data.fixtures.pki.web.{kind}.key", default_only = true, h
 params.manifest = { from = "data.fixtures.pki.web.{kind}.manifest", default_only = true, help = "the hostname and the verification instant (bound from kind)" }
 params.leaf = { from = "data.fixtures.pki.web.{kind}.names.{names}.leaf", default_only = true, help = "the server's certificate (bound from kind and names)" }
 params.revoked = { from = "data.fixtures.pki.web.{kind}.names.{names}.revoked", default_only = true, help = "a response that must fail, tried once in setup (bound from kind and names)" }
-params.count = { integer = "u64", min = 1, help = "verifications in the window (defaults by kind and staple)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "verifications in the window (defaults by kind and staple)" }
 
 [bench.x509-parse]
 script_file = "../benches/pki/x509-parse.lua"
 description = "Read a certificate, a CRL or an OCSP response without checking a signature"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: strict decodes and reads through the accessors, over the web fixtures" },
 ]
 target = "straumr-bench"
@@ -385,14 +392,15 @@ uses = ["build"]
 rustflags = [{ from_param = "build" }]
 params.case = { from = "data.fixtures.pki.parse", default = "cert-leaf", help = "the object, and for a leaf whether it is decoded or read with the accessors (-read)" }
 params.input = { from = "data.fixtures.pki.parse.{case}.input", default_only = true, help = "the DER (bound from case)" }
-params.count = { integer = "u64", min = 1, help = "reads in the window (defaults by case)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "reads in the window (defaults by case)" }
 
 [bench.roots-load]
 script_file = "../benches/pki/roots-load.lua"
 description = "Fill a RootCertStore from the compiled-in roots, a PEM bundle or a hashed directory, or load the bundle where it is already"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: add_webpki_roots and add_native_roots_from on a new store each time" },
 ]
 target = "straumr-bench"
@@ -402,14 +410,15 @@ rustflags = [{ from_param = "build" }]
 params.source = { from = "data.fixtures.pki.roots", default = "bundled", help = "bundled (Mozilla's, compiled in), pem (a file of 120), directory (the same, a file each) or again (the file, into a store that has it)" }
 params.manifest = { from = "data.fixtures.pki.roots.{source}.manifest", default_only = true, help = "how many roots, and for the compiled-in ones which (bound from source)" }
 params.bundle = { from = "data.fixtures.pki.roots.{source}.bundle", default_only = true, help = "the PEM bundle, none for the compiled-in roots (bound from source)" }
-params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by source)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "loads in the window (defaults by source)" }
 
 [bench.key-load]
 script_file = "../benches/pki/key-load.lua"
 description = "Load a private key from PKCS#8 with AnyPrivateKey::from_pkcs8_der, plain or encrypted"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: the keys of the TLS fixtures, and the same under PBES2" },
 ]
 target = "straumr-bench"
@@ -420,14 +429,15 @@ params.key = { from = "data.fixtures.pki.key", default = "ecdsa-p384", help = "t
 params.plain = { from = "data.fixtures.pki.key.{key}.plain", default_only = true, help = "the key, PKCS#8 (bound from key)" }
 params.encrypted = { from = "data.fixtures.pki.key.{key}.encrypted", default_only = true, help = "the same key, encrypted (bound from key)" }
 params.form = { choices = ["plain", "encrypted"], default = "plain", help = "which of the two files to load; encrypted is mostly PBKDF2, but for RSA" }
-params.count = { integer = "u64", min = 1, help = "loads in the window (defaults by key and form)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "loads in the window (defaults by key and form)" }
 
 [bench.cert-issue]
 script_file = "../benches/pki/cert-issue.lua"
 description = "Issue a server certificate with 10 extensions, or encode it without signing"
-version = 1
-date = 2026-12-25
+version = 2
+date = 2026-12-30
 changelog = [
+  { version = 2, date = 2026-12-30, note = "Typed report with units, provenance and validated workload plan" },
   { version = 1, date = 2026-12-25, note = "Added: issue_with_extensions and prepare, over the leaf of web-verify" },
 ]
 target = "straumr-bench"
@@ -438,4 +448,4 @@ params.key = { from = "data.fixtures.pki.key", default = "ecdsa-p384", help = "t
 params.plain = { from = "data.fixtures.pki.key.{key}.plain", default_only = true, help = "the key, PKCS#8 (bound from key)" }
 params.template = { from = "data.fixtures.pki.web.p384.names.few.leaf", default_only = true, help = "the certificate whose contents are issued" }
 params.work = { choices = ["issue", "prepare"], default = "issue", help = "issue (encode and sign) or prepare (encode)" }
-params.count = { integer = "u64", min = 1, help = "certificates in the window (defaults by key and work)" }
+params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "certificates in the window (defaults by key and work)" }

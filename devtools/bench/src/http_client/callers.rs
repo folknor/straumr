@@ -19,14 +19,8 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_http::Config;
-
-/// The most callers: a loopback connection and a thread for each.
-const MOST: u64 = 1024;
-
-/// The pauses between bursts that are neither well under nor well over the second for which the
-/// client keeps a connection beyond its idle limit, in milliseconds.
-const UNDECIDED: std::ops::RangeInclusive<u64> = 800..=1200;
 
 /// What a caller found.
 #[derive(Default)]
@@ -101,21 +95,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let callers = count(args, "callers", MOST)?;
-    let streams = count(args, "streams", 1000)?;
-    let idle = count(args, "idle", MOST)?;
-    let stalled = args.choice("dial", &["free", "stalled"])? == "stalled";
+    let callers = count(args, "callers")?;
+    let streams = count(args, "streams")?;
+    let idle = count(args, "idle")?;
+    let stalled = args.string("dial")? == "stalled";
     let size = args.u64("size")?;
     let requests = args.u64("requests")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, requests, 1)?;
-    crate::network::own(report)?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
-    if stalled && (!wire.h2 || streams >= callers) {
-        return Err(args.reject("--dial stalled needs h2 and fewer --streams than --callers"));
-    }
     // One round in which every caller has a request open at once, so that the
     // client has all the connections that it needs for that.
     let mut script = vec![("body", size.to_string())];
@@ -171,7 +158,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         })?);
         let begun = Instant::now();
         while bench.parked() == 0 {
-            if begun.elapsed() > straumr_test_support::patience() * 3 {
+            if begun.elapsed() > crate::process::Step::Reply.limit() {
                 return Err("nobody dialled a second connection".to_owned());
             }
             bench.engine.run(driver.sleep(Duration::from_millis(1)));
@@ -213,22 +200,22 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         most = most.max(found.requests);
     }
     bench.put(report);
-    report.put("callers", callers);
-    report.put("streams", streams);
-    report.put("idle", idle);
-    report.put("dial", if stalled { "stalled" } else { "free" });
-    report.put("size", size);
-    report.put("requests", latencies.len());
-    report.put("requests_per_caller_least", least);
-    report.put("requests_per_caller_most", most);
+    report.measure(field::CALLERS, callers);
+    report.measure(field::STREAMS, streams);
+    report.measure(field::IDLE, idle);
+    report.describe(field::DIAL, if stalled { "stalled" } else { "free" });
+    report.measure(field::SIZE, size);
+    report.measure(field::OBSERVED_REQUESTS, latencies.len());
+    report.measure(field::REQUESTS_PER_CALLER_LEAST, least);
+    report.measure(field::REQUESTS_PER_CALLER_MOST, most);
     let in_flight = latencies.total().as_secs_f64() / window.as_secs_f64();
-    report.put("mean_in_flight", format!("{in_flight:.2}"));
+    report.measure(field::MEAN_IN_FLIGHT, in_flight);
     let rate = requests as f64 / window.as_secs_f64();
-    report.put("requests_per_s", format!("{rate:.0}"));
+    report.measure(field::REQUESTS_PER_S, rate);
     if driver != Driver::Blocking {
-        report.put("polls_per_send", per(polls, requests));
+        report.measure(field::POLLS_PER_SEND, per(polls, requests));
     }
-    report.put("dials_held", parked);
+    report.measure(field::DIALS_HELD, parked);
     latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(
@@ -241,8 +228,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "settings",
         ],
     );
-    report.put("peer_peak_open", span.to.get("peak_open"));
-    report.put("peer_connections_used", span.to.get("used"));
+    report.measure(field::PEER_PEAK_OPEN, span.to.get("peak_open"));
+    report.measure(field::PEER_CONNECTIONS_USED, span.to.get("used"));
     bench.finish()?;
     phases.finish(report);
     Ok(())
@@ -252,23 +239,13 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let callers = count(args, "callers", MOST)?;
-    let streams = count(args, "streams", 1000)?;
-    let idle = count(args, "idle", MOST)?;
+    let callers = count(args, "callers")?;
+    let streams = count(args, "streams")?;
+    let idle = count(args, "idle")?;
     let bursts = args.u64("bursts")?;
     let pause = args.u64("pause-ms")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, bursts, callers as u64 + 1)?;
-    crate::network::own(report)?;
-    if bursts == 0 {
-        return Err(args.reject("--bursts must be positive"));
-    }
-    if UNDECIDED.contains(&pause) {
-        return Err(args.reject(format!(
-            "--pause-ms {pause}: about as long as an excess connection stays, so nobody can say \
-             how many are dialed"
-        )));
-    }
     let script = [
         ("gather", callers.to_string()),
         ("rounds", u64::MAX.to_string()),
@@ -335,32 +312,32 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
         found?;
     }
     bench.put(report);
-    report.put("callers", callers);
-    report.put("streams", streams);
-    report.put("idle", idle);
-    report.put("bursts", bursts);
-    report.put("pause_ms", pause);
-    report.put("requests", latencies.len());
+    report.measure(field::CALLERS, callers);
+    report.measure(field::STREAMS, streams);
+    report.measure(field::IDLE, idle);
+    report.measure(field::BURSTS, bursts);
+    report.measure(field::PAUSE_MS, pause);
+    report.measure(field::OBSERVED_REQUESTS, latencies.len());
     let per_connection = if wire.h2 { streams } else { 1 };
     let needed = callers.div_ceil(per_connection);
-    report.put("first_dials", first);
-    report.put("expected_first_dials", needed);
+    report.measure(field::FIRST_DIALS, first);
+    report.measure(field::EXPECTED_FIRST_DIALS, needed);
     // Within the second everything is still there. After it, what the pool keeps for longer.
     // Setup's burst has no pause behind it.
-    let again = if pause < *UNDECIDED.start() {
+    let again = if pause < 1000 {
         0
     } else {
         needed.saturating_sub(idle) as u64 * (bursts - 1)
     };
-    report.put("expected_dials", again);
-    report.put(
-        "dials_per_burst",
+    report.measure(field::EXPECTED_DIALS, again);
+    report.measure(
+        field::DIALS_PER_BURST,
         per(after.tally.dials - before.tally.dials, bursts),
     );
-    report.put("busy_ms", crate::common::millis(rounds.total()));
-    report.put(
-        "busy_share",
-        format!("{:.3}", rounds.total().as_secs_f64() / window.as_secs_f64()),
+    report.measure(field::BUSY_MS, crate::common::millis(rounds.total()));
+    report.measure(
+        field::BUSY_SHARE,
+        rounds.total().as_secs_f64() / window.as_secs_f64(),
     );
     rounds.put(report, "burst_")?;
     latencies.put(report, "")?;

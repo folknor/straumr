@@ -12,6 +12,7 @@ use super::{Manifest, key_name, load_key, refuse_p256};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::hint::black_box;
 use std::sync::{Arc, Mutex, PoisonError};
+use straumr_bench::figure::field;
 use straumr_crypto::keys::AnyPrivateKey;
 use straumr_tls::tls::{
     CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
@@ -35,13 +36,13 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
     else {
         return Err("expected web-v1".into());
     };
-    let staple_name = args.choice("staple", &["none", "issuer", "delegated"])?;
+    let staple_name = args.string("staple")?;
     let staple = match staple_name.as_str() {
         "none" => None,
         _ => Some(read_fixture(&args.path("ocsp")?)?),
     };
     let revoked = read_fixture(&args.path("revoked")?)?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
 
     let issuer = Certificate::parse_der(&intermediate).map_err(|e| format!("issuer: {e:?}"))?;
@@ -95,13 +96,13 @@ pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -
         State::Closed(phases) => phases.finish(report),
         _ => return Err("the handshake never asked the verifier".to_owned()),
     }
-    report.put("count", count);
-    report.put("outcome", "verified");
-    report.put("staple", staple_name);
-    report.put("staple_bytes", staple_bytes);
-    report.put("dns_names", names);
-    report.put("chain_bytes", chain_bytes);
-    report.put("issuer_key", key_name(&issuer_key));
+    report.measure(field::COUNT, count);
+    report.describe(field::OUTCOME, "verified");
+    report.describe(field::STAPLE, staple_name);
+    report.measure(field::STAPLE_BYTES, staple_bytes);
+    report.measure(field::DNS_NAMES, names);
+    report.measure(field::CHAIN_BYTES, chain_bytes);
+    report.describe(field::ISSUER_KEY, key_name(&issuer_key));
     Ok(())
 }
 

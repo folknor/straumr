@@ -44,7 +44,7 @@ use tokio::net::{TcpListener, TcpStream};
 /// How long the peer waits for requests to gather, resets to come or fences to
 /// be answered. Past it the run has failed.
 fn peer_limit() -> Duration {
-    straumr_test_support::patience() * 3
+    crate::process::Step::Reply.limit()
 }
 
 /// Bytes of output it makes before it writes them.
@@ -461,8 +461,7 @@ pub fn run(args: &mut Args) -> Outcome {
         })
         .transpose()?;
     let shared = Arc::new(Shared::new(script));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+    let runtime = crate::runtime::multi(crate::runtime::PEER_WORKERS)
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;

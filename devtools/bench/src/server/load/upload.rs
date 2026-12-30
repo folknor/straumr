@@ -11,23 +11,19 @@
 
 use super::app::{self, Tally};
 use super::serving::{self, Plan};
-use super::{Common, MAX_SIZE, MAX_WORKERS, Shape, Standing, size};
+use super::{Common, MAX_SIZE, Shape, Standing, size};
 use crate::common::{Args, Markers, Outcome, Report};
 use futures_lite::AsyncReadExt as _;
 use std::io::{self, Read as _};
 use std::sync::Arc;
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_server::web::multipart::Limits;
 use straumr_server::web::{App, Request};
 use straumr_server::{BodyError, BodyLimit, FinalStatus, Method, Response};
 
 /// What handlers read at a time.
 const BUF: usize = 16 * 1024;
-
-/// What the servers take of all uploads of an HTTP/2 connection before the application
-/// reads them. If those that wait for a place can fill it, those that have one never
-/// get the rest.
-const CONNECTION_WINDOW: u64 = 1 << 20;
 
 /// The answer to an upload.
 pub fn count(n: usize) -> Response {
@@ -76,30 +72,13 @@ async fn form(mut req: Request) -> Result<Response, BodyError> {
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let common = Common::enter(args)?;
     let standing = Standing::parse(args)?;
-    let route = args.choice("route", &["read", "read-sync", "collected", "multipart"])?;
-    let framing = args.choice("framing", &["sized", "unsized"])?;
-    let bytes = args.bounded("size", 1, MAX_SIZE)?;
-    let places = args.bounded("places", 1, MAX_WORKERS)?;
-    let hold_us = args.bounded("hold-us", 0, 10_000_000)?;
+    let route = args.string("route")?;
+    let framing = args.string("framing")?;
+    let bytes = args.u64("size")?;
+    let places = args.u64("places")?;
+    let hold_us = args.u64("hold-us")?;
     let placed = matches!(route.as_str(), "read-sync" | "collected");
-    if hold_us > 0 && !placed {
-        return Err(args.reject(format!("--hold-us {hold_us}: --route {route} has no place")));
-    }
-    if !common.h2 && standing.depth > 1 {
-        return Err(args.reject("--depth: an upload on HTTP/1.1 has its connection for itself"));
-    }
-    if route == "read-sync"
-        && common.h2
-        && places < standing.callers()
-        && standing.depth * bytes >= CONNECTION_WINDOW
-    {
-        return Err(args.reject(
-            "--route read-sync: uploads without a place could fill the window of their connection",
-        ));
-    }
-
     args.finish()?;
-    crate::network::own(report)?;
     super::pin::to(&common.cpus.server)?;
     let tally = Arc::new(Tally::default());
     let hold = move || {
@@ -171,16 +150,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         return Err(format!("{} in {places} places", tally.placed.most()));
     }
     standing.put(report);
-    report.put("route", route);
-    report.put("framing", framing);
-    report.put("size", bytes);
-    report.put("hold_us", hold_us);
+    report.describe(field::ROUTE, route);
+    report.describe(field::FRAMING, framing);
+    report.measure(field::SIZE, bytes);
+    report.measure(field::HOLD_US, hold_us);
     let megabytes = (standing.requests * bytes) as f64 / 1e6;
     let rate = megabytes / ran.window.as_secs_f64();
-    report.put("mb_per_s", format!("{rate:.1}"));
+    report.measure(field::MB_PER_S, rate);
     if placed {
-        report.put("places", places);
-        report.put("most_placed", tally.placed.most());
+        report.measure(field::PLACES, places);
+        report.measure(field::MOST_PLACED, tally.placed.most());
     }
     Ok(())
 }

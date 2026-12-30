@@ -17,6 +17,7 @@
 --   brokkr bench cert-issue --key ecdsa-p384,rsa3072
 
 local result = require("result")
+local contract = require("catalog")("cert-issue")
 
 local DEFAULT_COUNT = {
     issue = {
@@ -29,21 +30,20 @@ local DEFAULT_COUNT = {
     },
 }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[params.work][keys.key]
     if count == nil then
         fail("no default count for " .. keys.key .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "cert-issue", {
-        template = params.template.file,
+    local r = contract.run(result.options(nil), params, keys, {
         key = params.plain.file,
-        work = params.work,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "work", "issuer_key" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument made " .. tostring(child.count) .. ", not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.work ~= params.work or child.issuer_key ~= keys.key then
         fail("the instrument did " .. tostring(child.work) .. " with "
             .. tostring(child.issuer_key) .. ", not " .. params.work .. " with " .. keys.key)

@@ -20,38 +20,13 @@
 -- alone, and us_per_file the time for each. The same is checked as by
 -- sftp-transfer.
 --
---   brokkr bench sftp-files --direction upload,download --driver blocking,tokio
+--   brokkr bench sftp-files --direction upload,download --driver blocking,tokio-current
 --   brokkr bench sftp-files --transport io --local memory --publish plain,atomic
 --   brokkr bench sftp-files --transport io --rtt 5 --files 1000
 
 local result = require("result")
+local contract = require("catalog")("sftp-files")
 local plan = require("sftp")
-
-local NAMES = "256"
-
--- Whether the transfers write files on this machine's disk.
-local function writes_here(params)
-    if params.direction == "upload" then
-        return params.transport == "process"
-    end
-    return params["local"] == "file"
-end
-
-function validate(params)
-    if params.publish ~= nil and (params.direction ~= "upload" or params["local"] ~= "memory") then
-        fail("--publish is for uploads from memory: no call uploads a local file atomically")
-    end
-    if params.target ~= nil and not writes_here(params) then
-        fail("--target is for transfers that write a file here: an upload to a process, or a download to a file")
-    end
-    if params.clock == "tokio" and params.driver == "tokio" then
-        fail("--clock tokio is for the blocking driver; the Tokio one keeps that time anyway")
-    end
-    if params.transport ~= "process" and params.sftp_server ~= nil then
-        fail("--sftp_server is for the process transport")
-    end
-    plan.check_rtt(params, "files")
-end
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -62,35 +37,24 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local size = tonumber(params.size)
     local files = params.files or plan.files
-    local target = "none"
-    if writes_here(params) then
-        target = params.target or plan.target
-    end
-    local r = binary_with(result.options(), "sftp-transfer", {
+    local r = contract.run(result.options(), params, keys, {
         scratch = scratch("sftp"),
-        direction = params.direction,
-        driver = params.driver,
-        transport = params.transport,
-        ["sftp-server"] = params.sftp_server,
-        clock = params.clock,
-        ["rtt-ms"] = params.rtt or "0",
-        chunk = tonumber(params.chunk) * plan.kib,
-        window = params.window,
         publish = params.publish or plan.publish,
-        ["local"] = params["local"],
-        target = target,
-        size = params.size,
+        target = plan.target_for(params),
         files = files,
-        names = NAMES,
     }):ok()
-    local child = result.parse(r, { "window_ms", "bytes", "files", "read_chunk", "write_chunk", "window" }, keys)
+    local child = contract.parse(r, keys)
     if child.files ~= tonumber(files) or child.bytes ~= size * child.files then
         fail("the child moved " .. child.files .. " files")
     end
-    child.us_per_file = child.window_ms * 1000 / child.files
+    result.derive(child, "us_per_file", child.window_ms * 1000 / child.files)
     -- The settings that hold, after the server's limits.
     local chunk = tonumber(params.chunk) * plan.kib
     if child.read_chunk ~= chunk or child.write_chunk ~= chunk

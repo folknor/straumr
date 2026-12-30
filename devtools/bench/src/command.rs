@@ -61,6 +61,18 @@ impl Args {
         })
     }
 
+    /// Reject undeclared flags before starting a runtime or entering a namespace.
+    pub fn only(&self, names: &[&str]) -> Outcome {
+        if let Some(key) = self
+            .values
+            .keys()
+            .find(|key| !names.contains(&key.as_str()))
+        {
+            return Err(format!("unknown option --{key}"));
+        }
+        Ok(())
+    }
+
     /// A required string.
     pub fn string(&mut self, name: &str) -> Result<String, Failure> {
         self.optional(name)?
@@ -120,16 +132,6 @@ impl Args {
         }
     }
 
-    /// An unsigned number in the inclusive range.
-    pub fn bounded(&mut self, name: &str, min: u64, max: u64) -> Result<u64, Failure> {
-        let value = self.u64(name)?;
-        if (min..=max).contains(&value) {
-            Ok(value)
-        } else {
-            Err(self.invalid(Usage::Range, format!("--{name} {value}: {min} to {max}")))
-        }
-    }
-
     pub fn optional_choice(
         &mut self,
         name: &str,
@@ -177,20 +179,6 @@ fn peer_optional_number_only_defaults_when_absent() {
     assert_eq!(args.optional_u64("missing").unwrap(), None);
     assert!(args.optional_u64("count").is_err());
     assert_eq!(args.usage, Some(Usage::Number));
-}
-
-#[test]
-fn peer_observation_bounds_are_usage_errors() {
-    for value in [0, 1, 600, 601, u64::MAX] {
-        let mut args = Args::parse(&["--seconds".into(), value.to_string().into()]).unwrap();
-        let result = args.bounded("seconds", 1, 600);
-        if matches!(value, 1 | 600) {
-            assert_eq!(result.unwrap(), value);
-        } else {
-            assert!(result.is_err());
-            assert_eq!(args.failure_code(), 2.into());
-        }
-    }
 }
 
 #[test]

@@ -32,27 +32,18 @@
 --   brokkr bench http-compress --reply buffered,stream,writer
 
 local result = require("result")
+local contract = require("catalog")("http-compress")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "coding", "observed_coding", "type",
-    "reply", "requests", "body_bytes", "reply_bytes", "mb_per_s", "us_per_request",
-}
 -- The default of straumr_server::web::Compression.
 local MIN_LENGTH = 256
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-compress", {
-        body = params.body.file,
-        bytes = params.bytes,
-        coding = params.coding,
-        reply = params.reply,
-        requests = params.requests,
-        type = params.type,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
-    if child.requests ~= tonumber(params.requests) then
-        fail("the child reports " .. tostring(child.requests) .. " requests, not " .. params.requests)
-    end
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     if params.bytes ~= nil and child.body_bytes ~= tonumber(params.bytes) then
         fail("the child reports a body of " .. tostring(child.body_bytes) .. " bytes, not " .. params.bytes)
     end

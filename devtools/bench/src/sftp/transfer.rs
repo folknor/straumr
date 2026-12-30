@@ -12,10 +12,12 @@
 //! file, the checks and counts of the in-process server, and after the window
 //! the contents of every file that was written last under its name.
 
+use crate::common::Origin;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use straumr_bench::figure::field;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use straumr_sftp::proto::{MAX_PACKET, kinds};
@@ -86,13 +88,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let mut opener = Opener::take(args, report)?;
     opener.take_sizes(args)?;
-    let direction = args.choice("direction", &["upload", "download"])?;
-    let local = args.choice("local", &["memory", "file"])?;
-    let publish = args.choice("publish", &["plain", "atomic"])?;
-    let target = args.choice("target", &["none", "new", "existing"])?;
-    let size = args.bounded("size", 1, 1 << 32)?;
-    let files = args.bounded("files", 1, u64::MAX)?;
-    let names = args.bounded("names", 1, 256)?.min(files);
+    let direction = args.string("direction")?;
+    let local = args.string("local")?;
+    let publish = args.string("publish")?;
+    let target = args.string("target")?;
+    let size = args.u64("size")?;
+    let files = args.u64("files")?;
+    let names = args.u64("names")?.min(files);
     let bytes = size
         .checked_mul(files)
         .ok_or_else(|| args.reject("transfer size overflows"))?;
@@ -110,12 +112,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ("publish", &publish),
         ("target", &target),
     ] {
-        report.put(key, value);
+        report.label(key, Origin::Asked, value);
     }
-    report.put("size", size);
-    report.put("files", files);
-    report.put("names", names);
-    report.put("bytes", bytes);
+    report.measure(field::SIZE, size);
+    report.measure(field::FILES, files);
+    report.measure(field::ASKED_NAMES, names);
+    report.measure(field::DERIVED_BYTES, bytes);
 
     let root = args.scratch()?;
     args.finish()?;
@@ -411,9 +413,9 @@ macro_rules! transfers {
             }
             phases.close_window();
             put_live(opener, report)?;
-            report.put("read_chunk", limits.read_bytes.get());
-            report.put("write_chunk", limits.write_bytes.get());
-            report.put("window", limits.requests.get());
+            report.measure(field::READ_CHUNK, limits.read_bytes.get());
+            report.measure(field::WRITE_CHUNK, limits.write_bytes.get());
+            report.measure(field::WINDOW, limits.requests.get());
             sftp.close() $($wait)* .map_err(say)
         }
     };

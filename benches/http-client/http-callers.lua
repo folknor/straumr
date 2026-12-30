@@ -34,50 +34,20 @@
 -- connection while the second dial was held, and most callers always had a
 -- request at hand; with room for all, each connection was used and none was new.
 --
---   brokkr bench http-callers --protocol h2 --dial stalled --streams 4 --callers 8,64 --driver blocking,tokio
---   brokkr bench http-callers --protocol h1 --callers 64 --idle 64 --driver blocking,tokio
+--   brokkr bench http-callers --protocol h2 --dial stalled --streams 4 --callers 8,64 --driver blocking,tokio-multi
+--   brokkr bench http-callers --protocol h1 --callers 64 --idle 64 --driver blocking,tokio-multi
 --   brokkr bench http-callers --protocol h1 --callers 32 --requests 200000
 
 local result = require("result")
+local contract = require("catalog")("http-callers")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "callers", "requests",
-    "requests_per_caller_least", "requests_per_caller_most", "mean_in_flight", "dials_held",
-    "p50_us", "p99_us", "max_us", "window_dials", "peer_accepted", "peer_requests",
-    "peer_peak_open", "peer_connections_used",
-}
-
-function validate(params)
-    -- Fewer would be over before all callers are at it.
-    if tonumber(params.requests) < 20 * tonumber(params.callers) then
-        fail("--requests has to be at least 20 for each of --callers")
-    end
-    if params.dial == "stalled" then
-        if params.protocol ~= "h2" then
-            fail("--dial stalled needs --protocol h2: no caller waits over HTTP/1.1")
-        end
-        if tonumber(params.streams) >= tonumber(params.callers) then
-            fail("--dial stalled needs fewer --streams than --callers")
-        end
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-callers", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        callers = params.callers,
-        streams = params.streams,
-        idle = params.idle,
-        dial = params.dial,
-        size = params.size,
-        requests = params.requests,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local callers = tonumber(params.callers)
     local requests = tonumber(params.requests)
     if child.requests ~= requests or child.peer_requests ~= requests then

@@ -18,20 +18,17 @@
 
 use super::content::Content;
 use super::peer::give_up;
-use super::peer_h2::LATE_BYTES;
+
 use super::stats::Latencies;
 use super::{Agent, Bench, Driver, Files, Gate, WARMUP, Wire, count, get};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
+use straumr_bench::figure::field;
 use straumr_http::{Error, ErrorKind, Method, Request};
 use straumr_http_core::h2::ErrorCode;
 use tokio::sync::watch;
-
-/// Over HTTP/1.1 each request costs its connection, and a port that is not free again
-/// for a second.
-const MOST_DIALS: u64 = 25_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -176,7 +173,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .iter()
         .find(|(n, ..)| *n == name)
         .ok_or("a way to end")?;
-    let callers = count(args, "callers", 32)?;
+    let callers = count(args, "callers")?;
     let requests = args.u64("requests")?;
     let complete = args.u64("complete")?;
     let size = args.u64("size")?;
@@ -184,38 +181,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let lag = args.u64("lag")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, requests, 1)?;
-    crate::network::own(report)?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
-    if !wire.h2 && requests > MOST_DIALS {
-        return Err(args.reject(format!(
-            "--requests {requests}: at most {MOST_DIALS} over HTTP/1.1, a connection each"
-        )));
-    }
-    if !wire.h2 && (end != End::Head || late > 0) {
-        return Err(args.reject("HTTP/1.1 has no streams to reset: only --end head without --late"));
-    }
-    if end == End::Early && (driver == Driver::Blocking || !requests.is_multiple_of(callers as u64))
-    {
-        return Err(
-            args.reject("--end early needs a Tokio driver, and --requests a multiple of --callers")
-        );
-    }
-    if late > 0 && !matches!(end, End::Head | End::Early) {
-        return Err(args.reject("--late goes with --end head or early"));
-    }
-    // The credit of a stream has to cover its body and what comes late.
-    let most = late
-        .checked_mul(LATE_BYTES.into())
-        .and_then(|late| late.checked_add(size));
-    if size == 0 || most.is_none_or(|most| most > 65_535) {
-        return Err(args.reject("--size and 1 KiB for each of --late have to fit in 65535 bytes"));
-    }
-    if end == End::Early && complete > 0 {
-        return Err(args.reject("--end early goes in rounds without --complete"));
-    }
-
     let mut phases = Phases::start(markers);
     let mut script = vec![
         ("body", size.to_string()),
@@ -286,18 +251,18 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     drop(caller);
     bench.put(report);
-    report.put("end", name);
-    report.put("callers", callers);
-    report.put("complete", complete);
-    report.put("late", late);
-    report.put("lag", lag);
-    report.put("size", size);
-    report.put("requests", latencies.len());
-    report.put("ended", ended);
-    report.put("completed", completed);
-    report.put("exchanges_lost", lost);
+    report.describe(field::END, name);
+    report.measure(field::CALLERS, callers);
+    report.measure(field::COMPLETE, complete);
+    report.measure(field::LATE, late);
+    report.measure(field::LAG, lag);
+    report.measure(field::SIZE, size);
+    report.measure(field::OBSERVED_REQUESTS, latencies.len());
+    report.measure(field::ENDED, ended);
+    report.measure(field::COMPLETED, completed);
+    report.measure(field::EXCHANGES_LOST, lost);
     let each = window.as_secs_f64() * 1e6 / requests as f64;
-    report.put("us_per_request", format!("{each:.3}"));
+    report.measure(field::US_PER_REQUEST, each);
     latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(
@@ -315,7 +280,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             "updates_connection",
         ],
     );
-    report.put("peer_late_pending", span.to.get("late_pending"));
+    report.measure(field::PEER_LATE_PENDING, span.to.get("late_pending"));
     bench.finish()?;
     phases.finish(report);
     Ok(())

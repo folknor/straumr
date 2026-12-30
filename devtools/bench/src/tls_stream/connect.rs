@@ -11,6 +11,7 @@
 use super::transport::{Adapter, Counted, Counts, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Origin, Unit};
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_bench::procfs::threads_with_prefix;
 use straumr_crypto::rng::EntropySource;
 use straumr_tls::TlsStream;
@@ -32,9 +34,6 @@ use straumr_tls::tls::{
 const SUITE: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
 const GROUP: NamedGroup = NamedGroup::X25519MlKem768;
 
-/// Threads of the runtime, unless fewer handshakes run at once.
-const WORKERS: u64 = 4;
-
 /// How long setup waits for the abandoned checks to begin.
 const ENTRY: Duration = Duration::from_secs(2);
 
@@ -43,8 +42,6 @@ const ABANDONED_CHECK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long teardown waits for them once they may end.
 const DRAIN: Duration = Duration::from_secs(10);
-
-const MAX_CONCURRENT: u64 = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Driver {
@@ -83,19 +80,19 @@ impl Setup {
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let driver = args.choice("driver", &["blocking", "tokio", "futures-io"])?;
-    let side = args.choice("side", &["client", "server"])?;
-    let client_auth = args.choice("client-auth", &["no", "yes"])? == "yes";
-    let signer = args.choice("signer", &["in-process", "polled", "descriptor"])?;
-    let verifier = args.choice("verifier", &["built-in", "blocking"])?;
+    let driver = args.string("driver")?;
+    let side = args.string("side")?;
+    let client_auth = args.string("client-auth")? == "yes";
+    let signer = args.string("signer")?;
+    let verifier = args.string("verifier")?;
     let wait_us = args.u64("wait-us")?;
     let concurrent = args.u64("concurrent")?;
-    let count = args.bounded("count", 1, u64::from(u32::MAX))?;
+    let count = args.u64("count")?;
     let abandoned = args.u64("abandoned")?;
     let setup = Setup {
         driver: match driver.as_str() {
             "blocking" => Driver::Blocking,
-            "tokio" => Driver::Tokio,
+            "tokio-io" => Driver::Tokio,
             _ => Driver::Futures,
         },
         client: side == "client",
@@ -107,21 +104,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         blocks: verifier == "blocking",
         wait: Duration::from_micros(wait_us),
     };
-    if concurrent == 0 || concurrent > MAX_CONCURRENT || count < concurrent {
-        return Err(args.reject(format!(
-            "--concurrent {concurrent}: 1 to {MAX_CONCURRENT}, and no more than --count"
-        )));
-    }
-    if setup.client && setup.device() && !client_auth {
-        return Err(args.reject("a client signs only with --client-auth yes"));
-    }
-    if !setup.client && setup.blocks && !client_auth {
-        return Err(args.reject("a server checks a certificate only with --client-auth yes"));
-    }
-    if abandoned > 0 && (setup.driver == Driver::Blocking || !setup.blocks) {
-        return Err(args.reject("--abandoned needs an asynchronous driver and a blocking verifier"));
-    }
-
     crate::common::sample_budget::<Duration>(args, count, setup.samples(concurrent))?;
     let mut phases = Phases::start(markers);
     let identity = Identity::from_args(args)?;
@@ -137,11 +119,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     // One that is not measured, so that the first is no different from the rest.
     let warm = Slot::new(&identity, &options, setup, 1, &Arc::new(Checks::new()))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(usize::try_from(concurrent.min(WORKERS)).map_err(|e| e.to_string())?)
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let runtime = crate::runtime::multi(
+        usize::try_from(concurrent.min(crate::runtime::CONNECT_WORKERS))
+            .map_err(|e| e.to_string())?,
+    )
+    .enable_all()
+    .build()
+    .map_err(|e| e.to_string())?;
+    crate::runtime::observed(report, runtime.metrics().num_workers());
     let warm = all(&runtime, vec![warm], None, |_| {})?;
     warm.expect_all(1)?;
     drop(warm);
@@ -176,20 +161,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     ended.check(count, abandoned > 0)?;
 
-    report.put("driver", driver);
-    report.put("side", side);
-    report.put("client_auth", if client_auth { "yes" } else { "no" });
-    report.put("signer", signer);
-    report.put("verifier", verifier);
-    report.put("wait_us", wait_us);
-    report.put("concurrent", concurrent);
-    report.put("suite", SUITE.name());
+    report.describe(field::DRIVER, driver);
+    report.describe(field::SIDE, side);
+    report.describe(field::CLIENT_AUTH, if client_auth { "yes" } else { "no" });
+    report.describe(field::SIGNER, signer);
+    report.describe(field::VERIFIER, verifier);
+    report.measure(field::WAIT_US, wait_us);
+    report.measure(field::CONCURRENT, concurrent);
+    report.describe(field::SUITE, SUITE.name());
     super::put_kernel(report);
     ended.put(report, &checks);
-    report.put("threads_before", threads_before);
-    report.put("threads_at_start", threads_at_start);
-    report.put("threads_at_end", threads_at_end);
-    report.put("abandoned", abandoned);
+    report.measure(field::THREADS_BEFORE, threads_before);
+    report.measure(field::THREADS_AT_START, threads_at_start);
+    report.measure(field::THREADS_AT_END, threads_at_end);
+    report.measure(field::ABANDONED, abandoned);
     if let Some(stuck) = stuck {
         stuck.put(report);
     }
@@ -845,10 +830,10 @@ impl Ended {
 
     fn put(&self, report: &mut Report, checks: &Checks) {
         let tally = &self.tally;
-        report.put("handshakes", tally.latencies.len());
-        report.put("refused", tally.refused);
-        report.put("timed_out", tally.timed_out);
-        report.put("not_run", tally.not_run);
+        report.measure(field::OBSERVED_HANDSHAKES, tally.latencies.len());
+        report.measure(field::REFUSED, tally.refused);
+        report.measure(field::TIMED_OUT, tally.timed_out);
+        report.measure(field::NOT_RUN, tally.not_run);
         for (name, of) in [
             ("handshake", &tally.latencies),
             ("read_to_verify_entry", &self.entries),
@@ -856,9 +841,11 @@ impl Ended {
         ] {
             for (point, percent) in [("p50", 50), ("p99", 99), ("max", 100)] {
                 if let Some(at) = percentile(of, percent) {
-                    report.put(
+                    report.number(
                         &format!("{name}_{point}_us"),
-                        format!("{:.3}", at.as_secs_f64() * 1e6),
+                        Origin::Derived,
+                        Unit::Micros,
+                        at.as_secs_f64() * 1e6,
                     );
                 }
             }
@@ -877,7 +864,7 @@ impl Ended {
             ("verifier_most_at_once", checks.most.load(Relaxed)),
             ("verifier_threads", checks.threads.load(Relaxed)),
         ] {
-            report.put(name, value);
+            report.number(name, Origin::Observed, Unit::Count, value);
         }
     }
 }
@@ -1027,13 +1014,13 @@ impl Stuck {
     }
 
     fn put(&self, report: &mut Report) {
-        report.put("stuck_at_start", self.entered);
-        report.put("stuck_refused", self.refused);
-        report.put("stuck_waiting", self.waiting);
-        report.put("stuck_at_end", self.at_end);
-        report.put("stuck_late", self.late);
-        report.put("threads_drained", self.drained);
-        report.put("drain_ms", millis(self.drain));
+        report.measure(field::STUCK_AT_START, self.entered);
+        report.measure(field::STUCK_REFUSED, self.refused);
+        report.measure(field::STUCK_WAITING, self.waiting);
+        report.measure(field::STUCK_AT_END, self.at_end);
+        report.measure(field::STUCK_LATE, self.late);
+        report.measure(field::THREADS_DRAINED, self.drained);
+        report.measure(field::DRAIN_MS, millis(self.drain));
     }
 }
 
@@ -1065,10 +1052,22 @@ fn peer_tls_conflicting_choices_are_usage_errors() {
         "1",
         "--abandoned",
         "0",
+        "--root",
+        "r",
+        "--leaf",
+        "l",
+        "--key",
+        "k",
+        "--client-root",
+        "r",
+        "--client-leaf",
+        "l",
+        "--client-key",
+        "k",
     ]
     .map(std::ffi::OsString::from);
     let mut args = Args::parse(&words).unwrap();
-    let result = run(&mut args, &mut Report::default(), &Markers::open());
+    let result = crate::plan::preflight("tls-connect", &mut args, &mut Report::default());
     assert!(result.unwrap_err().contains("a client signs"));
     assert_eq!(args.failure_code(), std::process::ExitCode::from(2));
 }

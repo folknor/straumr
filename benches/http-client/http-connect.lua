@@ -22,34 +22,22 @@
 -- The checks: one connection was opened for each request, by the protocol and
 -- the TLS asked for, and the resolver was asked exactly when it had to be.
 --
---   brokkr bench http-connect --tls no,yes --driver blocking,tokio
+--   brokkr bench http-connect --tls no,yes --driver blocking,tokio-multi
 --   brokkr bench http-connect --protocol h1,h2
 --   brokkr bench http-connect --lookup pinned,custom
---   brokkr bench http-connect --lookup system --callers 1,64 --driver tokio
+--   brokkr bench http-connect --lookup system --callers 1,64 --driver tokio-multi
 --   brokkr bench http-connect --client shared,fresh --tls yes
 
 local result = require("result")
+local contract = require("catalog")("http-connect")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "tls", "lookup", "client",
-    "connections", "resolver_calls", "p50_us", "p99_us", "client_new_us", "window_dials",
-    "peer_accepted", "peer_requests",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-connect", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        lookup = params.lookup,
-        client = params.client,
-        callers = params.callers,
-        connections = params.connections,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local connections = tonumber(params.connections)
     if child.connections ~= connections then
         fail("the child made " .. tostring(child.connections) .. " requests, not " .. params.connections)

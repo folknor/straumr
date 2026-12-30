@@ -33,8 +33,13 @@
 --   brokkr bench roots-load --source all
 
 local result = require("result")
+local contract = require("catalog")("roots-load")
 
 local DEFAULT_COUNT = { bundled = 10000, pem = 6000, directory = 5200, again = 20000 }
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.source]
@@ -43,7 +48,6 @@ function bench(params, keys)
     end
     local args = {
         source = keys.source,
-        manifest = params.manifest.file,
         count = count,
     }
     if keys.source ~= "bundled" then
@@ -52,11 +56,8 @@ function bench(params, keys)
     if keys.source == "directory" then
         args.scratch = scratch("roots")
     end
-    local r = binary_with(result.options(nil), "roots-load", args):ok()
-    local child = result.parse(r, { "window_ms", "count", "source", "roots", "skipped" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " loads, not " .. tostring(count))
-    end
+    local r = contract.run(result.options(nil), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     if child.source ~= keys.source then
         fail("the instrument loaded " .. tostring(child.source) .. ", not " .. keys.source)
     end

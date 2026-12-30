@@ -46,16 +46,11 @@
 --   brokkr bench http-cancel --late 0,16
 --   brokkr bench http-cancel --late 40 --lag 0,300 --requests 100000
 --   brokkr bench http-cancel --end fault --callers 1 --complete 0,1 --requests 100000
---   brokkr bench http-cancel --end early --driver tokio
---   brokkr bench http-cancel --end early --driver tokio --late 10 --lag 0,300
+--   brokkr bench http-cancel --end early --driver tokio-multi
+--   brokkr bench http-cancel --end early --driver tokio-multi --late 10 --lag 0,300
 
 local result = require("result")
-
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "end", "requests", "ended",
-    "completed", "exchanges_lost", "p50_us", "p99_us", "window_dials", "peer_resets",
-    "peer_goaways_error", "peer_late_sent", "peer_late_old", "peer_late_pending",
-}
+local contract = require("catalog")("http-cancel")
 
 -- By protocol. HTTP/1.1 has a connection for each, and as many ports as there are.
 local REQUESTS = { h1 = 25000, h2 = 500000 }
@@ -67,52 +62,16 @@ local function requests_for(params)
     return REQUESTS[params.protocol]
 end
 
-function validate(params)
-    local kind, late = params["end"], tonumber(params.late)
-    if params.protocol == "h1" and requests_for(params) > REQUESTS.h1 then
-        fail("--requests " .. params.requests .. ": at most " .. REQUESTS.h1
-            .. " over HTTP/1.1, a connection each")
-    end
-    if params.protocol == "h1" and (kind ~= "head" or late > 0) then
-        fail("HTTP/1.1 has no streams to reset: --end head without --late")
-    end
-    if kind == "early" then
-        if params.driver == "blocking" then
-            fail("a blocking caller cannot drop a request: --end early needs a Tokio driver")
-        end
-        if requests_for(params) % tonumber(params.callers) ~= 0 then
-            fail("--end early goes in rounds: --requests has to be a multiple of --callers")
-        end
-        if params.complete ~= "0" then
-            fail("--end early goes in rounds without --complete")
-        end
-    end
-    if late > 0 and kind ~= "head" and kind ~= "early" then
-        fail("--late goes with --end head or early")
-    end
-    if tonumber(params.size) + 1024 * late > 65535 then
-        fail("--size and 1 KiB for each of --late have to fit in 65535 bytes")
-    end
+function validate(params, keys)
+    contract.check(params, keys, { requests = requests_for(params, keys) })
 end
 
 function bench(params, keys)
     local requests, late = requests_for(params), tonumber(params.late)
-    local r = binary_with(result.options(nil), "http-cancel", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        ["end"] = params["end"],
-        callers = params.callers,
-        complete = params.complete,
-        size = params.size,
-        late = params.late,
-        lag = params.lag,
+    local r = contract.run(result.options(nil), params, keys, {
         requests = string.format("%d", requests),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     if child["end"] ~= params["end"] or child.requests ~= requests then
         fail("the child ended " .. tostring(child.requests) .. " exchanges, not " .. requests)
     end

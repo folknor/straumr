@@ -17,22 +17,13 @@
 -- count of requests has to agree, with a process the last change must be on
 -- the disk.
 --
---   brokkr bench sftp-ops --op stat,chmod,rename --driver blocking,tokio
+--   brokkr bench sftp-ops --op stat,chmod,rename --driver blocking,tokio-current
 --   brokkr bench --rounds 6 --versus clock sftp-ops --clock own,tokio
 --   brokkr bench --rounds 6 --commit A --commit B sftp-ops
 
 local result = require("result")
+local contract = require("catalog")("sftp-ops")
 local plan = require("sftp")
-
-function validate(params)
-    if params.clock == "tokio" and params.driver == "tokio" then
-        fail("--clock tokio is for the blocking driver; the Tokio one keeps that time anyway")
-    end
-    if params.transport ~= "process" and params.sftp_server ~= nil then
-        fail("--sftp_server is for the process transport")
-    end
-    plan.check_rtt(params, "count")
-end
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -43,26 +34,24 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or plan.count
-    local r = binary_with(result.options(), "sftp-ops", {
+    local r = contract.run(result.options(), params, keys, {
         scratch = scratch("sftp"),
-        op = params.op,
-        driver = params.driver,
-        transport = params.transport,
-        ["sftp-server"] = params.sftp_server,
-        clock = params.clock,
-        ["rtt-ms"] = params.rtt or "0",
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "op", "count" }, keys)
+    local child = contract.parse(r, keys)
     if child.count ~= tonumber(count) or child.op ~= params.op then
         fail("the child made " .. child.count .. " calls of " .. child.op)
     end
     if params.clock == "tokio" and (child.timers_armed or 0) == 0 then
         fail("no timer was armed on the clock that was given")
     end
-    child.us_per_op = child.window_ms * 1000 / child.count
+    result.derive(child, "us_per_op", child.window_ms * 1000 / child.count)
     record.child = child
     result.per_op(child, child.count)
 end

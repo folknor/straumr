@@ -183,14 +183,14 @@ test("the idle case refuses --hold and stop-to-join refuses --seconds", function
 end)
 
 test("the idle bench runs the Tokio driver and reads its own evidence", function()
-    local block = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ndriver=tokio\ncase=idle\nsessions=16\n"
+    local block = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ndriver=tokio-current\ncase=idle\nsessions=16\n"
         .. "observation_s=60.000\nlive_sessions=16\nstderr_tasks=16\n"
-    local r = run { bench = "sftp-idle", params = { "--driver", "tokio" }, calls = { { stderr = block } } }
+    local r = run { bench = "sftp-idle", params = { "--driver", "tokio-current" }, calls = { { stderr = block } } }
     assert(r.outcome == "completed", r.reason)
-    assert(flag(r.calls[1].argv, "--driver") == "tokio")
+    assert(flag(r.calls[1].argv, "--driver") == "tokio-current")
     -- The blocking driver's evidence does not do.
     block = string.gsub(block, "stderr_tasks", "stderr_threads")
-    r = run { bench = "sftp-idle", params = { "--driver", "tokio" }, calls = { { stderr = block } } }
+    r = run { bench = "sftp-idle", params = { "--driver", "tokio-current" }, calls = { { stderr = block } } }
     assert(r.outcome == "failed", r.outcome)
     r = run { bench = "sftp-idle", params = {}, calls = { { stderr = IDLE_BLOCK } } }
     assert(flag(r.calls[1].argv, "--driver") == "blocking")
@@ -229,7 +229,7 @@ test("what the sftp benches share is refused alike", function()
         ["sftp-transfer"] = "gib", ["sftp-files"] = "files", ["sftp-ops"] = "count",
         ["sftp-list"] = "lists", ["sftp-release"] = "batches",
     }) do
-        refused(bench, { "--driver", "tokio", "--clock", "tokio" }, "blocking driver")
+        refused(bench, { "--driver", "tokio-current", "--clock", "tokio" }, "blocking driver")
         refused(bench, { "--transport", "process", "--rtt", "5" }, "io transport")
         refused(bench, { "--transport", "io", "--rtt", "5" }, "--" .. amount)
         refused(bench, { "--transport", "io", "--sftp_server", "/x" }, "process transport")
@@ -291,7 +291,7 @@ test("sftp-files moves files of 4 KiB with their paths, under 256 names", functi
         { "write_chunk", "32768" }, { "window", "64" },
     }, { bytes = "1", files = "999", window = "1" })
     local argv = r.calls[1].argv
-    assert(contains(argv, "sftp-transfer"))
+    assert(contains(argv, "sftp-files"))
     assert(flag(argv, "--transport") == "process" and flag(argv, "--local") == "file")
     assert(flag(argv, "--size") == "4096" and flag(argv, "--names") == "256")
     assert(flag(argv, "--target") == "new")

@@ -41,6 +41,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_bench::procfs::threads_with_prefix;
 use straumr_http::{BlockingClient, ClientLimits, ErrorKind, IdlePool, NonZeroDuration, Request};
 
@@ -63,23 +64,12 @@ const BACKSTOP: Duration = Duration::from_secs(30);
 /// before the window opens.
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// How long teardown waits for the pumps to end.
-const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
-
-const MAX_CONNECTIONS: u64 = 4096;
-
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let wire = Wire::parse(args)?;
     let connections = args.u64("connections")?;
-    if connections == 0 || connections > MAX_CONNECTIONS {
-        return Err(args.reject(format!(
-            "--connections {connections}: 1 to {MAX_CONNECTIONS}"
-        )));
-    }
-    let seconds = args.bounded("seconds", 1, 600)?;
-    let deadline = args.choice("deadline", &["no", "yes"])? == "yes";
+    let seconds = args.u64("seconds")?;
+    let deadline = args.string("deadline")? == "yes";
     args.finish()?;
-    crate::network::own(report)?;
     let observation = Duration::from_secs(seconds);
     // The held request takes one of the opened connections.
     let opened = connections + u64::from(deadline);
@@ -158,7 +148,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     let shutdown = Instant::now();
     let mut left = live_after;
-    while left > 0 && shutdown.elapsed() < SHUTDOWN_LIMIT {
+    while left > 0 && shutdown.elapsed() < crate::process::Step::Drain.limit() {
         std::thread::sleep(Duration::from_millis(1));
         left = threads_with_prefix(PUMP)?;
     }
@@ -166,39 +156,39 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     peer.finish()?;
     phases.finish(report);
 
-    report.text("protocol", wire.name());
-    report.put("connections", connections);
-    report.put("deadline", if deadline { "yes" } else { "no" });
-    report.put("connections_dialed", dialed_total);
-    report.put("live_connections", live);
-    report.put("live_connections_after", live_after);
-    report.put("observation_s", seconds);
-    report.put("knob_total_timeout_ms", knob_total.as_millis());
-    report.put("knob_idle_timeout_ms", knob_idle_timeout.as_millis());
+    report.describe(field::ASKED_PROTOCOL, wire.name());
+    report.measure(field::ASKED_CONNECTIONS, connections);
+    report.describe(field::DEADLINE, if deadline { "yes" } else { "no" });
+    report.measure(field::CONNECTIONS_DIALED, dialed_total);
+    report.measure(field::LIVE_CONNECTIONS, live);
+    report.measure(field::LIVE_CONNECTIONS_AFTER, live_after);
+    report.measure(field::OBSERVATION_S, window.as_secs_f64());
+    report.measure(field::KNOB_TOTAL_TIMEOUT_MS, knob_total.as_millis());
+    report.measure(field::KNOB_IDLE_TIMEOUT_MS, knob_idle_timeout.as_millis());
     if let Some(pool) = knob_idle_pool {
-        report.put("knob_idle_pool_timeout_ms", pool.as_millis());
+        report.measure(field::KNOB_IDLE_POOL_TIMEOUT_MS, pool.as_millis());
     }
-    report.put("timers_armed", timers_window.armed);
-    report.put("timers_cancelled", timers_window.cancelled);
-    report.put("timers_fired", timers_window.fired);
-    report.put("timer_polls", timers_window.polls);
-    report.put("clock_reads", timers_window.reads);
+    report.measure(field::TIMERS_ARMED, timers_window.armed);
+    report.measure(field::TIMERS_CANCELLED, timers_window.cancelled);
+    report.measure(field::TIMERS_FIRED, timers_window.fired);
+    report.measure(field::TIMER_POLLS, timers_window.polls);
+    report.measure(field::CLOCK_READS, timers_window.reads);
     // Rates per idle connection-second, over the window as measured.
     let per = connections as f64 * window.as_secs_f64();
-    let rate = |n: u64| format!("{:.6}", n as f64 / per);
-    report.put("timers_armed_per_conn_s", rate(timers_window.armed));
-    report.put("timers_fired_per_conn_s", rate(timers_window.fired));
-    report.put("timer_polls_per_conn_s", rate(timers_window.polls));
+    let rate = |n: u64| n as f64 / per;
+    report.measure(field::TIMERS_ARMED_PER_CONN_S, rate(timers_window.armed));
+    report.measure(field::TIMERS_FIRED_PER_CONN_S, rate(timers_window.fired));
+    report.measure(field::TIMER_POLLS_PER_CONN_S, rate(timers_window.polls));
     if let Some(held) = held {
         let expected = observation / 2;
-        report.put("deadline_kind", "head_timeout");
-        report.put("deadline_expected_ms", millis(expected));
-        report.put("deadline_fired_ms", millis(held));
+        report.describe(field::DEADLINE_KIND, "head_timeout");
+        report.measure(field::DEADLINE_EXPECTED_MS, millis(expected));
+        report.measure(field::DEADLINE_FIRED_MS, millis(held));
         let late = held.as_secs_f64() * 1e3 - expected.as_secs_f64() * 1e3;
-        report.put("deadline_late_ms", format!("{late:.3}"));
+        report.measure(field::DEADLINE_LATE_MS, late);
     }
-    report.put("shutdown_ms", millis(shutdown_time));
-    report.put("shutdown_pumps_left", left);
+    report.measure(field::SHUTDOWN_MS, millis(shutdown_time));
+    report.measure(field::SHUTDOWN_PUMPS_LEFT, left);
     Ok(())
 }
 

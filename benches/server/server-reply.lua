@@ -15,7 +15,7 @@
 --   --driver    blocking has one lock for the registry of all connections, which
 --               a request over HTTP/1.1 takes whenever its connection becomes
 --               idle or busy or begins to read a head, so raise --cores with small
---               replies to see it. tokio is a current-thread runtime, tokio-multi
+--               replies to see it. tokio-current is a current-thread runtime, tokio-multi
 --               one with a thread for each CPU of --cores.
 --   --handler   ready answers at once. wait awaits another thread, which wakes it
 --               --wait-us later: the way out of the server's hands and back. sync
@@ -53,13 +53,14 @@
 -- Both processes run in a network namespace of their own (`unshare` as an ordinary
 -- user), so no firewall of the host's is in the figures.
 --
---   brokkr bench server-reply --driver blocking,tokio,tokio-multi --protocol h1,h2
+--   brokkr bench server-reply --driver blocking,tokio-current,tokio-multi --protocol h1,h2
 --   brokkr bench server-reply --driver blocking --cores 1,2,4,6 --connections 256
 --   brokkr bench server-reply --protocol h2 --connections 8 --depth 32 --handler ready,wait,sync
 --   brokkr bench server-reply --layers 0,8
 --   brokkr bench server-reply --reply stream --size 1048576 --tls no,yes
 
 local result = require("result")
+local contract = require("catalog")("server-reply")
 
 local NAMES = {
     "driver", "cores", "protocol", "tls", "handler", "wait-us", "places", "reply",
@@ -82,7 +83,7 @@ local function requests_for(params)
     local slots = connections * tonumber(params.depth)
     local size = tonumber(params.size)
     local n = REPLIES * BYTES_LIKE_A_REPLY / (BYTES_LIKE_A_REPLY + size)
-    if params.driver == "tokio" or slots < 16 or tonumber(params.cores) < 3 then
+    if params.driver == "tokio-current" or slots < 16 or tonumber(params.cores) < 3 then
         n = n / 3
     end
     if params.handler == "wait" then
@@ -92,34 +93,16 @@ local function requests_for(params)
     return each * connections
 end
 
-function validate(params)
-    local connections, depth = tonumber(params.connections), tonumber(params.depth)
-    local requests = requests_for(params)
-    if requests % connections ~= 0 or requests / connections < depth then
-        fail("--requests " .. requests .. " is no multiple of --connections with at least --depth for each")
-    end
-    local workers = params.reply == "reader" or params.reply == "writer"
-        or (params["layer-kind"] == "sync" and params.layers ~= "0")
-    if workers and connections * depth > 128 then
-        fail("synchronous bodies and layers take a worker each: keep --connections times --depth to 128")
-    end
+function validate(params, keys)
+    contract.check(params, keys, { requests = requests_for(params, keys) })
 end
 
 function bench(params, keys)
     local argv = {
         requests = string.format("%d", requests_for(params)),
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }
-    for _, name in ipairs(NAMES) do argv[name] = params[name] end
-    local r = binary_with(result.options(nil), "server-reply", argv):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "requests", "answered",
-        "requests_per_s", "server_cpu_us_per_request", "client_cpu_ms",
-        "client_busiest_thread", "first_done_ms", "latency_p50_us",
-        "latency_p99_us", "rss_open_kib", "rss_peak_kib",
-    }, keys)
+    local r = contract.run(result.options(nil), params, keys, argv):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs(NAMES) do
         local got = child[string.gsub(name, "-", "_")]
         local only = SOMETIMES[name]

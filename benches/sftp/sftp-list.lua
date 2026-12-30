@@ -15,22 +15,13 @@
 -- The default takes ten seconds with the io transport and two minutes with a
 -- process, where fewer will do.
 --
---   brokkr bench sftp-list --driver blocking,tokio
+--   brokkr bench sftp-list --driver blocking,tokio-current
 --   brokkr bench sftp-list --transport process --lists 1000
 --   brokkr bench sftp-list --entries 100,100000 --lists 1000
 
 local result = require("result")
+local contract = require("catalog")("sftp-list")
 local plan = require("sftp")
-
-function validate(params)
-    if params.clock == "tokio" and params.driver == "tokio" then
-        fail("--clock tokio is for the blocking driver; the Tokio one keeps that time anyway")
-    end
-    if params.transport ~= "process" and params.sftp_server ~= nil then
-        fail("--sftp_server is for the process transport")
-    end
-    plan.check_rtt(params, "lists")
-end
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -41,19 +32,17 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local lists = params.lists or plan.lists
-    local r = binary_with(result.options(), "sftp-list", {
+    local r = contract.run(result.options(), params, keys, {
         scratch = scratch("sftp"),
-        driver = params.driver,
-        transport = params.transport,
-        ["sftp-server"] = params.sftp_server,
-        clock = params.clock,
-        ["rtt-ms"] = params.rtt or "0",
-        entries = params.entries,
         lists = lists,
     }):ok()
-    local child = result.parse(r, { "window_ms", "entries", "lists" }, keys)
+    local child = contract.parse(r, keys)
     if child.entries ~= tonumber(params.entries) or child.lists ~= tonumber(lists) then
         fail("the child made " .. child.lists .. " listings of " .. child.entries .. " entries")
     end
@@ -62,7 +51,7 @@ function bench(params, keys)
         and child.server_listing_pages ~= child.lists * (math.ceil(child.entries / 100) + 1) then
         fail("the listings took " .. child.server_listing_pages .. " pages")
     end
-    child.ns_per_entry = child.window_ms * 1e6 / (child.lists * child.entries)
+    result.derive(child, "ns_per_entry", child.window_ms * 1e6 / (child.lists * child.entries))
     record.child = child
     result.per_op(child, child.lists)
 end

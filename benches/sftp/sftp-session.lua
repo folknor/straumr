@@ -28,31 +28,17 @@
 -- nothing tells it of the end. All
 -- sessions beside have to be there still when the window ends (beside_after).
 --
---   brokkr bench sftp-session --driver blocking,tokio
---   brokkr bench sftp-session --driver tokio --concurrency 1,64
---   brokkr bench sftp-session --driver tokio --beside 256 --beside_as idle,closing
---   brokkr bench sftp-session --transport io --driver blocking,tokio --sessions 409600
+--   brokkr bench sftp-session --driver blocking,tokio-current
+--   brokkr bench sftp-session --driver tokio-current --concurrency 1,64
+--   brokkr bench sftp-session --driver tokio-current --beside 256 --beside_as idle,closing
+--   brokkr bench sftp-session --transport io --driver blocking,tokio-current --sessions 409600
 --
 -- The default takes half a minute one after another over processes. Many at
 -- once, and without processes, need more sessions for a time that counts.
 
 local result = require("result")
+local contract = require("catalog")("sftp-session")
 local plan = require("sftp")
-
-function validate(params)
-    if params.clock == "tokio" and params.driver == "tokio" then
-        fail("--clock tokio is for the blocking driver; the Tokio one keeps that time anyway")
-    end
-    if params.transport ~= "process" and (params.sftp_server ~= nil or params.beside ~= nil) then
-        fail("--sftp_server and --beside are for the process transport")
-    end
-    if params.beside == nil and params.beside_as ~= nil then
-        fail("--beside_as says what the --beside sessions do")
-    end
-    if tonumber(params.sessions or plan.sessions) % tonumber(params.concurrency) ~= 0 then
-        fail("--sessions is no multiple of --concurrency")
-    end
-end
 
 function preflight(params)
     if params.sftp_server ~= nil then
@@ -63,21 +49,18 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys, { sessions = params.sessions or plan.sessions })
+end
+
 function bench(params, keys)
     local sessions = params.sessions or plan.sessions
-    local r = binary_with(result.options(), "sftp-session", {
-        driver = params.driver,
-        transport = params.transport,
-        ["sftp-server"] = params.sftp_server,
-        clock = params.clock,
-        ["rtt-ms"] = "0",
+    local r = contract.run(result.options(), params, keys, {
         sessions = sessions,
-        concurrency = params.concurrency,
         beside = params.beside or plan.beside,
         ["beside-as"] = params.beside_as or plan.beside_as,
     }):ok()
-    local child = result.parse(r, { "window_ms", "sessions_done", "peak_sessions",
-        "beside", "beside_after", "open_ms_mean", "close_ms_mean" }, keys)
+    local child = contract.parse(r, keys)
     if child.sessions_done ~= tonumber(sessions) then
         fail("the child closed " .. child.sessions_done .. " sessions")
     end
@@ -87,7 +70,7 @@ function bench(params, keys)
     if child.beside ~= tonumber(params.beside or plan.beside) or child.beside_after ~= child.beside then
         fail(child.beside_after .. " sessions beside were left at the end of the window")
     end
-    child.ms_per_session = child.window_ms / child.sessions_done
+    result.derive(child, "ms_per_session", child.window_ms / child.sessions_done)
     record.child = child
     result.per_op(child, child.sessions_done)
 end

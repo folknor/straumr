@@ -10,6 +10,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_http::{Config, Direct, Resolve, Resolver, TlsPolicy};
 use straumr_tls::tls::{ClientPolicy, RootCertStore, Trust};
 
@@ -81,16 +82,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let lookup = args.choice("lookup", &["pinned", "custom", "system"])?;
-    let shared = args.choice("client", &["shared", "fresh"])? == "shared";
-    let callers = count(args, "callers", 256)?;
+    let lookup = args.string("lookup")?;
+    let shared = args.string("client")? == "shared";
+    let callers = count(args, "callers")?;
     let connections = args.u64("connections")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, connections, 1)?;
-    crate::network::own(report)?;
-    if connections == 0 {
-        return Err(args.reject("--connections must be positive"));
-    }
 
     let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &[], false)?;
@@ -153,15 +150,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         making += found.making;
     }
     bench.put(report);
-    report.put("lookup", lookup);
-    report.put("client", if shared { "shared" } else { "fresh" });
-    report.put("callers", callers);
-    report.put("connections", latencies.len());
-    report.put("resolver_calls", resolved);
+    report.describe(field::LOOKUP, lookup);
+    report.describe(field::CLIENT, if shared { "shared" } else { "fresh" });
+    report.measure(field::CALLERS, callers);
+    report.measure(field::OBSERVED_CONNECTIONS, latencies.len());
+    report.measure(field::RESOLVER_CALLS, resolved);
     let rate = connections as f64 / window.as_secs_f64();
-    report.put("connections_per_s", format!("{rate:.0}"));
+    report.measure(field::CONNECTIONS_PER_S, rate);
     let each = making.as_secs_f64() * 1e6 / connections as f64;
-    report.put("client_new_us", format!("{each:.3}"));
+    report.measure(field::CLIENT_NEW_US, each);
     latencies.put(report, "")?;
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests"]);
@@ -172,12 +169,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
 pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
-    let trust = args.choice("trust", &["default", "mozilla", "unchecked"])?;
+    let trust = args.string("trust")?;
     let clients = args.u64("clients")?;
     args.finish()?;
-    if clients == 0 {
-        return Err(args.reject("--clients must be positive"));
-    }
 
     let mut phases = Phases::start(markers);
     let engine = Engine::new(driver)?;
@@ -213,12 +207,12 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     engine.run(async { make(clients) })?;
     let window = phases.close_window();
 
+    engine.report(report);
     drop(engine);
     phases.finish(report);
-    report.put("driver", driver.name());
-    report.put("trust", trust);
-    report.put("clients", clients);
+    report.describe(field::TRUST, trust);
+    report.measure(field::CLIENTS, clients);
     let each = window.as_secs_f64() * 1e6 / clients as f64;
-    report.put("us_per_client", format!("{each:.3}"));
+    report.measure(field::US_PER_CLIENT, each);
     Ok(())
 }

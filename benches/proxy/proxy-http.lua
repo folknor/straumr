@@ -31,29 +31,17 @@
 --   brokkr bench proxy-http --route direct,connect,forward,socks4,socks5 --reuse no
 
 local result = require("result")
+local contract = require("catalog")("proxy-http")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "route", "resolver", "paths",
-    "reuse", "requests", "window_dials", "window_accepts",
-    "us_per_first_request", "us_per_later_request",
-}
-
-function validate(params)
-    if tonumber(params.requests) < 2 * tonumber(params.paths) then
-        fail("--requests has to be at least twice --paths, for a second rotation")
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil, { deadline = 600 }), "proxy-http", {
-        route = params.route,
-        resolver = params.resolver,
-        paths = params.paths,
-        reuse = params.reuse,
-        requests = params.requests,
+    local r = contract.run(result.options(nil, { deadline = 600 }), params, keys, {
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     for _, name in ipairs({ "route", "resolver", "reuse" }) do
         if child[name] ~= params[name] then
             fail("the child ran --" .. name .. " " .. tostring(child[name]))

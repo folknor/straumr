@@ -38,12 +38,12 @@
 --     difference is both of them and the longer header; nothing here takes them
 --     apart.
 --   a poll of the Tokio driver that finds nothing: --transport memory --flow
---     echo --driver tokio,tokio-split --empty 1000. One future is polled so
+--     echo --driver tokio-current,tokio-split --empty 1000. One future is polled so
 --     many times. With --keepalive armed each has a timer to look after.
 --   a blocking read that times out frees the buffers, and the next grows them
 --     again: --driver blocking --empty 0,1 --depth 1,32. The timeout is zero,
 --     so nothing sleeps; a real pause is for ws-blocking-idle.
---   the halves: --driver tokio,tokio-split. The latter has a channel between
+--   the halves: --driver tokio-current,tokio-split. The latter has a channel between
 --     two tasks in an echo, which is part of its figure.
 --   Pongs: --content ping --size 8.
 --
@@ -66,7 +66,7 @@
 -- every answer; the forced empty receives each read once and found nothing (the
 -- child fails otherwise); masking keys do not repeat.
 --
---   brokkr bench ws-messages --driver blocking,tokio,tokio-split --side server,client
+--   brokkr bench ws-messages --driver blocking,tokio-current,tokio-split --side server,client
 --   brokkr bench ws-messages --flow recv,send --size 16,200,4000,65536,1048576
 --   brokkr bench --rounds 6 --commit A --commit B ws-messages --transport memory \
 --       --flow recv --content wide --size 4000
@@ -74,15 +74,10 @@
 --       --flow recv --size 4000,1048576 --messages 10000
 
 local result = require("result")
+local contract = require("catalog")("ws-messages")
 
 local WORDS = { "driver", "side", "flow", "content", "recv", "send", "keepalive", "transport" }
 local NUMBERS = { "size", "frame", "depth", "empty" }
-
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "messages", "warmup_messages",
-    "us_per_message", "payload_mb_per_s", "reads_per_message",
-    "empty_reads_per_message", "writes_per_message",
-}
 
 -- Rough costs of the calibration in nanoseconds: of a message and of a byte of
 -- it by direction, of a frame, and of a receive that finds nothing.
@@ -123,31 +118,15 @@ local function messages(params)
     return string.format("%d", batches * depth)
 end
 
-local check = require("ws_messages")
-function validate(params)
-    check(params)
+function validate(params, keys)
+    contract.check(params, keys, { messages = params.messages or messages(params) })
 end
 
 function bench(params, keys)
     local wanted = params.messages or messages(params)
     local args = { messages = wanted }
-    for _, name in ipairs(WORDS) do args[name] = params[name] end
-    for _, name in ipairs(NUMBERS) do args[name] = params[name] end
-    local r = binary_with(result.options(nil, { deadline = 1800 }), "ws-messages", args):ok()
-    local child = result.parse(r, REQUIRED, keys)
-    for _, name in ipairs(WORDS) do
-        if child[name] ~= params[name] then
-            fail("the child reports " .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])
-        end
-    end
-    for _, name in ipairs(NUMBERS) do
-        if child[name] ~= tonumber(params[name]) then
-            fail("the child reports " .. name .. " " .. tostring(child[name]) .. ", not " .. params[name])
-        end
-    end
-    if child.messages ~= tonumber(wanted) then
-        fail("the child made " .. tostring(child.messages) .. " messages, not " .. wanted)
-    end
+    local r = contract.run(result.options(nil, { deadline = 1800 }), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     if params.transport == "tcp" then
         -- One acknowledgment, or every answer.
         local due = child.messages + child.warmup_messages

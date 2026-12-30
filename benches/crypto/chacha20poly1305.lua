@@ -25,6 +25,7 @@
 --   brokkr bench chacha20poly1305 --part chacha20 --mask portable --build x86-64
 
 local result = require("result")
+local contract = require("catalog")("chacha20poly1305")
 
 local MIB = 1024 * 1024
 -- By part, for about ten seconds or less at any size of 64 bytes or more, from
@@ -39,23 +40,16 @@ local function bytes_for(params)
     return math.floor(DEFAULT_BYTES[params.part] / message) * message
 end
 
-function validate(params)
-    if params.bytes ~= nil and tonumber(params.bytes) % tonumber(params.message) ~= 0 then
-        fail("--bytes " .. params.bytes .. " is not a multiple of --message " .. params.message)
-    end
+function validate(params, keys)
+    contract.check(params, keys, { bytes = bytes_for(params, keys) })
 end
 
 function bench(params, keys)
     local bytes = bytes_for(params)
-    local r = binary_with(result.options(params.mask), "chacha20poly1305", {
-        part = params.part,
-        message = params.message,
+    local r = contract.run(result.options(params.mask), params, keys, {
         bytes = bytes,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "part", "message", "bytes", "messages",
-        "chacha20_at_size", "poly1305_at_size",
-    }, keys)
+    local child = contract.parse(r, keys)
     if child.part ~= params.part or child.message ~= tonumber(params.message) then
         fail("the child ran other work than was asked for")
     end
@@ -64,9 +58,9 @@ function bench(params, keys)
             .. tostring(child.bytes) .. " bytes, not " .. bytes .. " bytes")
     end
     record.child = child
-    record.kv = {
+    result.metrics({
         ns_per_message = child.window_ms * 1e6 / child.messages,
         ns_per_byte = child.window_ms * 1e6 / bytes,
-    }
+    })
     result.per_op(child, child.messages)
 end

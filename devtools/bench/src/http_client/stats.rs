@@ -1,10 +1,12 @@
 //! What the peer counts, and the latencies of the callers.
 
 use crate::common::{Failure, Report};
+use crate::common::{Origin, Unit};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 
 /// Sizes by power of two: bucket `i` holds those of `i` bits.
 #[derive(Clone)]
@@ -183,8 +185,17 @@ impl Span {
 
     /// Puts `peer_NAME` for each of `names`.
     pub fn put(&self, report: &mut Report, names: &[&str]) {
-        for name in names {
-            report.put(&format!("peer_{name}"), self.get(name));
+        for &name in names {
+            report.number(
+                &format!("peer_{name}"),
+                Origin::Observed,
+                if name.ends_with("bytes") || matches!(name, "received" | "sent") {
+                    Unit::Bytes
+                } else {
+                    Unit::Count
+                },
+                self.get(name),
+            );
         }
     }
 
@@ -193,7 +204,7 @@ impl Span {
         let seconds = (self.to.at - self.from.at).as_secs_f64();
         // The peer is a child on the same host, so both processes share AT_CLKTCK.
         let busy = self.get("cpu_ticks") as f64 / straumr_bench::procfs::tick_rate()?;
-        report.put("peer_cores", format!("{:.2}", busy / seconds.max(1e-9)));
+        report.measure(field::PEER_CORES, busy / seconds.max(1e-9));
         Ok(())
     }
 
@@ -266,9 +277,11 @@ impl Latencies {
         for (name, q) in [("p50", 500), ("p99", 990), ("max", 1000)] {
             let ns = crate::common::quantile(&values, q).ok_or("no latency samples")?;
             let ns = ns.load(Relaxed);
-            report.put(
+            report.number(
                 &format!("{prefix}{name}_us"),
-                format!("{}.{:03}", ns / 1000, ns % 1000),
+                Origin::Derived,
+                Unit::Micros,
+                ns as f64 / 1000.0,
             );
         }
         Ok(())
@@ -295,11 +308,11 @@ fn callers_share_one_fixed_sample_per_claim() {
 }
 
 /// `part / whole` with `digits` decimals, 0 for nothing.
-pub fn per(part: u64, whole: u64) -> String {
+pub fn per(part: u64, whole: u64) -> f64 {
     if whole == 0 {
-        return "0".to_owned();
+        return 0.0;
     }
-    format!("{:.3}", part as f64 / whole as f64)
+    part as f64 / whole as f64
 }
 
 #[test]

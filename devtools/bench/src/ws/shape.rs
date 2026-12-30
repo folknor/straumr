@@ -66,24 +66,13 @@ impl Plan {
         let side = Side::parse(args)?;
         let flow = Flow::parse(args)?;
         let content = Content::parse(args)?;
-        use super::domain;
-        let mut count = |name, (lo, hi)| -> Result<usize, Failure> {
-            usize::try_from(args.bounded(name, lo, hi)?)
-                .map_err(|e| args.reject(format!("--{name}: {e}")))
+        let mut count = |name| -> Result<usize, Failure> {
+            usize::try_from(args.u64(name)?).map_err(|e| args.reject(format!("--{name}: {e}")))
         };
-        let size = count("size", domain::SIZE)?;
-        let frame = count("frame", domain::FRAME)?;
-        let depth = count("depth", domain::DEPTH)?;
-        let messages = args.bounded("messages", domain::MESSAGES.0, domain::MESSAGES.1)?;
-        domain::wire(
-            flow.name(),
-            content.name(),
-            size as u64,
-            frame as u64,
-            depth as u64,
-            messages,
-        )
-        .map_err(|e| args.reject(e))?;
+        let size = count("size")?;
+        let frame = count("frame")?;
+        let depth = count("depth")?;
+        let messages = args.u64("messages")?;
         if flow == Flow::Echo {
             crate::common::sample_budget::<std::time::Duration>(args, messages / depth as u64, 1)?;
         }
@@ -96,29 +85,6 @@ impl Plan {
             depth,
             messages,
         })
-    }
-
-    /// The command line that [`parse`](Self::parse) reads.
-    pub fn args(&self) -> Vec<String> {
-        let numbers = [
-            ("size", self.size as u64),
-            ("frame", self.frame.map_or(0, |n| n.get() as u64)),
-            ("depth", self.depth as u64),
-            ("messages", self.messages),
-        ];
-        let words = [
-            ("side", self.side.name()),
-            ("flow", self.flow.name()),
-            ("content", self.content.name()),
-        ];
-        let mut args = Vec::new();
-        for (name, value) in words {
-            args.extend([format!("--{name}"), value.to_owned()]);
-        }
-        for (name, value) in numbers {
-            args.extend([format!("--{name}"), value.to_string()]);
-        }
-        args
     }
 
     /// Messages before the window: a twentieth of it, in whole batches.
@@ -469,23 +435,45 @@ mod tests {
         for side in [Side::Client, Side::Server] {
             for flow in [Flow::Echo, Flow::Recv, Flow::Send] {
                 for content in [Content::Text, Content::Wide, Content::Binary, Content::Ping] {
-                    let work = Plan {
-                        side,
-                        flow,
-                        content,
-                        size: 8,
-                        frame: None,
-                        depth: 1,
-                        messages: 10,
-                    };
-                    let words = work.args().into_iter().map(Into::into).collect::<Vec<_>>();
+                    let words = [
+                        "--side",
+                        side.name(),
+                        "--flow",
+                        flow.name(),
+                        "--content",
+                        content.name(),
+                        "--size",
+                        "8",
+                        "--frame",
+                        "0",
+                        "--depth",
+                        "1",
+                        "--messages",
+                        "10",
+                    ]
+                    .map(Into::into);
+                    let input = Args::parse(&words).unwrap();
+                    let cmd = crate::process::Role::WsPeer.with_plan(&input).unwrap();
+                    let words: Vec<_> = cmd.get_args().skip(2).map(ToOwned::to_owned).collect();
                     let mut args = Args::parse(&words).unwrap();
-                    let parsed = Plan::parse(&mut args);
+                    let checked = crate::plan::validate(
+                        "ws-peer",
+                        &args,
+                        &mut crate::common::Report::default(),
+                    );
                     if content == Content::Ping && flow != Flow::Echo {
-                        assert!(parsed.is_err());
-                    } else {
-                        assert_eq!(parsed.unwrap().args(), work.args());
+                        assert!(checked.is_err());
+                        continue;
                     }
+                    checked.unwrap();
+                    let parsed = Plan::parse(&mut args).unwrap();
+                    assert!(
+                        parsed.side == side && parsed.flow == flow && parsed.content == content
+                    );
+                    assert_eq!(
+                        (parsed.size, parsed.frame, parsed.depth, parsed.messages),
+                        (8, None, 1, 10)
+                    );
                     args.finish().unwrap();
                 }
             }

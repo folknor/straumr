@@ -15,14 +15,11 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-/// With no byte read on any connection for so long, the run is over.
-const STUCK: Duration = Duration::from_secs(60);
-
 pub fn run(args: &mut Args) -> Outcome {
     let cpus = pin::parse(&args.string("cpus")?)?;
     let target = target(args)?;
     let shape = Shape::parse(args)?;
-    let work = args.choice("work", &["standing", "connect", "bodies"])?;
+    let work = args.string("work")?;
     let what = Arc::new(Prepared::new(shape, target.tls.is_some()));
     match work.as_str() {
         "standing" => standing(args, &cpus, &target, &what),
@@ -33,8 +30,7 @@ pub fn run(args: &mut Args) -> Outcome {
 
 fn start(cpus: &[usize], target: &Target) -> Result<Runtime, Failure> {
     pin::to(cpus)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cpus.len())
+    let runtime = crate::runtime::multi(cpus.len())
         .enable_all()
         .build()
         .map_err(|e| format!("the generator's runtime: {e}"))?;
@@ -47,8 +43,8 @@ fn start(cpus: &[usize], target: &Target) -> Result<Runtime, Failure> {
 }
 
 fn target(args: &mut Args) -> Result<Target, Failure> {
-    let port = u16::try_from(args.bounded("port", 1, 65535)?).map_err(|e| e.to_string())?;
-    let h2 = args.choice("protocol", &["h1", "h2"])? == "h2";
+    let port = u16::try_from(args.u64("port")?).map_err(|e| e.to_string())?;
+    let h2 = args.string("protocol")? == "h2";
     let tls = match args.raw("root") {
         None => None,
         Some(root) => {
@@ -83,8 +79,11 @@ fn watch_dog(port: u16) {
         let moved = MOVED.get();
         if moved != seen.0 {
             seen = (moved, Instant::now());
-        } else if seen.1.elapsed() > STUCK {
-            eprintln!("error: no reply for {} s", STUCK.as_secs());
+        } else if seen.1.elapsed() > crate::process::Step::Progress.limit() {
+            eprintln!(
+                "error: no reply for {} s",
+                crate::process::Step::Progress.limit().as_secs()
+            );
             sockets(port);
             std::process::exit(1);
         }
@@ -265,7 +264,7 @@ fn standing(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepare
         conns.push(conn);
     }
     lines.push(("answered".into(), times.len().to_string()));
-    lines.push(("first_done_ms".into(), millis(first)));
+    lines.push(("first_done_ms".into(), millis(first).to_string()));
     lines.push(("mean_us".into(), us(times.mean_us())));
     put_times(&mut lines, "latency", &times);
     tell(lines)?;
@@ -420,7 +419,7 @@ impl Watchers {
                     else => Err("nobody watches".to_owned()),
                 }
             };
-            let next = tokio::time::timeout(STUCK, next).await;
+            let next = tokio::time::timeout(crate::process::Step::Progress.limit(), next).await;
             match next.map_err(|_| "a connection is neither open nor closed".to_owned())?? {
                 Some(conn) => left.push(conn),
                 None => self.seen += 1,
@@ -433,7 +432,7 @@ impl Watchers {
     /// Wait for `n` more to be closed.
     async fn ended(&mut self, n: u64) -> Outcome {
         for seen in 0..n {
-            tokio::time::timeout(STUCK, self.ended.recv())
+            tokio::time::timeout(crate::process::Step::Progress.limit(), self.ended.recv())
                 .await
                 .map_err(|_| format!("the server closed {seen} connections, not {n}"))?
                 .ok_or("nobody watches")??;
@@ -449,10 +448,7 @@ fn connect(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared
     let warmup = args.u64("warmup")?;
     // Idle connections that are there when the window opens.
     let standing = args.u64("standing")?;
-    let ends = match args
-        .choice("ends", &["client", "leaver", "server", "evicted"])?
-        .as_str()
-    {
+    let ends = match args.string("ends")?.as_str() {
         "client" => Ends::Client,
         "leaver" => Ends::Leaver,
         "server" => Ends::Server,
@@ -559,8 +555,8 @@ fn bodies(args: &mut Args, cpus: &[usize], target: &Target, what: &Arc<Prepared>
     let drain = let_go.elapsed();
     say("done")?;
     let mut lines = now;
-    lines.push(("snapshot_to_release_ms".into(), millis(lag)));
-    lines.push(("drain_ms".into(), millis(drain)));
+    lines.push(("snapshot_to_release_ms".into(), millis(lag).to_string()));
+    lines.push(("drain_ms".into(), millis(drain).to_string()));
     effort.put(&mut lines)?;
     for (key, count) in [
         ("answered", &progress.answered),

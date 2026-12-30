@@ -24,9 +24,9 @@ use super::support::{Counted, Dials, client, config, exchange, through};
 use crate::common::{Args, Failure, Markers, Outcome, Report, millis};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver, Route};
 
-const MAX_PATHS: u64 = 4096;
 const WARMUP: u64 = 1000;
 /// The number of the path for which the script gives its other route.
 const CHALLENGE: u64 = 999_999;
@@ -78,20 +78,11 @@ fn warmed(now: &Reading, earlier: &Reading, route: &str) -> Result<u64, crate::c
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let route = args.choice(
-        "route",
-        &["direct", "connect", "forward", "socks4", "socks5"],
-    )?;
-    let kind = args.choice("resolver", &["fixed", "explicit", "script"])?;
+    let route = args.string("route")?;
+    let kind = args.string("resolver")?;
     let paths = args.u64("paths")?;
-    if !(1..=MAX_PATHS).contains(&paths) {
-        return Err(args.reject(format!("--paths {paths}: 1 to {MAX_PATHS}")));
-    }
-    let reuse = args.choice("reuse", &["yes", "no"])?;
+    let reuse = args.string("reuse")?;
     let requests = args.u64("requests")?;
-    if requests < paths * 2 {
-        return Err(args.reject("--requests has to be at least twice --paths"));
-    }
 
     let (_, mut phases) = isolate::start(args, None, markers)?;
     let mut peer = Peer::start(Duration::ZERO)?;
@@ -155,19 +146,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     drop(client);
     peer.finish()?;
     phases.finish(report);
-    report.put("route", route);
-    report.put("resolver", kind);
-    report.put("paths", paths);
-    report.put("reuse", reuse);
-    report.put("requests", requests);
-    report.put("warmup_requests", WARMUP);
-    report.put("window_dials", dialled);
-    report.put("window_accepts", accepted);
-    let each = |time: Duration, n: u64| format!("{:.3}", time.as_secs_f64() * 1e6 / n as f64);
-    report.put("first_rotation_ms", millis(first));
-    report.put("us_per_first_request", each(first, paths));
-    report.put(
-        "us_per_later_request",
+    report.describe(field::ROUTE, route);
+    report.describe(field::RESOLVER, kind);
+    report.measure(field::PATHS, paths);
+    report.describe(field::REUSE, reuse);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::WARMUP_REQUESTS, WARMUP);
+    report.measure(field::WINDOW_DIALS, dialled);
+    report.measure(field::WINDOW_ACCEPTS, accepted);
+    let each = |time: Duration, n: u64| time.as_secs_f64() * 1e6 / n as f64;
+    report.measure(field::FIRST_ROTATION_MS, millis(first));
+    report.measure(field::US_PER_FIRST_REQUEST, each(first, paths));
+    report.measure(
+        field::US_PER_LATER_REQUEST,
         each(window.saturating_sub(first), requests - paths),
     );
     Ok(())

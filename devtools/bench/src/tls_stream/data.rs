@@ -16,6 +16,7 @@
 use super::transport::{Adapter, Counted, Counts, End, Pace, Reactor, Waiting, loopback, pair};
 use super::{Identity, Options, client_config, failed, handshake, server_config};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Origin, Unit};
 use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, Read, Write};
 use std::pin::{Pin, pin};
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_tls::TlsStream;
 use straumr_tls::tls::{Connection, ProtocolVersion, SupportedCipherSuite};
 
@@ -39,12 +41,10 @@ const ROOM: usize = 64 * 1024;
 /// by whole periods does.
 const PERIOD: usize = 65_537;
 
-const MAX_CALL: u64 = 1 << 20;
-
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let driver = args.choice("driver", &["blocking", "tokio", "futures-io"])?;
-    let transport = args.choice("transport", &["memory", "choppy", "tcp"])?;
-    let flow = args.choice("flow", &["upload", "download", "echo", "duplex"])?;
+    let driver = args.string("driver")?;
+    let transport = args.string("transport")?;
+    let flow = args.string("flow")?;
     let work = Work {
         flow: match flow.as_str() {
             "upload" => Flow::Upload,
@@ -56,17 +56,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         read: size(args, "read-bytes")?,
         bytes: args.u64("bytes")?,
     };
-    if work.bytes == 0 || !work.bytes.is_multiple_of(work.write as u64) {
-        return Err(args.reject("--bytes must be a positive multiple of --write-bytes"));
-    }
-    if work.flow == Flow::Duplex && (driver != "tokio" || transport == "choppy") {
-        return Err(args.reject("--flow duplex needs --driver tokio and memory or tcp"));
-    }
     let identity = Identity::from_args(args)?;
     args.finish()?;
-    if transport == "tcp" {
-        crate::network::own(report)?;
-    }
     let mut phases = Phases::start(markers);
     let options = Options {
         versions: &[ProtocolVersion::TLSv1_3],
@@ -97,20 +88,20 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let done = match (driver.as_str(), transport.as_str()) {
         ("blocking", "tcp") => run.threads(&mut phases)?,
         ("blocking", _) => run.turns(&mut phases, &transport, open_blocking)?,
-        ("tokio", "tcp") => run.tasks(&mut phases, open_tokio)?,
-        ("tokio", _) if flow == "duplex" => run.duplex_in_memory(&mut phases)?,
-        ("tokio", _) => run.turns(&mut phases, &transport, open_tokio)?,
+        ("tokio-io", "tcp") => run.tasks(&mut phases, open_tokio)?,
+        ("tokio-io", _) if flow == "duplex" => run.duplex_in_memory(&mut phases)?,
+        ("tokio-io", _) => run.turns(&mut phases, &transport, open_tokio)?,
         (_, "tcp") => run.tasks(&mut phases, open_futures)?,
         _ => run.turns(&mut phases, &transport, open_futures)?,
     };
-    report.put("driver", driver);
-    report.put("transport", transport);
-    report.put("flow", flow);
-    report.put("suite", SUITE.name());
+    report.describe(field::DRIVER, driver);
+    report.describe(field::TRANSPORT, transport);
+    report.describe(field::FLOW, flow);
+    report.describe(field::SUITE, SUITE.name());
     super::put_kernel(report);
-    report.put("write_bytes", work.write);
-    report.put("read_bytes", work.read);
-    report.put("bytes", work.bytes);
+    report.measure(field::WRITE_BYTES, work.write);
+    report.measure(field::READ_BYTES, work.read);
+    report.measure(field::ASKED_BYTES, work.bytes);
     done.put(report);
     phases.finish(report);
     Ok(())
@@ -118,9 +109,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
 
 fn size(args: &mut Args, name: &str) -> Result<usize, Failure> {
     let value = args.u64(name)?;
-    if value == 0 || value > MAX_CALL {
-        return Err(args.reject(format!("--{name} {value}: 1 to {MAX_CALL}")));
-    }
     usize::try_from(value).map_err(|e| e.to_string())
 }
 
@@ -523,7 +511,16 @@ impl Ended {
             ("both_pending", counts.both_pending - before.both_pending),
             ("key_updates", self.key_updates),
         ] {
-            report.put(&format!("{end}_{name}"), value);
+            report.number(
+                &format!("{end}_{name}"),
+                Origin::Observed,
+                if name.ends_with("bytes") || matches!(name, "received" | "sent") {
+                    Unit::Bytes
+                } else {
+                    Unit::Count
+                },
+                value,
+            );
         }
     }
 }
@@ -534,12 +531,12 @@ impl Done {
         self.server.put(report, "server");
         if let Some((writer, reader)) = self.turns {
             let left = self.client.calls.plus(self.server.calls).left;
-            report.put("writer_ms", millis(writer));
-            report.put("reader_ms", millis(reader));
-            report.put("unflushed_bytes", left.unflushed_bytes);
-            report.put("owed_turns", left.owed_turns);
-            report.put("late_writes", left.late_writes);
-            report.put("late_bytes", left.late_bytes);
+            report.measure(field::WRITER_MS, millis(writer));
+            report.measure(field::READER_MS, millis(reader));
+            report.measure(field::UNFLUSHED_BYTES, left.unflushed_bytes);
+            report.measure(field::OWED_TURNS, left.owed_turns);
+            report.measure(field::LATE_WRITES, left.late_writes);
+            report.measure(field::LATE_BYTES, left.late_bytes);
         }
     }
 }
@@ -696,8 +693,7 @@ impl Run {
         S: Reads + Writes + Holds<Reactor> + Send + 'static,
         F: Future<Output = io::Result<S>>,
     {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let runtime = crate::runtime::multi(crate::runtime::STREAM_WORKERS)
             .enable_io()
             .build()
             .map_err(failed)?;
@@ -761,9 +757,7 @@ impl Run {
         let server = drive(open_tokio(far, self.sessions.1)).map_err(failed)?;
         let before = (client.0.get_ref().0.counts, server.0.get_ref().0.counts);
         let (work, text) = (self.work, Arc::new(self.text));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .map_err(failed)?;
+        let runtime = crate::runtime::current().build().map_err(failed)?;
         tokio::task::LocalSet::new().block_on(&runtime, async {
             phases.open_window();
             let tasks = [client, server].map(|stream| {

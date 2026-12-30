@@ -7,6 +7,58 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "generated/roles.rs"]
+mod roles;
+pub use roles::{Role, is_peer};
+
+pub fn executable() -> Result<std::path::PathBuf, Failure> {
+    std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))
+}
+
+impl Role {
+    pub fn command(self) -> Result<Command, Failure> {
+        let mut command = Command::new(executable()?);
+        command.args(["--peer", self.name()]);
+        Ok(command)
+    }
+
+    pub fn forward(self, args: &crate::common::Args) -> Vec<(&'static str, std::ffi::OsString)> {
+        self.shared()
+            .iter()
+            .filter_map(|&key| args.forwarded(key).map(|value| (key, value)))
+            .collect()
+    }
+
+    pub fn with_plan(self, args: &crate::common::Args) -> Result<Command, Failure> {
+        let mut cmd = self.command()?;
+        for (key, value) in self.forward(args) {
+            cmd.arg(format!("--{key}")).arg(value);
+        }
+        Ok(cmd)
+    }
+}
+
+/// Bounds apply to individual control exchanges or gaps in progress.
+/// A measurement window may span arbitrarily many such gaps.
+pub enum Step {
+    Drain,
+    Reply,
+    Progress,
+    Start,
+}
+
+impl Step {
+    pub fn limit(self) -> Duration {
+        straumr_test_support::patience()
+            * match self {
+                Self::Drain => 1,
+                Self::Reply => 3,
+                Self::Progress => 6,
+                Self::Start => 12,
+            }
+    }
+}
+
 pub struct Process(Child);
 
 pub trait SpawnPeer {
@@ -15,6 +67,20 @@ pub trait SpawnPeer {
 
 impl SpawnPeer for Command {
     fn spawn_peer(&mut self) -> io::Result<Process> {
+        let mut words = self.get_args();
+        if words.next().is_some_and(|arg| arg == "--peer") {
+            let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+            let role = words
+                .next()
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|name| is_peer(name))
+                .ok_or_else(|| invalid(String::from("unknown peer")))?;
+            let args =
+                crate::common::Args::parse(&words.map(ToOwned::to_owned).collect::<Vec<_>>())
+                    .map_err(invalid)?;
+            crate::plan::validate(role, &args, &mut crate::common::Report::default())
+                .map_err(invalid)?;
+        }
         self.env_remove("BROKKR_MARKER_FIFO").spawn().map(Process)
     }
 }
@@ -34,7 +100,7 @@ impl std::ops::DerefMut for Process {
 impl Process {
     pub fn finish(mut self) -> Outcome {
         drop(self.stdin.take());
-        let status = self.wait_until(straumr_test_support::patience())?;
+        let status = self.wait_until(crate::process::Step::Drain.limit())?;
         if status.success() {
             Ok(())
         } else {
@@ -142,7 +208,7 @@ impl Lines {
     }
     pub fn rest(&self) -> Result<Vec<String>, Failure> {
         let mut lines = Vec::new();
-        let limit = straumr_test_support::patience() * 6;
+        let limit = crate::process::Step::Progress.limit();
         let start = Instant::now();
         loop {
             match self.0.recv_timeout(limit.saturating_sub(start.elapsed())) {
@@ -200,7 +266,7 @@ fn peer_exit_status_and_abandonment() {
     let lines = child.lines(|_| true).unwrap();
     assert_eq!(
         lines
-            .next("ready", straumr_test_support::patience())
+            .next("ready", crate::process::Step::Drain.limit())
             .unwrap(),
         "ready"
     );

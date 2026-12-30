@@ -15,6 +15,7 @@ use super::stats::Latencies;
 use super::{Bench, Driver, Files, Wire, get};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::time::Instant;
+use straumr_bench::figure::field;
 use straumr_http::{Config, Dispatch, Replay};
 
 /// Attempts at one request before the run has failed.
@@ -31,24 +32,20 @@ struct Found {
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
     let wire = Wire {
-        h2: args.choice("protocol", &["h1", "h2"])? == "h2",
+        h2: args.string("protocol")? == "h2",
         tls: false,
     };
     let close = args.choice("close", super::peer::Closes::CHOICES)?;
-    let replay = args.choice("replay", &["no", "yes"])?;
+    let replay = args.string("replay")?;
     let after = args.u64("after")?;
     let requests = args.u64("requests")?;
     args.finish()?;
     crate::common::sample_budget::<u64>(args, requests, 1)?;
-    if after == 0 || requests == 0 {
-        return Err(args.reject("--after and --requests must be positive"));
-    }
     // Whole connections: the first request of the window finds one that is
     // used up, as every `after`-th one after it does.
     let warm = after
         .checked_mul(10u64.div_ceil(after).max(2))
         .ok_or_else(|| args.reject("--after overflows the warmup request count"))?;
-    crate::network::own(report)?;
     // Nobody reads them without TLS.
     let files = Files {
         root: "".into(),
@@ -107,17 +104,17 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let end = bench.edge(0)?;
     drop(agent);
     bench.put(report);
-    report.put("close", close);
-    report.put("replay", replay);
-    report.put("after", after);
-    report.put("requests", requests);
-    report.put("failures", found.failures);
-    report.put("failures_not_sent", found.not_sent);
-    report.put("failures_unprocessed", found.unprocessed);
-    report.put("replays", found.replays);
-    report.put("connections_used_up", requests.div_ceil(after));
+    report.describe(field::CLOSE, close);
+    report.describe(field::REPLAY, replay);
+    report.measure(field::AFTER, after);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::FAILURES, found.failures);
+    report.measure(field::FAILURES_NOT_SENT, found.not_sent);
+    report.measure(field::FAILURES_UNPROCESSED, found.unprocessed);
+    report.measure(field::REPLAYS, found.replays);
+    report.measure(field::CONNECTIONS_USED_UP, requests.div_ceil(after));
     let each = window.as_secs_f64() * 1e6 / requests as f64;
-    report.put("us_per_request", format!("{each:.3}"));
+    report.measure(field::US_PER_REQUEST, each);
     latencies.put(report, "")?;
     let span = bench.span(before, end, report)?;
     span.put(report, &["accepted", "requests", "responses"]);

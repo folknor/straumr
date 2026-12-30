@@ -25,6 +25,7 @@
 --   brokkr bench crl-verify --size 100k --case absent,revoked
 
 local result = require("result")
+local contract = require("catalog")("crl-verify")
 
 local DEFAULT_COUNT = {
     ["1k"] = 230000, ["10k"] = 70000, ["100k"] = 7700,
@@ -32,24 +33,21 @@ local DEFAULT_COUNT = {
 }
 local OUTCOME = { absent = "verified", revoked = "certificate_revoked" }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.size]
     if count == nil then
         fail("no default count for size " .. keys.size .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "crl-verify", {
-        root = params.root.file,
-        intermediate = params.intermediate.file,
+    local r = contract.run(result.options(nil), params, keys, {
         leaf = params.case.file,
-        crl = params.crl.file,
-        manifest = params.manifest.file,
         case = keys.case,
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "case", "outcome", "crl_entries" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.case ~= keys.case then
         fail("the instrument ran case " .. tostring(child.case) .. ", not " .. keys.case)
     end

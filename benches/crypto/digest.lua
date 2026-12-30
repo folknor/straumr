@@ -21,6 +21,7 @@
 --   brokkr bench --dry-run digest --algo sha512 --chunk 64
 
 local result = require("result")
+local contract = require("catalog")("digest")
 
 -- From calibration runs of 1 GiB in 16 KiB updates: SHA-1 2.0 s, SHA-256
 -- 4.0 s, SHA-512 2.5 s (SHA-384 shares its compression), SHA3-256 2.4 s,
@@ -43,28 +44,18 @@ local function bytes_for(params)
     return math.floor(DEFAULT_BYTES[params.algo] / chunk) * chunk
 end
 
-function validate(params)
-    if params.bytes ~= nil and tonumber(params.bytes) % tonumber(params.chunk) ~= 0 then
-        fail("--bytes " .. params.bytes .. " is not a multiple of --chunk " .. params.chunk)
-    end
+function validate(params, keys)
+    contract.check(params, keys, { bytes = bytes_for(params, keys) })
 end
 
 function bench(params, keys)
     local bytes = bytes_for(params)
-    local r = binary_with(result.options(params.mask), "digest", {
-        algo = params.algo,
-        chunk = params.chunk,
+    local r = contract.run(result.options(params.mask), params, keys, {
         bytes = bytes,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "algo", "bytes", "updates",
-        "digest_prefix", "kernel_sha256",
-    }, keys)
+    local child = contract.parse(r, keys)
     if child.algo ~= params.algo then
         fail("the child hashed " .. tostring(child.algo) .. ", not " .. params.algo)
-    end
-    if child.bytes ~= bytes then
-        fail("the child hashed " .. tostring(child.bytes) .. " bytes, not " .. bytes)
     end
     record.child = child
     result.per_op(child, child.updates)

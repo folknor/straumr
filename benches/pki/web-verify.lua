@@ -33,6 +33,7 @@
 --   brokkr bench --iterations 1 web-verify --kind all --names all --build allocations --count 1000
 
 local result = require("result")
+local contract = require("catalog")("web-verify")
 
 local DEFAULT_COUNT = {
     p384 = { none = 27000, issuer = 18000, delegated = 17000 },
@@ -41,28 +42,21 @@ local DEFAULT_COUNT = {
 local DNS_NAMES = { few = 3, many = 100 }
 local ISSUER_KEY = { p384 = "ecdsa-p384", rsa = "rsa3072" }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.kind][keys.staple]
     local args = {
-        root = params.root.file,
-        intermediate = params.intermediate.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        manifest = params.manifest.file,
-        revoked = params.revoked.file,
         staple = keys.staple,
         count = count,
     }
     if keys.staple ~= "none" then
         args.ocsp = params.staple.file
     end
-    local r = binary_with(result.options(nil), "web-verify", args):ok()
-    local child = result.parse(r, {
-        "window_ms", "count", "outcome", "staple", "staple_bytes", "dns_names", "issuer_key",
-    }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
-    end
+    local r = contract.run(result.options(nil), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     if child.outcome ~= "verified" then
         fail("the chain ended " .. tostring(child.outcome) .. ", not verified")
     end

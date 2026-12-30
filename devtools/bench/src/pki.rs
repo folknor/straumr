@@ -36,9 +36,8 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use crate::manifest::{Issuers, Manifest, instant, reference};
 use std::hint::black_box;
 use std::path::Path;
-use straumr_crypto::ec::CurveId;
-use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions};
-use straumr_crypto::mldsa::ParameterSet;
+use straumr_bench::figure::field;
+use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::tls::{
     CertificateError, CertificatePolicy, CertificateReason, ClientPolicy, CrlStore, IssuerPolicy,
@@ -56,6 +55,9 @@ mod load;
 mod parse;
 mod web;
 
+#[path = "generated/pki.rs"]
+mod commands;
+
 /// This family's subcommands. The verifier of `web-verify` keeps the markers.
 pub fn run(
     name: &str,
@@ -63,18 +65,7 @@ pub fn run(
     report: &mut Report,
     markers: &'static Markers,
 ) -> Option<Outcome> {
-    match name {
-        "crl-ingest" => Some(crl_ingest(args, report, markers)),
-        "crl-verify" => Some(crl_verify(args, report, markers)),
-        "chain-verify" => Some(chain_verify(args, report, markers)),
-        "rsa-public-key" => Some(rsa_public_key(args, report, markers)),
-        "web-verify" => Some(web::verify(args, report, markers)),
-        "x509-parse" => Some(parse::parse(args, report, markers)),
-        "roots-load" => Some(load::roots(args, report, markers)),
-        "key-load" => Some(load::key(args, report, markers)),
-        "cert-issue" => Some(load::issue(args, report, markers)),
-        _ => None,
-    }
+    commands::run(name, args, report, markers)
 }
 
 fn refuse_p256(policy: CertificatePolicy) -> CertificatePolicy {
@@ -96,28 +87,12 @@ fn load_key(path: &Path) -> Result<AnyPrivateKey, Failure> {
         .map_err(|e| format!("{}: {e:?}", path.display()))
 }
 
-/// The kind of a key as the TLS fixtures spell it: `ecdsa-p384`, `rsa3072`.
-fn key_name(key: &AnyPublicKey) -> String {
-    match key {
-        AnyPublicKey::Rsa(key) => format!("rsa{}", key.modulus().bit_len()),
-        AnyPublicKey::Ecdsa(key) => match key.curve() {
-            CurveId::P256 => "ecdsa-p256".to_owned(),
-            CurveId::P384 => "ecdsa-p384".to_owned(),
-            CurveId::P521 => "ecdsa-p521".to_owned(),
-        },
-        AnyPublicKey::MlDsa(key) => match key.parameter_set() {
-            ParameterSet::MlDsa44 => "mldsa44".to_owned(),
-            ParameterSet::MlDsa65 => "mldsa65".to_owned(),
-            ParameterSet::MlDsa87 => "mldsa87".to_owned(),
-        },
-        AnyPublicKey::RsaPss(..) | AnyPublicKey::X25519(_) => "other".to_owned(),
-    }
-}
+use crate::plan::key_name;
 
 fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let path = args.path("crl")?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
     let der = read_fixture(&path)?;
     let entries = crl_entries(&der, &path)?;
@@ -136,9 +111,9 @@ fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("crl_entries", entries);
-    report.put("crl_bytes", der.len());
+    report.measure(field::COUNT, count);
+    report.measure(field::CRL_ENTRIES, entries);
+    report.measure(field::CRL_BYTES, der.len());
     Ok(())
 }
 
@@ -186,11 +161,11 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     else {
         return Err("expected crl-v1".into());
     };
-    let case = match args.choice("case", &["absent", "revoked"])?.as_str() {
+    let case = match args.string("case")?.as_str() {
         "absent" => Case::Absent,
         _ => Case::Revoked,
     };
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
 
     // The leaf must be the one the case names: listed in the CRL exactly
@@ -250,19 +225,19 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.text(
-        "case",
+    report.measure(field::COUNT, count);
+    report.describe(
+        field::CASE,
         match case {
             Case::Absent => "absent",
             Case::Revoked => "revoked",
         },
     );
-    report.text("outcome", case.name());
-    report.put("crl_entries", entries);
-    report.put("crl_bytes", crl.len());
-    report.text("leaf_listed", listed);
-    report.put("verification_time", verification_time);
+    report.describe(field::OUTCOME, case.name());
+    report.measure(field::CRL_ENTRIES, entries);
+    report.measure(field::CRL_BYTES, crl.len());
+    report.describe(field::LEAF_LISTED, listed);
+    report.describe(field::VERIFICATION_TIME, verification_time);
     Ok(())
 }
 
@@ -286,7 +261,7 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     else {
         return Err("expected chain-v1".into());
     };
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
 
     for (key, found, declared) in [
@@ -325,21 +300,21 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.text("fixture", fixture);
-    report.text("outcome", "verified");
-    report.put("roots", roots_der.len());
-    report.put("chain_certs", chain.len());
-    report.put("crls", crls_der.len());
-    report.put(
-        "expected_cert_signatures_per_verify",
+    report.measure(field::COUNT, count);
+    report.describe(field::FIXTURE, fixture);
+    report.describe(field::OUTCOME, "verified");
+    report.measure(field::ROOTS, roots_der.len());
+    report.measure(field::CHAIN_CERTS, chain.len());
+    report.measure(field::CRLS, crls_der.len());
+    report.measure(
+        field::EXPECTED_CERT_SIGNATURES_PER_VERIFY,
         cert_signatures_per_verify,
     );
-    report.put(
-        "expected_crl_signatures_per_verify",
+    report.measure(
+        field::EXPECTED_CRL_SIGNATURES_PER_VERIFY,
         crl_signatures_per_verify,
     );
-    report.put("expected_memo_hits_per_verify", memo_hits_per_verify);
+    report.measure(field::EXPECTED_MEMO_HITS_PER_VERIFY, memo_hits_per_verify);
     Ok(())
 }
 
@@ -347,7 +322,7 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let mut phases = Phases::start(markers);
     let path = args.path("key")?;
     let bits = args.u64("bits")?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
     let pem =
         String::from_utf8(read_fixture(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -366,8 +341,8 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("modulus_bits", found);
+    report.measure(field::COUNT, count);
+    report.measure(field::MODULUS_BITS, found);
     Ok(())
 }
 

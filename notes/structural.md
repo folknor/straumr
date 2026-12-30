@@ -5044,79 +5044,23 @@ numbers be reached by the TLS and key targets.
 - In `bodies.rs`, `Verdict::Disputed` has a mark ("not compared"), so a run says how often it happened.
   `Verdict::Unknown`, which waives even more, only prints a line.
 
-## STR-360 - A report value has no type and no unit
+## STR-362 - Distinguish a failed run from an unavailable measurement
 
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
+The generated bench preflight handles argument domains and combinations as usage errors.
+Platform and feature checks in devtools/bench/src/runtime.rs can return a distinct exit status.
+The other failures in common.rs are still strings. A comparison cannot distinguish a bad
+fixture, an unavailable host facility, a failed peer, a void measurement or a regression
+without reading prose. Give the instrument structured failures and teach the runner to
+distinguish them, including errors discovered after setup.
 
-`Report::put(&str, impl Display)` takes text and guesses. The consequences are visible all over:
+## STR-363 - Type protocol and role switches inside benchmark workloads
 
-- workarounds for the guess: `digest_prefix` is `x` plus hex "so the record keeps it as text", `scheme` is `x0403` *and* uses `text()`,
-  `protocol` is sometimes `text()` and sometimes `put()`; BUG-168 is one nobody noticed;
-- precision and scaling are written out by hand at every call: `format!("{:.3}", secs * 1e6 / n)` occurs in some twenty places,
-  with 0 to 6 decimals;
-- the unit is only a suffix in the key. `server/load/stats.rs::us(f64)` formats any float with three decimals, and is used for
-  `client_cpu_ms`, `requests_per_s` and `held_kib_per_body`. Nothing would object to a wrong suffix;
-- rates have five spellings: `mib_per_s`, `mb_per_s`, `gib_per_s`, `decoded_mib_per_s`, `payload_mb_per_s`, two of them decimal;
-- the same quantity has several names: `rss_open_kib`, `start_rss_kib`, `resident_baseline_kib`; `connections_dialed`, `window_dials`;
-  `p50_us` in `http_client`, `latency_p50_us` in `server`, `round_p50_us` in `ws`;
-- `observation_s` is the *asked* number of seconds in `http-idle`, `server-idle` and `ws-blocking-idle`, but the *measured* length in
-  `sftp-idle`. The three scripts that compare it with the parameter therefore compare the parameter with itself.
-
-Wanted: sealed value types (`Count`, `Bytes`, `Kib`, `Micros`, `PerSecond`, `Ratio`, `Label`, `Choice`) with one renderer each. Key
-suffix, tag and decimals follow from the type. `put(key, "literal")` for a number should not compile.
-
-## STR-361 - What was asked for, what was observed and what was derived look the same
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-Most scripts end with "the child ran N, not M". In most instruments N is the argument printed back:
-
-- the clearest case is `server/load/cancel.rs`: `for field in ["connections", "completed", "cancelled", "retired"] { report.put(field, count) }`.
-  `server-cancel.lua` then checks all four against `count`. The Lua test is called "requires every cancellation and retirement". No failure of
-  the instrument to count could ever show there. (The instrument does check each cycle. The four fields are no evidence of that.)
-- likewise `count` in `mlkem`, `key-agreement`, `p256-arithmetic`, `signature`, `ct-eq` and all of `pki`; `bytes`/`updates` in `digest`;
-  `bytes`/`sends` in `tls-bulk`; `requests` in `http-send`, `http-reply`, `http-compress`, `http-decode`, `http-fields`, `http-stale`,
-  `proxy-http`; `blocks` in `hpack-decode`; `handshakes` in `ws-handshake` and `tls-handshake`.
-- really counted: `http-callers`, `http-burst`, `http-cancel`, `http-connect` (`latencies.len()`), `tls-connect`, the server's
-  `answered`, everything prefixed `peer_` and `server_`.
-
-A reader of a record cannot tell which is which, and scripts spend about a third of their lines on the echo. Make provenance part
-of the record: `report.asked(&plan)` writes the whole typed plan once, `observed(..)` and `derived(..)` the others. The echo check then is one
-generic function in `result.lua`, and what remains in a script are real checks.
-
-## STR-362 - Failures of the benches are strings
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-`common.rs`: `pub type Failure = String; pub type Outcome = Result<(), Failure>`. The class of failure is known only as a side effect
-(`Args::usage`), which is lost with the wrong `Args` (BUG-164) or by forgetting it (BUG-165). A caller that wants to branch gets 0, 1, 2 and prose.
-At least these are different for whoever runs a comparison:
-
-| Class | Examples now in prose |
-|---|---|
-| usage | see BUG-165 |
-| not possible on this host | not Linux, no user namespaces, too few cores (`pin.rs`), too few descriptors or ports (`ws/idle.rs`), no `sftp-server` |
-| wrong build | without `straumr_bench`, without `pac`, `needs_observer`, `check_observer`, another root bundle (`roots-load`) |
-| fixture | manifest and file disagree |
-| peer | did not start, ended early, silent |
-| the crate did something else than expected | all "negotiated ...", "N requests were retried" |
-| the measurement is void | observation too long, setup overlaps the first ping, CPU mask or thread names not as expected |
-
-The second, third and last are no regression of the revision under test; the sixth may well be one. An enum with these variants, an exit
-code each and a `failure=` line in the frame would let `result.lua`, or a bisect, skip instead of condemn.
-
-## STR-363 - Protocol, TLS and other switches of the benches as `bool` and string
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-- `h2: bool` in `server/load.rs::Common`, `server/load/wire.rs::Target`, `Conn::new(io, h2)`, `alpn(h2)`, `server/idle.rs::Plan`,
-  `server/idle/peer.rs::Connection::open(address, h2)`, `http_client.rs::Wire { h2, tls }`, `http_client/peer.rs::Script`, while
-  `http.rs` has a proper `enum Wire { H1, H2 }`. Each has its own mapping to `"h1"`/`"h2"`; ALPN identifiers come from
-  `straumr_tls::ALPN_*` in one place and from literals in `wire.rs`.
-- `--protocol` means an HTTP version in four families and a TLS version in `tls-idle`. `protocol` in a `tls-bulk` record is `TLSv1_3`,
-  a `Debug` spelling that `tls-bulk.lua` and `tls-negotiation.lua` compare against.
-- `Shape { sized, close, wanted_sized: bool }`, `Work { down, peer }`, `Run::one_end(.., client: bool)`, `Setup { client, blocks }`.
-- `tls_stream/connect.rs::all(.., window: impl FnMut(bool))`: `true` opens the window and `false` closes it.
+The catalog checks HTTP, TLS and driver choices on entry. Within devtools/bench/src,
+server/load, server/idle and http_client still carry h2 and tls as bool and convert them
+to names and ALPN bytes independently. Use a common HTTP version type for those
+paths. Consider enums for the client and server roles and for window edges in
+tls_stream/connect. The two roles, a protocol version and a window edge have different
+meanings even when only two values are possible.
 
 ## STR-364 - A route of the proxy peer is a number, a string and a key
 
@@ -5153,48 +5097,6 @@ unrepresentable, and `Closed` would carry the duration, so that a derived rate c
 `common.rs::read_fixture` matches `manifest.json`, `crl.der | crls.der`, `roads.json` and everything else. The caller knows what it reads. A
 `Fixture<Kind>` with the limit in the kind also gives the Rust side the thing TOML has: which files belong together.
 
-## STR-368 - Arguments to a bench peer
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-`Shape::to_args`/`parse`, `ws Plan::args`/`parse`, `Quiet`, `ws/handshake.rs Plan`, `Script::from_args` (some twenty options with silent
-defaults) and the `SHARED` list of `tls_stream/idle.rs` are each a serializer written by hand. `ws/messages.rs` even fills its report by
-walking its own argv: `for [name, value] in plan.args().as_chunks::<2>()`. One serde struct per peer, sent as the first line on stdin,
-removes BUG-169 and the round-trip tests.
-
-## STR-369 - One registry of benches, everything else projected from it
-
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-Today: `main.rs::FAMILIES` tries nine `run` functions in turn, each with a string `match`; `bench_inventory.py` regexes those matches out of the
-source, with its own lists `ALIASES`, `FEATURES` and `PEERS`; TOML names target, features, `uses`; Lua names the command again and copies each parameter into argv
-by hand; Lua lists the report keys it needs. The last contract is checked by nothing: the Lua tests feed report blocks they made up, nearly all in the *unframed*
-format that `result.lua` calls historical (only one test in `tests/ws.lua` uses the current frame), and `serving.rs` notes that "no gate runs a bench". I compared the
-`REQUIRED` lists with the Rust by eye and found no mismatch, but renaming a key would pass the gate and fail the next bench run.
-
-Proposal, a big rewrite of the boundary and not of the workloads:
-
-```
-Bench {
-  name, family, summary,
-  params: Params type  -> name, unit, min, max, choices, default, fixture binding
-  rules:  typed predicate + message, in a form that can be printed as Lua
-  needs:  Isolation, features, Platform, observer, cpu mask
-  peer:   Option<PeerRole>
-  report: keys with type, unit, provenance, and condition ("only with mode evict")
-  run:    fn(Plan, &mut Setup) -> Result<Record, Failure>
-}
-```
-
-- A small binary beside `straumr-fixtures` writes the projections: the `params.*` and `features` lines in TOML, `validate`, argv and `REQUIRED` in Lua. The gate
-  compares them, as it does now for `ws-messages`. `ws_workload.py`, `sftp_errors`, `ALIASES`, `PEERS` and the dispatch regexes go away.
-- Scripts keep what is theirs: default amounts of work, checks between figures, and the header prose, which is excellent and should stay.
-- Note one constraint that the code only hints at: scripts come from the working tree and drive instruments built from *older* commits (`--commit`,
-  `[[bench.*.before]]`). That interface is versioned for the report (`@straumr-v1`) and not for argv. Compatibility decisions are therefore scattered as
-  oddities: `mlkem --set` has only the choice `1024`, `sftp-idle` has a driver without a default "so that runs from before it was there still pair", `result.lua` accepts
-  bare lines. Giving the instrument a `describe` command that prints its registry entry would let `result.lua` ask an old child what it takes, and say
-  "this revision has no parameter X" instead of "unknown argument".
-
 ## STR-370 - A runner of benches that owns the sequence
 
 *Hunter `bench`; paths relative to `devtools/bench/src/`.*
@@ -5204,18 +5106,14 @@ varies without a reason: `pki` and `sftp` start the phases before reading argume
 the same thing across families, and BUG-162 happened. `server/load/serving.rs::run(Plan)` shows what it looks like when it is owned once. The four benches on top of it are the
 clearest in the crate. Generalize that.
 
-## STR-371 - One module for the peers of benches
+## STR-371 - Peer control protocols during a running measurement
 
-*Hunter `bench`; paths relative to `devtools/bench/src/`.*
-
-`process.rs` owns starting, reaping and bounded lines. Above it nine peers have a protocol each: `port N` (`http`, `ws`), `port N heads D` / `gathered N` / `snapshot R`
-(`http_client`), `ready/go/held/release/done/probe/k=v/end` (`server/load`), orders echoed back (`server/idle`), `name=port` and `counts/restart` (`proxy`), key=value at exit and single bytes
-for phases (`ws/rest`), `workers=`/`broadcast_ms=` (`ws/idle`), a framed socket (`tls_stream/idle`), `!` on a TCP connection (`sftp` holders). Two of them copy whatever key the peer
-prints straight into the report (`ws/peer.rs::Peer::finish`, `stats::put_all`), so a peer can add, or collide with, any key of the measured side. Twelve call sites find
-`current_exe` for themselves.
-
-Wanted: `Peer<Plan, Command, Event>` with serde lines, the role as an enum, a `Hello { ports }`, and results that are typed and merged under a `peer_` namespace. The
-peer roles should also leave the list of public subcommands.
+Roles, invocation checks, starting, reaping and step limits are shared in devtools/bench.
+The load generator and WebSocket peer now accept only known fields of the expected type
+when merging results. Protocols during a run remain local. HTTP client snapshots,
+server readiness and release, proxy restarts and WebSocket phase messages use different
+line and byte protocols. Assess a common typed control channel where it can preserve
+the progress checks and keep control traffic outside the measured work.
 
 ## STR-372 - Boundaries between the bench families do not follow the seams
 

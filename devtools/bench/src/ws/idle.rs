@@ -4,17 +4,19 @@
 //! clients run in a process of their own, started by this one.
 
 use crate::common::{Args, Markers, Outcome, Phases, Report, millis};
+use crate::common::{Origin, Unit};
 use crate::process::SpawnPeer as _;
 use std::{
     error::Error,
     net::{Ipv4Addr, SocketAddr},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+use straumr_bench::figure::field;
 use straumr_bench::procfs::{cpu_ticks as cpu, resident_kib as resident};
 
 use straumr_ws::{AcceptPolicy, Keepalive, PreparedMessage, tokio as ws};
@@ -43,28 +45,30 @@ fn measure(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
     if !cfg!(target_os = "linux") {
         return Err("ws-idle requires Linux process counters in /proc".into());
     }
-    let maximum = PER_ADDRESS * usize::from(u8::MAX);
-    let count = usize::try_from(args.bounded("connections", 1, maximum as u64)?)?;
+
+    let count = usize::try_from(args.u64("connections")?)?;
     let addr = if name == "ws-client" {
         Some(args.string("address")?.parse()?)
     } else {
         None
     };
     args.finish()?;
-    if addr.is_none() {
-        crate::network::own(report)?;
-    }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::runtime::host().enable_all().build()?;
     #[cfg(target_os = "linux")]
     preflight(count)?;
     let workers = runtime.metrics().num_workers();
     if let Some(addr) = addr {
         println!("workers={workers}");
-        runtime.block_on(async { tokio::time::timeout(TIMEOUT, client(addr, count)).await? })
+        runtime.block_on(async {
+            tokio::time::timeout(
+                PING * 2 + crate::process::Step::Reply.limit(),
+                client(addr, count),
+            )
+            .await?
+        })
     } else {
-        report.put("server_workers", workers);
+        crate::runtime::observed(report, workers);
+        report.measure(field::SERVER_WORKERS, workers);
         runtime.block_on(server(count, report, markers))
     }
 }
@@ -102,8 +106,9 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
     let mut phases = Phases::start(markers);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["ws-client", "--address", &addr.to_string()])
+    let mut child = crate::process::Role::WsClient
+        .command()?
+        .args(["--address", &addr.to_string()])
         .args(["--connections", &count.to_string()])
         .stdout(Stdio::piped())
         .stdin(Stdio::piped())
@@ -152,21 +157,21 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         }
         sleep(Duration::from_millis(10)).await;
     }
-    report.put("connections", count);
+    report.measure(field::ASKED_CONNECTIONS, count);
     sleep(Duration::from_secs(1)).await;
     let idle = resident()?;
-    report.put(
-        "idle_bytes_per_connection",
+    report.measure(
+        field::IDLE_BYTES_PER_CONNECTION,
         idle.saturating_sub(before) * 1024 / count,
     );
     phases.open_window();
     let ticks = cpu()?;
     sleep(Duration::from_secs(10)).await;
-    report.put("idle_ticks", cpu()?.saturating_sub(ticks));
+    report.measure(field::IDLE_TICKS, cpu()?.saturating_sub(ticks));
     check_idle(started.elapsed())?;
     let ticks = cpu()?;
     sleep(PING).await;
-    report.put("keepalive_ticks", cpu()?.saturating_sub(ticks));
+    report.measure(field::KEEPALIVE_TICKS, cpu()?.saturating_sub(ticks));
     let _ = phases.close_window();
     for sequence in 0..BROADCASTS {
         let update = PreparedMessage::text(&payload(sequence));
@@ -175,8 +180,8 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         }
         sleep(Duration::from_secs(1)).await;
     }
-    report.put(
-        "broadcast_bytes_per_connection",
+    report.measure(
+        field::BROADCAST_BYTES_PER_CONNECTION,
         resident()?.saturating_sub(before) * 1024 / count,
     );
     drop(send);
@@ -193,7 +198,7 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
         .strip_prefix("workers=")
         .ok_or("missing client worker count")?
         .parse::<std::num::NonZeroUsize>()?;
-    report.put("client_workers", workers);
+    report.measure(field::CLIENT_WORKERS, workers.get());
     let mut broadcasts = 0;
     for sample in timings {
         let sample = sample
@@ -204,7 +209,12 @@ async fn server(count: usize, report: &mut Report, markers: &Markers) -> Result<
             return Err("invalid broadcast time".into());
         }
         broadcasts += 1;
-        report.put(&format!("broadcast_{broadcasts}_ms"), sample);
+        report.number(
+            &format!("broadcast_{broadcasts}_ms"),
+            Origin::Observed,
+            Unit::Millis,
+            sample,
+        );
     }
     if broadcasts != BROADCASTS {
         return Err("missing broadcast timings".into());

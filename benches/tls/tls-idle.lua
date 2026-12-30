@@ -39,7 +39,7 @@
 -- --client-identity is that of the client with --client-auth yes, whatever --identity
 -- the server has.
 --
--- --driver tokio leaves a read of each connection pending, with a waker of its
+-- --driver tokio-io leaves a read of each connection pending, with a waker of its
 -- own. The transport keeps none, so wakers_retained are those that the
 -- streams hold, and each is an allocation of a few dozen bytes in the figures.
 -- wakes and quiet_cpu_ticks, over the --seconds between the markers QUIET_START
@@ -51,46 +51,21 @@
 --   brokkr bench tls-idle --build allocations --history none,sent,received,both,unread
 
 local result = require("result")
-
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "side", "protocol", "client_auth", "history",
-    "driver", "connections", "live_connections", "quiet_s", "quiet_cpu_ticks", "threads",
-    "reads_pending", "wakers_retained", "wakes", "received_chain_bytes", "sent_chain_bytes",
-    "stream_bytes", "slot_bytes", "rss_before_kib", "rss_half_kib", "rss_all_kib",
-    "rss_quiet_kib", "rss_dropped_kib", "anon_before_kib", "anon_all_kib",
-}
+local contract = require("catalog")("tls-idle")
 
 function validate(params, keys)
-    if keys.identity == "mldsa65" or keys["client-identity"] == "mldsa65" then
-        fail("mldsa65 needs a private policy, which only tls-negotiation has")
-    end
-    if params["client-auth"] == "no" and keys["client-identity"] ~= "ecdsa-p256" then
-        fail("--client-identity " .. keys["client-identity"] .. " needs --client-auth yes")
-    end
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
     local seconds = tonumber(params.seconds)
     local flags = {
-        side = params.side,
-        protocol = params.protocol,
-        ["client-auth"] = params["client-auth"],
-        history = params.history,
-        driver = params.driver,
-        connections = params.connections,
-        seconds = params.seconds,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        ["client-root"] = params["client-root"].file,
-        ["client-leaf"] = params["client-leaf"].file,
-        ["client-key"] = params["client-key"].file,
     }
     if params.extra ~= nil then
         flags.extra = params.extra.file
     end
-    local r = binary_with(result.options(nil, { deadline = seconds + 600 }), "tls-idle", flags):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil, { deadline = seconds + 600 }), params, keys, flags):ok()
+    local child = contract.parse(r, keys)
     for name, flag in pairs({
         side = "side", protocol = "protocol", client_auth = "client-auth",
         history = "history", driver = "driver",
@@ -104,7 +79,7 @@ function bench(params, keys)
         fail(tostring(child.live_connections) .. " connections were alive, not " .. count)
     end
     local pending = 0
-    if params.driver == "tokio" and params.history ~= "unread" then pending = count end
+    if params.driver == "tokio-io" and params.history ~= "unread" then pending = count end
     if child.reads_pending ~= pending then
         fail(tostring(child.reads_pending) .. " reads were pending, not " .. pending)
     end
@@ -121,6 +96,6 @@ function bench(params, keys)
         kv.rss_bytes_per_connection = (child.rss_quiet_kib - child.rss_before_kib) * 1024 / count
         kv.rss_slope_bytes = (child.rss_all_kib - child.rss_half_kib) * 1024 / (count - math.ceil(count / 2))
     end
-    record.kv = kv
+    result.metrics(kv)
     record.child = child
 end

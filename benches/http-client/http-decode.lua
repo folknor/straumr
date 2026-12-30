@@ -16,27 +16,18 @@
 --   brokkr bench http-decode --coding br --read 1024,16384
 
 local result = require("result")
+local contract = require("catalog")("http-decode")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "coding", "requests",
-    "decoded_bytes", "encoded_bytes", "decoded_mib_per_s", "window_dials", "peer_requests",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-decode", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
+    local r = contract.run(result.options(nil), params, keys, {
         coding = keys.coding,
         encoded = params.coding.file,
-        plain = params.plain.file,
-        read = params.read,
-        requests = params.requests,
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     local requests = tonumber(params.requests)
     if child.coding ~= keys.coding then
         fail("the child read " .. tostring(child.coding) .. ", not " .. keys.coding)

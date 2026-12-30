@@ -168,14 +168,14 @@ end
 test("http-reply passes its params and keeps the block", function()
     local r = run {
         bench = "http-reply",
-        params = { "--driver", "tokio", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
-        calls = { { exit = 0, stderr = reply(20000, "tokio") } },
+        params = { "--driver", "tokio-current", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
+        calls = { { exit = 0, stderr = reply(20000, "tokio-current") } },
     }
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
     assert(argv[1] == "http-reply", argv[1])
     assert(argv[2] == "--depth" and argv[3] == "4", argv[2])
-    assert(argv[4] == "--driver" and argv[5] == "tokio", argv[4])
+    assert(argv[4] == "--driver" and argv[5] == "tokio-current", argv[4])
     assert(argv[6] == "--reply" and argv[7] == "pieces", argv[6])
     assert(argv[8] == "--requests" and argv[9] == "20000", argv[8])
     assert(#argv == 9, "what is not given is left to the instrument")
@@ -184,10 +184,10 @@ test("http-reply passes its params and keeps the block", function()
 end)
 
 test("http-reply refuses a short run and another server", function()
-    for _, stderr in ipairs({ reply(10, "tokio"), reply(20000, "blocking") }) do
+    for _, stderr in ipairs({ reply(10, "tokio-current"), reply(20000, "blocking") }) do
         local r = run {
             bench = "http-reply",
-            params = { "--driver", "tokio", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
+            params = { "--driver", "tokio-current", "--reply", "pieces", "--depth", "4", "--requests", "20000" },
             calls = { { exit = 0, stderr = stderr } },
         }
         assert(r.outcome == "failed", r.outcome)
@@ -199,8 +199,8 @@ test("http-reply wants the chunks of a chunked kind", function()
         for _, case in ipairs({ { "chunks_per_reply=1024.00", "completed" }, { "other=1", "failed" } }) do
             local r = run {
                 bench = "http-reply",
-                params = { "--driver", "tokio", "--reply", kind, "--depth", "4" },
-                calls = { { exit = 0, stderr = reply(20000, "tokio", kind, case[1]) } },
+                params = { "--driver", "tokio-current", "--reply", kind, "--depth", "4" },
+                calls = { { exit = 0, stderr = reply(20000, "tokio-current", kind, case[1]) } },
             }
             assert(r.outcome == case[2], r.outcome)
         end
@@ -402,7 +402,7 @@ end)
 
 test("server-idle refuses another run than it asked for", function()
     for _, change in ipairs({
-        { connections = "999" }, { state = "async" }, { server = "tokio" }, { protocol = "h2" },
+        { connections = "999" }, { state = "async" }, { server = "tokio-current" }, { protocol = "h2" },
         { observation_s = "3" }, { window_ms = "29000.5" }, { window_ms = "31500.5" },
         { warm_bytes_per_connection = "" }, { threads_warm = "" },
     }) do
@@ -438,9 +438,9 @@ end)
 test("server-idle has no warm figure where a handler waits", function()
     local r = run {
         bench = "server-idle",
-        params = { "--server", "tokio", "--state", "sync" },
+        params = { "--server", "tokio-current", "--state", "sync" },
         calls = { { exit = 0, stderr = resting {
-            server = "tokio", state = "sync", warm_bytes_per_connection = "",
+            server = "tokio-current", state = "sync", warm_bytes_per_connection = "",
         } } },
     }
     assert(r.outcome == "completed", r.reason)
@@ -450,7 +450,7 @@ test("server-idle refuses what a server does not have before it is built", funct
     for _, params in ipairs({
         { "--server", "callback", "--state", "async" },
         { "--server", "callback", "--protocol", "h2" },
-        { "--server", "tokio", "--state", "session" },
+        { "--server", "tokio-current", "--state", "session" },
         { "--server", "blocking", "--state", "watched" },
         { "--state", "session", "--protocol", "h2" },
         { "--state", "stalled", "--protocol", "h2" },

@@ -3,6 +3,7 @@
 use crate::common::{Args, Markers, Outcome, Phases, Report};
 use crate::hpack::{integer, string};
 use std::hint::black_box;
+use straumr_bench::figure::field;
 use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 
 /// The dynamic table that a peer may use unless it is told otherwise.
@@ -13,16 +14,13 @@ const BUDGET: usize = 1 << 20;
 const ASCII: &[u8; 40] = b"abcdefghijklmnopqrstuvwxyz0123456789-/=.";
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let names = args.choice("names", &["spelled", "static", "dynamic"])?;
-    let huffman = args.choice("huffman", &["yes", "no"])?;
-    let index = args.choice("index", &["yes", "no"])?;
-    let text = args.choice("text", &["ascii", "high"])?;
+    let names = args.string("names")?;
+    let huffman = args.string("huffman")?;
+    let index = args.string("index")?;
+    let text = args.string("text")?;
     let (fields, len) = (args.u64("fields")?, args.u64("value-bytes")?);
     let blocks = args.u64("blocks")?;
     args.finish()?;
-    if !(1..=100).contains(&fields) || !(1..=100).contains(&len) || blocks == 0 {
-        return Err(args.reject("--fields and --value-bytes go from 1 to 100, --blocks from 1"));
-    }
     let (count, coded) = (
         usize::try_from(fields).map_err(|e| e.to_string())?,
         huffman == "yes",
@@ -98,16 +96,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let window = phases.close_window();
 
-    report.put("names", names);
-    report.put("huffman", huffman);
-    report.put("index", index);
-    report.put("text", text);
-    report.put("fields", fields);
-    report.put("value_bytes", len);
-    report.put("blocks", blocks);
-    report.put("block_bytes", block.len());
+    report.describe(field::ASKED_NAMES_LABEL, names);
+    report.describe(field::HUFFMAN, huffman);
+    report.describe(field::INDEX, index);
+    report.describe(field::TEXT, text);
+    report.measure(field::FIELDS, fields);
+    report.measure(field::VALUE_BYTES, len);
+    report.measure(field::BLOCKS, blocks);
+    report.measure(field::BLOCK_BYTES, block.len());
     let each = window.as_secs_f64() * 1e9 / blocks as f64 / fields as f64;
-    report.put("ns_per_field", format!("{each:.2}"));
+    report.measure(field::NS_PER_FIELD, each);
     phases.finish(report);
     Ok(())
 }

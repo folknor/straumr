@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 
 use straumr_sftp::tokio::{Sftp as TokioSftp, TokioClock};
 use straumr_sftp::{ChunkSize, Clock, SessionOptions, Sftp, Sleep, TransferWindow};
 #[cfg(unix)]
 use tokio::net::unix::pipe;
-use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::runtime::{Handle, Runtime};
 
 use super::server::{Plan, Server};
 use crate::common::{Args, Failure, Report};
@@ -42,8 +43,8 @@ pub(super) enum Driver {
 
 impl Driver {
     pub fn take(args: &mut Args, report: &mut Report) -> Result<Self, Failure> {
-        let name = args.choice("driver", &["blocking", "tokio"])?;
-        report.put("driver", name.as_str());
+        let name = args.string("driver")?;
+        report.describe(field::DRIVER, name.as_str());
         Ok(match name.as_str() {
             "blocking" => Self::Blocking,
             _ => Self::Tokio,
@@ -54,7 +55,7 @@ impl Driver {
 /// Every Tokio workload runs on one such runtime: one thread drives all of its
 /// sessions, so its CPU time is theirs.
 pub(super) fn runtime() -> Result<Runtime, Failure> {
-    Builder::new_current_thread()
+    crate::runtime::current()
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))
@@ -126,10 +127,10 @@ impl Opener {
     /// `--clock`.
     pub fn take(args: &mut Args, report: &mut Report) -> Result<Self, Failure> {
         let driver = Driver::take(args, report)?;
-        let transport = args.choice("transport", &["io", "process"])?;
-        report.put("transport", transport.as_str());
-        let rtt = args.bounded("rtt-ms", 0, 1000)?;
-        report.put("rtt_ms", rtt);
+        let transport = args.string("transport")?;
+        report.describe(field::TRANSPORT, transport.as_str());
+        let rtt = args.u64("rtt-ms")?;
+        report.measure(field::RTT_MS, rtt);
         let transport = if transport == "io" {
             Transport::Io
         } else {
@@ -138,12 +139,9 @@ impl Opener {
             }
             Transport::Process(sftp_server(args)?)
         };
-        let clock = args.choice("clock", &["own", "tokio"])?;
-        report.put("clock", clock.as_str());
+        let clock = args.string("clock")?;
+        report.describe(field::CLOCK, clock.as_str());
         let use_tokio_clock = clock == "tokio";
-        if use_tokio_clock && driver == Driver::Tokio {
-            return Err(args.reject("--clock tokio is for the blocking driver"));
-        }
         Ok(Self {
             driver,
             transport,
@@ -157,8 +155,7 @@ impl Opener {
     /// Only start the timer thread once the whole command is valid.
     pub fn start_clock(&mut self) -> Result<(), Failure> {
         if self.use_tokio_clock {
-            let runtime = Builder::new_multi_thread()
-                .worker_threads(1)
+            let runtime = crate::runtime::multi(crate::runtime::CLOCK_WORKERS)
                 .thread_name("bench-clock")
                 .enable_time()
                 .build()
@@ -178,12 +175,12 @@ impl Opener {
 
     /// Takes `--chunk` (bytes) and `--window` too.
     pub fn take_sizes(&mut self, args: &mut Args) -> Result<(), Failure> {
-        let chunk = args.bounded("chunk", 1024, 261120)?;
+        let chunk = args.u64("chunk")?;
         self.options.chunk_size = u32::try_from(chunk)
             .ok()
             .and_then(ChunkSize::new)
             .ok_or("--chunk is out of range")?;
-        let window = args.bounded("window", 1, 512)?;
+        let window = args.u64("window")?;
         self.options.window = usize::try_from(window)
             .ok()
             .and_then(TransferWindow::new)
@@ -194,7 +191,10 @@ impl Opener {
     pub fn put_clock(&self, report: &mut Report) {
         if let Some(clock) = &self.clock {
             // From the handshake to the end of the last session.
-            report.put("timers_armed", clock.armed.armed.load(Ordering::Relaxed));
+            report.measure(
+                field::TIMERS_ARMED,
+                clock.armed.armed.load(Ordering::Relaxed),
+            );
         }
     }
 
@@ -236,7 +236,7 @@ impl Opener {
                 // Tokio reads and writes anonymous pipes on Unix alone.
                 #[cfg(not(unix))]
                 {
-                    Err("--transport io with --driver tokio is for Unix".to_owned())
+                    Err("--transport io with --driver tokio-current is for Unix".to_owned())
                 }
             }
             Transport::Process(server) => {
@@ -258,8 +258,8 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
         Driver::Blocking => threads_named(&WORKER.thread_name())?,
         Driver::Tokio => Handle::current().metrics().num_alive_tasks() as u64,
     };
-    report.put("read_threads", readers);
-    report.put("stderr_readers", stderr);
+    report.measure(field::READ_THREADS, readers);
+    report.measure(field::STDERR_READERS, stderr);
     let wanted = (
         u64::from(opener.driver == Driver::Blocking),
         u64::from(!opener.is_io()),
@@ -278,16 +278,17 @@ pub(super) fn put_live(opener: &Opener, report: &mut Report) -> Result<(), Failu
 /// each connection stands for a server that has seen the end of its input and
 /// takes no notice.
 pub(super) fn stubborn_command(server: &Path, address: &str) -> Result<Command, Failure> {
-    let exe = std::env::current_exe().map_err(say)?;
+    let exe = crate::process::executable()?;
     let mut command = Command::new(straumr_test_support::require_path("sh"));
     command
         .arg("-c")
-        .arg(r#""$1"; exec "$2" stderr-holder --address "$3" --hold 86400"#)
+        .arg(r#""$1"; exec "$2" --peer "$4" --address "$3""#)
         .env_remove("BROKKR_MARKER_FIFO")
         .arg("sftp-stubborn")
         .arg(server)
         .arg(exe)
-        .arg(address);
+        .arg(address)
+        .arg(crate::process::Role::StderrHolder.name());
     Ok(command)
 }
 

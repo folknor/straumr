@@ -29,24 +29,19 @@
 --   brokkr bench proxy-down --silence reply
 
 local result = require("result")
+local contract = require("catalog")("proxy-down")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "silence", "deadline_ms",
-    "following", "first_ms", "following_ms_mean", "following_ms_min",
-    "following_ms_max", "silent_dials_first", "silent_dials_following",
-    "silent_last_asked_by", "live_dials",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     -- Every request may take the whole deadline.
     local most = (tonumber(params.following) + 1) * tonumber(params["deadline-ms"]) / 1000
-    local r = binary_with(result.options(nil, { deadline = most + 60 }), "proxy-down", {
-        silence = params.silence,
-        ["deadline-ms"] = params["deadline-ms"],
-        following = params.following,
+    local r = contract.run(result.options(nil, { deadline = most + 60 }), params, keys, {
         scratch = scratch("isolated"),
     }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local child = contract.parse(r, keys)
     if child.silence ~= params.silence
         or child.deadline_ms ~= tonumber(params["deadline-ms"])
         or child.following ~= tonumber(params.following) then

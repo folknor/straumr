@@ -37,6 +37,7 @@
 --   brokkr bench --dry-run tls-bulk --suite tls12-ecdhe-ecdsa-chacha20 --record-bytes 256
 
 local result = require("result")
+local contract = require("catalog")("tls-bulk")
 
 -- Default plaintext bytes by AEAD and record size, before rounding down to
 -- a whole number of records. Sized for a window of about a minute under the
@@ -73,41 +74,17 @@ local function bytes_for(params)
 end
 
 function validate(params, keys)
-    if keys.identity == "mldsa65" then
-        fail("--identity mldsa65 needs the private policy, which only tls-negotiation has")
-    end
-    if string.sub(params.suite, 1, 5) == "tls12" and keys.identity ~= "ecdsa-p256" then
-        fail("--suite " .. params.suite .. " is ECDHE-ECDSA and needs --identity ecdsa-p256")
-    end
-    if params.bytes ~= nil then
-        local bytes = tonumber(params.bytes)
-        local record = tonumber(params["record-bytes"])
-        if bytes % record ~= 0 then
-            fail("--bytes " .. params.bytes .. " is not a multiple of --record-bytes " .. params["record-bytes"])
-        end
-    end
+    contract.check(params, keys, { bytes = bytes_for(params, keys) })
 end
 
 function bench(params, keys)
     local bytes = bytes_for(params)
-    local r = binary_with(result.options(params.mask), "tls-bulk", {
-        suite = params.suite,
-        ["record-bytes"] = params["record-bytes"],
+    local r = contract.run(result.options(params.mask), params, keys, {
         bytes = bytes,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "suite", "protocol", "bytes",
-        "record_bytes", "sends",
-        "records", "wire_bytes", "kernel_gcm", "kernel_chacha20", "kernel_poly1305",
-    }, keys)
+    local child = contract.parse(r, keys)
     if child.suite ~= SUITE_NAMES[params.suite] then
         fail("the child negotiated " .. tostring(child.suite) .. ", not " .. SUITE_NAMES[params.suite])
-    end
-    if child.bytes ~= bytes then
-        fail("the child moved " .. tostring(child.bytes) .. " bytes, not " .. bytes)
     end
     local sends = bytes / tonumber(params["record-bytes"])
     if child.record_bytes ~= tonumber(params["record-bytes"]) or child.sends ~= sends then

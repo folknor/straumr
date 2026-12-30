@@ -22,26 +22,18 @@
 -- may have been for that. Compare idle wins only with a stop-to-join run
 -- of the same revision beside them.
 --
--- --driver tokio does both with the Tokio driver, all sessions on one runtime
+-- --driver tokio-current does both with the Tokio driver, all sessions on one runtime
 -- on one thread. A task takes the place of each stderr worker: read
 -- stderr_tasks and stderr_tasks_left. All tasks of the runtime are counted,
 -- so one that is left can also be waiting for a process.
 --
 --   brokkr bench sftp-idle --sessions 16 --seconds 60
---   brokkr bench sftp-idle --driver tokio
+--   brokkr bench sftp-idle --driver tokio-current
 --   brokkr bench sftp-idle --case stop-to-join
 
 local result = require("result")
+local contract = require("catalog")("sftp-idle")
 local plan = require("sftp")
-
-function validate(params)
-    if params.case == "idle" and params.hold ~= nil then
-        fail("--hold is for the stop-to-join case")
-    end
-    if params.case == "stop-to-join" and params.seconds ~= nil then
-        fail("--seconds is for the idle case; stop-to-join waits at most --hold")
-    end
-end
 
 function preflight(params)
     -- Unset, the instrument finds sftp-server where the repository's tests
@@ -60,27 +52,23 @@ function preflight(params)
     end
 end
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     -- What reads the stderr of a session, by driver.
-    local reader = params.driver == "tokio" and "stderr_tasks" or "stderr_threads"
+    local reader = params.driver == "tokio-current" and "stderr_tasks" or "stderr_threads"
     local args = {
-        case = params.case,
         driver = params.driver or plan.driver,
-        sessions = params.sessions,
-        ["sftp-server"] = params.sftp_server,
     }
-    local required = { "window_ms", "sessions" }
     if params.case == "idle" then
         args.seconds = params.seconds or plan.seconds
-        required = { "window_ms", "sessions", "live_sessions", "observation_s",
-            reader }
     else
         args.hold = params.hold or plan.hold
-        required = { "window_ms", "sessions", "close_ms", "workers_gone_ms",
-            reader, reader .. "_left", "holders_alive" }
     end
-    local r = binary_with(result.options(), "sftp-idle", args):ok()
-    local child = result.parse(r, required, keys)
+    local r = contract.run(result.options(), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     if child.live_sessions ~= nil and child.live_sessions ~= child.sessions then
         fail("sessions ended during the window")
     end

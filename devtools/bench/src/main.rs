@@ -17,39 +17,29 @@ extern crate straumr_test_support_unobserved as straumr_test_support;
 
 use straumr_bench::{common, manifest};
 mod crypto;
+#[path = "generated/dispatch.rs"]
+mod dispatch;
 mod hpack;
 mod http;
 mod http_client;
 mod network;
 mod pki;
+mod plan;
 mod process;
 mod proxy;
+mod runtime;
 mod server;
 mod sftp;
 mod tls_stream;
 mod ws;
 
-use common::{Args, Markers, Outcome, Report};
+use common::{Args, Markers, Report};
 use std::process::ExitCode;
-
-/// One family's dispatch: `None` when it does not own `name`.
-struct Family(fn(&str, &mut Args, &mut Report, &'static Markers) -> Option<Outcome>);
-
-const FAMILIES: &[Family] = &[
-    Family(crypto::run),
-    Family(pki::run),
-    Family(http::run),
-    Family(http_client::run),
-    Family(server::run),
-    Family(proxy::run),
-    Family(tls_stream::run),
-    Family(ws::run),
-    Family(sftp::run),
-];
 
 fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
-    let Some((name, rest)) = words.split_first() else {
+    let peer = words.first().is_some_and(|s| s == "--peer");
+    let Some((name, rest)) = words[usize::from(peer)..].split_first() else {
         eprintln!("usage: straumr-bench SUBCOMMAND --NAME VALUE ...");
         return ExitCode::from(2);
     };
@@ -57,6 +47,10 @@ fn main() -> ExitCode {
         eprintln!("error: subcommand must be Unicode");
         return ExitCode::from(2);
     };
+    if process::is_peer(name) != peer {
+        eprintln!("error: unknown workload or peer {name:?}");
+        return ExitCode::from(2);
+    }
     let mut args = match Args::parse(rest) {
         Ok(args) => args,
         Err(e) => {
@@ -77,10 +71,15 @@ fn main() -> ExitCode {
     // For as long as the process: an instrument may hand them to what outlives it.
     let markers: &'static Markers = Box::leak(Box::new(Markers::open()));
     let mut report = Report::default();
-    let outcome = FAMILIES
-        .iter()
-        .find_map(|Family(run)| run(name, &mut args, &mut report, markers));
-    let Some(outcome) = outcome else {
+    if let Err(e) = plan::preflight(name, &mut args, &mut report) {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+    }
+    if let Err(e) = runtime::prepare(name, &args, &mut report) {
+        eprintln!("error: {e}");
+        return ExitCode::from(3);
+    }
+    let Some(outcome) = dispatch::run(name, &mut args, &mut report, markers) else {
         eprintln!("error: no subcommand {name:?}");
         return ExitCode::from(2);
     };

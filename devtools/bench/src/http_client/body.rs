@@ -13,11 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_http::{Body, BufferedBytes, Method, Request};
 use tokio::io::ReadBuf;
-
-/// The largest transfer, below what the client allows a body by default.
-const MOST: u64 = 1 << 30;
 
 /// An application at work on a body.
 #[derive(Clone)]
@@ -165,28 +163,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let up = args.choice("direction", &["down", "up"])? == "up";
+    let up = args.string("direction")? == "up";
     let size = args.u64("size")?;
     let total = args.u64("total")?;
     let read = args.u64("read")?;
     let pause = args.u64("pause-us")?;
-    let sized = args.choice("length", &["known", "unknown"])? == "known";
+    let sized = args.string("length")? == "known";
     let window = args.u64("peer-window")?;
     args.finish()?;
-    crate::network::own(report)?;
-    if size == 0 || size > MOST || !total.is_multiple_of(size) || total == 0 {
-        return Err(args.reject(format!(
-            "--total {total} is no positive multiple of --size {size}, at most {MOST}"
-        )));
-    }
-    if read == 0 && (pause > 0 || up && !sized) {
-        return Err(
-            args.reject("--read 0 hands the body over whole: no pause, and its length is known")
-        );
-    }
-    if window == 0 {
-        return Err(args.reject("--peer-window must be positive"));
-    }
     let transfers = total / size;
 
     let mut phases = Phases::start(markers);
@@ -233,17 +217,14 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let after = bench.edge(0)?;
     drop(app);
     bench.put(report);
-    report.put("direction", if up { "up" } else { "down" });
-    report.put("size", size);
-    report.put("transfers", transfers);
-    report.put("bytes", total);
-    report.put("app_pieces", pieces);
-    report.put("app_piece_bytes", total / pieces.max(1));
+    report.describe(field::DIRECTION, if up { "up" } else { "down" });
+    report.measure(field::SIZE, size);
+    report.measure(field::TRANSFERS, transfers);
+    report.measure(field::ASKED_BYTES, total);
+    report.measure(field::APP_PIECES, pieces);
+    report.measure(field::APP_PIECE_BYTES, total / pieces.max(1));
     let mib = total as f64 / f64::from(1 << 20);
-    report.put(
-        "mib_per_s",
-        format!("{:.1}", mib / window_len.as_secs_f64()),
-    );
+    report.measure(field::MIB_PER_S, mib / window_len.as_secs_f64());
     let (mut opened, mut closed) = (before.snapshot.get("stream_window"), 0);
     if wire.h2 {
         closed = after.snapshot.get("stream_window");
@@ -270,16 +251,16 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         ],
     );
     // What the client let its peer send on a stream, at both edges.
-    report.put("client_window_first", opened);
-    report.put("client_window_last", closed);
-    report.put("update_bytes_median_below", span.median("update"));
-    report.put("data_bytes_median_below", span.median("data"));
+    report.measure(field::CLIENT_WINDOW_FIRST, opened);
+    report.measure(field::CLIENT_WINDOW_LAST, closed);
+    report.measure(field::UPDATE_BYTES_MEDIAN_BELOW, span.median("update"));
+    report.measure(field::DATA_BYTES_MEDIAN_BELOW, span.median("data"));
     let updates = span.get("updates_stream") + span.get("updates_connection");
-    let per_mib = |n: u64| format!("{:.3}", n as f64 / mib);
-    report.put("updates_per_mib", per_mib(updates));
-    report.put("writes_per_mib", per_mib(writes));
+    let per_mib = |n: u64| n as f64 / mib;
+    report.measure(field::UPDATES_PER_MIB, per_mib(updates));
+    report.measure(field::WRITES_PER_MIB, per_mib(writes));
     let frames = span.get(if up { "data_in" } else { "data_out" });
-    report.put("data_frames_per_mib", per_mib(frames));
+    report.measure(field::DATA_FRAMES_PER_MIB, per_mib(frames));
     bench.finish()?;
     phases.finish(report);
     Ok(())
@@ -289,16 +270,12 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let driver = Driver::parse(args)?;
     let wire = Wire::parse(args)?;
     let files = Files::parse(args)?;
-    let coding = args.choice("coding", &["identity", "gzip", "br", "zstd"])?;
+    let coding = args.string("coding")?;
     let encoded = args.path("encoded")?;
     let plain = args.path("plain")?;
-    let read = super::count(args, "read", 1 << 20)?;
+    let read = super::count(args, "read")?;
     let requests = args.u64("requests")?;
     args.finish()?;
-    crate::network::own(report)?;
-    if requests == 0 {
-        return Err(args.reject("--requests must be positive"));
-    }
 
     let mut phases = Phases::start(markers);
     let mut script = vec![("file", encoded.display().to_string())];
@@ -347,17 +324,14 @@ pub fn decode(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let after = bench.edge(0)?;
     drop(app);
     bench.put(report);
-    report.put("coding", coding);
-    report.put("requests", requests);
-    report.put("decoded_bytes", content.len());
+    report.describe(field::CODING, coding);
+    report.measure(field::ASKED_REQUESTS, requests);
+    report.measure(field::DECODED_BYTES, content.len());
     let span = bench.span(before, after, report)?;
     span.put(report, &["accepted", "requests", "sent"]);
-    report.put("encoded_bytes", span.get("sent") / requests);
+    report.measure(field::ENCODED_BYTES, span.get("sent") / requests);
     let mib = content.len() as f64 * requests as f64 / f64::from(1 << 20);
-    report.put(
-        "decoded_mib_per_s",
-        format!("{:.1}", mib / window.as_secs_f64()),
-    );
+    report.measure(field::DECODED_MIB_PER_S, mib / window.as_secs_f64());
     bench.finish()?;
     phases.finish(report);
     Ok(())

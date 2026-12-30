@@ -50,35 +50,19 @@ mod wire;
 
 use crate::common::{Args, Failure, Markers, Outcome, Report};
 use std::path::PathBuf;
+use straumr_bench::figure::field;
+
+#[path = "../generated/server_load.rs"]
+mod commands;
 
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    let bench = match name {
-        "server-reply" => reply::run,
-        "server-cancel" => return Some(cancel::run(args, report, markers)),
-        "server-upload" => upload::run,
-        "server-connect" => connect::run,
-        "server-bodies" => bodies::run,
-        "server-client" => return Some(client::run(args)),
-        _ => return None,
-    };
-    Some(bench(args, report, markers))
+    commands::run(name, args, report, markers)
 }
 
-/// The most synchronous work an application has at once by default, less what
-/// may still be on its way out. Beyond that the servers answer 503.
-const MAX_WORKERS: u64 = 128;
-/// The streams the servers allow on a connection by default.
-const MAX_STREAMS: u64 = 100;
-const MAX_CONNECTIONS: u64 = 4096;
 /// The most content of a request or a reply.
 const MAX_SIZE: u64 = 64 << 20;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Driver {
-    Blocking,
-    Tokio,
-    TokioMulti,
-}
+use crate::runtime::Driver;
 
 /// What every bench has: which server, on how many cores, spoken to how.
 struct Common {
@@ -95,34 +79,26 @@ struct Common {
 impl Common {
     /// Plan the split. Apply it only once all workload options have been validated.
     fn enter(args: &mut Args) -> Result<Self, Failure> {
-        let driver = args.choice("driver", &["blocking", "tokio", "tokio-multi"])?;
-        let cores = size(args.bounded("cores", 1, 1024)?)?;
+        let driver = Driver::parse(args)?;
+        let cores = size(args.u64("cores")?)?;
         let cpus = pin::Split::new(cores)?;
         Ok(Self {
             cpus,
-            driver: match driver.as_str() {
-                "blocking" => Driver::Blocking,
-                "tokio" => Driver::Tokio,
-                _ => Driver::TokioMulti,
-            },
+            driver,
             cores,
-            h2: args.choice("protocol", &["h1", "h2"])? == "h2",
-            tls: args.choice("tls", &["no", "yes"])? == "yes",
+            h2: args.string("protocol")? == "h2",
+            tls: args.string("tls")? == "yes",
             root: args.path("root")?,
             leaf: args.path("leaf")?,
             key: args.path("key")?,
         })
     }
     fn put(&self, report: &mut Report) {
-        let driver = match self.driver {
-            Driver::Blocking => "blocking",
-            Driver::Tokio => "tokio",
-            Driver::TokioMulti => "tokio-multi",
-        };
-        report.put("driver", driver);
-        report.put("cores", self.cores);
-        report.text("protocol", if self.h2 { "h2" } else { "h1" });
-        report.put("tls", if self.tls { "yes" } else { "no" });
+        let driver = self.driver.name();
+        report.describe(field::DRIVER, driver);
+        report.measure(field::CORES, self.cores);
+        report.describe(field::ASKED_PROTOCOL, if self.h2 { "h2" } else { "h1" });
+        report.describe(field::TLS, if self.tls { "yes" } else { "no" });
     }
 }
 
@@ -135,14 +111,9 @@ struct Standing {
 
 impl Standing {
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let connections = args.bounded("connections", 1, MAX_CONNECTIONS)?;
-        let depth = args.bounded("depth", 1, MAX_STREAMS)?;
+        let connections = args.u64("connections")?;
+        let depth = args.u64("depth")?;
         let requests = args.u64("requests")?;
-        if !requests.is_multiple_of(connections) || requests / connections < depth {
-            return Err(args.reject(format!(
-                "--requests {requests}: a multiple of --connections with at least --depth for each"
-            )));
-        }
         Ok(Self {
             connections,
             depth,
@@ -163,9 +134,9 @@ impl Standing {
         ]
     }
     fn put(&self, report: &mut Report) {
-        report.put("connections", self.connections);
-        report.put("depth", self.depth);
-        report.put("requests", self.requests);
+        report.measure(field::ASKED_CONNECTIONS, self.connections);
+        report.measure(field::DEPTH, self.depth);
+        report.measure(field::ASKED_REQUESTS, self.requests);
     }
     /// Sent by each connection before the window: enough for buffers, header
     /// tables and threads to be there.
@@ -179,7 +150,7 @@ fn size(value: u64) -> Result<usize, Failure> {
 }
 
 /// What a request has for a body.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Sends {
     Nothing,
     Fill,
@@ -188,7 +159,7 @@ enum Sends {
 }
 
 /// What a reply has to be, if it is a 200.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Wants {
     Fill,
     /// The count of the bytes that were sent, in digits.
@@ -197,7 +168,8 @@ enum Wants {
 
 /// The one request a run sends again and again, and its reply. The bench says it,
 /// and the generator makes the bytes.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Shape {
     path: String,
     sends: Sends,
@@ -238,49 +210,12 @@ impl Shape {
         }
     }
 
-    fn to_args(&self) -> Vec<(&'static str, String)> {
-        let yes = |yes: bool| if yes { "yes" } else { "no" }.to_owned();
-        let sends = match self.sends {
-            Sends::Nothing => "nothing",
-            Sends::Fill => "fill",
-            Sends::Form => "form",
-        };
-        let wants = match self.wants {
-            Wants::Fill => "fill",
-            Wants::Count => "count",
-        };
-        vec![
-            ("path", self.path.clone()),
-            ("sends", sends.to_owned()),
-            ("sent", self.sent.to_string()),
-            ("sized", yes(self.sized)),
-            ("close", yes(self.close)),
-            ("wants", wants.to_owned()),
-            ("wanted", self.wanted.to_string()),
-            ("wanted-sized", yes(self.wanted_sized)),
-        ]
-    }
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let mut yes = |name| -> Result<bool, Failure> {
-            args.choice(name, &["no", "yes"]).map(|word| word == "yes")
-        };
-        let (sized, close, wanted_sized) = (yes("sized")?, yes("close")?, yes("wanted-sized")?);
-        Ok(Self {
-            path: args.string("path")?,
-            sends: match args.choice("sends", &["nothing", "fill", "form"])?.as_str() {
-                "nothing" => Sends::Nothing,
-                "fill" => Sends::Fill,
-                _ => Sends::Form,
-            },
-            sent: size(args.bounded("sent", 0, MAX_SIZE)?)?,
-            sized,
-            close,
-            wants: match args.choice("wants", &["fill", "count"])?.as_str() {
-                "fill" => Wants::Fill,
-                _ => Wants::Count,
-            },
-            wanted: size(args.bounded("wanted", 0, MAX_SIZE)?)?,
-            wanted_sized,
-        })
+        let shape: Self = serde_json::from_str(&args.string("shape")?)
+            .map_err(|e| args.reject(format!("--shape: {e}")))?;
+        if shape.sent.max(shape.wanted) as u64 > MAX_SIZE {
+            return Err(args.reject("oversized request or reply"));
+        }
+        Ok(shape)
     }
 }

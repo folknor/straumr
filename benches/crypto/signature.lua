@@ -31,6 +31,7 @@
 --   brokkr bench --rounds 3 --versus threads signature --key rsa2048 --threads 1,2,4,8
 
 local result = require("result")
+local contract = require("catalog")("signature")
 
 -- Operations by key, from rough calibration runs. All are multiples of 960
 -- or 1920, so of the usual numbers of threads.
@@ -45,11 +46,7 @@ local DEFAULT_COUNT = {
     mldsa87 = { sign = 28800, verify = 67200, keygen = 67200 },
 }
 
-local SCHEMES = {
-    ["ecdsa-p256"] = "x0403", ["ecdsa-p384"] = "x0503",
-    rsa2048 = "x0804", rsa3072 = "x0804", rsa4096 = "x0804",
-    mldsa44 = "x0904", mldsa65 = "x0905", mldsa87 = "x0906",
-}
+local SCHEMES = require("schemes")
 
 local function count_for(params, keys)
     if params.count ~= nil then
@@ -59,13 +56,7 @@ local function count_for(params, keys)
 end
 
 function validate(params, keys)
-    if DEFAULT_COUNT[keys.key][params.op] == nil then
-        fail("--op keygen is not for RSA")
-    end
-    local count = count_for(params, keys)
-    if count % tonumber(params.threads) ~= 0 then
-        fail("--count " .. count .. " is not a multiple of --threads " .. params.threads)
-    end
+    contract.check(params, keys, { count = count_for(params, keys) })
 end
 
 function bench(params, keys)
@@ -74,23 +65,15 @@ function bench(params, keys)
     if string.sub(keys.key, 1, 3) == "rsa" then
         pem = params.pem.file
     end
-    local r = binary_with(result.options(params.mask), "signature", {
-        op = params.op,
+    local r = contract.run(result.options(params.mask), params, keys, {
         key = keys.key,
         pem = pem,
-        threads = params.threads,
         count = count,
     }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "op", "key", "scheme", "signature_bytes",
-        "threads", "count",
-    }, keys)
+    local child = contract.parse(r, keys)
     if child.op ~= params.op or child.key ~= keys.key
         or child.threads ~= tonumber(params.threads) then
         fail("the child ran other work than was asked for")
-    end
-    if child.count ~= count then
-        fail("the child ran " .. tostring(child.count) .. " operations, not " .. count)
     end
     if child.scheme ~= SCHEMES[keys.key] then
         fail("the child signed with " .. tostring(child.scheme))
@@ -99,12 +82,13 @@ function bench(params, keys)
         fail("the child did not count the use of the blinding cache")
     end
     record.child = child
-    record.kv = {
+    local kv = {
         us_per_op = child.window_ms * 1000 / count,
         ops_per_second = count * 1000 / child.window_ms,
     }
     if child.cache_busy ~= nil then
-        record.kv.busy_per_op = child.cache_busy / count
+        kv.busy_per_op = child.cache_busy / count
     end
+    result.metrics(kv)
     result.per_op(child, count)
 end

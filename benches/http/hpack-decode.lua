@@ -21,23 +21,15 @@
 --   brokkr bench --rounds 6 --commit A --commit B hpack-decode
 
 local result = require("result")
+local contract = require("catalog")("hpack-decode")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "names", "huffman", "index", "text",
-    "fields", "value_bytes", "blocks", "block_bytes", "ns_per_field",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "hpack-decode", {
-        blocks = params.blocks,
-        fields = params.fields,
-        huffman = params.huffman,
-        index = params.index,
-        names = params.names,
-        text = params.text,
-        ["value-bytes"] = params["value-bytes"],
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local expected = {
         names = params.names, text = params.text, huffman = params.huffman, index = params.index,
         fields = tonumber(params.fields), value_bytes = tonumber(params["value-bytes"]),

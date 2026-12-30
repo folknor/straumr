@@ -1,15 +1,18 @@
 local result = require("result")
+local contract = require("catalog")("server-cancel")
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local count = tonumber(params.count)
-    local r = binary_with(result.options(nil, { deadline = 180 }), "server-cancel", { count = count }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "connections", "completed", "cancelled", "retired",
-    }, keys)
+    local r = contract.run(result.options(nil, { deadline = 180 }), params, keys, { count = count }):ok()
+    local child = contract.parse(r, keys)
     for _, name in ipairs({ "connections", "completed", "cancelled", "retired" }) do
         if child[name] ~= count then fail("unexpected " .. name) end
     end
     record.child = child
-    record.kv = { us_per_connection = child.window_ms * 1000 / count }
+    result.metrics({ us_per_connection = child.window_ms * 1000 / count })
     result.per_op(child, count)
 end

@@ -28,11 +28,9 @@ use crate::common::{Args, Failure, Markers, Outcome, Report, read_fixture};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_bench::procfs::resident_kib;
 use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Target, WithCauses};
-
-/// For a load, for an answer and for a thread to end.
-const LIMIT: Duration = Duration::from_secs(30);
 
 /// The system clock, which says when nobody has it any more.
 struct Watched(Sender<()>);
@@ -60,7 +58,7 @@ impl Loaded {
         let (tx, over) = channel();
         let script = PacScript::with_runtime(
             text,
-            LIMIT,
+            crate::process::Step::Reply.limit(),
             Arc::new(Watched(tx)),
             PacScriptTuning::default(),
         )
@@ -71,7 +69,7 @@ impl Loaded {
     fn finish(self) -> Outcome {
         drop(self.script);
         self.over
-            .recv_timeout(LIMIT)
+            .recv_timeout(crate::process::Step::Reply.limit())
             .map_err(|_| "the thread of a script did not end".to_owned())
     }
 
@@ -118,12 +116,9 @@ fn questions(text: &str) -> Result<Vec<Question>, Failure> {
 use straumr_bench::procfs::{peak_kib, reset_peak};
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
-    let work = args.choice("work", &["load", "evaluate"])?;
+    let work = args.string("work")?;
     let file = args.path("script")?;
     let count = args.u64("count")?;
-    if count == 0 {
-        return Err(args.reject("--count must be positive"));
-    }
 
     let (_, mut phases) = isolate::start(args, None, markers)?;
     let text = String::from_utf8(read_fixture(&file)?).map_err(|e| e.to_string())?;
@@ -140,7 +135,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         first.ask(question)?;
     }
     first.finish()?;
-    let micros = |time: Duration, n: u64| format!("{:.3}", time.as_secs_f64() * 1e6 / n as f64);
+    let micros = |time: Duration, n: u64| time.as_secs_f64() * 1e6 / n as f64;
 
     let mut loading = Duration::ZERO;
     let window;
@@ -177,19 +172,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
 
     phases.finish(report);
-    report.put("work", &work);
-    report.put("count", count);
-    report.put("script_bytes", text.len());
-    report.put("questions", questions.len());
-    report.put("us_per_operation", micros(window, count));
+    report.describe(field::WORK, &work);
+    report.measure(field::COUNT, count);
+    report.measure(field::SCRIPT_BYTES, text.len());
+    report.measure(field::QUESTIONS, questions.len());
+    report.measure(field::US_PER_OPERATION, micros(window, count));
     if work == "load" {
-        report.put("load_us", micros(loading, count));
+        report.measure(field::LOAD_US, micros(loading, count));
     }
-    report.put("first_load_us", micros(first_load, 1));
-    report.put("start_rss_kib", start_rss);
-    report.put("load_peak_kib", load_peak);
-    report.put("loaded_rss_kib", loaded_rss);
-    report.put("window_start_kib", window_start);
-    report.put("window_peak_kib", window_peak);
+    report.measure(field::FIRST_LOAD_US, micros(first_load, 1));
+    report.measure(field::START_RSS_KIB, start_rss);
+    report.measure(field::LOAD_PEAK_KIB, load_peak);
+    report.measure(field::LOADED_RSS_KIB, loaded_rss);
+    report.measure(field::WINDOW_START_KIB, window_start);
+    report.measure(field::WINDOW_PEAK_KIB, window_peak);
     Ok(())
 }

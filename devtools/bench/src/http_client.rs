@@ -41,11 +41,12 @@ use stats::{Snapshot, Span};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
@@ -54,24 +55,12 @@ use straumr_http::{
 use straumr_tls::tls::{self, RootCertStore, SigningKey, Trust};
 use tokio::sync::{Semaphore, watch};
 
+#[path = "generated/http_client.rs"]
+mod commands;
+
 /// This family's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    let bench = match name {
-        "http-body" => body::run,
-        "http-decode" => body::decode,
-        "http-callers" => callers::run,
-        "http-burst" => callers::burst,
-        "http-cancel" => cancel::run,
-        "http-fields" => fields::run,
-        "http-connect" => connect::run,
-        "http-stale" => stale::run,
-        // It has no connections.
-        "http-client-new" => return Some(connect::create(args, report, markers)),
-        // It is in the network of the bench that started it.
-        "http-client-peer" => return Some(peer::run(args)),
-        _ => return None,
-    };
-    Some(bench(args, report, markers))
+    commands::run(name, args, report, markers)
 }
 
 /// Longer than any run.
@@ -79,42 +68,16 @@ const LONG: Duration = crate::common::DISTANT;
 
 /// How long the instrument waits for its peer.
 fn reply_limit() -> Duration {
-    straumr_test_support::patience() * 6
+    crate::process::Step::Progress.limit()
 }
 
 /// Whole answers read in setup, so that the session is up, both ends have each
 /// other's settings and the allocator has its free lists.
 const WARMUP: u64 = 100;
 
-// ---- the two drivers
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Driver {
-    Blocking,
-    /// A runtime with four worker threads.
-    Tokio,
-    /// A runtime on one thread.
-    TokioCurrent,
-}
+use crate::runtime::Driver;
 
 impl Driver {
-    fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let choice = args.choice("driver", &["blocking", "tokio-multi", "tokio-current"])?;
-        Ok(match choice.as_str() {
-            "blocking" => Self::Blocking,
-            "tokio-multi" => Self::Tokio,
-            _ => Self::TokioCurrent,
-        })
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Blocking => "blocking",
-            Self::Tokio => "tokio-multi",
-            Self::TokioCurrent => "tokio-current",
-        }
-    }
-
     async fn sleep(self, time: Duration) {
         if self == Self::Blocking {
             std::thread::sleep(time);
@@ -152,18 +115,24 @@ enum Callers<T> {
 }
 
 impl Engine {
+    fn report(&self, report: &mut Report) {
+        report.describe(field::DRIVER, self.driver.name());
+        crate::runtime::observed(
+            report,
+            self.runtime
+                .as_ref()
+                .map_or(0, |rt| rt.metrics().num_workers()),
+        );
+    }
+
     fn new(driver: Driver) -> Result<Self, Failure> {
-        let mut builder = match driver {
-            Driver::Blocking => {
-                return Ok(Self {
-                    driver,
-                    runtime: None,
-                });
-            }
-            Driver::Tokio => tokio::runtime::Builder::new_multi_thread(),
-            Driver::TokioCurrent => tokio::runtime::Builder::new_current_thread(),
+        let Some(mut builder) = driver.builder(crate::runtime::CLIENT_WORKERS) else {
+            return Ok(Self {
+                driver,
+                runtime: None,
+            });
         };
-        let runtime = builder.worker_threads(4).enable_all().build();
+        let runtime = builder.enable_all().build();
         Ok(Self {
             driver,
             runtime: Some(runtime.map_err(|e| e.to_string())?),
@@ -262,7 +231,7 @@ impl Agent {
     fn new(driver: Driver, config: Config) -> Result<Self, Failure> {
         let client = match driver {
             Driver::Blocking => BlockingClient::try_new(config).map(Self::Blocking),
-            Driver::Tokio | Driver::TokioCurrent => Client::try_tokio(config).map(Self::Tokio),
+            Driver::TokioMulti | Driver::TokioCurrent => Client::try_tokio(config).map(Self::Tokio),
         };
         client.map_err(|e| format!("client: {}", straumr_proxy::WithCauses(&e)))
     }
@@ -346,8 +315,8 @@ impl Wire {
     /// `--protocol h1|h2 --tls no|yes`.
     fn parse(args: &mut Args) -> Result<Self, Failure> {
         Ok(Self {
-            h2: args.choice("protocol", &["h1", "h2"])? == "h2",
-            tls: args.choice("tls", &["no", "yes"])? == "yes",
+            h2: args.string("protocol")? == "h2",
+            tls: args.string("tls")? == "yes",
         })
     }
 
@@ -368,8 +337,8 @@ impl Wire {
     }
 
     fn put(self, report: &mut Report) {
-        report.text("protocol", if self.h2 { "h2" } else { "h1" });
-        report.text("tls", if self.tls { "yes" } else { "no" });
+        report.describe(field::ASKED_PROTOCOL, if self.h2 { "h2" } else { "h1" });
+        report.describe(field::TLS, if self.tls { "yes" } else { "no" });
     }
 }
 
@@ -432,9 +401,8 @@ impl Peer {
     /// Starts `http-client-peer` with these arguments and waits until it
     /// listens. `files` is for a wire with TLS.
     fn start(wire: Wire, files: &Files, script: &[(&str, String)]) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut command = Command::new(exe);
-        command.args(["http-client-peer", "--protocol"]);
+        let mut command = crate::process::Role::HttpClientPeer.command()?;
+        command.args(["--protocol"]);
         command.arg(if wire.h2 { "h2" } else { "h1" });
         if wire.tls {
             command.arg("--root").arg(&files.root);
@@ -574,9 +542,9 @@ impl Tally {
     }
 
     fn put(self, report: &mut Report) {
-        report.put("window_dials", self.dials);
-        report.put("socket_reads", self.reads);
-        report.put("socket_writes", self.writes);
+        report.measure(field::WINDOW_DIALS, self.dials);
+        report.measure(field::SOCKET_READS, self.reads);
+        report.measure(field::SOCKET_WRITES, self.writes);
     }
 }
 
@@ -739,7 +707,7 @@ impl Bench {
     }
 
     fn put(&self, report: &mut Report) {
-        report.text("driver", self.engine.driver.name());
+        self.engine.report(report);
         self.wire.put(report);
     }
 }
@@ -773,11 +741,6 @@ impl Bench {
     }
 }
 
-/// A positive number no larger than `most`, as a count of things in memory.
-fn count(args: &mut Args, name: &str, most: u64) -> Result<usize, Failure> {
-    let n = args.u64(name)?;
-    if n == 0 || n > most {
-        return Err(args.reject(format!("--{name} {n}: expected 1 to {most}")));
-    }
-    usize::try_from(n).map_err(|e| e.to_string())
+fn count(args: &mut Args, name: &str) -> Result<usize, Failure> {
+    usize::try_from(args.u64(name)?).map_err(|e| e.to_string())
 }

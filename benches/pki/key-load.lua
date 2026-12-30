@@ -17,6 +17,7 @@
 --   brokkr bench key-load --form encrypted
 
 local result = require("result")
+local contract = require("catalog")("key-load")
 
 local DEFAULT_COUNT = {
     plain = {
@@ -29,21 +30,19 @@ local DEFAULT_COUNT = {
     },
 }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[params.form][keys.key]
     if count == nil then
         fail("no default count for " .. keys.key .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "key-load", {
-        plain = params.plain.file,
-        encrypted = params.encrypted.file,
-        form = params.form,
+    local r = contract.run(result.options(nil), params, keys, {
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "form", "key" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " loads, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.form ~= params.form or child.key ~= keys.key then
         fail("the instrument loaded a key " .. tostring(child.key) .. " " .. tostring(child.form)
             .. ", not " .. keys.key .. " " .. params.form)

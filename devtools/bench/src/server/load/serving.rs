@@ -1,16 +1,17 @@
 //! The server's side of a run: the server, the generator as a child, and the
 //! window between them.
 
-use super::stats::{self, Lines, us};
+use super::stats::{self, Lines};
 use super::{Common, Driver, Shape, app, pin};
 use crate::common::{Failure, Markers, Outcome, Phases, Report, millis, read_fixture};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use straumr_bench::figure::field;
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_server::web::{App, Config, Http2, blocking, runtime};
 use straumr_server::{Admission, ListenerEvent};
@@ -56,10 +57,10 @@ impl Serving {
             } else {
                 listener.set_nonblocking(true).map_err(failed)?;
                 // The second takes as many threads as there are CPUs for the server.
-                let mut runtime = match common.driver {
-                    Driver::TokioMulti => tokio::runtime::Builder::new_multi_thread(),
-                    _ => tokio::runtime::Builder::new_current_thread(),
-                };
+                let mut runtime = common
+                    .driver
+                    .builder(common.cpus.server.len())
+                    .ok_or("missing async runtime")?;
                 let runtime = runtime.enable_all().build().map_err(failed)?;
                 let workers = runtime.metrics().num_workers();
                 let mut server = runtime::Server::new(app).with_events(tx);
@@ -140,10 +141,12 @@ struct Generator {
 }
 
 impl Generator {
-    fn start(args: &[(&str, String)]) -> Result<Self, Failure> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-        let mut child = Command::new(exe)
-            .arg("server-client")
+    fn start(args: &[(&str, String)], root: Option<&std::path::Path>) -> Result<Self, Failure> {
+        let mut command = crate::process::Role::ServerClient.command()?;
+        if let Some(root) = root {
+            command.arg("--root").arg(root);
+        }
+        let mut child = command
             .args(
                 args.iter()
                     .flat_map(|(name, value)| [format!("--{name}"), value.clone()]),
@@ -163,7 +166,7 @@ impl Generator {
     }
     fn line(&mut self) -> Result<String, Failure> {
         self.stdout
-            .next("load generator", straumr_test_support::patience() * 12)
+            .next("load generator", crate::process::Step::Start.limit())
     }
     fn hear(&mut self, word: &str) -> Outcome {
         // Only the generator sees progress during the silent work interval.
@@ -253,12 +256,12 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
         ("protocol", if common.h2 { "h2" } else { "h1" }.to_owned()),
         ("work", plan.work.to_owned()),
     ];
-    if common.tls {
-        args.push(("root", common.root.display().to_string()));
-    }
-    args.extend(plan.shape.to_args());
+    args.push((
+        "shape",
+        serde_json::to_string(&plan.shape).map_err(|e| e.to_string())?,
+    ));
     args.extend(plan.args);
-    let mut generator = Generator::start(&args)?;
+    let mut generator = Generator::start(&args, common.tls.then_some(&common.root))?;
     generator.hear("ready")?;
 
     let (mut opens, mut closes) = (plan.opens, plan.closes);
@@ -287,23 +290,26 @@ pub fn run(plan: Plan<'_>, report: &mut Report, markers: &Markers) -> Result<Ran
     let events = server.finish(plan.may_tell)?;
     phases.finish(report);
     common.put(report);
-    report.text("server_cpus", pin::list(&cpus.server));
-    report.text("client_cpus", pin::list(&cpus.generator));
-    report.text("excluded_partial_cpus", pin::list(&cpus.partial));
-    report.put("runtime_workers", workers);
+    report.describe(field::SERVER_CPUS, pin::list(&cpus.server));
+    report.describe(field::CLIENT_CPUS, pin::list(&cpus.generator));
+    report.describe(field::EXCLUDED_PARTIAL_CPUS, pin::list(&cpus.partial));
+    report.measure(field::RUNTIME_WORKERS, workers);
     let answered: u64 = lines
         .iter()
         .find(|(key, _)| key == "answered")
         .and_then(|(_, value)| value.parse().ok())
         .ok_or("the generator answered for nothing")?;
-    report.put("server_cpu_ms", millis(Duration::from_secs_f64(cpu)));
+    report.measure(field::SERVER_CPU_MS, millis(Duration::from_secs_f64(cpu)));
     let each = cpu * 1e6 / answered.max(1) as f64;
-    report.put("server_cpu_us_per_request", us(each));
-    report.put("requests_per_s", us(answered as f64 / window.as_secs_f64()));
-    report.put("rss_open_kib", resident);
-    report.put("rss_peak_kib", peak);
-    report.put("server_events", events);
-    stats::put_all(report, lines.clone());
+    report.measure(field::SERVER_CPU_US_PER_REQUEST, each);
+    report.measure(
+        field::REQUESTS_PER_S,
+        answered as f64 / window.as_secs_f64(),
+    );
+    report.measure(field::RSS_OPEN_KIB, resident);
+    report.measure(field::RSS_PEAK_KIB, peak);
+    report.measure(field::SERVER_EVENTS, events);
+    stats::put_all(report, lines.clone())?;
     Ok(Ran {
         window,
         resident,
@@ -326,9 +332,9 @@ pub fn admission(places: u64, clients: u64) -> Result<Admission, Failure> {
 /// How late the wakes of a helper were.
 pub fn put_late(report: &mut Report, helper: &app::Helper) {
     let late = helper.late();
-    report.put("waits", late.len());
-    report.put("wake_late_mean_us", us(late.mean_us()));
-    report.put("wake_late_p99_us", us(late.quantile_us(990)));
+    report.measure(field::WAITS, late.len());
+    report.measure(field::WAKE_LATE_MEAN_US, late.mean_us());
+    report.measure(field::WAKE_LATE_P99_US, late.quantile_us(990));
 }
 
 #[cfg(test)]
@@ -339,7 +345,7 @@ mod tests {
     /// No gate runs a bench, and an event that is new to the server fails them all.
     #[test]
     fn a_server_that_only_comes_and_goes_tells_of_nothing() {
-        for driver in [Driver::Blocking, Driver::Tokio, Driver::TokioMulti] {
+        for driver in [Driver::Blocking, Driver::TokioCurrent, Driver::TokioMulti] {
             let none = PathBuf::new;
             let common = Common {
                 cpus: pin::Split {

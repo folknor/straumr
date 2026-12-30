@@ -3,17 +3,15 @@
 -- client runs separately. Broadcast times span first to last delivery
 -- timestamped by each receiving task. Slow setups that could mix pings into idle fail.
 local result = require("result")
+local contract = require("catalog")("ws-idle")
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil, { deadline = 300 }), "ws-idle", {
-        connections = params.connections,
-    }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "connections",
-        "idle_bytes_per_connection", "idle_ticks", "keepalive_ticks",
-        "broadcast_bytes_per_connection", "broadcast_1_ms", "broadcast_2_ms",
-        "broadcast_3_ms", "broadcast_4_ms", "broadcast_5_ms",
-    }, keys)
+    local r = contract.run(result.options(nil, { deadline = 300 }), params, keys):ok()
+    local child = contract.parse(r, keys)
     if child.connections ~= tonumber(params.connections) then
         fail("unexpected WebSocket connection count")
     end

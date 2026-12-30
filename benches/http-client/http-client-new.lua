@@ -12,18 +12,15 @@
 --   brokkr bench http-client-new --trust default,mozilla
 
 local result = require("result")
+local contract = require("catalog")("http-client-new")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "trust", "clients", "us_per_client",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-client-new", {
-        driver = params.driver,
-        trust = params.trust,
-        clients = params.clients,
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     if child.clients ~= tonumber(params.clients) then
         fail("the child made " .. tostring(child.clients) .. " clients, not " .. params.clients)
     end

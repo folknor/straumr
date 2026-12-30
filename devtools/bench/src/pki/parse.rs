@@ -4,6 +4,7 @@
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::fmt::Debug;
 use std::hint::black_box;
+use straumr_bench::figure::field;
 use straumr_tls::x509::{Certificate, CertificateRevocationList, OcspResponse};
 
 /// Reads one object and says how many things of the kind that the case is about
@@ -27,7 +28,7 @@ pub fn parse(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let names: Vec<_> = CASES.iter().map(|(name, _)| *name).collect();
     let case = args.choice("case", &names)?;
     let input = read_fixture(&args.path("input")?)?;
-    let count = args.bounded("count", 1, u64::MAX)?;
+    let count = args.u64("count")?;
     args.finish()?;
     let reader = CASES
         .iter()
@@ -48,10 +49,10 @@ pub fn parse(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     }
     phases.close_window();
     phases.finish(report);
-    report.put("count", count);
-    report.put("case", case);
-    report.put("input_bytes", input.len());
-    report.put("items", items);
+    report.measure(field::COUNT, count);
+    report.describe(field::CASE, case);
+    report.measure(field::INPUT_BYTES, input.len());
+    report.measure(field::ITEMS, items);
     Ok(())
 }
 

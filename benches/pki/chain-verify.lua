@@ -30,6 +30,7 @@
 --   brokkr bench chain-verify --fixture linear-8 --kind ecdsa,rsa
 
 local result = require("result")
+local contract = require("catalog")("chain-verify")
 
 local DEFAULT_COUNT = {
     ["linear-4"] = { ecdsa = 280000, rsa = 760000 },
@@ -37,6 +38,10 @@ local DEFAULT_COUNT = {
     ["alternate"] = { ecdsa = 460000 },
     ["crl-covered"] = { ecdsa = 230000 },
 }
+
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
     local count = params.count
@@ -47,17 +52,10 @@ function bench(params, keys)
     if count == nil then
         fail("no default count for " .. keys.fixture .. " " .. keys.kind .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "chain-verify", {
-        roots = params.roots.file,
-        chain = params.chain.file,
-        crls = params.crls.file,
-        manifest = params.manifest.file,
+    local r = contract.run(result.options(nil), params, keys, {
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "fixture", "outcome" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " calls, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.outcome ~= "verified" then
         fail("the chain ended " .. tostring(child.outcome) .. ", not verified")
     end

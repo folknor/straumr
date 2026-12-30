@@ -21,25 +21,26 @@
 --   brokkr bench --rounds 4 --commit HEAD~1 --commit HEAD crl-ingest --size all
 
 local result = require("result")
+local contract = require("catalog")("crl-ingest")
 
 local DEFAULT_COUNT = {
     ["1k"] = 600000, ["10k"] = 60000, ["100k"] = 7000,
     ["5k-random"] = 39000, ["5k-reasons"] = 24000,
 }
 
+function validate(params, keys)
+    contract.check(params, keys)
+end
+
 function bench(params, keys)
     local count = params.count or DEFAULT_COUNT[keys.size]
     if count == nil then
         fail("no default count for size " .. keys.size .. "; give --count")
     end
-    local r = binary_with(result.options(nil), "crl-ingest", {
-        crl = params.crl.file,
+    local r = contract.run(result.options(nil), params, keys, {
         count = count,
     }):ok()
-    local child = result.parse(r, { "window_ms", "count", "crl_entries", "crl_bytes" }, keys)
-    if child.count ~= tonumber(count) then
-        fail("the instrument ran " .. tostring(child.count) .. " loads, not " .. tostring(count))
-    end
+    local child = contract.parse(r, keys)
     if child.crl_entries <= 0 then
         fail("the CRL lists no entries")
     end

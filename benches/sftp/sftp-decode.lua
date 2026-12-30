@@ -24,18 +24,13 @@
 --   brokkr bench sftp-decode --arm session
 
 local result = require("result")
+local contract = require("catalog")("sftp-decode")
 local plan = require("sftp")
 
 local DECODER_ONLY = { "feed", "packet", "offset" }
 
-function validate(params)
-    if params.arm == "session" then
-        for _, name in ipairs(DECODER_ONLY) do
-            if params[name] ~= nil then
-                fail("--" .. name .. " is for the decoder arm; the session arm reads as the driver does")
-            end
-        end
-    end
+function validate(params, keys)
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
@@ -51,22 +46,14 @@ function bench(params, keys)
         -- About a minute: the calibration decoded 37 to 45 GB/s.
         gib = gib or plan.decode.decoder
     else
-        args = { arm = "session" }
+        args = {}
         -- About a minute: the calibration downloaded about 9 GB/s.
         gib = gib or plan.decode.session
     end
     args.bytes = tonumber(gib) * plan.gib_bytes
 
-    local r = binary_with(result.options(), "sftp-decode", args):ok()
-    local required = { "window_ms", "bytes" }
-    if params.arm == "decoder" then
-        required = {
-            "window_ms", "bytes", "messages", "feeds",
-            "planned_bodies_in_place", "planned_bytes_in_place",
-            "planned_bodies_joined", "planned_bytes_joined",
-        }
-    end
-    local child = result.parse(r, required, keys)
+    local r = contract.run(result.options(), params, keys, args):ok()
+    local child = contract.parse(r, keys)
     if child.bytes == 0 then fail("the child decoded nothing") end
     if params.arm == "decoder" then
         if child.planned_bodies_in_place + child.planned_bodies_joined ~= child.messages then

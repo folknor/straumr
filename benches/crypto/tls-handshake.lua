@@ -20,29 +20,16 @@
 --   brokkr bench --dry-run tls-handshake --order chacha-first --mask portable
 
 local result = require("result")
+local contract = require("catalog")("tls-handshake")
 
 function validate(params, keys)
-    if keys.identity ~= "ecdsa-p256" then
-        fail("the ECDHE-ECDSA suites need --identity ecdsa-p256, not " .. tostring(keys.identity))
-    end
+    contract.check(params, keys)
 end
 
 function bench(params, keys)
-    local r = binary_with(result.options(params.mask), "tls-handshake", {
-        order = params.order,
-        count = params.count,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-    }):ok()
-    local child = result.parse(r, {
-        "setup_ms", "window_ms", "teardown_ms", "order", "offered", "handshakes",
-        "selected_aes128gcm", "selected_chacha20", "kernel_aes",
-    }, keys)
+    local r = contract.run(result.options(params.mask), params, keys):ok()
+    local child = contract.parse(r, keys)
     local count = tonumber(params.count)
-    if child.handshakes ~= count then
-        fail("the child ran " .. tostring(child.handshakes) .. " handshakes, not " .. count)
-    end
     if child.selected_aes128gcm + child.selected_chacha20 ~= count then
         fail("the selected suites do not add up to the handshakes")
     end

@@ -19,31 +19,18 @@
 --   brokkr bench http-burst --protocol h1 --callers 32 --idle 8,32
 --   brokkr bench http-burst --protocol h1 --pause-ms 1500 --bursts 10
 --   brokkr bench http-burst --protocol h2 --callers 256 --streams 8
---   brokkr bench http-burst --protocol h1 --tls yes --driver tokio
+--   brokkr bench http-burst --protocol h1 --tls yes --driver tokio-multi
 
 local result = require("result")
+local contract = require("catalog")("http-burst")
 
-local REQUIRED = {
-    "setup_ms", "window_ms", "teardown_ms", "driver", "protocol", "callers", "bursts", "requests",
-    "first_dials", "expected_first_dials", "expected_dials", "window_dials", "dials_per_burst",
-    "busy_ms", "burst_p50_us", "burst_p99_us", "p50_us", "p99_us", "peer_requests",
-}
+function validate(params, keys)
+    contract.check(params, keys)
+end
 
 function bench(params, keys)
-    local r = binary_with(result.options(nil), "http-burst", {
-        driver = params.driver,
-        protocol = params.protocol,
-        tls = params.tls,
-        root = params.root.file,
-        leaf = params.leaf.file,
-        key = params.key.file,
-        callers = params.callers,
-        streams = params.streams,
-        idle = params.idle,
-        bursts = params.bursts,
-        ["pause-ms"] = params["pause-ms"],
-    }):ok()
-    local child = result.parse(r, REQUIRED, keys)
+    local r = contract.run(result.options(nil), params, keys):ok()
+    local child = contract.parse(r, keys)
     local requests = tonumber(params.callers) * tonumber(params.bursts)
     if child.requests ~= requests or child.peer_requests ~= requests then
         fail("the child made " .. tostring(child.requests) .. " requests, not " .. tostring(requests))
