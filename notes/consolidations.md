@@ -126,40 +126,6 @@ and counters), each with an empty twin for other builds, as `ct::reveal` already
 - **Non-x86 levels** repeat five x86 names as empty rows in a second `profiles!`. Adding a level that
   the benches use means editing both, and only the script notices.
 
-## CON-014 - Is `x(R) ≡ r (mod n)`?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `ec/ecdsa.rs`, `CurveArith for P256`: converts to affine with a full inversion, then `reduce_once`
-  and compares.
-- `ec/weierstrass.rs::affine_x_eq_mod_n`: compares `c·Z = X` for `c = r` and `c = r + n`, without an
-  inversion.
-- `ec/ecdsa.rs::sign`: `reduce_once` on the affine x.
-
-This is the accept or reject of every ECDSA verification, answered by two different methods. I found no input where they differ. They rest on the same unstated premise, `p < 2n`, which holds
-for curves of cofactor one and is only in comments.
-
-It also shows a missed gain: P-256, the common case, pays for an inversion that P-384 avoids.
-`straus_vartime` even has the Jacobian result, for which the test is `c·Z² = X`.
-
-Owner: one generic function over the field of STR-033.
-
-## CON-015 - Is this SEC 1 point uncompressed?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `ec/values.rs::Sec1Point::split`, the owner.
-- `CurveId::uncompressed_point_len` and `is_uncompressed_point_encoding`, which TLS calls in turn
-  before `from_sec1` (`tls:tls/crypto/kex/ecdhe.rs::agree`). The point is framed three times.
-- `tls:x509/sct.rs`: `spki.key().first() == Some(&4)`, which parses the SPKI a second time to look at a
-  raw byte.
-- `ec/parameters.rs`: goes through `Sec1Point::split`. That is fine.
-
-Owner: `EcPublicKey::from_uncompressed_sec1(curve, bytes) -> Result<_, PointError>` with
-`PointError::{Length, Form, NotOnCurve}`. TLS then maps three variants to three `KeyShareRule`s and
-the two framing helpers need not be public. For SCT keys, an SPKI reader that returns the form it saw
-(or "is this the canonical encoding": `key.to_spki_der() == spki_der`) removes the magic 4.
-
 ## CON-016 - How many primes may an RSA key have?
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
