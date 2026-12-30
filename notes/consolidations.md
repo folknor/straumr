@@ -673,76 +673,6 @@ implicit answer is worth. See also this entry.
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
 small crate or in the `names` module of STR-062. The MPL-licensed table would then also be isolated in one place.
 
-## CON-052 - Did we offer TLS 1.2, and is that still open?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- `ClientConfig::offers_tls12`: `plan.versions != Tls13`
-- `Mode::Modern { spanning }`, and `old` in `Proposal::encode`
-- `on_server_hello` in `conn/client.rs`: **whether `extended_master_secret` was offered**. If that extension were ever dropped from the spanning hello, or added to the pure 1.3 one, version negotiation would change.
-- `ConnectionCore.alerts == Unversioned`. `committed_to_tls13()` reads the alert policy as the version state, and `ClientSelector::feed` decides by it whether to keep bytes for replay.
-- `Connection::client`, by matching `plan.versions` again
-
-Owner: the client opening stage of STR-089. Until then, a `versions` field in `Advertisement`, and an explicit version state in the record layer from which the alert policy follows.
-
-## CON-053 - What may come before and with the first ClientHello?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-A server reads it in one of three ways:
-
-- `Opening::read` (`conn/opening.rs`), for a spanning server and for peeking
-- `ConnectionCore` in `ReadEpoch::AwaitingHello`, for a server that speaks 1.3 alone
-- `Records12` in `FirstFlight::Client`, for a server that speaks 1.2 alone
-
-Each decides which content types may come, the bounds, empty fragments, interleaving, the form of an alert and the record version. They disagree:
-
-- **An alert inside a fragmented ClientHello.** `Opening` and `ConnectionCore` refuse it as `HandshakeInterrupted`. `Records12` never checks for it, so a server for 1.2 alone reads the alert and may go on. The comment on `HandshakeReassembly::is_empty` says that no other content type may interleave, in either version. In `Records12` only a `ChangeCipherSpec` is held to that, also later in the connection. `what_is_no_hello_gets_one_alert` runs the case for 1.3 and for both, not for 1.2 alone.
-- **An alert split over records, or two in one.** `Records12` accepts both. `Opening` wants exactly two bytes. An empty alert record is `EmptyAlert` in one and `AlertLength` in the other.
-- **Too long a plaintext record.** `Opening` and `Records12` refuse it at its header. `ConnectionCore` uses `read_record` with the ciphertext bound and checks the plaintext bound only once the whole record is there.
-
-The more lenient alert levels of a server for a single version are documented in `peek.rs`. The points above are not mentioned there.
-
-Owner: `ServerOpening` for every server, see STR-089.
-
-## CON-054 - Which message may come now?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Input::accept` (`conn/engine.rs`) is meant to be the one answer. The handlers answer again:
-
-- `client12`, state `CertificateStatus`: `match message.kind()` with a fallback that builds the same `OutOfTurn(.., StatusOrKeyExchange)`. It cannot be reached.
-- `on_certificate` in `client.rs` and `on_server_hello_done` in `client12.rs` test for `CERTIFICATE_REQUEST` again.
-- `Due` lists almost the same variants as `Input`, matched by hand.
-
-"Nothing may begin while a server waits for its own signature" is said in four places: `Input::ServerSignature` in `accept`, the `ServerState::Signature` arm of `on_message`, `Engine::inbound` together with `refuse_begun`, and the `debug_assert!` in `on_signature`.
-
-After the handshake the rule is split over layers. `KeyUpdate` is taken out by its first byte in `ConnectionCore::next_message`, and the rest is in each `on_post_handshake`.
-
-Owner: acceptance should return a typed message. A state that takes a Certificate or a request gets `enum { Certificate(..), Request(..) }`, decoded, and has nothing left to test. `Due` can be derived from that.
-
-## CON-055 - May this extension be in this message, given what we asked for?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- `check_response` with the `places` table (`codec/primitives.rs`), for TLS 1.3
-- the `readers!` enums `Encrypted` and `Staple`, which refuse what the first one let through if there is no reader for it
-- a hand-written match in `on_server_hello` of `client12`, for TLS 1.2
-- `check_request`, for requests and tickets
-- `CertificateList::decode`, for the certificates of a client
-
-Within the TLS 1.2 match, "was it offered" is asked in four ways: `offer.offered(..)` for SNI and status, `offer.alpn.names().is_empty()` for ALPN, `offer.limit` some lines later for the record limit, and not at all for `ec_point_formats` and `renegotiation_info`.
-
-Owner: one row for each extension with its places in both versions, and typed extension blocks for each message, as `OfferedHello` is for the ClientHello. `EncryptedExtensions::read(body, &Advertisement)` would return `{ alpn, limit }` and settle place, offer, repetition and form together. A new extension then cannot be read somewhere without being checked.
-
-## CON-056 - What must hold for every hello of a TLS 1.3 server?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`on_server_hello` and `on_hello_retry_request` in `conn/client.rs` each check the extensions, the echo of the session ID, that the suite was offered, that it is one of 1.3, and the selected version. The order differs: a ServerHello is asked for its version first, a retry last. So the same broken hello gets different errors and alerts. A test pins that ("is checked in another order"), which keeps the difference but gives no reason for it.
-
-Owner: one `ServerHello13::check(&Advertisement, kind)` that returns the `Suite13`.
-
 ## CON-057 - Is the signature made here, or waited for?
 
 *Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -760,48 +690,21 @@ Owner: `EngineIdentity`. One operation for both roles, `sign(..) -> Signed | Wai
 
 The reserved seed is there so that a client needs no randomness after its first hello. That principle does not hold for a spanning client, as `Downgrade` keeps a `ConfigRng` and draws again when TLS 1.2 is chosen. Decide whether it is wanted. If not, client engines can own the RNG as servers do, and `PreparedSigner`, `SigningMode` and the DRBG go.
 
-## CON-060 - May this side still send?
+## CON-061 - How should a connection report progress?
 
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
+*TLS surface in `crates/straumr-tls/src/tls/connection/`.*
 
-"Nothing follows our `close_notify`" and the outcome of an alert are written three times:
+The opening and the client handshake now report offer refusals directly.
+`Established` constructs `HandshakeInfo` from the exchange and peer evidence.
+A snapshot stores either provisional facts or that final result.
 
-- `ConnectionCore`: `send_alert`, `send_close_notify`, `send_application_data`, `request_key_update`, `receive_key_update`, `delivers`
-- `Records12`: `emit_alert`, `send_alert`, `send_close_notify`, `send_application_data`
-- `ServerSelector` (`connection/select.rs`): `abort`, `close_notify`, its own `sent_close_notify` and `alert_outcome`, and its own framing of a plaintext record with `encode_header`
-
-`send_application_data` also decides twice whether a write fits. TLS 1.2 asks the queue before the key, TLS 1.3 the key before the queue. A caller gets the recoverable `OutputBufferFull` in one and `Limit(WriteKeyRecords)` in the other. Tests pin both orders.
-
-Owner: a write side in `conn/records.rs` that holds the queue, the goodbye and the alert, and that both record layers and the opening use.
-
-## CON-061 - What did the handshake settle, and where is it kept?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Observations` says that no step reads it, "here to be told and for nothing else". But `Engine::step` builds the public `HandshakeInfo` from it on completion, with an error for each fact that might be missing. The scheme of the peer is copied into it at four sites, although `VerifiedServer` and `ClientIdentity` hold it as evidence.
-
-Owner: `Established`. Its constructors get suite, group and evidence, all present. `Observations` stays for what is reported on the way.
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Observations` (`conn/engine.rs`) → `Snapshot` in `EngineReport` (`connection/engine.rs`) → `Remains`
-(`connection/session.rs`) → `HandshakeInfo` → `TlsHandshake` (diagnostics), and `Info` in
-straumr-server. Suite, group, retry and peer scheme are in both `Snapshot` and `HandshakeInfo`.
-`Connection` repeats them in `negotiated_version`, `negotiated_cipher_suite`,
-`negotiated_cipher_suite_name`, `negotiated_group`, `peer_signature_scheme`,
-`hello_retry_request_used` and `handshake_info`. Outside of `tls`, sources use `handshake_info` only;
-the single accessors are used by tests.
-
-The traits `Observed` and `SessionEngine` have four implementers and about twenty-five methods, most of
-which forward. A connection is one of a closed set, so use an enum: `Opening | Client13 | Client12 |
-Server13 | Server12 | Over(Remains)`. Move one `Settled` value from the engine into `Remains`. Publicly
-offer `Connection::progress() -> &Settled`, whose fields are optional during the handshake, and
-`handshake_info()` for the end.
-
-`Connection::client` also stores what belongs to the session beside it: `offer`, `received`, `blocks`,
-`signer` and `signer_entropy`. `Connection::explained` uses the first to rewrite an error of the engine
-after the fact, by looking at whether a suite was settled. The TLS 1.3 and 1.2 clients know that they
-are waiting for the ServerHello and hold the offer; they can return `OfferRefused` themselves.
+The remaining question concerns the public API and forwarding in
+`engine.rs` and `session.rs`. Consider a single progress view for callers
+that need provisional facts and `handshake_info()` for completed handshakes.
+Compare the current `Observed` and `SessionEngine` traits with an enum over
+the opening, four engines and terminal state. Preserve the distinction
+between facts available during the handshake and authenticated results,
+including what remains observable after failure.
 
 ## CON-062 - The meaning of TLS errors is owned by the diagnostics crate
 
@@ -851,18 +754,6 @@ of framing without a change of these sums would turn a configuration into a pani
 found the sums right today. Either have the encoder give its length and compare that, or encode the
 server's certificate entry when the configuration is built, as `AlpnOffer` already does for the ALPN
 extension. The second also saves encoding the chain for each connection.
-
-## CON-066 - What does a closed connection still do?
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Engine` and `ServerSelector` each have a state machine for close, abort, alert outcome and exporter
-state, and `Remains` is a third holder of the results. The outcomes for abort after close and for the
-exporter agree. One does not: after `close()` before the first hello, a server for one version has an
-engine that still reads, so `drive` gives `WantRead`, while a server for both has none and gives
-`InappropriateState`. `Connection::close` documents this as a property of "a server still waiting to
-select a version", but it follows from which class stands behind the facade. `ServerSelector::end_with`
-also frames an alert record by hand beside the two record layers. STR-089 removes the second state machine.
 
 ## CON-067 - Is a TLS setting without effect an error?
 

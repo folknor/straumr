@@ -1055,54 +1055,6 @@ macOS certificate objects, could be made once in `Machine::new`. Only the settin
 cover another algorithm (RSA below some size, or everything classical), the enum `P256` has to be opened up. A
 rule stated as "which keys may issue below this anchor" would make that data.
 
-## STR-089 - One opening stage for each role
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Server.** Use `ServerOpening` for every server, whatever versions it speaks. It ends with a decoded hello, a version and the buffers, or an error. Then these go:
-
-- `ReadEpoch::AwaitingHello` and `FirstFlight::Client`
-- the two constructors `awaiting` and `opened`, and the `Option<Box<DecodedHello>>` in both `ClientHello` states
-- most of CON-053
-
-It has to be told which versions are served, so that the milder alert rule of a single version stays if that is wanted.
-
-**Client.** A client for both versions starts a TLS 1.3 engine, keeps every byte, and replays them into a TLS 1.2 engine if that is what the server picks. That needs `Side::Handoff`, `Phase::HandedOff`, `Progress::HandOff`, `take_handoff`, `SentHello`, `Unversioned` inside of `ConnectionCore`, `committed_to_tls13`, `MAX_HS_PEEK`, and the special case for a goodbye.
-
-The first message of the server is plaintext in both versions. A `ClientOpening` can send the hello, read as far as the end of that message, and make the one engine that goes on, with its `RecordBuffers`, as the server does. `Side::Handoff` is `Infallible` for three of four engines today, which shows that it is not a fact about engines.
-
-The opening should also own its alerts and its goodbye. `connection/select.rs` then has no protocol in it, and `ServerSelector` no longer frames records.
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ServerOpening` (`conn/opening.rs`) already does the right thing: it reads the plaintext records up to
-the hello, keeps the decoded hello, and hands both to an engine that goes on from there. Only
-`ServerSelector` uses that. The public way to choose a configuration by SNI or ALPN is
-`peek_client_hello` or `ClientHelloPeeker`: decode the hello, give out two fields, and have the caller
-keep up to 407 KiB of wire bytes to feed them to a `Connection` that decodes them again. No other crate
-in the workspace uses either, and `straumr_server::tls::Acceptor` can serve one identity only.
-
-Proposal:
-
-```rust
-let mut opening = Opening::new();
-match opening.feed(bytes)? {
-    Opened::More => ...,
-    Opened::Hello(hello) => {            // borrows the decoded offer
-        let config = choose(hello.server_name(), hello.alpn(), hello.signature_schemes());
-        let conn = hello.accept(&config)?;   // no second decode, nothing to replay
-    }
-}
-```
-
-`Connection::server(&config)` is then an opening with the choice made in advance. The peeker, the 407
-KiB rule and its arithmetic in `limits.rs`, and `ServerSelector` go. The hello can show versions, groups
-and schemes, which choosing between an RSA and an ECDSA identity needs and `ClientHelloInfo` does not
-have. straumr-server gets a place for selection by name.
-
-`select.rs` belongs in `conn/` either way. It decides versions, bounds replay, classifies alerts and
-writes records. The facade should not.
-
 ## STR-090 - The state of the record layer is split from the epoch it belongs to
 
 *Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
