@@ -37,6 +37,8 @@ pub(crate) mod handshake {
 // PAC answers also come from native engines without the portable engine.
 pub(crate) const PAC_ROUTES: usize = 32;
 pub(crate) const PAC_PLACE_BYTES: usize = 300;
+/// `ERROR_WINHTTP_AUTODETECTION_FAILED`: a search of WinHTTP that found no script.
+pub(crate) const NOTHING_FOUND: u32 = 12180;
 
 pub(crate) mod glob {
     pub(crate) const GLOB_POLL: u64 = 1 << 16;

@@ -345,9 +345,6 @@ impl std::fmt::Debug for WinSource {
     }
 }
 impl WinSource {
-    /// `ERROR_WINHTTP_AUTODETECTION_FAILED`.
-    pub(crate) const NOTHING_FOUND: u32 = 12180;
-
     /// Whether what follows the script in the settings is tried after this error of WinHTTP.
     ///
     /// A search that found nothing has no script that traffic could go past, and that is the
@@ -358,7 +355,8 @@ impl WinSource {
     pub(crate) fn passed_over(&self, code: u32) -> bool {
         /// `ERROR_WINHTTP_CANNOT_CONNECT` and `ERROR_WINHTTP_CONNECTION_ERROR`.
         const NOT_CONNECTED: [u32; 2] = [12029, 12030];
-        NOT_CONNECTED.contains(&code) || matches!(self, Self::Detect) && code == Self::NOTHING_FOUND
+        use crate::tuning::NOTHING_FOUND;
+        NOT_CONNECTED.contains(&code) || matches!(self, Self::Detect) && code == NOTHING_FOUND
     }
 
     #[cfg(windows)]
@@ -690,7 +688,7 @@ mod tests {
             assert_eq!(WinSource::Detect.passed_over(code), search, "{code}");
             assert_eq!(named.passed_over(code), script, "{code}");
         }
-        let empty = crate::PacUnreachable::WinHttp(WinSource::NOTHING_FOUND);
+        let empty = crate::PacUnreachable::WinHttp(crate::tuning::NOTHING_FOUND);
         assert_eq!(empty.diagnostic(), DiscoveryCause::Empty);
     }
 

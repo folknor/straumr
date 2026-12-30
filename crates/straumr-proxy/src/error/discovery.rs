@@ -137,9 +137,7 @@ impl PacUnreachable {
             #[cfg(feature = "pac")]
             crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
             // Only a search ends so, and on most networks each does. It is no warning.
-            crate::PacUnreachable::WinHttp(crate::pac::WinSource::NOTHING_FOUND) => {
-                DiscoveryCause::Empty
-            }
+            crate::PacUnreachable::WinHttp(crate::tuning::NOTHING_FOUND) => DiscoveryCause::Empty,
             crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
             crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
         }
