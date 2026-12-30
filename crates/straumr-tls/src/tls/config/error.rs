@@ -53,19 +53,14 @@ pub enum ConfigError {
     CrlWithoutTls13,
     /// A first key share policy needs TLS 1.3.
     FirstSharesWithoutTls13,
+    /// A client that verifies its server was to be bound without a name to verify.
     NameRequired,
     /// Allowing legacy master secrets needs TLS 1.2.
     LegacyEmsWithoutTls12,
     /// An ALPN protocol at zero-based `index` is empty or longer than 255 bytes.
-    AlpnName {
-        index: usize,
-        length: usize,
-    },
+    AlpnName { index: usize, length: usize },
     /// The client offer exceeds 49151 bytes, including one length byte per protocol.
-    AlpnOffer {
-        size: usize,
-        maximum: usize,
-    },
+    AlpnOffer { size: usize, maximum: usize },
     /// The platform or a verifier of the caller's decides about servers, and something else
     /// that decides trust is also configured: CRLs, a
     /// pinned verification time, a policy that permits other signatures on certificates
@@ -91,22 +86,14 @@ pub enum ConfigError {
     /// framing for the CRL and 8 for the response. A server for TLS 1.2 alone has room for a
     /// response of 16777211 bytes. [`ServerIdentity`] refuses a CRL or a response that is too
     /// large for every version, and `build` what is too large for those of the server.
-    StaplesTooLarge {
-        size: usize,
-        maximum: usize,
-    },
+    StaplesTooLarge { size: usize, maximum: usize },
     /// Framed TLS 1.2 CertificateStatus message body exceeds its 24-bit length.
-    StatusTooLarge {
-        size: usize,
-        maximum: usize,
-    },
+    StatusTooLarge { size: usize, maximum: usize },
     /// The policy does not permit the signature on this certificate of the [`Identity`], by
     /// the issuer that the chain shows, and the chain has no other way around it. A peer with
     /// the same policy would refuse it. Whoever trusts the leaf as itself does not need its
     /// issuers, and what is not in the chain is not judged.
-    IdentityIssuerNotPermitted {
-        index: crate::tls::IdentityIndex,
-    },
+    IdentityIssuerNotPermitted { index: crate::tls::IdentityIndex },
     /// A connector for any server was given an [`Identity`]. Each of them could ask for it,
     /// wherever a redirect leads.
     ConnectorIdentity,

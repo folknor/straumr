@@ -238,19 +238,16 @@ impl ClientSettings {
     fn check_trust(
         &self,
         auth: &ServerAuth,
-
         resolved: &Resolved<Offer>,
     ) -> Result<(), ConfigError> {
-        {
-            let unchecked = match auth {
-                ServerAuth::Dangerous => Some(PolicySetting::UncheckedCertificates),
-                ServerAuth::Builtin { names, .. } | ServerAuth::Platform { names, .. } => {
-                    (*names == NameCheck::Exempt).then_some(PolicySetting::UncheckedNames)
-                }
-            };
-            if let Some(setting) = unchecked {
-                self.policy.profile().admit(setting)?;
+        let unchecked = match auth {
+            ServerAuth::Dangerous => Some(PolicySetting::UncheckedCertificates),
+            ServerAuth::Builtin { names, .. } | ServerAuth::Platform { names, .. } => {
+                (*names == NameCheck::Exempt).then_some(PolicySetting::UncheckedNames)
             }
+        };
+        if let Some(setting) = unchecked {
+            self.policy.profile().admit(setting)?;
         }
         if matches!(auth, ServerAuth::Dangerous) && !self.common.crls.is_empty() {
             return Err(ConfigError::CrlsWithUncheckedTrust);

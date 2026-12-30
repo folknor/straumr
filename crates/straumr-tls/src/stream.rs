@@ -151,7 +151,7 @@ pub struct TlsStream<S> {
     /// Ciphertext on its way to the transport.
     wire: WireQueue,
     search: drive::Search,
-    /// The end does not wait for the answer to it.
+    /// Whether a read that has found the end waits for the answer to it.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     answer: drive::ReadMode,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]

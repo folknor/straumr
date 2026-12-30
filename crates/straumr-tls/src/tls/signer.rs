@@ -259,6 +259,7 @@ impl Readiness {
     /// retries included, though the system may return a little late. Whether the
     /// descriptor became ready, which is asked at least once, also with a zero limit.
     pub fn wait_timeout(&self, limit: impl Into<straumr_time::Timeout>) -> std::io::Result<bool> {
+        let limit: straumr_time::Timeout = limit.into();
         #[cfg(unix)]
         {
             // real-time: the system does the waiting.

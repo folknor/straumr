@@ -228,6 +228,40 @@ fn a_panic_replaces_no_failure_from_before() {
     assert_eq!(kind(s.flush()), ErrorKind::Other);
 }
 
+/// A refusal is an answer to one call. A session that has ended takes the stream with it.
+#[test]
+fn a_record_that_cannot_be_sealed_ends_the_stream() {
+    use crate::tls::{InternalFault, WriteLimit};
+    for version in [TLS12, TLS13] {
+        let mut s = open(version);
+        let refusal = Error::WriteRefused(WriteLimit::Records(1));
+        let refused = s.submit(&mut Blocking::default(), |_| Err(refusal.clone()));
+        assert!(
+            matches!(refused, Err(super::drive::Stop::Failed(e)) if Error::of(&e) == Some(&refusal))
+        );
+        assert_eq!(s.write(b"x").unwrap(), 1);
+
+        s.get_mut().say(b"answer");
+        assert_eq!(s.read(&mut [0]).unwrap(), 1);
+        let fault = Error::Internal(InternalFault::RecordEpoch);
+        let failed = s.submit(&mut Blocking::default(), |conn| {
+            conn.abort_with_alert(fault.alert());
+            Err(fault.clone())
+        });
+        assert!(failed.is_err());
+        assert_eq!(s.get_ref().alert, Some(AlertDescription::InternalError));
+        assert!(!remembers(&s));
+        assert_eq!(s.read(&mut [0; 8]).unwrap(), 5);
+        for error in [
+            s.write(b"x").unwrap_err(),
+            s.flush().unwrap_err(),
+            s.read(&mut [0]).unwrap_err(),
+        ] {
+            assert_eq!(Error::of(&error), Some(&fault));
+        }
+    }
+}
+
 #[test]
 fn impossible_transport_counts_do_not_advance_tls() {
     let bad = |error: io::Error| {

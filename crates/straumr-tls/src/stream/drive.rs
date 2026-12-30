@@ -371,7 +371,15 @@ impl<S> TlsStream<S> {
     ) -> Result<(), Stop<P::Halt>> {
         self.writable()?;
         self.drain(port)?;
-        accept(&mut self.conn).map_err(Error::into_io)?;
+        if let Err(error) = accept(&mut self.conn) {
+            if error.disposition() == crate::tls::Disposition::Unchanged {
+                return Err(error.into_io().into());
+            }
+            // The session has ended and queued its alert, so the stream is over as well.
+            return self
+                .told(port, Err(StreamStop::send(error)))
+                .map_err(Stop::Failed);
+        }
         drop(self.drain(port));
         Ok(())
     }
