@@ -390,6 +390,14 @@ impl OwnedRequestHead {
         use crate::limits::section::{SectionBudget, request_cost};
         let view = self.view();
         let limits = Limits::ceilings();
+        // One head names one host. A new field takes the place of the authority too, or
+        // what reads the field and what reads the authority would go to different places.
+        let host = changes
+            .iter()
+            .rev()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .find_map(|&(_, value)| value);
+        let authority = host.or(view.host().map(str::as_bytes));
         let mut bytes = Vec::new();
         let mut put = |v: &[u8]| {
             let at = bytes.len();
@@ -407,7 +415,7 @@ impl OwnedRequestHead {
         let controls = Controls {
             method: put(view.method_str().as_bytes()),
             target: put(target.as_bytes()),
-            authority: view.host().map(|a| put(a.as_bytes())),
+            authority: authority.map(&mut put),
             extended: view.method_str() == "CONNECT"
                 && view.target_form() == crate::TargetForm::Origin,
             unmeasured,
@@ -516,8 +524,9 @@ impl OwnedRequestHead {
     ///
     /// The result is the head that a client would have sent with these fields, read by
     /// the code that reads one from the wire. What the head says of the body, the
-    /// connection and the host follows from them. A structured section also keeps
-    /// its effective authority and an open stream without a length. Whoever
+    /// connection and the host follows from them. In a structured section a new
+    /// `host` replaces the authority. Taking the field away leaves the authority, and an
+    /// open stream without a length stays one. Whoever
     /// replaces a body changes both in the same call. The [`Limits`] that the head was
     /// read under do not count here, only [`Limits::ceilings`].
     ///

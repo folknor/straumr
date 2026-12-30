@@ -715,7 +715,7 @@ fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
     let address = listener.local_addr()?;
     let writer = wake_setup(
         // real-time: local setup uses one system deadline across both waits.
-        std::time::Instant::now,
+        straumr_time::Reading::system,
         |left| TcpStream::connect_timeout(&address, left),
         |left| {
             let mut fds = [PollFd::new(&listener, PollFlags::IN)];

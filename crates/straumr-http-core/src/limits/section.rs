@@ -130,3 +130,19 @@ pub(crate) fn start_budget(limits: &Limits, skipped: usize) -> ByteBudget {
 
     start.tighter(ByteBudget::new(limits.over_head()).after(skipped))
 }
+
+/// A section is charged what its lines take when it is forwarded to HTTP/1.1.
+#[test]
+fn a_structured_section_costs_its_lines() {
+    use crate::{tuning, wire};
+    assert_eq!(FIELD_COST, wire::FIELD_OVERHEAD);
+    assert_eq!(tuning::COOKIE_JOIN, "; ".len());
+    assert_eq!(
+        tuning::STREAM_FIELD_COST,
+        wire::field_line_len(b"transfer-encoding", b"chunked")
+    );
+    assert_eq!(
+        request_cost(&Limits::new(), 3, 5),
+        Ok(wire::request_line_len(3, 5))
+    );
+}

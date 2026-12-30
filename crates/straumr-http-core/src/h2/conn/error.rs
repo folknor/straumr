@@ -335,8 +335,7 @@ pub enum Malformed {
     TunnelHeaders,
     /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.
     ContentLength,
-    /// The head, written as HTTP/1.1, was refused by
-    /// [`parse_request_head`](crate::parse_request_head).
+    /// The head breaks a rule that both versions of HTTP share.
     Http(crate::HttpRule),
     /// A response without one `:status` of three digits, `101`, or an
     /// informational head that ends the stream.

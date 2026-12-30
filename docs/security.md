@@ -224,8 +224,8 @@ defaults for the others.
 - **Request heads:** the web server holds a request to the same limits over both
   versions of HTTP, those of `ExchangeConfig::limits`: by default 8 KiB for the
   request line, 16 KiB for all header lines and 100 of them, and 8 KiB for one.
-  A request over HTTP/2 is measured as it reads in HTTP/1.1, where several
-  `cookie` fields are one, and the answer is the same `414` or `431`. It goes by
+  A request over HTTP/2 is measured by the lines it would take in HTTP/1.1, where
+  several `cookie` fields are one, and the answer is the same `414` or `431`. It goes by
   `ExchangeConfig::head_errors` and has the headers of `App::permissive_cors` in
   both. Trailers are held to the limits for trailers. The connection goes on.
 - **Header lists:** a decoded header list, counting 32 bytes for each field beside
@@ -236,9 +236,11 @@ defaults for the others.
   by default, unless you set a lower one. Three things can take a request over it and
   not over those: more separate cookies than a request may have fields, a long
   `:protocol`, and a `host` beside `:authority` that is longer than a header line may
-  be. The last two are left out of the HTTP/1.1 form. A request over it is
+  be. The other limits do not count the last two. A request over it is
   answered with `431`, or `414` for its target, and one whose response headers
-  are over it fails on the client. The connection goes on.
+  are over it fails on the client. The client also holds response heads and
+  trailers to `ClientLimits::response_head_bytes` and `response_fields`. The
+  connection goes on.
 - **Header blocks:** one encoded block may take 64 KiB, or as much as the header list
   limit if that is larger (`max_header_block`). It may come in 32 `CONTINUATION`
   frames and one more for each full 16 KiB of that budget, so in 36 by default

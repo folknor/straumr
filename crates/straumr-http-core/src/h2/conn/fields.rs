@@ -692,6 +692,32 @@ mod tests {
         assert_eq!(original.view().target(), "/a?b=c");
     }
 
+    /// The field and the authority never name two hosts.
+    #[test]
+    fn a_new_host_replaces_the_authority() {
+        for fields in [with(&[]), with(&[(b"host", b"example.com")])] {
+            let mut head = map(&fields, true).unwrap().head;
+            head.set_headers(&[("Host", Some(b"other.example:8443"))])
+                .unwrap();
+            assert_eq!(head.view().host(), Some("other.example:8443"));
+            assert_eq!(head.view().header_all("host").count(), 1);
+            let before = head.clone();
+            for bad in [
+                &[("host", Some(&b"a b"[..]))][..],
+                &[("host", Some(b"a")), ("host", Some(b"b"))],
+            ] {
+                assert_eq!(
+                    head.set_headers(bad),
+                    Err(crate::UsageError::InvalidRequest(HttpRule::InvalidHost))
+                );
+                assert_eq!(head, before);
+            }
+            head.set_headers(&[("host", None)]).unwrap();
+            assert_eq!(head.view().header("host"), None);
+            assert_eq!(head.view().host(), Some("other.example:8443"));
+        }
+    }
+
     #[test]
     fn scheme_names_are_case_insensitive() {
         for (name, expected) in [

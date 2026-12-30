@@ -283,7 +283,7 @@ impl Request {
     ) -> Result<Self, crate::UsageError> {
         let len = data.len() as u64;
         if head.view().content_length().unwrap_or(0) != len
-            || head.view().header("transfer-encoding").is_some()
+            || head.view().body_size() == straumr_http_core::BodySize::Unmeasured
         {
             head.set_headers(&[
                 ("transfer-encoding", None),

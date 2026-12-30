@@ -30,6 +30,43 @@ impl Input {
     }
 }
 
+/// The head of a stream without a length has no field that says so.
+#[test]
+fn a_request_made_from_the_head_of_an_open_stream_has_the_body_it_is_given() {
+    let mut app = App::default();
+    app.route(Method::POST, "/", BodyLimit(9), |req| async move {
+        let head = req.into_head();
+        assert_eq!(
+            head.view().body_size(),
+            straumr_http_core::BodySize::Unmeasured
+        );
+        for body in ["", "abc"] {
+            let made = Request::new(head.clone(), body.into()).unwrap();
+            assert_eq!(made.head().content_length(), Some(body.len() as u64));
+            assert_eq!(
+                made.head().body_size(),
+                straumr_http_core::BodySize::known(body.len() as u64)
+            );
+        }
+        Response::new(FinalStatus::OK)
+    });
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
+    let mut cfg = clocked();
+    cfg.http2 = Some(Http2::default().with_prior_knowledge(true));
+    let wire = block_on(app.exchange(&said(&mut client), cfg)).unwrap();
+    assert_eq!(client.feed(&wire), wire.len());
+    let mut status = None;
+    while let Some(event) = client.poll().unwrap() {
+        if let Event::Response { head, .. } = event {
+            status = Some(head.status().as_u16());
+        }
+    }
+    assert_eq!(status, Some(200));
+}
+
 /// The preface is refused as before unless the application vouches for it.
 #[test]
 fn an_exchange_in_memory_speaks_what_the_input_does() {

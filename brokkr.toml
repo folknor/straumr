@@ -1570,7 +1570,7 @@ paths = ["crates/*/src/**/*.rs", "devtools/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/preface.rs"]
 region = "string"
 test_code = "skip"
-message = "use straumr_http_core::H2_PREFACE or is_h2_preface"
+message = "use straumr_http_core::H2_PREFACE or h2_preface"
 
 [[textlint]]
 name = "http-continue-owner"
@@ -1613,7 +1613,7 @@ message = "use straumr_http_core::Limits::for_head"
 [[textlint]]
 name = "http-core-tuning-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) =|\b\d+ \* \(frame::HEADER_LEN'
-except = ['pub const COUNT: usize = 8;', 'const PARAMETER_WIDTH: usize = size_of::<u16>\(\) \+ size_of::<u32>\(\);', 'const COUNT: usize = \[\$\(\$value as &\[u8\]\),\+\]\.len\(\);', 'const FIRST: usize = first_index\(\$name\);', 'const JOIN: usize = crate::wire::COOKIE_SEPARATOR\.len\(\);', '\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_LINE|PER_COOKIE|PSEUDO|SHORTEST_LINE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
+except = ['pub const COUNT: usize = 8;', 'const PARAMETER_WIDTH: usize = size_of::<u16>\(\) \+ size_of::<u32>\(\);', 'const COUNT: usize = \[\$\(\$value as &\[u8\]\),\+\]\.len\(\);', 'const FIRST: usize = first_index\(\$name\);', '\bconst (?:TCHAR|FIELD_TEXT|QDTEXT|HEXDIG|HOST|TARGET|LENGTHS): (?:u8|u32) =', '\bconst (?:ENTRY_OVERHEAD|FIELD_OVERHEAD|PER_COOKIE|NAME_ROOM): usize =', '\bconst (?:CAP|FIELDS|INITIAL_WINDOW|WINDOW|TABLE|ANY): u64 =', '\bconst (?:MAX_LEN|MAX_TABLE_SIZE|STATIC_LEN): (?:u16|u32|usize) =', '\bconst (?:HEADER_LEN|TYPE_OFFSET|DEFAULT_MAX_FRAME_SIZE|MAX_FRAME_SIZE_LIMIT|MAX_WINDOW|INITIAL_WINDOW_SIZE|INITIAL_HEADER_TABLE_SIZE|MAX_SECONDS|END_STREAM|ACK|END_HEADERS|PADDED|PRIORITY): (?:u8|u32|u64|usize) =']
 require_live_paths = true
 paths = ["crates/straumr-http-core/src/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/tuning.rs"]

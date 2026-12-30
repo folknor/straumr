@@ -1516,7 +1516,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
 }
 
 /// The request event lends the section as it arrived: the order, the marks
-/// (on pseudo-fields too), and the fields the HTTP/1.1 rendering merges.
+/// (on pseudo-fields too). The head has the regular fields in the same order.
 #[test]
 fn test_request_event_lends_the_received_section() {
     let sent = [
@@ -1562,9 +1562,9 @@ fn test_request_event_lends_the_received_section() {
     }
     let head = received.into_head();
     assert_eq!(fields.iter().collect::<Vec<_>>(), sent);
-    let rendered: Vec<(&str, &[u8])> = head.view().headers().collect();
+    let regular: Vec<(&str, &[u8])> = head.view().headers().collect();
     assert_eq!(
-        rendered,
+        regular,
         [
             ("cookie", &b"a=1"[..]),
             ("host", b"Example.com"),
