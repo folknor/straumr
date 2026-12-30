@@ -377,9 +377,12 @@ mod open_tests {
         }
         #[cfg(not(unix))]
         assert_eq!(
-            LocalPath::create_new_in(&File::open(target.as_ref()).unwrap(), Path::new("new"))
-                .unwrap_err()
-                .kind(),
+            LocalPath::create_new_in(
+                &open_source(target.as_ref(), crate::Offset::default()).unwrap(),
+                Path::new("new")
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(std::fs::read(target).unwrap(), b"old");

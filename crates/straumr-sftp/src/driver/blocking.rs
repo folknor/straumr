@@ -55,7 +55,7 @@ use straumr_diagnostics::ThreadRole;
 const READ_THREAD: &str = ThreadRole::Read.name();
 #[cfg(test)]
 const WRITE_THREAD: &str = ThreadRole::Write.name();
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const STDERR_THREAD: &str = ThreadRole::Stderr.name();
 #[cfg(test)]
 const INTERRUPT_THREAD: &str = ThreadRole::Intr.name();

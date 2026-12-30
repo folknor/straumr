@@ -58,7 +58,7 @@ impl WriterPosition {
             possible: confirmed.after(bytes),
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn possible(self) -> OutputPosition {
         self.possible
     }

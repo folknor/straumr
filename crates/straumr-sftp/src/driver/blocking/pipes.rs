@@ -1,4 +1,5 @@
 //! Interruptible child pipes and the exit wait on the writer thread.
+#[cfg(unix)]
 use super::*;
 /// A pipe to the child whose calls end with the session.
 ///
