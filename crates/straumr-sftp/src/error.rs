@@ -504,6 +504,13 @@ pub enum Expired {
 }
 
 impl Expired {
+    pub(crate) fn error(self, failure: Failure) -> Error {
+        Error::TimedOut {
+            limit: self,
+            failure,
+        }
+    }
+
     /// Classification used by diagnostics.
     pub fn kind(self) -> Timeout {
         match self {
@@ -525,23 +532,10 @@ impl Expired {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
-    pub(crate) login: Option<crate::login::LoginReport>,
     pub(crate) session: Option<straumr_diagnostics::SessionId>,
-    /// Exit status or failure to observe it. Absent while still waiting.
-    pub termination: Option<std::result::Result<std::process::ExitStatus, IoCause>>,
-    /// Whether the stream was redirected, ended or still incomplete.
-    pub capture: crate::Capture,
-    /// How the stderr retention bound affected this report.
-    pub retention: crate::Retention,
-    /// The end of what the process wrote to standard error, from the first whole
-    /// line of it on, with plain line breaks and no blanks around it. Part of it
-    /// can be text chosen by the server. The marks by which `ssh` was recognised
-    /// are left out. Empty where standard error went to a file of yours.
-    pub message: ForeignText,
-    /// The first transport I/O failure, when one was observed.
-    pub io: Option<Box<PipeFailure>>,
-    /// The first error stopping or reaping the process, if observed.
-    pub cleanup: Option<Box<StopFailure>>,
+    pub(crate) transport: Option<Box<PipeFailure>>,
+    /// Evidence from a child, absent for a caller-supplied transport.
+    pub process: Option<Box<crate::ProcessReport>>,
 }
 
 /// A step in ending the process that failed.
@@ -580,16 +574,19 @@ impl fmt::Debug for PipeFailure {
 }
 
 impl PipeFailure {
-    pub(crate) fn precedes(&self, other: &Self) -> bool {
+    fn precedes(&self, other: &Self) -> bool {
         // The two are close together, also where the count has wrapped between them.
         other.order.wrapping_sub(self.order) <= u32::MAX / 2
     }
 
-    pub(crate) fn first(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(if a.precedes(&b) { a } else { b }),
-            (one, None) | (None, one) => one,
+    /// Return the discarded error so a caller holding a lock can drop it later.
+    pub(crate) fn record(slot: &mut Option<Self>, mut candidate: Option<Self>) -> Option<Self> {
+        if let Some(new) = &candidate
+            && slot.as_ref().is_none_or(|old| new.precedes(old))
+        {
+            std::mem::swap(slot, &mut candidate);
         }
+        candidate
     }
 
     /// Tell of a failure and keep it.
@@ -636,7 +633,13 @@ impl PipeFailure {
 fn metadata_omits_ssh_output() {
     let id = crate::session::next_id();
     let mut failure = Failure::of(id);
-    failure.message = ForeignText::new(b"user@host".to_vec());
+    failure.process = Some(Box::new(crate::ProcessReport {
+        capture: Some(crate::Capture {
+            message: ForeignText::new(b"user@host".to_vec()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
     let error = Error::Authentication(failure);
     assert!(error.to_string().contains("user@host"));
     assert_eq!(
@@ -646,12 +649,46 @@ fn metadata_omits_ssh_output() {
 }
 
 impl Failure {
+    /// Stderr when collected by this session.
+    pub fn capture(&self) -> Option<&crate::Capture> {
+        self.process.as_ref()?.capture.as_ref()
+    }
+
+    /// The retained stderr text, empty if no stream was collected.
+    pub fn message(&self) -> &ForeignText {
+        self.capture()
+            .map_or(&crate::text::EMPTY, |capture| &capture.message)
+    }
+
+    /// The earliest I/O failure across the transport, stderr reader and child wait.
+    pub fn io(&self) -> Option<&PipeFailure> {
+        let mut first = self.transport.as_deref();
+        if let Some(process) = &self.process {
+            if let crate::Termination::Failed(error) = &process.termination
+                && first.is_none_or(|old| error.precedes(old))
+            {
+                first = Some(error);
+            }
+            if let Some(crate::Collection::Failed(error)) =
+                process.capture.as_ref().map(|capture| &capture.state)
+                && first.is_none_or(|old| error.precedes(old))
+            {
+                first = Some(error);
+            }
+        }
+        first
+    }
+
+    fn cleanup(&self) -> Option<&StopFailure> {
+        self.process.as_ref()?.cleanup.as_ref()
+    }
+
     /// Write the retained stderr tail once, synchronously, without flushing.
     /// Use a trusted sink. This text may contain server-controlled bytes.
     /// An error may follow a partial write. The sink controls blocking and has
     /// no connection to the child or its descendants.
     pub fn write_diagnostics(&self, mut sink: impl io::Write) -> io::Result<()> {
-        let bytes = self.message.as_bytes();
+        let bytes = self.message().as_bytes();
         let mut rest = &bytes[..bytes.len().min(crate::limits::STDERR_TAIL)];
         while !rest.is_empty() {
             match sink
@@ -676,22 +713,25 @@ impl Failure {
 
     /// Attribution of SSH diagnostics. Absent for custom transports.
     pub fn login_marks(&self) -> Option<crate::LoginMarks> {
-        Some(self.login.as_ref()?.marks)
+        Some(self.capture()?.login.as_ref()?.marks)
     }
 
     /// Lines that could not establish a verdict. Absent without SSH parsing.
     pub fn login_evidence(&self) -> Option<crate::LoginEvidence> {
-        Some(self.login.as_ref()?.evidence)
+        Some(self.capture()?.login.as_ref()?.evidence)
     }
 
     /// An option refusal on shared stderr. This hint never determines the error category.
     pub fn rejected_option(&self) -> Option<crate::RejectedOption> {
-        self.login.as_ref()?.hint
+        self.capture()?.login.as_ref()?.hint
     }
 
     /// Exit status when observed.
     pub fn exit(&self) -> Option<std::process::ExitStatus> {
-        self.termination.as_ref()?.as_ref().ok().copied()
+        match self.process.as_ref()?.termination {
+            crate::Termination::Exited(status) => Some(status),
+            _ => None,
+        }
     }
 
     /// Exit code when the child exited normally.
@@ -727,21 +767,20 @@ impl Failure {
     fn is_silent(&self) -> bool {
         self.exit_code().is_none()
             && self.signal().is_none()
-            && self.message.is_empty()
-            && self.io.is_none()
-            && self.cleanup.is_none()
+            && self.message().is_empty()
+            && self.io().is_none()
+            && self.cleanup().is_none()
     }
 
-    /// The first I/O error, as the cause of the error that holds this.
     /// The cleanup cause omitted from the primary error chain when I/O failed first.
     pub fn secondary_cause(&self) -> Option<&io::Error> {
-        self.io.as_ref()?;
-        Some(&self.cleanup.as_ref()?.source)
+        self.io()?;
+        Some(&self.cleanup()?.source)
     }
 
     fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        let io = self.io.as_ref().map(|failure| &failure.source);
-        let source = io.or(self.cleanup.as_ref().map(|failure| &failure.source))?;
+        let io = self.io().map(|failure| &failure.source);
+        let source = io.or(self.cleanup().map(|failure| &failure.source))?;
         Some(&**source)
     }
 }
@@ -749,11 +788,11 @@ impl Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut detail = false;
-        if let Some(error) = &self.io {
+        if let Some(error) = self.io() {
             write!(f, "{} failed", error.operation)?;
             detail = true;
         }
-        if let Some(error) = &self.cleanup {
+        if let Some(error) = self.cleanup() {
             if detail {
                 f.write_str(", ")?;
             }
@@ -761,7 +800,7 @@ impl fmt::Display for Failure {
             detail = true;
         }
         if detail {
-            if self.exit_code().is_none() && self.signal().is_none() && self.message.is_empty() {
+            if self.exit_code().is_none() && self.signal().is_none() && self.message().is_empty() {
                 return Ok(());
             }
             f.write_str(": ")?;
@@ -770,11 +809,11 @@ impl fmt::Display for Failure {
             .exit_code()
             .map(|code| ("exit status", code.get()))
             .or_else(|| self.signal().map(|signal| ("signal", signal.get())));
-        match (exit, self.message.is_empty()) {
+        match (exit, self.message().is_empty()) {
             (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
-            (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message),
+            (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message()),
             (None, true) => f.write_str("no further detail"),
-            (None, false) => write!(f, "{}", self.message),
+            (None, false) => write!(f, "{}", self.message()),
         }
     }
 }
@@ -819,8 +858,6 @@ pub enum InternalFault {
     BlockingPending,
     /// A change has no entry.
     MissingEntry,
-    /// A refusal without its request.
-    MissingRequest,
     /// A wait nobody could stop was stopped.
     UnexpectedStop,
     /// An opened file has no handle.
@@ -834,7 +871,6 @@ impl fmt::Display for InternalFault {
             Self::ReplyType => "a checked reply disagreed with its ticket",
             Self::BlockingPending => "a blocking operation did not finish",
             Self::MissingEntry => "a change has no entry",
-            Self::MissingRequest => "a refusal without its request",
             Self::UnexpectedStop => "a wait nobody could stop was stopped",
             Self::MissingHandle => "an opened file has no handle",
         })
@@ -1534,47 +1570,75 @@ pub(crate) fn protocol(violation: Violation) -> Error {
     }
 }
 
-/// An error on its way to the caller, and whether it holds what ended the
-/// session. The caller of the client is told of that once, whichever call it is
-/// that tells: see `Client::deliver`.
+/// An end stays in the session until delivery. A dropped call loses only
+/// its context, even if it has already learned that the connection failed.
 #[derive(Debug)]
-pub(crate) struct Fault {
-    pub(crate) error: Error,
-    delivery: Delivery,
+pub(crate) enum Fault {
+    Call(Error),
+    End(Vec<Frame>),
 }
 
 #[derive(Debug)]
-enum Delivery {
-    Call,
-    PendingEnd,
+pub(crate) enum Frame {
+    Unconfirmed(Mutation),
+    Unsettled(DroppedChanges),
+    PartialWrite(crate::Confirmed),
+    PartialRead(crate::model::Delivered),
+    CommitUnknown(RemotePath, RemotePath),
+    DirectoryCheck(Box<Error>),
+}
+
+impl Frame {
+    fn wrap(self, error: Error) -> Error {
+        let source = Box::new(error);
+        match self {
+            Self::Unconfirmed(change) => Error::Unconfirmed { change, source },
+            Self::Unsettled(dropped) => Error::Unsettled {
+                dropped,
+                source: Some(source),
+            },
+            Self::PartialWrite(confirmed) => Error::PartialWrite { confirmed, source },
+            Self::PartialRead(delivered) => Error::PartialRead { delivered, source },
+            Self::CommitUnknown(target, temporary) => Error::CommitUnknown {
+                target,
+                temporary,
+                source,
+            },
+            Self::DirectoryCheck(creation) => Error::DirectoryCheck { creation, source },
+        }
+    }
 }
 
 impl From<Error> for Fault {
     fn from(error: Error) -> Self {
-        Self {
-            error,
-            delivery: Delivery::Call,
-        }
+        Self::Call(error)
     }
 }
 
 impl Fault {
-    pub(crate) fn pending_end(error: Error) -> Self {
-        Self {
-            error,
-            delivery: Delivery::PendingEnd,
+    pub(crate) fn unconfirmed(&self) -> bool {
+        match self {
+            Self::Call(error) => matches!(error, Error::Unconfirmed { .. }),
+            Self::End(frames) => matches!(frames.last(), Some(Frame::Unconfirmed(_))),
         }
     }
 
-    pub(crate) fn delivers_end(&self) -> bool {
-        matches!(self.delivery, Delivery::PendingEnd)
+    pub(crate) fn within(self, frame: Frame) -> Self {
+        match self {
+            Self::Call(error) => frame.wrap(error).into(),
+            Self::End(mut frames) => {
+                frames.push(frame);
+                Self::End(frames)
+            }
+        }
     }
 
-    /// Put the error into another.
-    pub(crate) fn within(self, wrap: impl FnOnce(Box<Error>) -> Error) -> Self {
-        Self {
-            error: wrap(Box::new(self.error)),
-            delivery: self.delivery,
+    pub(crate) fn deliver(self, end: impl FnOnce() -> Error) -> Error {
+        match self {
+            Self::Call(error) => error,
+            Self::End(frames) => frames
+                .into_iter()
+                .fold(end(), |error, frame| frame.wrap(error)),
         }
     }
 }

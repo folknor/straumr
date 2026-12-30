@@ -150,7 +150,7 @@ fn a_writer_that_failed_is_let_go_and_its_error_is_kept() {
         let Error::Closed(failure) = error else {
             panic!("{error}");
         };
-        let source = failure.io.expect("the error of the writer").source;
+        let source = &failure.io().expect("the error of the writer").source;
         let own = source.get_ref().and_then(|e| e.downcast_ref::<Mark>());
         assert_eq!(own.expect("the original error").0, 9);
     });
@@ -231,7 +231,7 @@ fn a_failed_flush_is_not_forgotten() {
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
         };
-        assert!(failure.io.is_some());
+        assert!(failure.io().is_some());
     });
 }
 
@@ -295,7 +295,7 @@ fn a_flush_that_fails_while_closing_is_told() {
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
         };
-        assert!(failure.io.is_some());
+        assert!(failure.io().is_some());
     });
 }
 
@@ -439,9 +439,9 @@ fn close_respects_the_writers_shutdown_result() {
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
         };
-        let failure = failure.io.unwrap();
+        let failure = failure.io().unwrap();
         assert_eq!(failure.operation, straumr_sftp::PipeOp::ShutdownInput);
-        let source = failure.source;
+        let source = &failure.source;
         assert_eq!(
             source.get_ref().unwrap().downcast_ref::<Mark>().unwrap().0,
             9
@@ -489,7 +489,7 @@ fn each_driver_respects_the_write_count_for_the_opening_message() {
             let Error::Connect(failure) = error else {
                 panic!("{error:?}");
             };
-            let failure = failure.io.unwrap();
+            let failure = failure.io().unwrap();
             assert_eq!(failure.operation, straumr_sftp::PipeOp::WriteInput);
             assert_eq!(failure.source.kind(), kind);
         }

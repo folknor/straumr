@@ -652,7 +652,7 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         "head -c 500000 /dev/zero | tr '\\0' x >&2; echo >&2; echo end >&2",
         5000,
     ) {
-        Error::Connect(failure) => assert_eq!(failure.message, "end"),
+        Error::Connect(failure) => assert_eq!(failure.message(), "end"),
         error => panic!("{error}"),
     }
     let scratch = Scratch::new();

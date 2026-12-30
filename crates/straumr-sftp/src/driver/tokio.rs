@@ -39,6 +39,7 @@ use crate::client::Client;
 use crate::error::{Failure, PipeFailure, PipeOp, Result, StopFailure};
 use crate::local::{TokioFile, open_tokio_upload};
 use crate::process::ProcessFailure;
+use crate::process::ProcessLink;
 use crate::session::Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
@@ -160,10 +161,9 @@ impl Pipes {
             }
             Ok(()) => {}
             Err(error) => {
-                self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
-                    PipeOp::ReadOutput,
-                    error,
+                drop(PipeFailure::record(
+                    &mut self.failure,
+                    Some(PipeFailure::new(self.session, PipeOp::ReadOutput, error)),
                 ));
             }
         }
@@ -211,10 +211,9 @@ impl Pipes {
                 // Replies to earlier requests may still come, and then the end
                 // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
-                    self.failure.get_or_insert(PipeFailure::new(
-                        self.session,
-                        PipeOp::WriteInput,
-                        error,
+                    drop(PipeFailure::record(
+                        &mut self.failure,
+                        Some(PipeFailure::new(self.session, PipeOp::WriteInput, error)),
                     ));
                     self.write = Writer::Stopped;
                 }
@@ -227,10 +226,9 @@ impl Pipes {
             && *dirty
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
-                self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
-                    PipeOp::FlushInput,
-                    error,
+                drop(PipeFailure::record(
+                    &mut self.failure,
+                    Some(PipeFailure::new(self.session, PipeOp::FlushInput, error)),
                 ));
                 self.write = Writer::Stopped;
             } else {
@@ -242,8 +240,11 @@ impl Pipes {
 }
 
 impl Transport for Pipes {
-    fn session(&self) -> crate::session::SessionId {
-        self.session
+    fn messages(&self) -> crate::ForeignText {
+        self.messages
+            .as_ref()
+            .map(|tail| tail.lock().messages())
+            .unwrap_or_default()
     }
 
     fn now(&self) -> Instant {
@@ -346,15 +347,7 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        let mut failure = Failure::of(self.session);
-        if let Some(process) = &mut self.process {
-            let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
-            failure = state.last_words();
-        }
-        failure.io = PipeFailure::first(self.failure.clone(), failure.io.map(|failure| *failure))
-            .map(Box::new);
-        failure.cleanup = self.stop().map(Box::new);
-        failure
+        self.last_words()
     }
 
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
@@ -389,10 +382,9 @@ impl Transport for Pipes {
         };
         if let Writer::Closing(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
-                self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
-                    PipeOp::ShutdownInput,
-                    error,
+                drop(PipeFailure::record(
+                    &mut self.failure,
+                    Some(PipeFailure::new(self.session, PipeOp::ShutdownInput, error)),
                 ));
                 self.write = Writer::Stopped;
                 return Poll::Ready(Err(TransportEnd::Ended));
@@ -418,19 +410,38 @@ impl Pipes {
         // Output that `poll_close` has closed has not failed.
         matches!(self.write, Writer::Stopped) && !session.awaits_reply()
     }
+}
 
-    fn stop(&mut self) -> Option<StopFailure> {
+impl ProcessLink for Pipes {
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>> {
+        self.process.as_ref().map(|process| process.stderr.as_ref())
+    }
+    fn snapshot(&mut self) -> Failure {
+        match &mut self.process {
+            Some(process) => {
+                crate::process::observe(&process.stderr, || process.child.try_wait()).last_words()
+            }
+            None => Failure::of(self.session),
+        }
+    }
+    fn pipe_failure(&self) -> Option<PipeFailure> {
+        self.failure.clone()
+    }
+    fn interrupt(&mut self) {
         self.timer.disarm();
         self.read = None;
         self.write = Writer::Stopped;
-        let mut process = self.process.take()?;
-        let disposition = crate::process::retire(&process.stderr);
-        process.stop_collecting();
-        if disposition == crate::process::Disposition::Relinquish {
-            process.child.forget();
-            return None;
+        if let Some(process) = &mut self.process {
+            process.stop_collecting();
         }
-        process.child.stop()
+    }
+    fn relinquish(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            process.child.forget();
+        }
+    }
+    fn reap(&mut self) -> Option<StopFailure> {
+        self.process.take()?.child.stop()
     }
 }
 
@@ -560,11 +571,7 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(messages) = &self.client.connection.transport.messages else {
-            return crate::ForeignText::default();
-        };
-        let state = messages.lock();
-        state.failure().message
+        self.client.messages()
     }
 
     /// Connect with `ssh` and the default options.
@@ -639,26 +646,25 @@ impl Sftp {
         timer: Timer,
         deadline: Deadline,
     ) -> Result<Self> {
-        let attempt = super::Attempt::new(deadline);
-        let session = attempt.id;
+        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let session = attempt.id();
         let mut timer = timer;
         let setup = Self::prepare_process(
             launch,
             options.connect_timeout,
             &mut timer,
-            attempt.deadline,
+            deadline,
             session,
         )
         .await;
-        let ((stdout, stdin, process), deadline) = attempt.ready(setup)?;
+        let ((stdout, stdin, process), attempt) = attempt.ready(setup)?;
         Self::start(
             Box::pin(stdout),
             Box::pin(stdin),
             Some(process),
             options,
             timer,
-            deadline,
-            session,
+            attempt,
         )
         .await
     }
@@ -709,13 +715,7 @@ impl Sftp {
         let () = stderr;
         #[cfg(test)]
         child::faults::started();
-        let stdin = stdio.stdin.ok_or_else(|| {
-            PipeStage::Missing(Stream::Stdin).error(io::Error::other("pipe missing"))
-        })?;
-        let stdout = stdio.stdout.ok_or_else(|| {
-            PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
-        })?;
-
+        let (stdin, stdout) = crate::process::streams(stdio.stdin, stdio.stdout)?;
         let stdin = TokioClock::register(|| ChildStdin::from_std(stdin))
             .map_err(|e| PipeStage::Register(Stream::Stdin).error(e))?;
         let stdout = TokioClock::register(|| ChildStdout::from_std(stdout))
@@ -726,10 +726,7 @@ impl Sftp {
             .map(|pipe| TokioClock::register(|| ::tokio::process::ChildStderr::from_std(pipe)))
             .transpose()
             .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
-        if diagnostics.collects() != stderr.is_some() {
-            return Err(PipeStage::Missing(Stream::Stderr)
-                .error(io::Error::other("the stderr pipe is missing")));
-        }
+        crate::process::check_stderr(diagnostics.collects(), stderr.is_some())?;
         let state = ProcessFailure::new(session, diagnostics.bind(stdio.pid));
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task = stderr.map(|stderr| {
@@ -759,15 +756,14 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (timer, deadline) = begin(&options)?;
-        let (session, deadline) = super::Attempt::new(deadline).handoff();
+        let attempt = super::Attempt::new(deadline, options.connect_timeout);
         Self::start(
             Box::pin(read),
             Box::pin(write),
             None,
             options,
             timer,
-            deadline,
-            session,
+            attempt,
         )
         .await
     }
@@ -778,9 +774,9 @@ impl Sftp {
         process: Option<Process>,
         options: SessionOptions,
         timer: Timer,
-        deadline: Deadline,
-        session: crate::session::SessionId,
+        attempt: super::Attempt,
     ) -> Result<Self> {
+        let session = attempt.id();
         let pipes = Pipes {
             session,
             timer,
@@ -797,7 +793,7 @@ impl Sftp {
             reported: Default::default(),
             failure: None,
         };
-        let client = Client::start(pipes, options, deadline).await?;
+        let client = Client::start(pipes, options, attempt).await?;
         Ok(Self { client })
     }
 

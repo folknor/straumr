@@ -41,7 +41,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn exists(&mut self, path: &RemotePath) -> Res<bool> {
         match self.stat(path).await {
             Ok(_) => Ok(true),
-            Err(fault) if fault.error.is_not_found() => Ok(false),
+            Err(Fault::Call(error)) if error.is_not_found() => Ok(false),
             Err(fault) => Err(fault),
         }
     }
@@ -96,17 +96,17 @@ impl<T: Transport> Client<T> {
         for dir in missing.into_iter().rev() {
             if let Err(fault) = self.create_dir(&dir, None).await {
                 // Somebody else may have made it in the meantime.
-                if fault.error.status().is_none() {
+                let Fault::Call(creation) = fault else {
                     return Err(fault);
+                };
+                if creation.status().is_none() {
+                    return Err(creation.into());
                 }
                 match self.directory(&dir).await {
                     Ok(Directory::Present) => {}
-                    Ok(Directory::Other | Directory::Missing) => return Err(fault),
+                    Ok(Directory::Other | Directory::Missing) => return Err(creation.into()),
                     Err(check) => {
-                        return Err(check.within(|source| Error::DirectoryCheck {
-                            creation: Box::new(fault.error),
-                            source,
-                        }));
+                        return Err(check.within(Frame::DirectoryCheck(Box::new(creation))));
                     }
                 }
             }
@@ -164,7 +164,7 @@ impl<T: Transport> Client<T> {
         };
         match result {
             Ok(()) => Ok(Directory::Present),
-            Err(fault) if fault.error.is_not_found() => Ok(Directory::Missing),
+            Err(Fault::Call(error)) if error.is_not_found() => Ok(Directory::Missing),
             Err(fault) => Err(fault),
         }
     }
@@ -180,7 +180,7 @@ impl<T: Transport> Client<T> {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
-        self.transient.push(DroppedFile {
+        self.changes.remember(DroppedFile {
             handle: handle.clone(),
             path: path.clone(),
             duty: CloseDuty::Discard,

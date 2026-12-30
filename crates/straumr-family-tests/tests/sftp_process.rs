@@ -149,7 +149,7 @@ fn a_process_that_fails_says_why() {
         let Error::Connect(failure) = error else {
             panic!("{error}");
         };
-        assert_eq!(failure.message, FAILURE);
+        assert_eq!(failure.message(), FAILURE);
         assert!(
             failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(i32::from(EXIT))
         );
@@ -162,7 +162,7 @@ fn the_end_of_a_long_complaint_is_kept() {
         let Error::Connect(failure) = error else {
             panic!("{error}");
         };
-        assert_eq!(failure.message, FINAL);
+        assert_eq!(failure.message(), FINAL);
         assert!(
             failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(i32::from(EXIT))
         );
@@ -183,7 +183,7 @@ fn a_process_that_never_stops_writing_is_given_up_on_time() {
         let Error::TimedOut { failure, .. } = error else {
             unreachable!();
         };
-        assert!(failure.message.to_string().contains(STILL_HERE));
+        assert!(failure.message().to_string().contains(STILL_HERE));
     }
 }
 
@@ -226,7 +226,7 @@ fn failed_without_words(error: &Error) {
     let Error::Connect(failure) = error else {
         panic!("{error}");
     };
-    assert!(failure.message.is_empty(), "{}", failure.message);
+    assert!(failure.message().is_empty(), "{}", failure.message());
     assert_eq!(
         failure.exit_code().map(straumr_sftp::model::ExitCode::get),
         Some(i32::from(EXIT))

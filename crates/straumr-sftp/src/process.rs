@@ -20,28 +20,129 @@ use crate::login::Verdict;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProcessId(pub(crate) u32);
 
-/// How much of standard error had been collected when observation stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Capture {
-    /// No process stream was configured.
+/// Both drivers freeze process evidence and the first I/O error before
+/// shutdown. Waking or killing a worker can itself produce a pipe failure.
+pub(crate) trait ProcessLink {
+    fn snapshot(&mut self) -> Failure;
+    fn pipe_failure(&self) -> Option<PipeFailure>;
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>>;
+    fn interrupt(&mut self);
+    fn relinquish(&mut self);
+    fn reap(&mut self) -> Option<StopFailure>;
+
+    fn last_words(&mut self) -> Failure {
+        let mut failure = self.snapshot();
+        failure.transport = self.pipe_failure().map(Box::new);
+        let cleanup = self.stop();
+        if let Some(process) = &mut failure.process {
+            process.cleanup = cleanup;
+        }
+        failure
+    }
+
+    fn stop(&mut self) -> Option<StopFailure> {
+        // Retire before waking the collector so deliberate cancellation
+        // cannot look like a lost worker.
+        let disposition = self.diagnostics().map(retire);
+        self.interrupt();
+        match disposition? {
+            Disposition::Relinquish => {
+                self.relinquish();
+                None
+            }
+            Disposition::Reap => self.reap(),
+        }
+    }
+}
+
+pub(crate) fn streams(
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+) -> crate::Result<(std::process::ChildStdin, std::process::ChildStdout)> {
+    let missing = |stream| PipeStage::Missing(stream).error(io::Error::other("pipe missing"));
+    Ok((
+        stdin.ok_or_else(|| missing(Stream::Stdin))?,
+        stdout.ok_or_else(|| missing(Stream::Stdout))?,
+    ))
+}
+
+pub(crate) fn check_stderr(collect: bool, present: bool) -> crate::Result<()> {
+    if collect != present {
+        return Err(PipeStage::Missing(Stream::Stderr)
+            .error(io::Error::other("the stderr pipe is missing")));
+    }
+    Ok(())
+}
+
+/// What was observed of the child before observation stopped.
+#[derive(Debug, Clone, Default)]
+pub enum Termination {
+    /// The process had not been observed to exit.
     #[default]
-    None,
-    /// A file supplied by the caller owns the stream.
-    Redirected,
-    /// Collection stopped before EOF.
+    Pending,
+    /// The child's exit status.
+    Exited(ExitStatus),
+    /// Waiting failed. The process may still be running.
+    Failed(PipeFailure),
+}
+
+/// Evidence from a child process, including one whose stderr was redirected.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ProcessReport {
+    /// Result of waiting for the child.
+    pub termination: Termination,
+    /// Standard error, absent when the caller supplied a file.
+    pub capture: Option<Capture>,
+    /// First error stopping or reaping the process, if observed.
+    pub cleanup: Option<StopFailure>,
+}
+
+/// The retained stderr tail and the state of its reader.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Capture {
+    /// How collection ended.
+    pub state: Collection,
+    /// How the byte limit affected this tail.
+    pub retention: Retention,
+    /// The tail from its first whole line, with SSH marks removed. May contain server text.
+    pub message: ForeignText,
+    pub(crate) login: Option<crate::login::LoginReport>,
+}
+
+/// State of a configured stderr reader when observation stopped.
+#[derive(Debug, Clone, Default)]
+pub enum Collection {
+    /// EOF was not observed.
+    #[default]
     Incomplete,
-    /// The reader reached EOF.
+    /// All input was read.
     Complete,
     /// The reader failed.
-    Failed,
+    Failed(PipeFailure),
 }
 
 #[derive(Default)]
-enum Observation {
-    #[default]
-    Pending,
-    Exited(ExitStatus),
-    Failed(PipeFailure),
+struct Collector {
+    state: Collection,
+    tail: Tail,
+    login: Option<Login>,
+}
+
+impl Collector {
+    fn snapshot(&self) -> Capture {
+        let mut tail = self.tail.clone();
+        if let Some(login) = &self.login {
+            tail.push(login.pending());
+        }
+        Capture {
+            state: self.state.clone(),
+            retention: tail.retention,
+            message: tail.text(),
+            login: self.login.as_ref().map(Login::report),
+        }
+    }
 }
 
 pub(crate) enum Stderr<L> {
@@ -68,15 +169,6 @@ impl Stderr<crate::login::Plan> {
     }
 }
 
-#[derive(Default)]
-enum CaptureState {
-    Redirected,
-    #[default]
-    Reading,
-    Eof,
-    Failed(PipeFailure),
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -98,11 +190,8 @@ pub(crate) struct ProcessFailure {
     collected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The number of the session.
     session: straumr_diagnostics::SessionId,
-    observation: Observation,
-    tail: Tail,
-    /// Reads what an `ssh` that was started here says, on its way to `tail`.
-    login: Option<Login>,
-    stream: CaptureState,
+    observation: Termination,
+    collector: Option<Collector>,
     phase: Phase,
     /// Whom to wake when the stream or the process ends.
     #[cfg(feature = "tokio")]
@@ -179,7 +268,7 @@ impl Drop for Worker {
             };
             match self {
                 Self::Collector(state) => {
-                    if matches!(state.lock().stream, CaptureState::Reading) {
+                    if state.lock().reading() {
                         record(state, &[], Err(lost()));
                     }
                 }
@@ -261,8 +350,9 @@ pub(crate) fn record(
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
     let events = state
-        .login
+        .collector
         .as_mut()
+        .and_then(|collector| collector.login.as_mut())
         .map(Login::take_events)
         .unwrap_or_default();
     #[cfg(feature = "tokio")]
@@ -324,7 +414,7 @@ pub(crate) fn observe(
     match look() {
         Ok(exit) => {
             if let Some(exit) = exit {
-                known.observation = Observation::Exited(exit);
+                known.observation = Termination::Exited(exit);
             }
             known
         }
@@ -332,7 +422,7 @@ pub(crate) fn observe(
         Err(error) if error.kind() == io::ErrorKind::Interrupted => known,
         Err(error) => {
             let failure = PipeFailure::untold(PipeOp::Wait, error);
-            known.observation = Observation::Failed(failure.clone());
+            known.observation = Termination::Failed(failure.clone());
             let session = known.session;
             // The watcher can unwind in the report before it reaches its final wake.
             #[cfg(feature = "tokio")]
@@ -356,7 +446,7 @@ pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> Disposition {
     let mut state = state.lock();
     state.phase = Phase::Retired;
     match &state.observation {
-        Observation::Failed(failure) if is_gone(&failure.source) => Disposition::Relinquish,
+        Termination::Failed(failure) if is_gone(&failure.source) => Disposition::Relinquish,
         _ => Disposition::Reap,
     }
 }
@@ -371,18 +461,19 @@ impl Default for ProcessFailure {
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
     pub(crate) fn new(session: straumr_diagnostics::SessionId, stderr: Stderr<Login>) -> Self {
-        let (stream, login) = match stderr {
-            Stderr::Redirected => (CaptureState::Redirected, None),
-            Stderr::Collect(login) => (CaptureState::Reading, login),
+        let collector = match stderr {
+            Stderr::Redirected => None,
+            Stderr::Collect(login) => Some(Collector {
+                login,
+                ..Collector::default()
+            }),
         };
         Self {
             session,
             #[cfg(all(test, unix, feature = "tokio"))]
             collected: collection::NEXT.take(),
-            stream,
-            login,
-            observation: Default::default(),
-            tail: Default::default(),
+            collector,
+            observation: Termination::Pending,
             phase: Default::default(),
             #[cfg(feature = "tokio")]
             waker: None,
@@ -390,28 +481,42 @@ impl ProcessFailure {
     }
 
     pub(crate) fn bind(&mut self, stderr: Stderr<Login>) {
-        if let Stderr::Collect(login) = stderr {
-            self.login = login;
+        if let (Some(collector), Stderr::Collect(login)) = (&mut self.collector, stderr) {
+            collector.login = login;
         }
     }
 
     #[cfg(test)]
     /// What `ssh` has said of the login so far.
     pub(crate) fn verdict(&self) -> Option<Verdict> {
-        self.login.as_ref().and_then(Login::verdict)
+        self.collector
+            .as_ref()?
+            .login
+            .as_ref()
+            .and_then(Login::verdict)
+    }
+
+    fn reading(&self) -> bool {
+        matches!(
+            self.collector.as_ref().map(|collector| &collector.state),
+            Some(Collection::Incomplete)
+        )
     }
 
     fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> CollectionStep {
-        if self.phase != Phase::Running || !matches!(self.stream, CaptureState::Reading) {
+        let Some(collector) = &mut self.collector else {
+            return CollectionStep::Stop;
+        };
+        if self.phase != Phase::Running || !matches!(collector.state, Collection::Incomplete) {
             return CollectionStep::Stop;
         }
         match result {
-            Ok(0) => self.stream = CaptureState::Eof,
+            Ok(0) => collector.state = Collection::Complete,
             Ok(n) => {
                 self.push(&buf[..n]);
                 return CollectionStep::Continue;
             }
-            Err(error) => self.stream = CaptureState::Failed(error),
+            Err(error) => collector.state = Collection::Failed(error),
         }
         CollectionStep::Stop
     }
@@ -420,15 +525,17 @@ impl ProcessFailure {
         if self.phase != Phase::Running {
             return;
         }
-        match &mut self.login {
-            Some(login) => self.tail.push(&login.read(bytes)),
-            None => self.tail.push(bytes),
+        if let Some(collector) = &mut self.collector {
+            match &mut collector.login {
+                Some(login) => collector.tail.push(&login.read(bytes)),
+                None => collector.tail.push(bytes),
+            }
         }
     }
 
     /// Whether nothing more is to be learned from the process itself.
     pub(crate) fn has_ended(&self) -> bool {
-        !matches!(self.observation, Observation::Pending)
+        !matches!(self.observation, Termination::Pending)
     }
 
     /// Whether [`observe`] does not look any more.
@@ -438,7 +545,7 @@ impl ProcessFailure {
     }
 
     pub(crate) fn is_complete(&self) -> bool {
-        self.has_ended() && !matches!(self.stream, CaptureState::Reading)
+        self.has_ended() && !self.reading()
     }
 
     /// What is known now, and nothing that comes later counts.
@@ -449,33 +556,22 @@ impl ProcessFailure {
         self.failure()
     }
 
+    pub(crate) fn messages(&self) -> ForeignText {
+        self.collector
+            .as_ref()
+            .map(|collector| collector.snapshot().message)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn failure(&self) -> Failure {
-        let mut tail = self.tail.clone();
-        if let Some(login) = &self.login {
-            tail.push(login.pending());
-        }
-        let (exit, wait) = match &self.observation {
-            Observation::Pending => (None, None),
-            Observation::Exited(exit) => (Some(*exit), None),
-            Observation::Failed(error) => (None, Some(error.clone())),
-        };
-        let (capture, read) = match &self.stream {
-            CaptureState::Redirected => (Capture::Redirected, None),
-            CaptureState::Reading => (Capture::Incomplete, None),
-            CaptureState::Eof => (Capture::Complete, None),
-            CaptureState::Failed(error) => (Capture::Failed, Some(error.clone())),
-        };
         Failure {
             session: Some(self.session),
-            termination: exit
-                .map(Ok)
-                .or_else(|| wait.as_ref().map(|error| Err(error.source.clone()))),
-            capture,
-            retention: tail.retention,
-            message: tail.text(),
-            login: self.login.as_ref().map(Login::report),
-            io: PipeFailure::first(read, wait).map(Box::new),
-            cleanup: None,
+            process: Some(Box::new(ProcessReport {
+                termination: self.observation.clone(),
+                capture: self.collector.as_ref().map(Collector::snapshot),
+                cleanup: None,
+            })),
+            transport: None,
         }
     }
 }
@@ -762,16 +858,17 @@ mod tests {
             #[cfg(feature = "tokio")]
             drop(Worker::Watcher(std::sync::Arc::clone(&state)));
             let report = state.lock().failure();
-            assert_eq!(
-                report.capture,
-                if retired {
-                    Capture::Incomplete
-                } else {
-                    Capture::Failed
-                }
-            );
+            let process = report.process.unwrap();
+            let state = process.capture.unwrap().state;
+            assert!(matches!(
+                (retired, state),
+                (true, Collection::Incomplete) | (false, Collection::Failed(_))
+            ));
             #[cfg(feature = "tokio")]
-            assert_eq!(matches!(report.termination, Some(Err(_))), !retired);
+            assert_eq!(
+                matches!(process.termination, Termination::Failed(_)),
+                !retired
+            );
         }
     }
 
@@ -788,11 +885,11 @@ mod tests {
         );
 
         state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
-        assert_eq!(state.failure().message, "no");
+        assert_eq!(state.failure().message(), "no");
         assert_eq!(state.verdict(), Some(Verdict::HostKey));
         state.push(&vec![b'x'; STDERR_TAIL * 2]);
         state.push(b"\nthe end");
-        assert_eq!(state.failure().message, "the end");
+        assert_eq!(state.failure().message(), "the end");
         assert_eq!(state.verdict(), Some(Verdict::HostKey));
     }
 
@@ -809,7 +906,7 @@ mod tests {
         state.push(&vec![b'x'; STDERR_TAIL * 2]);
         state.push(b"\nthe end");
         let failure = state.last_words();
-        assert_eq!(failure.message, "the end");
+        assert_eq!(failure.message(), "the end");
         assert_eq!(failure.login_marks(), Some(crate::LoginMarks::Unseen));
         assert_eq!(
             failure.rejected_option(),
@@ -829,7 +926,7 @@ mod tests {
             )),
         );
 
-        assert_eq!(state.last_words().message, "");
+        assert_eq!(state.last_words().message(), "");
         assert_eq!(
             state.record_read(refusal, Ok(refusal.len())),
             CollectionStep::Stop
@@ -844,10 +941,13 @@ mod tests {
             ),
             CollectionStep::Stop
         );
-        assert!(state.failure().io.is_none());
-        assert_eq!(state.failure().capture, Capture::Incomplete);
+        assert!(state.failure().io().is_none());
+        assert!(matches!(
+            state.failure().capture().unwrap().state,
+            Collection::Incomplete
+        ));
         assert_eq!(state.verdict(), None);
-        assert_eq!(state.failure().message, "");
+        assert_eq!(state.failure().message(), "");
         assert_eq!(state.record_read(&[], Ok(0)), CollectionStep::Stop);
     }
 
@@ -866,7 +966,8 @@ mod tests {
             state.push(b"fifteen letters\n");
         }
         state.push(b"fifteen letters.");
-        let message = state.failure().message;
+        let report = state.failure();
+        let message = report.message();
         assert!(message.as_bytes().starts_with(b"fifteen letters\n"));
         assert_eq!(message.as_bytes().len(), STDERR_TAIL);
     }
@@ -919,9 +1020,9 @@ mod tests {
         assert_eq!(state.record_read(&[], Ok(0)), CollectionStep::Stop);
         assert!(state.is_complete());
         let failure = state.failure();
-        assert_eq!(failure.message, "detail");
+        assert_eq!(failure.message(), "detail");
         assert_eq!(
-            failure.io.unwrap().source.kind(),
+            failure.io().unwrap().source.kind(),
             io::ErrorKind::PermissionDenied
         );
     }
@@ -933,7 +1034,7 @@ mod tests {
             state.push(b"cut\n");
             state.push(&vec![b'x'; STDERR_TAIL - 1]);
             state.push(end.as_bytes());
-            assert_eq!(state.failure().message.as_bytes().len(), STDERR_TAIL - 1);
+            assert_eq!(state.failure().message().as_bytes().len(), STDERR_TAIL - 1);
         }
     }
 
@@ -957,7 +1058,7 @@ mod tests {
             }
             let mut state = state.lock();
             assert!(state.is_complete());
-            assert_eq!(state.last_words().io.unwrap().operation, first);
+            assert_eq!(state.last_words().io().unwrap().operation, first);
         }
     }
 
@@ -969,7 +1070,7 @@ mod tests {
         let (asked, heard) = (Rc::clone(&state), Rc::clone(&told));
         let observer = move |event| {
             let state = asked.try_lock().expect("observer runs unlocked");
-            assert_eq!(state.failure().io.unwrap().operation, PipeOp::ReadStderr);
+            assert_eq!(state.failure().io().unwrap().operation, PipeOp::ReadStderr);
             heard.borrow_mut().push(event);
         };
         straumr_test_support::observe(observer, || {

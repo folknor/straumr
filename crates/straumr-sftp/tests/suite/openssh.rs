@@ -544,10 +544,10 @@ fn unknown_and_changed_host_keys_are_refused() {
             match error {
                 Error::HostKey(failure) => {
                     assert!(
-                        failure.message.to_string_lossy().contains(text),
+                        failure.message().to_string_lossy().contains(text),
                         "{failure}"
                     );
-                    let marked = failure.message.to_string_lossy().contains("():");
+                    let marked = failure.message().to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
                     assert!(
                         failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(255)
@@ -621,7 +621,7 @@ fn a_key_exchange_that_ssh_warns_of_is_told() {
         let Error::Authentication(failure) = &error else {
             panic!("{error}");
         };
-        let said = failure.message.to_string_lossy();
+        let said = failure.message().to_string_lossy();
         assert!(!said.contains("quantum") && !said.contains("():"), "{said}");
     }
     if warns {
@@ -730,7 +730,7 @@ fn a_host_certificate_counts_on_every_port() {
                 // On another port 10.6 goes on to stumble over its own retry with the plain
                 // key, and ends without the words of a refused host key.
                 Err(Error::HostKey(failure) | Error::Connect(failure)) => {
-                    let said = failure.message.to_string_lossy();
+                    let said = failure.message().to_string_lossy();
                     assert!(
                         !accepted && said.contains("not a listed principal"),
                         "{said}"
@@ -795,7 +795,10 @@ fn a_proxy_cannot_be_mistaken_for_ssh() {
             let Error::Connect(failure) = &error else {
                 panic!("{error}");
             };
-            assert!(failure.message.to_string_lossy().contains(pose), "{error}");
+            assert!(
+                failure.message().to_string_lossy().contains(pose),
+                "{error}"
+            );
         }
         // What `ssh` itself says is still found behind it.
         let config = config(&format!("exec {}", world.proxy_script()));
@@ -850,7 +853,7 @@ fn the_remote_command_cannot_be_mistaken_for_ssh() {
         let Error::Connect(failure) = &error else {
             panic!("{error}");
         };
-        assert_eq!(failure.message, POSES[0]);
+        assert_eq!(failure.message(), POSES[0]);
     }
 }
 
@@ -1130,7 +1133,7 @@ fn text_after_the_server_has_spoken_is_not_about_the_login() {
         .config(Auth::Default)
         .program(world.script("pose", &body));
     match connect(&config).unwrap_err() {
-        Error::Connect(failure) => assert_eq!(failure.message, "Host key"),
+        Error::Connect(failure) => assert_eq!(failure.message(), "Host key"),
         error => panic!("{error}"),
     }
 }

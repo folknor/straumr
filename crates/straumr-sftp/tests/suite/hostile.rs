@@ -38,7 +38,7 @@ fn pipe_read_error_keeps_its_subject() {
     let Err(Error::Connect(failure)) = result else {
         panic!("the read failure should stop SFTP startup");
     };
-    let error = failure.io.expect("pipe error");
+    let error = failure.io().expect("pipe error");
     assert_eq!(error.operation, PipeOp::ReadOutput);
     assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
 }
@@ -60,7 +60,7 @@ fn a_reader_that_claims_more_than_the_buffer_holds_is_not_believed() {
     let Err(Error::Connect(failure)) = result else {
         panic!("{result:?}");
     };
-    assert_eq!(failure.io.unwrap().operation, PipeOp::ReadOutput);
+    assert_eq!(failure.io().unwrap().operation, PipeOp::ReadOutput);
 }
 
 const POSIX_RENAME: &[Extension] = &[Extension::POSIX_RENAME];

@@ -1,7 +1,7 @@
 //! The request borrows what the caller holds. Only the receipt outlives admission.
 use super::*;
 
-pub(super) struct Prepared<'a> {
+pub(crate) struct Prepared<'a> {
     call: Call<'a, Answer>,
     receipt: Mutation,
 }
@@ -14,14 +14,14 @@ impl<'a> Prepared<'a> {
         }
     }
 
-    pub(super) fn call(&self) -> Call<'a, Answer> {
+    pub(crate) fn call(&self) -> Call<'a, Answer> {
         self.call
     }
-    pub(super) fn receipt(self) -> Mutation {
+    pub(crate) fn receipt(self) -> Mutation {
         self.receipt
     }
 
-    pub(super) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a AttrPatch) -> Self {
+    pub(crate) fn open(path: &'a RemotePath, options: OpenOptions, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::open(path, options, attrs),
             Mutation::Open {
@@ -32,7 +32,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn set_stat(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
+    pub(crate) fn set_stat(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::set_stat(path, attrs),
             Mutation::SetAttrs {
@@ -42,7 +42,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a AttrPatch) -> Self {
+    pub(crate) fn fset_stat(path: &RemotePath, handle: &'a Handle, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::fset_stat(handle, attrs),
             Mutation::SetFileAttrs {
@@ -52,35 +52,35 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn fsync(path: &RemotePath, handle: &'a Handle) -> Self {
+    pub(crate) fn fsync(path: &RemotePath, handle: &'a Handle) -> Self {
         Self::new(
             calls::fsync(handle),
             Mutation::SyncFile { path: path.clone() },
         )
     }
 
-    pub(super) fn close(path: &RemotePath, handle: &'a Handle) -> Self {
+    pub(crate) fn close(path: &RemotePath, handle: &'a Handle) -> Self {
         Self::new(
             calls::close(handle),
             Mutation::CloseFile { path: path.clone() },
         )
     }
 
-    pub(super) fn remove(path: &'a RemotePath) -> Self {
+    pub(crate) fn remove(path: &'a RemotePath) -> Self {
         Self::new(
             calls::remove(path),
             Mutation::RemoveFile { path: path.clone() },
         )
     }
 
-    pub(super) fn rmdir(path: &'a RemotePath) -> Self {
+    pub(crate) fn rmdir(path: &'a RemotePath) -> Self {
         Self::new(
             calls::rmdir(path),
             Mutation::RemoveDir { path: path.clone() },
         )
     }
 
-    pub(super) fn mkdir(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
+    pub(crate) fn mkdir(path: &'a RemotePath, attrs: &'a AttrPatch) -> Self {
         Self::new(
             calls::mkdir(path, attrs),
             Mutation::CreateDir {
@@ -90,7 +90,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn rename(paths: PathPair<'a>) -> Self {
+    pub(crate) fn rename(paths: PathPair<'a>) -> Self {
         Self::new(
             calls::rename(paths),
             Mutation::Rename {
@@ -100,7 +100,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn posix_rename(paths: PathPair<'a>) -> Self {
+    pub(crate) fn posix_rename(paths: PathPair<'a>) -> Self {
         Self::new(
             calls::posix_rename(paths),
             Mutation::PosixRename {
@@ -110,7 +110,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn hard_link(paths: PathPair<'a>) -> Self {
+    pub(crate) fn hard_link(paths: PathPair<'a>) -> Self {
         Self::new(
             calls::hard_link(paths),
             Mutation::HardLink {
@@ -120,7 +120,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn symlink(target: &'a SymlinkTarget, link: &'a RemotePath) -> Self {
+    pub(crate) fn symlink(target: &'a SymlinkTarget, link: &'a RemotePath) -> Self {
         Self::new(
             calls::symlink(target, link),
             Mutation::Symlink {
@@ -130,7 +130,7 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         file: &'a RemoteFile,
         offset: crate::Offset,
         length: crate::ByteCount,

@@ -95,8 +95,11 @@ fn confirmed_answers_survive_an_unsuccessful_child_exit() {
             report.exit_code().map(straumr_sftp::model::ExitCode::get),
             Some(7)
         );
-        assert_eq!(report.capture, straumr_sftp::Capture::Complete);
-        assert_eq!(report.message, "final");
+        assert!(matches!(
+            report.capture().unwrap().state,
+            straumr_sftp::Collection::Complete
+        ));
+        assert_eq!(report.message(), "final");
     }
 }
 

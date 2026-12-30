@@ -19,7 +19,7 @@ fn only_the_process_started_here_says_how_the_login_went() {
             let error = Sftp::connect_with(&config, quick()).await.unwrap_err();
             match error {
                 Error::Authentication(failure) if refused => {
-                    assert_eq!(failure.message, "u@h: Permission denied (x).");
+                    assert_eq!(failure.message(), "u@h: Permission denied (x).");
                 }
                 Error::Connect(_) if !refused => {}
                 error => panic!("{pid}: {error}"),
@@ -138,7 +138,7 @@ async fn last_words_inline() {
         Err(Error::Closed(failure)) => {
             assert_eq!(
                 (
-                    &*failure.message.to_string_lossy(),
+                    &*failure.message().to_string_lossy(),
                     failure.exit_code().map(straumr_sftp::model::ExitCode::get)
                 ),
                 ("bye", Some(7))

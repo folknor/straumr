@@ -55,7 +55,7 @@ fn a_timeout_has_what_was_said_by_then() {
         };
         assert_eq!(limit.kind(), Timeout::Connect);
         assert!(limit.duration().is_some());
-        assert_eq!(failure.message, "waiting for the token");
+        assert_eq!(failure.message(), "waiting for the token");
         assert_eq!(failure.exit_code(), None);
         assert!(shown.contains("waiting for the token"), "{shown}");
     }
@@ -92,6 +92,6 @@ fn last_words_that_nobody_waits_for_are_kept() {
         let Err(Error::Closed(failure)) = result else {
             panic!("{result:?}");
         };
-        assert_eq!(failure.message, "no more space");
+        assert_eq!(failure.message(), "no more space");
     });
 }

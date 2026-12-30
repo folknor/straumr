@@ -2245,35 +2245,6 @@ close entry. `release` would also stop using two mechanisms for the same thing: 
 transient goes through the session's cleanup reserve and a dropped read-only `RemoteFile` goes
 through the ledger and the ordinary slots.
 
-## CON-168 - Why did the SFTP session end?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `client::end_reason(&Error) -> SftpEnd`.
-- `driver::Opening::ready`, with its own reduced `match` for `TimedOut` and "everything else is
-  `Local`".
-- `Connection::report_end` and `Opening::drop`, two "report once" mechanisms with a handover between
-  them (`Opening.reason = None`, `Connection.reported`).
-- `Client::abort`, which works out the reason again for an opening that was given up, by calling
-  `opening_error` a second time.
-- `Client::end_with`, which maps `End::Waiting` to `Transport`, as `abort` also does.
-
-They agree for the errors that can reach each. A new variant that ends a setup, for example a
-host key failure found before the spawn, would be right in one and `Local` in the other. One
-`Attempt`, or the lifecycle of STR-307, should report on its one terminal transition.
-
-## CON-169 - Which limit of an SFTP session ran out?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Client::bounded_deadline` returns a `Bound { until, winner }` and always names
-`Expired::Idle(self.options.idle_timeout)` as the phase's limit. It is also used for the shutdown
-timeout and for the last words timeout, where that name is wrong and the caller drops it. While
-opening, `step_watched` says `Expired::Deadline`, and `Client::opening_error` rewrites every
-`TimedOut` to `Expired::Connect`. The drivers' `connect_expired` builds the same error a third way.
-Let the phase own its limit: `Opening { until, timeout }` and `Running { idle_left }` each know
-which `Expired` they produce. `opening_error` is then only about the login verdict.
-
 ## CON-170 - How large may a write be?
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -2292,22 +2263,6 @@ means (`unwrap_or(UNSTATED_LIMIT)`). The rule belongs in `LimitNegotiation::effe
 returns a `Limits` full of `None` and leaves each reader to interpret that. A resolved
 `TransferLimits`, computed once after the handshake, would replace `read_chunk`, `window` and most of
 `write_ceiling`.
-
-## CON-173 - What is a finished `Failure`, and in what order is it taken?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Pipes::known_failure` in both drivers has the same steps: observe the process, freeze its last
-words, take the driver's own failure, order the two with `PipeFailure::first`, stop, and record the
-stop failure. The order matters ("before stopping, which can make the threads fail as well"), and
-only one of the two says so. `stop` also has the same shape twice: retire, look at the
-disposition, relinquish or kill. The first-failure rule differs too: blocking compares
-`PipeFailure::precedes`, Tokio uses `get_or_insert`. Put a `ProcessLink` in `process.rs` that owns
-the child, the shared state and the reaper lease, with `last_words(own: Option<PipeFailure>)`. The
-drivers would supply only `try_wait` access and how to wake.
-
-The setup sequences (spawn, take three pipes, check that `collects` matches stderr, make the
-"pipe missing" errors) are parallel in the same way.
 
 ## CON-174 - Is the child gone, and when do we look again?
 
@@ -2343,14 +2298,6 @@ times) concerns the base directory and not the rule. One `Anchored` path type wi
 `resolve(base, name)`, used by all four, would settle it. `LocalPath` is also only half a type: the
 transfer methods take `impl AsRef<Path>`, so what it proves is dropped at the call and `Place::new`
 resolves again.
-
-## CON-177 - Where is the atomic upload? Step and phase both say
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-See STR-308. `change::Step::{Open, Commit, Remove}` in the ledger and `atomic::Phase::{Opening, Owned,
-Committing, Removing}` in the client are two copies of where the upload is. They are kept in step by
-calling `ask_step(..)` and then `set_phase(..)` at three places.
 
 ## CON-179 - Which step of setting up a socket failed?
 

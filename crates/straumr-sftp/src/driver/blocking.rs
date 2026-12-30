@@ -18,7 +18,9 @@
 //! Linux it then waits for the end of the process and tells the caller. Where that cannot be
 //! had, or while the writer is stuck, the caller asks again and again.
 
-use crate::{PipeStage, Stream};
+use crate::PipeStage;
+#[cfg(unix)]
+use crate::Stream;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -42,6 +44,7 @@ use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 use crate::local::{BlockingFile, open_blocking_upload};
 use crate::locks::{KnownLock, PipesLock};
 use crate::process::ProcessFailure;
+use crate::process::ProcessLink;
 #[cfg(test)]
 use crate::session::next_id;
 use crate::session::{Arrival, Session};
@@ -203,11 +206,7 @@ impl Shared {
     fn fail(&self, mut failure: Option<PipeFailure>, end: impl FnOnce(&mut State)) {
         let report = failure.clone();
         self.tell(|state| {
-            if let Some(new) = &failure
-                && state.failure.as_ref().is_none_or(|old| new.precedes(old))
-            {
-                std::mem::swap(&mut state.failure, &mut failure);
-            }
+            failure = PipeFailure::record(&mut state.failure, failure.take());
             end(state);
         });
         if let Some(report) = report {
@@ -493,7 +492,6 @@ enum Drive {
 
 struct Pipes {
     batch: Batch,
-    id: crate::session::SessionId,
     /// The caller, who waits for `shared` or on the clock of the session.
     sleeper: Sleeper<Arc<Shared>>,
     shared: Arc<Shared>,
@@ -519,7 +517,6 @@ impl Pipes {
         });
         Self {
             batch: Batch::default(),
-            id: session,
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
                 straumr_time::BlockingClock::independent(clock),
@@ -735,15 +732,23 @@ impl Pipes {
             self.wait(deadline, (!told && !ended).then(|| backoff.next()));
         }
     }
+}
 
-    fn stop(&mut self) -> Option<StopFailure> {
+impl ProcessLink for Pipes {
+    fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>> {
+        self.process.as_ref().map(|process| process.stderr.as_ref())
+    }
+    fn snapshot(&mut self) -> Failure {
+        match &mut self.process {
+            Some(process) => process.observe().last_words(),
+            None => Failure::of(self.shared.session),
+        }
+    }
+    fn pipe_failure(&self) -> Option<PipeFailure> {
+        self.shared.lock().failure.clone()
+    }
+    fn interrupt(&mut self) {
         self.disarm();
-        // Wakeup can immediately release the collector. Retire its observation
-        // first so deliberate cancellation never looks like a lost worker.
-        let disposition = self
-            .process
-            .as_ref()
-            .map(|process| crate::process::retire(&process.stderr));
         self.shared.lock().stop = true;
         // Behind the flag, which is what those it wakes look at.
         #[cfg(unix)]
@@ -758,15 +763,13 @@ impl Pipes {
                 });
             }
         }
-        let Process {
-            child,
-            stderr: _,
-            reaper,
-        } = self.process.take()?;
-        if disposition == Some(crate::process::Disposition::Relinquish) {
-            return None;
-        }
-        crate::process::stop(reaper, child, self.shared.session)
+    }
+    fn relinquish(&mut self) {
+        drop(self.process.take());
+    }
+    fn reap(&mut self) -> Option<StopFailure> {
+        let process = self.process.take()?;
+        crate::process::stop(process.reaper, process.child, self.shared.session)
     }
 }
 
@@ -777,8 +780,11 @@ impl Drop for Pipes {
 }
 
 impl Transport for Pipes {
-    fn session(&self) -> crate::session::SessionId {
-        self.id
+    fn messages(&self) -> crate::ForeignText {
+        self.messages
+            .as_ref()
+            .map(|tail| tail.lock().messages())
+            .unwrap_or_default()
     }
 
     fn now(&self) -> Instant {
@@ -836,15 +842,7 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        let mut failure = match &mut self.process {
-            Some(process) => process.observe().last_words(),
-            None => Failure::of(self.shared.session),
-        };
-        // Before stopping, which can make the threads fail as well.
-        let own = self.shared.lock().failure.clone();
-        failure.io = PipeFailure::first(own, failure.io.map(|failure| *failure)).map(Box::new);
-        failure.cleanup = self.stop().map(Box::new);
-        failure
+        self.last_words()
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
@@ -967,11 +965,7 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(messages) = &self.client.connection.transport.messages else {
-            return crate::ForeignText::default();
-        };
-        let state = messages.lock();
-        state.failure().message
+        self.client.messages()
     }
 
     /// Connect with `ssh` and the default options.
@@ -1038,11 +1032,11 @@ impl Sftp {
         clock: Arc<dyn Clock>,
         deadline: Deadline,
     ) -> Result<Self> {
-        let attempt = super::Attempt::new(deadline);
-        let session = attempt.id;
-        let setup = Self::prepare_process(launch, &options, clock, attempt.deadline, session);
-        let (pipes, deadline) = attempt.ready(setup)?;
-        Self::start(pipes, options, deadline)
+        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let session = attempt.id();
+        let setup = Self::prepare_process(launch, &options, clock, deadline, session);
+        let (pipes, attempt) = attempt.ready(setup)?;
+        Self::start(pipes, options, attempt)
     }
 
     fn prepare_process(
@@ -1091,17 +1085,8 @@ impl Sftp {
         // Release the rendered environment and redirected handles before login.
         // A caller's captures can panic on drop, so the child is already guarded.
         drop(command);
-        let stdin = stdin.ok_or_else(|| {
-            PipeStage::Missing(Stream::Stdin).error(io::Error::other("pipe missing"))
-        })?;
-        let stdout = stdout.ok_or_else(|| {
-            PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
-        })?;
-
-        if collector.is_some() != stderr.is_some() {
-            return Err(PipeStage::Missing(Stream::Stderr)
-                .error(io::Error::other("the stderr pipe is missing")));
-        }
+        let (stdin, stdout) = crate::process::streams(stdin, stdout)?;
+        crate::process::check_stderr(collector.is_some(), stderr.is_some())?;
         #[cfg(unix)]
         let (stdin, stdout, stderr, wake) = {
             // Made after the spawn and close-on-exec, so no child holds it.
@@ -1159,8 +1144,8 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let (clock, deadline) = begin(&options);
-        let attempt = super::Attempt::new(deadline);
-        let session = attempt.id;
+        let attempt = super::Attempt::new(deadline, options.connect_timeout);
+        let session = attempt.id();
         let setup = || {
             let mut pipes = Pipes::new(clock, session);
             if let Some(interrupt) = interrupt {
@@ -1195,12 +1180,12 @@ impl Sftp {
             give(&writer, (write, None))?;
             Ok(pipes)
         };
-        let (pipes, deadline) = attempt.ready(setup())?;
-        Self::start(pipes, options, deadline)
+        let (pipes, attempt) = attempt.ready(setup())?;
+        Self::start(pipes, options, attempt)
     }
 
-    fn start(pipes: Pipes, options: SessionOptions, deadline: Deadline) -> Result<Self> {
-        run(Client::start(pipes, options, deadline))?.map(|client| Self { client })
+    fn start(pipes: Pipes, options: SessionOptions, attempt: super::Attempt) -> Result<Self> {
+        run(Client::start(pipes, options, attempt))?.map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);

@@ -202,7 +202,7 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
         let version = r"printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
         command.args(["-c", version]);
         let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
-        let shared = Arc::clone(&sftp.client.connection.transport.shared);
+        let shared = Arc::clone(&sftp.client.transport().shared);
         shared.lock().admission = Admission::Draining;
         shared.changed.notify_all();
         straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told);
@@ -227,7 +227,7 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
             looks(&mut pipes, held, crate::process::WaitFor::Complete),
             2
         );
-        assert_eq!(pipes.known_failure().message, "the end");
+        assert_eq!(pipes.known_failure().message(), "the end");
     });
 }
 
@@ -242,7 +242,8 @@ fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
     );
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});
-    let first = pipes.known_failure().io.unwrap();
+    let report = pipes.known_failure();
+    let first = report.io().unwrap();
     assert_eq!(first.operation, PipeOp::ReadStderr);
 }
 

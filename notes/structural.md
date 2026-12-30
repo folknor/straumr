@@ -4880,26 +4880,6 @@ the event as well, define the shared ID in straumr-diagnostics alongside
 `SessionId` and use it from both crates. The diagnostics crate is outside
 the SFTP change's scope.
 
-## STR-301 - `Failure` flattens the enums it was made from
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`ProcessFailure` keeps exact state: `Observation::{Pending, Exited, Failed}` and
-`CaptureState::{Redirected, Reading, Eof, Failed}`. `ProcessFailure::failure` flattens that into
-twelve independent fields:
-
-- `exit` and `wait_error` are exclusive but both optional.
-- `login_marks`, `login_evidence`, `rejected_option` and the hidden `verdict` exist only together,
-  when `ssh` was started here.
-- `capture`, `clipped` and `message` describe one stream, and are meaningless for a custom one.
-- A failed wait is in `wait_error` and can be in `io` as well.
-
-Proposal: `Failure { session, transport: Option<PipeFailure>, process: Option<ProcessReport> }`
-with `ProcessReport { end: Pending | Exited(..) | Unobservable(..), stderr: Capture, ssh:
-Option<LoginReport>, cleanup }`, and `Capture` carrying its text where there can be one.
-`Capture::None` and the "absent for custom transports" comments then go. `Failure::is_silent` and
-the detail logic of its `Display` get simpler too.
-
 ## STR-303 - A session ID inside an I/O cause
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -4955,78 +4935,6 @@ and `Inherited` are good borrowed proof types, but they die with the call.
 - `Auth::Password` needs a user, but the type does not hold one, so `authentication` checks for it
   twice.
 - `port(0)` is accepted and refused later. `NonZeroU16` would refuse it at the call.
-
-## STR-307 - `Connection` should own the life of a session
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-The state is now spread over:
-
-- `Session::ended`,
-- `Connection::end: Option<End>` with `Waiting` and `Finished`,
-- `Connection::told`, `Connection::reported`,
-- `Connection::phase: Opening | Running { idle_left }`,
-- `Fault::delivery`, which says whether an error returned now is the end,
-- `Opening::reason` before the client exists.
-
-All the behaviour, in `client/connection.rs`, is `impl<T: Transport> Client<T>`: `step`,
-`end_with`, `fail`, `die`, `ended`, `notice_end`, `poll_words`, `cut_words_short`, `account`,
-`report_end`. `Connection` itself has none, and its fields are `pub(super)` so that the parent can
-reach in. The driver reaches through it too: `Sftp::messages` reads
-`self.client.connection.transport.process`.
-
-Combinations that should not exist can be written down: `end` is `None` with the session ended (a
-normal close), `told` without an end, `Waiting` while still usable. `Client::ended` treats every odd
-one as `Disconnected`.
-
-Proposed:
-
-```rust
-enum Life {
-    Opening { until: Deadline, timeout: SessionTimeout },
-    Running { idle_left: Duration },
-    Dying   { reason: SftpEnd, words_until: Deadline },
-    Over    { reason: SftpEnd, error: Option<Error> }, // taken by the call that tells
-}
-```
-
-One `transition` function reports to the observer, so "once" follows from the shape. The error is
-moved out by the call that delivers it, which replaces `told`, and `Fault` becomes
-`Result<T, Stopped>` with `Stopped::{Call(Error), End}`.
-
-What makes this look hard is that `die` has to settle the ledger at the same moment. The seam is
-narrow: `Connection` needs a callback, or returns the tickets it has judged as unknown or not sent,
-and the ledger consumes them. That gives three owners with clear jobs:
-
-- `Connection<T>`: transport, session, deadlines, life. Knows tickets, not changes.
-- `Ledger`: `Changes`, `transient`, `dropped_files`, the permit count, `atomic` and `interrupted`.
-  Knows changes, not bytes. It could be tested without a transport.
-- `Client<T>`: operations written over both.
-
-This is a rewrite of `client.rs` and its children, and I think it is the right one. The children all
-start with `use super::*`, so they share one namespace and one struct, and the split into files is
-one of length and not of responsibility.
-
-## STR-308 - The atomic upload is a machine without a home
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`Atomic` holds the state, `Client::move_on` changes it, `change::Step` tags its requests in the
-ledger, `Client::apply` and `Client::die` route fates to it, `conclude_upload` publishes to three
-places (`self.interrupted`, `changes.uploads`, the observer), and `remove_temporary` starts the last
-step.
-
-Move the transitions into `Atomic::on(&mut self, fate: &Fate) -> Next`, with the phase as the only
-position. The phase says which step was asked, so `Purpose::Atomic(step)` needs no step and the
-stale-pair problem goes. `Next` is `Continue`, `Remove` or `Concluded(InterruptedUpload)`. The table
-"rename refused, then no file to remove, so unknown" becomes a pure function that can be tested for
-every pair of phase and fate, without a peer. Today those cases need scripted servers.
-
-`remove_temporary` returns `InternalFault::MissingHandle` ("an opened file has no handle") when the
-phase is not `Owned`. That is another invariant under a borrowed name.
-
-`interrupted_upload()` and `take_dropped_changes().uploads` return the same records through two
-doors with different rules on when they disappear. One of them can go.
 
 ## STR-309 - Process supervision belongs below this crate
 
@@ -5126,9 +5034,7 @@ unit types, on the other hand, are only in `model`, though root types have them 
   design has is one client over a `Transport` trait. The matching layout is a contract suite for
   `Transport`, run against both drivers, plus one client suite over a scripted transport. The start
   of the latter exists as `Script` in `client/end_tests.rs`.
-- The ledger and the atomic upload have few unit tests of their own, since they cannot be driven
-  without a client. STR-307 and STR-308 change that.
-- Single `#[test]` functions stand between production items in `client.rs`, `error.rs`, `ssh.rs`,
+- Single `#[test]` functions stand between production items in `error.rs`, `ssh.rs`,
   `limits.rs`, `model/path.rs`, `client/prepared.rs`, `client/transfer/mod.rs`, `local/gate.rs`.
 - `limits.rs` includes `../../../docs/timeouts-and-errors.md` from a unit test in `src`. The file is
   not in the published package, so its unit tests do not compile from there.

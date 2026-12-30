@@ -18,8 +18,8 @@ struct Script {
 }
 
 impl Transport for Script {
-    fn session(&self) -> crate::session::SessionId {
-        crate::session::next_id()
+    fn messages(&self) -> crate::ForeignText {
+        Default::default()
     }
 
     fn now(&self) -> Instant {
@@ -112,7 +112,9 @@ fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<
         crate::process::record(&state, said, Ok(said.len()));
         script.failure = state.lock().last_words();
     }
-    let start = Client::start(script, SessionOptions::default(), Deadline::NEVER);
+    let options = SessionOptions::default();
+    let attempt = Attempt::new(Deadline::NEVER, options.connect_timeout);
+    let start = Client::start(script, options, attempt);
     match pin!(start).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
@@ -143,7 +145,7 @@ fn a_drop_after_a_known_end_does_not_replace_it() {
         };
         let told = told(|| {
             let mut client = open(script, None).unwrap().unwrap();
-            client.connection.transport.broken = broken;
+            client.connection.transport_mut().broken = broken;
             drop(client);
         });
         assert_eq!(told, (true, vec![end]));
@@ -197,10 +199,19 @@ fn invalid_path_ends_the_session_once_as_a_protocol_error() {
     let told = told(|| {
         let mut client = open(script, None).unwrap().unwrap();
         let path = RemotePath::new(".").unwrap();
-        let result = pin!(client.real_path(&path)).poll(&mut Context::from_waker(Waker::noop()));
-        assert!(
-            matches!(result, Poll::Ready(Err(fault)) if matches!(fault.error,Error::Protocol{violation:crate::Violation::BadPath(_),..}))
-        );
+        let operation = client.begin();
+        let result =
+            pin!(operation.client.real_path(&path)).poll(&mut Context::from_waker(Waker::noop()));
+        let Poll::Ready(result) = result else {
+            panic!("expected a protocol error")
+        };
+        assert!(matches!(
+            operation.deliver(result),
+            Err(Error::Protocol {
+                violation: crate::Violation::BadPath(_),
+                ..
+            })
+        ));
         assert!(!client.is_usable());
     });
     assert_eq!(told, (true, vec![SftpEnd::Protocol]));

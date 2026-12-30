@@ -1,108 +1,54 @@
+//! Drive an attempt and settle every outstanding ticket before any wait for stderr.
 use super::*;
-pub(crate) struct Connection<T: Transport> {
+
+pub(super) struct Connection<T: Transport> {
     pub(super) session: Session,
-    pub(crate) transport: T,
-    /// What ended the session. The first failure stays, whatever comes after.
-    pub(super) end: Option<End>,
-    /// Whether a call has returned `end` to the caller.
-    pub(super) told: bool,
-    /// Whether the observer has heard of the end.
-    pub(super) reported: bool,
-    /// On the driver's clock, as every time here.
-    pub(super) deadline: Deadline,
-    /// What is left of the idle timeout since the last progress. Only
-    /// [`Client::account`] changes it once the session has started. During
-    /// startup only the connect deadline applies.
-    pub(super) phase: Phase,
-    /// Replies completed and bytes written when progress was last looked for.
-    pub(super) counted: Progress,
+    transport: T,
+    life: Attempt,
+    /// The caller's hard limit also applies to local work after an end.
+    deadline: Deadline,
+    patience: Duration,
 }
 impl<T: Transport> Client<T> {
     pub(crate) async fn start(
         transport: T,
         options: SessionOptions,
-        deadline: Deadline,
+        life: Attempt,
     ) -> Result<Self> {
         let mut client = Self {
             connection: Connection {
-                session: Session::numbered(transport.session()),
+                session: Session::numbered(life.id()),
                 transport,
-                end: None,
-                told: false,
-                reported: false,
-                deadline,
-                phase: Phase::Opening,
-                counted: Progress::default(),
+                life,
+                deadline: Deadline::NEVER,
+                patience: options.last_words_timeout.get(),
             },
             limits: crate::LimitNegotiation::Absent,
             evidence: None,
-            dropped_files: Arc::default(),
-            file_permits: Arc::default(),
-            transient: Vec::new(),
             changes: Changes::default(),
-            atomic: None,
-            interrupted: None,
             options,
         };
-        let mut result = client.handshake().await;
-        client.notice_end();
-        // The last answer can have come together with the end.
-        if !client.is_usable() && result.is_ok() {
-            result = Err(client.ended().await);
-        }
-        match result {
-            Ok(()) => {
-                client.connection.deadline = Deadline::NEVER;
-                client.connection.phase = Phase::Running {
-                    idle_left: client.options.idle_timeout.get(),
-                };
-                report!(Event::SftpStarted {
-                    session: client.connection.session.id()
-                });
-                Ok(client)
+        let result = client.handshake().await;
+        let conn = &mut client.connection;
+        if let Err(fault) = result {
+            if conn.live() {
+                let error = conn.deliver(fault);
+                conn.end_with(&mut client.changes, Reason::Local(error));
+                return Err(conn.deliver(conn.life.fault()));
             }
-            Err(fault) => {
-                let error = client.opening_error(fault.error);
-                client.report_end(end_reason(&error));
-                Err(error)
-            }
+            return Err(conn.deliver(fault));
         }
+        conn.notice(&mut client.changes, T::take_end);
+        if !conn.live() {
+            let fault = conn.ended().await;
+            return Err(conn.deliver(fault));
+        }
+        conn.life
+            .start(client.options.idle_timeout, conn.progress());
+        Ok(client)
     }
 
-    /// What it means for the opening that it ended with `error`.
-    pub(super) fn opening_error(&self, error: Error) -> Error {
-        match error {
-            Error::TimedOut { failure, .. } => Error::TimedOut {
-                limit: Expired::Connect(self.options.connect_timeout),
-                failure,
-            },
-            // After the server has spoken SFTP, its messages can no longer be
-            // those of ssh about the login.
-            Error::Closed(failure) if self.connection.session.is_ready() => Error::Connect(failure),
-            Error::Closed(failure) => {
-                let verdict = failure.login.as_ref().and_then(|report| report.verdict);
-                match verdict {
-                    Some(Verdict::HostKey) => Error::HostKey(failure),
-                    Some(Verdict::Denied) => Error::Authentication(failure),
-                    None => Error::Connect(failure),
-                }
-            }
-            error => error,
-        }
-    }
-
-    /// Tell of the end. The first one counts.
-    pub(super) fn report_end(&mut self, reason: SftpEnd) {
-        if std::mem::replace(&mut self.connection.reported, true) {
-            return;
-        }
-        report!(Event::SftpEnded {
-            session: self.connection.session.id(),
-            reason,
-        });
-    }
-
-    pub(super) async fn handshake(&mut self) -> Res<()> {
+    async fn handshake(&mut self) -> Res<()> {
         while !self.connection.session.is_ready() {
             self.step().await?;
         }
@@ -123,67 +69,93 @@ impl<T: Transport> Client<T> {
         self.connection.session.apply_limits(self.limits());
         Ok(())
     }
+}
 
-    // Moving bytes.
+/// A wait of the driver. However it ends, dropped futures included, no timer
+/// outlives it, and with `since` the time spent counts as idle.
+///
+/// If the session has ended and its process is still being waited for, dropping
+/// the future ends that: what is known by then is kept, and the process stopped.
+struct Wait<'a, T: Transport> {
+    client: &'a mut Connection<T>,
+    since: Option<Instant>,
+    /// Whether the wait came to its own end.
+    over: bool,
+}
 
-    /// Return the phase deadline and whether the hard deadline expires first.
-    /// If both end at once it is the phase that ends.
-    pub(super) fn bounded_deadline(&self, start: Instant, timeout: Duration) -> Bound {
-        let phase = Deadline::after(start, timeout);
-        if self.connection.deadline < phase {
-            Bound {
-                until: self.connection.deadline,
-                winner: Expired::Deadline,
-            }
-        } else {
-            Bound {
-                until: phase,
-                winner: Expired::Idle(self.options.idle_timeout),
-            }
+impl<T: Transport> Drop for Wait<'_, T> {
+    fn drop(&mut self) {
+        self.client.transport.disarm();
+        if let Some(since) = self.since {
+            let transport = &self.client.transport;
+            let spent = transport.now().saturating_duration_since(since);
+            self.client.account(spent);
+        }
+        if !self.over {
+            self.client.cut_words_short();
         }
     }
+}
 
-    /// Take `spent` from the idle time that is left, or give all of it back if
-    /// there was progress since this was last asked, in whatever wait that was.
-    pub(super) fn account(&mut self, spent: Duration) {
-        let now = Progress {
-            replies: self.connection.session.completed(),
-            written: self.connection.transport.bytes_written(),
-        };
-        let progress = std::mem::replace(&mut self.connection.counted, now) != now;
-        if let Phase::Running { idle_left: left } = &mut self.connection.phase {
-            *left = if progress {
-                self.options.idle_timeout.get()
-            } else {
-                left.saturating_sub(spent)
-            };
-        }
+impl<T: Transport> Connection<T> {
+    pub(super) fn messages(&self) -> ForeignText {
+        self.transport.messages()
     }
-
-    /// One round of I/O. Any failure ends the session.
-    pub(super) async fn step(&mut self) -> Res<()> {
-        self.step_watched(|_| {}).await
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn transport(&self) -> &T {
+        &self.transport
     }
-
-    /// As [`Client::step`]. `watch` sees the session in the poll that moved the
-    /// bytes, failed or not: after that this future may never be polled again.
-    pub(super) async fn step_watched(&mut self, mut watch: impl FnMut(&mut Session)) -> Res<()> {
-        if !self.is_usable() {
+    #[cfg(test)]
+    pub(super) fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+    pub(super) fn set_deadline(&mut self, timeout: Duration) {
+        self.deadline = Deadline::after(self.transport.now(), timeout);
+    }
+    pub(super) fn late(&self) -> bool {
+        self.deadline != Deadline::NEVER && self.deadline.passed(self.transport.now())
+    }
+    /// Requests can be admitted only while the session is live. The
+    /// last replies can still be consumed after this stops succeeding.
+    pub(super) async fn active(&mut self) -> Res<&mut Session> {
+        if !self.live() {
             return Err(self.ended().await);
         }
-        // What arrived while a local reader or writer was waited for.
+        Ok(&mut self.session)
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.life.live()
+    }
+    pub(super) fn looks_usable(&self) -> bool {
+        self.live() && !self.transport.is_broken()
+    }
+
+    fn progress(&self) -> Progress {
+        Progress {
+            replies: self.session.completed(),
+            written: self.transport.bytes_written(),
+        }
+    }
+    fn account(&mut self, spent: Duration) {
+        self.life.account(spent, self.progress());
+    }
+
+    /// Observe replies in the poll that read them, including on failure.
+    pub(super) async fn step_watched(
+        &mut self,
+        changes: &mut Changes,
+        mut watch: impl FnMut(&mut Session),
+    ) -> Res<()> {
+        if !self.live() {
+            return Err(self.ended().await);
+        }
         self.account(Duration::ZERO);
-        let started = self.connection.transport.now();
+        let started = self.transport.now();
         let Bound {
             until: deadline,
             winner,
-        } = match self.connection.phase {
-            Phase::Running { idle_left: left } => self.bounded_deadline(started, left),
-            Phase::Opening => Bound {
-                until: self.connection.deadline,
-                winner: Expired::Deadline,
-            },
-        };
+        } = self.life.bound(started, self.deadline);
         let result = {
             let mut wait = Wait {
                 client: self,
@@ -193,111 +165,179 @@ impl<T: Transport> Client<T> {
             let result = poll_fn(|cx| {
                 let client = &mut *wait.client;
                 client
-                    .connection
                     .transport
-                    .poll_step(cx, &mut client.connection.session, deadline)
+                    .poll_step(cx, &mut client.session, deadline)
             })
             .await;
             wait.over = true;
             result
         };
-        watch(&mut self.connection.session);
+        watch(&mut self.session);
         let error = match result {
             Ok(()) => return Ok(()),
             Err(StepError::Deadline) => Reason::Timeout(winner),
             Err(StepError::End(end)) => Reason::Transport(end),
         };
-        Err(self.fail(error).await)
+        Err(self.fail(changes, error).await)
     }
 
-    /// End the session if its connection is known to be over. The call that finds
-    /// this has its answer, and the next one is told.
-    pub(super) fn notice_end(&mut self) {
-        self.end_if(T::take_end);
-    }
-
-    /// The same before a call, for an end since the last one.
-    pub(super) fn notice_end_ahead(&mut self) {
-        self.end_if(T::look_ahead);
-    }
-
-    fn end_if(&mut self, look: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>) {
-        if self.is_usable()
-            && let Some(end) = look(&mut self.connection.transport, &mut self.connection.session)
-        {
-            self.end_with(Reason::Transport(end));
+    /// Poll something local until it is ready or the hard deadline has passed.
+    /// As with a reply, what is ready counts even if the time ran out while it
+    /// was asked.
+    ///
+    /// Data that has arrived is delivered even if the session has ended or ends
+    /// meanwhile. Nothing more is read for a session that has.
+    pub(super) async fn guarded<R>(
+        &mut self,
+        changes: &mut Changes,
+        mut mode: LocalWait<'_, '_>,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
+    ) -> Res<LocalResult<std::io::Result<R>>> {
+        enum Over {
+            Late,
+            Ended,
+            /// More data could not be sent.
+            Mute,
+        }
+        let hard = self.deadline;
+        let limited = hard != Deadline::NEVER;
+        let result = {
+            let mut wait = Wait {
+                client: self,
+                since: None,
+                over: false,
+            };
+            let result = poll_fn(|cx| {
+                loop {
+                    let client = &mut *wait.client;
+                    if limited && hard.passed(client.transport.now()) {
+                        return Poll::Ready(Err(Over::Late));
+                    }
+                    if !matches!(mode, LocalWait::BeforeSettlement) && client.live() {
+                        let result = client.transport.pump(cx, &mut client.session);
+                        mode.absorb(&mut client.session);
+                        if let Err(error) = result {
+                            client.end_with(changes, Reason::Transport(error));
+                            if matches!(mode, LocalWait::Source(_)) {
+                                return Poll::Ready(Err(Over::Ended));
+                            }
+                        }
+                        if matches!(&mode, LocalWait::Source(writes) if writes.stopped()) {
+                            return Poll::Ready(Ok(LocalResult::WriteRefused));
+                        }
+                        if matches!(mode, LocalWait::Source(_)) && client.transport.is_broken() {
+                            return Poll::Ready(Err(Over::Mute));
+                        }
+                    }
+                    if let Poll::Ready(local) = poll(cx) {
+                        // Blocking drivers poll once. Retry here so each interrupt
+                        // passes through the deadline and watch checks again.
+                        if matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                            continue;
+                        }
+                        return Poll::Ready(Ok(LocalResult::Ready(local)));
+                    }
+                    // Last, so that what is ready at once needs no timer. The process
+                    // of a session that has ended is not left to itself, however long
+                    // this takes. The wait for it ends no later.
+                    if client.poll_words(cx).is_ready()
+                        && limited
+                        && client.transport.poll_deadline(cx, hard).is_ready()
+                    {
+                        return Poll::Ready(Err(Over::Late));
+                    }
+                    return Poll::Pending;
+                }
+            })
+            .await;
+            wait.over = true;
+            result
+        };
+        match result {
+            Ok(local) => Ok(local),
+            Err(Over::Late) if self.live() => {
+                Err(self.fail(changes, Reason::Timeout(Expired::Deadline)).await)
+            }
+            // The session ended over something else, which is still to be told.
+            Err(Over::Late) => Err(Expired::Deadline
+                .error(Failure::of(self.session.id()))
+                .into()),
+            Err(Over::Ended) => Err(self.ended().await),
+            // Take the replies that still come. The end follows them, or the
+            // idle timeout.
+            Err(Over::Mute) => loop {
+                self.step_watched(changes, |session| {
+                    mode.absorb(session);
+                })
+                .await?;
+            },
         }
     }
 
-    /// End the session over `error`, and find out more if the process can tell.
-    pub(super) async fn fail(&mut self, error: Reason) -> Fault {
-        self.end_with(error);
+    pub(super) fn notice(
+        &mut self,
+        changes: &mut Changes,
+        look: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>,
+    ) {
+        if self.live()
+            && let Some(end) = look(&mut self.transport, &mut self.session)
+        {
+            self.end_with(changes, Reason::Transport(end));
+        }
+    }
+
+    pub(super) async fn fail(&mut self, changes: &mut Changes, reason: Reason) -> Fault {
+        self.end_with(changes, reason);
         self.ended().await
     }
 
-    /// End the session over `error`. All that must not be lost is kept in here,
-    /// before anybody waits for more.
-    pub(super) fn end_with(&mut self, error: Reason) {
-        self.die();
-        if self.connection.end.is_some() {
+    fn freeze(&mut self, changes: &mut Changes) {
+        changes.apply(&mut self.session);
+        self.transport.stop_output(&mut self.session);
+        changes.end(&self.session);
+    }
+
+    fn end_with(&mut self, changes: &mut Changes, reason: Reason) {
+        if !self.live() {
             return;
         }
-        self.connection.end = Some(match error {
+        self.freeze(changes);
+        let error = match reason {
             Reason::Transport(TransportEnd::Ended) => {
-                let patience = self.options.last_words_timeout.get();
-                let Bound { until, .. } =
-                    self.bounded_deadline(self.connection.transport.now(), patience);
-                End::Waiting(until)
+                let until = Deadline::after(self.transport.now(), self.patience).min(self.deadline);
+                self.life.wait(until);
+                return;
             }
-            Reason::Timeout(limit) => End::Finished(Error::TimedOut {
-                limit,
-                failure: self.connection.transport.known_failure(),
-            }),
+            Reason::Timeout(limit) => limit.error(self.transport.known_failure()),
             Reason::Transport(TransportEnd::Session(error)) => {
-                self.connection.transport.abort();
-                End::Finished(error.into_error())
+                self.transport.abort();
+                error.into_error()
             }
             Reason::Local(error) => {
-                self.connection.transport.abort();
-                End::Finished(error)
+                self.transport.abort();
+                error
             }
-        });
-        // Opening has its own deadline and can still learn the SSH verdict from
-        // the last words. Start tells of it, or the drop of a start that was given up.
-        if matches!(self.connection.phase, Phase::Running { .. })
-            && let Some(end) = &self.connection.end
-        {
-            let reason = match end {
-                End::Finished(error) => end_reason(error),
-                End::Waiting(_) => SftpEnd::Transport,
-            };
-            self.report_end(reason);
-        }
+        };
+        self.life.fail(error);
     }
 
-    pub(super) fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(End::Waiting(until)) = self.connection.end else {
-            return Poll::Ready(());
-        };
-        let Poll::Ready(failure) = self.connection.transport.poll_failure(cx, until) else {
-            return Poll::Pending;
-        };
-        self.connection.end = Some(End::Finished(Error::Closed(failure)));
+    fn poll_words(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(until) = self.life.waiting() {
+            self.life.words(
+                std::task::ready!(self.transport.poll_failure(cx, until)),
+                self.session.is_ready(),
+            );
+        }
         Poll::Ready(())
     }
-
-    /// Nobody waits any longer for the process to end.
     pub(super) fn cut_words_short(&mut self) {
-        if matches!(self.connection.end, Some(End::Waiting(_))) {
-            self.connection.end = Some(End::Finished(Error::Closed(
-                self.connection.transport.known_failure(),
-            )));
+        if self.life.waiting().is_some() {
+            self.life
+                .words(self.transport.known_failure(), self.session.is_ready());
         }
     }
-
-    /// Why there is no session any more, with what the process says as it ends.
     pub(super) async fn ended(&mut self) -> Fault {
-        if matches!(self.connection.end, Some(End::Waiting(_))) {
+        if self.life.waiting().is_some() {
             let mut wait = Wait {
                 client: self,
                 since: None,
@@ -306,38 +346,63 @@ impl<T: Transport> Client<T> {
             poll_fn(|cx| wait.client.poll_words(cx)).await;
             wait.over = true;
         }
-        match &self.connection.end {
-            Some(End::Finished(error)) if !self.connection.told => {
-                Fault::pending_end(error.clone())
-            }
-            _ => Error::Disconnected.into(),
-        }
+        self.life.fault()
     }
 
-    /// Nothing more is sent or received. Replies that are here count. What was
-    /// not handed over in full cannot have been acted on, and of the rest nobody
-    /// will know.
-    pub(super) fn die(&mut self) {
-        self.apply();
-        self.connection
-            .transport
-            .stop_output(&mut self.connection.session);
-        self.connection.session.end();
-        // A batch of closes can span the last byte handed over. Judge every
-        // ticket separately and restart the iterator because conclude can
-        // remove an entry. A single waiting slot would lose earlier closes.
-        while let Some((step, fate)) = self.changes.resolve(|ticket, _| {
-            Some(if self.connection.session.was_sent(ticket) {
-                Fate::Unknown
-            } else {
-                Fate::NotSent
-            })
-        }) {
-            if let Some(step) = step {
-                self.move_on(step, &fate);
+    pub(super) fn deliver(&mut self, fault: Fault) -> Error {
+        self.life.deliver(fault)
+    }
+
+    pub(super) fn abort(&mut self, changes: &mut Changes) {
+        self.notice(changes, T::take_end);
+        self.cut_words_short();
+        if self.live() {
+            self.freeze(changes);
+        }
+        self.transport.abort();
+    }
+
+    pub(super) async fn shutdown(
+        &mut self,
+        changes: &mut Changes,
+        timeout: Duration,
+    ) -> Res<Option<Failure>> {
+        let mut report = None;
+
+        let start = self.transport.now();
+        let until = Deadline::after(start, timeout).min(self.deadline);
+        let (transport, session) = (&mut self.transport, &mut self.session);
+        let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
+        let late = matches!(closed, Ok(crate::transport::Close::Expired));
+        if let Err(error) = closed {
+            return Err(self.fail(changes, Reason::Transport(error)).await);
+        } else {
+            // Exit and EOF are independent. A descendant can hold stderr open
+            // past both deadlines. Never extend the shutdown budget for it.
+            let words = Deadline::after(transport.now(), self.patience).min(until);
+            let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
+            if snapshot.exit().is_some_and(|status| !status.success()) {
+                report!(Event::SftpUnsuccessfulExit {
+                    session: session.id(),
+                    code: snapshot.exit_code().map(crate::model::ExitCode::get),
+                    signal: snapshot.signal().map(crate::model::SignalNumber::get)
+                });
+            }
+            if snapshot.process.is_some() {
+                report = Some(snapshot);
             }
         }
-        self.changes.end_queued();
-        self.leave_temporary();
+        self.freeze(changes);
+        self.transport.abort();
+        let session = self.session.id();
+        self.life.close();
+        // The observer is somebody else's code, and the process is stopped by now.
+        if late {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
+                session,
+                timeout: until.left(start),
+            });
+        }
+        Ok(report)
     }
 }

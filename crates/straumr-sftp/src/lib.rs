@@ -14,7 +14,9 @@ mod login;
 pub mod model;
 mod options;
 mod process;
-pub use process::{Capture, PipeStage, Retention, Stream, WatchFallback};
+pub use process::{
+    Capture, Collection, PipeStage, ProcessReport, Retention, Stream, Termination, WatchFallback,
+};
 pub mod session;
 pub use options::RejectedOption;
 mod ssh;

@@ -3,31 +3,15 @@ use std::error::Error as _;
 
 fn failure(message: &str) -> Failure {
     Failure {
-        message: ForeignText::new(message),
+        process: Some(Box::new(crate::ProcessReport {
+            capture: Some(crate::Capture {
+                message: ForeignText::new(message),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
         ..Failure::default()
     }
-}
-
-#[test]
-fn unsettled_summarizes_a_thousand_changes() {
-    let mut changes = crate::change::Changes::default();
-    for _ in 0..1000 {
-        changes.push(
-            Mutation::RemoveFile {
-                path: RemotePath::new("/file").unwrap(),
-            },
-            crate::change::Purpose::Report,
-            crate::change::State::Final(crate::change::Fate::Unknown),
-        );
-    }
-    let dropped = changes.take();
-    let error = Error::Unsettled {
-        dropped,
-        source: None,
-    };
-    let line = error.to_string();
-    assert_eq!(line.matches("/file").count(), 3);
-    assert!(line.ends_with("997 more"));
 }
 
 #[test]
@@ -58,7 +42,7 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             source: cause(),
         },
         Error::Closed(Failure {
-            io: Some(Box::new(PipeFailure::untold(
+            transport: Some(Box::new(PipeFailure::untold(
                 PipeOp::ReadOutput,
                 io::Error::other("sent1nel\nsecond line"),
             ))),
@@ -164,13 +148,16 @@ fn setup_and_cleanup_retain_separate_causes() {
         );
     }
     let f = Failure {
-        io: Some(Box::new(PipeFailure::untold(
+        transport: Some(Box::new(PipeFailure::untold(
             PipeOp::ReadOutput,
             io::ErrorKind::BrokenPipe.into(),
         ))),
-        cleanup: Some(Box::new(StopFailure {
-            operation: StopOp::Kill,
-            source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        process: Some(Box::new(crate::ProcessReport {
+            cleanup: Some(StopFailure {
+                operation: StopOp::Kill,
+                source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
+            }),
+            ..Default::default()
         })),
         ..Failure::default()
     };

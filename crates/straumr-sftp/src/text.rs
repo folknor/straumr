@@ -15,6 +15,8 @@ use crate::limits::QUOTED_TEXT;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ForeignText(Vec<u8>);
 
+pub(crate) static EMPTY: ForeignText = ForeignText(Vec::new());
+
 impl ForeignText {
     pub(crate) fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self(bytes.into())

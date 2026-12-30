@@ -249,7 +249,8 @@ fn pipe_failures_count_in_observation_order() {
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});
     pipes.shared.fail(Some(read), |_| {});
-    let first = pipes.known_failure().io.unwrap();
+    let report = pipes.known_failure();
+    let first = report.io().unwrap();
     assert_eq!(first.operation, PipeOp::ReadOutput);
     assert_eq!(first.source.kind(), io::ErrorKind::ConnectionReset);
 }

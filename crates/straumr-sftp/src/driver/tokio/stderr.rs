@@ -165,9 +165,9 @@ mod tests {
                 assert!(polled.is_pending());
                 assert_eq!(reads.load(Ordering::Relaxed), turn);
                 let failure = tail.lock().failure();
-                assert!(failure.io.is_none());
+                assert!(failure.io().is_none());
                 if turn == 1 {
-                    assert_eq!(failure.message, message);
+                    assert_eq!(failure.message(), message);
                 }
             }
         }

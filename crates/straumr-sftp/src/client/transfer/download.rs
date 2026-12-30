@@ -74,7 +74,7 @@ impl<T: Transport> Client<T> {
             (_, Ok(handle)) => handle,
             (op, Err(status)) => return Err(refused(op, status, path)),
         };
-        self.transient.push(DroppedFile {
+        self.changes.remember(DroppedFile {
             handle: handle.clone(),
             path: path.clone(),
             duty: CloseDuty::Discard,
@@ -134,7 +134,7 @@ impl<T: Transport> Client<T> {
             }
             let Some(slot) = reads.slots.pop_front() else {
                 if reads.next_part(limit).is_some() {
-                    return Err(self.ended().await);
+                    return Err(self.connection.ended().await);
                 }
                 break;
             };
@@ -176,7 +176,7 @@ impl<T: Transport> Client<T> {
             self.deliver_to(path, sink, &data, &mut checkpoint.offset)
                 .await?;
             if gap {
-                return Err(self.ended().await);
+                return Err(self.connection.ended().await);
             }
             self.connection.session.recycle(data);
             reads.window = crate::limits::ramp(reads.window, reads.maximum_window.get());

@@ -121,7 +121,7 @@ impl<T: Transport> Client<T> {
             StartUpload::Resume => {
                 self.open_existing(path, access, &AttrPatch::default())
                     .await?;
-                let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
+                let handle = self.changes.last_handle()?;
                 self.cut_back(path, &handle, checkpoint.offset).await?;
             }
             StartUpload::Exclusive(witness) => {
@@ -133,7 +133,7 @@ impl<T: Transport> Client<T> {
                     .await?;
             }
         }
-        let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
+        let handle = self.changes.last_handle()?;
         self.send_file(path, &handle, source, options, &mut checkpoint.offset)
             .await?;
         Ok(checkpoint.offset.prefix())
@@ -216,8 +216,9 @@ impl<T: Transport> Client<T> {
             self.change(Prepared::fsync(path, handle)).await?;
         }
         // Some servers report a full disk or quota only here.
-        let id = self.ask(Prepared::close(path, handle), None).await?;
-        self.transient.retain(|other| &other.handle != handle);
+        let id = self
+            .changes
+            .close_transient(self.connection.active().await?, path, handle)?;
         self.accepted(id).await
     }
 
@@ -247,10 +248,11 @@ impl<T: Transport> Client<T> {
             } else if writes.stop.final_failure() || writes.pending.is_empty() {
                 return Ok(());
             } else {
-                self.step_watched(|session| {
-                    writes.absorb(session);
-                })
-                .await?;
+                self.connection
+                    .step_watched(&mut self.changes, |session| {
+                        writes.absorb(session);
+                    })
+                    .await?;
             }
         }
     }
@@ -267,7 +269,7 @@ impl<T: Transport> Client<T> {
         let mut filled = 0;
         while filled < buf.len() {
             if !self.is_usable() {
-                return Err(self.ended().await);
+                return Err(self.connection.ended().await);
             }
             let rest = &mut buf[filled..];
             let room = rest.len();
@@ -290,5 +292,5 @@ impl<T: Transport> Client<T> {
 }
 
 fn ended(result: &Res<()>) -> bool {
-    matches!(result, Err(fault) if fault.delivers_end())
+    matches!(result, Err(Fault::End(_)))
 }

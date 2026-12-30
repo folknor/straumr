@@ -2,29 +2,30 @@
 //!
 //! An operation can end at any await point: by an error, or because its future
 //! was dropped. Nothing that needs cleaning up is therefore held in a local
-//! variable. Open handles are in `transient`, an atomic upload is in `atomic`,
+//! variable. The ledger owns transient handles and any atomic upload,
 //! and the session knows every request. The next operation starts with
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 //!
 //! The same goes for what is known. What became of a change stays in `changes`
 //! until the call that asked for it returns, and what ended the session stays
-//! in `end` until some call has told it. The drivers wrap every public call in
+//! in the connection until some call has told it. The drivers wrap every public call in
 //! [`Client::begin`] and [`Operation::deliver`], which is where a call hands over
 //! what it knows. One that is dropped never gets there.
 
 mod file;
 pub use file::RemoteFile;
+mod life;
+pub(crate) use life::Attempt;
 mod connection;
 use connection::Connection;
 mod atomic;
 mod paths;
 mod prepared;
-use prepared::Prepared;
+pub(crate) use prepared::Prepared;
 pub(crate) mod transfer;
-use atomic::Atomic;
+
 use std::future::poll_fn;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use straumr_diagnostics::{Event, SftpEnd, report};
@@ -32,11 +33,10 @@ use straumr_diagnostics::{Event, SftpEnd, report};
 use straumr_time::Deadline;
 
 use crate::change::{
-    Changes, CloseDuty, CloseQueue, CreationCell, DroppedChanges, DroppedFile, DroppedFiles, Fate,
-    Mutation, Purpose, State, Step as AtomicStep,
+    Changes, CloseDuty, CreationCell, Decision, DroppedChanges, DroppedFile, DroppedFiles, Mutation,
 };
 use crate::error::{
-    Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result,
+    Capability, Change, Error, Expired, Failure, Fault, Frame, Limit, LocalOp, Op, Res, Result,
 };
 use crate::limits::{MAX_OUTSTANDING, UNSTATED_LIMIT};
 use crate::login::Verdict;
@@ -45,35 +45,10 @@ use crate::proto::{Extension, Extensions, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{
-    DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, SessionOptions, UploadCheckpoint, UploadOptions,
+    DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Length, Publication,
+    SessionOptions, UploadCheckpoint, UploadOptions,
 };
 use crate::{ForeignText, PathPair, RemoteName, RemotePath, SymlinkTarget};
-
-fn end_reason(error: &Error) -> SftpEnd {
-    match error {
-        Error::Connect(_) => SftpEnd::Connect,
-        Error::HostKey(_) => SftpEnd::HostKey,
-        Error::Authentication(_) => SftpEnd::Authentication,
-        Error::TimedOut { limit, .. } => SftpEnd::TimedOut(limit.kind()),
-        Error::Closed(_) => SftpEnd::Transport,
-        Error::Protocol { .. } => SftpEnd::Protocol,
-        _ => SftpEnd::Local,
-    }
-}
-
-#[test]
-fn exhausting_the_cleanup_reserve_is_a_local_end() {
-    assert_eq!(
-        end_reason(&Error::LimitExceeded(Limit::Cleanup)),
-        SftpEnd::Local
-    );
-}
-
-enum End {
-    Waiting(Deadline),
-    Finished(Error),
-}
 
 enum LocalWait<'a, 'b> {
     BeforeSettlement,
@@ -153,61 +128,37 @@ pub enum FileEvidence {
     Failed(Status),
 }
 
-enum Phase {
-    Opening,
-    Running { idle_left: Duration },
-}
-
 pub(crate) struct Client<T: Transport> {
     evidence: Option<FileEvidence>,
-    pub(crate) connection: Connection<T>,
+    connection: Connection<T>,
     options: SessionOptions,
     limits: crate::LimitNegotiation,
-    dropped_files: Arc<DroppedFiles>,
-    // Each public file owns one weak reference until explicit close or adoption.
-    file_permits: Arc<()>,
-    /// Handles opened by an operation for its own use.
-    transient: Vec<DroppedFile>,
-    /// The changes asked for, those of dropped calls and files included.
     changes: Changes,
-    atomic: Option<Atomic>,
-    interrupted: Option<InterruptedUpload>,
-}
-
-/// A wait of the driver. However it ends, dropped futures included, no timer
-/// outlives it, and with `since` the time spent counts as idle.
-///
-/// If the session has ended and its process is still being waited for, dropping
-/// the future ends that: what is known by then is kept, and the process stopped.
-struct Wait<'a, T: Transport> {
-    client: &'a mut Client<T>,
-    since: Option<Instant>,
-    /// Whether the wait came to its own end.
-    over: bool,
-}
-
-impl<T: Transport> Drop for Wait<'_, T> {
-    fn drop(&mut self) {
-        self.client.connection.transport.disarm();
-        if let Some(since) = self.since {
-            let transport = &self.client.connection.transport;
-            let spent = transport.now().saturating_duration_since(since);
-            self.client.account(spent);
-        }
-        if !self.over {
-            self.client.cut_words_short();
-        }
-    }
 }
 
 /// However it goes: an opened session, or an opening that failed or was given up.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
-        self.abort();
+        self.connection.abort(&mut self.changes);
     }
 }
 
 impl<T: Transport> Client<T> {
+    pub(crate) fn messages(&self) -> ForeignText {
+        self.connection.messages()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn transport(&self) -> &T {
+        self.connection.transport()
+    }
+
+    async fn step(&mut self) -> Res<()> {
+        self.connection
+            .step_watched(&mut self.changes, |_| {})
+            .await
+    }
+
     pub(crate) fn id(&self) -> straumr_diagnostics::SessionId {
         self.connection.session.id()
     }
@@ -225,18 +176,15 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) fn set_deadline(&mut self, timeout: Duration) {
-        self.connection.deadline = Deadline::after(self.connection.transport.now(), timeout);
+        self.connection.set_deadline(timeout);
     }
 
     fn is_usable(&self) -> bool {
-        self.connection.session.is_usable()
+        self.connection.live()
     }
 
     pub(crate) fn interrupted_upload(&self) -> Option<InterruptedUpload> {
-        match &self.atomic {
-            Some(atomic) => Some(atomic.record()),
-            None => self.interrupted.clone(),
-        }
+        self.changes.interrupted()
     }
 
     // The edge to the caller.
@@ -248,22 +196,25 @@ impl<T: Transport> Client<T> {
     /// A public call begins.
     pub(crate) fn begin(&mut self) -> Operation<'_, T> {
         // It can have ended since the last call.
-        self.begin_after(Self::notice_end_ahead)
+        self.begin_after(T::look_ahead)
     }
 
     /// The close of the session begins. A server that has closed its output already is no failure
     /// then: ours is still to be closed, and that says whether all of it was taken.
     #[cfg(feature = "tokio")]
     pub(crate) fn begin_last(&mut self) -> Operation<'_, T> {
-        self.begin_after(Self::notice_end)
+        self.begin_after(T::take_end)
     }
 
-    fn begin_after(&mut self, notice: impl FnOnce(&mut Self)) -> Operation<'_, T> {
+    fn begin_after(
+        &mut self,
+        notice: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>,
+    ) -> Operation<'_, T> {
         self.evidence = None;
         // First, so that they are closed before what this call asks for.
-        self.adopt_dropped_files();
+        self.changes.adopt(self.is_usable());
         let receipts = self.changes.begin();
-        notice(self);
+        self.connection.notice(&mut self.changes, notice);
         Operation {
             client: self,
             receipts,
@@ -272,21 +223,18 @@ impl<T: Transport> Client<T> {
 
     /// Whether another call can be of use, asked between two.
     pub(crate) fn looks_usable(&self) -> bool {
-        self.is_usable() && !self.connection.transport.is_broken()
+        self.connection.looks_usable()
     }
 
     pub(crate) fn take_dropped_changes(&mut self) -> DroppedChanges {
-        self.apply();
-        self.adopt_dropped_files();
-        let mut dropped = self.changes.take();
+        self.changes.apply(&mut self.connection.session);
+        self.changes.adopt(self.is_usable());
+        let dropped = self.changes.take();
         if dropped.forgotten.get() != 0 {
             report!(Event::SftpChangesForgotten {
                 session: self.connection.session.id(),
                 count: dropped.forgotten.get()
             });
-        }
-        if let Some(atomic) = &self.atomic {
-            dropped.uploads.push(atomic.record());
         }
         dropped
     }
@@ -306,13 +254,9 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Queue a request. Everything but the closes of cleaning up goes through
-    /// here. Without a failure this does not wait.
+    /// Queue an ordinary request. Only a failure can make this wait.
     async fn admit<R>(&mut self, request: Call<'_, R>) -> Res<Ticket<R>> {
-        if !self.is_usable() {
-            return Err(self.ended().await);
-        }
-        Ok(self.connection.session.request(request)?)
+        Ok(self.connection.active().await?.request(request)?)
     }
 
     async fn call<R>(&mut self, request: Call<'_, R>) -> Res<(Op, std::result::Result<R, Status>)> {
@@ -322,52 +266,6 @@ impl<T: Transport> Client<T> {
 
     // Changes.
 
-    /// Take in the replies to changes that wait, as far as they are here, in
-    /// whatever order they came. Nothing else takes those replies.
-    fn apply(&mut self) {
-        while self.connection.session.has_replies() {
-            let session = &mut self.connection.session;
-            let Some((step, fate)) = self.changes.resolve(|ticket, change| {
-                Some(match session.take_answer(ticket)? {
-                    Err(status) => status.into(),
-                    Ok(answer) => {
-                        if let Answer::Handle(handle) = answer {
-                            let Mutation::Open { path, options, .. } = change else {
-                                unreachable!("only opens return handles")
-                            };
-                            self.transient.push(DroppedFile {
-                                path: path.clone(),
-                                duty: CloseDuty::for_file(*options),
-                                handle,
-                            });
-                        }
-                        Fate::Done
-                    }
-                })
-            }) else {
-                return;
-            };
-            if let Some(step) = step {
-                self.move_on(step, &fate);
-            }
-        }
-    }
-
-    /// Enter the closes of files that were dropped since this was last done.
-    fn adopt_dropped_files(&mut self) {
-        let dropped = std::mem::take(&mut *self.dropped_files.lock());
-        for (file, _permit) in dropped {
-            self.changes.file_dropped(
-                file,
-                if self.is_usable() {
-                    CloseQueue::Available
-                } else {
-                    CloseQueue::Ended
-                },
-            );
-        }
-    }
-
     /// Ask for a change. Its entry is there once the request is queued, with
     /// nothing in between that waits.
     async fn ask(
@@ -375,54 +273,9 @@ impl<T: Transport> Client<T> {
         prepared: Prepared<'_>,
         cell: Option<CreationCell>,
     ) -> Res<crate::ChangeId> {
-        let ticket = self.admit(prepared.call()).await?;
-        let change = prepared.receipt();
-        // An atomic upload accounts for all it does by itself.
-        let listed = self.atomic.is_none();
-        let state = State::Waiting(ticket);
-        Ok(self.changes.push(
-            change,
-            cell.map_or(
-                if listed {
-                    Purpose::Report
-                } else {
-                    Purpose::Internal
-                },
-                Purpose::Creation,
-            ),
-            state,
-        ))
-    }
-
-    /// Wait for the answer to a change of this call.
-    async fn answer(&mut self, id: crate::ChangeId) -> Res<std::result::Result<(), Fate>> {
-        let mut fault = None;
-        loop {
-            self.apply();
-            let Some(entry) = self.changes.get(id) else {
-                return Err(Error::Internal(crate::InternalFault::MissingEntry).into());
-            };
-            match &entry.state {
-                State::Final(Fate::Done) => return Ok(Ok(())),
-                State::Final(fate @ Fate::Refused(..)) => return Ok(Err(fate.clone())),
-                State::Final(Fate::Unknown) if entry.is_listed() => {
-                    let change = entry.change.clone();
-                    let fault = match fault {
-                        Some(fault) => fault,
-                        None => self.ended().await,
-                    };
-                    return Err(fault.within(|source| Error::Unconfirmed { change, source }));
-                }
-                State::Final(_) => {
-                    return Err(match fault {
-                        Some(fault) => fault,
-                        None => self.ended().await,
-                    });
-                }
-                State::Queued(_) | State::Waiting(_) => {}
-            }
-            fault = self.step().await.err();
-        }
+        Ok(self
+            .changes
+            .ask(self.connection.active().await?, prepared, cell)?)
     }
 
     /// Ask for a change and wait for the answer.
@@ -432,30 +285,21 @@ impl<T: Transport> Client<T> {
     }
 
     async fn accepted(&mut self, id: crate::ChangeId) -> Res<()> {
-        match self.answer(id).await? {
-            Ok(()) => Ok(()),
-            Err(fate) => Err(self.refusal(id, fate, None)),
-        }
-    }
-
-    fn refusal(&self, id: crate::ChangeId, fate: Fate, subject: Option<&RemotePath>) -> Fault {
-        match (self.changes.get(id), fate) {
-            (Some(entry), Fate::Refused(code, message)) => Error::Status {
-                code,
-                message,
-                operands: matches!(
-                    entry.change,
-                    Mutation::Rename { .. }
-                        | Mutation::PosixRename { .. }
-                        | Mutation::HardLink { .. }
-                        | Mutation::Symlink { .. }
-                )
-                .then(|| Box::new(entry.change.clone())),
-                operation: entry.change.operation(),
-                path: subject.unwrap_or_else(|| entry.change.path()).clone(),
+        loop {
+            self.changes.apply(&mut self.connection.session);
+            match self.changes.decision(id)? {
+                Decision::Accepted => return Ok(()),
+                Decision::Ended(change) => {
+                    let fault = self.connection.ended().await;
+                    return Err(match change {
+                        Some(change) => fault.within(Frame::Unconfirmed(change)),
+                        None => fault,
+                    });
+                }
+                // A reply read in the same poll as a failure takes priority.
+                // The connection retains the end until a call delivers it.
+                Decision::Waiting => drop(self.step().await),
             }
-            .into(),
-            _ => Error::Internal(crate::InternalFault::MissingRequest).into(),
         }
     }
 
@@ -476,7 +320,11 @@ impl<T: Transport> Client<T> {
             LocalWait::WriteSink => LocalOp::WriteSink,
             LocalWait::BeforeSettlement => LocalOp::OpenSource,
         };
-        let LocalResult::Ready(result) = self.guarded(mode, poll).await? else {
+        let LocalResult::Ready(result) = self
+            .connection
+            .guarded(&mut self.changes, mode, poll)
+            .await?
+        else {
             return Ok(None);
         };
         result.map(Some).map_err(|source| {
@@ -500,107 +348,6 @@ impl<T: Transport> Client<T> {
             .ok_or_else(|| Error::Internal(crate::InternalFault::UnexpectedStop).into())
     }
 
-    /// Poll something local until it is ready or the hard deadline has passed.
-    /// As with a reply, what is ready counts even if the time ran out while it
-    /// was asked.
-    ///
-    /// Data that has arrived is delivered even if the session has ended or ends
-    /// meanwhile. Nothing more is read for a session that has.
-    async fn guarded<R>(
-        &mut self,
-        mut mode: LocalWait<'_, '_>,
-        mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Res<LocalResult<std::io::Result<R>>> {
-        enum Over {
-            Late,
-            Ended,
-            /// More data could not be sent.
-            Mute,
-        }
-        let hard = self.connection.deadline;
-        let limited = hard != Deadline::NEVER;
-        let result = {
-            let mut wait = Wait {
-                client: self,
-                since: None,
-                over: false,
-            };
-            let result = poll_fn(|cx| {
-                loop {
-                    let client = &mut *wait.client;
-                    if limited && hard.passed(client.connection.transport.now()) {
-                        return Poll::Ready(Err(Over::Late));
-                    }
-                    if !matches!(mode, LocalWait::BeforeSettlement) && client.is_usable() {
-                        let result = client
-                            .connection
-                            .transport
-                            .pump(cx, &mut client.connection.session);
-                        mode.absorb(&mut client.connection.session);
-                        if let Err(error) = result {
-                            client.end_with(Reason::Transport(error));
-                            if matches!(mode, LocalWait::Source(_)) {
-                                return Poll::Ready(Err(Over::Ended));
-                            }
-                        }
-                        if matches!(&mode, LocalWait::Source(writes) if writes.stopped()) {
-                            return Poll::Ready(Ok(LocalResult::WriteRefused));
-                        }
-                        if matches!(mode, LocalWait::Source(_))
-                            && client.connection.transport.is_broken()
-                        {
-                            return Poll::Ready(Err(Over::Mute));
-                        }
-                    }
-                    if let Poll::Ready(local) = poll(cx) {
-                        // Blocking drivers poll once. Retry here so each interrupt
-                        // passes through the deadline and watch checks again.
-                        if matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
-                            continue;
-                        }
-                        return Poll::Ready(Ok(LocalResult::Ready(local)));
-                    }
-                    // Last, so that what is ready at once needs no timer. The process
-                    // of a session that has ended is not left to itself, however long
-                    // this takes. The wait for it ends no later.
-                    if client.poll_words(cx).is_ready()
-                        && limited
-                        && client
-                            .connection
-                            .transport
-                            .poll_deadline(cx, hard)
-                            .is_ready()
-                    {
-                        return Poll::Ready(Err(Over::Late));
-                    }
-                    return Poll::Pending;
-                }
-            })
-            .await;
-            wait.over = true;
-            result
-        };
-        match result {
-            Ok(local) => Ok(local),
-            Err(Over::Late) if self.is_usable() => {
-                Err(self.fail(Reason::Timeout(Expired::Deadline)).await)
-            }
-            // The session ended over something else, which is still to be told.
-            Err(Over::Late) => {
-                Err(timed_out(Expired::Deadline, self.connection.session.id()).into())
-            }
-            Err(Over::Ended) => Err(self.ended().await),
-            // Take the replies that still come. The end follows them, or the
-            // idle timeout.
-            Err(Over::Mute) => loop {
-                self.step_watched(|session| {
-                    mode.absorb(session);
-                })
-                .await?;
-            },
-        }
-    }
-
     /// Finish with whatever dropped operations left behind, before a new one
     /// begins or is found to be a mistake. A failure here is no fault of the new one, which has asked for
     /// nothing yet.
@@ -611,13 +358,11 @@ impl<T: Transport> Client<T> {
 
     /// An operation that begins too late leaves no trace.
     async fn check_deadline(&mut self) -> Res<()> {
-        if self.connection.deadline != Deadline::NEVER
-            && self
+        if self.connection.late() {
+            return Err(self
                 .connection
-                .deadline
-                .passed(self.connection.transport.now())
-        {
-            return Err(self.fail(Reason::Timeout(Expired::Deadline)).await);
+                .fail(&mut self.changes, Reason::Timeout(Expired::Deadline))
+                .await);
         }
         Ok(())
     }
@@ -629,14 +374,18 @@ impl<T: Transport> Client<T> {
     /// the same poll that takes a reply.
     async fn settle_before(&mut self, end: Option<crate::ChangeId>) -> Res<()> {
         if !self.is_usable() {
-            return Err(self.ended().await);
+            return Err(self.connection.ended().await);
         }
         // Before `release`, which gives up on every request without an answer.
         self.settle_changes().await?;
-        if let Err(error) = self.release() {
-            return Err(self.fail(Reason::Local(error)).await);
+        if let Err(error) = self.changes.release(&mut self.connection.session) {
+            return Err(self
+                .connection
+                .fail(&mut self.changes, Reason::Local(error))
+                .await);
         }
-        self.remove_temporary().await?;
+        self.changes
+            .remove_temporary(&mut self.connection.session)?;
         self.settle_changes().await?;
         while self.connection.session.outstanding().get() > 0 {
             self.step().await?;
@@ -644,7 +393,7 @@ impl<T: Transport> Client<T> {
         // Together, or each file would cost a round trip. A round starts with no
         // request open, so as many fit as a session takes.
         loop {
-            self.adopt_dropped_files();
+            self.changes.adopt(self.is_usable());
             let session = &mut self.connection.session;
             let sent = self.changes.send_queued(end, MAX_OUTSTANDING, |handle| {
                 session.request(calls::close(handle).erase())
@@ -655,9 +404,9 @@ impl<T: Transport> Client<T> {
             self.settle_changes().await?;
         }
         // All is answered, but nothing can be asked any more.
-        self.notice_end();
+        self.connection.notice(&mut self.changes, T::take_end);
         if !self.is_usable() {
-            return Err(self.ended().await);
+            return Err(self.connection.ended().await);
         }
         Ok(())
     }
@@ -665,35 +414,12 @@ impl<T: Transport> Client<T> {
     /// Wait until every change that was asked for has its answer.
     async fn settle_changes(&mut self) -> Res<()> {
         loop {
-            self.apply();
+            self.changes.apply(&mut self.connection.session);
             if self.changes.waiting().next().is_none() {
                 return Ok(());
             }
             self.step().await?;
         }
-    }
-
-    /// Abandon all requests and close all transient handles.
-    ///
-    /// No result rests on how these closes turn out, and the server handles
-    /// them after every earlier request on the handle. If it refuses one it may
-    /// keep the handle until the connection ends; nothing more can be done.
-    fn release(&mut self) -> Result<()> {
-        self.connection.session.abandon_all()?;
-        while let Some(file) = self.transient.pop() {
-            if file.duty == CloseDuty::Report {
-                let prepared = Prepared::close(&file.path, &file.handle);
-                let ticket = self.connection.session.request(prepared.call())?;
-                self.changes.push(
-                    prepared.receipt(),
-                    Purpose::DroppedFile { duty: file.duty },
-                    State::Waiting(ticket),
-                );
-            } else {
-                self.connection.session.close_abandoned(&file.handle)?;
-            }
-        }
-        Ok(())
     }
 
     /// Clean up after an operation that opened something. How that goes does
@@ -704,7 +430,7 @@ impl<T: Transport> Client<T> {
             drop(self.settle_before(None).await);
         } else {
             // Collects the last words, if nobody has yet.
-            drop(self.ended().await);
+            drop(self.connection.ended().await);
         }
         result
     }
@@ -782,7 +508,10 @@ impl<T: Transport> Client<T> {
         let operation = LocalOp::WriteSink;
         while !data.is_empty() {
             let LocalResult::Ready(result) = self
-                .guarded(LocalWait::WriteSink, |cx| sink.poll_write(cx, data))
+                .connection
+                .guarded(&mut self.changes, LocalWait::WriteSink, |cx| {
+                    sink.poll_write(cx, data)
+                })
                 .await?
             else {
                 unreachable!("sink writes have no watch")
@@ -900,7 +629,7 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut UploadCheckpoint,
     ) -> Res<crate::ByteCount> {
         if !self.is_usable() {
-            return Err(self.ended().await);
+            return Err(self.connection.ended().await);
         }
         self.check_upload(path, options, checkpoint)?;
         let file = self.before_settling(open).await?;
@@ -913,45 +642,16 @@ impl<T: Transport> Client<T> {
 
     /// Nobody can ask after this, so what nobody has asked about is told here.
     pub(crate) async fn close(&mut self) -> Res<Option<Failure>> {
-        let mut report = None;
         let mut result = self.settle_before(None).await;
+        let mut report = None;
         if self.is_usable() {
-            let start = self.connection.transport.now();
-            let Bound { until, .. } =
-                self.bounded_deadline(start, self.options.shutdown_timeout.get());
-            let (transport, session) =
-                (&mut self.connection.transport, &mut self.connection.session);
-            let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
-            let late = matches!(closed, Ok(crate::transport::Close::Expired));
-            if let Err(error) = closed {
-                result = Err(self.fail(Reason::Transport(error)).await);
-            } else {
-                // Exit and EOF are independent. A descendant can hold stderr open
-                // past both deadlines. Never extend the shutdown budget for it.
-                let words = Deadline::after(transport.now(), self.options.last_words_timeout.get())
-                    .min(until);
-                let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
-                if snapshot.exit().is_some_and(|status| !status.success()) {
-                    report!(Event::SftpUnsuccessfulExit {
-                        session: session.id(),
-                        code: snapshot.exit_code().map(crate::model::ExitCode::get),
-                        signal: snapshot.signal().map(crate::model::SignalNumber::get)
-                    });
-                }
-                if snapshot.capture != crate::Capture::None {
-                    report = Some(snapshot);
-                }
-            }
-            self.die();
-            self.connection.transport.abort();
-            let session = self.connection.session.id();
-            self.report_end(SftpEnd::Closed);
-            // The observer is somebody else's code, and the process is stopped by now.
-            if late {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
-                    session,
-                    timeout: until.left(start),
-                });
+            match self
+                .connection
+                .shutdown(&mut self.changes, self.options.shutdown_timeout.get())
+                .await
+            {
+                Ok(snapshot) => report = snapshot,
+                Err(fault) => result = Err(fault),
             }
         }
         let dropped = self.take_dropped_changes();
@@ -964,43 +664,13 @@ impl<T: Transport> Client<T> {
                 source: None,
             }
             .into(),
-            Err(fault) => fault.within(|source| Error::Unsettled {
-                dropped,
-                source: Some(source),
-            }),
+            Err(fault) => fault.within(Frame::Unsettled(dropped)),
         })
-    }
-
-    /// Nobody uses this any more. It can have ended before, with nobody told yet.
-    fn abort(&mut self) {
-        self.notice_end();
-        self.cut_words_short();
-        self.die();
-        self.connection.transport.abort();
-        let reason = match &self.connection.end {
-            Some(End::Finished(error)) if matches!(self.connection.phase, Phase::Opening) => {
-                end_reason(&self.opening_error(error.clone()))
-            }
-            Some(End::Finished(error)) => end_reason(error),
-            Some(End::Waiting(_)) => SftpEnd::Transport,
-            None => SftpEnd::Dropped,
-        };
-        self.report_end(reason);
-    }
-}
-
-/// The handle of a file that the server says it has opened is always there.
-const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
-
-fn timed_out(limit: Expired, session: straumr_diagnostics::SessionId) -> Error {
-    Error::TimedOut {
-        limit,
-        failure: Failure::of(session),
     }
 }
 
 fn invalidates<R>(result: &Res<R>) -> bool {
-    matches!(result, Err(fault) if fault.error.invalidates_checkpoint())
+    matches!(result, Err(Fault::Call(error)) if error.invalidates_checkpoint())
 }
 
 fn refused(operation: Op, status: Status, path: &RemotePath) -> Fault {
@@ -1027,12 +697,11 @@ impl<T: Transport> Operation<'_, T> {
     /// A public call returns, in this very poll. The caller has its result, so
     /// nothing more has to be kept for it.
     pub(crate) fn deliver<R>(self, result: Res<R>) -> Result<R> {
-        self.client.notice_end();
+        self.client
+            .connection
+            .notice(&mut self.client.changes, T::take_end);
         self.client.changes.delivered(self.receipts);
-        self.client.cut_words_short();
-        result.map_err(|fault| {
-            self.client.connection.told |= fault.delivers_end();
-            fault.error
-        })
+        self.client.connection.cut_words_short();
+        result.map_err(|fault| self.client.connection.deliver(fault))
     }
 }

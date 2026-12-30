@@ -44,14 +44,7 @@ impl<T: Transport> Client<T> {
         options: OpenOptions,
         attrs: &AttrPatch,
     ) -> Res<()> {
-        let prepared = Prepared::open(path, options, attrs);
-        let ticket = self.admit(prepared.call()).await?;
-        let id = self.changes.push(
-            prepared.receipt(),
-            Purpose::Internal,
-            State::Waiting(ticket),
-        );
-        self.accepted(id).await
+        self.change(Prepared::open(path, options, attrs)).await
     }
 
     // Open files.
@@ -65,26 +58,25 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         // Settlement above drains previously surrendered permits before
         // another open can use one. A concurrent drop stays charged until adoption.
-        if Arc::weak_count(&self.file_permits) >= crate::session::MAX_OPEN_FILES {
-            return Err(Error::LimitExceeded(Limit::OpenFiles).into());
-        }
+        self.changes.check_capacity()?;
         let handle = if options.changes() {
             self.open_changing(path, options, attrs, None).await?;
             // From here on it is the caller's, in the poll that returns it.
-            self.transient.pop().ok_or(NO_HANDLE)?.handle
+            self.changes.transfer()?
         } else if options.writes() {
             self.open_existing(path, options, attrs).await?;
-            self.transient.pop().ok_or(NO_HANDLE)?.handle
+            self.changes.transfer()?
         } else {
             match self.call(calls::open(path, options, attrs)).await? {
                 (_, Ok(handle)) => handle,
                 (op, Err(status)) => return Err(refused(op, status, path)),
             }
         };
+        let (dropped_files, permit) = self.changes.register();
         Ok(RemoteFile {
             handle,
-            dropped_files: Arc::downgrade(&self.dropped_files),
-            permit: Some(Arc::downgrade(&self.file_permits)),
+            dropped_files,
+            permit: Some(permit),
             path: path.clone(),
             options,
         })
@@ -146,25 +138,7 @@ impl<T: Transport> Client<T> {
     pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<crate::ChangeId> {
         self.check_file(&file)?;
         file.permit = None;
-        let change = Mutation::CloseFile {
-            path: file.path.clone(),
-        };
-        // Nothing depends on the close of a file that was only read.
-        let listed = file.options.writes();
-        let state = if self.is_usable() {
-            State::Queued(file.handle.clone())
-        } else {
-            State::Final(Fate::NotSent)
-        };
-        Ok(self.changes.push(
-            change,
-            if listed {
-                Purpose::Report
-            } else {
-                Purpose::Internal
-            },
-            state,
-        ))
+        Ok(self.changes.queue_close(&file, self.is_usable()))
     }
 
     pub(crate) async fn finish_close(&mut self, id: Result<crate::ChangeId>) -> Res<()> {
@@ -219,10 +193,7 @@ impl<T: Transport> Client<T> {
             if filled == 0 {
                 fault
             } else {
-                fault.within(|source| Error::PartialRead {
-                    delivered: crate::model::Delivered::new(filled),
-                    source,
-                })
+                fault.within(Frame::PartialRead(crate::model::Delivered::new(filled)))
             }
         })?;
         Ok(crate::model::Delivered::new(filled))
@@ -253,10 +224,7 @@ impl<T: Transport> Client<T> {
         for chunk in data.chunks(self.write_chunk(&file.handle)?.get()) {
             let confirmed = match entry {
                 None => crate::Confirmed::new(0),
-                Some(id) => match self.changes.get(id).map(|entry| &entry.change) {
-                    Some(Mutation::Write { progress, .. }) => progress.confirmed(),
-                    _ => return Err(Error::Internal(crate::InternalFault::MissingEntry).into()),
-                },
+                Some(id) => self.changes.confirmed(id)?,
             };
             let result = self
                 .write_part(
@@ -270,13 +238,11 @@ impl<T: Transport> Client<T> {
                 .await;
             match result {
                 Ok(()) => {}
-                Err(fault)
-                    if confirmed.get() == 0 || matches!(fault.error, Error::Unconfirmed { .. }) =>
-                {
+                Err(fault) if confirmed.get() == 0 || fault.unconfirmed() => {
                     return Err(fault);
                 }
                 Err(fault) => {
-                    return Err(fault.within(|source| Error::PartialWrite { confirmed, source }));
+                    return Err(fault.within(Frame::PartialWrite(confirmed)));
                 }
             }
         }
@@ -298,11 +264,11 @@ impl<T: Transport> Client<T> {
                 offset.advance(crate::ByteCount::new(confirmed.get()))?,
                 chunk,
             );
-            let ticket = self.admit(request.erase()).await?;
             self.changes.write_on(
                 id,
                 crate::Submitted::new(confirmed.get() + chunk.len() as u64),
-                ticket,
+                self.connection.active().await?,
+                request,
             )?;
             id
         } else {

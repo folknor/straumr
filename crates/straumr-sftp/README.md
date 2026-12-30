@@ -206,6 +206,13 @@ truncation even after all requests succeeded. `Failure::write_diagnostics`
 copies that tail synchronously to a sink you choose and reports write errors.
 Treat the bytes as untrusted.
 
+`Failure::process` holds the child report. It is absent for `from_io`. Within
+that report, `termination` distinguishes a pending wait, an exit and a failed
+wait. The optional `capture` holds the stderr reader's state, retention and
+text. It is absent when stderr was redirected. Use `failure.message()` for the
+retained text and `failure.io()` for the first I/O error across the transport,
+reader and wait. A cleanup failure stays separate in the child report.
+
 `from_command_with_stderr` gives the child your handle directly. You own
 rotation, quotas and any pipe reader. A full pipe can stall the child and
 descendants can keep writing after the session closes.

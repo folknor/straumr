@@ -194,7 +194,7 @@ fn check_dead(error: Error) {
         panic!("{error:?}")
     };
     assert_eq!(
-        failure.io.as_ref().unwrap().source.kind(),
+        failure.io().unwrap().source.kind(),
         ErrorKind::ConnectionAborted
     );
     let told = Event::SftpPipeFailed {

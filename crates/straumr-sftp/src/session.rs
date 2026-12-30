@@ -304,7 +304,8 @@ impl Completion {
 /// The client side of one SFTP connection.
 pub struct Session {
     id: SessionId,
-    decoder: Decoder,
+    /// A framing error consumes the decoder. Completed replies remain readable.
+    decoder: Option<Decoder>,
     request_limit: usize,
     /// Output handed over when the first byte of an unfinished frame arrived.
     partial_sent: Option<Arrival>,
@@ -319,7 +320,6 @@ pub struct Session {
     reply_bytes: usize,
     extensions: Option<Extensions>,
     completed: crate::ReplyCount,
-    ended: bool,
     /// The bytes of the opening message.
     opening: OutputPosition,
 }
@@ -335,7 +335,7 @@ impl fmt::Debug for Session {
             .field("pending", &self.awaiting)
             .field("replies", &(self.slots.len() - self.awaiting))
             .field("completed", &self.completed)
-            .field("ended", &self.ended)
+            .field("ended", &!self.is_usable())
             .finish_non_exhaustive()
     }
 }
@@ -373,7 +373,7 @@ impl Session {
             request_limit: proto::MAX_PACKET,
             opening: OutputPosition(output.len() as u64),
             id,
-            decoder: Decoder::default(),
+            decoder: Some(Decoder::default()),
             partial_sent: None,
             deferred: None,
             output,
@@ -385,7 +385,6 @@ impl Session {
             reply_bytes: 0,
             extensions: None,
             completed: crate::ReplyCount::default(),
-            ended: false,
         }
     }
 
@@ -397,11 +396,7 @@ impl Session {
 
     /// Whether this session can continue exchanging messages.
     pub fn is_usable(&self) -> bool {
-        !self.ended
-    }
-
-    pub(crate) fn end(&mut self) {
-        self.ended = true;
+        self.decoder.is_some()
     }
 
     /// Whether the server has answered the opening message.
@@ -485,7 +480,7 @@ impl Session {
     /// Queue a request. Replies that nobody has taken count against the limit
     /// of [`MAX_OUTSTANDING`] too.
     pub fn request<R>(&mut self, call: Call<'_, R>) -> Result<Ticket<R>> {
-        if self.ended {
+        if !self.is_usable() {
             return Err(Error::Disconnected);
         }
         if !self.is_ready() {
@@ -509,7 +504,7 @@ impl Session {
 
     /// Build the close of a handle whose owner is gone.
     pub fn close_abandoned(&mut self, handle: &Handle) -> Result<()> {
-        if self.ended {
+        if !self.is_usable() {
             return Err(Error::Disconnected);
         }
         if !self.is_ready() {
@@ -604,13 +599,15 @@ impl Session {
     }
 
     fn receive_checked(&mut self, bytes: &mut &[u8], arrival: &Arrival) -> Result<()> {
-        if self.ended {
+        if !self.is_usable() {
             return Err(Error::Disconnected);
         }
         let result = self
             .receive_inner(bytes, arrival)
             .map_err(|error| error.in_session(self.id()));
-        self.ended = result.is_err();
+        if result.is_err() {
+            self.decoder = None;
+        }
         result
     }
 
@@ -637,7 +634,12 @@ impl Session {
             let first = self.partial_sent.take().unwrap_or_else(|| arrival.clone());
             let message = if let Some(saved) = self.deferred.take() {
                 *saved
-            } else if let Some(message) = self.decoder.next_message(bytes)? {
+            } else if let Some(message) = self
+                .decoder
+                .as_mut()
+                .ok_or(Error::Disconnected)?
+                .next_message(bytes)?
+            {
                 message
             } else {
                 self.partial_sent = Some(first);
@@ -800,7 +802,9 @@ impl Session {
     /// Hand back the buffer of a [`Answer::Data`] once its bytes are used, so
     /// a later read reply is decoded into it rather than into a new one.
     pub fn recycle(&mut self, data: Vec<u8>) {
-        self.decoder.recycle(data);
+        if let Some(decoder) = &mut self.decoder {
+            decoder.recycle(data);
+        }
     }
 
     fn remove_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<Answer, Status>> {
