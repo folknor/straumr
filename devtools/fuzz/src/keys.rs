@@ -225,10 +225,22 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
             marks.reached("explicit");
         }
     }
-    if let Ok(point) = EcPublicKey::from_sec1(CurveId::P256, data) {
+    let parsed = EcPublicKey::from_sec1(CurveId::P256, data);
+    let strict = EcPublicKey::from_uncompressed_sec1(CurveId::P256, data);
+    assert_eq!(
+        strict.ok().map(|p| p.to_sec1()),
+        parsed
+            .as_ref()
+            .ok()
+            .map(EcPublicKey::to_sec1)
+            .filter(|p| p == data)
+    );
+    if let Ok(point) = parsed {
         let whole = point.to_sec1();
         assert_eq!(whole[1..data.len().min(33)], data[1..data.len().min(33)]);
         assert!(data == whole || data.len() == 33);
+        let strict = EcPublicKey::from_uncompressed_sec1(CurveId::P256, &whole);
+        assert_eq!(strict.map(|p| p.to_sec1()), Ok(whole.clone()));
         let again = EcPublicKey::from_sec1(CurveId::P256, &whole);
         assert_eq!(again.map(|point| point.to_sec1()), Ok(whole));
         marks.reached("point");

@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 /// Geometry only. The coordinates still need to be checked on their curve.
+#[derive(Clone, Copy)]
 pub(super) enum Sec1Point<'a> {
     Compressed { odd: bool, x: &'a [u8] },
     Uncompressed { x: &'a [u8], y: &'a [u8] },

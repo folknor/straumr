@@ -31,6 +31,7 @@ const READERS: &[(&str, Evidence)] = &[
     ("EcdsaSignature::from_der", Mark("keys", "signature")),
     ("CurveId::from_ec_parameters_der", Mark("keys", "explicit")),
     ("EcPublicKey::from_sec1", Mark("keys", "point")),
+    ("EcPublicKey::from_uncompressed_sec1", Mark("keys", "point")),
     (
         "SubjectPublicKeyInfo::from_der",
         Through("AnyPublicKey::from_spki_der"),

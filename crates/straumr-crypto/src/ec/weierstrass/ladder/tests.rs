@@ -540,6 +540,57 @@ fn jacobian_add_affine_branches() {
 use crate::ct::ConstantTimeLess;
 use crate::ec::curves::{CurveId, for_each_engine};
 
+/// Visit [(2j+1) B^i]G in storage order and return [B^windows]G.
+/// RCB Algorithm 1 throughout, with no dependence on the stored table.
+fn derive_table<C: CurveParams<L>, const L: usize>(
+    c: &Engine<C, L>,
+    mut visit: impl FnMut(usize, usize, super::Point<C, L>),
+) -> super::Point<C, L> {
+    let mut base = c.generator();
+    for i in 0..C::N_BITS.div_ceil(C::WIDTH) {
+        let step = c.add_general(&base, &base);
+        let mut p = base;
+        for j in 0..1 << (C::WIDTH - 1) {
+            visit(i, j, p);
+            p = c.add_general(&p, &step);
+        }
+        for _ in 0..C::WIDTH {
+            base = c.add_general(&base, &base);
+        }
+    }
+    base
+}
+
+/// Print the Rust constants with `brokkr test -p straumr-crypto --sweep all generate_prime_tables`.
+#[test]
+#[ignore = "prints the generator tables"]
+#[allow(
+    clippy::print_stdout,
+    reason = "the generated Rust source is the output"
+)]
+fn generate_prime_tables() {
+    for_each_engine!(emit);
+    fn emit<C: CurveParams<L>, const L: usize>(id: CurveId, c: &Engine<C, L>) {
+        let entry = |p: &super::Point<C, L>| {
+            let (x, y) = c.to_affine(p).unwrap();
+            std::format!(
+                "Entry {{ x: Field::from_limbs({:#018x?}), y: Field::from_limbs({:#018x?}) }}",
+                c.to_mont(&x).as_limbs(),
+                c.to_mont(&y).as_limbs()
+            )
+        };
+        let len = C::N_BITS.div_ceil(C::WIDTH) << (C::WIDTH - 1);
+        println!(
+            "#[rustfmt::skip]\npub(in crate::ec) static TABLE: [Entry<{id:?}Params, {L}>; {len}] = ["
+        );
+        let top = derive_table(c, |_, _, p| println!("    {},", entry(&p)));
+        println!(
+            "];\npub(in crate::ec) const TOP: Entry<{id:?}Params, {L}> = {};",
+            entry(&top)
+        );
+    }
+}
+
 /// Derive every stored Montgomery pair from G with RCB Algorithm 1.
 /// Cross multiplication also checks both signs of every table lookup.
 #[test]
@@ -553,29 +604,20 @@ fn gen_table_matches_computed() {
             assert_eq!(c.mul(&entry.x, &p.z), p.x);
             assert_eq!(c.mul(&entry.y, &p.z), p.y);
         };
-        let mut base = c.generator();
-        for i in 0..C::N_BITS.div_ceil(C::WIDTH) {
+        let base = derive_table(c, |i, j, p| {
             let row = Engine::<C, L>::window(i);
-            let step = c.add_general(&base, &base);
-            let mut p = base;
-            for (j, entry) in row.iter().enumerate() {
-                validate(entry, &p);
-                for sign in 0..2 {
-                    let (x, y) = gather_affine(
-                        row,
-                        Digit {
-                            index: j as u64,
-                            neg: mask_from_bit(sign),
-                        },
-                    );
-                    validate(&Entry { x, y }, &if sign == 0 { p } else { c.negate(&p) });
-                }
-                p = c.add_general(&p, &step);
+            validate(&row[j], &p);
+            for sign in 0..2 {
+                let (x, y) = gather_affine(
+                    row,
+                    Digit {
+                        index: j as u64,
+                        neg: mask_from_bit(sign),
+                    },
+                );
+                validate(&Entry { x, y }, &if sign == 0 { p } else { c.negate(&p) });
             }
-            for _ in 0..C::WIDTH {
-                base = c.add_general(&base, &base);
-            }
-        }
+        });
         validate(&C::TOP, &base);
     }
 }
@@ -605,8 +647,10 @@ fn signed_ladders_against_unsigned_oracle() {
         for _ in 0..64 {
             inputs.push(Uint::from_limbs(core::array::from_fn(|_| seed.word())));
         }
-        // Include the final doubling when n+d0 is a multiple of 2B,
-        // and cancellation (the odd representative n for zero).
+        // A = B*q1 with q1 odd. Doubling needs A-d0 = n, so
+        // d0 = -(n mod B), k' = n + 2*d0, and floor(n/B) odd.
+        // This occurs at B=16 on P-256, both widths on P-384,
+        // neither on P-521. All cancel for the representative n.
         for b in [16, 1 << C::WIDTH] {
             let d = C::N.as_limbs()[0] % b;
             inputs.push(C::N.wrapping_sub(&Uint::from_u64(2 * d)));
