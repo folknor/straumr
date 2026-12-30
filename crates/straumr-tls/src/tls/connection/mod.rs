@@ -227,7 +227,6 @@ impl Connection {
         }
         let engines = &config.engines;
         let name = config.server_name.clone();
-        let blocks = engines.common.verification.verifier();
         let engine: Box<dyn SessionEngine> = match engines.plan.versions {
             // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
             // both versions in one ClientHello and pick the engine from the
@@ -246,7 +245,7 @@ impl Connection {
             signer_entropy: ConfigRng::new(&engines.rng),
             offer: Some(Arc::clone(&engines.plan)),
             received: 0,
-            blocks: blocks.is_some_and(|v| v.blocks()),
+            blocks: engines.common.verification.blocks(),
         })
     }
 

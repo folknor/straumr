@@ -33,17 +33,17 @@ use straumr_diagnostics::TlsSystemVerdict;
 pub(super) fn judge(
     server: &Server<'_>,
     accepted: &PlatformPath<'_>,
-    issuers: &IssuerPolicy,
-    policy: &SignaturePolicy,
+    leaf: crate::tls::pki::JudgedLeaf<'_>,
+    rules: &crate::tls::pki::ChainRules,
 ) -> Result<(), VerifierError> {
     let (said, verdict) = match accepted {
         PlatformPath::Machine(path) => (
             TlsSystemVerdict::Trusted,
-            judge_machine(server, path, issuers, policy),
+            judge_machine(server, path, rules.issuers(), rules.signatures()),
         ),
         PlatformPath::Supplied { path, anchor } => (
             TlsSystemVerdict::ExtraRoot,
-            judge_supplied(server, path, anchor, issuers, policy),
+            judge_supplied(server, path, anchor, leaf, rules),
         ),
     };
     if matches!(verdict, Err(VerifierError::Refused(_))) {
@@ -74,8 +74,8 @@ fn judge_supplied(
     server: &Server<'_>,
     path: &[Vec<u8>],
     anchor: &TrustAnchor,
-    issuers: &IssuerPolicy,
-    policy: &SignaturePolicy,
+    leaf: crate::tls::pki::JudgedLeaf<'_>,
+    rules: &crate::tls::pki::ChainRules,
 ) -> Result<(), VerifierError> {
     let chosen = server
         .sent
@@ -84,10 +84,10 @@ fn judge_supplied(
         .ok_or_else(|| PlatformError::failed(PlatformOperation::ReadPath, None))?;
     Ok(supplied_path(
         chosen,
+        leaf,
         server.time().instant(),
         server.judgement(),
-        issuers,
-        policy,
+        rules,
     )?)
 }
 
@@ -144,15 +144,37 @@ fn refused_path(
     let mut signature = None;
     let mut issuer = None;
     for (index, (chain, anchor)) in path.chains().enumerate() {
-        let bound = issuers.below(&crate::CertSha256(straumr_crypto::hash::sha256(anchor)));
+        let bound = issuers.rule(Some(&crate::CertSha256(straumr_crypto::hash::sha256(
+            anchor,
+        ))));
         let mut child = None;
-        for cert in chain {
+        for (position, cert) in chain.iter().enumerate() {
             let parts = Parts::of(cert);
             // Only the peer's own leaf is exempt. A Windows trust list's
             // first certificate counts as an authority too.
-            let own = index == 0 && child.is_none() && cert.as_slice() == server.chain().leaf();
-            if !own {
-                let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) else {
+            if index != 0 || position != 0 {
+                // Hold a peer-supplied intermediate on the chosen path to
+                // peer admission. The platform can also supply certificates
+                // from its own stores, including the anchor itself.
+                // The first certificate of a simple chain issues no certificate
+                // in that chain, even when its key must pass issuer policy.
+                let key = if position != 0
+                    && position + 1 < chain.len()
+                    && server.sent.first_sent(cert).is_some()
+                {
+                    match crate::tls::pki::decode_peer(
+                        cert,
+                        crate::x509::cert::PeerRole::Intermediate(
+                            policy,
+                            crate::x509::cert::ValidityCheck::Platform,
+                        ),
+                    ) {
+                        Ok(parsed) => parsed.key,
+                        Err(reason) => return Some(about(server, reason, cert)),
+                    }
+                } else if let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) {
+                    key
+                } else {
                     return Some(about(server, CertificateReason::DisallowedKey, cert));
                 };
                 if issuer.is_none() && bound.refuses(&key) {

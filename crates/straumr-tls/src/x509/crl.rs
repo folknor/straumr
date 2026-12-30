@@ -260,7 +260,8 @@ impl SerialIndex {
         ))
     }
 
-    fn contains(&self, der: &[u8], magnitude: &[u8]) -> bool {
+    fn contains(&self, der: &[u8], serial: &SerialNumber) -> bool {
+        let magnitude = serial.magnitude();
         self.0
             .binary_search_by(|range| der[range.clone()].cmp(magnitude))
             .is_ok()
@@ -368,7 +369,7 @@ impl<'a> Frame<'a> {
                 other => other,
             })?;
             has_extensions |= entry.has_extensions;
-            serials.push(SortedSerial::new(entry.magnitude));
+            serials.push(SortedSerial::new(entry.serial.magnitude()));
         }
         let extensions = Extensions::read_last_field(ExtensionsField::Crl, seq, 0)?;
         has_extensions |= !extensions.is_empty();
@@ -391,8 +392,7 @@ impl<'a> Frame<'a> {
 
 /// One of the `revokedCertificates`.
 struct Entry<'a> {
-    /// Of the serial number, without a sign pad.
-    magnitude: &'a [u8],
+    serial: straumr_crypto::der::UnsignedInteger<'a>,
     revocation_date: Time,
     reason: Option<RevocationReason>,
     has_extensions: bool,
@@ -401,9 +401,7 @@ struct Entry<'a> {
 impl<'a> Entry<'a> {
     fn read(list: &mut Reader<'a>, index: usize) -> Result<Self, CrlError> {
         let mut entry = list.read_sequence()?;
-        // Minimal DER, so one sign pad at most, as SerialNumber::read.
-        let body = entry.read_unsigned_integer()?.body();
-        let magnitude = SerialNumber::without_sign_pad(body);
+        let serial = entry.read_unsigned_integer()?;
         let revocation_date = read_time(TimeField::RevocationDate, &mut entry)?;
         let mut reason = None;
         // Most entries of most lists have none, and there are many entries.
@@ -444,7 +442,7 @@ impl<'a> Entry<'a> {
             }
         }
         Ok(Self {
-            magnitude,
+            serial,
             revocation_date,
             reason,
             has_extensions,
@@ -524,9 +522,9 @@ fn read_crl_extensions(
 
 fn read_number(value: &[u8]) -> Result<CrlNumber, Error> {
     let mut r = Reader::new(value);
-    let n = r.read_unsigned_integer()?.body();
+    let n = r.read_unsigned_integer()?;
     r.finish()?;
-    Ok(CrlNumber::from_magnitude(n))
+    Ok(CrlNumber::from_der_integer(n))
 }
 
 impl CertificateRevocationList {
@@ -699,7 +697,7 @@ impl CertificateRevocationList {
         while !rest.is_empty() {
             let entry = Entry::read_again(&mut rest);
             out.push(RevokedCertificate {
-                serial: SerialNumber::from_magnitude(entry.magnitude),
+                serial: SerialNumber::from_der_integer(entry.serial),
                 revocation_date: entry.revocation_date,
                 reason: entry.reason,
             });
@@ -707,14 +705,9 @@ impl CertificateRevocationList {
         out
     }
 
-    /// Whether the CRL lists this magnitude: a binary search of the index.
-    fn lists(&self, magnitude: &[u8]) -> bool {
-        self.0.serials.contains(self.0.signed.der(), magnitude)
-    }
-
     /// Checks whether the CRL lists this serial number.
     pub fn contains_serial(&self, serial: &SerialNumber) -> bool {
-        self.lists(serial.magnitude())
+        self.0.serials.contains(self.0.signed.der(), serial)
     }
 }
 

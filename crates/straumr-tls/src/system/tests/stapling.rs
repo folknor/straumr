@@ -226,11 +226,14 @@ fn the_staples_of_a_path_share_one_allowance() {
     let sent = crate::tls::CertChain::new(vec![der(&leaf); 33]).unwrap();
     let ocsp = vec![Some(delegated); 33];
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
-    let said = super::super::judge(
+    let said = super::judge(
         &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
         &PlatformPath::Machine(vec![first.to_vec(), second.to_vec()]),
-        &IssuerPolicy::accept_p256(),
-        &crate::signature_registry::SignaturePolicy::modern(),
+        &crate::tls::pki::ChainRules::new(
+            crate::signature_registry::SignaturePolicy::modern(),
+            Some(IssuerPolicy::accept_p256()),
+        )
+        .unwrap(),
     );
     let limit = Reason::Limit(crate::tls::PathLimit::Signatures);
     assert_eq!(said, refused_at(limit, None));
@@ -388,12 +391,15 @@ fn a_staple_that_is_passed_over_is_told() {
     let sent = crate::tls::CertChain::new(vec![der(&leaf); ocsp.len()]).unwrap();
     let name = crate::tls::ReferenceName::parse("server.example").unwrap();
     let (said, events) = observed(|| {
-        super::super::judge(
+        super::judge(
             &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
             // The second time around there is nothing new to tell.
             &PlatformPath::Machine(vec![path.to_vec(), path.to_vec()]),
-            &IssuerPolicy::accept_p256(),
-            &crate::signature_registry::SignaturePolicy::modern(),
+            &crate::tls::pki::ChainRules::new(
+                crate::signature_registry::SignaturePolicy::modern(),
+                Some(IssuerPolicy::accept_p256()),
+            )
+            .unwrap(),
         )
     });
     assert_eq!(said, Ok(()));

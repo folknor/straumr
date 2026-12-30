@@ -37,7 +37,8 @@ use checked::Frame;
 pub(crate) use checked::STRICT_READS;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, Processing, SubjectAltNames,
+    AdmissionError, CaConstraints, CertFields, ParsedCert, PeerError, PeerRole, Policies,
+    PolicyLimits, Processing, SubjectAltNames, ValidityCheck,
 };
 use inspection::IndexedExtensions;
 
@@ -182,12 +183,11 @@ impl<'a> Tbs<'a> {
 
     /// A serial number is not negative and has a magnitude of at most 20 octets.
     fn serial(&self) -> Result<SerialNumber, Error> {
-        let body = straumr_crypto::der::unsigned_integer(self.serial)?.body();
-        let magnitude = SerialNumber::without_sign_pad(body);
-        if magnitude.len() > crate::x509::limits::MAGNITUDE_OCTETS {
+        let integer = straumr_crypto::der::unsigned_integer(self.serial)?;
+        if integer.magnitude().len() > crate::x509::limits::MAGNITUDE_OCTETS {
             return Err(Error::Malformed(Fault::SerialTooLong));
         }
-        Ok(SerialNumber::from_magnitude(magnitude))
+        Ok(SerialNumber::from_der_integer(integer))
     }
 
     fn validity(&self) -> Result<Validity, Error> {

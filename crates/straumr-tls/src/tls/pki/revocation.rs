@@ -28,7 +28,9 @@ use crate::x509::{
 };
 
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, Time};
+#[cfg(test)]
+use crate::x509::Certificate;
+use crate::x509::{OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, Time};
 use alloc::boxed::Box;
 
 pub(crate) use crate::x509::ocsp::verify::Pair;
@@ -119,7 +121,6 @@ pub(super) fn check_staple(
 ) -> Result<(), CertificateReason> {
     use CertificateReason::OcspResponse as Refused;
     let check = |error: OcspCheckError| Refused(OcspRefusal::Check(error));
-    let unreadable = |error: crate::x509::Error| check(error.into());
     let response = staple
         .response
         .as_ref()
@@ -149,7 +150,9 @@ pub(super) fn check_staple(
         // The memo has the verdict alone, so after an answer from there it is read again.
         let parsed = match read {
             Some(parsed) => parsed,
-            None => Certificate::decode_checked(embedded.der).map_err(unreadable)?,
+            None => {
+                crate::x509::ocsp::verify::read_responder(embedded.der, opts.now).map_err(check)?
+            }
         };
         let responder = parsed.fields;
         rules

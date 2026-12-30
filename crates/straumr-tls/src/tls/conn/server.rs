@@ -99,7 +99,7 @@ impl ServerConfig {
         #[cfg(test)] chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     ) -> Self {
         ServerConfig {
-            request: Request13::new(&common.signature_policy, &common.issuer_policy),
+            request: Request13::new(common.rules.signatures(), common.rules.issuers()),
             common,
             identity,
             stapled_crl,

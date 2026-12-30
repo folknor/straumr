@@ -25,7 +25,10 @@ impl core::fmt::Debug for Magnitude {
 
 impl Magnitude {
     fn new(input: &[u8]) -> Self {
-        let value = straumr_crypto::der::integer_magnitude(input);
+        Self::copy(straumr_crypto::der::integer_magnitude(input))
+    }
+
+    fn copy(value: &[u8]) -> Self {
         let mut bytes = [0; MAGNITUDE_OCTETS];
         let Some(dest) = bytes.get_mut(..value.len()) else {
             return Self::Wide(value.into());
@@ -92,15 +95,13 @@ impl SerialNumber {
     /// The serial number in the body of an INTEGER, which has to be the shortest one for it
     /// and not negative.
     pub(super) fn from_integer(body: &[u8]) -> Result<Self, Error> {
-        let body = straumr_crypto::der::unsigned_integer(body)?.body();
-        Ok(Self::from_magnitude(body))
+        Ok(Self::from_der_integer(
+            straumr_crypto::der::unsigned_integer(body)?,
+        ))
     }
 
-    pub(super) fn without_sign_pad(bytes: &[u8]) -> &[u8] {
-        match bytes {
-            [0, rest @ ..] if !rest.is_empty() => rest,
-            _ => bytes,
-        }
+    pub(super) fn from_der_integer(integer: straumr_crypto::der::UnsignedInteger<'_>) -> Self {
+        Self(Magnitude::copy(integer.magnitude()))
     }
 
     /// Returns the unsigned big-endian magnitude.
@@ -132,6 +133,10 @@ impl IssuableNumber {
 }
 
 impl CrlNumber {
+    pub(super) fn from_der_integer(integer: straumr_crypto::der::UnsignedInteger<'_>) -> Self {
+        Self(Magnitude::copy(integer.magnitude()))
+    }
+
     /// Unsigned big-endian magnitude. Leading zeros are ignored and empty means zero.
     pub fn from_magnitude(bytes: &[u8]) -> Self {
         Self(Magnitude::new(bytes))

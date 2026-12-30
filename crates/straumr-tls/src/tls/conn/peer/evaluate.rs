@@ -28,41 +28,50 @@ fn server_verdict(
     admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
     judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
-    let policy = &common.signature_policy;
+    let policy = common.rules.signatures();
     let chain = evidence.chain();
     let stapled = evidence.stapled();
     let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
-    let key = if let Some(roots) = common.verification.roots() {
-        let trust = Trust::resolved(roots, &common.crls, policy, Some(&common.issuer_policy));
-        verify_server(
-            &trust,
-            chain.as_slice(),
+    let peer = crate::tls::PeerCertificates {
+        chain,
+        role: PeerRole::Server(crate::tls::config::ServerEvidence {
+            name,
+            check: common.verification.names(),
+            verification: common.verification.established(),
             stapled,
-            ServerIdentityCheck::Named(
-                name.ok_or(Error::MissingServerName)?,
-                common.verification.names(),
-            ),
-            now.as_ref().map_err(Clone::clone)?,
-            judgement,
-        )?
-    } else {
-        leaf_key(chain, policy)?
+            time: now.as_ref().ok(),
+        }),
+        judgement,
+    };
+    use crate::tls::trust::VerificationPlan;
+    let (key, extra) = match &common.verification {
+        VerificationPlan::Platform { delegate, .. } => {
+            return delegate.verify(&peer, &common.rules, admit);
+        }
+        VerificationPlan::Unchecked { extra } => {
+            let key = decode_peer(chain.leaf(), crate::x509::cert::PeerRole::Unchecked(policy))
+                .map_err(|reason| Error::from(Fault::at(reason, 0)))?
+                .key;
+            (key, extra)
+        }
+        VerificationPlan::Builtin { roots, extra, .. } => {
+            let trust = Trust::new(roots, &common.crls, &common.rules);
+            let key = verify_server(
+                &trust,
+                chain.as_slice(),
+                stapled,
+                ServerIdentityCheck::Named(
+                    name.ok_or(Error::MissingServerName)?,
+                    common.verification.names(),
+                ),
+                now.as_ref().map_err(Clone::clone)?,
+                judgement,
+            )?;
+            (key, extra)
+        }
     };
     admit(&key)?;
-    run_certificate_verifier(
-        common.verification.verifier(),
-        &crate::tls::PeerCertificates {
-            chain,
-            role: PeerRole::Server(crate::tls::config::ServerEvidence {
-                name,
-                check: common.verification.names(),
-                verification: common.verification.established(),
-                stapled,
-                time: now.as_ref().ok(),
-            }),
-            judgement,
-        },
-    )?;
+    run_certificate_verifier(extra.as_ref(), &peer)?;
     Ok(key)
 }
 
@@ -90,12 +99,7 @@ fn client_verdict(
 ) -> Result<AnyPublicKey, Error> {
     let now =
         crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
-    let trust = Trust::resolved(
-        roots,
-        &common.crls,
-        &common.signature_policy,
-        Some(&common.issuer_policy),
-    );
+    let trust = Trust::new(roots, &common.crls, &common.rules);
     let key = verify_client(&trust, chain.as_slice(), &now, judgement)?;
     run_certificate_verifier(
         common.peer_verifier.as_ref(),
@@ -105,20 +109,6 @@ fn client_verdict(
             judgement,
         },
     )?;
-    Ok(key)
-}
-
-/// The key of the peer's leaf, which is held to the well-formedness every mode
-/// requires, verified or not.
-fn leaf_key(
-    chain: &crate::tls::CertChain,
-    policy: &SignaturePolicy,
-) -> Result<AnyPublicKey, Error> {
-    let at_leaf = |reason| Error::from(Fault::at(reason, 0));
-    let key = decode_peer(chain.leaf()).map_err(at_leaf)?.key;
-    policy
-        .admit_key(Use::Handshake, &key)
-        .map_err(|error| at_leaf(CertificateReason::of_key(error)))?;
     Ok(key)
 }
 

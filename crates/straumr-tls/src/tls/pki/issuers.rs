@@ -8,6 +8,73 @@
 use alloc::collections::BTreeSet;
 use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 
+use crate::signature_registry::SignaturePolicy;
+use crate::tls::ConfigError;
+
+/// The issuer rule is resolved when a policy is built. An implicit choice
+/// follows a later change of signatures, an explicit one must still fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChainRules {
+    signatures: SignaturePolicy,
+    issuers: IssuerPolicy,
+    explicit: bool,
+}
+
+impl ChainRules {
+    pub(crate) fn implicit(signatures: SignaturePolicy) -> Self {
+        let issuers = IssuerPolicy::implicit(&signatures).clone();
+        Self {
+            signatures,
+            issuers,
+            explicit: false,
+        }
+    }
+
+    pub(crate) fn new(
+        signatures: SignaturePolicy,
+        requested: Option<IssuerPolicy>,
+    ) -> Result<Self, ConfigError> {
+        let Some(issuers) = requested else {
+            return Ok(Self::implicit(signatures));
+        };
+        if !signatures.permits_curve(crate::signature_registry::Use::Chain, CurveId::P256)
+            && !issuers.refuses_p256_always()
+        {
+            return Err(ConfigError::NotInProfile(
+                crate::tls::PolicySetting::Issuers,
+            ));
+        }
+        Ok(Self {
+            signatures,
+            issuers,
+            explicit: true,
+        })
+    }
+
+    /// A snapshot of a compiled configuration keeps the issuer rule it
+    /// advertised, even if its user later changes signature policy.
+    pub(super) fn fixed(mut self) -> Self {
+        self.explicit = true;
+        self
+    }
+
+    pub(super) fn with_signatures(self, signatures: SignaturePolicy) -> Result<Self, ConfigError> {
+        Self::new(signatures, self.explicit.then_some(self.issuers))
+    }
+
+    pub(super) fn with_issuers(self, issuers: IssuerPolicy) -> Result<Self, ConfigError> {
+        Self::new(self.signatures, Some(issuers))
+    }
+
+    pub(crate) fn signatures(&self) -> &SignaturePolicy {
+        &self.signatures
+    }
+
+    pub(crate) fn issuers(&self) -> &IssuerPolicy {
+        &self.issuers
+    }
+}
+
 /// Whether certificate authorities may certify a peer with P-256 keys.
 ///
 /// The default accepts P-256 issuers. See the TLS trust guide for the
@@ -48,26 +115,33 @@ impl core::fmt::Debug for P256 {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct BoundIssuers {
-    pub(super) unrestricted: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssuerRule {
+    AllowP256,
+    RefuseP256,
 }
 
-impl BoundIssuers {
+impl IssuerRule {
     pub(crate) fn refuses(self, key: &AnyPublicKey) -> bool {
-        !self.unrestricted && is_p256(key)
+        self == Self::RefuseP256
+            && matches!(key, AnyPublicKey::Ecdsa(key) if key.curve() == CurveId::P256)
+    }
+
+    pub(crate) fn restricts(self) -> bool {
+        self == Self::RefuseP256
     }
 }
 
 impl IssuerPolicy {
-    pub(crate) fn below(&self, anchor: &crate::CertSha256) -> BoundIssuers {
-        BoundIssuers {
-            unrestricted: self.permits_p256_below(anchor),
+    /// Before an anchor is known, search only where no exception is needed.
+    pub(crate) fn rule(&self, anchor: Option<&crate::CertSha256>) -> IssuerRule {
+        match &self.0 {
+            P256::Accepted => IssuerRule::AllowP256,
+            P256::Private(anchors) if anchor.is_some_and(|a| anchors.contains(a)) => {
+                IssuerRule::AllowP256
+            }
+            P256::Private(_) | P256::Refused => IssuerRule::RefuseP256,
         }
-    }
-
-    pub(super) fn needs_exception(&self, key: &AnyPublicKey) -> bool {
-        self.restricts() && is_p256(key)
     }
 
     pub(super) fn implicit(
@@ -79,21 +153,6 @@ impl IssuerPolicy {
         static STRICT: IssuerPolicy = IssuerPolicy::refuse_p256();
         let p256 = signatures.permits_curve(Use::Chain, CurveId::P256);
         if p256 { &DEFAULT } else { &STRICT }
-    }
-
-    /// Derive a default only if the caller left the choice open.
-    pub(crate) fn resolve<'a>(
-        signatures: &crate::signature_registry::SignaturePolicy,
-        requested: Option<&'a Self>,
-    ) -> Result<&'a Self, crate::tls::ConfigError> {
-        use crate::signature_registry::Use;
-        use crate::tls::{ConfigError, PolicySetting};
-        let p256 = signatures.permits_curve(Use::Chain, CurveId::P256);
-        match requested {
-            None => Ok(Self::implicit(signatures)),
-            Some(rule) if p256 || rule.refuses_p256_always() => Ok(rule),
-            Some(_) => Err(ConfigError::NotInProfile(PolicySetting::Issuers)),
-        }
     }
 
     /// Accepts issuers with P-256 keys.
@@ -127,24 +186,9 @@ impl IssuerPolicy {
         Self(P256::Refused)
     }
 
-    /// Whether some path could be refused for its issuers.
-    pub(crate) fn restricts(&self) -> bool {
-        self.0 != P256::Accepted
-    }
-
     /// Whether no anchor makes a P-256 issuer acceptable.
     pub(crate) fn refuses_p256_always(&self) -> bool {
         matches!(self.0, P256::Refused)
-    }
-
-    /// Whether issuers of a path that ends at this certificate may have P-256
-    /// keys, itself included.
-    pub(crate) fn permits_p256_below(&self, anchor_sha256: &crate::CertSha256) -> bool {
-        match &self.0 {
-            P256::Accepted => true,
-            P256::Private(anchors) => anchors.contains(anchor_sha256),
-            P256::Refused => false,
-        }
     }
 }
 
@@ -152,10 +196,6 @@ impl Default for IssuerPolicy {
     fn default() -> Self {
         Self::accept_p256()
     }
-}
-
-pub(crate) fn is_p256(key: &AnyPublicKey) -> bool {
-    matches!(key, AnyPublicKey::Ecdsa(key) if key.curve() == CurveId::P256)
 }
 
 #[cfg(test)]
@@ -185,8 +225,8 @@ mod tests {
     fn an_empty_private_set_is_unconditional_refusal() {
         let empty = IssuerPolicy::only_private_p256([]);
         assert_eq!(empty, IssuerPolicy::refuse_p256());
-        assert!(empty.restricts() && empty.refuses_p256_always());
-        assert!(!empty.permits_p256_below(&crate::CertSha256([0; 32])));
+        assert!(empty.rule(None).restricts() && empty.refuses_p256_always());
+        assert!(empty.rule(Some(&crate::CertSha256([0; 32]))).restricts());
         assert_eq!(IssuerPolicy::default(), IssuerPolicy::accept_p256());
     }
 
@@ -560,7 +600,17 @@ mod tests {
             let chosen = shown.supplied(&path, anchor).unwrap().unwrap();
             let verifier = Verifier::of(&trust, &now, ChainPurpose::Server, Judgement::begin());
             assert_eq!(
-                verifier.verify_chosen(chosen),
+                verifier.verify_chosen(
+                    chosen,
+                    crate::tls::pki::platform_leaf(
+                        &chain[0],
+                        &crate::tls::ReferenceName::parse("leaf.example").unwrap(),
+                        crate::tls::config::NameCheck::Exempt,
+                        false,
+                        &SignaturePolicy::modern()
+                    )
+                    .unwrap()
+                ),
                 Err(Fault::stapled(Reason::Revoked, 0, 62))
             );
         }

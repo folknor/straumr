@@ -353,12 +353,9 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
         response.verify_signature_with_policy(issuer_key, policy)?;
         return Ok(None);
     };
-    let responder = Certificate::decode_checked(embedded.der).map_err(OcspCheckError::from)?;
-    let ParsedCert { fields, key } = &responder;
-    if fields.usage.forbidden_for(key).is_some() {
-        return Err(OcspCheckError::ResponderKeyUsage.into());
-    }
-    check_responder(fields, authority.subject, opts.now)?;
+    let responder = read_responder(embedded.der, opts.now)?;
+    let ParsedCert { fields, key, .. } = &responder;
+    check_responder(fields, authority.subject)?;
     // The responder cert chains back to the issuer (single hop - RFC 6960
     // §4.2.2.2 requires the delegation come from the same CA that issued
     // the certificate the response covers). Gate the responder cert's own
@@ -402,12 +399,24 @@ fn issuer_usage(
     }
 }
 
+pub(crate) fn read_responder<'a>(
+    der: &'a [u8],
+    now: &Time,
+) -> Result<ParsedCert<'a>, OcspCheckError> {
+    use crate::x509::cert::{AdmissionError, PeerError, PeerRole};
+    ParsedCert::peer(der, PeerRole::Responder(now)).map_err(|error| match error {
+        PeerError::Read(AdmissionError::Forbidden(_)) => OcspCheckError::ResponderKeyUsage,
+        PeerError::Read(error) => error.x509().into(),
+        PeerError::Critical(oid) => OcspCheckError::ResponderCriticalExtension(oid),
+        PeerError::Validity(_) => OcspCheckError::ResponderValidity,
+    })
+}
+
 /// Whether a certificate has what a delegated responder of the CA named
 /// `issuer_name_der` needs, its signature aside.
 fn check_responder(
     responder: &CertFields<'_>,
     issuer_name_der: &[u8],
-    now: &Time,
 ) -> Result<(), OcspCheckError> {
     // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
     let role = CaRole::OcspResponder;
@@ -425,13 +434,6 @@ fn check_responder(
     }
     if !role.permits_eku(&responder.constraints.eku, &KeyPurpose::OCSP_SIGNING) {
         return Err(OcspCheckError::ResponderPurpose);
-    }
-    // Responders are end entities. Their role has no processing
-    // for name constraints or certificate policy extensions.
-    role.check_critical_extensions(responder)
-        .map_err(OcspCheckError::ResponderCriticalExtension)?;
-    if !responder.validity.accepts(now) {
-        return Err(OcspCheckError::ResponderValidity);
     }
     Ok(())
 }

@@ -93,7 +93,7 @@ impl ServerConfig12 {
         plan: &ServerPlan,
     ) -> Self {
         ServerConfig12 {
-            request: Request12::new(&common.signature_policy),
+            request: Request12::new(common.rules.signatures()),
             common,
             identity,
             // The sentinel is about what the server could have done.

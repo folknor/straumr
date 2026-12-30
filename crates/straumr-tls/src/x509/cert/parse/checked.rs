@@ -1,9 +1,12 @@
 //! Strict decoding for path validation. Borrow signed bytes and identities
 //! from the input so signature checks and name linking never re-encode them.
 use super::*;
+use crate::signature_registry::{SignaturePolicy, Use};
+use crate::tls::pki::profile::CaRole;
 use crate::x509::extension::ExtensionRef;
 use crate::x509::fault::ExtensionsRule;
 use crate::x509::read_subject;
+use crate::x509::{KeyUsageBit, Time, UnsupportedExtension, ValidityError};
 use straumr_crypto::keys::AnyPublicKey;
 
 #[cfg(test)]
@@ -16,6 +19,159 @@ std::thread_local! {
 pub(crate) struct ParsedCert<'a> {
     pub key: AnyPublicKey,
     pub fields: CertFields<'a>,
+    _checked: (),
+}
+
+/// Which checks belong here. Trust, issuer links and signature policy depend
+/// on a path or a handshake and are checked with that evidence.
+#[derive(Clone, Copy)]
+enum CertificateUse {
+    Inspection,
+    Anchor,
+    Identity,
+    Peer,
+}
+
+/// A machine owns the time check only for a path to its own anchor.
+/// On a supplied path the same leaf must also pass our validity check.
+#[derive(Clone, Copy)]
+pub(crate) enum ValidityCheck<'a> {
+    At(&'a Time),
+    Platform,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerRole<'a> {
+    Unchecked(&'a SignaturePolicy),
+    Leaf(&'a SignaturePolicy, ValidityCheck<'a>),
+    Intermediate(&'a SignaturePolicy, ValidityCheck<'a>),
+    Responder(&'a Time),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdmissionError {
+    Fields(Error),
+    Key(Error),
+    Forbidden(KeyUsageBit),
+    Serial,
+}
+
+pub(crate) enum PeerError {
+    Read(AdmissionError),
+    Critical(UnsupportedExtension),
+    Validity(ValidityError),
+}
+
+impl AdmissionError {
+    /// An identity may carry an issuer whose algorithm we do not know.
+    /// An actual violation is final. If decoding failed earlier, still
+    /// enforce the rules on every field we can read.
+    pub(crate) fn check_identity(self, cert: &Certificate) -> Result<(), Error> {
+        match self {
+            Self::Forbidden(_) | Self::Serial => Err(self.x509()),
+            Self::Fields(_) | Self::Key(_) => {
+                CertificateUse::Identity
+                    .check_serial(&cert.serial_number()?)
+                    .map_err(Self::x509)?;
+                if let Ok(key) = cert.subject_public_key()
+                    && !crate::x509::extension::usage_rules(&key).is_empty()
+                {
+                    check_usage(cert.key_usage()?, &key).map_err(Self::x509)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn x509(self) -> Error {
+        match self {
+            Self::Fields(error) | Self::Key(error) => error,
+            Self::Forbidden(_) => Error::Malformed(Fault::MlDsaKeyUsage),
+            Self::Serial => Error::Malformed(Fault::SerialZero),
+        }
+    }
+}
+
+impl CertificateUse {
+    fn check_serial(self, serial: &SerialNumber) -> Result<(), AdmissionError> {
+        // RFC 5280 §4.1.2.2. Locally installed roots can predate this rule.
+        match self {
+            Self::Inspection | Self::Anchor => Ok(()),
+            Self::Identity | Self::Peer if serial.is_positive() => Ok(()),
+            Self::Identity | Self::Peer => Err(AdmissionError::Serial),
+        }
+    }
+}
+
+fn check_usage(usage: KeyUsage, key: &AnyPublicKey) -> Result<(), AdmissionError> {
+    match usage.forbidden_for(key) {
+        Some(bit) => Err(AdmissionError::Forbidden(bit)),
+        None => Ok(()),
+    }
+}
+
+impl<'a> ParsedCert<'a> {
+    pub(crate) fn anchor(der: &'a [u8]) -> Result<Self, AdmissionError> {
+        Self::admit(der, CertificateUse::Anchor)
+    }
+
+    pub(crate) fn identity(der: &'a [u8]) -> Result<Self, AdmissionError> {
+        Self::admit(der, CertificateUse::Identity)
+    }
+
+    fn admit(der: &'a [u8], purpose: CertificateUse) -> Result<Self, AdmissionError> {
+        let fields = Certificate::decode_fields(der).map_err(AdmissionError::Fields)?;
+        let key = fields.subject_key().map_err(AdmissionError::Key)?;
+        check_usage(fields.usage, &key)?;
+        purpose.check_serial(&fields.serial)?;
+        Ok(Self {
+            key,
+            fields,
+            _checked: (),
+        })
+    }
+
+    pub(crate) fn peer(der: &'a [u8], role: PeerRole<'_>) -> Result<Self, PeerError> {
+        use PeerRole::*;
+        let cert = Self::admit(der, CertificateUse::Peer).map_err(PeerError::Read)?;
+        let (usage, authority, validity) = match role {
+            Unchecked(policy) => (Some((Use::Handshake, policy)), None, None),
+            Leaf(policy, time) => (
+                Some((Use::Handshake, policy)),
+                Some(CaRole::Leaf),
+                Some(time),
+            ),
+            Intermediate(policy, time) => (
+                Some((Use::Chain, policy)),
+                Some(CaRole::Intermediate),
+                Some(time),
+            ),
+            // The signature on the response must pass policy under this key.
+            Responder(now) => (
+                None,
+                Some(CaRole::OcspResponder),
+                Some(ValidityCheck::At(now)),
+            ),
+        };
+        if let Some((usage, policy)) = usage {
+            policy
+                .admit_key(usage, &cert.key)
+                .map_err(|error| PeerError::Read(AdmissionError::Key(error)))?;
+        }
+        if let Some(authority) = authority {
+            authority
+                .check_critical_extensions(&cert.fields)
+                .map_err(PeerError::Critical)?;
+        }
+        if let Some(ValidityCheck::At(now)) = validity {
+            cert.valid_at(now).map_err(PeerError::Validity)?;
+        }
+        Ok(cert)
+    }
+
+    pub(crate) fn valid_at(&self, now: &Time) -> Result<(), ValidityError> {
+        self.fields.validity.check(now)
+    }
 }
 
 /// The key moves to the handshake independently of the authenticated fields.
@@ -167,9 +323,7 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
         (Kind::San, Error::UnsupportedName) => Ok(()),
         (_, error) => Err(error),
     })?;
-    if contents.usage.forbidden_for(&key).is_some() {
-        return Err(Error::Malformed(Fault::MlDsaKeyUsage));
-    }
+    check_usage(contents.usage, &key).map_err(AdmissionError::x509)?;
     // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
     // A relying party's role is not an issuance profile. Private critical
     // extensions and the deliberate poison of a precertificate remain possible.
@@ -401,9 +555,7 @@ impl Certificate {
     }
 
     pub(crate) fn decode_checked(der: &[u8]) -> Result<ParsedCert<'_>, Error> {
-        let fields = Self::decode_fields(der)?;
-        let key = fields.subject_key()?;
-        Ok(ParsedCert { key, fields })
+        ParsedCert::admit(der, CertificateUse::Inspection).map_err(AdmissionError::x509)
     }
 
     /// Everything but the subject's key, which can fail for other reasons.

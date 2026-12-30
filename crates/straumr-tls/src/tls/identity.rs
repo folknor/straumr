@@ -8,8 +8,10 @@ use super::shown::{ShownChain, read_chain};
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
+#[cfg(test)]
+use crate::x509::Fault;
 use crate::x509::cert::{ParsedCert, certifies};
-use crate::x509::{Certificate, Fault, KeyUsageBit, OcspResponse};
+use crate::x509::{Certificate, KeyUsageBit, OcspResponse};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
@@ -188,7 +190,7 @@ impl Identity {
     /// * there is a leaf ([`ConfigError::IdentityChainEmpty`]) and all
     ///   certificates fit a message
     ///   ([`ConfigError::IdentityChainTooLarge`]);
-    /// * no entry is empty, the leaf and every signature identifier can be
+    /// * no entry is empty, every serial is positive, the leaf and every signature identifier can be
     ///   read, and ML-DSA subject keys carry no usage forbidden by RFC 9881
     ///   ([`ConfigError::IdentityCertificate`]);
     /// * the leaf lets its key sign, if it says what the key is for
@@ -293,23 +295,10 @@ impl Identity {
         let shown = ShownChain::of(&read).map_err(IdentityProblem::Chain)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
-            // The two readers differ over the size of RSA keys, which is no matter here.
-            let tolerated;
-            let key = if let Ok(strict) = strict {
-                Some(&strict.key)
-            } else {
-                tolerated = certificate.subject_public_key().ok();
-                tolerated.as_ref()
-            };
-            if let Some(key) = key
-                && !crate::x509::extension::usage_rules(key).is_empty()
-            {
-                let usage = certificate.key_usage().map_err(unreadable(index))?;
-                if usage.forbidden_for(key).is_some() {
-                    return Err(unreadable(index)(crate::x509::Error::Malformed(
-                        Fault::MlDsaKeyUsage,
-                    )));
-                }
+            if let Err(error) = strict {
+                error
+                    .check_identity(&certificate)
+                    .map_err(unreadable(index))?;
             }
             if tls12_exclusion.is_none() {
                 tls12_exclusion = match chain_member_in_tls12(&certificate) {
@@ -327,7 +316,11 @@ impl Identity {
             }
         }
         // There is a leaf. The others have been judged before it, whatever is wrong with it.
-        let ParsedCert { key: leaf, fields } = read.swap_remove(0).map_err(unreadable(0))?;
+        let ParsedCert {
+            key: leaf, fields, ..
+        } = read
+            .swap_remove(0)
+            .map_err(|error| unreadable(0)(error.x509()))?;
         if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
             return Err(IdentityProblem::LeafUsage);
         }
@@ -777,6 +770,33 @@ mod tests {
             oid: id.into(),
             critical: false,
             value: vec![5, 0],
+        }
+    }
+
+    #[test]
+    fn an_identity_cannot_send_a_zero_serial() {
+        let key = p384_key(b"serial");
+        let signer = CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("identity");
+        let zero = Certificate::fixture_with_extensions(
+            &signer,
+            &name,
+            &name,
+            &signer.public_key(),
+            &crate::test_dates::validity(),
+            0,
+            &[],
+        )
+        .to_der()
+        .to_vec();
+        for (index, chain) in [(0, vec![zero.clone()]), (1, vec![leaf_of(&signer), zero])] {
+            assert_eq!(
+                Identity::new(chain, SigningKey::Ecdsa(key.clone())).err(),
+                Some(ConfigError::IdentityCertificate {
+                    index,
+                    cause: crate::x509::Error::Malformed(Fault::SerialZero),
+                })
+            );
         }
     }
 

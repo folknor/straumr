@@ -98,7 +98,11 @@ impl<'a> RootInput<'a> {
         origin: Origin,
         inspect: impl FnOnce(&ParsedCert<'_>) -> Result<T, E>,
     ) -> Result<(TrustAnchor, T), E> {
-        let parsed = Certificate::decode_checked(self.der).map_err(StoreError::Certificate)?;
+        use crate::x509::cert::AdmissionError;
+        let parsed = ParsedCert::anchor(self.der).map_err(|error| match error {
+            AdmissionError::Forbidden(bit) => StoreError::ForbiddenKeyUsage(bit),
+            error => StoreError::Certificate(error.x509()),
+        })?;
         let value = inspect(&parsed)?;
         Ok((
             TrustAnchor::new(parsed, self.digest, origin.grant(self.digest))?,
@@ -145,10 +149,9 @@ impl TrustAnchor {
         cert_sha256: CertSha256,
         imposed: Option<NameConstraints>,
     ) -> Result<Self, StoreError> {
-        let ParsedCert { fields: cert, key } = parsed;
-        if let Some(bit) = cert.usage.forbidden_for(&key) {
-            return Err(StoreError::ForbiddenKeyUsage(bit));
-        }
+        let ParsedCert {
+            fields: cert, key, ..
+        } = parsed;
         CaRole::Anchor
             .check_critical_extensions(&cert)
             .map_err(StoreError::UnsupportedCritical)?;

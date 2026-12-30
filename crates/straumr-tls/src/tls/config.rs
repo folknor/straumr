@@ -235,9 +235,9 @@ impl ClientSettings {
             Conflict::Crls
         } else if common.verification_time.is_some() {
             Conflict::VerificationTime
-        } else if !resolved.signatures.has_public_chains() {
+        } else if !resolved.rules.signatures().has_public_chains() {
             Conflict::ChainSignatures
-        } else if resolved.issuers.restricts() && !verifier.tells_the_path() {
+        } else if resolved.rules.issuers().rule(None).restricts() && !verifier.tells_the_path() {
             Conflict::IssuerPathUnavailable
         } else if self.request_stapled_crl && resolved.plan.versions != Versions::Tls12 {
             Conflict::Tls13StapledCrl
@@ -518,11 +518,7 @@ impl ClientConfig {
         let engines = Arc::make_mut(&mut self.engines);
         engines.rng = Arc::clone(&common.rng);
         let core = &mut Arc::make_mut(&mut engines.common).core;
-        *core = super::opts::EngineCommon::new(
-            common,
-            core.signature_policy.clone(),
-            core.issuer_policy.clone(),
-        );
+        *core = super::opts::EngineCommon::new(common, core.rules.clone());
         Ok(self)
     }
 

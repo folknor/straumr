@@ -4,8 +4,10 @@
 use super::codec::SignatureScheme;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::pki::profile::CaRole;
-use crate::x509::cert::ParsedCert;
-use crate::x509::{Certificate, Error, KeptAlgorithm, SignatureAlgorithmIdentifier};
+use crate::x509::cert::{AdmissionError, ParsedCert};
+#[cfg(test)]
+use crate::x509::{Certificate, Error};
+use crate::x509::{KeptAlgorithm, SignatureAlgorithmIdentifier};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -34,23 +36,22 @@ impl Link {
 
 /// Reads each certificate of a chain of our own strictly, and keeps why one cannot be read.
 /// Whoever makes an identity does this once and takes everything from it.
-pub(crate) fn read_chain(chain: &[Vec<u8>]) -> Vec<Result<ParsedCert<'_>, Error>> {
-    chain
-        .iter()
-        .map(|der| Certificate::decode_checked(der))
-        .collect()
+pub(crate) fn read_chain(chain: &[Vec<u8>]) -> Vec<Result<ParsedCert<'_>, AdmissionError>> {
+    chain.iter().map(|der| ParsedCert::identity(der)).collect()
 }
 
 pub(crate) struct ShownChain(Vec<Option<Link>>);
 
 impl ShownChain {
     /// What [`read_chain`] made of the chain, with every certificate in its place.
-    pub(crate) fn of(certs: &[Result<ParsedCert<'_>, Error>]) -> Result<Self, super::ConfigError> {
+    pub(crate) fn of(
+        certs: &[Result<ParsedCert<'_>, AdmissionError>],
+    ) -> Result<Self, super::ConfigError> {
         Self::with_limit(certs, super::limits::MAX_OWN_LINK_CHECKS)
     }
 
     fn with_limit(
-        certs: &[Result<ParsedCert<'_>, Error>],
+        certs: &[Result<ParsedCert<'_>, AdmissionError>],
         maximum: usize,
     ) -> Result<Self, super::ConfigError> {
         use alloc::collections::BTreeMap;

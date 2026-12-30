@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(roots(config), 1);
         assert_eq!(config.trust.auth().name_check(), NameCheck::Required);
         assert_eq!(
-            config.engines.common.issuer_policy,
+            *config.engines.common.rules.issuers(),
             IssuerPolicy::refuse_p256()
         );
         assert_eq!(config.alpn_protocols(), [crate::ALPN_HTTP_11]);

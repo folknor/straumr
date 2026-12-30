@@ -96,6 +96,21 @@ fn a_serial_of_zero_is_for_anchors_only() {
         };
         assert_eq!(verify(&policy(), leaf.to_der()), None);
         assert_eq!(verify(&policy(), &root), own);
+        let reference = ReferenceName::parse("leaf.example").unwrap();
+        for supplied in [false, true] {
+            let result = platform_leaf(&root, &reference, NameCheck::Exempt, supplied, &policy());
+            if serial == 0 {
+                assert_eq!(result.unwrap_err().reason(), &Reason::InvalidSerial);
+            } else {
+                assert_eq!(result.is_ok(), supplied);
+            }
+        }
+        let unchecked = decode_peer(&root, PeerRole::Unchecked(&policy()));
+        if serial == 0 {
+            assert_eq!(unchecked.unwrap_err(), Reason::InvalidSerial);
+        } else {
+            unchecked.unwrap();
+        }
         let refused = Some(Fault::at(small_key, 0));
         assert_eq!(verify(&policy().with_min_rsa_bits(4096), &root), refused);
     }
@@ -227,16 +242,17 @@ fn platform_and_builtin_leaf_profiles_agree() {
                 der,
                 &ReferenceName::parse("leaf.example").unwrap(),
                 NameCheck::Required,
-                false
+                false,
+                &policy()
             )
             .is_ok(),
             accepted
         );
         // An exemption is about the name and nothing else.
         let other = ReferenceName::parse("other.example").unwrap();
-        assert!(platform_leaf(der, &other, NameCheck::Required, false).is_err());
+        assert!(platform_leaf(der, &other, NameCheck::Required, false, &policy()).is_err());
         assert_eq!(
-            platform_leaf(der, &other, NameCheck::Exempt, false).is_ok(),
+            platform_leaf(der, &other, NameCheck::Exempt, false, &policy()).is_ok(),
             accepted
         );
         assert_eq!(
@@ -290,7 +306,7 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
         for supplied in [false, true] {
             let ask = |name| {
                 let name = ReferenceName::parse(name).unwrap();
-                platform_leaf(&pinned, &name, NameCheck::Required, supplied).is_ok()
+                platform_leaf(&pinned, &name, NameCheck::Required, supplied, &policy()).is_ok()
             };
             assert_eq!(ask("leaf.example"), !ca || supplied);
             assert!(!ask("other.example"));

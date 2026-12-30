@@ -1,8 +1,9 @@
 use super::*;
+use crate::signature_registry::Use;
 use crate::{
     test_util::{rsa_test_key_a, rsa_test_key_b},
     tls::pki::test_support::{now, validity},
-    x509::DistinguishedName,
+    x509::{DistinguishedName, KeyUsageBit},
 };
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::CertificateRejection;
@@ -86,10 +87,14 @@ fn spent_signature_budget_preserves_unknown_issuer() {
     let policy = SignaturePolicy::modern();
     let now = now();
     let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Client);
-    let leaf = verifier
-        .candidate(cert.to_der(), CandidateId::Leaf)
-        .unwrap();
-    let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
+    let leaf = JudgedLeaf::new(
+        cert.to_der(),
+        ChainPurpose::Client,
+        &policy,
+        ValidityCheck::At(&now),
+    )
+    .unwrap();
+    let (leaf, kind) = verifier.target(leaf).unwrap();
     let mut work = Work::new(Judgement::begin());
     work.signatures.budget.0 = 0;
     assert_eq!(
@@ -118,9 +123,14 @@ fn signature_cache_preserves_refusal_and_budget() {
     let policy = SignaturePolicy::modern();
     let now = now();
     let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Client);
-    let cert = verifier
-        .candidate(cert.to_der(), CandidateId::Leaf)
-        .unwrap();
+    let leaf = JudgedLeaf::new(
+        cert.to_der(),
+        ChainPurpose::Client,
+        &policy,
+        ValidityCheck::At(&now),
+    )
+    .unwrap();
+    let (cert, _) = verifier.target(leaf).unwrap();
     let stranger = IssuerKey::new(AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone()));
     let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::Error::Verification);
     for (key, policy, fault) in [

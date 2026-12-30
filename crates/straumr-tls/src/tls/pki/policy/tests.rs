@@ -300,7 +300,14 @@ fn an_unknown_qualifier_is_refused_only_in_a_critical_extension() {
             Ok(Some(vec![POLICY_A.clone()]))
         );
         for check in [NameCheck::Required, NameCheck::Exempt] {
-            let refused = platform_leaf(&chain[0], &name, check, false).err();
+            let refused = platform_leaf(
+                &chain[0],
+                &name,
+                check,
+                false,
+                &crate::signature_registry::SignaturePolicy::modern(),
+            )
+            .err();
             assert_eq!(
                 refused.map(|e| e.reason().clone()),
                 critical.then(|| unsupported.clone())

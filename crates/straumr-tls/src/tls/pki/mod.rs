@@ -64,6 +64,7 @@ pub use crls::{CrlLimits, CrlRefreshError, CrlStore, PemCrls, PemCrlsError};
 pub(crate) use error::Fault;
 pub use error::{CertificateReason, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError};
 pub use identity::registry_suffix;
+pub(crate) use issuers::ChainRules;
 pub use issuers::IssuerPolicy;
 pub(crate) use judgement::Judgement;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
@@ -78,10 +79,12 @@ pub(crate) use store::RootInput;
 pub(crate) use store::TrustAnchor;
 pub use store::{Admission, RootCertStore};
 pub use verify::CertificatePolicy;
+#[cfg(test)]
+pub(crate) use verify::is_self_signed;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use verify::supplied_path;
+pub(crate) use verify::{JudgedLeaf, decode_peer, platform_leaf, verification_time};
 pub(crate) use verify::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
-pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
 /// A known count is checked first. A streaming decoder charges the
 /// prospective count before each entry. Within the count, check individual

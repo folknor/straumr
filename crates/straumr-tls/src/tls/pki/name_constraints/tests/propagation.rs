@@ -720,7 +720,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
     let rollover = issue(4, &ca, &[]);
     assert!(rollover.is_self_issued().unwrap());
     assert!(!is_self_signed(
-        &crate::x509::StrictCertificate::read(rollover.to_der()).unwrap(),
+        &Certificate::decode_checked(rollover.to_der()).unwrap(),
         &policy()
     ));
     let leaf = |issuer| {

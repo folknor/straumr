@@ -11,7 +11,6 @@
 use super::completion::{PeerEvidence, Shown};
 use super::engine::Received;
 use super::keys12::Hello12;
-use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::codec::handshake12::{ServerKeyExchange, signed_message};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme,
@@ -94,7 +93,7 @@ impl ServerCertificates {
             &key,
             &certificate_verify_content(Sender::Server, &transcript.current_hash()),
             signature,
-            &common.signature_policy,
+            common.rules.signatures(),
         )?;
         transcript.update(message.raw());
         Ok(VerifiedServer {
@@ -157,7 +156,7 @@ impl ServerCertificates {
             &key,
             &signed_message(hello.randoms(), exchange.group, &exchange.point),
             &exchange.signature,
-            &common.signature_policy,
+            common.rules.signatures(),
         )?;
         transcript.update(message.raw());
         let server = VerifiedServer {
@@ -348,7 +347,7 @@ impl JudgedClient {
             &self.key,
             content,
             signature,
-            &self.common.signature_policy,
+            self.common.rules.signatures(),
         )
     }
 

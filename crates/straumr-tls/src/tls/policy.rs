@@ -163,7 +163,7 @@ struct Requested {
     /// `None` is every suite of the profile in the order that suits this CPU.
     suites: Option<Vec<SupportedCipherSuite>>,
     signatures: SignaturePolicy,
-    /// `None` leaves it to [`Requested::resolved_issuers`]. The one part that can be
+    /// `None` leaves it to [`Requested::chain_rules`]. The one part that can be
     /// replaced, so it is judged at the end and never when it is set.
     issuers: Option<IssuerPolicy>,
     /// In the order of the profile. `None` is what the final groups share by default,
@@ -266,8 +266,8 @@ impl Requested {
 
     /// The rule for issuers. Where no signature with P-256 is permitted on a certificate,
     /// one that accepts such issuers would promise what cannot be.
-    fn resolved_issuers(&self) -> Result<IssuerPolicy, ConfigError> {
-        IssuerPolicy::resolve(&self.signatures, self.issuers.as_ref()).cloned()
+    fn chain_rules(&self) -> Result<super::pki::ChainRules, ConfigError> {
+        super::pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
     }
 
     /// The chosen shares are held against what the groups that are left share by default,
@@ -292,7 +292,7 @@ impl Requested {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let issuers = self.resolved_issuers()?;
+        let rules = self.chain_rules()?;
         let signing = SigningSchemes::new(identity, self.versions, &self.signatures);
         let versions = if let Some(id) = identity {
             let excluded = |version| {
@@ -320,13 +320,12 @@ impl Requested {
             groups: &self.groups,
             suites: self.suites.as_deref(),
             signatures: &self.signatures,
-            issuers: &issuers,
+            issuers: rules.issuers(),
         })?;
         Ok(Resolved {
             plan,
             signing,
-            signatures: self.signatures.clone(),
-            issuers,
+            rules,
         })
     }
 }
@@ -405,8 +404,7 @@ impl SigningSchemes {
 pub(crate) struct Resolved<P> {
     pub plan: P,
     pub signing: SigningSchemes,
-    pub signatures: SignaturePolicy,
-    pub issuers: IssuerPolicy,
+    pub rules: super::pki::ChainRules,
 }
 
 /// Which versions, key exchanges, cipher suites and signatures a TLS client permits.

@@ -35,11 +35,11 @@ use super::{
 };
 use crate::tls::pki::profile::CaRole;
 pub(in crate::tls) use crate::tls::pki::profile::ChainPurpose;
-use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
+use crate::x509::cert::{CaConstraints, CertFields, ParsedCert, ValidityCheck};
 use crate::{
-    signature_registry::{SignaturePolicy, SignatureRefusal, Use},
+    signature_registry::{SignaturePolicy, SignatureRefusal},
     tls::{Error, pki::Trust},
-    x509::{CaStatus, Certificate, KeyUsageBit, NameConstraints, Time},
+    x509::{CaStatus, Certificate, NameConstraints, Time},
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_diagnostics::{CrlRejection, TlsCrl};
@@ -138,7 +138,7 @@ impl<'a> Verifier<'a> {
         policy: &'a SignaturePolicy,
         purpose: ChainPurpose,
     ) -> Self {
-        let trust = Trust::resolved(roots, crls, policy, None);
+        let trust = Trust::implicit(roots, crls, policy);
         Self::of(&trust, time, purpose, Judgement::begin())
     }
 }
@@ -676,6 +676,7 @@ impl Verifier<'_> {
     pub(super) fn verify_chosen(
         &self,
         chosen: super::presentation::SuppliedPath<'_>,
+        leaf: JudgedLeaf<'_>,
     ) -> Result<(), Fault> {
         let super::presentation::SuppliedPath { sent, path, anchor } = chosen;
         let exact = path.len() == 1;
@@ -692,21 +693,26 @@ impl Verifier<'_> {
         if !fits_path(below.len() - 1) {
             return Err(CertificateReason::PathDepth.into());
         }
-        let candidates = below
-            .iter()
-            .enumerate()
-            .map(|(height, der)| {
-                let id = identity(height);
-                let mut candidate = self
-                    .candidate(der, id)
-                    .map_err(|reason| Fault::at(reason, id.position()))?;
-                candidate.staples = sent.staples(der);
-                Ok(candidate)
-            })
-            .collect::<Result<Vec<_>, Fault>>()?;
+        // The platform already checked the leaf profile. The caller's root
+        // also requires our own time and trust checks on the very same DER.
+        if leaf.parsed.fields.der != below[0] {
+            return Err(Fault::at(CertificateReason::UnknownIssuer, 0));
+        }
+        leaf.parsed
+            .valid_at(self.rules.time)
+            .map_err(|error| Fault::at(error.into(), 0))?;
+        let (target, kind) = self.target(leaf)?;
+        let mut candidates = alloc::vec![target];
+        candidates[0].staples = sent.staples(&below[0]);
+        for (height, der) in below.iter().enumerate().skip(1) {
+            let id = identity(height);
+            let mut candidate = self
+                .intermediate(der, id)
+                .map_err(|reason| Fault::at(reason, id.position()))?;
+            candidate.staples = sent.staples(der);
+            candidates.push(candidate);
+        }
         let leaf = &candidates[0];
-        let kind = check_leaf_profile(&leaf.cert, self.purpose)
-            .map_err(|reason| Fault::at(reason, leaf.id.position()))?;
         let mut state = self.start(leaf, kind, anchor, exact, &mut work)?;
         if !exact {
             let mut issuer = Issuer::Anchor(anchor);
@@ -737,49 +743,41 @@ impl Verifier<'_> {
 }
 
 impl Verifier<'_> {
-    fn candidate<'d>(
+    fn target<'d>(&self, leaf: JudgedLeaf<'d>) -> Result<(Candidate<'d>, LeafKind), Fault> {
+        let candidate = self
+            .candidate(leaf.parsed, CandidateId::Leaf)
+            .map_err(|reason| Fault::at(reason, 0))?;
+        Ok((candidate, leaf.kind))
+    }
+
+    fn intermediate<'d>(
         &self,
         der: &'d [u8],
         id: CandidateId,
     ) -> Result<Candidate<'d>, CertificateReason> {
-        let ParsedCert { fields: cert, key } = decode_peer(der)?;
-        // Installed anchors may have serial zero. Peer certificates must
-        // have positive serials (RFC 5280 section 4.1.2.2).
-        if !cert.serial.is_positive() {
-            return Err(CertificateReason::InvalidSerial);
-        }
+        let parsed = decode_peer(
+            der,
+            crate::x509::cert::PeerRole::Intermediate(
+                self.rules.policy,
+                ValidityCheck::At(self.rules.time),
+            ),
+        )?;
+        self.candidate(parsed, id)
+    }
+
+    fn candidate<'d>(
+        &self,
+        parsed: ParsedCert<'d>,
+        id: CandidateId,
+    ) -> Result<Candidate<'d>, CertificateReason> {
+        let ParsedCert {
+            fields: cert, key, ..
+        } = parsed;
         let key = IssuerKey::new(key);
         let fingerprint = self
             .rules
             .roots
             .check_distrust(cert.der, cert.spki_der(), &key)?;
-        // The leaf signs the handshake, and may do so by other rules.
-        let usage = if id == CandidateId::Leaf {
-            Use::Handshake
-        } else {
-            Use::Chain
-        };
-        self.rules
-            .policy
-            .admit_key(usage, key.key())
-            .map_err(|_| CertificateReason::DisallowedKey)?;
-        let role = if id == CandidateId::Leaf {
-            CaRole::Leaf
-        } else {
-            CaRole::Intermediate
-        };
-        role.check_critical_extensions(&cert)
-            .map_err(CertificateReason::UnsupportedCritical)?;
-        cert.validity.check(self.rules.time)?;
-        let constraints = &cert.constraints;
-        let usage = cert.usage;
-        if id != CandidateId::Leaf && !constraints.status.permits(usage, CaRole::Intermediate) {
-            return Err(if matches!(constraints.status, CaStatus::Ca { .. }) {
-                CertificateReason::MissingKeyUsage(KeyUsageBit::KeyCertSign)
-            } else {
-                CertificateReason::NotCa
-            });
-        }
         Ok(Candidate {
             fingerprint,
             id,
@@ -801,20 +799,21 @@ impl Verifier<'_> {
         let chain = sent.chain;
         let mut work = Work::new(self.judgement);
         // What is wrong with this one is the verdict, and not told as a detail.
-        let (target, kind) = self
-            .candidate(&chain[0], CandidateId::Leaf)
-            .and_then(|target| {
-                let kind = check_leaf_profile(&target.cert, self.purpose)?;
-                Ok((target, kind))
-            })
-            .map_err(|reason| Fault::at(reason, 0))?;
+        let leaf = JudgedLeaf::new(
+            &chain[0],
+            self.purpose,
+            self.rules.policy,
+            ValidityCheck::At(self.rules.time),
+        )
+        .map_err(|reason| Fault::at(reason, 0))?;
+        let (target, kind) = self.target(leaf)?;
         let mut candidates = alloc::vec![target];
         let mut rejected = Vec::new();
         for (index, der) in chain.iter().enumerate().skip(1) {
             if sent.first_sent(der) != Some(index) {
                 continue;
             }
-            match self.candidate(der, CandidateId::at_height(index, Some(index))) {
+            match self.intermediate(der, CandidateId::at_height(index, Some(index))) {
                 Ok(c) => candidates.push(c),
                 Err(e) => {
                     work.signatures
@@ -859,8 +858,9 @@ impl Verifier<'_> {
         // Below exempt anchors the keys of the issuers do not matter. Below the
         // others nothing with a P-256 key can be on a path, and what it leads to
         // must not even change the order in which the rest is tried.
-        let restricts = self.issuers.restricts();
-        let found = Discovery::new(pool, |c| !self.issuers.needs_exception(c.key.key()));
+        let general = self.issuers.rule(None);
+        let restricts = general.restricts();
+        let found = Discovery::new(pool, |c| !general.refuses(c.key.key()));
         for child in found.sources() {
             // A name match alone cannot attribute another certificate's
             // expiration or other refusal to this child.
@@ -873,7 +873,7 @@ impl Verifier<'_> {
             }
         }
 
-        let exempt = |a: &TrustAnchor| self.issuers.below(&a.cert_sha256).unrestricted;
+        let exempt = |a: &TrustAnchor| !self.issuers.rule(Some(&a.cert_sha256)).restricts();
         let anywhere = Route {
             order: &found.all,
             phase: Phase::Search,
@@ -881,7 +881,7 @@ impl Verifier<'_> {
         let permitted = |a: &TrustAnchor| {
             if exempt(a) {
                 Some(anywhere)
-            } else if self.issuers.below(&a.cert_sha256).refuses(a.key.key()) {
+            } else if self.issuers.rule(Some(&a.cert_sha256)).refuses(a.key.key()) {
                 None
             } else {
                 Some(Route {
@@ -943,11 +943,11 @@ impl Verifier<'_> {
         // The peer is refused. If a path was left out for its issuers, see whether
         // they are all that is wrong with it.
         if restricts && work.failure.reason != CertificateReason::Revoked {
-            let behind = found.names_behind(|c| self.issuers.needs_exception(c.key.key()));
+            let behind = found.names_behind(|c| general.refuses(c.key.key()));
             let left_out = |child: &Candidate<'_>, a: &TrustAnchor| {
                 !exempt(a)
                     && !exact(child, a)
-                    && (self.issuers.below(&a.cert_sha256).refuses(a.key.key())
+                    && (self.issuers.rule(Some(&a.cert_sha256)).refuses(a.key.key())
                         || behind.contains(&&a.subject_der[..]))
             };
             let explain = Route {
@@ -1193,7 +1193,7 @@ impl Verifier<'_> {
             return None;
         }
         let anchor = state.anchor;
-        let bound = self.issuers.below(&anchor.cert_sha256);
+        let bound = self.issuers.rule(Some(&anchor.cert_sha256));
         state
             .path
             .iter()

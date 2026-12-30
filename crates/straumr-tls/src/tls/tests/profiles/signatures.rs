@@ -241,7 +241,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
             judge.engines = Arc::new(ClientEngines {
                 common: {
                     let mut common = (*engines.common).clone();
-                    common.signature_policy = policy.clone();
+                    common.rules = crate::tls::pki::ChainRules::implicit(policy.clone());
                     Arc::new(common)
                 },
                 plan: Arc::clone(&engines.plan),
@@ -261,7 +261,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
         let engines = Arc::clone(&judge.engines);
         for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
             let mut common = (*engines.common).clone();
-            common.signature_policy = policy.clone();
+            common.rules = crate::tls::pki::ChainRules::implicit(policy.clone());
             let common = Arc::new(common);
             let identity = crate::tls::opts::EngineIdentity::new(
                 judge.identity().identity(),

@@ -20,11 +20,14 @@ fn system_judges_the_issuers_of_the_path() {
             .iter()
             .map(|chain| chain.iter().copied().cloned().collect())
             .collect();
-        super::super::judge(
+        super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
             &PlatformPath::Machine(path),
-            issuers,
-            &crate::signature_registry::SignaturePolicy::modern(),
+            &crate::tls::pki::ChainRules::new(
+                crate::signature_registry::SignaturePolicy::modern(),
+                Some(issuers.clone()),
+            )
+            .unwrap(),
         )
     };
     let refused = |position: Option<usize>| {
@@ -41,11 +44,14 @@ fn system_judges_the_issuers_of_the_path() {
     // The server's own certificate, trusted as itself or not, is no issuer.
     assert_eq!(judge(&[&[&leaf]], &strict), Ok(()));
     assert_eq!(judge(&[&[&leaf, &strong_root]], &strict), Ok(()));
-    let denied = super::super::judge(
+    let denied = super::judge(
         &server(&peer(&sent, &name, false, &[], Some(&now))),
         &PlatformPath::Machine(vec![vec![leaf.clone(), strong_root.clone()]]),
-        &strict,
-        &crate::signature_registry::SignaturePolicy::empty(),
+        &crate::tls::pki::ChainRules::new(
+            crate::signature_registry::SignaturePolicy::empty(),
+            Some(strict.clone()),
+        )
+        .unwrap(),
     );
     assert!(denied.is_err());
     for path in [
@@ -129,11 +135,14 @@ fn system_counts_all_simple_chains_together() {
     let now = wall();
     let judge = |second| {
         let path = PlatformPath::Machine(vec![vec![leaf.clone()], second]);
-        super::super::judge(
+        super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
             &path,
-            &IssuerPolicy::accept_p256(),
-            &crate::signature_registry::SignaturePolicy::modern(),
+            &crate::tls::pki::ChainRules::new(
+                crate::signature_registry::SignaturePolicy::modern(),
+                Some(IssuerPolicy::accept_p256()),
+            )
+            .unwrap(),
         )
     };
     // At the boundary the issuer check still runs. One more entry or byte
@@ -180,11 +189,14 @@ fn system_reports_a_revocation_before_an_issuer() {
         vec![der(&pki.middle), der(&pki.root)],
     ]);
     let strict = IssuerPolicy::refuse_p256();
-    let said = super::super::judge(
+    let said = super::judge(
         &server(&peer(&sent, &name, false, &ocsp, Some(&now))),
         &path,
-        &strict,
-        &crate::signature_registry::SignaturePolicy::modern(),
+        &crate::tls::pki::ChainRules::new(
+            crate::signature_registry::SignaturePolicy::modern(),
+            Some(strict.clone()),
+        )
+        .unwrap(),
     );
     let Err(VerifierError::Refused(refusal)) = said else {
         panic!("{said:?}");

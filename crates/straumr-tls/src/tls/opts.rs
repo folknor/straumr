@@ -7,12 +7,13 @@ use super::ProtocolVersion;
 use super::SigningKey;
 use super::codec::SignatureScheme;
 use super::config::Common;
+use super::pki::ChainRules;
 use super::trust::VerificationPlan;
 use super::{
-    CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity,
-    IssuerPolicy, KeyLog, RecordSizeLimit, RootCertStore, WallClock,
+    CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity, KeyLog,
+    RecordSizeLimit, RootCertStore, WallClock,
 };
-use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, operation};
+use crate::signature_registry::{Use, find_by_tls_scheme, operation};
 use crate::x509::Time;
 use alloc::{sync::Arc, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
@@ -24,8 +25,7 @@ use straumr_crypto::{ec::EcdsaPrivateKey, rsa::RsaPrivateKey};
 pub(crate) struct EngineCommon {
     pub clock: Arc<dyn WallClock>,
     pub crls: CrlStore,
-    pub signature_policy: SignaturePolicy,
-    pub issuer_policy: IssuerPolicy,
+    pub rules: ChainRules,
     pub verification_time: Option<Time>,
     pub record_size_limit: Option<RecordSizeLimit>,
     pub key_log: Option<Arc<dyn KeyLog>>,
@@ -76,7 +76,7 @@ macro_rules! has_core {
 has_core!(ClientCommon, ServerCommon);
 
 impl EngineCommon {
-    pub(crate) fn new(common: &Common, signatures: SignaturePolicy, issuers: IssuerPolicy) -> Self {
+    pub(crate) fn new(common: &Common, rules: ChainRules) -> Self {
         // Exhaustive, so that no setting is forgotten.
         let Common {
             clock,
@@ -91,8 +91,7 @@ impl EngineCommon {
         Self {
             clock: Arc::clone(clock),
             crls: crls.clone(),
-            signature_policy: signatures,
-            issuer_policy: issuers,
+            rules,
             verification_time: *verification_time,
             record_size_limit: *record_size_limit,
             key_log: key_log.clone(),
@@ -102,12 +101,7 @@ impl EngineCommon {
 
     /// The rules that a peer is judged by, with these roots.
     pub(crate) fn policy_over(&self, roots: &RootCertStore) -> super::CertificatePolicy {
-        super::CertificatePolicy::configured(
-            roots.clone(),
-            self.crls.clone(),
-            self.signature_policy.clone(),
-            self.issuer_policy.clone(),
-        )
+        super::CertificatePolicy::configured(roots.clone(), self.crls.clone(), self.rules.clone())
     }
 }
 
@@ -128,8 +122,7 @@ impl Default for EngineCommon {
     fn default() -> Self {
         Self::new(
             &Common::default(),
-            SignaturePolicy::modern(),
-            IssuerPolicy::default(),
+            ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern()),
         )
     }
 }

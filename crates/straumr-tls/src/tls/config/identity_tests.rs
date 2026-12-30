@@ -10,7 +10,7 @@ fn asks_for_what_it_has(server: &ServerConfig) {
         ServerEngine::Tls13(new) => (Some(new), None),
         ServerEngine::Both { tls13, tls12 } => (Some(tls13), Some(tls12)),
     };
-    let policy = &server.engines.common.signature_policy;
+    let policy = server.engines.common.rules.signatures();
     if let Some(old) = old {
         assert!(!old.request.certificate_types.is_empty());
     }

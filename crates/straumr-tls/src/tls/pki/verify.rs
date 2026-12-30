@@ -2,7 +2,7 @@
 //!
 //! [`CertificatePolicy`] is the way in for chains that come from elsewhere than a handshake. Here are also the time
 //! that a check is made for, the signature of one certificate under a key, and what is asked of
-//! a leaf whoever judges its path, this crate or a platform: `check_leaf_profile`. In a
+//! a leaf whoever judges its path, this crate or a platform, in `JudgedLeaf::new`. In a
 //! leaf that has the extension,
 //!   * `keyUsage` must include `digitalSignature`, since either side authenticates with a
 //!     signature,
@@ -21,15 +21,16 @@ use super::StapledCrl;
 use super::error::{CertificateReason, Fault, SignatureFault};
 use super::store::RootCertStore;
 use super::{
-    CrlStore, IssuerPolicy, Judgement,
+    ChainRules, CrlStore, IssuerPolicy, Judgement,
     search::{ChainPurpose, Verifier},
 };
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
 use crate::tls::pki::profile::CaRole;
 use crate::tls::{CertificateError, Error, ReferenceName};
+use crate::x509::cert::{AdmissionError, PeerError, PeerRole, ValidityCheck};
 use crate::x509::cert::{CertFields, ParsedCert};
-use crate::x509::{CaStatus, Certificate, KeyUsageBit, Time};
+use crate::x509::{CaStatus, KeyUsageBit, Time};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 
@@ -54,22 +55,26 @@ pub(crate) struct Trust<'a> {
 
 impl<'a> Trust<'a> {
     /// The engines and offline setters have validated the pair before storing it.
-    pub(crate) fn resolved(
+    pub(crate) fn new(roots: &'a RootCertStore, crls: &'a CrlStore, rules: &'a ChainRules) -> Self {
+        Self {
+            roots,
+            crls,
+            policy: rules.signatures(),
+            issuers: rules.issuers(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn implicit(
         roots: &'a RootCertStore,
         crls: &'a CrlStore,
         policy: &'a SignaturePolicy,
-        requested: Option<&'a IssuerPolicy>,
     ) -> Self {
-        assert!(
-            IssuerPolicy::resolve(policy, requested).is_ok(),
-            "validated certificate policy"
-        );
-        let issuers = requested.unwrap_or_else(|| IssuerPolicy::implicit(policy));
         Self {
             roots,
             crls,
             policy,
-            issuers,
+            issuers: IssuerPolicy::implicit(policy),
         }
     }
 
@@ -233,13 +238,10 @@ pub(super) fn verify_cert_against_issuer(
 }
 
 /// Whether `cert` names itself as its issuer and its own key signed it.
-pub(crate) fn is_self_signed(
-    cert: &crate::x509::StrictCertificate<'_>,
-    policy: &SignaturePolicy,
-) -> bool {
-    cert.is_self_issued()
-        && policy.admit_key(Use::Chain, cert.public_key()).is_ok()
-        && verify_cert_against_issuer(cert.fields(), cert.public_key(), policy).is_ok()
+pub(crate) fn is_self_signed(cert: &ParsedCert<'_>, policy: &SignaturePolicy) -> bool {
+    cert.fields.self_issued()
+        && policy.admit_key(Use::Chain, &cert.key).is_ok()
+        && verify_cert_against_issuer(&cert.fields, &cert.key, policy).is_ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,7 +251,7 @@ pub(super) enum LeafKind {
     ExactAnchor,
 }
 
-pub(super) fn check_leaf_profile(
+fn check_leaf_profile(
     cert: &CertFields<'_>,
     purpose: ChainPurpose,
 ) -> Result<LeafKind, CertificateReason> {
@@ -285,29 +287,60 @@ pub(super) fn check_leaf_profile(
     })
 }
 
+/// A leaf after its intrinsic checks. Only a path can establish an exact pin.
+pub(crate) struct JudgedLeaf<'a> {
+    pub(super) parsed: ParsedCert<'a>,
+    pub(super) kind: LeafKind,
+}
+
+impl core::fmt::Debug for JudgedLeaf<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("JudgedLeaf")
+    }
+}
+
+impl<'a> JudgedLeaf<'a> {
+    pub(super) fn new(
+        der: &'a [u8],
+        purpose: ChainPurpose,
+        policy: &SignaturePolicy,
+        time: ValidityCheck<'_>,
+    ) -> Result<Self, CertificateReason> {
+        let parsed = decode_peer(der, PeerRole::Leaf(policy, time))?;
+        let kind = check_leaf_profile(&parsed.fields, purpose)?;
+        Ok(Self { parsed, kind })
+    }
+    pub(crate) fn key(&self) -> &AnyPublicKey {
+        &self.parsed.key
+    }
+    pub(crate) fn into_key(self) -> AnyPublicKey {
+        self.parsed.key
+    }
+    pub(crate) fn self_signed(&self, policy: &SignaturePolicy) -> bool {
+        is_self_signed(&self.parsed, policy)
+    }
+}
+
 /// What TLS checks of a leaf before it asks a platform verifier. `check`
 /// decides about the name alone, and `supplied` says that the caller gave the
 /// verifier this very certificate as a root.
-pub(crate) fn platform_leaf(
-    der: &[u8],
+pub(crate) fn platform_leaf<'a>(
+    der: &'a [u8],
     name: &ReferenceName,
     check: NameCheck,
     supplied: bool,
-) -> Result<(), CertificateError> {
+    policy: &SignaturePolicy,
+) -> Result<JudgedLeaf<'a>, CertificateError> {
     let at_leaf = |reason| CertificateError::from(Fault::at(reason, 0));
-    let cert = decode_peer(der).map_err(at_leaf)?.fields;
-    CaRole::Leaf
-        .check_critical_extensions(&cert)
-        .map_err(|oid| at_leaf(CertificateReason::UnsupportedCritical(oid)))?;
-    // What the platform trusts by itself is no proof of an exact local anchor.
-    let kind = check_leaf_profile(&cert, ChainPurpose::Server).map_err(at_leaf)?;
-    if kind == LeafKind::ExactAnchor && !supplied {
+    let leaf = JudgedLeaf::new(der, ChainPurpose::Server, policy, ValidityCheck::Platform)
+        .map_err(at_leaf)?;
+    if leaf.kind == LeafKind::ExactAnchor && !supplied {
         return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
-    match check {
-        NameCheck::Required => Ok(cert.san.verify_hostname(name)?),
-        NameCheck::Exempt => Ok(()),
+    if check == NameCheck::Required {
+        leaf.parsed.fields.san.verify_hostname(name)?;
     }
+    Ok(leaf)
 }
 
 /// Checks a server on the path on which a platform accepted it for a root that the caller
@@ -320,29 +353,47 @@ pub(crate) fn platform_leaf(
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) fn supplied_path(
     chosen: super::presentation::SuppliedPath<'_>,
+    leaf: JudgedLeaf<'_>,
     time: &Time,
     judgement: Judgement,
-    issuers: &IssuerPolicy,
-    policy: &SignaturePolicy,
+    rules: &ChainRules,
 ) -> Result<(), CertificateError> {
     // The anchor comes with the path. A configuration with this trust has no lists.
     let roots = RootCertStore::new();
     let crls = CrlStore::new();
-    let trust = Trust::resolved(&roots, &crls, policy, Some(issuers));
+    let trust = Trust::new(&roots, &crls, rules);
     Verifier::of(&trust, time, ChainPurpose::Server, judgement)
-        .verify_chosen(chosen)
+        .verify_chosen(chosen, leaf)
         .map_err(CertificateError::from)
 }
 
 /// Decodes a certificate the peer sent, and says whether its fields or its key
 /// are at fault: only the fields have to do with a signature algorithm.
-pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReason> {
-    let fields = Certificate::decode_fields(der).map_err(CertificateReason::of_fields)?;
-    let key = fields.subject_key().map_err(CertificateReason::of_key)?;
-    if let Some(bit) = fields.usage.forbidden_for(&key) {
-        return Err(CertificateReason::ForbiddenKeyUsage(bit));
+pub(crate) fn decode_peer<'a>(
+    der: &'a [u8],
+    role: PeerRole<'_>,
+) -> Result<ParsedCert<'a>, CertificateReason> {
+    let parsed = ParsedCert::peer(der, role).map_err(|error| match error {
+        PeerError::Read(AdmissionError::Fields(error)) => CertificateReason::of_fields(error),
+        PeerError::Read(AdmissionError::Key(error)) => CertificateReason::of_key(error),
+        PeerError::Read(AdmissionError::Forbidden(bit)) => {
+            CertificateReason::ForbiddenKeyUsage(bit)
+        }
+        PeerError::Read(AdmissionError::Serial) => CertificateReason::InvalidSerial,
+        PeerError::Critical(oid) => CertificateReason::UnsupportedCritical(oid),
+        PeerError::Validity(error) => error.into(),
+    })?;
+    if let PeerRole::Intermediate(..) = role {
+        let status = parsed.fields.constraints.status;
+        if !status.permits(parsed.fields.usage, CaRole::Intermediate) {
+            return Err(if matches!(status, CaStatus::Ca { .. }) {
+                CertificateReason::MissingKeyUsage(KeyUsageBit::KeyCertSign)
+            } else {
+                CertificateReason::NotCa
+            });
+        }
     }
-    Ok(ParsedCert { key, fields })
+    Ok(parsed)
 }
 
 /// What makes a certificate chain trusted: roots, CRLs, the signature
@@ -374,26 +425,15 @@ pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReaso
 pub struct CertificatePolicy {
     roots: RootCertStore,
     crls: CrlStore,
-    signature_policy: SignaturePolicy,
-    issuer_policy: Option<IssuerPolicy>,
+    rules: ChainRules,
 }
 
 impl CertificatePolicy {
-    pub(crate) fn configured(
-        roots: RootCertStore,
-        crls: CrlStore,
-        signature_policy: SignaturePolicy,
-        issuers: IssuerPolicy,
-    ) -> Self {
-        assert!(
-            IssuerPolicy::resolve(&signature_policy, Some(&issuers)).is_ok(),
-            "resolved issuer policy"
-        );
+    pub(crate) fn configured(roots: RootCertStore, crls: CrlStore, rules: ChainRules) -> Self {
         Self {
             roots,
             crls,
-            signature_policy,
-            issuer_policy: Some(issuers),
+            rules: rules.fixed(),
         }
     }
 
@@ -403,8 +443,7 @@ impl CertificatePolicy {
         Self {
             roots,
             crls: CrlStore::new(),
-            signature_policy: SignaturePolicy::modern(),
-            issuer_policy: None,
+            rules: ChainRules::implicit(SignaturePolicy::modern()),
         }
     }
 
@@ -420,8 +459,7 @@ impl CertificatePolicy {
         mut self,
         policy: SignaturePolicy,
     ) -> Result<Self, crate::tls::ConfigError> {
-        IssuerPolicy::resolve(&policy, self.issuer_policy.as_ref())?;
-        self.signature_policy = policy;
+        self.rules = self.rules.with_signatures(policy)?;
         Ok(self)
     }
 
@@ -431,18 +469,12 @@ impl CertificatePolicy {
         mut self,
         policy: IssuerPolicy,
     ) -> Result<Self, crate::tls::ConfigError> {
-        IssuerPolicy::resolve(&self.signature_policy, Some(&policy))?;
-        self.issuer_policy = Some(policy);
+        self.rules = self.rules.with_issuers(policy)?;
         Ok(self)
     }
 
     pub(crate) fn trust(&self) -> Trust<'_> {
-        Trust::resolved(
-            &self.roots,
-            &self.crls,
-            &self.signature_policy,
-            self.issuer_policy.as_ref(),
-        )
+        Trust::new(&self.roots, &self.crls, &self.rules)
     }
 
     fn judge_server(

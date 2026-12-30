@@ -124,6 +124,33 @@ fn delegated_good_response(
     issuer_key: &RsaPrivateKey,
     responder_validity: &Validity,
 ) -> OcspResponse {
+    delegated_with_serial(issuer, leaf, issuer_key, responder_validity, 99)
+}
+
+#[test]
+fn a_delegated_responder_needs_a_positive_serial() {
+    let (issuer, leaf, key) = issuer_and_leaf();
+    let now = Time::utc(2026, 6, 1, 0, 0, 0);
+    for serial in [0, 1] {
+        let response = delegated_with_serial(&issuer, &leaf, &key, &validity(), serial);
+        let expected = if serial == 0 {
+            Err(OcspCheckError::X509(crate::x509::Error::Malformed(
+                crate::x509::Fault::SerialZero,
+            )))
+        } else {
+            Ok(OcspCertStatus::Good)
+        };
+        assert_eq!(response.check_for_cert(&leaf, &issuer, &now), expected);
+    }
+}
+
+fn delegated_with_serial(
+    issuer: &Certificate,
+    leaf: &Certificate,
+    issuer_key: &RsaPrivateKey,
+    responder_validity: &Validity,
+    serial: u64,
+) -> OcspResponse {
     let issuer_signer = CertSigner::Rsa(issuer_key);
     let responder_key = responder();
     let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
@@ -136,16 +163,15 @@ fn delegated_good_response(
             value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
         },
     ];
-    let responder_cert = Certificate::issue_with_extensions(
+    let responder_cert = Certificate::fixture_with_extensions(
         &issuer_signer,
         &issuer.subject().unwrap(),
         &responder_dn,
         &responder_pub,
         responder_validity,
-        99,
+        serial,
         &responder_extensions,
-    )
-    .expect("issue responder");
+    );
 
     OcspResponseBuilder::good(leaf, issuer, Time::utc(2026, 6, 1, 0, 0, 0), None)
         .unwrap()

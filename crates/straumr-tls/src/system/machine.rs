@@ -18,6 +18,7 @@ pub(crate) struct Server<'a> {
     pub(super) sent: Presentation<'a>,
     chain: &'a CertChain,
     name: &'a ReferenceName,
+    #[cfg(any(windows, target_os = "macos"))]
     check: crate::tls::trust::NameCheck,
     time: CheckedTime<'a>,
     stapled: Stapled<'a>,
@@ -38,6 +39,7 @@ impl<'a> Server<'a> {
             sent,
             chain: peer.chain,
             name,
+            #[cfg(any(windows, target_os = "macos"))]
             check: server.check,
             time,
             stapled: server.stapled,
@@ -171,25 +173,22 @@ impl Machine {
     pub(crate) fn verify(
         &self,
         peer: &PeerCertificates<'_>,
-        issuers: &crate::tls::IssuerPolicy,
-        policy: &crate::signature_registry::SignaturePolicy,
-        explain: impl FnOnce(VerifierError) -> VerifierError,
+        rules: &crate::tls::pki::ChainRules,
+        leaf: crate::tls::pki::JudgedLeaf<'_>,
+        explain: impl FnOnce(&crate::tls::pki::JudgedLeaf<'_>, VerifierError) -> VerifierError,
     ) -> Result<(), VerifierError> {
         let server = Server::of(peer)?;
-        let check = server.check;
-        let leaf = server.chain().leaf();
-        crate::tls::pki::platform_leaf(leaf, server.name(), check, self.is_extra_leaf(leaf))?;
         // Only the native refusal may need a self-signed explanation.
         let path = self
             .verifier
             .accepted_path(&server, &self.extras)
-            .map_err(explain)?;
-        super::judge(&server, &path, issuers, policy)
+            .map_err(|error| explain(&leaf, error))?;
+        super::judge(&server, &path, leaf, rules)
     }
 
     /// Whether the caller supplied this very certificate as a root. Only then may a
     /// server show one that says CA: it is trusted as itself.
-    fn is_extra_leaf(&self, cert: &[u8]) -> bool {
+    pub(crate) fn is_extra_leaf(&self, cert: &[u8]) -> bool {
         !self.extras.is_empty()
             && self
                 .by_digest

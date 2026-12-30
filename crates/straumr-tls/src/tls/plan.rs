@@ -237,8 +237,8 @@ impl Offer {
             versions,
             groups: &NamedGroup::CLIENT,
             suites: None,
-            signatures: &common.signature_policy,
-            issuers: &common.issuer_policy,
+            signatures: common.rules.signatures(),
+            issuers: common.rules.issuers(),
         };
         Self::new(&wanted, None).unwrap()
     }

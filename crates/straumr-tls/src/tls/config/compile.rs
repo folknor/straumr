@@ -28,8 +28,7 @@ impl ClientEngines {
         let Resolved {
             plan,
             signing,
-            signatures,
-            issuers,
+            rules,
         } = resolved;
         // Exhaustive, so that no setting is forgotten.
         let ClientSettings {
@@ -40,17 +39,12 @@ impl ClientEngines {
             request_stapled_crl,
             certificate_message,
         } = settings;
-        let verification = VerificationPlan::compile(
-            trust,
-            common.certificate_verifier.clone(),
-            &signatures,
-            &issuers,
-        );
+        let verification = VerificationPlan::compile(trust, common.certificate_verifier.clone());
         let identity = identity.as_ref();
         let own = identity.map(|id| Arc::new(EngineIdentity::new(id, signing)));
         Self {
             common: Arc::new(ClientCommon {
-                core: EngineCommon::new(common, signatures, issuers),
+                core: EngineCommon::new(common, rules),
                 alpn_protocols,
                 verification,
                 request_stapled_crl: *request_stapled_crl,
@@ -89,8 +83,7 @@ impl ServerEngines {
         let Resolved {
             plan,
             signing,
-            signatures,
-            issuers,
+            rules,
         } = resolved;
         // Exhaustive, so that no setting is forgotten.
         let ServerSettings {
@@ -106,7 +99,7 @@ impl ServerEngines {
         let own = Arc::new(EngineIdentity::new(identity.identity(), signing));
         let verifier = common.certificate_verifier.clone();
         let shared = Arc::new(ServerCommon {
-            core: EngineCommon::new(common, signatures, issuers),
+            core: EngineCommon::new(common, rules),
             peer_verifier: verifier,
             client_auth: client_auth.clone(),
             stapled_ocsp_response: identity.ocsp_response.clone(),

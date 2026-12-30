@@ -140,7 +140,7 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
             .policy(|p| p.with_rsa_from(1024))
             .build()
             .unwrap();
-        assert_eq!(relaxed.engines.common.signature_policy.min_rsa_bits, 1024);
+        assert_eq!(relaxed.engines.common.rules.signatures().min_rsa_bits, 1024);
         let mut client = Connection::client(&relaxed).unwrap();
         let mut server = Connection::server(&server_cfg);
         let out = run(&mut client, &mut server);

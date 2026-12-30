@@ -22,7 +22,8 @@ fn judge_both(
     // The name is not checked here, exempt or not.
     let peer = peer(&sent, &name, true, ocsp, Some(&now));
     let policy = crate::signature_registry::SignaturePolicy::modern();
-    let judge = |accepted| super::super::judge(&server(&peer), &accepted, issuers, &policy);
+    let rules = crate::tls::pki::ChainRules::new(policy, Some(issuers.clone())).unwrap();
+    let judge = |accepted| super::judge(&server(&peer), &accepted, &rules);
     let extra = Extra::parse(ders(&path[path.len() - 1..]).remove(0)).unwrap();
     Judged {
         supplied: judge(PlatformPath::Supplied {
@@ -30,6 +31,82 @@ fn judge_both(
             anchor: &extra.anchor,
         }),
         machine: judge(PlatformPath::Machine(vec![ders(path)])),
+    }
+}
+
+#[test]
+fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
+    use crate::tls::{pki::ChainRules, trust::PlatformVerifier};
+    use crate::x509::cert::STRICT_READS;
+    struct Pin;
+    impl PathVerifier for Pin {
+        fn accepted_path<'a>(
+            &self,
+            server: &Server<'_>,
+            extras: &'a [Extra],
+        ) -> Result<PlatformPath<'a>, VerifierError> {
+            let extra = extras.first().ok_or(Reason::UnknownIssuer)?;
+            Ok(PlatformPath::Supplied {
+                path: server.chain().as_slice().to_vec(),
+                anchor: &extra.anchor,
+            })
+        }
+    }
+    let pin = root("pin", &key(), false, Ku::DIGITAL_SIGNATURE);
+    let chain = crate::tls::CertChain::new(vec![pin.to_der().to_vec()]).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    let rules = ChainRules::implicit(crate::signature_registry::SignaturePolicy::modern());
+    for supplied in [true, false] {
+        let extras = if supplied {
+            vec![Extra::parse(pin.to_der().to_vec()).unwrap()]
+        } else {
+            vec![]
+        };
+        let verifier = PlatformVerifier::System(alloc::sync::Arc::new(Machine::new(Pin, extras)));
+        let before = STRICT_READS.get();
+        let result = verifier.verify(&peer(&chain, &name, true, &[], Some(&now)), &rules, |_| {
+            Ok(())
+        });
+        assert_eq!(STRICT_READS.get() - before, 1);
+        if supplied {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().certificate().unwrap().reason(),
+                &Reason::SelfSigned
+            );
+        }
+    }
+}
+
+#[test]
+fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let any = IssuerPolicy::accept_p256();
+    for serial in [0, 2] {
+        let middle = Certificate::fixture_with_extensions(
+            &CertSigner::Ecdsa(&pki.ca),
+            &pki.root.subject().unwrap(),
+            &pki.middle.subject().unwrap(),
+            &CertSigner::Ecdsa(&pki.issuer).public_key(),
+            &validity(),
+            serial,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                key_usage(Ku::KEY_CERT_SIGN).unwrap(),
+            ],
+        );
+        let path = [&leaf, &middle, &pki.root];
+        let judged = judge_both(&path[..2], &[], &path, &any);
+        let expected = if serial == 0 {
+            refused_at(Reason::InvalidSerial, 1)
+        } else {
+            Ok(())
+        };
+        assert_eq!(judged.machine, expected);
+        assert_eq!(judged.supplied, expected);
     }
 }
 
@@ -169,14 +246,17 @@ fn a_supplied_root_needs_a_path() {
     let now = wall();
     let (leaf, middle, root) = (&leaf, &pki.middle, &pki.root);
     let judge = |path: &[&Certificate]| {
-        super::super::judge(
+        super::judge(
             &server(&peer(&sent, &name, false, &[], Some(&now))),
             &PlatformPath::Supplied {
                 path: path.iter().map(|c| c.to_der().to_vec()).collect(),
                 anchor: &extra.anchor,
             },
-            &IssuerPolicy::accept_p256(),
-            &crate::signature_registry::SignaturePolicy::modern(),
+            &crate::tls::pki::ChainRules::new(
+                crate::signature_registry::SignaturePolicy::modern(),
+                Some(IssuerPolicy::accept_p256()),
+            )
+            .unwrap(),
         )
     };
     let good = [leaf, middle, root];

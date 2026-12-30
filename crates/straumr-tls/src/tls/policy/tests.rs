@@ -651,7 +651,7 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
     let (accept, refuse) = (IssuerPolicy::accept_p256, IssuerPolicy::refuse_p256);
     let named = || IssuerPolicy::only_private_p256([crate::CertSha256([7; 32])]);
     let public = ClientPolicy::public;
-    let rule = |policy: &ClientPolicy| policy.0.resolved_issuers();
+    let rule = |policy: &ClientPolicy| policy.0.chain_rules().map(|rules| rules.issuers().clone());
     let refused = || Err(beyond(PolicySetting::Issuers));
     assert_eq!(rule(&public()), Ok(IssuerPolicy::default()));
     for issuers in [accept(), refuse(), named()] {
@@ -694,7 +694,8 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
                 .clone()
                 .issuers(rule.clone())
                 .0
-                .resolved_issuers()
+                .chain_rules()
+                .map(|rules| rules.issuers().clone())
                 .err();
             assert_eq!(
                 offline

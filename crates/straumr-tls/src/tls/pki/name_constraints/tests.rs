@@ -612,7 +612,13 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                 let expected = refused.clone().map(|reason| Fault::at(reason, 0));
                 assert_eq!(verdict.err().map(why_err), expected);
                 for check in [NameCheck::Required, NameCheck::Exempt] {
-                    let verdict = platform_leaf(leaf.to_der(), &reference, check, false);
+                    let verdict = platform_leaf(
+                        leaf.to_der(),
+                        &reference,
+                        check,
+                        false,
+                        &crate::signature_registry::SignaturePolicy::modern(),
+                    );
                     let reason = verdict.err().map(|error| error.reason().clone());
                     assert_eq!(reason, refused);
                 }

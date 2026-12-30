@@ -18,8 +18,8 @@ pub(super) use build::{check_extensions, names_from_strings};
 pub(crate) use parse::STRICT_READS;
 pub(super) use parse::parse_general_names;
 pub(crate) use parse::{
-    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, Processing, SubjectAltNames,
-    certifies, dns_san_name,
+    AdmissionError, CaConstraints, CertFields, ParsedCert, PeerError, PeerRole, Policies,
+    PolicyLimits, Processing, SubjectAltNames, ValidityCheck, certifies, dns_san_name,
 };
 
 /// Owned certificate DER. Inspection is lazy so even an unsigned certificate

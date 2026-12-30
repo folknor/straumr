@@ -629,80 +629,6 @@ Owner: one row per `Kind`, with the decoder, the roles in which it can be proces
 fixes, for the writer. `CriticalExtension` should carry the `Kind` and not the OID. `Processing` is then only what it is
 needed for: something inside a known extension that we do not know.
 
-## CON-035 - What must hold of a certificate from a peer, whoever judges its path?
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `decode_peer` in `tls/pki/verify.rs`: strict decoding, then `forbidden_for`.
-- `Verifier::candidate` in `tls/pki/search.rs`: that, then serial, distrust, key policy, critical extensions, validity.
-- `authenticate` and `check_responder` in `x509/ocsp/verify.rs`: strict decoding, `forbidden_for`, issuer, usage, CA
-  status, purpose, critical extensions, validity. No serial. Distrust is added by `check_staple`.
-- `platform_leaf`: `decode_peer`, critical extensions, profile, name. No serial.
-- `TrustAnchor::new` in `store.rs`: `forbidden_for`, critical extensions.
-- `Identity::checked` in `tls/identity.rs`: `forbidden_for`.
-
-They disagree on the serial number (1.6 of the `tls-x509` report). `forbidden_for` is called at five places, with four different errors for the
-same broken rule: `CertificateReason::ForbiddenKeyUsage`, `StoreError::ForbiddenKeyUsage`,
-`OcspCheckError::ResponderKeyUsage` (twice) and `Error::Malformed(Fault::MlDsaKeyUsage)`. The place where it is most
-missed is issuance.
-
-Owner: `ParsedCert`. A key and its declared usage belong together, so that constructor is where the pair is judged.
-Then no `ParsedCert` with a forbidden usage exists. Serial and validity go into one `PeerCertificate::admit(role, now)`
-in `tls/pki`.
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-The header of `verify.rs` says `check_leaf_profile` is that. It is one part of the answer. The whole answer is
-assembled three times:
-
-| Check | Built-in: `candidate` + `check_leaf_profile` | Platform: `platform_leaf` | Unchecked and platform: `leaf_key` in `evaluate.rs` |
-|---|---|---|---|
-| decode, key usage forbidden for the key | yes | yes | yes |
-| key admitted for `Use::Handshake` | yes | no (`leaf_key` does it) | yes |
-| critical extensions, profile | yes | yes | no |
-| **serial number positive** | **yes** | **no** | no |
-| distrust list, validity | yes | the platform's | no |
-| CA only as exact anchor | `start` | inline | no |
-| name | after the path | before the path | no |
-
-They already differ: a leaf with serial number zero is `InvalidSerial` in the built-in verification. On a path that
-the machine trusts by itself nothing here refuses it. On a path to a *supplied* root on the same machine it is
-refused again, since `verify_chosen` goes through `candidate`.
-
-`platform_and_builtin_leaf_profiles_agree` in `verify/tests.rs` is a test that holds the copies in step. It covers
-the profile and not the serial number, so it does not show the difference.
-
-The leaf is also strictly decoded twice before the platform is asked (`leaf_key`, `platform_leaf`), and a third time
-after it: in `verify_chosen` if it accepted for a supplied root, or in `Platform::explained` if it knows no issuer.
-
-*Owner.* A `JudgedLeaf<'a>` made in one constructor in `pki`, with a parameter for what somebody else decides
-(validity, distrust), used by the search, by `verify_chosen` and by the platform adapters. Whether serial zero
-counts on a machine path is then a visible choice.
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-**A delegated OCSP responder may have serial number zero.** `Verifier::candidate` (`tls/pki/search.rs`) refuses
-zero for "peer certificates". The responder certificate also comes from the peer, and `authenticate`
-(`x509/ocsp/verify.rs`) does not ask. `platform_leaf` (`tls/pki/verify.rs`) does not either. See this entry.
-
-## CON-037 - "What is the number in this INTEGER?"
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `SerialNumber::from_magnitude` uses `der::integer_magnitude`, which strips all zeros.
-- `Entry::read` in `crl.rs` uses `SerialNumber::without_sign_pad`, which strips one.
-- `Tbs::serial` uses `without_sign_pad` for the length check and `from_magnitude` for the value.
-- `read_number` in `crl.rs` leaves it to `CrlNumber::from_magnitude`.
-
-`contains_serial` looks up the first form in an index of the second. They agree because the DER reader allows at most one
-pad, as the comment in `Entry::read` says. If they drift, a revoked certificate is reported as not revoked. That is the
-worst consequence of any duplicate I found here, for the smallest amount of code. Owner: `UnsignedInteger` in
-`straumr-crypto/src/der`, which already exists and should give the magnitude itself.
-
-A CRL is searched by comparing raw magnitudes. The magnitude comes from different functions on the two sides (see
-this entry). A `Magnitude<'a>` that only the INTEGER reader can mint, and that `SerialNumber`, `SortedSerial` and
-`CrlNumber` all hold, makes the sides comparable by type.
-
 ## CON-038 - "Do two names mean the same?"
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -863,25 +789,6 @@ in one and `DisallowedKey` in the other. The documentation of `CertificateReason
 `UnsupportedAlgorithm`. Then `check_verified_link` and `refused_signature` go, and one function answers
 "admit and verify this edge" with the position included. If the cost is not wanted, make "can this key make this
 signature" a step of its own that both callers share.
-
-## CON-045 - "May an issuer have a P-256 key?"
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-`SignaturePolicy` and `IssuerPolicy` both answer it, so they have to be reconciled. `IssuerPolicy::resolve` does
-that, and is called from `Requested::resolved_issuers`, `CertificatePolicy::with_signature_policy`,
-`with_issuer_policy`, in an `assert!` in `CertificatePolicy::configured`, and in an `assert!` in
-`Trust::resolved`. The last runs in **every handshake**. `lib.rs` denies `clippy::panic`, `unwrap` and `expect` in
-`tls` so that nothing panics there, and a plain `assert!` passes that lint.
-
-The rule itself is a three-variant enum that is asked through six predicates: `below`, `needs_exception`,
-`restricts`, `refuses_p256_always`, `permits_p256_below`, `BoundIssuers::refuses`. `search_anchors` also reads the
-field `unrestricted`. `plan.rs` and `config.rs` use two more of them.
-
-*Owner.* A `ChainRules { signatures, issuers }` whose constructor resolves the pair, once. `EngineCommon`,
-`CertificatePolicy`, `Trust`, `Verifier`, `VerificationPlan` and `Machine::verify` carry that one value in place of
-two that have to agree. Both asserts vanish. The issuer rule becomes `rules.issuer(anchor) -> IssuerRule` with one
-method.
 
 ## CON-046 - "Is this certificate one of ours, exactly?"
 

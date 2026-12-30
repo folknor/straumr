@@ -81,9 +81,6 @@ impl<'a> StrictCertificate<'a> {
     pub fn serial_number(&self) -> &SerialNumber {
         &self.0.fields.serial
     }
-    pub(crate) fn fields(&self) -> &cert::CertFields<'a> {
-        &self.0.fields
-    }
 }
 
 pub(super) use cert::HostInput;

@@ -476,6 +476,21 @@ fn server<'a>(peer: &crate::tls::PeerCertificates<'a>) -> Server<'a> {
     Server::of(peer).unwrap()
 }
 
+fn judge(
+    server: &Server<'_>,
+    path: &PlatformPath<'_>,
+    rules: &crate::tls::pki::ChainRules,
+) -> Result<(), VerifierError> {
+    let leaf = crate::tls::pki::platform_leaf(
+        server.chain().leaf(),
+        server.name(),
+        crate::tls::config::NameCheck::Exempt,
+        true,
+        rules.signatures(),
+    )?;
+    super::judge(server, path, leaf, rules)
+}
+
 /// Asks the platform below the roots given.
 #[cfg(any(windows, target_os = "macos"))]
 fn platform(
@@ -493,9 +508,19 @@ fn platform(
     let machine = Machine::new(super::macos::binding::Verifier, extras);
     machine.verify(
         peer,
-        issuers,
-        &crate::signature_registry::SignaturePolicy::modern(),
-        core::convert::identity,
+        &crate::tls::pki::ChainRules::new(
+            crate::signature_registry::SignaturePolicy::modern(),
+            Some(issuers.clone()),
+        )
+        .unwrap(),
+        crate::tls::pki::platform_leaf(
+            peer.chain.leaf(),
+            peer.server_name().unwrap(),
+            peer.server().unwrap().check,
+            machine.is_extra_leaf(peer.chain.leaf()),
+            &crate::signature_registry::SignaturePolicy::modern(),
+        )?,
+        |_, error| error,
     )
 }
 
@@ -641,7 +666,13 @@ fn system_host_name_with_an_underscore() {
         let leaf = issue(san);
         let host = crate::tls::ReferenceName::parse(name).unwrap();
         let check = crate::tls::config::NameCheck::Required;
-        let ours = crate::tls::pki::platform_leaf(leaf.to_der(), &host, check, false);
+        let ours = crate::tls::pki::platform_leaf(
+            leaf.to_der(),
+            &host,
+            check,
+            false,
+            &crate::signature_registry::SignaturePolicy::modern(),
+        );
         assert_eq!(ours.is_ok(), matches, "{san} {name}");
         let platform = ask(&pki.chain(&leaf), name, &[&pki.root]);
         assert_eq!(platform.is_ok(), matches, "{san} {name}: {platform:?}");

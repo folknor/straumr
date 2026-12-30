@@ -89,25 +89,18 @@ impl ServerAuth {
     }
 }
 
-/// A platform verifier with what the configuration adds to it.
-struct Platform {
-    verifier: PlatformVerifier,
-    /// The signatures this configuration accepts. They judge the path that the system
-    /// accepted, and tell whether the leaf of a refused one signed itself.
-    policy: crate::signature_registry::SignaturePolicy,
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    issuers: super::IssuerPolicy,
-}
-impl Platform {
+impl PlatformVerifier {
     /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
     /// certificate then, but only for an answer that is about the chain as a whole or about
     /// its leaf, and that says no more than that the issuer is unknown.
-    fn explained(&self, leaf: &[u8], answer: VerifierError) -> VerifierError {
+    fn explained(
+        leaf: &super::pki::JudgedLeaf<'_>,
+        rules: &super::pki::ChainRules,
+        answer: VerifierError,
+    ) -> VerifierError {
         match answer {
             VerifierError::Refused(refusal)
-                if issuer_unknown(&refusal)
-                    && crate::x509::StrictCertificate::read(leaf)
-                        .is_ok_and(|c| super::pki::is_self_signed(&c, &self.policy)) =>
+                if issuer_unknown(&refusal) && leaf.self_signed(rules.signatures()) =>
             {
                 VerifierError::Refused(
                     refusal
@@ -118,33 +111,48 @@ impl Platform {
             answer => answer,
         }
     }
-}
-impl CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
-        match &self.verifier {
+        match self {
             PlatformVerifier::Opaque(verifier) => verifier.blocks(),
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             PlatformVerifier::System(machine) => machine.blocks(),
         }
     }
-    fn verify(&self, peer: &super::PeerCertificates<'_>) -> Result<(), VerifierError> {
-        let leaf = peer.chain.leaf();
-        let explained = |answer| self.explained(leaf, answer);
-        match &self.verifier {
-            PlatformVerifier::Opaque(verifier) => {
-                // Not reached without one: `Connection::client` refuses a configuration that
-                // needs a name and has none. It is never the fault of the certificate.
-                let server = peer
-                    .server()
-                    .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
-                let name = server.name.ok_or(Error::MissingServerName)?;
-                // Nobody tells what a verifier of the caller's trusts.
-                super::pki::platform_leaf(leaf, name, server.check, false)?;
-                verifier.verify(peer).map_err(explained)
+    pub(crate) fn verify(
+        &self,
+        peer: &super::PeerCertificates<'_>,
+        rules: &super::pki::ChainRules,
+        admit: impl FnOnce(&straumr_crypto::keys::AnyPublicKey) -> Result<(), Error>,
+    ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
+        let server = peer
+            .server()
+            .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
+        let name = server.name.ok_or(Error::MissingServerName)?;
+        let der = peer.chain.leaf();
+        let supplied = match self {
+            Self::Opaque(_) => false,
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            Self::System(machine) => machine.is_extra_leaf(der),
+        };
+        let leaf = super::pki::platform_leaf(der, name, server.check, supplied, rules.signatures())
+            .map_err(Error::Certificate)?;
+        admit(leaf.key())?;
+        match self {
+            Self::Opaque(verifier) => {
+                verifier
+                    .verify(peer)
+                    .map_err(|error| Self::explained(&leaf, rules, error).verdict())?;
+                Ok(leaf.into_key())
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            PlatformVerifier::System(machine) => {
-                machine.verify(peer, &self.issuers, &self.policy, explained)
+            Self::System(machine) => {
+                let key = leaf.key().clone();
+                machine
+                    .verify(peer, rules, leaf, |leaf, error| {
+                        Self::explained(leaf, rules, error)
+                    })
+                    .map_err(VerifierError::verdict)?;
+                Ok(key)
             }
         }
     }
@@ -170,7 +178,7 @@ pub(crate) enum VerificationPlan {
         extra: Option<Check>,
     },
     Platform {
-        delegate: Check,
+        delegate: PlatformVerifier,
         names: NameCheck,
     },
     Unchecked {
@@ -178,12 +186,7 @@ pub(crate) enum VerificationPlan {
     },
 }
 impl VerificationPlan {
-    pub(crate) fn compile(
-        auth: &ServerAuth,
-        extra: Option<Check>,
-        policy: &crate::signature_registry::SignaturePolicy,
-        _issuers: &super::IssuerPolicy,
-    ) -> Self {
+    pub(crate) fn compile(auth: &ServerAuth, extra: Option<Check>) -> Self {
         match auth {
             ServerAuth::Builtin { roots, names } => Self::Builtin {
                 roots: roots.clone(),
@@ -193,19 +196,16 @@ impl VerificationPlan {
             ServerAuth::Dangerous => Self::Unchecked { extra },
             ServerAuth::Platform { verifier, names } => Self::Platform {
                 names: *names,
-                delegate: Arc::new(Platform {
-                    verifier: verifier.clone(),
-                    policy: policy.clone(),
-                    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-                    issuers: _issuers.clone(),
-                }),
+                delegate: verifier.clone(),
             },
         }
     }
-    pub(crate) fn verifier(&self) -> Option<&Check> {
+    pub(crate) fn blocks(&self) -> bool {
         match self {
-            Self::Builtin { extra, .. } | Self::Unchecked { extra } => extra.as_ref(),
-            Self::Platform { delegate, .. } => Some(delegate),
+            Self::Builtin { extra, .. } | Self::Unchecked { extra } => {
+                extra.as_ref().is_some_and(|v| v.blocks())
+            }
+            Self::Platform { delegate, .. } => delegate.blocks(),
         }
     }
     pub(crate) fn requires_name(&self) -> bool {

@@ -18,7 +18,7 @@ described! {
     Fault {
         CertificateVersion = "the certificate spells out a version other than v2 and v3",
         SerialTooLong = "the magnitude of the serial number of the certificate has more than 20 octets",
-        SerialZero = "a serial number that is issued is zero",
+        SerialZero = "a certificate serial number is zero",
         SerialTooWide = "a serial number that is issued has more than 159 bits",
         IssuerUniqueIdVersion = "a certificate of version 1 has an issuerUniqueID",
         SubjectUniqueIdVersion = "a certificate of version 1 has a subjectUniqueID",
