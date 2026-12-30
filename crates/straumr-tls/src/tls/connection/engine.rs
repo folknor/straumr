@@ -33,7 +33,7 @@ impl core::ops::Deref for EngineReport<'_> {
 }
 #[derive(Default, Clone, Copy)]
 pub(super) struct Snapshot {
-    negotiation: Negotiation,
+    pub(super) negotiation: Negotiation,
     pub(super) peer_key_updates: u64,
     pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
@@ -43,14 +43,17 @@ pub(super) struct Snapshot {
 
 /// The final result replaces the provisional fields. A connection
 /// that has failed retains the same value it reported while live.
-#[derive(Clone, Copy)]
-enum Negotiation {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Negotiation {
+    /// Provisional observations. No handshake has completed.
+    #[non_exhaustive]
     Pending {
         suite: Option<SupportedCipherSuite>,
         group: Option<crate::tls::NamedGroup>,
         signature: Option<SignatureScheme>,
         retried: bool,
     },
+    /// The final result, retained after subsequent failures.
     Complete(super::HandshakeInfo),
 }
 
@@ -127,7 +130,7 @@ pub(super) trait Observed: Send {
     fn reply_required(&self) -> bool;
     fn received_close_notify(&self) -> bool;
     fn negotiated(&self) -> EngineReport<'_>;
-    fn peer_server_name(&self) -> Option<&str> {
+    fn peer_server_name(&self) -> Option<&crate::tls::OfferedName> {
         None
     }
 }
@@ -243,8 +246,8 @@ where
             },
         }
     }
-    fn peer_server_name(&self) -> Option<&str> {
-        self.observed().server_name.as_deref()
+    fn peer_server_name(&self) -> Option<&crate::tls::OfferedName> {
+        self.observed().server_name.as_ref()
     }
 }
 

@@ -26,7 +26,7 @@ use straumr_crypto::rng::EntropySource;
 use straumr_tls::TlsStream;
 use straumr_tls::signature_registry::SignatureScheme;
 use straumr_tls::tls::{
-    self, CertificateVerifier, ClientConfig, Connection, HandshakeSigner, LocalSigner, NamedGroup,
+    self, CertificateVerifier, ClientTarget, Connection, HandshakeSigner, LocalSigner, NamedGroup,
     PeerCertificates, ProtocolVersion, Readiness, ServerConfig, SignOp, SignProgress,
     SupportedCipherSuite, VerifierError,
 };
@@ -410,12 +410,12 @@ fn timer(_: Duration) -> io::Result<Readiness> {
 #[derive(Clone)]
 enum Ends {
     Client {
-        own: ClientConfig,
+        own: ClientTarget,
         peer: ServerConfig,
     },
     Server {
         own: ServerConfig,
-        peer: ClientConfig,
+        peer: ClientTarget,
     },
 }
 

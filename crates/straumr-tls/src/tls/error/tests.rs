@@ -15,11 +15,11 @@ fn refused() -> Error {
     Error::OfferRefused(OfferRefused::new(A::CloseNotify, offer, None))
 }
 
-/// The alert is chosen in this crate, and the class of the same failure in that of the
-/// diagnostics. An alert must not blame the peer for what the class lays to this side.
+/// The diagnostics must agree with the TLS classification. An alert must not
+/// blame the peer for what the class lays to this side.
 #[test]
 fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
-    use super::{ExporterFault, InternalFault, Negotiated, TlsLimit};
+    use super::{ExporterFault, InternalFault, Mismatch, TlsLimit};
     use crate::signature_registry::AlgorithmId;
     use crate::tls::{ProtocolFault, SignerFailure, VerifierUnavailable, VersionFault};
     use straumr_crypto::{mldsa, rng::RngError, rsa};
@@ -33,6 +33,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::MlDsaSigning(mldsa::SignError::Search(
             straumr_crypto::mldsa::Search::Candidate,
         )),
+        Error::WriteRefused(super::WriteLimit::Records(27)),
         Error::Limit(TlsLimit::RetryCookie),
         Error::Limit(TlsLimit::QuietBytes),
         Error::Limit(TlsLimit::UnreadPlaintext),
@@ -41,7 +42,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::Limit(TlsLimit::SentKeyUpdates),
         Error::Protocol(ProtocolFault::PaddingContent),
         Error::BadRecordMac,
-        Error::NothingInCommon(Negotiated::Group),
+        Error::NothingInCommon(Mismatch::Group),
         refused(),
         Error::UnsupportedVersion(VersionFault::NoTls13Offered),
         Error::Certificate(Reason::Expired.into()),
@@ -108,17 +109,33 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::ExtendedMasterSecretRequired => 31,
         Error::OutputBufferFull => 32,
         Error::NotTls => 33,
+        Error::WriteRefused(_) => 34,
     };
-    let mut seen = [false; 34];
+    let mut seen = [false; 35];
     for error in all {
         seen[place(&error)] = true;
-        let expected = match error.diagnostic().class() {
+        assert_eq!(error.diagnostic().class(), error.class());
+        let expected = match error.class() {
             Class::Local | Class::Truncated => true,
             // An alert is not answered with another, and so much that says nothing breaks no rule.
             Class::Peer => {
                 error.peer_alert().is_some() || error == Error::Limit(TlsLimit::QuietBytes)
             }
         };
+        use crate::tls::{Disposition, ProtocolVersion};
+        for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+            let reply = error.reply(version);
+            assert_eq!(reply.is_some(), error.disposition() == Disposition::Failed);
+            if let Some(alert) = reply {
+                assert_eq!(
+                    alert,
+                    match version {
+                        ProtocolVersion::TLSv1_2 => error.alert_tls12(),
+                        ProtocolVersion::TLSv1_3 => error.alert(),
+                    }
+                );
+            }
+        }
         let internal = error.alert() == A::InternalError;
         assert_eq!(internal, expected, "{error:?}");
     }
@@ -162,7 +179,7 @@ fn an_alert_of_the_peer_is_marked_and_nothing_else_is() {
 /// What a peer can bring about is for debugging. What is wrong on this side is louder.
 #[test]
 fn the_diagnostics_tell_whose_failure_it_was() {
-    use super::{InternalFault, Negotiated, TlsLimit};
+    use super::{InternalFault, Mismatch, TlsLimit};
     use crate::tls::SignerFailure;
     use straumr_diagnostics::{
         CertificateRejection, Level, TlsFailure as F, TlsFailureLimit, TlsMismatch,
@@ -185,7 +202,7 @@ fn the_diagnostics_tell_whose_failure_it_was() {
             Level::Debug,
         ),
         (
-            Error::NothingInCommon(Negotiated::Group),
+            Error::NothingInCommon(Mismatch::Group),
             F::NothingInCommon(TlsMismatch::Group),
             Level::Debug,
         ),
@@ -217,7 +234,7 @@ fn the_diagnostics_tell_whose_failure_it_was() {
 /// Could not check is not refused, and nobody but the end of the transport is an end.
 #[test]
 fn the_kind_of_an_io_error_blames_no_peer_for_this_side() {
-    use super::Negotiated;
+    use super::Mismatch;
     use crate::tls::{SignerFailure, VerifierUnavailable};
     use std::io::ErrorKind::{InvalidData, Other, UnexpectedEof};
     use straumr_crypto::rng::RngError;
@@ -226,7 +243,7 @@ fn the_kind_of_an_io_error_blames_no_peer_for_this_side() {
         (Error::Truncated, UnexpectedEof),
         (Error::AlertReceived(A::CloseNotify), InvalidData),
         (Error::Certificate(Reason::Expired.into()), InvalidData),
-        (Error::NothingInCommon(Negotiated::Group), InvalidData),
+        (Error::NothingInCommon(Mismatch::Group), InvalidData),
         (Error::BadRecordMac, InvalidData),
         (Error::NotTls, InvalidData),
         (Error::CertificateRequired, InvalidData),

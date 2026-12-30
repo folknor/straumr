@@ -137,8 +137,8 @@ fn platform_verifier_requires_a_name() {
             .policy(|p| p.between(version, version))
         };
         assert!(matches!(
-            Connection::client(&cfg(true).build().unwrap()),
-            Err(Error::MissingServerName)
+            cfg(true).build().unwrap().unnamed(),
+            Err(crate::tls::ConfigError::NameRequired)
         ));
         assert!(matches!(
             cfg(true).server_name("").build(),
@@ -155,7 +155,10 @@ fn platform_verifier_requires_a_name() {
             let mut peer = Connection::server(&server);
             if ok && matches!(name, "tls.example" | "TLS.Example.") {
                 drive_pair(&mut client, &mut peer);
-                assert_eq!(peer.peer_server_name(), Some("tls.example"));
+                assert_eq!(
+                    peer.peer_server_name().map(crate::tls::OfferedName::as_str),
+                    Some("tls.example")
+                );
             } else {
                 let expected = if ok {
                     refused(Reason::NameMismatch)
@@ -219,14 +222,15 @@ fn platform_verifier_hostname_exemption() {
         } else {
             tls13_server_cfg()
         };
-        let connect = |builder: crate::tls::ClientConfigBuilder| {
+        let connect = |builder: crate::tls::ClientTargetBuilder| {
             let config = builder.build().unwrap();
             let mut client = Connection::client(&config).unwrap();
             let mut peer = Connection::server(&server);
             let result = pair::run(&mut client, &mut peer).client.err();
             (
                 result,
-                peer.peer_server_name().map(alloc::string::String::from),
+                peer.peer_server_name()
+                    .map(|s| alloc::string::String::from(s.as_str())),
             )
         };
         let exempt = |verdict| {

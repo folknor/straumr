@@ -19,6 +19,34 @@ use crate::tls::codec::{
 };
 use crate::tls::conn::Opening;
 
+/// The raw host_name offered by the client. This is untrusted peer input.
+/// The wire spelling is retained even if it cannot be a DNS reference name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OfferedName(pub(crate) String);
+impl OfferedName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    /// Normalize a DNS name for comparison. IP literals cannot be DNS names.
+    pub fn as_dns_name(&self) -> Result<super::DnsName, super::ReferenceNameError> {
+        match super::ReferenceName::parse(self.as_str())? {
+            super::ReferenceName::Dns(name) => Ok(name),
+            super::ReferenceName::Ip(_) => Err(super::ReferenceNameError::InvalidDns),
+        }
+    }
+}
+impl core::ops::Deref for OfferedName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl core::fmt::Debug for OfferedName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OfferedName(..)")
+    }
+}
+
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
 ///
 /// `Debug` reports only whether SNI was present and how many protocols were offered.
@@ -26,7 +54,7 @@ use crate::tls::conn::Opening;
 #[non_exhaustive]
 pub struct ClientHelloInfo {
     /// The `server_name` (SNI host_name, RFC 6066 §3), if the client sent one.
-    pub server_name: Option<String>,
+    pub server_name: Option<OfferedName>,
     /// The offered ALPN protocol IDs (RFC 7301), in the client's order - e.g.
     /// `[b"h2".to_vec(), b"acme-tls/1".to_vec()]`. Empty when no ALPN extension
     /// was offered.
@@ -326,6 +354,17 @@ mod tests {
             alloc::vec![b"h2".to_vec(), b"acme-tls/1".to_vec()]
         );
         assert_eq!(buf, before, "peek must not consume the buffer");
+    }
+
+    #[test]
+    fn offered_name_keeps_the_wire_spelling_and_checks_dns_separately() {
+        let raw = super::OfferedName("Server.Example".into());
+        assert_eq!(raw.as_str(), "Server.Example");
+        assert_eq!(raw.as_dns_name().unwrap().as_str(), "server.example");
+        assert!(!alloc::format!("{raw:?}").contains(raw.as_str()));
+        for bad in ["127.0.0.1", "::1", "a..test"] {
+            assert!(super::OfferedName(bad.into()).as_dns_name().is_err());
+        }
     }
 
     #[test]

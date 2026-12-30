@@ -156,7 +156,7 @@ fn a_client_that_gives_up_early_is_heard_and_sent_nothing() {
         (false, true, false),
         (false, true, true),
     ];
-    let check = |config: &ServerConfig, signs, client: &ClientConfig, alert, way| {
+    let check = |config: &ServerConfig, signs, client: &crate::tls::ClientTarget, alert, way| {
         let (together, sent, bytewise) = way;
         let mut client = Connection::client(client).unwrap();
         let mut server = Connection::server(config);

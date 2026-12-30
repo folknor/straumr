@@ -5,7 +5,7 @@ use super::options::*;
 use crate::tls::Identity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificatePolicy, ClientConfigBuilder, Connection, Error, ExtensionRule, ExtensionType,
+    CertificatePolicy, ClientTargetBuilder, Connection, Error, ExtensionRule, ExtensionType,
     HandshakeMessage, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig, SigningKey,
 };
 use crate::x509::{
@@ -134,7 +134,7 @@ fn server(chain: Vec<Vec<u8>>, key: &SigningKey, staples: Vec<Option<Vec<u8>>>) 
     server.build().unwrap()
 }
 
-fn client(roots: &RootCertStore) -> ClientConfigBuilder {
+fn client(roots: &RootCertStore) -> ClientTargetBuilder {
     verifying_client(V13, V13, roots.clone())
 }
 

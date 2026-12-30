@@ -14,7 +14,9 @@ use alloc::vec::Vec;
 
 use straumr_crypto::rng::{CryptoRng, EntropySource, RngCore};
 
-use super::config::{ClientConfig, ServerConfig};
+#[cfg(test)]
+use super::config::ClientConfig;
+use super::config::ServerConfig;
 use super::error::{AlertDescription, Error, InternalFault};
 use super::groups::NamedGroup;
 use super::version::ProtocolVersion;
@@ -28,11 +30,11 @@ pub enum AlertOutcome {
     #[default]
     None,
     /// The alert was added to the outgoing records.
-    Queued,
+    Queued(AlertDescription),
     /// Our write side was already closed.
-    Suppressed,
+    Suppressed(AlertDescription),
     /// A record write failed here or earlier in the flight.
-    Failed,
+    Failed(AlertDescription),
 }
 
 mod engine;
@@ -48,6 +50,7 @@ mod signer_tests;
 #[path = "../tests/mod.rs"]
 mod tests;
 
+pub use engine::Negotiation;
 use engine::SessionEngine;
 use session::Session;
 
@@ -204,9 +207,7 @@ pub struct Connection {
     /// The engine, until the connection fails. Handshaking and established are
     /// facts of the engine, and completion stays true across a later failure.
     session: Session,
-    /// Transparent pluggable signer (from [`Identity::with_signer`](super::Identity::with_signer)),
-    /// brokered by [`Connection::drive`]. Absent for built-in keys and manual signing.
-    signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
+    broker: super::identity::Broker,
     signer_entropy: ConfigRng,
     /// Wire bytes received, including the last failing input.
     received: usize,
@@ -215,20 +216,17 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// A client that offers what [`ClientConfig::offer`] says.
+    /// A client that offers what [`super::ClientConfig::offer`] says.
     ///
-    /// Fails with [`Error::MissingServerName`] for a configuration that verifies and has no
-    /// name, and with [`Error::Entropy`] if there is no randomness for the first hello.
-    pub fn client(config: &ClientConfig) -> Result<Self, Error> {
-        if config.engines.common.verification.requires_name() && config.server_name.is_none() {
-            return Err(Error::MissingServerName);
-        }
+    /// Only a target bound to its peer can start a connection.
+    /// Randomness for the first hello can fail with [`Error::Entropy`].
+    pub fn client(config: &super::ClientTarget) -> Result<Self, Error> {
         let engines = &config.engines;
         let engine = Box::new(super::conn::Start::client(config)?);
         Ok(Connection {
             session: Session::new(engine),
-            signer: engines.signer.clone(),
-            signer_entropy: ConfigRng::new(&engines.rng),
+            broker: engines.broker(),
+            signer_entropy: ConfigRng::new(&engines.common.rng),
             received: 0,
             blocks: engines.common.verification.blocks(),
         })
@@ -259,8 +257,8 @@ impl Connection {
         let engine = Box::new(start);
         Connection {
             session: Session::new(engine),
-            signer: engines.signer.clone(),
-            signer_entropy: ConfigRng::new(&engines.rng),
+            broker: engines.broker.clone(),
+            signer_entropy: ConfigRng::new(&engines.common.rng),
             received,
             blocks: verifier.is_some_and(|v| v.blocks()),
         }
@@ -343,10 +341,23 @@ impl Connection {
     /// # assert_eq!(client.pending_output(), 0);
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
-        self.drive_stream().map_err(|failure| failure.error)
+        self.step().map_err(|failure| failure.error)
     }
 
     pub(crate) fn drive_stream(&mut self) -> Result<Step, StreamStop> {
+        // An automatic driver has no way to supply a manual signature. Check
+        // before asking for any peer input, even for optional client auth.
+        if self.session.is_live()
+            && !self.session.seen().wants_write()
+            && !self.is_handshake_complete()
+            && self.broker.automatic().is_err()
+        {
+            return Err(StreamStop::abandon(Error::ManualSignatureRequired));
+        }
+        self.step()
+    }
+
+    fn step(&mut self) -> Result<Step, StreamStop> {
         // A failed or aborted connection only flushes what it queued.
         if !self.session.is_live() {
             return if self.session.seen().wants_write() {
@@ -394,12 +405,16 @@ impl Connection {
             {
                 return Ok(None);
             };
-            // Only the absence of a signer means manual signing. A device
-            // returning this same error has failed.
-            let signer = self
-                .signer
-                .as_ref()
-                .ok_or_else(|| StreamStop::abandon(Error::ManualSignatureRequired))?;
+            use super::identity::Broker;
+            let signer = match &self.broker {
+                Broker::Device(signer) => signer,
+                Broker::Manual => return Err(StreamStop::abandon(Error::ManualSignatureRequired)),
+                Broker::Inline => {
+                    let error = Error::Internal(InternalFault::SigningMode);
+                    self.abort(error.alert());
+                    return Err(StreamStop::send(error));
+                }
+            };
             Some(signer)
         } else {
             None
@@ -523,7 +538,7 @@ impl Connection {
     /// queued and [`Error::OutputBufferFull`] is returned. Drain the queue
     /// and send again. An empty queue can take one larger write.
     pub fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        self.session.live_mut()?.send(app)
+        self.session.write(|engine| engine.send(app))
     }
 
     /// The wire bytes it was ever fed. Before the handshake is complete nothing
@@ -704,6 +719,12 @@ impl Connection {
         self.session.seen().received_close_notify()
     }
 
+    /// The facts observed together, including those preserved after failure.
+    /// Only the complete variant carries a settled handshake.
+    pub fn negotiation(&self) -> Negotiation {
+        self.session.seen().negotiated().negotiation
+    }
+
     /// The wire version once a hello fixes the suite or a HelloRetryRequest
     /// commits both peers to TLS 1.3. Before that even a connection configured
     /// for a single version returns `None`.
@@ -736,7 +757,7 @@ impl Connection {
     /// Server-side: the SNI host_name the client offered in the ClientHello
     /// `server_name` extension (RFC 6066 §3). `None` for client engines,
     /// or when the peer offered no host name. Available once the ClientHello has been processed.
-    pub fn peer_server_name(&self) -> Option<&str> {
+    pub fn peer_server_name(&self) -> Option<&crate::tls::OfferedName> {
         self.session.seen().peer_server_name()
     }
 
@@ -795,7 +816,7 @@ impl Connection {
     /// Errors with [`Error::InappropriateState`] before the handshake completes,
     /// on a TLS 1.2 connection or after closure.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        self.session.live_mut()?.request_key_update()
+        self.session.write(|engine| engine.request_key_update())
     }
 
     /// Test hook: a TLS 1.3 server that asks again and again, which
@@ -872,7 +893,7 @@ fn feed_engine(
             // followed by what was meant for a peer that goes on, such as
             // the flight for a hello in the same chunk. That leaves a gap
             // in the records, behind which nothing is sent any more.
-            if !StreamStop::answers(&e) {
+            if matches!(e.disposition(), super::Disposition::Peer(_)) {
                 engine.write_into(&mut Vec::new());
             }
             return (engine, Err(e));
@@ -908,7 +929,7 @@ impl StreamStop {
         Self { error, send: false }
     }
     fn answers(error: &Error) -> bool {
-        error.peer_alert().is_none()
+        matches!(error.disposition(), super::Disposition::Failed)
     }
     fn from_peer(error: Error) -> Self {
         Self {

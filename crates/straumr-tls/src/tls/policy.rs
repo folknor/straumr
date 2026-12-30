@@ -56,7 +56,7 @@ impl PrivateAuthentication {
 
 /// What a policy starts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Profile {
+pub(crate) enum Profile {
     PublicClient,
     PublicServer,
     /// The same for both roles.
@@ -68,6 +68,23 @@ impl Profile {
         PrivateExchange::Secp384r1MlKem1024,
         PrivateAuthentication::P384,
     );
+
+    pub(crate) fn admit(self, setting: PolicySetting) -> Result<(), ConfigError> {
+        use PolicySetting as S;
+        let yes = match setting {
+            S::Versions(version) => self.versions().each().contains(&version),
+            S::CipherSuites(suite) => self.has_suite(suite),
+            S::KeyExchangeGroups(group) | S::FirstShares(group) => self.groups().contains(&group),
+            S::Issuers | S::UncheckedCertificates | S::UncheckedNames | S::ExtendedMasterSecret => {
+                !self.is_private()
+            }
+        };
+        if yes {
+            Ok(())
+        } else {
+            Err(ConfigError::NotInProfile(setting))
+        }
+    }
 
     const fn is_private(self) -> bool {
         matches!(self, Self::Private(..))
@@ -192,15 +209,17 @@ impl Requested {
         self.fault.get_or_insert(fault);
     }
 
-    fn beyond(&mut self, setting: PolicySetting) {
-        self.fail(ConfigError::NotInProfile(setting));
+    fn admit<T: Copy>(&mut self, only: &[T], setting: impl Fn(T) -> PolicySetting) {
+        for &value in only {
+            if let Err(error) = self.profile.admit(setting(value)) {
+                self.fail(error);
+                break;
+            }
+        }
     }
 
     fn versions(&mut self, only: &[ProtocolVersion]) {
-        let has = self.profile.versions().each();
-        if let Some(&bad) = only.iter().find(|&version| !has.contains(version)) {
-            self.beyond(PolicySetting::Versions(bad));
-        }
+        self.admit(only, PolicySetting::Versions);
         match self.versions.filter(|version| only.contains(&version)) {
             Some(left) => self.versions = left,
             None => self.fail(ConfigError::NoUsableVersions),
@@ -209,10 +228,7 @@ impl Requested {
 
     /// For what is named, which has to be in the profile.
     fn groups(&mut self, only: &[NamedGroup]) {
-        let has = self.profile.groups();
-        if let Some(&bad) = only.iter().find(|&group| !has.contains(group)) {
-            self.beyond(PolicySetting::KeyExchangeGroups(bad));
-        }
+        self.admit(only, PolicySetting::KeyExchangeGroups);
         self.keep_groups(|group| only.contains(&group));
     }
 
@@ -225,9 +241,7 @@ impl Requested {
     }
 
     fn suites(&mut self, only: &[SupportedCipherSuite]) {
-        if let Some(&bad) = only.iter().find(|&suite| !self.profile.has_suite(*suite)) {
-            self.beyond(PolicySetting::CipherSuites(bad));
-        }
+        self.admit(only, PolicySetting::CipherSuites);
         let mut left = Vec::with_capacity(only.len().min(SupportedCipherSuite::ALL.len()));
         for suite in only {
             let permitted = self.suites.as_ref().is_none_or(|all| all.contains(suite));
@@ -256,9 +270,7 @@ impl Requested {
 
     fn first_shares(&mut self, only: &[NamedGroup]) {
         let has = self.profile.groups();
-        if let Some(&bad) = only.iter().find(|&group| !has.contains(group)) {
-            self.beyond(PolicySetting::FirstShares(bad));
-        }
+        self.admit(only, PolicySetting::FirstShares);
         let before = self.first_shares.as_deref().unwrap_or(has);
         let left = before.iter().filter(|group| only.contains(group));
         self.first_shares = Some(left.copied().collect());
@@ -267,6 +279,14 @@ impl Requested {
     /// The rule for issuers. Where no signature with P-256 is permitted on a certificate,
     /// one that accepts such issuers would promise what cannot be.
     fn chain_rules(&self) -> Result<super::pki::ChainRules, ConfigError> {
+        if self
+            .issuers
+            .as_ref()
+            .is_some_and(|rule| !rule.refuses_p256_always())
+        {
+            self.profile.admit(PolicySetting::Issuers)?;
+        }
+        // A public profile may have narrowed its chain signatures further.
         super::pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
     }
 
@@ -295,16 +315,19 @@ impl Requested {
         let rules = self.chain_rules()?;
         let signing = SigningSchemes::new(identity, self.versions, &self.signatures);
         let versions = if let Some(id) = identity {
-            let excluded = |version| {
-                self.versions
-                    .each()
-                    .contains(&version)
-                    .then(|| id.exclusion(version))
-            };
             Versions::from_flags(signing.tls12.is_some(), signing.tls13.is_some()).ok_or_else(
-                || ConfigError::IdentityNotPermitted {
-                    tls12: excluded(ProtocolVersion::TLSv1_2),
-                    tls13: excluded(ProtocolVersion::TLSv1_3),
+                || {
+                    use super::IdentityRefusal;
+                    let old = || id.exclusion(ProtocolVersion::TLSv1_2);
+                    let new = || id.exclusion(ProtocolVersion::TLSv1_3);
+                    ConfigError::IdentityNotPermitted(match self.versions {
+                        Versions::Tls12 => IdentityRefusal::Tls12(old()),
+                        Versions::Tls13 => IdentityRefusal::Tls13(new()),
+                        Versions::Both => IdentityRefusal::Both {
+                            tls12: old(),
+                            tls13: new(),
+                        },
+                    })
                 },
             )?
         } else {
@@ -352,27 +375,10 @@ impl<T> Capability<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source13 {
-    Deterministic,
-    Seeded,
-    External,
-}
-impl Source13 {
-    pub(crate) fn of(key: &super::SigningKey) -> Self {
-        use super::SigningKey::*;
-        match key {
-            Ecdsa(_) => Self::Deterministic,
-            Rsa(_) | MlDsa(_) => Self::Seeded,
-            External { .. } => Self::External,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct SigningSchemes {
     pub tls12: Option<Capability<super::crypto::SigKind>>,
-    pub tls13: Option<Capability<Source13>>,
+    pub tls13: Option<Capability<()>>,
 }
 impl SigningSchemes {
     pub(crate) fn new(
@@ -394,7 +400,7 @@ impl SigningSchemes {
             tls12: id
                 .sig_kind()
                 .and_then(|kind| Capability::new(kind, list(ProtocolVersion::TLSv1_2))),
-            tls13: Capability::new(Source13::of(id.key()), list(ProtocolVersion::TLSv1_3)),
+            tls13: Capability::new((), list(ProtocolVersion::TLSv1_3)),
         }
     }
 }
@@ -550,6 +556,7 @@ impl ClientPolicy {
     /// [`NotInProfile`](ConfigError::NotInProfile): a server may take whatever share it gets,
     /// so one for X25519 would invite it to use that where it could do better. This is judged
     /// for all calls together, by the groups that are permitted in the end.
+    /// Setting this requires TLS 1.3 in the resulting offer.
     pub fn first_shares(mut self, only: &[NamedGroup]) -> Self {
         self.0.first_shares(only);
         self
@@ -575,6 +582,9 @@ impl ClientPolicy {
             .resolve(identity, |wanted| Offer::new(wanted, shares?))
     }
 
+    pub(crate) fn profile(&self) -> Profile {
+        self.0.profile
+    }
     pub(crate) fn is_private(&self) -> bool {
         self.0.profile.is_private()
     }
@@ -715,6 +725,9 @@ impl ServerPolicy {
             .resolve(Some(identity), |wanted| ServerPlan::new(wanted, kind))
     }
 
+    pub(crate) fn profile(&self) -> Profile {
+        self.requested.profile
+    }
     pub(crate) fn is_private(&self) -> bool {
         self.requested.profile.is_private()
     }

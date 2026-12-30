@@ -27,7 +27,7 @@ use straumr_bench::alloc;
 use straumr_bench::figure::field;
 use straumr_bench::procfs::{cpu_ticks, threads_with_prefix};
 use straumr_tls::TlsStream;
-use straumr_tls::tls::{ClientConfig, Connection, ProtocolVersion, ServerConfig};
+use straumr_tls::tls::{ClientTarget, Connection, ProtocolVersion, ServerConfig};
 
 /// One full record of plaintext.
 const RECORD: usize = 16 * 1024;
@@ -104,7 +104,7 @@ impl Shared {
 }
 
 enum Config {
-    Client(ClientConfig),
+    Client(ClientTarget),
     Server(ServerConfig),
 }
 

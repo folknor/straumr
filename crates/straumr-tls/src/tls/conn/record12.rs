@@ -333,7 +333,9 @@ impl RecordLayer for Records12 {
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(InternalFault::RecordEpoch)?;
         // Draining the queue cannot recover a spent key. Report that first.
-        write.check_application_capacity(chunks.len())?;
+        write
+            .check_application_capacity(chunks.len())
+            .map_err(Error::before_write)?;
         let overhead = RECORD_HEADER_LEN + write.expansion();
         let wire_len = data
             .len()
@@ -350,9 +352,7 @@ impl RecordLayer for Records12 {
         self.emit_encrypted(ContentType::ApplicationData, data)
     }
 
-    fn alert_for(error: &Error) -> AlertDescription {
-        error.alert_tls12()
-    }
+    const VERSION: ProtocolVersion = ProtocolVersion::TLSv1_2;
 
     fn reply_required(&self) -> bool {
         self.received_close_notify
@@ -454,7 +454,7 @@ mod tests {
     /// ask is kept. The first of those is not replaced.
     #[test]
     fn a_kept_write_failure_is_the_first() {
-        use crate::tls::{InternalFault as I, TlsLimit};
+        use crate::tls::{InternalFault as I, WriteLimit};
         use straumr_crypto::cipher::AeadLengthError;
         let seal = Err(Error::Internal(I::RecordSeal(AeadLengthError::Payload(0))));
         let length = Err(Error::Internal(I::RecordLength));
@@ -494,12 +494,12 @@ mod tests {
         records.write = Some(write);
         assert_eq!(
             records.send_application_data(b"x"),
-            Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)))
+            Err(Error::WriteRefused(WriteLimit::Records(23_726_565)))
         );
         assert_eq!(records.io.write_tls().len(), full);
         assert_eq!(
             records.send_application_data(b"x"),
-            Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)))
+            Err(Error::WriteRefused(WriteLimit::Records(23_726_565)))
         );
     }
 

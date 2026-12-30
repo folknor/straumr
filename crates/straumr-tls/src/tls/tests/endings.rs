@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 const FAULT: AlertDescription = AlertDescription::InternalError;
 
 /// A client and a server of each version, and of both.
-fn versions() -> [(ClientConfig, ServerConfig); 3] {
+fn versions() -> [(crate::tls::ClientTarget, ServerConfig); 3] {
     [
         (tls12_client_cfg(), tls12_server_cfg()),
         (tls13_client_cfg(), tls13_server_cfg()),
@@ -105,7 +105,8 @@ fn a_connection_that_fails_later_keeps_what_was_settled() {
                     conn.negotiated_version(),
                     conn.alpn_selected().map(<[u8]>::to_vec),
                     conn.peer_certificates().cloned(),
-                    conn.peer_server_name().map(alloc::string::String::from),
+                    conn.peer_server_name()
+                        .map(|s| alloc::string::String::from(s.as_str())),
                     conn.extended_master_secret(),
                     conn.record_size_limit_negotiated(),
                     (conn.peer_key_updates(), conn.sent_key_updates()),
@@ -232,5 +233,38 @@ fn a_panic_in_the_callers_code_ends_the_connection() {
         }
         assert!(!server.is_handshake_complete() && server.signature_request().is_none());
         is_over(&mut server);
+    }
+}
+
+#[test]
+fn a_refusal_preserves_the_engine_but_a_sealing_failure_drops_it() {
+    use crate::tls::{Disposition, InternalFault, Negotiation, TlsLimit, WriteLimit};
+    for (config, server) in versions() {
+        let mut client = Connection::client(&config).unwrap();
+        assert!(matches!(client.negotiation(), Negotiation::Pending { .. }));
+        let mut peer = Connection::server(&server);
+        drive_pair(&mut client, &mut peer);
+        let settled = Negotiation::Complete(client.handshake_info().unwrap());
+        let limit = Error::Limit(TlsLimit::WriteKeyRecords(42));
+        let refusal = client
+            .session
+            .write(|_| Err(limit.clone().before_write()))
+            .unwrap_err();
+        assert_eq!(refusal, Error::WriteRefused(WriteLimit::Records(42)));
+        assert_eq!(refusal.disposition(), Disposition::Unchanged);
+        client.send(b"ok").unwrap();
+        peer.feed(&client.pop()).unwrap();
+        assert_eq!(peer.recv(), b"ok");
+        let fault = Error::Internal(InternalFault::RecordEpoch);
+        let failed = client.session.write(|_| Err(fault.clone())).unwrap_err();
+        assert_eq!(failed, fault);
+        assert_eq!(failed.disposition(), Disposition::Failed);
+        assert_eq!(client.negotiation(), settled);
+        assert_eq!(client.fatal_alert_outcome(), AlertOutcome::Queued(FAULT));
+        let alert = peer.feed(&client.pop()).unwrap_err();
+        assert_eq!(alert.disposition(), Disposition::Peer(FAULT));
+        assert!(peer.pop().is_empty());
+        is_over(&mut client);
+        is_over(&mut peer);
     }
 }

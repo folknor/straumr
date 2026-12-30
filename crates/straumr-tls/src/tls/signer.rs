@@ -347,11 +347,21 @@ pub struct LocalSigner {
     key: SigningKey,
 }
 
+/// Only a private key held here can make a local signer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalKeyRequired;
+impl core::fmt::Display for LocalKeyRequired {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a local signer requires an in-process private key")
+    }
+}
+impl core::error::Error for LocalKeyRequired where Self: Send + Sync + 'static {}
+
 impl LocalSigner {
     /// Wraps an in-process key. A manual signing request has no private key.
-    pub fn new(key: SigningKey) -> Result<Self, super::ConfigError> {
+    pub fn new(key: SigningKey) -> Result<Self, LocalKeyRequired> {
         match key {
-            SigningKey::External { .. } => Err(super::ConfigError::LocalKeyRequired),
+            SigningKey::External { .. } | SigningKey::Device { .. } => Err(LocalKeyRequired),
             SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => Ok(Self { key }),
         }
     }

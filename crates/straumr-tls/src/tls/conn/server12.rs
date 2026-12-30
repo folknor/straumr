@@ -37,7 +37,7 @@ use crate::tls::groups::Group12;
 use crate::tls::limits::RecordLimits;
 use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
-    Error, HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, SigningKey,
+    Error, HandshakeMessage as Message, Mismatch, ProtocolFault as Fault, SigningKey,
 };
 use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
@@ -129,7 +129,7 @@ impl ServerConfig12 {
         }
         self.identity
             .negotiate(ProtocolVersion::TLSv1_2, offered)
-            .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))
+            .ok_or(Error::NothingInCommon(Mismatch::SignatureScheme))
     }
 }
 
@@ -386,7 +386,7 @@ fn on_client_hello<R: CryptoRng>(
     if let SigningKey::Ecdsa(key) = config.identity.key()
         && !groups.admits_signing_curve(key.curve())
     {
-        return Err(Error::NothingInCommon(Negotiated::Group));
+        return Err(Error::NothingInCommon(Mismatch::Group));
     }
     // The list decides what this server signs with. That its certificates should be
     // signed with something listed as well (§7.4.2) is not held up: there is no other
@@ -396,15 +396,15 @@ fn on_client_hello<R: CryptoRng>(
     //
     // Without signature_algorithms RFC 5246 §7.4.1.4.1 defaults
     // to SHA-1, which this profile does not support.
-    let offered = offered.ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))?;
+    let offered = offered.ok_or(Error::NothingInCommon(Mismatch::SignatureScheme))?;
     let scheme = config.signature_scheme(&offered)?;
     let mut ours = config.groups.iter().copied();
     let group = ours
         .find(|g| groups.accepts(*g))
-        .ok_or(Error::NothingInCommon(Negotiated::Group))?;
+        .ok_or(Error::NothingInCommon(Mismatch::Group))?;
     let suite = ch
         .choose_suite(&config.cipher_suites, common.suite_order())
-        .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?;
+        .ok_or(Error::NothingInCommon(Mismatch::CipherSuite))?;
 
     // Pin the transcript hash now that we know the suite.
     let mut transcript = Transcript::new().with_alg(suite.hash);

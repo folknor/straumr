@@ -49,14 +49,14 @@ impl ShownChain {
     /// What [`read_chain`] made of the chain, with every certificate in its place.
     pub(crate) fn of(
         certs: &[Result<CertificateRef<'_>, AdmissionError>],
-    ) -> Result<Self, super::ConfigError> {
+    ) -> Result<Self, super::IdentityError> {
         Self::with_limit(certs, super::limits::MAX_OWN_LINK_CHECKS)
     }
 
     fn with_limit(
         certs: &[Result<CertificateRef<'_>, AdmissionError>],
         maximum: usize,
-    ) -> Result<Self, super::ConfigError> {
+    ) -> Result<Self, super::IdentityError> {
         use alloc::collections::BTreeMap;
         let mut subjects = BTreeMap::<crate::x509::NameRef<'_>, Vec<IdentityIndex>>::new();
         let mut first = BTreeMap::new();
@@ -91,7 +91,7 @@ impl ShownChain {
             for &by in subjects.get(&fields.issuer_der()).into_iter().flatten() {
                 remaining = remaining
                     .checked_sub(1)
-                    .ok_or(super::ConfigError::IdentityLinks { maximum })?;
+                    .ok_or(super::IdentityError::Links { maximum })?;
                 if certs[by.0]
                     .as_ref()
                     .is_ok_and(|issuer| fields.verify_signature_with(&issuer.key).is_ok())
@@ -201,7 +201,9 @@ impl ShownChain {
 mod tests {
     use super::*;
     use crate::test_dates::validity;
-    use crate::tls::{ClientConfig, ClientPolicy, ConfigError, Identity, ServerConfig, Trust};
+    use crate::tls::{
+        ClientConfig, ClientPolicy, ConfigError, Identity, IdentityError, ServerConfig, Trust,
+    };
     use crate::tls::{ServerPolicy, SigningKey};
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
@@ -229,7 +231,7 @@ mod tests {
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
             SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
-            SigningKey::External { .. } => unreachable!(),
+            SigningKey::External { .. } | SigningKey::Device { .. } => unreachable!(),
         }
     }
 
@@ -337,7 +339,7 @@ mod tests {
         let parsed = read_chain(&chain);
         assert!(matches!(
             ShownChain::with_limit(&parsed, 0),
-            Err(ConfigError::IdentityLinks { maximum: 0 })
+            Err(IdentityError::Links { maximum: 0 })
         ));
         let shown = ShownChain::with_limit(&parsed, 1).unwrap();
         assert!(shown.is_self_signed(IdentityIndex(chain.len() - 1)));
@@ -465,7 +467,7 @@ mod tests {
         };
         assert_eq!(of(None), None);
         assert_eq!(of(Some(KeyUsageBits::DIGITAL_SIGNATURE)), None);
-        let refused = Some(ConfigError::IdentityKeyUsage);
+        let refused = Some(IdentityError::KeyUsage);
         assert_eq!(of(Some(KeyUsageBits::KEY_ENCIPHERMENT)), refused);
         assert_eq!(of(Some(KeyUsageBits::KEY_CERT_SIGN)), refused);
     }
@@ -537,7 +539,7 @@ mod tests {
             // An intermediate whose key and purpose nobody asks about.
             let above = vec![good.clone(), cert.clone()];
             for (chain, index) in [(vec![cert], 0), (above, 1)] {
-                let expected = broken.then_some(ConfigError::IdentityWeakSignature {
+                let expected = broken.then_some(IdentityError::WeakSignature {
                     index: IdentityIndex(index),
                 });
                 let found = Identity::new(chain, key.clone()).err();
@@ -557,7 +559,7 @@ mod tests {
             Identity::new(vec![good.clone(), root], key.clone()).err(),
             None
         );
-        let refused = Some(ConfigError::IdentityWeakSignature {
+        let refused = Some(IdentityError::WeakSignature {
             index: crate::tls::IdentityIndex(1),
         });
         assert_eq!(
@@ -579,7 +581,7 @@ mod tests {
             (vec![1], None),
         ] {
             let error = Identity::new(vec![good.clone(), bad], key.clone()).err();
-            let Some(ConfigError::IdentityCertificate {
+            let Some(IdentityError::Certificate {
                 index: crate::tls::IdentityIndex(1),
                 cause,
             }) = error

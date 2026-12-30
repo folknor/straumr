@@ -98,14 +98,12 @@ fn a_refused_client_certificate_is_the_same_failure_in_both_versions() {
             let ((server, trusted), (client, _), (_, other)) = (identity(), identity(), identity());
             let ours =
                 ClientConfig::builder(ClientPolicy::public(), Trust::roots(trusted).unwrap())
-                    .server_name("localhost")
                     .identity(client)
                     .build()
                     .unwrap();
-            let policy = TlsPolicy::custom(move |name, offer| {
+            let policy = TlsPolicy::custom(move |_, offer| {
                 ours.to_builder()
-                    .server_name(name)
-                    .alpn(offer.iter().map(|p| p.to_vec()).collect())
+                    .alpn_offer(offer.clone())
                     .build()
                     .map_err(io::Error::other)
             });

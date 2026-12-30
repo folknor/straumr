@@ -39,22 +39,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::rng::CryptoRng;
 
-/// Configuration for a TLS client.
-///
-/// `pub(crate)`: external users build a [`crate::tls::ClientConfig`], from which
-/// [`crate::tls::Connection::client`] makes this one.
-#[derive(Clone)]
-pub(crate) struct ClientConfig {
-    pub(crate) common: Arc<ClientCommon>,
-    /// The opening uses this offer both to build the first ClientHello
-    /// and to decide which version the server may select.
-    pub(crate) plan: Arc<Offer>,
-    /// Exercise future-version ClientHello values outside local policy.
-    #[cfg(test)]
-    pub test_wire_record_limit: Option<u16>,
-}
-
-impl ClientConfig {
+use super::CompiledClient;
+#[cfg(test)]
+impl CompiledClient {
     #[cfg(test)]
     pub fn trusting(roots: RootCertStore) -> Self {
         let common = ClientCommon {
@@ -76,11 +63,12 @@ impl ClientConfig {
         self
     }
     pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<Offer>) -> Self {
-        ClientConfig {
+        CompiledClient {
             common,
             plan,
             #[cfg(test)]
             test_wire_record_limit: None,
+            test_signature_algorithms: None,
         }
     }
 }
@@ -217,7 +205,7 @@ impl ClientConnection {
     /// Reserve entropy for every group in the offer, including possible retries.
     #[cfg(test)]
     pub fn new<R: CryptoRng>(
-        config: ClientConfig,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
@@ -233,7 +221,7 @@ impl ClientConnection {
     /// Offers `groups` and shares a key for each.
     #[cfg(test)]
     pub(crate) fn new_with_offer<R: CryptoRng>(
-        config: ClientConfig,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
@@ -249,7 +237,7 @@ impl ClientConnection {
     /// exists to fix.
     #[cfg(test)]
     pub(crate) fn new_with_offer_partial_shares<R: CryptoRng>(
-        config: ClientConfig,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
@@ -271,7 +259,7 @@ impl ClientConnection {
 
     #[cfg(test)]
     fn new_with_offer_inner<R: CryptoRng>(
-        config: ClientConfig,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
         wire_suites: Option<Vec<CipherSuite>>,
@@ -288,7 +276,7 @@ impl ClientConnection {
     }
 
     pub(super) fn prepare<R: CryptoRng>(
-        config: ClientConfig,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
         #[cfg(test)] wire_suites: Option<Vec<CipherSuite>>,

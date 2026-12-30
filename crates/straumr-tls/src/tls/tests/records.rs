@@ -99,7 +99,10 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
     let ServerEngine::Tls13(engine) = &config.engines.engine else {
         panic!("expected TLS 1.3");
     };
-    let mut server = ServerConnection::new(Arc::clone(engine), ConfigRng::new(&config.engines.rng));
+    let mut server = ServerConnection::new(
+        Arc::clone(engine),
+        ConfigRng::new(&config.engines.common.rng),
+    );
     let mut client = Connection::client(&tls13_client_cfg()).unwrap();
     server.read_tls(&client.pop());
     server.process_new_packets().unwrap();

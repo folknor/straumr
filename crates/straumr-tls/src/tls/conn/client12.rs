@@ -28,6 +28,7 @@ use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
 use crate::tls::InternalFault;
+#[cfg(test)]
 use crate::tls::Offer;
 use crate::tls::ProtocolVersion;
 use crate::tls::Role;
@@ -59,43 +60,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::rng::CryptoRng;
 
-/// Configuration for a TLS 1.2 client connection.
-///
-/// Parallels [`super::client::ClientConfig`], including mTLS
-/// ([`crate::tls::opts::EngineIdentity`], shared with the TLS 1.3 path).
-#[derive(Clone)]
-pub(crate) struct ClientConfig12 {
-    pub(crate) common: Arc<ClientCommon>,
-    /// The plan used to prepare a TLS 1.2-only hello.
-    pub(crate) plan: Arc<Offer>,
-    /// Test-only: the `signature_algorithms` the ClientHello carries in
-    /// place of what the policy permits, to model a peer whose
-    /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
+use super::CompiledClient;
+impl CompiledClient {
     #[cfg(test)]
-    pub(crate) test_signature_algorithms: Option<Vec<SignatureScheme>>,
-}
-
-impl ClientConfig12 {
-    #[cfg(test)]
-    pub fn trusting(roots: RootCertStore) -> Self {
-        let common = ClientCommon {
-            verification: crate::tls::trust::VerificationPlan::Builtin {
-                roots,
-                names: crate::tls::trust::NameCheck::Required,
-                extra: None,
-            },
-            ..Default::default()
-        };
-        let plan = Offer::of_defaults(&common, Versions::Tls12);
-        Self::new(Arc::new(common), Arc::new(plan))
-    }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<Offer>) -> Self {
-        ClientConfig12 {
-            common,
-            plan,
-            #[cfg(test)]
-            test_signature_algorithms: None,
-        }
+    pub fn trusting12(roots: RootCertStore) -> Self {
+        let mut config = Self::trusting(roots);
+        config.plan = Arc::new(Offer::of_defaults(&config.common, Versions::Tls12));
+        config
     }
 
     /// The `signature_algorithms` a 1.2 ClientHello built from this config
@@ -217,7 +188,7 @@ use crate::tls::codec::{CipherSuite, GroupCode};
 impl ClientConnection12 {
     #[cfg(test)]
     pub(crate) fn new_with_offer<R: CryptoRng>(
-        mut config: ClientConfig12,
+        mut config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
@@ -237,7 +208,7 @@ impl ClientConnection12 {
     /// for the client random and ephemeral keys comes from `rng`.
     #[cfg(test)]
     pub fn new<R: CryptoRng>(
-        config: ClientConfig12,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
@@ -252,7 +223,7 @@ impl ClientConnection12 {
     }
 
     pub(super) fn prepare<R: CryptoRng>(
-        config: ClientConfig12,
+        config: CompiledClient,
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<(Client12, super::opening::Flight<Ephemerals>, Vec<u8>), Error> {

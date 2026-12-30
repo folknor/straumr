@@ -147,13 +147,20 @@ fn a_verifier_with_a_policy_judges_as_the_handshake_does() {
             }
             if let Some(der) = stapled {
                 server = server.staple(|own| own.stapled_crl(der));
+                if v == TLSv1_2 {
+                    assert_eq!(
+                        server.check(),
+                        Err(crate::tls::ConfigError::CrlWithoutTls13)
+                    );
+                    server = server.staple(|own| Ok(own.without_crl()));
+                }
             }
             let server = server.build().unwrap();
-            let connect = |client: ClientConfigBuilder| {
+            let connect = |client: ClientTargetBuilder| {
                 let clock = alloc::sync::Arc::new(OneReading::default());
                 let client = client
                     .clock(std::sync::Arc::<OneReading>::clone(&clock))
-                    .request_stapled_crl(true)
+                    .request_stapled_crl(v == TLSv1_3)
                     .build()
                     .unwrap();
                 let mut client = Connection::client(&client).unwrap();
@@ -386,7 +393,7 @@ fn a_configuration_gives_the_policies_it_uses() {
         }
     }
     let ca = CaFixture::new(b"policy-mode-ca");
-    let build = |b: ClientConfigBuilder| b.build().unwrap();
+    let build = |b: crate::tls::ClientConfigBuilder| b.build().unwrap();
     let roots = || ClientConfig::builder(ClientPolicy::public(), Trust::roots(ca.roots()).unwrap());
     let strict = build(roots());
     assert!(strict.server_policy().is_some());
@@ -482,7 +489,7 @@ fn a_handshake_applies_the_issuer_policy() {
             verifying_client(v, v, ca.roots())
                 .identity(Identity::new(vec![leaf.clone()], key.clone()).unwrap())
         };
-        let run = |client: ClientConfigBuilder, server: ServerConfigBuilder| {
+        let run = |client: ClientTargetBuilder, server: ServerConfigBuilder| {
             let mut client = Connection::client(&client.build().unwrap()).unwrap();
             let mut server = Connection::server(&server.build().unwrap());
             let out = run(&mut client, &mut server);

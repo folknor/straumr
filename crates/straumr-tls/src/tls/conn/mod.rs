@@ -15,9 +15,9 @@ mod records;
 mod server;
 mod server12;
 
-pub(crate) use client::ClientConfig;
+use super::config::compile::CompiledClient;
 pub(crate) use client::ClientConnection;
-pub(crate) use client12::ClientConfig12;
+
 pub(crate) use client12::ClientConnection12;
 pub(crate) use completion::Established;
 pub(crate) use engine::{Engine, Observations, RecordLayer, Side};

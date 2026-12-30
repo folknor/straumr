@@ -345,7 +345,12 @@ fn server_names() {
             match expected {
                 Ok(host) => {
                     assert_eq!(peeked.unwrap().as_deref(), host);
-                    assert_eq!(accepts(v, &input).peer_server_name(), host);
+                    assert_eq!(
+                        accepts(v, &input)
+                            .peer_server_name()
+                            .map(crate::tls::OfferedName::as_str),
+                        host
+                    );
                 }
                 Err(failure) => {
                     assert_eq!(peeked, Err(failure.0.clone()));

@@ -29,7 +29,7 @@ use straumr_test_support::{HandClock, Peer, eventually, patience};
 use straumr_tls::{
     TlsStream,
     tls::{
-        ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection,
+        ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection,
         ProtocolVersion::{TLSv1_2, TLSv1_3},
         RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
     },
@@ -316,7 +316,7 @@ async fn echo(up: web::Upgraded<runtime::Stream>) -> io::Result<()> {
     Ok(())
 }
 
-fn trust(identity: &Identity) -> ClientConfigBuilder {
+fn trust(identity: &Identity) -> ClientTargetBuilder {
     support::trusting(ClientPolicy::public(), identity)
 }
 
@@ -333,7 +333,7 @@ fn tcp(addr: SocketAddr) -> Peer {
     clippy::unwrap_in_result,
     reason = "Invalid fixture configuration must fail independently of the transport result"
 )]
-fn connect(addr: SocketAddr, config: ClientConfigBuilder) -> io::Result<TlsStream<Peer>> {
+fn connect(addr: SocketAddr, config: ClientTargetBuilder) -> io::Result<TlsStream<Peer>> {
     TlsStream::new(
         tcp(addr),
         Connection::client(&config.build().unwrap()).unwrap(),

@@ -6,7 +6,7 @@ use super::{ClientHello, ExtensionType as Ty, GroupCode, SignatureScheme, extens
 use crate::tls::{
     Error, ExtensionRule, HandshakeMessage, ProtocolFault, ProtocolVersion, VersionFault,
 };
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 const THIS: HandshakeMessage = HandshakeMessage::ClientHello;
 
@@ -172,7 +172,7 @@ impl KeyExchange {
             .iter()
             .copied()
             .find(|g| self.groups.contains(&g.to_wire()))
-            .ok_or(Error::NothingInCommon(crate::tls::Negotiated::Group))?;
+            .ok_or(Error::NothingInCommon(crate::tls::Mismatch::Group))?;
 
         Ok(match self.shares.iter().find(|s| s.0 == group.to_wire()) {
             Some((_, bytes)) => Choice::Share(ClientShare { group, bytes }),
@@ -229,11 +229,11 @@ impl<'a> OfferedHello<'a> {
         fields
     }
 
-    pub(crate) fn server_name(&self) -> Result<Option<String>, Error> {
+    pub(crate) fn server_name(&self) -> Result<Option<crate::tls::OfferedName>, Error> {
         self.sni
             .map(ext::parse_server_name)
             .transpose()
-            .map(Option::flatten)
+            .map(|name| name.flatten().map(crate::tls::OfferedName))
     }
 
     pub(crate) fn alpn(&self) -> Result<Option<Vec<crate::tls::config::AlpnName>>, Error> {

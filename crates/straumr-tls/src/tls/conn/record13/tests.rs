@@ -1,6 +1,6 @@
 use super::*;
-use crate::tls::AlertOutcome;
 use crate::tls::codec::write_record;
+use crate::tls::{AlertDescription, AlertOutcome};
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
 use straumr_crypto::cipher::AeadAlgorithm;
 
@@ -44,7 +44,10 @@ fn a_record_that_was_not_built_is_the_first_failure() {
         assert_eq!(core.send_application_data(b"y").as_ref(), Err(first));
         assert_eq!(core.send_close_notify().as_ref(), Err(first));
         core.send_alert(AlertDescription::InternalError);
-        assert_eq!(core.fatal_alert_outcome(), AlertOutcome::Failed);
+        assert_eq!(
+            core.fatal_alert_outcome(),
+            AlertOutcome::Failed(AlertDescription::InternalError)
+        );
         assert_eq!(core.pending_output(), 0);
     }
 }
@@ -83,7 +86,7 @@ fn a_write_that_no_key_carries_is_refused_before_the_queue() {
         .output
         .buffer()
         .resize(crate::tls::limits::MAX_PENDING_OUTPUT, 0);
-    assert_eq!(core.send_application_data(b"x"), Err(FULL));
+    assert_eq!(core.send_application_data(b"x"), Err(FULL.before_write()));
     core.set_write_seq_for_test(0);
     assert_eq!(
         core.send_application_data(b"x"),
@@ -779,7 +782,7 @@ fn sealed_output_at_the_last_key_refuses_a_whole_write() {
     let seq = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1;
     core.set_write_seq_for_test(seq);
     let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
-    assert_eq!(core.send_application_data(&data), Err(FULL));
+    assert_eq!(core.send_application_data(&data), Err(FULL.before_write()));
     assert_eq!(core.pending_output(), 0);
     assert_eq!(core.write_seq().map(|n| n.0), Some(seq));
     core.send_close_notify().unwrap();
@@ -795,7 +798,7 @@ fn there_is_a_last_key_update() {
     let mut core = application_core(&secret);
     core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max() - 1;
     core.request_key_update().unwrap();
-    let spent = Err(Error::Limit(TlsLimit::SentKeyUpdates));
+    let spent = Err(Error::WriteRefused(crate::tls::WriteLimit::KeyUpdates));
     assert_eq!(core.request_key_update(), spent);
     // Even a write that has failed before does not come first.
     core.io.output.fail(FULL);

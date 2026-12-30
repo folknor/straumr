@@ -4,8 +4,8 @@ use super::options::*;
 use crate::tls::pair::{drive_pair, run};
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificateMessageLimit, CertificateVerifier, ClientAuth, ClientConfig, ClientConfigBuilder,
-    ClientPolicy, Connection, Error, Identity, PathLimit, PeerCertificates, ProtocolVersion,
+    CertificateMessageLimit, CertificateVerifier, ClientAuth, ClientConfig, ClientPolicy,
+    ClientTargetBuilder, Connection, Error, Identity, PathLimit, PeerCertificates, ProtocolVersion,
     ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey, TlsLimit, Trust, VerifierError,
 };
 use crate::x509::{CertSigner, Certificate, DistinguishedName};
@@ -62,7 +62,7 @@ impl LongChain {
     }
 }
 
-fn client(versions: &[ProtocolVersion]) -> ClientConfigBuilder {
+fn client(versions: &[ProtocolVersion]) -> ClientTargetBuilder {
     ClientConfig::builder(
         ClientPolicy::public().versions(versions),
         Trust::dangerously_accept_invalid_certificates(),

@@ -1,5 +1,5 @@
 //! Fixed verification times inside the fixture certificate validity window.
-use super::{ClientConfig, ClientConfig12};
+use super::CompiledClient;
 use crate::tls::RootCertStore;
 use crate::x509::Time;
 
@@ -8,18 +8,19 @@ pub(super) fn fixture_time() -> Time {
     Time::utc(2026, 5, 1, 0, 0, 0)
 }
 
-/// [`ClientConfig::trusting`] with `verification_time` pinned to
+/// [`CompiledClient::trusting`] with `verification_time` pinned to
 /// [`fixture_time`].
-pub(super) fn client_config(roots: RootCertStore) -> ClientConfig {
-    let mut config = ClientConfig::trusting(roots);
+pub(super) fn client_config(roots: RootCertStore) -> CompiledClient {
+    let mut config = CompiledClient::trusting(roots);
     config.options().verification_time = Some(fixture_time());
     config
 }
 
-/// [`ClientConfig12::trusting`] with `verification_time` pinned to
+/// [`CompiledClient::trusting12`] with `verification_time` pinned to
 /// [`fixture_time`].
-pub(super) fn client_config12(roots: RootCertStore) -> ClientConfig12 {
-    ClientConfig12::trusting(roots).configure(|opts| opts.verification_time = Some(fixture_time()))
+pub(super) fn client_config12(roots: RootCertStore) -> CompiledClient {
+    CompiledClient::trusting12(roots)
+        .configure(|opts| opts.verification_time = Some(fixture_time()))
 }
 
 /// Remembers the staple a verifier was shown.

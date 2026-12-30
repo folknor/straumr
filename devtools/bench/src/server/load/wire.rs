@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use straumr_tls::TlsStream;
-use straumr_tls::tls::{ClientConfig, Connection};
+use straumr_tls::tls::{ClientTarget, Connection};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpSocket;
 use tokio::sync::watch;
@@ -197,7 +197,7 @@ pub struct Target {
     pub address: SocketAddr,
     pub h2: bool,
     /// Offers one protocol, that of the run.
-    pub tls: Option<ClientConfig>,
+    pub tls: Option<ClientTarget>,
 }
 
 /// How long the parts of a dial took.

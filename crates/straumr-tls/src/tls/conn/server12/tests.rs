@@ -52,7 +52,7 @@ fn server12_rsa_scheme_follows_the_client_offer() {
     );
     assert!(matches!(
         cfg.signature_scheme(&s(&[0x0403, 0x0807])),
-        Err(Error::NothingInCommon(Negotiated::SignatureScheme))
+        Err(Error::NothingInCommon(Mismatch::SignatureScheme))
     ));
     let mut pss = cfg;
     let identity = Arc::make_mut(&mut pss.identity);
@@ -73,7 +73,7 @@ fn server12_rsa_scheme_follows_the_client_offer() {
     );
     assert!(matches!(
         pss.signature_scheme(&s(&[0x0401, 0x0804])),
-        Err(Error::NothingInCommon(Negotiated::SignatureScheme))
+        Err(Error::NothingInCommon(Mismatch::SignatureScheme))
     ));
     assert_eq!(
         pss.signature_scheme(&s(&[0x0401, 0x0809])).unwrap(),
@@ -161,7 +161,7 @@ fn server12_rejects_no_overlap_suite() {
     s.read_tls(&rec);
     assert!(matches!(
         s.process_new_packets(),
-        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+        Err(Error::NothingInCommon(Mismatch::CipherSuite))
     ));
 }
 
@@ -281,7 +281,7 @@ fn server12_requires_signature_algorithms() {
     s.read_tls(&rec);
     assert!(matches!(
         s.process_new_packets(),
-        Err(Error::NothingInCommon(Negotiated::SignatureScheme))
+        Err(Error::NothingInCommon(Mismatch::SignatureScheme))
     ));
 }
 
@@ -695,7 +695,7 @@ fn server12_does_not_report_a_limit_without_a_server_hello() {
     let hello = rsa_hello(Some(ext::test_record_limit(512)));
     assert_eq!(
         server.handle_handshake_for_test(&hello),
-        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+        Err(Error::NothingInCommon(Mismatch::CipherSuite))
     );
     assert!(!server.record_size_limit_negotiated());
 }

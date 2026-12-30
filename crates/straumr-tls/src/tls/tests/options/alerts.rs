@@ -147,7 +147,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         (TLSv1_3, TLSv1_3, TLSv1_3),
         (TLSv1_2, TLSv1_3, TLSv1_2),
     ] {
-        let connect = |client: ClientConfigBuilder, chain: &[u8], key: &SigningKey, staple| {
+        let connect = |client: ClientTargetBuilder, chain: &[u8], key: &SigningKey, staple| {
             let mut server = server_builder(TLSv1_2, server_max, vec![chain.to_vec()], key.clone());
             if let Some(staple) = staple {
                 server = server.staple(|own| own.stapled_ocsp_response(staple));
@@ -157,7 +157,9 @@ fn hostname_exemption_forgives_the_name_alone() {
             let result = run(&mut client, &mut server).client;
             (
                 result,
-                server.peer_server_name().map(alloc::string::String::from),
+                server
+                    .peer_server_name()
+                    .map(|s| alloc::string::String::from(s.as_str())),
             )
         };
         let strict = |roots| verifying_client(min, max, roots);
@@ -247,17 +249,16 @@ fn hostname_exemption_forgives_the_name_alone() {
         );
     }
     assert!(matches!(
-        Connection::client(
-            &ClientConfig::builder(
-                ClientPolicy::public(),
-                Trust::roots(ca.roots())
-                    .unwrap()
-                    .dangerously_accept_invalid_hostnames()
-            )
-            .build()
-            .unwrap()
-        ),
-        Err(Error::MissingServerName)
+        ClientConfig::builder(
+            ClientPolicy::public(),
+            Trust::roots(ca.roots())
+                .unwrap()
+                .dangerously_accept_invalid_hostnames()
+        )
+        .build()
+        .unwrap()
+        .unnamed(),
+        Err(crate::tls::ConfigError::NameRequired)
     ));
 }
 
@@ -373,8 +374,8 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
             .build()
             .unwrap();
         assert!(matches!(
-            Connection::client(&base),
-            Err(Error::MissingServerName)
+            base.unnamed(),
+            Err(crate::tls::ConfigError::NameRequired)
         ));
         let verifier = Recorder::new(Ok(()));
         let unchecked = base
@@ -386,7 +387,7 @@ fn client_name_is_required_for_verification_and_optional_otherwise() {
         let server = server_builder(min, min, chain.clone(), key.clone())
             .build()
             .unwrap();
-        let mut client = Connection::client(&unchecked).unwrap();
+        let mut client = Connection::client(&unchecked.unnamed().unwrap()).unwrap();
         let mut peer = Connection::server(&server);
         let out = run(&mut client, &mut peer);
         out.client.unwrap();

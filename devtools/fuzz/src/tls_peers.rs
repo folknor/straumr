@@ -37,7 +37,7 @@ pub const SERVER_NAME: &str = "fuzz.example";
 pub const PROTOCOLS: [&[u8]; 2] = [b"one", b"two"];
 
 pub struct Peers {
-    pub client: ClientConfig,
+    pub client: straumr_tls::tls::ClientTarget,
     pub server: ServerConfig,
 }
 

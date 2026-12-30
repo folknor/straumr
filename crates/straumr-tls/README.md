@@ -16,18 +16,24 @@ use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let trust = Trust::roots(RootCertStore::configured()?)?;
-    let config = ClientConfig::builder(ClientPolicy::public(), trust)
+    let target = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
     tcp.set_read_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
     tcp.set_write_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
-    let mut tls = TlsStream::new(tcp, Connection::client(&config)?)?;
+    let mut tls = TlsStream::new(tcp, Connection::client(&target)?)?;
     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?;
     std::io::copy(&mut tls, &mut std::io::stdout())?;
     tls.close()?;
     Ok(())
 }
 ```
+
+`Connection::client` takes a `tls::ClientTarget`. The example binds the
+name during the build. To share one policy across hosts, omit `server_name`
+and call `config.with_server_name(name)` with a parsed `tls::ReferenceName`
+for each host. The reusable `ClientConfig` keeps the compiled policy.
+`config.unnamed()` fails if verification requires a name.
 
 `TlsStream` wraps any `Read + Write`. `TimedSocket` comes from
 `straumr-time = { version = "0.0.2", features = ["socket"] }` and keeps
@@ -59,7 +65,7 @@ make a `tls::ServerIdentity` of it first. For tests,
 
 `ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::roots`,
 `Trust::system`, or `Trust::platform_verifier`. A store without a certificate is refused
-(`ConfigError::NoTrust`). A `certificate_verifier` can only add restrictions.
+(`tls::EmptyRoots`). A `certificate_verifier` can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
 - With `native-roots` or `system-trust`, `RootCertStore::native()?` loads the installed Unix root bundle (or

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tls::{Negotiated, SupportedCipherSuite};
+use crate::tls::{Mismatch, SupportedCipherSuite};
 
 const TLS13_AES_128: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
 const TLS13_AES_256: SupportedCipherSuite = SupportedCipherSuite::Aes256GcmSha384;
@@ -16,7 +16,7 @@ const ECDSA_CHACHA20: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaCha
 )]
 fn negotiate(
     server_cfg: &ServerConfig,
-    client_cfg: &ClientConfig,
+    client_cfg: &crate::tls::ClientTarget,
 ) -> Result<SupportedCipherSuite, Error> {
     let mut client = Connection::client(client_cfg).unwrap();
     let mut server = Connection::server(server_cfg);
@@ -141,7 +141,7 @@ fn tls12_server_honours_cipher_suites_restriction() {
     let out = run(&mut client, &mut server);
     assert_eq!(
         out.server,
-        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+        Err(Error::NothingInCommon(Mismatch::CipherSuite))
     );
     // All that the client knows is the alert and what it had offered.
     let Err(Error::OfferRefused(refusal)) = out.client else {

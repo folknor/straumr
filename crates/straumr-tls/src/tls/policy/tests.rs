@@ -116,16 +116,17 @@ fn the_public_profile_is_what_a_configuration_offers_by_default() {
 fn sent(plan: Offer) -> Numbers {
     use crate::tls::HandshakeMessage;
     use crate::tls::codec::{ClientHello, ExtensionType as Ext, extension as ext};
-    use crate::tls::conn::{ClientConfig, ClientConfig12, ClientConnection, ClientConnection12};
+    use crate::tls::config::compile::CompiledClient;
+    use crate::tls::conn::{ClientConnection, ClientConnection12};
     let common = alloc::sync::Arc::new(crate::tls::opts::ClientCommon::default());
     let mut rng = crate::test_util::drbg(b"offer", b"n");
     let record = if plan.versions == Versions::Tls12 {
-        let config = ClientConfig12::new(common, plan.into());
+        let config = CompiledClient::new(common, plan.into());
         ClientConnection12::new(config, None, &mut rng)
             .unwrap()
             .write_tls()
     } else {
-        let config = ClientConfig::new(common, plan.into());
+        let config = CompiledClient::new(common, plan.into());
         ClientConnection::new(config, None, &mut rng)
             .unwrap()
             .write_tls()
@@ -624,10 +625,12 @@ fn first_shares_are_some_of_those_by_default() {
         old.clone().first_shares(&[X25519]).offer().err(),
         refused().err()
     );
-    assert_eq!(
-        old.first_shares(&[Secp384r1]).offer().unwrap().first_shares,
-        []
-    );
+    for shares in [&[Secp384r1][..], &[]] {
+        assert_eq!(
+            old.clone().first_shares(shares).offer().err(),
+            Some(ConfigError::FirstSharesWithoutTls13)
+        );
+    }
     // The order and repetitions are no part of a request.
     assert_eq!(
         public().first_shares(&[Secp384r1, X25519MlKem768, Secp384r1]),

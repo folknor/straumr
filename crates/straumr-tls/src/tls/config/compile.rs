@@ -1,30 +1,36 @@
 //! Compile checked requests into immutable engine settings.
-use super::super::HandshakeSigner;
 use super::super::config::{ClientSettings, ServerSettings, Versions};
 use super::super::conn;
+use super::super::identity::Broker;
 
 use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
 use super::super::plan::ServerPlan;
 use super::super::policy::{Offer, Resolved};
-use super::super::trust::{ServerAuth, VerificationPlan};
+use super::super::trust::{Trust, VerificationPlan};
+use super::{AlpnList, ConfigError};
 use alloc::sync::Arc;
-use straumr_crypto::rng::EntropySource;
 
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
 #[derive(Clone)]
-pub(crate) struct ClientEngines {
+pub(crate) struct CompiledClient {
     pub(crate) common: Arc<ClientCommon>,
     pub(crate) plan: Arc<Offer>,
-    pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
-    pub(crate) rng: Arc<dyn EntropySource>,
+    #[cfg(test)]
+    pub(crate) test_wire_record_limit: Option<u16>,
+    #[cfg(test)]
+    pub(crate) test_signature_algorithms:
+        Option<alloc::vec::Vec<super::super::codec::SignatureScheme>>,
 }
 
-impl ClientEngines {
-    pub(crate) fn new(
-        settings: &ClientSettings,
-        trust: &ServerAuth,
-        (resolved, alpn_protocols): (Resolved<Offer>, super::AlpnOffer),
-    ) -> Self {
+impl CompiledClient {
+    pub(crate) fn broker(&self) -> Broker {
+        self.common
+            .identity
+            .as_ref()
+            .map_or(Broker::Inline, |id| Broker::for_key(id.key()))
+    }
+    pub(crate) fn compile(settings: &ClientSettings, trust: &Trust) -> Result<Self, ConfigError> {
+        let (resolved, alpn_protocols) = settings.resolve(Some(trust))?;
         let Resolved {
             plan,
             signing,
@@ -39,10 +45,11 @@ impl ClientEngines {
             request_stapled_crl,
             certificate_message,
         } = settings;
-        let verification = VerificationPlan::compile(trust, common.certificate_verifier.clone());
+        let verification =
+            VerificationPlan::compile(trust.auth(), common.certificate_verifier.clone());
         let identity = identity.as_ref();
         let own = identity.map(|id| Arc::new(EngineIdentity::new(id, signing)));
-        Self {
+        Ok(Self {
             common: Arc::new(ClientCommon {
                 core: EngineCommon::new(common, rules),
                 alpn_protocols,
@@ -52,9 +59,11 @@ impl ClientEngines {
                 identity: own,
             }),
             plan: Arc::new(plan),
-            signer: identity.and_then(|id| id.signer().cloned()),
-            rng: Arc::clone(&common.rng),
-        }
+            #[cfg(test)]
+            test_wire_record_limit: None,
+            #[cfg(test)]
+            test_signature_algorithms: None,
+        })
     }
 }
 
@@ -74,12 +83,15 @@ pub(crate) struct ServerEngines {
     pub(crate) plan: ServerPlan,
     pub(crate) common: Arc<ServerCommon>,
     pub(crate) engine: ServerEngine,
-    pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
-    pub(crate) rng: Arc<dyn EntropySource>,
+    pub(crate) broker: Broker,
 }
 
 impl ServerEngines {
-    pub(crate) fn new(settings: &ServerSettings, resolved: Resolved<ServerPlan>) -> Self {
+    pub(crate) fn compile(
+        settings: &ServerSettings,
+        protocols: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    ) -> Result<(Self, AlpnList), ConfigError> {
+        let (resolved, alpn) = settings.resolve(protocols)?;
         let Resolved {
             plan,
             signing,
@@ -130,12 +142,14 @@ impl ServerEngines {
                 tls12: tls12(),
             },
         };
-        Self {
-            plan,
-            engine,
-            signer: identity.identity().signer().cloned(),
-            rng: Arc::clone(&common.rng),
-            common: shared,
-        }
+        Ok((
+            Self {
+                plan,
+                engine,
+                broker: Broker::for_key(own.key()),
+                common: shared,
+            },
+            alpn,
+        ))
     }
 }

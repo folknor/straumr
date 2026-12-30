@@ -18,8 +18,8 @@ use crate::tls::limits::{
     KEY_UPDATE_SOFT_LIMIT, MAX_CONSECUTIVE_KEY_UPDATES, MAX_SENT_KEY_UPDATES,
 };
 use crate::tls::{
-    Alert, AlertDescription, ContentType, Error, HandshakeMessage, ProtocolVersion, RecordRule,
-    RecordSizeLimit, TlsLimit,
+    Alert, ContentType, Error, HandshakeMessage, ProtocolVersion, RecordRule, RecordSizeLimit,
+    TlsLimit,
 };
 use alloc::boxed::Box;
 #[cfg(test)]
@@ -1040,9 +1040,7 @@ impl RecordLayer for ConnectionCore {
         self.check_write_error()
     }
 
-    fn alert_for(error: &Error) -> AlertDescription {
-        error.alert()
-    }
+    const VERSION: ProtocolVersion = ProtocolVersion::TLSv1_3;
 
     fn record_size_limit_negotiated(&self) -> bool {
         self.record_size_limits().receive.is_some()
@@ -1066,7 +1064,8 @@ impl RecordLayer for ConnectionCore {
         let seq = self.write_seq().ok_or(InternalFault::RecordEpoch)?;
         let traffic = UpdateState::required(&mut self.traffic)?;
         let mut updates = traffic
-            .updates_for_write(&self.write, seq, chunks.len())?
+            .updates_for_write(&self.write, seq, chunks.len())
+            .map_err(Error::before_write)?
             .peekable();
         const OVERHEAD: usize = crate::tls::limits::unpadded_wire(0);
         let wire_bytes = data
@@ -1096,7 +1095,11 @@ impl RecordLayer for ConnectionCore {
     /// Our own `close_notify` still forbids a write.
     fn request_key_update(&mut self) -> Result<(), Error> {
         self.io.output.writable()?;
-        let asked = UpdateState::required(&mut self.traffic)?.asked;
+        let traffic = UpdateState::required(&mut self.traffic)?;
+        MAX_SENT_KEY_UPDATES
+            .check_next(traffic.sent)
+            .map_err(Error::before_write)?;
+        let asked = traffic.asked;
         self.emit_key_update(if asked {
             KeyUpdate::NotRequested
         } else {

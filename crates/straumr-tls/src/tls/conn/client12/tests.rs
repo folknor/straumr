@@ -81,7 +81,7 @@ fn suite_filter_keeps_order_and_repetitions() {
     let a = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
     let b = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
     let mut client = ClientConnection12::new_with_offer(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut crate::test_util::drbg(b"filter", b"nonce"),
         &[
@@ -104,7 +104,7 @@ fn suite_filter_keeps_order_and_repetitions() {
 #[test]
 fn client12_build_client_hello() {
     let mut rng = crate::test_util::drbg(b"c12-ch", b"nonce");
-    let cfg = ClientConfig12::trusting(RootCertStore::new());
+    let cfg = CompiledClient::trusting12(RootCertStore::new());
     let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
     assert!(c.is_handshaking());
 
@@ -170,7 +170,7 @@ fn client12_omits_sni_for_ip_literals() {
         ("2001:db8::1", false),
     ] {
         let mut rng = crate::test_util::drbg(b"c12-sni-ip", b"nonce");
-        let cfg = ClientConfig12::trusting(RootCertStore::new());
+        let cfg = CompiledClient::trusting12(RootCertStore::new());
         let mut c = ClientConnection12::new(cfg, host(name), &mut rng).unwrap();
         let out = c.write_tls();
         let rec = read_record(&out).unwrap().unwrap();
@@ -210,7 +210,7 @@ fn synth_sh_record(suite: CipherSuite, exts: Vec<(ExtensionType, Vec<u8>)>) -> V
 #[test]
 fn client12_does_not_report_a_limit_from_a_refused_server_hello() {
     let mut rng = crate::test_util::drbg(b"limit12", b"nonce");
-    let config = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
+    let config = CompiledClient::trusting12(RootCertStore::new()).configure(|opts| {
         opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(256).unwrap());
     });
     let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
@@ -229,7 +229,7 @@ fn client12_does_not_report_a_limit_from_a_refused_server_hello() {
 #[test]
 fn tls12_alpn_is_unsettled_when_the_server_hello_is_refused() {
     let mut rng = crate::test_util::drbg(b"alpn12", b"nonce");
-    let config = ClientConfig12::trusting(RootCertStore::new())
+    let config = CompiledClient::trusting12(RootCertStore::new())
         .configure(|opts| opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"http/1.1"]));
     let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
     let hello = synth_sh_record(
@@ -252,7 +252,7 @@ fn tls12_alpn_is_unsettled_when_the_server_hello_is_refused() {
 #[test]
 fn client12_refuses_alpn_it_did_not_offer() {
     let mut rng = crate::test_util::drbg(b"alpn12-unasked", b"nonce");
-    let config = ClientConfig12::trusting(RootCertStore::new());
+    let config = CompiledClient::trusting12(RootCertStore::new());
     let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
     client.read_tls(&synth_sh_record(
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -290,7 +290,7 @@ fn client12_reads_an_unasked_record_size_limit_first() {
         ),
     ] {
         let mut rng = crate::test_util::drbg(b"limit12-unasked", b"nonce");
-        let config = ClientConfig12::trusting(RootCertStore::new());
+        let config = CompiledClient::trusting12(RootCertStore::new());
         let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
         client.read_tls(&synth_sh_record(
             CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -311,7 +311,7 @@ fn client12_reads_an_unasked_record_size_limit_first() {
 fn client12_refuses_a_giant_message_at_its_header() {
     let mut rng = crate::test_util::drbg(b"c12-reasm", b"nonce");
     let mut conn = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -351,7 +351,7 @@ fn client12_checks_but_does_not_adopt_a_groups_echo() {
     ] {
         let mut rng = crate::test_util::drbg(b"groups-echo", b"nonce");
         let mut client = ClientConnection12::new_with_offer(
-            ClientConfig12::trusting(RootCertStore::new()),
+            CompiledClient::trusting12(RootCertStore::new()),
             loopback(),
             &mut rng,
             &[suite],
@@ -380,7 +380,7 @@ fn client12_checks_but_does_not_adopt_a_groups_echo() {
 fn client12_rejects_unknown_suite() {
     let mut rng = crate::test_util::drbg(b"c12-bad-suite", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -403,7 +403,7 @@ fn client12_rejects_unknown_suite() {
 fn client12_rejects_missing_renegotiation_info() {
     let mut rng = crate::test_util::drbg(b"c12-no-reneg", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -433,7 +433,7 @@ fn client12_rejects_missing_renegotiation_info() {
 fn client12_rejects_server_omitting_extended_master_secret_by_default() {
     let mut rng = crate::test_util::drbg(b"c12-noems", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -457,7 +457,7 @@ fn client12_rejects_server_omitting_extended_master_secret_by_default() {
 fn client12_accepts_no_ems_when_requirement_disabled() {
     let mut rng = crate::test_util::drbg(b"c12-noems-opt", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new())
+        CompiledClient::trusting12(RootCertStore::new())
             .configure(|opts| opts.require_extended_master_secret = false),
         host("example.com"),
         &mut rng,
@@ -479,7 +479,7 @@ fn client12_accepts_no_ems_when_requirement_disabled() {
 fn client12_rejects_tls13_supported_versions() {
     let mut rng = crate::test_util::drbg(b"c12-1.3-downgrade", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -509,7 +509,7 @@ fn client12_rejects_empty_handshake_fragment() {
     use crate::tls::codec::write_record;
     let mut rng = crate::test_util::drbg(b"c12-empty-hs", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -538,7 +538,7 @@ fn client12_compacts_the_inbound_buffer_once_per_call() {
     use crate::tls::codec::write_record;
     let mut rng = crate::test_util::drbg(b"c12-compact", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -586,7 +586,7 @@ fn client12_treats_fatal_level_warning_alerts_as_fatal() {
     for (level, fatal) in [(1u8, false), (2u8, true)] {
         let mut rng = crate::test_util::drbg(b"c12-alert-level", b"nonce");
         let mut c = ClientConnection12::new(
-            ClientConfig12::trusting(RootCertStore::new()),
+            CompiledClient::trusting12(RootCertStore::new()),
             host("example.com"),
             &mut rng,
         )
@@ -678,7 +678,7 @@ fn plaintext_finished(len: u8, expected: &Error, code: u8) {
     use crate::tls::codec::write_record;
     let mut rng = crate::test_util::drbg(b"c12-finished-no-ccs", b"nonce");
     let mut c = ClientConnection12::new(
-        ClientConfig12::trusting(RootCertStore::new()),
+        CompiledClient::trusting12(RootCertStore::new()),
         host("example.com"),
         &mut rng,
     )
@@ -711,7 +711,7 @@ fn client12_refuses_a_session_ticket() {
     use crate::tls::codec::write_record;
     let start = || {
         let mut rng = crate::test_util::drbg(b"c12-nst", b"nonce");
-        let cfg = ClientConfig12::trusting(RootCertStore::new());
+        let cfg = CompiledClient::trusting12(RootCertStore::new());
         let mut c = ClientConnection12::new(cfg, host("example.com"), &mut rng).unwrap();
         let _ = c.write_tls();
         c
@@ -777,7 +777,7 @@ fn client12_chain_verification_without_a_clock_fails_closed() {
         r
     };
     let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
-        let mut config = ClientConfig12::trusting(roots());
+        let mut config = CompiledClient::trusting12(roots());
         config.options().verification_time = time;
         if !clock {
             config.options().clock = straumr_test_support::HandClock::undated();
@@ -867,7 +867,7 @@ fn unchecked_client(
     seed: &[u8],
     verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
 ) -> ClientConnection12 {
-    let config = ClientConfig12::trusting(RootCertStore::new()).configure(|opts| {
+    let config = CompiledClient::trusting12(RootCertStore::new()).configure(|opts| {
         opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None };
         *opts.verification.extra_mut() = verifier;
     });
@@ -889,7 +889,7 @@ fn tls12_h2_requires_the_baseline_in_the_offer() {
         (&[chosen], &[x, p256], false),
     ] {
         let mut rng = crate::test_util::drbg(b"h2-baseline", b"nonce");
-        let config = ClientConfig12::trusting(RootCertStore::new())
+        let config = CompiledClient::trusting12(RootCertStore::new())
             .configure(|opts| opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"h2"]));
         let mut client =
             ClientConnection12::new_with_offer(config, loopback(), &mut rng, suites, groups);

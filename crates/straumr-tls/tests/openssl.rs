@@ -203,7 +203,7 @@ fn openssl_mldsa() {
 
 fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
     let openssl = straumr_test_support::test_peer("openssl");
-    use straumr_tls::tls::{AlertDescription, ClientAuth, Error, NamedGroup, Negotiated};
+    use straumr_tls::tls::{AlertDescription, ClientAuth, Error, Mismatch, NamedGroup};
     eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
     let scratch = straumr_test_support::Scratch::new("peer");
@@ -318,10 +318,17 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if server && kind == "p521" {
             assert_eq!(
                 ours.as_ref().err(),
-                Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted {
-                    tls12: (v == TLSv1_2).then_some(straumr_tls::tls::IdentityExclusion::NoScheme),
-                    tls13: (v == TLSv1_3).then_some(straumr_tls::tls::IdentityExclusion::NoScheme)
-                })
+                Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted(
+                    if v == TLSv1_2 {
+                        straumr_tls::tls::IdentityRefusal::Tls12(
+                            straumr_tls::tls::IdentityExclusion::NoScheme,
+                        )
+                    } else {
+                        straumr_tls::tls::IdentityRefusal::Tls13(
+                            straumr_tls::tls::IdentityExclusion::NoScheme,
+                        )
+                    }
+                ))
             );
             continue;
         }
@@ -476,9 +483,9 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
             if server {
                 let what = if no_scheme {
-                    Negotiated::SignatureScheme
+                    Mismatch::SignatureScheme
                 } else {
-                    Negotiated::Group
+                    Mismatch::Group
                 };
                 assert_eq!(cause, Some(&Error::NothingInCommon(what)));
             } else {

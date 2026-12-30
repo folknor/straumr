@@ -191,7 +191,7 @@ fn an_engine_and_a_connection_meet_in_both_roles() {
     let ServerEngine::Tls13(engine) = &server.engines.engine else {
         panic!("expected TLS 1.3");
     };
-    let rng = ConfigRng::new(&server.engines.rng);
+    let rng = ConfigRng::new(&server.engines.common.rng);
     let mut engine = ServerConnection::new(Arc::clone(engine), rng);
     drive_pair(&mut Connection::client(&client).unwrap(), &mut engine);
     assert!(engine.is_handshake_complete());

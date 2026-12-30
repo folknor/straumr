@@ -76,7 +76,7 @@ fn keylog_tls13_loopback_agrees() {
 
     let mut crng = crate::test_util::drbg(b"kl-client", b"nonce");
     let srng = crate::test_util::drbg(b"kl-server", b"nonce");
-    let mut client_config = ClientConfig::trusting(roots);
+    let mut client_config = CompiledClient::trusting(roots);
     client_config.options().key_log =
         Some(std::sync::Arc::<_>::clone(&clients) as std::sync::Arc<dyn crate::tls::KeyLog>);
     let mut client = ClientConnection::new_with_offer(
@@ -139,7 +139,7 @@ fn keylog_tls12_loopback_agrees() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
-    let mut client_config = ClientConfig12::trusting(roots);
+    let mut client_config = CompiledClient::trusting12(roots);
     client_config.options().key_log =
         Some(std::sync::Arc::<_>::clone(&clients) as std::sync::Arc<dyn crate::tls::KeyLog>);
 

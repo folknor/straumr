@@ -10,11 +10,10 @@ use super::config::Common;
 use super::pki::ChainRules;
 use super::trust::VerificationPlan;
 use super::{
-    CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity, KeyLog,
-    RecordSizeLimit, RootCertStore, WallClock,
+    CertificateMessageLimit, CertificateVerifier, ClientAuth, Error, Identity, RootCertStore,
 };
 use crate::signature_registry::{Use, find_by_tls_scheme};
-use crate::x509::Time;
+
 use alloc::{sync::Arc, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
 #[cfg(test)]
@@ -23,13 +22,20 @@ use straumr_crypto::{ec::EcdsaPrivateKey, rsa::RsaPrivateKey};
 /// What the engines of both roles have.
 #[derive(Clone)]
 pub(crate) struct EngineCommon {
-    pub clock: Arc<dyn WallClock>,
-    pub crls: CrlStore,
+    settings: Common,
     pub rules: ChainRules,
-    pub verification_time: Option<Time>,
-    pub record_size_limit: Option<RecordSizeLimit>,
-    pub key_log: Option<Arc<dyn KeyLog>>,
-    pub require_extended_master_secret: bool,
+}
+impl core::ops::Deref for EngineCommon {
+    type Target = Common;
+    fn deref(&self) -> &Common {
+        &self.settings
+    }
+}
+#[cfg(test)]
+impl core::ops::DerefMut for EngineCommon {
+    fn deref_mut(&mut self) -> &mut Common {
+        &mut self.settings
+    }
 }
 
 /// What the client engines have. There is no value to start from but in tests: a setting
@@ -77,25 +83,9 @@ has_core!(ClientCommon, ServerCommon);
 
 impl EngineCommon {
     pub(crate) fn new(common: &Common, rules: ChainRules) -> Self {
-        // Exhaustive, so that no setting is forgotten.
-        let Common {
-            clock,
-            rng: _,
-            crls,
-            verification_time,
-            record_size_limit,
-            require_extended_master_secret,
-            key_log,
-            certificate_verifier: _,
-        } = common;
         Self {
-            clock: Arc::clone(clock),
-            crls: crls.clone(),
+            settings: common.clone(),
             rules,
-            verification_time: *verification_time,
-            record_size_limit: *record_size_limit,
-            key_log: key_log.clone(),
-            require_extended_master_secret: *require_extended_master_secret,
         }
     }
 

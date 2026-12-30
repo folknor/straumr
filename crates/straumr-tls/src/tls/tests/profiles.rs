@@ -12,13 +12,13 @@ use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::codec::{self, GroupCode as Wire, hs_type};
-use crate::tls::config::compile::{ClientEngines, ServerEngine, ServerEngines};
+use crate::tls::config::compile::{CompiledClient, ServerEngine, ServerEngines};
 use crate::tls::pair::run;
 use crate::tls::plan::{Request12, Request13};
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError, Connection, Error,
-    HandshakeMessage as Message, HandshakeSigner, Identity, IssuerPolicy, NamedGroup, Negotiated,
+    ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, ConfigError, Connection, Error,
+    HandshakeMessage as Message, HandshakeSigner, Identity, IssuerPolicy, Mismatch, NamedGroup,
     PolicySetting, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig,
     ServerConfigBuilder, ServerPolicy, SignOp, SignProgress, SigningKey, Trust,
 };
@@ -187,7 +187,7 @@ impl Party {
             SigningKey::MlDsa(key) => CertSigner::MlDsa(key),
             SigningKey::Ecdsa(key) => CertSigner::Ecdsa(key),
             SigningKey::Rsa(key) => CertSigner::Rsa(key),
-            SigningKey::External { .. } => unreachable!(),
+            SigningKey::External { .. } | SigningKey::Device { .. } => unreachable!(),
         })
     }
 
@@ -398,7 +398,7 @@ type Judged = Result<Option<u16>, Error>;
     clippy::unwrap_in_result,
     reason = "Only the end that judges may refuse, and the rest has to work"
 )]
-fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
+fn lying_server(client: &crate::tls::ClientTarget, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
     let mut client = Connection::client(client).unwrap();
     let mut server = Connection::server(server);
     let hello = client.pop();
@@ -449,7 +449,7 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
     clippy::unwrap_in_result,
     reason = "Only the end that judges may refuse, and the rest has to work"
 )]
-fn lying_client(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
+fn lying_client(client: &crate::tls::ClientTarget, server: &ServerConfig, lie: &Lie<'_>) -> Judged {
     let mut client = Connection::client(client).unwrap();
     let mut server = Connection::server(server);
     let hello = client.pop();
@@ -487,7 +487,7 @@ fn accepted(end: &Connection) -> Option<u16> {
     scheme.map(SignatureScheme::codepoint)
 }
 
-fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
+fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientTargetBuilder {
     ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
         .server_name(HOST)
         .verification_time(now())
@@ -495,7 +495,7 @@ fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
 
 /// Any that speaks `version`, to be the other end. It has the groups of every profile, so
 /// that none is refused for that.
-fn peer(version: ProtocolVersion, roots: &RootCertStore) -> ClientConfigBuilder {
+fn peer(version: ProtocolVersion, roots: &RootCertStore) -> ClientTargetBuilder {
     let policy = ClientPolicy::public().versions(&[version]);
     client(policy.with_groups(&NamedGroup::ALL), roots)
 }
@@ -519,7 +519,7 @@ fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfig {
 
 /// Both verdicts of a handshake, which reached its end if both are good, in `version`.
 fn meet(
-    client: &ClientConfig,
+    client: &crate::tls::ClientTarget,
     server: &ServerConfig,
     version: ProtocolVersion,
 ) -> (Result<(), Error>, Result<(), Error>) {
@@ -582,7 +582,7 @@ impl<'a> Shown<'a> {
         clippy::unwrap_in_result,
         reason = "Only the end that judges may refuse, and the rest has to work"
     )]
-    fn to_client(&self, judge: &ClientConfig, version: ProtocolVersion) -> Judged {
+    fn to_client(&self, judge: &crate::tls::ClientTarget, version: ProtocolVersion) -> Judged {
         let any = serving(version);
         if version == TLSv1_2 {
             let honest = self.party.under(&Party::new("root", P384));
@@ -641,12 +641,11 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
         for error in [c.build().err(), s.build().err()] {
             assert_eq!(
                 error,
-                Some(ConfigError::IdentityNotPermitted {
-                    tls12: Some(crate::tls::IdentityExclusion::Chain {
+                Some(ConfigError::IdentityNotPermitted(
+                    crate::tls::IdentityRefusal::Tls12(crate::tls::IdentityExclusion::Chain {
                         index: crate::tls::IdentityIndex(index)
-                    }),
-                    tls13: None
-                })
+                    })
+                ))
             );
         }
         let both = client(
@@ -711,14 +710,14 @@ fn a_client_takes_only_the_leaves_of_its_profile() {
                         };
                         let said = lying_server(&client, &honest, &lie);
                         assert_eq!(said, Err(ProtocolFault::CertificateCurve.into()), "{what}");
-                        Err(Error::NothingInCommon(Negotiated::Group))
+                        Err(Error::NothingInCommon(Mismatch::Group))
                     }
                     // Nothing in the offer could keep P-256 out, so there is no ECDSA. With
                     // TLS 1.3 beside it the scheme is there and the suite is not.
                     (NoAuth, TLSv1_2, P384) => Err(Error::NothingInCommon(if versions.len() > 1 {
-                        Negotiated::CipherSuite
+                        Mismatch::CipherSuite
                     } else {
-                        Negotiated::SignatureScheme
+                        Mismatch::SignatureScheme
                     })),
                     _ => Ok(()),
                 };
@@ -1068,7 +1067,7 @@ fn the_exact_terms_of_each_server_profile() {
         };
         let ours = peer.build().unwrap();
         let mut ours = ours.engines.tls13(ours.server_name.clone()).unwrap();
-        let rng = super::ConfigRng::new(&server.engines.rng);
+        let rng = super::ConfigRng::new(&server.engines.common.rng);
         let mut connection = crate::tls::conn::ServerConnection::new(Arc::clone(new), rng);
         connection.read_tls(&ours.write_tls());
         connection.process_new_packets().unwrap();
@@ -1410,10 +1409,14 @@ fn an_impossible_narrowing_builds_nothing() {
         let client = ClientConfig::builder(policy.client(versions), Trust::in_a_stranger())
             .identity(outside.clone());
         let server = ServerConfig::builder(policy.server(versions), outside.clone());
-        let none = Some(E::IdentityNotPermitted {
-            tls12: (policy != Private).then_some(crate::tls::IdentityExclusion::SigningMode),
-            tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-        });
+        let none = Some(E::IdentityNotPermitted(if policy != Private {
+            crate::tls::IdentityRefusal::Both {
+                tls12: crate::tls::IdentityExclusion::SigningMode,
+                tls13: crate::tls::IdentityExclusion::NoScheme,
+            }
+        } else {
+            crate::tls::IdentityRefusal::Tls13(crate::tls::IdentityExclusion::NoScheme)
+        }));
         assert_eq!(
             (client.build().err(), server.build().err()),
             (none.clone(), none.clone())

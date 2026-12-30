@@ -161,7 +161,7 @@ fn a_policy_that_fails_is_asked_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
     let policy = straumr_proxy::TlsPolicy::custom(move |name, _| {
-        assert_eq!(name, "localhost");
+        assert_eq!(name.to_string(), "localhost");
         count.fetch_add(1, SeqCst);
         Err(std::io::ErrorKind::NotFound.into())
     });

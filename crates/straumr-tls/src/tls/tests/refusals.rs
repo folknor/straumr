@@ -7,7 +7,7 @@ use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth,
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Identity, NamedGroup,
+    ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Identity, NamedGroup,
     PeerCertificates, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
     Trust, VerifierError,
 };
@@ -21,7 +21,7 @@ const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::TLSv1_2, ProtocolVersio
 type Verdict = Result<(), Error>;
 
 /// The verdict of the client and of the server.
-fn connect(client: ClientConfigBuilder, server: ServerConfigBuilder) -> (Verdict, Verdict) {
+fn connect(client: ClientTargetBuilder, server: ServerConfigBuilder) -> (Verdict, Verdict) {
     let client = client.build().unwrap();
     let server = server.build().unwrap();
     let out = run(
@@ -74,7 +74,7 @@ impl Ends {
     }
 
     /// A client that has one, and takes any server.
-    fn identified(&self, v: ProtocolVersion) -> ClientConfigBuilder {
+    fn identified(&self, v: ProtocolVersion) -> ClientTargetBuilder {
         unverifying_client(v, v)
             .identity(Identity::new(vec![self.client.0.clone()], self.client.1.clone()).unwrap())
     }

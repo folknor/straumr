@@ -525,7 +525,10 @@ fn a_closed_opening_only_drains_its_goodbye() {
             server.feed(&hello[..prefix]).unwrap();
             server.abort_with_alert(A::InternalError);
             assert_eq!(answers(&mut server), [[2, 80]]);
-            assert_eq!(server.fatal_alert_outcome(), super::AlertOutcome::Queued);
+            assert_eq!(
+                server.fatal_alert_outcome(),
+                super::AlertOutcome::Queued(A::InternalError)
+            );
             let more = server.feed(&hello[prefix..]);
             assert_eq!(more, Err(Error::InappropriateState));
         }
@@ -545,7 +548,7 @@ fn nothing_follows_a_goodbye_before_the_hello() {
     server.abort_with_alert(A::InternalError);
     assert_eq!(
         server.fatal_alert_outcome(),
-        super::AlertOutcome::Suppressed
+        super::AlertOutcome::Suppressed(A::InternalError)
     );
     assert_eq!(answers(&mut server), [[1, 0]]);
 }

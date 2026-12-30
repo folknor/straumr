@@ -5,12 +5,22 @@
 
 use alloc::sync::Arc;
 
-use super::config::{CertificateMessageLimit, ConfigError};
+use super::config::CertificateMessageLimit;
 use super::pki::RootCertStore;
 use super::{
     AlertDescription, CertificateError, CertificateReason, CertificateVerification,
     CertificateVerifier, Error, InternalFault, VerifierError,
 };
+
+/// A trust store must have at least one anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmptyRoots;
+impl core::fmt::Display for EmptyRoots {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("there is no root certificate to trust a peer by")
+    }
+}
+impl core::error::Error for EmptyRoots where Self: Send + Sync + 'static {}
 
 /// How a client decides whether a server is the one it asked for.
 ///
@@ -20,9 +30,9 @@ use super::{
 /// cheap to clone.
 ///
 /// ```
-/// use straumr_tls::tls::{ConfigError, RootCertStore, Trust};
+/// use straumr_tls::tls::{EmptyRoots, RootCertStore, Trust};
 /// // A root file with nothing in it is found here, and not by the first server.
-/// assert_eq!(Trust::roots(RootCertStore::new()).err(), Some(ConfigError::NoTrust));
+/// assert_eq!(Trust::roots(RootCertStore::new()).err(), Some(EmptyRoots));
 /// ```
 #[derive(Clone)]
 pub struct Trust(Arc<ServerAuth>);
@@ -247,9 +257,9 @@ impl VerificationPlan {
 
 /// Fails for a store without an anchor, by which every peer would be of an unknown issuer.
 /// Whether the store distrusts those that it has is not asked.
-fn anchored(roots: RootCertStore) -> Result<RootCertStore, ConfigError> {
+fn anchored(roots: RootCertStore) -> Result<RootCertStore, EmptyRoots> {
     if roots.is_empty() {
-        return Err(ConfigError::NoTrust);
+        return Err(EmptyRoots);
     }
     Ok(roots)
 }
@@ -258,8 +268,8 @@ impl Trust {
     /// The verification of this crate, with these roots and pins, and with what the store
     /// distrusts.
     ///
-    /// A store that holds no certificate is [`ConfigError::NoTrust`], whatever it distrusts.
-    pub fn roots(roots: RootCertStore) -> Result<Self, ConfigError> {
+    /// A store that holds no certificate is [`EmptyRoots`], whatever it distrusts.
+    pub fn roots(roots: RootCertStore) -> Result<Self, EmptyRoots> {
         Ok(Self::of(ServerAuth::Builtin {
             roots: anchored(roots)?,
             names: NameCheck::Required,
@@ -284,7 +294,7 @@ impl Trust {
     /// The algorithms and the revocation of the chain are the verifier's business, and
     /// nobody else knows the path that it accepted. So other settings that decide trust, a
     /// rule for issuers that refuses anything, and a policy that permits less on
-    /// certificates than the public profile are [`ConfigError::PlatformVerifierConflict`]
+    /// certificates than the public profile are [`crate::tls::ConfigError::PlatformVerifierConflict`]
     /// when the configuration is built.
     pub fn platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
         Self::delegate(PlatformVerifier::Opaque(verifier))
@@ -303,7 +313,7 @@ impl Trust {
     ///
     /// The policy still decides about the key of the leaf and the handshake signature, and
     /// its rule for issuers is not applied. The private profile does not permit this:
-    /// [`ConfigError::NotInProfile`].
+    /// [`crate::tls::ConfigError::NotInProfile`].
     pub fn dangerously_accept_invalid_certificates() -> Self {
         Self::of(ServerAuth::Dangerous)
     }
@@ -381,7 +391,7 @@ impl ClientAuth {
     }
 
     /// Changes the anchors while preserving the request mode and message limit.
-    pub fn with_roots(mut self, roots: RootCertStore) -> Result<Self, ConfigError> {
+    pub fn with_roots(mut self, roots: RootCertStore) -> Result<Self, EmptyRoots> {
         self.roots = anchored(roots)?;
         Ok(self)
     }
@@ -391,8 +401,8 @@ impl ClientAuth {
     /// In required mode, a client without one is refused, with `certificate_required` in
     /// TLS 1.3 and `handshake_failure` in TLS 1.2. Otherwise it is served as an anonymous one.
     /// A certificate that is shown has to be good in either case, so a store that holds none
-    /// is [`ConfigError::NoTrust`] in either case.
-    pub fn new(roots: RootCertStore, mode: ClientAuthMode) -> Result<Self, ConfigError> {
+    /// is [`EmptyRoots`] in either case.
+    pub fn new(roots: RootCertStore, mode: ClientAuthMode) -> Result<Self, EmptyRoots> {
         Ok(Self {
             roots: anchored(roots)?,
             mode,
@@ -453,7 +463,7 @@ mod tests {
         let mut distrusting = RootCertStore::new();
         distrusting.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));
         for empty in [RootCertStore::new(), distrusting] {
-            let refused = Some(ConfigError::NoTrust);
+            let refused = Some(EmptyRoots);
             assert_eq!(Trust::roots(empty.clone()).err(), refused);
             for required in [true, false] {
                 assert_eq!(

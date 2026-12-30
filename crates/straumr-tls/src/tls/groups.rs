@@ -120,6 +120,11 @@ impl PrivateExchange {
     }
 }
 
+impl core::fmt::Display for NamedGroup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 impl NamedGroup {
     /// What a client offers by default, best first.
     ///

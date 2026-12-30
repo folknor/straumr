@@ -399,7 +399,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
 /// extension of an issuer, so what is wrong with it is not reported either.
 #[test]
 fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
-    use crate::tls::{ConfigError, Identity, SigningKey};
+    use crate::tls::{Identity, IdentityError, SigningKey};
     let ec = crate::test_util::p384_key(b"usage");
     let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[5; 32]);
     let leaf_key = crate::test_util::p384_key(b"usage leaf");
@@ -442,7 +442,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
         let chain = vec![leaf.to_der().to_vec(), root.to_der().to_vec()];
         let identity = Identity::new(chain, SigningKey::Ecdsa(leaf_key.clone())).err();
         if judged {
-            let fault = ConfigError::IdentityCertificate {
+            let fault = IdentityError::Certificate {
                 index: crate::tls::IdentityIndex(1),
                 cause: Error::Malformed(Fault::KeyUsageBits),
             };

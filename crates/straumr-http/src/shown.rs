@@ -103,14 +103,11 @@ mod tests {
         }
         let known = io::Error::new(io::ErrorKind::InvalidData, tls::Error::BadRecordMac);
         assert!(format!("{:?}", SafeDebug(&known)).contains("BadRecordMac"));
-        use crate::tls::TlsSetupError::{
-            PolicyBesideFactory, TlsDisabled, UnofferedProtocol, WrongServerName,
-        };
+        use crate::tls::TlsSetupError::{PolicyBesideFactory, TlsDisabled, UnofferedProtocol};
         for (known, name) in [
             (io::Error::other(PolicyBesideFactory), "BesideFactory"),
             (io::Error::other(TlsDisabled), "TlsDisabled"),
             (io::Error::other(UnofferedProtocol), "UnofferedProtocol"),
-            (io::Error::other(WrongServerName), "WrongServerName"),
         ] {
             let shown = format!("{:?}", SafeDebug(&known));
             assert!(shown.contains(name), "{shown}");

@@ -218,16 +218,21 @@ impl Identity {
     fn checked(chain: Vec<Vec<u8>>, key: AnyPrivateKey) -> io::Result<Self> {
         let key = SigningKey::try_from(key)
             .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
-        let identity = tls::Identity::from_signing_key(chain, key).map_err(|error| {
-            use tls::IdentityProblem;
+        let identity = tls::Identity::new(chain, key).map_err(|error| {
+            use tls::IdentityError as E;
             let field = match &error {
-                IdentityProblem::MissingChain => IdentityField::MissingChain,
-                IdentityProblem::LeafUsage => IdentityField::LeafUsage,
-                IdentityProblem::Mismatch => IdentityField::LeafAndKey,
-                IdentityProblem::Certificate { index, .. } => IdentityField::Certificate(*index),
-                IdentityProblem::Chain(_) => IdentityField::CertificateChain,
+                E::ChainEmpty => IdentityField::MissingChain,
+                E::KeyUsage => IdentityField::LeafUsage,
+                E::KeyMismatch => IdentityField::LeafAndKey,
+                E::Certificate { index, .. } | E::WeakSignature { index } => {
+                    IdentityField::Certificate(*index)
+                }
+                E::Entries { .. } | E::Links { .. } | E::ChainTooLarge { .. } => {
+                    IdentityField::CertificateChain
+                }
+                E::SignerKey(_) => IdentityField::PrivateKey,
             };
-            identity_input(field, tls::ConfigError::from(error))
+            identity_input(field, error)
         })?;
         Ok(Self(identity))
     }
@@ -328,7 +333,7 @@ fn alpn_names_are_closed_and_round_trip() {
 pub struct Info {
     /// The host name the client asked for. Compare it with the Host header
     /// before relying on it: a client may send two different names.
-    pub server_name: Option<String>,
+    pub server_name: Option<tls::OfferedName>,
     /// `h2` or `http/1.1`, or nothing if the client did not offer ALPN.
     pub alpn: Option<Protocol>,
     /// The protocol version, the cipher suite, the group of the key exchange and
@@ -360,7 +365,7 @@ impl Info {
             .handshake_info()
             .ok_or_else(|| io::Error::other("the TLS handshake is not complete"))?;
         Ok(Arc::new(Self {
-            server_name: conn.peer_server_name().map(str::to_owned),
+            server_name: conn.peer_server_name().cloned(),
             alpn: conn.alpn_selected().map(Protocol::parse).transpose()?,
             handshake,
             client_certificates: conn.peer_certificates().cloned(),
@@ -804,7 +809,7 @@ mod tests {
         assert_eq!(error.field(), IdentityField::CertificateChain);
         assert!(matches!(
             error.source().unwrap().downcast_ref(),
-            Some(tls::ConfigError::IdentityEntries { count: 257, .. })
+            Some(tls::IdentityError::Entries { count: 257, .. })
         ));
         let chain = vec![vec![0u8; 1 << 24]];
         let size = chain[0].len() + 5;
@@ -813,7 +818,7 @@ mod tests {
         assert_eq!(error.field(), IdentityField::CertificateChain);
         assert_eq!(
             error.source().unwrap().downcast_ref(),
-            Some(&tls::ConfigError::IdentityChainTooLarge {
+            Some(&tls::IdentityError::ChainTooLarge {
                 size,
                 maximum: (1 << 24) - (1 << 17)
             })
@@ -878,10 +883,9 @@ mod tests {
     fn a_refused_identity_leaves_the_old_one() {
         let acceptor = Acceptor::private(generated()).unwrap();
         let before = acceptor.offers();
-        let refused = Some(&tls::ConfigError::IdentityNotPermitted {
-            tls12: None,
-            tls13: Some(tls::IdentityExclusion::NoScheme),
-        });
+        let refused = Some(&tls::ConfigError::IdentityNotPermitted(
+            tls::IdentityRefusal::Tls13(tls::IdentityExclusion::NoScheme),
+        ));
         let error = acceptor.set_identity(p256()).unwrap_err();
         assert_eq!(config_error(&error), refused);
         assert!(Arc::ptr_eq(&before, &acceptor.offers()));
@@ -938,7 +942,11 @@ mod tests {
             config.build().unwrap()
         };
         let refused = |error: io::Error| {
-            assert_eq!(config_error(&error), Some(&tls::ConfigError::ManualSigner));
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref(),
+                Some(&tls::ManualSigner)
+            );
         };
         refused(
             Acceptor::with_config(&config(manual.clone()))

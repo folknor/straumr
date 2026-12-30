@@ -238,15 +238,14 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
         let mut judge = peer(version, &roots).build().unwrap();
         let engines = Arc::clone(&judge.engines);
         for (policy, expected) in [(&modern, None), (&pairs, Some(refusal.clone()))] {
-            judge.engines = Arc::new(ClientEngines {
+            judge.engines = Arc::new(CompiledClient {
                 common: {
                     let mut common = (*engines.common).clone();
                     common.rules = crate::tls::pki::ChainRules::implicit(policy.clone());
                     Arc::new(common)
                 },
                 plan: Arc::clone(&engines.plan),
-                signer: None,
-                rng: Arc::clone(&engines.rng),
+                ..(*engines).clone()
             });
             let (result, other) = meet(&judge, &honest, version);
             assert_eq!(other.is_ok(), expected.is_none());
@@ -295,8 +294,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
                 plan: engines.plan.clone(),
                 common,
                 engine,
-                signer: None,
-                rng: Arc::clone(&engines.rng),
+                broker: engines.broker.clone(),
             });
             let (other, result) = meet(&honest, &judge, version);
             // A client of TLS 1.3 is done before it is judged.

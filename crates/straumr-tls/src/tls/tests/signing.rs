@@ -18,7 +18,7 @@ fn tls12_group_policy_covers_exchange_and_signing_curve() {
         assert_eq!(
             pair::run(&mut offering(offer), &mut accepting(accept))
                 .refused_by(End::Server, AlertDescription::HandshakeFailure),
-            Error::NothingInCommon(Negotiated::Group)
+            Error::NothingInCommon(Mismatch::Group)
         );
     }
     let mut client = offering(&[X25519, Secp256r1]);
@@ -167,10 +167,7 @@ fn server_external_signing_rejects_disjoint_schemes() {
     // The server rejects the ClientHello: no scheme its key can produce was
     // offered. It must error, not suspend awaiting a signature.
     let res = server.feed(&ch);
-    assert_eq!(
-        res,
-        Err(Error::NothingInCommon(Negotiated::SignatureScheme))
-    );
+    assert_eq!(res, Err(Error::NothingInCommon(Mismatch::SignatureScheme)));
     assert!(server.signature_request().is_none());
 }
 
@@ -236,7 +233,7 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     };
     assert_eq!(
         LocalSigner::new(manual).err(),
-        Some(crate::tls::ConfigError::LocalKeyRequired)
+        Some(crate::tls::LocalKeyRequired)
     );
     let ec = LocalSigner::new(SigningKey::Ecdsa(ecdsa_p256_identity().0)).unwrap();
     let rsa = LocalSigner::new(SigningKey::Rsa(

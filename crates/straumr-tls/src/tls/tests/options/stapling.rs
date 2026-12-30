@@ -257,6 +257,7 @@ fn a_crl_is_stapled_on_request_only() {
     let tls12 = ProtocolVersion::TLSv1_2;
     let old = server
         .to_builder()
+        .identity(server.identity().clone().without_crl())
         .policy(|p| p.versions(&[tls12]))
         .build()
         .unwrap();
@@ -329,7 +330,7 @@ fn staples_are_checked_before_there_is_a_client() {
     let no_crl = paired.clone().without_crl();
     assert_eq!(no_crl.ocsp_response(), paired.ocsp_response());
     assert!(no_crl.crl().is_none());
-    assert_eq!(both(tls12, 65527), None);
+    assert_eq!(both(tls12, 65527), Some(ConfigError::CrlWithoutTls13));
     // One that vouches for nobody.
     let undated = own().stapled_crl(s.undated_crl(9)).err();
     assert_eq!(undated, Some(ConfigError::StapledCrlUndated));
@@ -344,7 +345,7 @@ fn staples_are_checked_before_there_is_a_client() {
         .request_stapled_crl(true)
         .build()
     };
-    platform(tls12).unwrap();
+    assert_eq!(platform(tls12).err(), Some(ConfigError::CrlWithoutTls13));
     assert_eq!(
         platform(V13).err(),
         Some(ConfigError::PlatformVerifierConflict(

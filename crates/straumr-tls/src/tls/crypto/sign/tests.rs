@@ -397,9 +397,10 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
                 &key,
                 pss,
                 msg,
-                SigningMode::Seeded(Box::new(Zeroizing::new([byte; 32]))),
+                Some(Box::new(Zeroizing::new([byte; 32]))),
                 crate::tls::ProtocolVersion::TLSv1_3,
             )
+            .unwrap()
             .unwrap()
         };
         let d1 = sign(1, &content);
@@ -411,7 +412,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
                 &key,
                 pss,
                 &content,
-                SigningMode::Deterministic,
+                None,
                 crate::tls::ProtocolVersion::TLSv1_3
             ),
             Err(Error::Internal(InternalFault::SigningMode))
@@ -778,9 +779,10 @@ fn tls12_rsa_scheme_prefers_pss_then_pkcs1() {
             &SigningKey::Rsa(rsa.clone()),
             scheme,
             msg,
-            SigningMode::Seeded(Box::new(Zeroizing::new([1; 32]))),
+            Some(Box::new(Zeroizing::new([1; 32]))),
             crate::tls::ProtocolVersion::TLSv1_2,
         )
+        .unwrap()
         .unwrap();
         verify_signature(
             TLS12,

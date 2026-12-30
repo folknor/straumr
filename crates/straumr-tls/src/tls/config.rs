@@ -4,7 +4,6 @@
 //! worked out from that. Connections use only the second. Whatever is changed starts from
 //! the first: what was worked out for one identity has lost the suites that another needs.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -24,8 +23,8 @@ use super::version::ProtocolVersion;
 pub(crate) use super::version::Versions;
 use crate::tls::SupportedCipherSuite;
 use crate::x509::Time;
-use compile::{ClientEngines, ServerEngines};
-pub use error::{ConfigError, PlatformConflict};
+use compile::{CompiledClient, ServerEngines};
+pub use error::{ConfigError, Http2Baseline, PlatformConflict};
 pub use evidence::{
     CertificateVerification, CertificateVerifier, PeerCertificates, PeerCheckError, PeerKind,
 };
@@ -63,12 +62,20 @@ impl Default for Common {
 }
 
 impl Common {
-    /// The rules for both roles. `private` is whether the policy is of that profile.
-    fn check(&self, private: bool) -> Result<(), ConfigError> {
-        if private && !self.require_extended_master_secret {
-            return Err(ConfigError::NotInProfile(
-                PolicySetting::ExtendedMasterSecret,
-            ));
+    fn check(
+        &self,
+        profile: super::policy::Profile,
+        versions: Versions,
+        crl: bool,
+    ) -> Result<(), ConfigError> {
+        if !self.require_extended_master_secret {
+            profile.admit(PolicySetting::ExtendedMasterSecret)?;
+            if versions == Versions::Tls13 {
+                return Err(ConfigError::LegacyEmsWithoutTls12);
+            }
+        }
+        if crl && versions == Versions::Tls12 {
+            return Err(ConfigError::CrlWithoutTls13);
         }
         Ok(())
     }
@@ -127,13 +134,14 @@ impl AlpnName {
         let missing_p256 = !groups.any(|g| g == NamedGroup::Secp256r1);
         let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256;
         let missing_suite = !suites.any(|s| s == baseline);
-        if missing_p256 || missing_suite {
-            return Err(ConfigError::Http2Baseline {
-                missing_p256,
-                missing_suite,
-            });
-        }
-        Ok(())
+        Err(ConfigError::Http2Baseline(
+            match (missing_p256, missing_suite) {
+                (true, true) => Http2Baseline::Both,
+                (true, false) => Http2Baseline::P256,
+                (false, true) => Http2Baseline::Suite,
+                (false, false) => return Ok(()),
+            },
+        ))
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -154,19 +162,22 @@ impl AlpnList {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct AlpnOffer {
+pub struct AlpnOffer {
     names: Arc<[Vec<u8>]>,
     encoded: Option<Arc<super::codec::RawExtension>>,
 }
 impl AlpnOffer {
-    fn new(names: Arc<[Vec<u8>]>) -> Result<Self, ConfigError> {
+    /// Check every name and the total wire length, then encode the offer once.
+    pub fn new(protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+        let names: Arc<[Vec<u8>]> = protocols.into();
         let encoded = super::codec::extension::alpn_offer(&names)?.map(Arc::new);
         Ok(Self { names, encoded })
     }
     pub(crate) fn contains(&self, name: &AlpnName) -> bool {
         self.names.contains(&name.0)
     }
-    pub(crate) fn names(&self) -> &[Vec<u8>] {
+    /// Protocols in preference order.
+    pub fn names(&self) -> &[Vec<u8>] {
         &self.names
     }
     pub(crate) fn extension(&self) -> Option<super::codec::RawExtension> {
@@ -183,7 +194,7 @@ impl AlpnOffer {
 pub(crate) struct ClientSettings {
     pub(crate) policy: ClientPolicy,
     pub(crate) common: Common,
-    pub(crate) alpn_protocols: Arc<[Vec<u8>]>,
+    alpn_protocols: Result<AlpnOffer, ConfigError>,
     pub(crate) identity: Option<Identity>,
     pub(crate) request_stapled_crl: bool,
     pub(crate) certificate_message: CertificateMessageLimit,
@@ -193,13 +204,16 @@ impl ClientSettings {
     /// What comes of it, or why nothing can. `None` is the built-in verification with roots
     /// that are still to come, which goes with everything.
     fn resolve(&self, trust: Option<&Trust>) -> Result<(Resolved<Offer>, AlpnOffer), ConfigError> {
-        let private = self.policy.is_private();
         let resolved = self.policy.resolve(self.identity.as_ref())?;
-        self.common.check(private)?;
+        self.common.check(
+            self.policy.profile(),
+            resolved.plan.versions,
+            self.request_stapled_crl,
+        )?;
         // A server names one of its list, a client all of them.
-        let alpn = AlpnOffer::new(std::sync::Arc::clone(&self.alpn_protocols))?;
+        let alpn = self.alpn_protocols.clone()?;
         if let Some(trust) = trust {
-            self.check_trust(trust.auth(), private, &resolved)?;
+            self.check_trust(trust.auth(), &resolved)?;
         }
         Self::check_alpn(&resolved.plan, &alpn)?;
         Ok((resolved, alpn))
@@ -224,10 +238,10 @@ impl ClientSettings {
     fn check_trust(
         &self,
         auth: &ServerAuth,
-        private: bool,
+
         resolved: &Resolved<Offer>,
     ) -> Result<(), ConfigError> {
-        if private {
+        {
             let unchecked = match auth {
                 ServerAuth::Dangerous => Some(PolicySetting::UncheckedCertificates),
                 ServerAuth::Builtin { names, .. } | ServerAuth::Platform { names, .. } => {
@@ -235,7 +249,7 @@ impl ClientSettings {
                 }
             };
             if let Some(setting) = unchecked {
-                return Err(ConfigError::NotInProfile(setting));
+                self.policy.profile().admit(setting)?;
             }
         }
         if matches!(auth, ServerAuth::Dangerous) && !self.common.crls.is_empty() {
@@ -256,7 +270,7 @@ impl ClientSettings {
             Conflict::ChainSignatures
         } else if resolved.rules.issuers().rule(None).restricts() && !verifier.tells_the_path() {
             Conflict::IssuerPathUnavailable
-        } else if self.request_stapled_crl && resolved.plan.versions != Versions::Tls12 {
+        } else if self.request_stapled_crl {
             Conflict::Tls13StapledCrl
         } else {
             return Ok(());
@@ -287,7 +301,11 @@ impl ServerSettings {
         protocols: Vec<Vec<u8>>,
     ) -> Result<(Resolved<ServerPlan>, AlpnList), ConfigError> {
         let resolved = self.policy.resolve(self.identity.identity())?;
-        self.common.check(self.policy.is_private())?;
+        self.common.check(
+            self.policy.profile(),
+            resolved.plan.versions,
+            self.identity.crl().is_some(),
+        )?;
         if self.client_auth.is_none()
             && (self.common.certificate_verifier.is_some() || !self.common.crls.is_empty())
         {
@@ -321,8 +339,8 @@ impl ServerSettings {
 pub struct ClientConfig {
     pub(crate) settings: Arc<ClientSettings>,
     pub(crate) trust: Trust,
-    pub(crate) server_name: Option<super::ReferenceName>,
-    pub(crate) engines: Arc<ClientEngines>,
+
+    pub(crate) engines: Arc<CompiledClient>,
 }
 
 /// How a server answers, from [`ServerConfig::builder`]. It is cheap to clone, and one
@@ -377,16 +395,15 @@ impl core::fmt::Debug for ClientConfig {
         let ClientSettings {
             policy,
             common,
-            alpn_protocols,
+            alpn_protocols: _,
             identity,
             request_stapled_crl,
             certificate_message,
         } = self.settings.as_ref();
         f.debug_struct("ClientConfig")
             .field("common", common)
-            .field("alpn_protocols", &!alpn_protocols.is_empty())
+            .field("alpn_protocols", &!self.alpn_protocols().is_empty())
             .field("private_policy", &policy.is_private())
-            .field("server_name", &self.server_name.is_some())
             .field("identity", &identity.is_some())
             .field("trust", &self.trust)
             .field("request_stapled_crl", request_stapled_crl)
@@ -422,7 +439,7 @@ impl core::fmt::Debug for ServerConfig {
 impl ClientConfig {
     /// Whether this configuration exports traffic secrets to a key log.
     pub fn logs_keys(&self) -> bool {
-        self.settings.common.key_log.is_some()
+        self.engines.common.key_log.is_some()
     }
 
     /// A client that permits what `policy` does and decides about servers as `trust` says.
@@ -454,14 +471,13 @@ impl ClientConfig {
             settings: ClientSettings {
                 policy,
                 common: Common::default(),
-                alpn_protocols: Arc::default(),
+                alpn_protocols: Ok(AlpnOffer::default()),
                 identity: None,
                 request_stapled_crl: false,
                 certificate_message: CertificateMessageLimit::DEFAULT,
             },
             trust: NoTrustYet(()),
-            server_name: None,
-            pending_name: None,
+            peer: (),
         }
     }
 
@@ -471,8 +487,7 @@ impl ClientConfig {
         ClientConfigBuilder {
             settings: (*self.settings).clone(),
             trust: self.trust.clone(),
-            server_name: self.server_name.clone(),
-            pending_name: None,
+            peer: (),
         }
     }
 
@@ -481,17 +496,27 @@ impl ClientConfig {
         &self.trust
     }
 
-    /// The reference identity used for this connection, if one was configured.
-    pub fn server_name(&self) -> Option<&super::ReferenceName> {
-        self.server_name.as_ref()
+    /// Bind a compiled configuration to one DNS name or IP address.
+    pub fn with_server_name(&self, name: super::ReferenceName) -> ClientTarget {
+        ClientTarget {
+            config: self.clone(),
+            server_name: Some(name),
+        }
     }
 
-    /// The same configuration for a server with another name. Only DNS names are sent as
-    /// SNI.
-    pub fn with_server_name(&self, name: super::ReferenceName) -> Self {
-        let mut named = self.clone();
-        named.server_name = Some(name);
-        named
+    /// Omit both SNI and the reference identity. Only unchecked trust permits this.
+    pub fn unnamed(&self) -> Result<ClientTarget, ConfigError> {
+        self.clone().bind(None)
+    }
+
+    fn bind(self, server_name: Option<super::ReferenceName>) -> Result<ClientTarget, ConfigError> {
+        if server_name.is_none() && self.engines.common.verification.requires_name() {
+            return Err(ConfigError::NameRequired);
+        }
+        Ok(ClientTarget {
+            config: self,
+            server_name,
+        })
     }
 
     /// Offer another ALPN list with the same compiled policy and identity.
@@ -501,11 +526,10 @@ impl ClientConfig {
         if self.alpn_protocols() == protocols.as_slice() {
             return Ok(self.clone());
         }
-        let names: Arc<[Vec<u8>]> = protocols.into();
-        let alpn = AlpnOffer::new(Arc::clone(&names))?;
+        let alpn = AlpnOffer::new(protocols)?;
         ClientSettings::check_alpn(self.offer(), &alpn)?;
         let mut variant = self.clone();
-        Arc::make_mut(&mut variant.settings).alpn_protocols = names;
+        Arc::make_mut(&mut variant.settings).alpn_protocols = Ok(alpn.clone());
         let engines = Arc::make_mut(&mut variant.engines);
         Arc::make_mut(&mut engines.common).alpn_protocols = alpn;
         Ok(variant)
@@ -531,9 +555,13 @@ impl ClientConfig {
         if let Some(clock) = clock {
             common.clock = clock;
         }
-        common.check(settings.policy.is_private())?;
+        common.check(
+            settings.policy.profile(),
+            self.engines.plan.versions,
+            settings.request_stapled_crl,
+        )?;
         let engines = Arc::make_mut(&mut self.engines);
-        engines.rng = Arc::clone(&common.rng);
+
         let core = &mut Arc::make_mut(&mut engines.common).core;
         *core = super::opts::EngineCommon::new(common, core.rules.clone());
         Ok(self)
@@ -546,15 +574,12 @@ impl ClientConfig {
         &self.engines.plan
     }
 
-    /// Fails with [`ConfigError::ManualSigner`] if somebody has to answer
+    /// Fails with [`super::ManualSigner`] if somebody has to answer
     /// [`Connection::signature_request`](super::Connection::signature_request) by hand as soon
     /// as a server asks for a certificate. A [`TlsStream`](crate::TlsStream) does not, so
     /// whoever dials for one asks this first.
-    pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
-        match &self.settings.identity {
-            Some(identity) => identity.check_automatic(),
-            None => Ok(()),
-        }
+    pub fn check_automatic_signing(&self) -> Result<(), super::ManualSigner> {
+        self.engines.broker().automatic()
     }
 
     /// What the built-in verification checks a server against. `None` where it
@@ -575,25 +600,25 @@ impl ClientConfig {
 
     /// The ALPN protocols offered, in preference order.
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
-        &self.settings.alpn_protocols
+        self.engines.common.alpn_protocols.names()
     }
 
     /// Where its randomness comes from.
     pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
-        &self.engines.rng
+        &self.engines.common.rng
     }
 
     /// Whether a TLS 1.2 server must negotiate Extended Master Secret; see
     /// [`ClientConfigBuilder::require_extended_master_secret`].
     pub fn requires_extended_master_secret(&self) -> bool {
-        self.settings.common.require_extended_master_secret
+        self.engines.common.require_extended_master_secret
     }
 }
 
 impl ServerConfig {
     /// Whether this configuration exports traffic secrets to a key log.
     pub fn logs_keys(&self) -> bool {
-        self.settings.common.key_log.is_some()
+        self.engines.common.key_log.is_some()
     }
 
     /// Versions enabled for this identity, newest first.
@@ -613,7 +638,7 @@ impl ServerConfig {
 
     /// Whether TLS 1.2 clients must negotiate Extended Master Secret.
     pub fn requires_extended_master_secret(&self) -> bool {
-        self.settings.common.require_extended_master_secret
+        self.engines.common.require_extended_master_secret
     }
 
     /// A server that permits what `policy` does, is `identity` and asks for no client
@@ -676,12 +701,12 @@ impl ServerConfig {
         &self.settings.identity
     }
 
-    /// Fails with [`ConfigError::ManualSigner`] if somebody has to answer
+    /// Fails with [`super::ManualSigner`] if somebody has to answer
     /// [`Connection::signature_request`](super::Connection::signature_request) by hand in
     /// every TLS 1.3 handshake. A [`TlsStream`](crate::TlsStream) does not, so whoever
     /// accepts for one asks this first.
-    pub fn check_automatic_signing(&self) -> Result<(), ConfigError> {
-        self.settings.identity.identity().check_automatic()
+    pub fn check_automatic_signing(&self) -> Result<(), super::ManualSigner> {
+        self.engines.broker.automatic()
     }
 
     /// The configured ALPN protocols, in preference order. An empty list
@@ -692,12 +717,12 @@ impl ServerConfig {
 
     /// The clock that the certificates of clients are checked by.
     pub fn clock(&self) -> &Arc<dyn WallClock> {
-        &self.settings.common.clock
+        &self.engines.common.clock
     }
 
     /// Where its randomness comes from.
     pub fn entropy_source(&self) -> &Arc<dyn EntropySource> {
-        &self.engines.rng
+        &self.engines.common.rng
     }
 }
 
@@ -705,12 +730,10 @@ impl ServerConfig {
 ///
 /// Whom it trusts is one value, a [`Trust`], given to [`ClientConfig::builder`]. A `T` other
 /// than that is a builder [without it](ClientConfig::builder_without_trust).
-pub struct ClientConfigBuilder<T = Trust> {
+pub struct ClientConfigBuilder<T = Trust, P = ()> {
     pub(crate) settings: ClientSettings,
     trust: T,
-    server_name: Option<super::ReferenceName>,
-    // Only a new name needs parsing. One from a configuration is valid.
-    pending_name: Option<String>,
+    peer: P,
 }
 
 /// In the place of the [`Trust`] of a [`ClientConfigBuilder`] that was not given one.
@@ -725,8 +748,8 @@ pub struct ServerConfigBuilder {
 
 /// The settings of [`Common`] for a builder.
 macro_rules! common_settings {
-    ($builder:ident $(<$trust:ident>)?, $policy:ident) => {
-        impl $(<$trust>)? $builder $(<$trust>)? {
+    ($builder:ident $(<$trust:ident,$peer:ident>)?, $policy:ident) => {
+        impl $(<$trust,$peer>)? $builder $(<$trust,$peer>)? {
             /// Supplies the clock certificates are checked by. A platform verifier may
             /// apply a time policy of its own.
             pub fn clock(mut self, clock: Arc<dyn WallClock>) -> Self {
@@ -803,39 +826,47 @@ macro_rules! common_settings {
     };
 }
 
-common_settings!(ClientConfigBuilder<T>, ClientPolicy);
+common_settings!(ClientConfigBuilder<T,P>, ClientPolicy);
 common_settings!(ServerConfigBuilder, ServerPolicy);
 
-impl<T> ClientConfigBuilder<T> {
+impl<T, P> ClientConfigBuilder<T, P> {
     /// Decide about servers as `trust` says, in place of an earlier one as a whole.
-    pub fn trust(self, trust: Trust) -> ClientConfigBuilder {
+    pub fn trust(self, trust: Trust) -> ClientConfigBuilder<Trust, P> {
         ClientConfigBuilder {
             settings: self.settings,
             trust,
-            server_name: self.server_name,
-            pending_name: self.pending_name,
+            peer: self.peer,
         }
     }
-    /// Set the DNS name or unbracketed IP address to verify against the
-    /// server certificate. Only DNS names are sent as SNI. A configuration that verifies
-    /// can be built without one, to be named by
-    /// [`with_server_name`](ClientConfig::with_server_name) later, but not used. An empty
-    /// name fails at build time with [`ConfigError::InvalidServerName`].
-    pub fn server_name(mut self, name: impl Into<String>) -> Self {
-        self.pending_name = Some(name.into());
-        self
+    /// Bind the result to a DNS name or unbracketed IP. Only DNS names are sent as SNI.
+    pub fn server_name(self, name: impl AsRef<str>) -> ClientTargetBuilder<T> {
+        self.target(
+            super::ReferenceName::parse(name.as_ref())
+                .map(Some)
+                .map_err(ConfigError::InvalidServerName),
+        )
     }
-    /// Use an already validated peer name, replacing any pending textual name.
-    pub fn reference_name(mut self, name: super::ReferenceName) -> Self {
-        self.pending_name = None;
-        self.server_name = Some(name);
-        self
+    /// Bind the result to an already checked reference identity.
+    pub fn reference_name(self, name: super::ReferenceName) -> ClientTargetBuilder<T> {
+        self.target(Ok(Some(name)))
+    }
+    fn target(self, peer: TargetName) -> ClientTargetBuilder<T> {
+        ClientConfigBuilder {
+            settings: self.settings,
+            trust: self.trust,
+            peer,
+        }
     }
     /// The ALPN protocols to offer, best first. Each name takes 1 to 255 bytes.
     /// The offer can take 49151 bytes including a length byte per name. With `h2` see
     /// [`ConfigError::Http2Baseline`].
     pub fn alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.settings.alpn_protocols = protocols.into();
+        self.settings.alpn_protocols = AlpnOffer::new(protocols);
+        self
+    }
+    /// Reuse a checked client offer. The policy still checks the HTTP/2 baseline.
+    pub fn alpn_offer(mut self, offer: AlpnOffer) -> Self {
+        self.settings.alpn_protocols = Ok(offer);
         self
     }
     /// Authenticate as `identity` if a server asks for a certificate, in place of an
@@ -880,13 +911,81 @@ impl<T> ClientConfigBuilder<T> {
         self.settings.certificate_message = limit;
         self
     }
+}
 
-    fn name(&self) -> Result<Option<super::ReferenceName>, ConfigError> {
-        let Some(name) = &self.pending_name else {
-            return Ok(self.server_name.clone());
-        };
-        let name = super::ReferenceName::parse(name).map_err(ConfigError::InvalidServerName)?;
-        Ok(Some(name))
+/// A checked name or the reason it was refused.
+type TargetName = Result<Option<super::ReferenceName>, ConfigError>;
+/// Builds a configuration and binds it to a specific server.
+pub type ClientTargetBuilder<T = Trust> = ClientConfigBuilder<T, TargetName>;
+
+/// A compiled policy bound to the peer for one or more connections.
+#[derive(Clone)]
+pub struct ClientTarget {
+    config: ClientConfig,
+    pub(crate) server_name: Option<super::ReferenceName>,
+}
+impl core::ops::Deref for ClientTarget {
+    type Target = ClientConfig;
+    fn deref(&self) -> &ClientConfig {
+        &self.config
+    }
+}
+#[cfg(test)]
+impl core::ops::DerefMut for ClientTarget {
+    fn deref_mut(&mut self) -> &mut ClientConfig {
+        &mut self.config
+    }
+}
+impl core::fmt::Debug for ClientTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClientTarget")
+            .field("config", &self.config)
+            .field("named", &self.server_name.is_some())
+            .finish()
+    }
+}
+impl ClientTarget {
+    pub fn server_name(&self) -> Option<&super::ReferenceName> {
+        self.server_name.as_ref()
+    }
+    pub fn to_builder(&self) -> ClientTargetBuilder {
+        self.config
+            .to_builder()
+            .target(Ok(self.server_name.clone()))
+    }
+    pub fn with_alpn(&self, protocols: Vec<Vec<u8>>) -> Result<Self, ConfigError> {
+        Ok(Self {
+            config: self.config.with_alpn(protocols)?,
+            server_name: self.server_name.clone(),
+        })
+    }
+    pub fn with_runtime(
+        mut self,
+        required: Option<bool>,
+        entropy: Option<Arc<dyn EntropySource>>,
+        clock: Option<Arc<dyn WallClock>>,
+    ) -> Result<Self, ConfigError> {
+        self.config = self.config.with_runtime(required, entropy, clock)?;
+        Ok(self)
+    }
+}
+impl ClientTargetBuilder {
+    fn compile(self) -> Result<ClientTarget, ConfigError> {
+        let name = self.peer?;
+        ClientConfig::compile(self.settings, self.trust)?.bind(name)
+    }
+    /// Validate the target and configuration without announcing a key log.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        let name = self.peer.clone()?;
+        ClientConfig::compile(self.settings.clone(), self.trust.clone())?
+            .bind(name)
+            .map(drop)
+    }
+    /// Compile once and bind the checked name.
+    pub fn build(self) -> Result<ClientTarget, ConfigError> {
+        let target = self.compile()?;
+        target.engines.common.report_key_log(TlsRole::Client);
+        Ok(target)
     }
 }
 
@@ -894,7 +993,6 @@ impl ClientConfigBuilder<NoTrustYet> {
     /// Whether [`build`](ClientConfigBuilder::build) would take these settings beside
     /// [roots](Trust::roots). Other trust can conflict with some of them.
     pub fn check(&self) -> Result<(), ConfigError> {
-        self.name()?;
         self.settings.resolve(None).map(drop)
     }
 }
@@ -902,20 +1000,23 @@ impl ClientConfigBuilder<NoTrustYet> {
 impl ClientConfigBuilder {
     /// Whether [`build`](Self::build) would take these settings.
     pub fn check(&self) -> Result<(), ConfigError> {
-        self.name()?;
-        self.settings.resolve(Some(&self.trust)).map(drop)
+        CompiledClient::compile(&self.settings, &self.trust).map(drop)
     }
 
-    /// Works out what a client with these settings does, or says why it cannot be.
+    /// Compile a reusable configuration. Bind a peer before starting a connection.
     pub fn build(self) -> Result<ClientConfig, ConfigError> {
-        let server_name = self.name()?;
-        let resolved = self.settings.resolve(Some(&self.trust))?;
-        let engines = ClientEngines::new(&self.settings, self.trust.auth(), resolved);
-        self.settings.common.report_key_log(TlsRole::Client);
-        Ok(ClientConfig {
-            settings: Arc::new(self.settings),
-            trust: self.trust,
-            server_name,
+        let config = ClientConfig::compile(self.settings, self.trust)?;
+        config.engines.common.report_key_log(TlsRole::Client);
+        Ok(config)
+    }
+}
+
+impl ClientConfig {
+    fn compile(settings: ClientSettings, trust: Trust) -> Result<Self, ConfigError> {
+        let engines = CompiledClient::compile(&settings, &trust)?;
+        Ok(Self {
+            settings: Arc::new(settings),
+            trust,
             engines: Arc::new(engines),
         })
     }
@@ -971,10 +1072,13 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Validate the same settings as build without reporting a key log.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        ServerEngines::compile(&self.settings, self.alpn_protocols.clone()).map(drop)
+    }
     /// Works out what a server with these settings does, or says why it cannot be.
     pub fn build(self) -> Result<ServerConfig, ConfigError> {
-        let (resolved, alpn) = self.settings.resolve(self.alpn_protocols)?;
-        let engines = ServerEngines::new(&self.settings, resolved);
+        let (engines, alpn) = ServerEngines::compile(&self.settings, self.alpn_protocols)?;
         self.settings.common.report_key_log(TlsRole::Server);
         Ok(ServerConfig {
             settings: Arc::new(self.settings),

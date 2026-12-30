@@ -84,7 +84,16 @@ profile, `ClientPolicy::public` and `ServerPolicy::public` for peers of others o
 `private` for a connection with both ends our own, and can only be narrowed.
 `ClientConfig::builder` and `ServerConfig::builder` take it, and `build` works out what
 comes of it. A combination that cannot be used fails there, before there is a peer.
-`ClientConfig::offer` says what the first hello offers.
+Both builders offer `check` to validate a request without enabling a key log.
+`ClientConfig::offer` says what the first hello offers. Bind the configuration
+to a `ReferenceName` with `with_server_name` to obtain a `ClientTarget`.
+On the server, `OfferedName` preserves the peer's SNI text. Use `as_dns_name`
+before comparing it as a DNS name. A valid SNI identifies what the client
+asked for and says nothing about who the client is.
+
+`Connection::negotiation` distinguishes provisional values during the
+handshake from a completed `HandshakeInfo`. Failure preserves the last
+snapshot. Only `Negotiation::Complete` means the handshake finished.
 
 | | Public | Private |
 | --- | --- | --- |
@@ -94,6 +103,10 @@ comes of it. A combination that cannot be used fails there, before there is a pe
 | Certificates | the same, P-521 and RSA PKCS#1 with SHA-512 | P-384 by default, same optional modes |
 | Verification | can be switched off, in part or in whole | always |
 | Extended Master Secret | can be switched off for TLS 1.2 | not needed, and cannot be switched off |
+
+The effective versions decide whether an option can be used. Allowing a
+legacy master secret requires TLS 1.2. Choosing first key shares or requesting or
+stapling a CRL requires TLS 1.3. These checks apply after narrowing by algorithms and identity.
 
 A version for which the suites, the groups or the identity leave nothing is off
 for both roles: a client does not offer it. A hybrid-only policy excludes
@@ -140,7 +153,11 @@ TLS 1.3 with P-256. In TLS 1.2 the curve of a server's key is one of the client'
 groups. So a client offers the ECDSA suites of TLS 1.2 only if every scheme it lists is
 acceptable with every curve among its groups, and in TLS 1.3 as well if it offers that. It
 keeps its groups and TLS 1.3 before it keeps those suites. A list of groups without
-P-256 and P-384 leaves the RSA suites of TLS 1.2. A version for which nothing is left is
+P-256 and P-384 leaves the RSA suites of TLS 1.2. The effective versions decide whether an option can be used. Allowing a
+legacy master secret requires TLS 1.2. Choosing first key shares or requesting or
+stapling a CRL requires TLS 1.3. These checks apply after narrowing by algorithms and identity.
+
+A version for which nothing is left is
 off. Without any left the configuration cannot be built:
 `ConfigError::NoUsableSignatureSchemes`.
 
@@ -393,9 +410,16 @@ Extended Master Secret. A first byte that cannot begin a TLS record is `Error::N
 
 ## Limits
 
-A bound that is reached is `Error::Limit`, whose `TlsLimit` says which. Two are not: a full
-output queue, after which the same call can be made again, and too many or too large certificates
-in a list that could be read, which are an `Error::Certificate`. A record of the peer that is longer than TLS
+Use `Error::disposition()` after a connection operation. `Unchanged` leaves
+the prior state intact. `Peer(alert)` ends the connection without a reply.
+`Abandoned` covers a truncated transport or a stream that made no progress.
+For a local `Failed` outcome, `Connection::fatal_alert_outcome()` reports
+whether TLS queued an alert, suppressed it after closure, failed to write it,
+or requested none. Queueing does not imply delivery.
+
+`Error::WriteRefused` identifies a record or key update budget exhausted
+before sealing. A smaller write may still fit. `Error::Limit` ends the
+connection. Excess certificates in a readable list give `Error::Certificate`. A record of the peer that is longer than TLS
 or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protocol`.
 
 * Drain `Connection::pop` and `recv` regularly. A failed `feed` is terminal.

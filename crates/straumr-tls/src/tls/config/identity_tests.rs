@@ -68,27 +68,33 @@ fn a_server_serves_what_its_identity_can_sign() {
         (
             public(),
             &p521,
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
-                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Both {
+                    tls12: crate::tls::IdentityExclusion::NoScheme,
+                    tls13: crate::tls::IdentityExclusion::NoScheme,
+                },
+            )),
         ),
         (
             public().min_rsa_bits(3072),
             &rsa(),
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
-                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Both {
+                    tls12: crate::tls::IdentityExclusion::NoScheme,
+                    tls13: crate::tls::IdentityExclusion::NoScheme,
+                },
+            )),
         ),
         (public().min_rsa_bits(3072), &p256, both()),
         (
             public().no_256_bit_authentication(),
             &p256,
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
-                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Both {
+                    tls12: crate::tls::IdentityExclusion::NoScheme,
+                    tls13: crate::tls::IdentityExclusion::NoScheme,
+                },
+            )),
         ),
         // Its own groups say nothing of its certificate.
         (public().no_256_bit_authentication(), &p384, both()),
@@ -116,10 +122,9 @@ fn a_server_serves_what_its_identity_can_sign() {
         (
             public().versions(&[TLSv1_2]),
             &external(),
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: Some(crate::tls::IdentityExclusion::SigningMode),
-                tls13: None,
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Tls12(crate::tls::IdentityExclusion::SigningMode),
+            )),
         ),
         (
             public().cipher_suites(&[of_ecdsa]),
@@ -131,18 +136,16 @@ fn a_server_serves_what_its_identity_can_sign() {
         (
             ServerPolicy::private(),
             &p256,
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: None,
-                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Tls13(crate::tls::IdentityExclusion::NoScheme),
+            )),
         ),
         (
             ServerPolicy::private(),
             &rsa(),
-            Err(ConfigError::IdentityNotPermitted {
-                tls12: None,
-                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-            }),
+            Err(ConfigError::IdentityNotPermitted(
+                crate::tls::IdentityRefusal::Tls13(crate::tls::IdentityExclusion::NoScheme),
+            )),
         ),
         // P-256 is not among the groups of a server, so it cannot be named either.
         (
@@ -187,10 +190,12 @@ fn a_client_offers_what_its_identity_can_sign() {
             ClientConfig::builder(policy, Trust::in_a_stranger()).identity(identity.clone());
         client.build().map(|client| client.offer().clone())
     };
-    let refused = Err(ConfigError::IdentityNotPermitted {
-        tls12: Some(crate::tls::IdentityExclusion::NoScheme),
-        tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-    });
+    let refused = Err(ConfigError::IdentityNotPermitted(
+        crate::tls::IdentityRefusal::Both {
+            tls12: crate::tls::IdentityExclusion::NoScheme,
+            tls13: crate::tls::IdentityExclusion::NoScheme,
+        },
+    ));
     for identity in [ecdsa(CurveId::P256), ecdsa(CurveId::P384), rsa()] {
         assert_eq!(offer(public(), &identity), public().offer());
     }

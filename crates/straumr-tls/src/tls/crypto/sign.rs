@@ -67,13 +67,9 @@ fn rsa_signing_error(error: straumr_crypto::rsa::SignError) -> Error {
 /// handing it on leaves no copy behind.
 pub(crate) struct PreparedSigner {
     pub(crate) identity: Arc<EngineIdentity>,
-    mode: SigningMode,
+    seed: Option<SigningSeed>,
 }
-enum SigningMode {
-    Deterministic,
-    Seeded(Box<Zeroizing<[u8; 32]>>),
-    External,
-}
+type SigningSeed = Box<Zeroizing<[u8; 32]>>;
 impl PreparedSigner {
     pub(crate) fn reserve(
         cert: Option<&Arc<EngineIdentity>>,
@@ -82,24 +78,17 @@ impl PreparedSigner {
         let Some(identity) = cert else {
             return Ok(None);
         };
-        use crate::tls::policy::Source13;
-        let source = identity
-            .signing
-            .tls13
-            .as_ref()
-            .map_or_else(|| Source13::of(identity.key()), |cap| cap.source);
-        let mode = match source {
-            Source13::Seeded => {
+        let seed = match identity.key() {
+            SigningKey::Rsa(_) | SigningKey::MlDsa(_) => {
                 let mut seed = Box::new(Zeroizing::new([0; 32]));
                 rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
-                SigningMode::Seeded(seed)
+                Some(seed)
             }
-            Source13::Deterministic => SigningMode::Deterministic,
-            Source13::External => SigningMode::External,
+            SigningKey::Ecdsa(_) | SigningKey::Device { .. } | SigningKey::External { .. } => None,
         };
         Ok(Some(Self {
             identity: Arc::clone(identity),
-            mode,
+            seed,
         }))
     }
     /// Only an external signer suspends the flight.
@@ -109,19 +98,34 @@ impl PreparedSigner {
         scheme: SignatureScheme,
         content: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
-        match self.mode {
-            SigningMode::External => Ok(None),
-            mode => {
-                sign_client_certificate_verify(self.identity.key(), scheme, content, mode, version)
-                    .map(Some)
-            }
-        }
+        sign_client_certificate_verify(self.identity.key(), scheme, content, self.seed, version)
     }
 }
 
 impl SigningKey {
+    fn waits(&self) -> bool {
+        matches!(self, Self::External { .. } | Self::Device { .. })
+    }
+
+    /// Both roles suspend for the same keys. TLS 1.2 has no suspended flight.
+    pub(crate) fn sign_or_suspend(
+        &self,
+        version: ProtocolVersion,
+        scheme: SignatureScheme,
+        content: &[u8],
+        rng: Option<&mut impl CryptoRng>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.waits() {
+            return match version {
+                ProtocolVersion::TLSv1_3 => Ok(None),
+                ProtocolVersion::TLSv1_2 => Err(InternalFault::ExternalSigner12.into()),
+            };
+        }
+        self.sign(version, scheme, content, rng).map(Some)
+    }
+
     pub(crate) fn supports_signing_version(&self, version: ProtocolVersion) -> bool {
-        if matches!(self, Self::External { .. }) {
+        if self.waits() {
             return version == ProtocolVersion::TLSv1_3;
         }
         !self.preferences(version).is_empty()
@@ -130,7 +134,7 @@ impl SigningKey {
     /// Local preferences precede certificate binding. Either TLS RSA form
     /// can certify the same unrestricted local RSA key.
     pub(crate) fn preferences(&self, version: ProtocolVersion) -> Vec<SignatureScheme> {
-        if let Self::External { schemes } = self {
+        if let Self::External { schemes } | Self::Device { schemes, .. } = self {
             return if version == ProtocolVersion::TLSv1_3 {
                 schemes.clone()
             } else {
@@ -154,8 +158,12 @@ impl SigningKey {
         accept: impl Fn(AlgorithmId) -> bool,
     ) -> Vec<SignatureScheme> {
         let schemes = match self {
-            Self::External { schemes } if version == ProtocolVersion::TLSv1_3 => schemes.as_slice(),
-            Self::External { .. } => return Vec::new(),
+            Self::External { schemes } | Self::Device { schemes, .. }
+                if version == ProtocolVersion::TLSv1_3 =>
+            {
+                schemes.as_slice()
+            }
+            Self::External { .. } | Self::Device { .. } => return Vec::new(),
             Self::Rsa(_) | Self::Ecdsa(_) | Self::MlDsa(_) => &SCHEMES,
         };
         let mut usable: Vec<_> = schemes
@@ -197,7 +205,7 @@ impl SigningKey {
             Self::Rsa(k) => SigningKeyRef::Rsa(k),
             Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
             Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
-            Self::External { .. } => return Err(Error::UnsupportedKeyType),
+            Self::External { .. } | Self::Device { .. } => return Err(Error::UnsupportedKeyType),
         };
         let id = find_by_tls_scheme(version, Use::Handshake, scheme)
             .ok_or(Error::UnsupportedSignatureScheme(scheme))?;
@@ -223,13 +231,12 @@ fn sign_client_certificate_verify(
     key: &SigningKey,
     scheme: SignatureScheme,
     content: &[u8],
-    mode: SigningMode,
+    seed: Option<SigningSeed>,
     version: crate::tls::ProtocolVersion,
-) -> Result<Vec<u8>, Error> {
-    let mut rng = match mode {
-        SigningMode::External => return Err(InternalFault::SigningMode.into()),
-        SigningMode::Deterministic => None,
-        SigningMode::Seeded(seed) => {
+) -> Result<Option<Vec<u8>>, Error> {
+    let mut rng = match seed {
+        None => None,
+        Some(seed) => {
             // Personalize the client signing DRBG (HMAC-SHA256) with the
             // purpose followed by the wire version and signature scheme.
             let mut context = b"TLS client CertificateVerify".to_vec();
@@ -247,7 +254,7 @@ fn sign_client_certificate_verify(
             )
         }
     };
-    key.sign(version, scheme, content, rng.as_mut())
+    key.sign_or_suspend(version, scheme, content, rng.as_mut())
 }
 
 /// Verifies a handshake signature of `message` under `key`: a `CertificateVerify`, or

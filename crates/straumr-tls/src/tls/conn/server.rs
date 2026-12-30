@@ -14,6 +14,8 @@ use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, Ju
 use super::record13::ConnectionCore;
 use super::records::RecordBuffers;
 use crate::tls::InternalFault;
+#[cfg(test)]
+use crate::tls::SigningKey;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{Choice, ClientShare, DecodedHello, OfferedHello};
 use crate::tls::codec::{
@@ -30,8 +32,8 @@ use crate::tls::crypto::{
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 use crate::tls::plan::{Request13, ServerPlan};
 use crate::tls::{
-    Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message, Negotiated,
-    ProtocolFault as Fault, SigningKey, VersionFault,
+    Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message, Mismatch,
+    ProtocolFault as Fault, VersionFault,
 };
 use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
@@ -520,7 +522,7 @@ fn on_client_hello<R: CryptoRng>(
         Some(asked) => asked.suite,
         None => ch
             .choose_suite(&config.cipher_suites, config.common.suite_order())
-            .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?,
+            .ok_or(Error::NothingInCommon(Mismatch::CipherSuite))?,
     };
 
     offer.check_legacy13()?;
@@ -528,7 +530,7 @@ fn on_client_hello<R: CryptoRng>(
     // with no key exchange.
     let exchange = fields
         .key_exchange13()?
-        .ok_or(Error::NothingInCommon(Negotiated::PskOnly))?;
+        .ok_or(Error::NothingInCommon(Mismatch::PskOnly))?;
     // The client must accept a signature scheme our key can produce. For an
     // external key this picks the first advertised scheme the client
     // offered; for an in-process key it is the key's fixed scheme.
@@ -540,7 +542,7 @@ fn on_client_hello<R: CryptoRng>(
         .ok_or(missing(ExtensionType::SIGNATURE_ALGORITHMS))?;
     let scheme = config
         .negotiate_sig_scheme(&offered)
-        .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))?;
+        .ok_or(Error::NothingInCommon(Mismatch::SignatureScheme))?;
 
     cx.observed.server_name = fields.server_name()?;
     let alpn = super::common::select_alpn(
@@ -607,18 +609,17 @@ fn on_client_hello<R: CryptoRng>(
     {
         cx.side.signed_under = Some(scheme);
     }
-    // The caller signs the input. The rest of the flight goes out then.
-    if matches!(config.identity.key(), SigningKey::External { .. }) {
-        let unsigned = Unsigned { scheme, content };
-        let flight = Box::new(UnsignedFlight { unsigned, signing });
-        return Ok(Progress::Continue(ServerState::Signature(flight)));
-    }
-    let signature = config.identity.key.sign(
+    let Some(signature) = config.identity.key().sign_or_suspend(
         ProtocolVersion::TLSv1_3,
         scheme,
         &content,
         Some(&mut cx.side.rng),
-    )?;
+    )?
+    else {
+        let unsigned = Unsigned { scheme, content };
+        let flight = Box::new(UnsignedFlight { unsigned, signing });
+        return Ok(Progress::Continue(ServerState::Signature(flight)));
+    };
     signing.finish(cx, scheme, &signature)
 }
 

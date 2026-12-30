@@ -108,7 +108,7 @@ fn identities() -> OriginTls {
     }
 }
 
-fn client_tls(roots: RootCertStore) -> tls::ClientConfig {
+fn client_tls(roots: RootCertStore) -> tls::ClientTarget {
     tls::ClientConfig::builder(
         tls::ClientPolicy::public(),
         tls::Trust::roots(roots).unwrap(),

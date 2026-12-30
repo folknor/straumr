@@ -8,7 +8,7 @@ use crate::tls::SupportedCipherSuite as Suite;
 use crate::tls::pair::run;
 use crate::tls::{
     AlertDescription, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, ConfigError,
-    Connection, Error, Identity, IssuerPolicy, Negotiated, PolicySetting, PrivateAuthentication,
+    Connection, Error, Identity, IssuerPolicy, Mismatch, PolicySetting, PrivateAuthentication,
     PrivateExchange, ProtocolVersion, RetryRequest, ServerConfig, ServerConfigBuilder,
     ServerIdentity, ServerPolicy, SigningKey, Trust,
 };
@@ -76,10 +76,12 @@ fn an_external_key_needs_a_scheme_of_tls13() {
         &[Scheme::ECDSA_SECP256R1_SHA256, Scheme::RSA_PSS_RSAE_SHA256],
     ] {
         let identity = listing(schemes);
-        let refused = Some(ConfigError::IdentityNotPermitted {
-            tls12: Some(crate::tls::IdentityExclusion::SigningMode),
-            tls13: Some(crate::tls::IdentityExclusion::NoScheme),
-        });
+        let refused = Some(ConfigError::IdentityNotPermitted(
+            crate::tls::IdentityRefusal::Both {
+                tls12: crate::tls::IdentityExclusion::SigningMode,
+                tls13: crate::tls::IdentityExclusion::NoScheme,
+            },
+        ));
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
             .identity(identity.clone());
         assert_eq!(client.build().err(), refused, "{schemes:?}");
@@ -93,7 +95,7 @@ fn an_external_key_needs_a_scheme_of_tls13() {
 mod identity_tests;
 use identity_tests::serves;
 
-fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientConfigBuilder {
+fn trusting(policy: ClientPolicy, identity: &Identity) -> crate::tls::ClientTargetBuilder {
     ClientConfig::builder(
         policy,
         Trust::roots(roots_of(identity.chain().leaf())).unwrap(),
@@ -251,11 +253,17 @@ fn a_replaced_identity_starts_from_the_policy() {
     let signer = Arc::new(crate::tls::LocalSigner::new(SigningKey::Ecdsa(key)).unwrap());
     let plugin = Identity::with_signer(vec![leaf], signer).unwrap();
     let server = server.to_builder().identity(plugin).build().unwrap();
-    assert!(server.engines.signer.is_some());
+    assert!(matches!(
+        server.engines.broker,
+        crate::tls::identity::Broker::Device(_)
+    ));
     assert!(!server.identity().identity().is_external());
     assert_eq!(serves(&server), [TLSv1_3]);
     let server = server.to_builder().identity(rsa()).build().unwrap();
-    assert!(server.engines.signer.is_none());
+    assert!(matches!(
+        server.engines.broker,
+        crate::tls::identity::Broker::Inline
+    ));
 }
 
 struct Anyone;
@@ -447,14 +455,8 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
 #[test]
 fn h2_is_offered_only_where_it_can_be_spoken() {
     let public = ClientPolicy::public;
-    let refused = Some(ConfigError::Http2Baseline {
-        missing_p256: true,
-        missing_suite: false,
-    });
-    let suite = Some(ConfigError::Http2Baseline {
-        missing_p256: false,
-        missing_suite: true,
-    });
+    let refused = Some(ConfigError::Http2Baseline(crate::tls::Http2Baseline::P256));
+    let suite = Some(ConfigError::Http2Baseline(crate::tls::Http2Baseline::Suite));
     let build = |policy: &ClientPolicy, protocols: &[&[u8]], identity: Option<Identity>| {
         let protocols = protocols.iter().map(|p| p.to_vec()).collect();
         let mut client =
@@ -613,8 +615,8 @@ fn what_cannot_be_used_is_no_configuration() {
     let public = || ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger());
     let nameless = public().build().unwrap();
     assert_eq!(
-        Connection::client(&nameless).err(),
-        Some(Error::MissingServerName)
+        nameless.unnamed().err(),
+        Some(crate::tls::ConfigError::NameRequired)
     );
     let name = crate::tls::ReferenceName::parse(HOST).unwrap();
     Connection::client(&nameless.with_server_name(name)).unwrap();
@@ -747,7 +749,7 @@ fn private_ends_meet() {
         let theirs = trusting(policy, &server).build().unwrap();
         let mut c = Connection::client(&theirs).unwrap();
         let out = run(&mut c, &mut Connection::server(&serving));
-        assert_eq!(out.server, Err(Error::NothingInCommon(Negotiated::Group)));
+        assert_eq!(out.server, Err(Error::NothingInCommon(Mismatch::Group)));
     }
 }
 
@@ -792,13 +794,13 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
         (
             public().key_exchange_groups(&[Secp256r1]),
             serve(public_server(), &p384),
-            Negotiated::Group,
+            Mismatch::Group,
         ),
         // The curve of the certificate, in TLS 1.2, whatever else that leaves out.
         (
             public().versions(&[TLSv1_2]).key_exchange_groups(&[X25519]),
             serve(public_server(), &p384),
-            Negotiated::Group,
+            Mismatch::Group,
         ),
         (
             public()
@@ -808,7 +810,7 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
                 public_server().cipher_suites(&[Suite::Aes256GcmSha384]),
                 &p384,
             ),
-            Negotiated::CipherSuite,
+            Mismatch::CipherSuite,
         ),
         (
             public()
@@ -819,7 +821,7 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
                 .identity(p384.clone())
                 .build()
                 .unwrap(),
-            Negotiated::SignatureScheme,
+            Mismatch::SignatureScheme,
         ),
         (
             ClientPolicy::private_with(
@@ -827,13 +829,13 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
                 PrivateAuthentication::P384,
             ),
             serve(public_server(), &rsa()),
-            Negotiated::SignatureScheme,
+            Mismatch::SignatureScheme,
         ),
         // The two profiles have no group in common.
         (
             ClientPolicy::private(),
             serve(public_server(), &p384),
-            Negotiated::Group,
+            Mismatch::Group,
         ),
     ] {
         let config = trusting(client, &p384).build().unwrap();
@@ -967,7 +969,7 @@ fn tls12_and_tls13_withhold_alpn_when_the_server_cannot_answer() {
         let mut server = Connection::server(&config);
         assert_eq!(
             server.feed(&client.pop()),
-            Err(Error::NothingInCommon(Negotiated::Group))
+            Err(Error::NothingInCommon(Mismatch::Group))
         );
         assert_eq!(server.alpn_selected(), None, "{version:?}");
     }
@@ -1043,4 +1045,45 @@ fn an_established_server_releases_its_key_but_keeps_user_callbacks() {
             assert!(callback.upgrade().is_none());
         }
     }
+}
+
+#[test]
+fn binding_is_checked_again_when_trust_changes() {
+    let target = ClientConfig::builder(
+        ClientPolicy::public(),
+        Trust::dangerously_accept_invalid_certificates(),
+    )
+    .build()
+    .unwrap()
+    .unnamed()
+    .unwrap();
+    let changed = target.to_builder().trust(Trust::in_a_stranger());
+    assert_eq!(changed.check(), Err(ConfigError::NameRequired));
+    assert_eq!(changed.build().err(), Some(ConfigError::NameRequired));
+}
+
+#[test]
+fn settings_need_a_version_that_can_use_them() {
+    let public = |version| {
+        ClientConfig::builder(
+            ClientPolicy::public().versions(&[version]),
+            Trust::in_a_stranger(),
+        )
+    };
+    let crl = public(TLSv1_2).request_stapled_crl(true);
+    assert_eq!(crl.check(), Err(ConfigError::CrlWithoutTls13));
+    assert_eq!(crl.build().err(), Some(ConfigError::CrlWithoutTls13));
+    let legacy = public(TLSv1_3).require_extended_master_secret(false);
+    assert_eq!(legacy.check(), Err(ConfigError::LegacyEmsWithoutTls12));
+    assert_eq!(
+        legacy.build().err(),
+        Some(ConfigError::LegacyEmsWithoutTls12)
+    );
+    let server = ServerConfig::builder(ServerPolicy::public(), external())
+        .require_extended_master_secret(false);
+    assert_eq!(server.check(), Err(ConfigError::LegacyEmsWithoutTls12));
+    assert_eq!(
+        server.build().err(),
+        Some(ConfigError::LegacyEmsWithoutTls12)
+    );
 }

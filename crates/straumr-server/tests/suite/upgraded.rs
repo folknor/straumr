@@ -53,7 +53,7 @@ struct Sessions {
     done: Receiver<()>,
 }
 #[cfg(feature = "tls")]
-type Client = straumr_tls::tls::ClientConfig;
+type Client = straumr_tls::tls::ClientTarget;
 #[cfg(not(feature = "tls"))]
 type Client = std::convert::Infallible;
 

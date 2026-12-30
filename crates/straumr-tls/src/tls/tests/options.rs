@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::tls::{
-    AlertDescription, CertificateVerification, ClientConfig, ClientConfigBuilder, ClientPolicy,
+    AlertDescription, CertificateVerification, ClientConfig, ClientPolicy, ClientTargetBuilder,
     Connection, Error, Identity, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
     ServerIdentity, ServerPolicy, SigningKey, Trust,
 };
@@ -86,7 +86,7 @@ pub(super) fn verifying_client(
     min: ProtocolVersion,
     max: ProtocolVersion,
     roots: RootCertStore,
-) -> ClientConfigBuilder {
+) -> ClientTargetBuilder {
     ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .policy(|p| p.between(min, max))
         .server_name(HOST)
@@ -97,7 +97,7 @@ pub(super) fn verifying_client(
 pub(super) fn unverifying_client(
     min: ProtocolVersion,
     max: ProtocolVersion,
-) -> ClientConfigBuilder {
+) -> ClientTargetBuilder {
     ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
@@ -475,12 +475,12 @@ impl Stapling {
     }
 
     /// Trusts the CA and asks for a CRL.
-    pub(super) fn client(&self) -> ClientConfigBuilder {
+    pub(super) fn client(&self) -> ClientTargetBuilder {
         verifying_client(V13, V13, self.ca.roots()).request_stapled_crl(true)
     }
 
     /// Trusts the leaf itself, which leaves its issuer's CRLs unconsulted.
-    fn pinned(&self) -> ClientConfigBuilder {
+    fn pinned(&self) -> ClientTargetBuilder {
         verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
     }
 
@@ -516,7 +516,7 @@ impl Stapling {
 }
 
 pub(super) fn connect(
-    client: ClientConfigBuilder,
+    client: ClientTargetBuilder,
     server: &ServerConfig,
 ) -> (Result<(), Error>, Connection) {
     let mut client = Connection::client(&client.build().unwrap()).unwrap();

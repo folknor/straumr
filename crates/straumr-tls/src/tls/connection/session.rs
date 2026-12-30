@@ -7,7 +7,7 @@
 
 use crate::tls::AlertOutcome;
 use alloc::boxed::Box;
-use alloc::string::String;
+
 use alloc::vec::Vec;
 use straumr_base::wipe::Bytes;
 
@@ -50,6 +50,7 @@ impl Session {
             .ok_or(Error::InappropriateState)
     }
 
+    #[cfg(test)]
     pub(super) fn live_mut(&mut self) -> Result<&mut Box<dyn SessionEngine>, Error> {
         self.state
             .as_mut()
@@ -117,6 +118,26 @@ impl Session {
         done
     }
 
+    /// A refusal before sealing preserves both the engine and any pending signer.
+    /// Anything else, including a panic while sealing, consumes the engine.
+    pub(super) fn write(
+        &mut self,
+        write: impl FnOnce(&mut dyn SessionEngine) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use crate::tls::Disposition;
+        self.advance(|mut engine, _| {
+            let result = write(engine.as_mut());
+            let outcome = match result {
+                Err(error) if error.disposition() != Disposition::Unchanged => {
+                    engine.abort(error.alert());
+                    Err(error)
+                }
+                refused_or_done => Ok(refused_or_done),
+            };
+            (engine, outcome)
+        })?
+    }
+
     /// Run the device callbacks and apply the signature with the engine out of the
     /// session. A panic in the caller's code cannot leave a half-run operation to
     /// resume. On an ordinary error the peer gets one alert before the engine goes.
@@ -169,7 +190,7 @@ struct Remains {
     settled: super::engine::Snapshot,
     alpn: Option<Vec<u8>>,
     peer_certificates: Option<crate::tls::CertChain>,
-    peer_server_name: Option<String>,
+    peer_server_name: Option<crate::tls::OfferedName>,
     complete: bool,
     alert_outcome: AlertOutcome,
     sent_close_notify: bool,
@@ -185,7 +206,7 @@ impl Remains {
             sent_close_notify: engine.sent_close_notify(),
             received_close_notify: engine.received_close_notify(),
             reply_required: engine.reply_required(),
-            peer_server_name: engine.peer_server_name().map(String::from),
+            peer_server_name: engine.peer_server_name().cloned(),
             ..Self::default()
         };
         engine.write_into(&mut remains.output);
@@ -237,7 +258,7 @@ impl Observed for Remains {
             settled: self.settled,
         }
     }
-    fn peer_server_name(&self) -> Option<&str> {
-        self.peer_server_name.as_deref()
+    fn peer_server_name(&self) -> Option<&crate::tls::OfferedName> {
+        self.peer_server_name.as_ref()
     }
 }

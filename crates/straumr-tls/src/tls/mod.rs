@@ -36,17 +36,20 @@ pub use crate::ident::{DnsName, ReferenceName, ReferenceNameError};
 pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
-    CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
-    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PeerCheckError, PeerKind,
-    PlatformConflict, RecordSizeLimit, ServerConfig, ServerConfigBuilder,
+    AlpnOffer, CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
+    ClientConfigBuilder, ClientTarget, ClientTargetBuilder, ConfigError, Http2Baseline, NoTrustYet,
+    PeerCertificates, PeerCheckError, PeerKind, PlatformConflict, RecordSizeLimit, ServerConfig,
+    ServerConfigBuilder,
 };
 pub(crate) use connection::StreamStop;
-pub use connection::{AlertOutcome, Connection, HandshakeInfo, SignatureRequest, Step};
+pub use connection::{
+    AlertOutcome, Connection, HandshakeInfo, Negotiation, SignatureRequest, Step,
+};
 pub use crypto::SupportedCipherSuite;
 pub(crate) use error::{Alert, AlertLevel};
 pub use error::{
-    AlertDescription, Error, ExporterFault, InternalFault, Negotiated, OfferRefused, RetryRequest,
-    TlsLimit,
+    AlertDescription, Disposition, Error, ExporterFault, InternalFault, Mismatch, OfferRefused,
+    RetryRequest, TlsLimit, WriteLimit,
 };
 pub(crate) use fault::Place;
 pub use fault::{
@@ -55,12 +58,13 @@ pub use fault::{
 };
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{
-    Identity, IdentityExclusion, IdentityIndex, IdentityProblem, NotSigningKey, ServerIdentity,
-    SigningKey,
+    Identity, IdentityError, IdentityExclusion, IdentityIndex, IdentityRefusal, ManualSigner,
+    NotSigningKey, ServerIdentity, SigningKey,
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
-pub use peek::{ClientHelloInfo, ClientHelloPeeker, RejectedHello, peek_client_hello};
+pub use limits::{InvalidCertificateMessageLimit, InvalidRecordSizeLimit};
+pub use peek::{ClientHelloInfo, ClientHelloPeeker, OfferedName, RejectedHello, peek_client_hello};
 pub use pki::{
     Admission, CertChain, CertificatePolicy, CertificateReason, CrlInputIndex, CrlLimits,
     CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit,
@@ -68,11 +72,11 @@ pub use pki::{
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
-pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
+pub use signer::{LocalKeyRequired, LocalSigner};
 pub(crate) use straumr_diagnostics::TlsRole as Role;
-pub use straumr_diagnostics::{ChainIndex, OcspIndex};
+pub use straumr_diagnostics::{ChainIndex, OcspIndex, TlsFailureClass};
 pub use straumr_time::{SystemClock, WallClock};
-pub use trust::{ClientAuth, ClientAuthMode, Trust};
+pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, Trust};
 pub(crate) use version::ContentType;
-pub use version::ProtocolVersion;
+pub use version::{ProtocolVersion, UnknownCode};

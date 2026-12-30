@@ -22,7 +22,7 @@ use std::sync::Arc;
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::{
-    self, ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, HandshakeSigner,
+    self, ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, HandshakeSigner,
     IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
     ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
 };
@@ -151,8 +151,8 @@ struct Options<'a> {
 fn client_config(
     identity: &Identity,
     options: &Options<'_>,
-    more: impl FnOnce(ClientConfigBuilder) -> ClientConfigBuilder,
-) -> Result<ClientConfig, Failure> {
+    more: impl FnOnce(ClientTargetBuilder) -> ClientTargetBuilder,
+) -> Result<straumr_tls::tls::ClientTarget, Failure> {
     let mut policy = ClientPolicy::public()
         .issuers(IssuerPolicy::accept_p256())
         .versions(options.versions);

@@ -8,7 +8,7 @@ use straumr_bench::figure::field;
 use straumr_crypto::ec::CurveId;
 use straumr_tls::tls::{
     AlertDescription, CertificateReason, ClientAuth, ClientConfig, ClientPolicy, Connection, Error,
-    HandshakeInfo, IssuerPolicy, NamedGroup, Negotiated, PrivateAuthentication, PrivateExchange,
+    HandshakeInfo, IssuerPolicy, Mismatch, NamedGroup, PrivateAuthentication, PrivateExchange,
     ProtocolVersion, ServerConfig, ServerPolicy, SigningKey, Trust,
 };
 
@@ -147,7 +147,7 @@ fn check(
     use Error::{AlertReceived, Certificate, CertificateRequired, NothingInCommon, OfferRefused};
     let as_asked = match (ending, &exchange.client, &exchange.server) {
         (Ending::Completed, None, None) => c.is_handshake_complete() && s.is_handshake_complete(),
-        (Ending::NoGroup, Some(OfferRefused(_)), Some(NothingInCommon(Negotiated::Group))) => true,
+        (Ending::NoGroup, Some(OfferRefused(_)), Some(NothingInCommon(Mismatch::Group))) => true,
         (
             Ending::UnknownIssuer,
             Some(Certificate(why)),
@@ -222,7 +222,7 @@ impl Setting<'_> {
         Some(groups)
     }
 
-    fn client_config(&self) -> Result<ClientConfig, Failure> {
+    fn client_config(&self) -> Result<straumr_tls::tls::ClientTarget, Failure> {
         let mut policy = match self.private() {
             Some((exchange, authentication)) => {
                 ClientPolicy::private_with(exchange, authentication)

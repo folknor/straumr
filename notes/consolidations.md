@@ -415,65 +415,12 @@ implicit answer is worth. See also this entry.
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
 small crate or in the `names` module of STR-062. The MPL-licensed table would then also be isolated in one place.
 
-## CON-057 - Is the signature made here, or waited for?
+## CON-062 - Use TLS error classification in the ureq connector
 
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- `Source13::of` (`policy.rs`), used by `PreparedSigner::reserve`, with a fallback if there is no capability for 1.3
-- `SigningMode` in `PreparedSigner`, which mirrors `Source13`
-- `on_client_hello` in `server.rs`: `matches!(config.identity.key(), SigningKey::External { .. })`
-- the `External` arm of `SigningKey::sign`
-- `supports_signing_version`, for TLS 1.2
-- `on_server_hello_done` in `client12.rs`: `Ok(None)` becomes `InappropriateState`
-
-Clients and servers also sign by different routes. A client reserves a seed and later builds a DRBG from it. A server has its RNG in the engine.
-
-Owner: `EngineIdentity`. One operation for both roles, `sign(..) -> Signed | Waiting(Unsigned)`. For TLS 1.2 a capability that has no waiting case, held by `ServerConfig12` as a value and not as an `Option` that `signature_scheme` has to test.
-
-The reserved seed is there so that a client needs no randomness after its first hello. That principle does not hold for a spanning client, as `Downgrade` keeps a `ConfigRng` and draws again when TLS 1.2 is chosen. Decide whether it is wanted. If not, client engines can own the RNG as servers do, and `PreparedSigner`, `SigningMode` and the DRBG go.
-
-## CON-061 - How should a connection report progress?
-
-*TLS surface in `crates/straumr-tls/src/tls/connection/`.*
-
-The opening and the client handshake now report offer refusals directly.
-`Established` constructs `HandshakeInfo` from the exchange and peer evidence.
-A snapshot stores either provisional facts or that final result.
-
-The remaining question concerns the public API and forwarding in
-`engine.rs` and `session.rs`. Consider a single progress view for callers
-that need provisional facts and `handshake_info()` for completed handshakes.
-Compare the current `Observed` and `SessionEngine` traits with an enum over
-the opening, four engines and terminal state. Preserve the distinction
-between facts available during the handshake and authenticated results,
-including what remains observable after failure.
-
-## CON-062 - The meaning of TLS errors is owned by the diagnostics crate
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Error::into_io` picks the public `io::ErrorKind` from `self.diagnostic().class()`, and
-`connector/failure.rs` sorts `UreqFailure::{Connection, Peer, Local}` by the same call. A change to an
-event vocabulary in `straumr-diagnostics` therefore changes the API behaviour of the TLS crate. It
-should run the other way: `Error::class()` in `tls`, and the diagnostic made from it.
-
-The parallel enums are part of this: `TlsLimit`/`TlsFailureLimit`, `Negotiated`/`TlsMismatch`,
-`RetryRequest`/`TlsRetry`. For limits the facts about one bound are in four places: its number in
-`limits.rs`, its name, text and alert in `error.rs`, its class in `straumr-diagnostics`, and its number
-again in the documentation of `TlsLimit`. One table macro in the style of `described!` with number,
-text, alert and class would hold them, and generate the documentation.
-
-## CON-063 - What does the private profile forbid?
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-The answer is spread over `Requested` (versions, groups, suites, shares), `IssuerPolicy::resolve`
-(issuers), `Common::check(private)` (Extended Master Secret) and `ClientSettings::check_trust`
-(unchecked certificates and names). The last three get the profile as a boolean through
-`is_private()`. A new setting that weakens authentication is refused only if whoever adds it thinks of
-it: nothing exhaustive asks the profile. Have the profile own one `admits(&self, setting:
-PolicySetting) -> bool` with an exhaustive match, and have configuration ask it for each setting that
-is present.
+TLS owns Error::class and uses it for conversion to io::Error. In
+crates/straumr-tls/src/connector/failure.rs the ureq projection still reads
+tls.diagnostic().class(). Switch that caller to tls.class() and verify the
+peer, local and transport cases in its projection tests.
 
 ## CON-064 - Which groups count as better, and which does TLS 1.2 have?
 
@@ -483,7 +430,7 @@ Whether TLS 1.2 has a group is asked by one method, but applied many times: `Off
 `ServerPlan::new` filter with the same `if versions == Versions::Tls12` block, `ServerConfig12::new`
 filters again with `wire12`, `Ephemerals` filters by `Curve::of`, and `prove12` checks again. The
 check on the peer's choice in `prove12` is right to stay. The others disappear if the plan has a list
-per version (STR-100).
+per version.
 
 ## CON-065 - How large is an encoded staple?
 
@@ -496,14 +443,6 @@ of framing without a change of these sums would turn a configuration into a pani
 found the sums right today. Either have the encoder give its length and compare that, or encode the
 server's certificate entry when the configuration is built, as `AlpnOffer` already does for the ALPN
 extension. The second also saves encoding the chain for each connection.
-
-## CON-067 - Is a TLS setting without effect an error?
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`require_extended_master_secret(false)` is refused by the private profile, which has TLS 1.3 alone,
-where it has no effect. That is harmless, but `request_stapled_crl` for TLS 1.2 alone, also without
-effect, is accepted. Whether a setting without effect is an error has no single rule.
 
 ## CON-068 - Whose failure is it: one question, many decoders
 

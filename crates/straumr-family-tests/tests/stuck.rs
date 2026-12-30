@@ -22,7 +22,7 @@ const IDLE: Duration = Duration::from_secs(60);
 const WRITE: Duration = Duration::from_millis(50);
 const BLOCK: usize = 60_000;
 
-fn configs() -> (ClientConfig, ServerConfig) {
+fn configs() -> (straumr_tls::tls::ClientTarget, ServerConfig) {
     let client = ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),

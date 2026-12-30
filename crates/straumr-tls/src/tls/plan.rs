@@ -192,6 +192,9 @@ impl Offer {
             !new.is_empty(),
         )
         .ok_or(ConfigError::NoUsableSignatureSchemes)?;
+        if versions == Versions::Tls12 && shares.is_some() {
+            return Err(ConfigError::FirstSharesWithoutTls13);
+        }
         let signs = |kind| match kind {
             None => !new.is_empty(),
             Some(SigKind::Rsa) => !old_rsa.is_empty(),

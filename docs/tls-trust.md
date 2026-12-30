@@ -17,7 +17,7 @@ Extended Master Secret, and record-layer limits, see
 verifies servers has exactly one source for it: `Trust::roots(store)?`,
 `Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. (The one that verifies
 nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
-`ConfigError::NoTrust`, whatever it distrusts. To change the trust of a configuration that
+`tls::EmptyRoots`, whatever it distrusts. To change the trust of a configuration that
 you have, give another one to `trust(...)` on its `to_builder()`, which replaces it whole.
 A `certificate_verifier` runs after built-in checks and can only refuse more.
 
@@ -125,9 +125,9 @@ Enable `system-trust` when you want the machine's own trust and distrust
 settings on Windows and macOS, with one code path across platforms:
 
 ```rust
-use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
+use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, ClientTarget, Trust}};
 
-fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
+fn config() -> Result<ClientTarget, Box<dyn std::error::Error>> {
     let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
     Ok(ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com")
@@ -200,7 +200,7 @@ are enforced, on every platform (see
   `straumr_tls::tls::ServerConfig` with `ClientAuth::new(roots, ClientAuthMode::Required)?` to
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
   certificates from `request.info().tls` or `Context::tls()`. Without a certificate in
-  `roots` it is `ConfigError::NoTrust`, also where clients may stay anonymous.
+  `roots` it is `tls::EmptyRoots`, also where clients may stay anonymous.
   `Acceptor::replace` installs newer CRLs or other roots while the server runs. They count
   for handshakes that start later: existing TLS connections are not checked again or closed.
 - **Opt-outs for testing or aliases:** `dangerously_accept_invalid_hostnames()`,
@@ -247,16 +247,18 @@ wherever its writer does, and nothing is checked.
 ### Variants of a configuration
 
 What `build()` works out from the policy, the identity and the trust does not depend on the server
-that is dialled. `ClientConfig::with_server_name` and `ClientConfig::with_alpn` give the same configuration
-for another name or with other ALPN protocols, and `ServerConfig::with_alpn` does so for a server. They
-share the rest, and the policy is not worked out again. `with_alpn` holds the list to the rules of `build()`.
+that is dialled. A builder without a server name produces a reusable `ClientConfig`.
+Bind it to a `ReferenceName` with `with_server_name` to get the `ClientTarget` that
+`Connection::client` requires. A builder with a name produces a target directly.
+Both `ClientConfig::with_alpn` and `ServerConfig::with_alpn` reuse the compiled policy. `with_alpn` holds the list to the rules of `build()`.
 `ClientConfig::with_runtime` replaces the requirement of the extended master secret, the source of
 randomness and the clock, for a driver that imposes its own on a configuration made by
 somebody else. Everything else is changed with `to_builder()` and built anew.
 
 A `TlsPolicy` and its clones share one compiled configuration for all destinations. A setting that is
 changed on one of them gives that one a configuration of its own. The factory of `TlsPolicy::custom` is
-asked for each connection.
+asked for each connection. It receives a checked `ReferenceName` and `AlpnOffer`
+and returns a `ClientConfig`. HTTP binds the requested name itself.
 
 ## Features across crates and builds without defaults
 

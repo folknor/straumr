@@ -979,225 +979,28 @@ production has one shape.
   `client_auth`, `exporters`, `key_update`, `negotiation`, `retry`, `signing`, `versions`; also
   `records` and `options`. The split follows the wrapper (`Engine` or `Connection`), not the behaviour,
   and several subjects are in both: closure alerts, ALPN, exporters, external signing, suite
-  restriction. With one compiled form (STR-100) and a hostile peer (this entry) most engine tests can go through
+  restriction. With one compiled form and a hostile peer (this entry) most engine tests can go through
   `Connection`.
 - `configs.rs` (1023 lines) covers building, ALPN negotiation, offer refusal and the lifetime of keys.
 - `tests/mod.rs` builds the same self-signed P-256 leaf in five functions, beside `options.rs` with
   another set of fixtures, and `conn/tests/mod.rs` with a third.
 - `between(low, high)` on policies is a test-only method for which `versions(&[..])` exists.
 
-## STR-094 - How an identity signs
+## STR-097 - Separate ALPN, stapling and connector errors from policy compilation
 
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
+Identity construction, trust anchors, size limits, local keys and automatic
+signing checks now have specific errors. The remaining standalone operations
+that return the whole TLS ConfigError are AlpnOffer::new, the with_alpn
+variants, ServerIdentity staple installation and the ureq connector. Separate
+their local input errors while keeping the checks that depend on effective
+versions and policy in configuration compilation.
 
-`Identity` (`identity.rs`) holds `key: Arc<SigningKey>` and `signer: Option<Arc<dyn
-HandshakeSigner>>`. The three real modes are combinations of the two:
+## STR-098 - Carry checked names and ALPN through HTTP routing
 
-| mode | `key` | `signer` |
-|---|---|---|
-| in this process | `Rsa`/`Ecdsa`/`MlDsa` | `None` |
-| signer plugin | `External { schemes }` | `Some` |
-| by hand | `External { schemes }` | `None` |
-
-The fourth combination, a local key with a signer, is representable. `External` is a "signing key"
-without a key, so every consumer has to work out the mode again:
-
-- `Identity::is_external` and `Identity::check_automatic`
-- `Source13::of` (`policy.rs`), then `SigningMode` in `PreparedSigner::reserve` (`crypto/sign.rs`),
-  which falls back to `Source13::of` again if there is no TLS 1.3 capability
-- `matches!(config.identity.key(), SigningKey::External { .. })` in `on_client_hello`
-  (`conn/server.rs`), which does not use the `Source13` that was compiled for it
-- `SigningKey::supports_signing_version` and `SigningKey::sign`, which returns `UnsupportedKeyType`
-  for `External` and `InappropriateState` if a seeded key gets no randomness
-- `SigningKey::public_key`, which is `Option` for this case alone
-- `LocalSigner::new`, which has `ConfigError::LocalKeyRequired` for this case alone
-- `Connection::drive_signer`, where a missing signer means signing by hand
-
-Consequences:
-
-- `ConfigError::ManualSigner`, `check_automatic_signing` (twice) and `Error::ManualSignatureRequired`
-  exist so that a driver can find out late that nobody will sign. `TlsPolicy::client`
-  (straumr-http) and `prepare` (straumr-server) both have to remember to ask. `TlsStream::new` does
-  not ask, and fails in the middle of a handshake.
-- Wrapping a local key in `LocalSigner` turns TLS 1.2 off, because it becomes `External`. That is
-  documented, but it follows from the encoding: `is_local()` says that the signer never suspends, and
-  nothing in the engine uses that.
-- **The same failure gets two alerts.** An RSA or ML-DSA failure of a key held directly is
-  `Error::RsaSigning`/`MlDsaSigning`, sent as `handshake_failure`. Through `LocalSigner` it is
-  `SignerFailed`, sent as `internal_error`. `Error::OwnSignatureInvalid` is `internal_error` in both.
-
-Proposal:
-
-```rust
-enum Signing {
-    Local(LocalKey),                                  // Rsa | Ecdsa | MlDsa, always has a public key
-    Device(Arc<dyn HandshakeSigner>, UsableSchemes),
-    Manual(UsableSchemes),
-}
-```
-
-`LocalKey` replaces the public `SigningKey` and has no external variant. `LocalSigner` and
-`LocalKeyRequired` can go: `drive` already handles local keys. Compile the mode and the schemes into
-one `Capability` per version. `Identity::exclusion` then becomes the error side of the function that
-computes the capability, and no longer a second pass that explains an empty list. For signing by hand,
-either make it a separate entry point (`Connection::client_manual`), or have `Connection` carry the
-mode so that `TlsStream` constructors take only connections that sign for themselves.
-
-## STR-095 - The server name belongs to a connection
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`opts.rs` says "The server name belongs to individual connections", and the engines take it that way.
-The public API puts `Option<ReferenceName>` in `ClientConfig` and `pending_name: Option<String>` in
-the builder. What that costs:
-
-- A configuration that verifies can be built without a name and cannot be used.
-  `Error::MissingServerName` is raised in five places: `Connection::client`,
-  `Platform::verify` (`trust.rs`), `PeerCertificates::verify_with` (`config/evidence.rs`),
-  `server_verdict` (`conn/peer/evaluate.rs`) and `Machine::verify` (`system/machine.rs`). All but the
-  first are for a case that the first has excluded, or for unchecked trust.
-- `TlsPolicy::custom` in straumr-http has to compare `config.server_name()` with the name it dials, and
-  has the public error `WrongServerName` for a mismatch.
-- The ureq connector documents that the name in the configuration "is replaced".
-- The builder needs a second, unparsed name and a rule for which one wins.
-
-Proposal: `Connection::client(&config, peer)` where `peer` is a `ReferenceName`. For unchecked trust
-offer a separate constructor, or `ServerPeer::{Named(ReferenceName), Unnamed}`, where `Unnamed` is
-refused in that one place. Remove `server_name`, `reference_name`, `with_server_name`,
-`MissingServerName` and `WrongServerName`.
-
-## STR-096 - The TLS `Error` does not say whether the connection survived
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-One `Error` is returned by `client`, `drive`, `feed`, `send`, `close`, `provide_signature`,
-`request_key_update`, `tls_exporter` and `verify_with`. It mixes:
-
-- terminal failures (`Protocol`, `Certificate`, `BadRecordMac`, ...)
-- an end brought by the peer (`AlertReceived`, `OfferRefused`)
-- retryable or harmless refusals: `OutputBufferFull`, `ManualSignatureRequired`, `Exporter`,
-  `InappropriateState`
-- `Limit`, which is **either**: `WriteKeyRecords` from `send` leaves the connection usable ("a smaller
-  write ... can still fit"), while every inbound limit ends it
-- errors that belong to the stream driver: `Truncated`, `OutputQueued`, `Limit(QuietBytes)`
-
-A caller cannot branch on that without reading the documentation of each variant. The crate feels it
-too:
-
-- `Error::alert` has to be total, so it gives alerts to things that are never sent:
-  `Exporter(_) => illegal_parameter`, `QuietBytes => internal_error` ("No alert is sent" in its own
-  documentation), `OutputBufferFull`, `AlertReceived`.
-- The private `StreamStop { error, send: bool }` carries what `Error` cannot, and the public methods
-  drop it.
-- "Is this failure answered with an alert" is decided in `StreamStop::answers`, in the `Fatal` arm of
-  `Engine::drain`, and by `matches!(error, Error::AlertReceived(_))` in `ServerSelector::feed`.
-
-Proposal: `Failure` (terminal, with `alert()` and `class()`) for what ends a connection, and errors per
-operation for the rest: `SendError::{NotOpen, OutputFull, KeySpent { records }, Failed(Failure)}`,
-`ExporterFault` directly, `SignatureError`. `drive` returns signing by hand as a `Step`, as it does for
-a device, and not as an error. `StreamStop` becomes `enum Ending { Tell(Failure), Abandon(Failure) }`.
-
-`Connection::send` and `request_key_update` also go through `session.live_mut()` and not through
-`Session::advance`. An `Internal` failure while sealing is therefore returned, latched in the output,
-and leaves the session live with its secrets, where the same failure from `close` ends it. The split
-above forces that to be decided.
-
-## STR-097 - `ConfigError` stands for every local refusal
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-It has more than thirty variants and is the error of functions that can fail in one way:
-`RecordSizeLimit::new`, `CertificateMessageLimit::new`, `Trust::roots`, `ClientAuth::new`,
-`LocalSigner::new`, `check_automatic_signing`, `with_alpn`. It includes `ConnectorIdentity` and
-`ConnectorAlpn`, which only the optional `ureq` connector raises.
-
-The identity part has three vocabularies:
-
-1. `ConfigError::Identity*`
-2. `IdentityProblem`, returned by `Identity::from_signing_key`. It wraps `ConfigError` and states the
-   index twice, in `Certificate { index, cause: IdentityCertificate { index, .. } }`. It is public and
-   returned as an error, but implements neither `Display` nor `Error`, and is not `non_exhaustive`.
-   `Identity::with_signer` has no counterpart that returns it.
-3. `IdentityField`/`IdentityError` in `straumr-server/src/tls.rs`, which maps `IdentityProblem` again
-
-Proposal: an `IdentityError { part, reason }` owned by `identity.rs` and used by all constructors and
-by straumr-server unchanged, a `StapleError`, small errors for the limits, a `ConnectorError` in
-`connector.rs`, and a `ConfigError` with only what `build` can find.
-
-## STR-098 - ALPN protocols and server names travel as text and bytes
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- ALPN names are `Vec<Vec<u8>>` everywhere in public. `AlpnName` and `AlpnList` are internal and only
-  for servers; a client keeps unchecked bytes until `build`. straumr-server and straumr-http each have
-  a `Protocol` enum with its own `alpn()` mapping. A public `AlpnProtocol` with checked length and the
-  constants `H2` and `HTTP_11` moves `ConfigError::AlpnName` to the constructor and removes the byte
-  comparisons.
-- `ClientHelloInfo::server_name` is `Option<String>`, `Connection::peer_server_name` an `Option<&str>`,
-  and `Info::server_name` in straumr-server copies it. It is raw peer text, not normalised, in the same
-  shape as a checked name, although `DnsName` exists and `Info` tells users to compare it with `Host`.
-  Return a type that keeps the raw text and offers `as_dns_name() -> Result<DnsName, _>`.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`TlsPolicy::client(&str, &[&[u8]])` and the factory type `Fn(&str, &[&[u8]])` take what `OriginHost` and `Protocol` already know as types. The name is parsed into a `ReferenceName` on every connection, although `OriginHost::from_url` could hold one. The offer goes `Protocol` to `&[u8]`, is checked for a subset, and comes back through `Protocol::negotiated`. `ReferenceName` is public in `straumr-tls`, and `AlpnList`/`AlpnOffer` exist there but are private. Taking `&ReferenceName` and a public offer type removes a parse and a class of swapped or misspelt arguments.
-
-## STR-099 - Smaller axes of the TLS surface
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-- `ClientAuth::new(roots, required: bool)`, `require_extended_master_secret(bool)` and `Common::check
-  (private: bool)` take bare booleans. The first is a security choice at a call site that reads
-  `new(roots, true)`.
-- `ConfigError::Http2Baseline { missing_p256: bool, missing_suite: bool }` permits "nothing is
-  missing", and prints "missing true".
-- Messages for operators print `Debug` of internal names: `NotInProfile` prints `X25519MlKem768` where
-  `NamedGroup::name` has the IANA name, `IdentityNotPermitted` prints `SigningMode`, and the long form
-  of `OfferRefused` prints certificate schemes as numbers inside `SignatureScheme(..)` beside handshake
-  schemes with their names. `IdentityExclusion` and `NamedGroup` need `Display`.
-- `Negotiated` is the name of what the two sides do **not** have in common. `Mismatch` would match
-  `TlsMismatch` in the diagnostics, and frees the name for what was negotiated (CON-061).
-- `UnknownCode` is public in a private module and not re-exported, so it can be met in a match and not
-  named.
-
-## STR-100 - A configuration passes through five shapes in five files
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-For a client: `ClientSettings` and `Common` (`config.rs`) → `Requested`, `Resolved`, `Capability` and
-`SigningSchemes` (`policy.rs`) → `Offer::new` (`plan.rs`) → `ClientEngines` (`config/compile.rs`) →
-`ClientCommon`, `EngineCommon` and `EngineIdentity` (`opts.rs`) → `conn::ClientConfig` and
-`conn::ClientConfig12`. The last two are both `{ common, plan }` and differ only in a test hook.
-`EngineCommon` copies six fields of `Common` one by one, and "Exhaustive, so that no setting is
-forgotten" appears three times to guard that copying.
-
-Signs that the cuts are not at the seams:
-
-- `policy.rs` imports `plan::{ServerPlan, Wanted}` and `plan.rs` imports `policy::Offer`. The type
-  `Offer` is defined in one and constructed in the other.
-- `Resolved`, `Capability`, `Source13` and `SigningSchemes` in `policy.rs` are results, not policy.
-- `opts.rs` is described as inputs of engines, and holds negotiation of our own signature
-  (`negotiate`), its check (`check_own_signature`) and the TLS 1.2 rule for disclosing a chain
-  (`chain_is_listed`).
-- `ClientConfig` keeps `settings` and `engines`, and its accessors read some facts from one and some
-  from the other: `entropy_source` from the engines, `requires_extended_master_secret` from the
-  settings. The connector and tests reach through both.
-- There are two `ClientConfig` and two `ServerConfig` types, and `conn` code has to qualify them.
-- `ClientConfigBuilder` has `check`; `ServerConfigBuilder` does not.
-
-Proposal: three modules.
-
-- `policy`: profile, narrowing, `PolicySetting`. No wire, no identity.
-- `compiled`: a pure function `(policy, identity, trust, limits) -> CompiledClient | CompiledServer`.
-  It owns `Offer`, `ServerPlan`, capabilities and requests, with one sub-plan per version:
-  `tls12: Option<Plan12>, tls13: Option<Plan13>`, at least one present. Engines take
-  `Arc<CompiledClient>` directly. `EngineCommon`, `ClientCommon`, `ServerCommon`, `ClientEngines`,
-  `ServerEngines`, `ServerEngine` and the four `conn` configurations go. `supports_tls13` becomes
-  `tls13.is_some()`.
-- `config`: the public builder. It keeps the request and one `Arc` of what was compiled.
-
-ALPN and name stay outside the compiled part and go with a connection. The server already does that for
-ALPN. The client's rule about `h2` needs only a flag from the compiled plan.
+The TLS factory receives a ReferenceName and an AlpnOffer. The HTTP dialer
+still takes a string and protocol byte slices at TlsPolicy::client. Consider
+carrying those types from the origin and protocol selection to that boundary.
+Client and server HTTP protocol enums also have separate ALPN mappings.
 
 ## STR-101 - `limits.rs` does four jobs
 

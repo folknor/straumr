@@ -13,7 +13,7 @@ use straumr_crypto::{
     mldsa::{ParameterSet, PrivateKey},
 };
 use straumr_tls::{
-    tls::{ClientAuth, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Error, Trust},
+    tls::{ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Trust},
     tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
     x509::{CertSigner, Certificate, DistinguishedName, Time},
 };
@@ -107,7 +107,7 @@ impl Party {
     }
 }
 
-pub fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientConfigBuilder {
+pub fn client(policy: ClientPolicy, roots: &RootCertStore) -> ClientTargetBuilder {
     ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
         .server_name(HOST)
         .verification_time(now())
@@ -127,7 +127,10 @@ pub fn asking(server: ServerConfigBuilder, roots: &RootCertStore) -> ServerConfi
 
 /// Carries flights until both ends are done and have nothing more to say.
 #[track_caller]
-pub fn connect(client: &ClientConfig, server: &ServerConfig) -> (Connection, Connection) {
+pub fn connect(
+    client: &straumr_tls::tls::ClientTarget,
+    server: &ServerConfig,
+) -> (Connection, Connection) {
     let mut client = Connection::client(client).unwrap();
     let mut server = Connection::server(server);
     for _ in 0..64 {

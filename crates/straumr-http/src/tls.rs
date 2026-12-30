@@ -13,7 +13,9 @@ use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 #[cfg(test)]
 use straumr_tls::tls::RootCertStore;
-use straumr_tls::tls::{ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Trust};
+use straumr_tls::tls::{
+    AlpnOffer, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, ReferenceName, Trust,
+};
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
 /// proxy, and inside of it that with the origin.
@@ -27,7 +29,7 @@ pub enum TlsPeer {
     PacServer,
 }
 
-type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;
+type Make = dyn Fn(&ReferenceName, &AlpnOffer) -> io::Result<ClientConfig> + Send + Sync;
 
 /// Where the configuration comes from, and with it who is trusted.
 #[derive(Clone)]
@@ -167,8 +169,8 @@ impl TlsPolicy {
         }
     }
     /// Build the configuration for a server name and the ALPN protocols to
-    /// offer. Use this for a client identity or a verifier beside the trust. What it returns has to
-    /// name that server, or it is refused with [`TlsSetupError::WrongServerName`] before a dial. It has a
+    /// offer. Use this for a client identity or a verifier beside the trust. The dialer
+    /// binds the result to the requested server. The configuration has a
     /// [`ClientPolicy`] of its own, so [`with_client_policy`](Self::with_client_policy) does
     /// not go with this. The closure
     /// runs on the executor, where no timeout can interrupt it, so it must not
@@ -177,7 +179,7 @@ impl TlsPolicy {
     ///
     /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks
     pub fn custom(
-        make: impl Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync + 'static,
+        make: impl Fn(&ReferenceName, &AlpnOffer) -> io::Result<ClientConfig> + Send + Sync + 'static,
     ) -> Self {
         Self::of(Source::Factory(Arc::new(make)))
     }
@@ -228,17 +230,18 @@ impl TlsPolicy {
     /// protocols, before anything is dialled for it: whatever fails here is a
     /// setting that cannot be used, and no peer's fault.
     ///
-    /// A factory must configure the requested server name. A mismatch or
-    /// omission is [`TlsSetupError::WrongServerName`].
+    /// A factory chooses the configuration. The requested name always comes from the dialer.
     /// A factory may offer fewer protocols, or none. One that offers another is
     /// [`TlsSetupError::UnofferedProtocol`], whichever the server would have chosen. A client identity
     /// whose signature the caller would have to provide by hand is
-    /// [`ConfigError::ManualSigner`](straumr_tls::tls::ConfigError::ManualSigner), since the
+    /// [`TlsSetupError::ManualSigner`], since the
     /// drivers have nobody to ask. One with a `HandshakeSigner` is fine.
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> Result<TlsSession, TlsSetupError> {
         // A factory can fail with an error about the certificate of somebody else.
         let config = self.config(name, offer).await?;
-        config.check_automatic_signing().map_err(unusable)?;
+        config
+            .check_automatic_signing()
+            .map_err(TlsSetupError::ManualSigner)?;
         let asked = |p: &Vec<u8>| offer.contains(&p.as_slice());
         if !config.alpn_protocols().iter().all(asked) {
             return Err(TlsSetupError::UnofferedProtocol);
@@ -258,7 +261,11 @@ impl TlsPolicy {
     ) -> io::Result<TlsStream<S>> {
         self.client(name, offer).await?.open(io).await
     }
-    async fn config(&self, name: &str, offer: &[&[u8]]) -> Result<ClientConfig, TlsSetupError> {
+    async fn config(
+        &self,
+        name: &str,
+        offer: &[&[u8]],
+    ) -> Result<straumr_tls::tls::ClientTarget, TlsSetupError> {
         let parse = || {
             straumr_tls::tls::ReferenceName::parse(name).map_err(|reason| {
                 unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
@@ -276,20 +283,20 @@ impl TlsPolicy {
             }
             Source::Factory(make) => {
                 let expected = parse()?;
-                let config = make(name, offer).map_err(TlsSetupError::Factory)?;
-                if config.server_name() != Some(&expected) {
-                    return Err(TlsSetupError::WrongServerName);
-                }
-                let Some(settings) = &self.overrides else {
-                    return Ok(config);
+                let checked = AlpnOffer::new(alpn(offer)).map_err(unusable)?;
+                let config = make(&expected, &checked).map_err(TlsSetupError::Factory)?;
+                let config = if let Some(settings) = &self.overrides {
+                    config
+                        .with_runtime(
+                            settings.ems,
+                            settings.entropy.clone(),
+                            settings.clock.clone(),
+                        )
+                        .map_err(unusable)?
+                } else {
+                    config
                 };
-                return config
-                    .with_runtime(
-                        settings.ems,
-                        settings.entropy.clone(),
-                        settings.clock.clone(),
-                    )
-                    .map_err(unusable);
+                return Ok(config.with_server_name(expected));
             }
             Source::Configured(cache, policy) => {
                 let expected = parse()?;
@@ -298,7 +305,10 @@ impl TlsPolicy {
                     Some(base) => base,
                     None => {
                         let roots = cache.load().await.map_err(TlsSetupError::roots)?;
-                        compile(policy, Trust::roots(roots).map_err(unusable)?)
+                        compile(
+                            policy,
+                            Trust::roots(roots).map_err(TlsSetupError::EmptyRoots)?,
+                        )
                     }
                 };
                 (expected, base)
@@ -336,8 +346,9 @@ impl TlsPolicy {
 pub enum TlsSetupError {
     PolicyBesideFactory,
     TlsDisabled,
-    WrongServerName,
     UnofferedProtocol,
+    EmptyRoots(straumr_tls::tls::EmptyRoots),
+    ManualSigner(straumr_tls::tls::ManualSigner),
     Config(straumr_tls::tls::ConfigError),
     Roots(straumr_tls::RootsError),
     Worker(io::Error),
@@ -359,8 +370,9 @@ impl fmt::Display for TlsSetupError {
                 "a client policy cannot be set beside a factory of TLS configurations"
             }
             Self::TlsDisabled => "this client makes no TLS connections",
-            Self::WrongServerName => "the TLS configuration does not name the requested server",
             Self::UnofferedProtocol => "the TLS configuration offers an unrequested protocol",
+            Self::EmptyRoots(_) => "empty TLS trust store",
+            Self::ManualSigner(_) => "TLS identity requires manual signing",
             Self::Config(_) => "invalid TLS settings",
             Self::Roots(_) => "could not load trust roots",
             Self::Worker(_) => "root loader failed",
@@ -374,9 +386,10 @@ impl fmt::Debug for TlsSetupError {
         match self {
             Self::PolicyBesideFactory => f.write_str("PolicyBesideFactory"),
             Self::TlsDisabled => f.write_str("TlsDisabled"),
-            Self::WrongServerName => f.write_str("WrongServerName"),
             Self::UnofferedProtocol => f.write_str("UnofferedProtocol"),
             Self::Worker(e) | Self::Factory(e) => write!(f, "{self} ({:?})", e.kind()),
+            Self::EmptyRoots(e) => e.fmt(f),
+            Self::ManualSigner(e) => e.fmt(f),
             Self::Config(e) => e.fmt(f),
             Self::Roots(e) => e.fmt(f),
             Self::Session(e) => e.fmt(f),
@@ -390,6 +403,8 @@ where
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Worker(e) | Self::Factory(e) => Some(e),
+            Self::EmptyRoots(e) => Some(e),
+            Self::ManualSigner(e) => Some(e),
             Self::Config(e) => Some(e),
             Self::Roots(e) => Some(e),
             Self::Session(e) => Some(e),
@@ -621,24 +636,18 @@ mod tests {
 
     #[test]
     fn custom_factory_cannot_change_the_peer() {
-        for given in [None, Some("b.test"), Some("A.TEST.")] {
-            let policy = TlsPolicy::custom(move |_, _| {
-                let mut builder = ClientConfig::builder(ClientPolicy::public(), unchecked());
-                if let Some(name) = given {
-                    builder = builder.server_name(name);
-                }
-                builder
-                    .build()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
-            });
-            for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
-                let session = futures_lite::future::block_on(policy.client("a.test", &[]));
-                if given == Some("A.TEST.") {
-                    session.unwrap();
-                } else {
-                    let error = session.unwrap_err();
-                    assert!(matches!(error, TlsSetupError::WrongServerName));
-                }
+        let policy = TlsPolicy::custom(|_, _| {
+            ClientConfig::builder(ClientPolicy::public(), unchecked())
+                .build()
+                .map_err(io::Error::other)
+        });
+        for policy in [policy.clone(), policy.require_extended_master_secret(true)] {
+            for name in ["a.test", "b.test", "A.TEST."] {
+                let target = futures_lite::future::block_on(policy.config(name, &[])).unwrap();
+                assert_eq!(
+                    target.server_name(),
+                    Some(&straumr_tls::tls::ReferenceName::parse(name).unwrap())
+                );
             }
         }
     }
@@ -655,13 +664,12 @@ mod tests {
         ] as [(&[&[u8]], bool); 4]
         {
             let given: Vec<_> = given.iter().map(|p| p.to_vec()).collect();
-            let policy = TlsPolicy::custom(move |name, offer| {
-                assert_eq!(offer, &[H1]);
+            let policy = TlsPolicy::custom(move |_, offer| {
+                assert_eq!(offer.names(), &[H1]);
                 ClientConfig::builder(
                     ClientPolicy::public(),
                     Trust::dangerously_accept_invalid_certificates(),
                 )
-                .server_name(name)
                 .alpn(given.clone())
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
@@ -681,7 +689,7 @@ mod tests {
     /// Whether the server would have asked for the certificate or not, nobody could sign.
     #[test]
     fn a_key_that_nobody_can_ask_is_refused_before_there_is_a_peer() {
-        use straumr_tls::tls::{ConfigError, HandshakeSigner, LocalSigner};
+        use straumr_tls::tls::{HandshakeSigner, LocalSigner};
         let valid = Validity::new(Time::from_unix(0), Time::from_unix(1 << 32)).unwrap();
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let chain = vec![cert.to_der().to_vec()];
@@ -698,9 +706,8 @@ mod tests {
             (Identity::new(chain, SigningKey::Ecdsa(key)), false),
         ] {
             let identity = identity.unwrap();
-            let policy = TlsPolicy::custom(move |name, _| {
-                let config =
-                    ClientConfig::builder(ClientPolicy::public(), unchecked()).server_name(name);
+            let policy = TlsPolicy::custom(move |_, _| {
+                let config = ClientConfig::builder(ClientPolicy::public(), unchecked());
                 config
                     .identity(identity.clone())
                     .build()
@@ -711,10 +718,7 @@ mod tests {
                 let error = session.err();
                 assert_eq!(error.is_some(), refused);
                 if let Some(error) = error {
-                    assert!(matches!(
-                        error,
-                        TlsSetupError::Config(ConfigError::ManualSigner)
-                    ));
+                    assert!(matches!(error, TlsSetupError::ManualSigner(_)));
                 }
             }
         }
@@ -727,12 +731,11 @@ mod tests {
             let (asked, questions) = async_channel::unbounded();
             let slow = Arc::new(Slow { asked, verdict });
             // Built with `custom`: the verifier alone says it blocks.
-            let policy = TlsPolicy::custom(move |name, _| {
+            let policy = TlsPolicy::custom(move |_, _| {
                 ClientConfig::builder(
                     ClientPolicy::public(),
                     Trust::platform_verifier(std::sync::Arc::<Slow>::clone(&slow)),
                 )
-                .server_name(name)
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
             });
@@ -761,9 +764,8 @@ mod tests {
     #[test]
     fn factory_overrides_keep_one_key_log_announcement_per_build() {
         use straumr_diagnostics::{Event, TlsRole};
-        let policy = TlsPolicy::custom(|name, _| {
+        let policy = TlsPolicy::custom(|_, _| {
             ClientConfig::builder(ClientPolicy::public(), unchecked())
-                .server_name(name)
                 .key_log(Arc::new(straumr_tls::tls::WriterKeyLog::new(io::sink())))
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
@@ -830,9 +832,8 @@ mod tests {
             Arc::new(straumr_crypto::rng::OsRng);
         for policy in [
             TlsPolicy::with_trust(a_root()),
-            TlsPolicy::custom(|name, _| {
+            TlsPolicy::custom(|_, _| {
                 ClientConfig::builder(ClientPolicy::public(), unchecked())
-                    .server_name(name)
                     .build()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
             }),
@@ -848,9 +849,8 @@ mod tests {
     /// What the setting does in a TLS 1.2 handshake is straumr-tls's to test.
     #[test]
     fn extended_master_secret_switch_reaches_every_config() {
-        let lax = |name: &str, b: bool| {
+        let lax = |b: bool| {
             ClientConfig::builder(ClientPolicy::public(), unchecked())
-                .server_name(name)
                 .require_extended_master_secret(b)
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
@@ -867,9 +867,10 @@ mod tests {
             Trust::dangerously_accept_invalid_certificates()
         )
         .require_extended_master_secret(false)));
-        assert!(!ems(&TlsPolicy::custom(move |name, _| lax(name, false))));
-        assert!(ems(&TlsPolicy::custom(move |name, _| lax(name, false))
-            .require_extended_master_secret(true)));
+        assert!(!ems(&TlsPolicy::custom(move |_, _| lax(false))));
+        assert!(ems(
+            &TlsPolicy::custom(move |_, _| lax(false)).require_extended_master_secret(true)
+        ));
     }
 
     /// The rule of the client policy reaches a handshake whomever is trusted, and that of a
@@ -923,10 +924,10 @@ mod tests {
         .unwrap();
         let strict = {
             let roots = roots.clone();
-            TlsPolicy::custom(move |name, _| {
+            TlsPolicy::custom(move |_, _| {
                 let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
                 let trust = Trust::roots(roots.clone()).unwrap();
-                let config = ClientConfig::builder(policy, trust).server_name(name);
+                let config = ClientConfig::builder(policy, trust);
                 config
                     .build()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))

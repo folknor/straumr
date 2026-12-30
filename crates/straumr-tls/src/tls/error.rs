@@ -1,6 +1,35 @@
 //! TLS errors and alerts.
 use straumr_diagnostics::{TlsFailure, TlsFailureClass, TlsFailureLimit};
 
+/// Consequence of an error on a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// The operation was refused. The connection retains its prior state.
+    Unchanged,
+    /// The peer ended the connection. No alert is sent back.
+    Peer(AlertDescription),
+    /// The transport ended or made no progress. No alert is requested.
+    Abandoned,
+    /// This side failed. See [`super::Connection::fatal_alert_outcome`] for the
+    /// actual alert and whether it was queued.
+    Failed,
+}
+
+/// Which budget prevented a write before any output changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteLimit {
+    Records(u64),
+    KeyUpdates,
+}
+impl WriteLimit {
+    fn bound(self) -> TlsLimit {
+        match self {
+            Self::Records(n) => TlsLimit::WriteKeyRecords(n),
+            Self::KeyUpdates => TlsLimit::SentKeyUpdates,
+        }
+    }
+}
+
 /// The wire severity of a TLS alert. TLS 1.3 infers severity from the description.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -43,7 +72,7 @@ impl AlertDescription {
 /// [`Error::NothingInCommon`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
-pub enum Negotiated {
+pub enum Mismatch {
     /// The group of the key exchange. In TLS 1.2 the client's list says which curves a
     /// certificate can be on as well, and one that leaves out the server's is this too.
     Group,
@@ -131,7 +160,14 @@ impl core::fmt::Display for OfferRefused {
         if !f.alternate() {
             return Ok(());
         }
-        write!(f, ". First shares {:?}. Offered ", self.offer.first_shares)?;
+        f.write_str(". First shares [")?;
+        for (i, group) in self.offer.first_shares.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{group}")?;
+        }
+        f.write_str("]. Offered ")?;
         for version in self.offer.versions() {
             write!(f, "{version}, ")?;
         }
@@ -152,11 +188,18 @@ impl core::fmt::Display for OfferRefused {
             }
             write!(f, "{scheme}")?;
         }
-        write!(
-            f,
-            "], certificate schemes {:?}",
-            self.offer.certificate_schemes()
-        )
+        f.write_str("], certificate schemes ")?;
+        let Some(schemes) = self.offer.certificate_schemes() else {
+            return f.write_str("as above");
+        };
+        f.write_str("[")?;
+        for (i, scheme) in schemes.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{scheme}")?;
+        }
+        f.write_str("]")
     }
 }
 
@@ -207,7 +250,7 @@ pub enum InternalFault {
     RecordSeal(straumr_crypto::cipher::AeadLengthError),
 }
 
-/// A bound that ended a call or the connection, in [`Error::Limit`]. Most are this
+/// A bound that ended the connection, in [`Error::Limit`]. Most are this
 /// implementation's own, and what a peer did to reach one need not be forbidden by TLS. A few are
 /// what TLS lets a key or a connection have. A certificate list that was read and has too many or
 /// too large certificates is an [`Error::Certificate`]. A message that is too long to be read at all
@@ -260,7 +303,7 @@ pub enum TlsLimit {
     /// `internal_error`.
     UnreadPlaintext,
     /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
-    /// help. A smaller write, or the `close_notify`, can still fit.
+    /// help. A refusal before sealing is reported as [`Error::WriteRefused`].
     WriteKeyRecords(u64),
     /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
     /// `internal_error`.
@@ -465,6 +508,9 @@ pub enum Error {
     /// A bound on what this side takes, keeps or may protect was reached, and which. The rest
     /// of what is wrong with a message has other variants.
     Limit(TlsLimit),
+    /// The write was refused before any records were sealed. A smaller write
+    /// or another operation can still succeed.
+    WriteRefused(WriteLimit),
     /// The peer broke a rule of TLS, and which. The alert goes by the rule:
     /// [`ProtocolFault::alert`](super::ProtocolFault::alert).
     Protocol(super::ProtocolFault),
@@ -472,7 +518,7 @@ pub enum Error {
     BadRecordMac,
     /// A server that has nothing in common with what the client offers, and in what. Maps to
     /// `handshake_failure`.
-    NothingInCommon(Negotiated),
+    NothingInCommon(Mismatch),
     /// The server answered the first hello with an alert that ends the connection instead of
     /// its own hello. As a rule something in the offer did not suit it, but the alert can also
     /// be a `close_notify`. One after the server's hello, and any that a server gets, is
@@ -585,18 +631,18 @@ impl core::fmt::Display for Error {
             Error::Exporter(fault) => fault.fmt(f),
             Error::MlDsaSigning(_)=> f.write_str("could not sign the TLS handshake with our ML-DSA key"),
             Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
-            Error::Limit(limit) => limit.fmt(f),
+            Error::Limit(limit) => limit.fmt(f), Error::WriteRefused(limit) => limit.bound().fmt(f),
             Error::Protocol(fault) => fault.fmt(f),
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
             Error::NothingInCommon(what) => f.write_str(match what {
-                Negotiated::Group => {
+                Mismatch::Group => {
                     "the client offers no key-exchange group of this server, or in TLS 1.2 not the curve of its certificate"
                 }
-                Negotiated::CipherSuite => "the client offers no cipher suite of this server",
-                Negotiated::SignatureScheme => {
+                Mismatch::CipherSuite => "the client offers no cipher suite of this server",
+                Mismatch::SignatureScheme => {
                     "the client offers no signature scheme that this server can sign with"
                 }
-                Negotiated::PskOnly => {
+                Mismatch::PskOnly => {
                     "the client offers a pre-shared key without a key exchange, and none is accepted"
                 }
             }),
@@ -693,6 +739,15 @@ impl From<super::pki::Fault> for Error {
 }
 
 impl Error {
+    /// Only a capacity check before the first seal can promise this.
+    pub(super) fn before_write(self) -> Self {
+        match self {
+            Self::Limit(TlsLimit::WriteKeyRecords(n)) => Self::WriteRefused(WriteLimit::Records(n)),
+            Self::Limit(TlsLimit::SentKeyUpdates) => Self::WriteRefused(WriteLimit::KeyUpdates),
+            other => other,
+        }
+    }
+
     /// The alert that the peer ended the connection with, whether it had read more
     /// than the first hello ([`AlertReceived`](Self::AlertReceived)) or not
     /// ([`OfferRefused`](Self::OfferRefused)). `None` if the fault was found on this side.
@@ -702,10 +757,9 @@ impl Error {
     /// The `source()` of these two is a [`SaidByPeer`](straumr_base::SaidByPeer), so that code
     /// without this type can ask as well.
     pub fn peer_alert(&self) -> Option<AlertDescription> {
-        match self {
-            Error::AlertReceived(alert) => Some(*alert),
-            Error::OfferRefused(refusal) => Some(refusal.alert()),
-            _ => None,
+        match self.disposition() {
+            Disposition::Peer(alert) => Some(alert),
+            Disposition::Unchanged | Disposition::Abandoned | Disposition::Failed => None,
         }
     }
 
@@ -720,8 +774,78 @@ impl Error {
         error.get_ref()?.downcast_ref()
     }
 
+    /// Which side the failure describes. Diagnostics report this decision.
+    pub fn class(&self) -> TlsFailureClass {
+        self.meaning().0
+    }
+
+    /// A refusal preserves the prior state, including a connection already closed.
+    pub fn disposition(&self) -> Disposition {
+        self.meaning().1
+    }
+
+    // Every new error must choose both a class and a connection outcome.
+    fn meaning(&self) -> (TlsFailureClass, Disposition) {
+        use Disposition::{Abandoned, Failed, Unchanged};
+        use TlsFailureClass::{Local, Peer, Truncated};
+        match self {
+            Self::Truncated => (Truncated, Abandoned),
+            Self::Limit(limit) => match limit {
+                TlsLimit::UnreadPlaintext
+                | TlsLimit::WriteKeyRecords(_)
+                | TlsLimit::ReadKeyRecords
+                | TlsLimit::SentKeyUpdates => (Local, Failed),
+                TlsLimit::ClientHello
+                | TlsLimit::VersionSelection
+                | TlsLimit::Extensions
+                | TlsLimit::CertificateMessage(_)
+                | TlsLimit::HandshakeMessage
+                | TlsLimit::RetryCookie
+                | TlsLimit::EarlyDataSkip
+                | TlsLimit::EarlyDataSkipAfterRetry
+                | TlsLimit::QuietMessages
+                | TlsLimit::EmptyApplicationRecords
+                | TlsLimit::ConsecutiveKeyUpdates => (Peer, Failed),
+                TlsLimit::QuietBytes => (Peer, Abandoned),
+            },
+            Self::AlertReceived(alert) => (Peer, Disposition::Peer(*alert)),
+            Self::OfferRefused(offer) => (Peer, Disposition::Peer(offer.alert())),
+            Self::Certificate(_)
+            | Self::CertificateRequired
+            | Self::NothingInCommon(_)
+            | Self::UnsupportedVersion(_)
+            | Self::NoApplicationProtocol
+            | Self::ExtendedMasterSecretRequired
+            | Self::InappropriateFallback
+            | Self::NotTls
+            | Self::Protocol(_)
+            | Self::BadRecordMac
+            | Self::PeerSignatureInvalid(_)
+            | Self::DisallowedSignature { .. }
+            | Self::FinishedInvalid => (Peer, Failed),
+            Self::Worker(_)
+            | Self::VerifierUnavailable(_)
+            | Self::NoVerificationTime
+            | Self::Entropy(_)
+            | Self::RsaSigning(_)
+            | Self::MlDsaSigning(_)
+            | Self::SignerFailed(_)
+            | Self::OwnSignatureInvalid
+            | Self::MissingServerName
+            | Self::UnsupportedKeyType
+            | Self::UnsupportedSignatureScheme(_)
+            | Self::Internal(_) => (Local, Failed),
+            Self::Exporter(_)
+            | Self::OutputQueued
+            | Self::InappropriateState
+            | Self::ManualSignatureRequired
+            | Self::OutputBufferFull
+            | Self::WriteRefused(_) => (Local, Unchanged),
+        }
+    }
+
     /// This as an I/O error, with this as its payload. The kind goes by the
-    /// [class](TlsFailure::class) of the failure:
+    /// [class](Self::class) of the failure:
     ///
     /// - [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) for [`Truncated`](Self::Truncated)
     ///   alone
@@ -736,7 +860,7 @@ impl Error {
     /// has to wrap the errors of that one, or they pass for its own.
     pub fn into_io(self) -> std::io::Error {
         use std::io::ErrorKind;
-        let kind = match self.diagnostic().class() {
+        let kind = match self.class() {
             TlsFailureClass::Truncated => ErrorKind::UnexpectedEof,
             TlsFailureClass::Peer => ErrorKind::InvalidData,
             TlsFailureClass::Local => ErrorKind::Other,
@@ -760,6 +884,19 @@ impl Error {
         self.failure().0
     }
 
+    /// The alert TLS requests in response to this error in the given version.
+    /// No reply is made to a peer alert, a refused operation or an abandoned transport.
+    /// For the actual result, see [`super::Connection::fatal_alert_outcome`].
+    pub fn reply(&self, version: super::ProtocolVersion) -> Option<AlertDescription> {
+        match self.disposition() {
+            Disposition::Failed => Some(match version {
+                super::ProtocolVersion::TLSv1_2 => self.alert_tls12(),
+                super::ProtocolVersion::TLSv1_3 => self.alert(),
+            }),
+            Disposition::Unchanged | Disposition::Peer(_) | Disposition::Abandoned => None,
+        }
+    }
+
     /// The fatal alert for a local failure, shared across roles and versions.
     /// Drivers handle peer alerts and recoverable backpressure without sending a reply.
     pub(crate) fn alert(&self) -> AlertDescription {
@@ -769,11 +906,6 @@ impl Error {
     /// Choose the diagnostic and the wire alert together. In particular a signing
     /// failure is local whether the key signed directly or through a device.
     ///
-    /// The class and the level of a [`TlsFailure`] are its own, in straumr-diagnostics. They have
-    /// to be there, since whoever reads an event has no error of this crate, and other crates
-    /// than this one make such failures. What the two crates decide goes together: a failure of
-    /// this side alone never blames the peer, so its alert is `internal_error`. A test asks that
-    /// of every failure.
     fn failure(&self) -> (TlsFailure, AlertDescription) {
         use AlertDescription as A;
         use straumr_diagnostics::{TlsAlertCode, TlsFailure as F, TlsMismatch as M};
@@ -802,10 +934,10 @@ impl Error {
             Self::CertificateRequired => (F::CertificateRequired, A::CertificateRequired),
             Self::NothingInCommon(what) => (
                 F::NothingInCommon(match what {
-                    Negotiated::Group => M::Group,
-                    Negotiated::CipherSuite => M::CipherSuite,
-                    Negotiated::SignatureScheme => M::SignatureScheme,
-                    Negotiated::PskOnly => M::PskOnly,
+                    Mismatch::Group => M::Group,
+                    Mismatch::CipherSuite => M::CipherSuite,
+                    Mismatch::SignatureScheme => M::SignatureScheme,
+                    Mismatch::PskOnly => M::PskOnly,
                 }),
                 A::HandshakeFailure,
             ),
@@ -829,6 +961,7 @@ impl Error {
             Self::DisallowedSignature { .. } => (F::PeerSignatureDisallowed, A::DecryptError),
             Self::FinishedInvalid => (F::Finished, A::DecryptError),
             Self::Limit(limit) => limit.failure(),
+            Self::WriteRefused(limit) => limit.bound().failure(),
             Self::Truncated => internal_error(F::Truncated),
             Self::Worker(failure) => internal_error(F::Worker(*failure)),
             Self::VerifierUnavailable(_) => internal_error(F::VerifierUnavailable),

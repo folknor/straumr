@@ -5,7 +5,7 @@ use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     AlertDescription, CertificateError, CertificatePolicy, CertificateVerifier, ClientAuth,
-    ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, CrlStore, Error, Identity,
+    ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, CrlStore, Error, Identity,
     PeerCertificates, ProtocolVersion, RootCertStore, ServerConfig, SigningKey, Trust,
     VerifierError,
 };
@@ -98,7 +98,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
         .build()
         .unwrap();
         let good = || verifying_client(v, v, ca.roots());
-        let cases: [(&str, ClientConfigBuilder, &ServerConfig, Cause); 10] = [
+        let cases: [(&str, ClientTargetBuilder, &ServerConfig, Cause); 10] = [
             (
                 "search",
                 verifying_client(v, v, stranger()),

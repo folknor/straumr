@@ -22,7 +22,7 @@ use straumr_test_support::{Peer, SkewedClock};
 use straumr_time::Clock;
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion},
+    tls::{ClientPolicy, ClientTarget, Connection, NamedGroup, ProtocolVersion},
 };
 
 #[expect(
@@ -171,12 +171,12 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
     }
 }
 
-fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientConfig {
+fn trusting(policy: ClientPolicy, identity: &Identity) -> ClientTarget {
     support::trusting(policy, identity).build().unwrap()
 }
 
 /// Makes a request. What the client says that the handshake settled.
-fn ask(addr: SocketAddr, config: &ClientConfig) -> io::Result<TlsHandshake> {
+fn ask(addr: SocketAddr, config: &ClientTarget) -> io::Result<TlsHandshake> {
     let client = Connection::client(config).map_err(io::Error::other)?;
     let mut stream = TlsStream::new(Peer::loopback(addr), client)?;
     let settled = stream.connection().handshake_info().unwrap().diagnostic();

@@ -1,4 +1,4 @@
-use crate::tls::{ConfigError, ProtocolVersion};
+use crate::tls::ProtocolVersion;
 
 /// RFC 8449 protected plaintext limit from 64 through 16,385 bytes.
 /// TLS 1.3 includes the inner content type. A connection that is for TLS 1.2 alone
@@ -6,8 +6,8 @@ use crate::tls::{ConfigError, ProtocolVersion};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordSizeLimit(u16);
 impl RecordSizeLimit {
-    pub fn new(bytes: u16) -> Result<Self, ConfigError> {
-        Self::checked(bytes).ok_or(ConfigError::RecordSizeLimit)
+    pub fn new(bytes: u16) -> Result<Self, InvalidRecordSizeLimit> {
+        Self::checked(bytes).ok_or(InvalidRecordSizeLimit)
     }
     pub(crate) fn checked(bytes: u16) -> Option<Self> {
         (super::MIN_RECORD_SIZE_LIMIT..=super::MAX_RECORD_SIZE_LIMIT)
@@ -63,12 +63,12 @@ impl CertificateMessageLimit {
     /// 128 KiB unless it is set.
     pub const DEFAULT: Self = Self(super::DEFAULT_CERTIFICATE_MESSAGE);
 
-    /// Fails with [`ConfigError::CertificateMessageLimit`] outside of the range.
-    pub fn new(bytes: usize) -> Result<Self, ConfigError> {
+    /// Fails with [`InvalidCertificateMessageLimit`] outside of the range.
+    pub fn new(bytes: usize) -> Result<Self, InvalidCertificateMessageLimit> {
         if (super::MIN_CERTIFICATE_MESSAGE..=super::MAX_CERTIFICATE_MESSAGE).contains(&bytes) {
             Ok(Self(bytes))
         } else {
-            Err(ConfigError::CertificateMessageLimit)
+            Err(InvalidCertificateMessageLimit)
         }
     }
     pub fn bytes(self) -> usize {
@@ -82,14 +82,14 @@ impl CertificateMessageLimit {
 #[test]
 fn configured_limits() {
     for n in [0, 1023, 512 * 1024 + 1, usize::MAX] {
-        let refused = Err(ConfigError::CertificateMessageLimit);
+        let refused = Err(InvalidCertificateMessageLimit);
         assert_eq!(CertificateMessageLimit::new(n), refused);
     }
     for n in [1024, 512 * 1024] {
         assert_eq!(CertificateMessageLimit::new(n).unwrap().bytes(), n);
     }
     for n in [0, 63, 16386, u16::MAX] {
-        assert_eq!(RecordSizeLimit::new(n), Err(ConfigError::RecordSizeLimit));
+        assert_eq!(RecordSizeLimit::new(n), Err(InvalidRecordSizeLimit));
     }
     for (version, min_cap, max_len) in [
         (ProtocolVersion::TLSv1_2, 64, 16384),
@@ -107,3 +107,33 @@ fn configured_limits() {
         assert!(!max.accepts_inbound(version, max_len + 1));
     }
 }
+
+/// The requested record_size_limit lies outside the supported range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidRecordSizeLimit;
+impl core::fmt::Display for InvalidRecordSizeLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "record_size_limit must be {} to {} bytes",
+            super::MIN_RECORD_SIZE_LIMIT,
+            super::MAX_RECORD_SIZE_LIMIT
+        )
+    }
+}
+impl core::error::Error for InvalidRecordSizeLimit where Self: Send + Sync + 'static {}
+
+/// The requested max_certificate_message lies outside the supported range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidCertificateMessageLimit;
+impl core::fmt::Display for InvalidCertificateMessageLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "max_certificate_message must be {} to {} bytes",
+            super::MIN_CERTIFICATE_MESSAGE,
+            super::MAX_CERTIFICATE_MESSAGE
+        )
+    }
+}
+impl core::error::Error for InvalidCertificateMessageLimit where Self: Send + Sync + 'static {}

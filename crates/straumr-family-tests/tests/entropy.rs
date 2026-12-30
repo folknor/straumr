@@ -88,7 +88,7 @@ fn hello(source: &Arc<dyn EntropySource>) -> Result<Connection, straumr_tls::tls
     Connection::client(&config(source))
 }
 
-fn config(source: &Arc<dyn EntropySource>) -> ClientConfig {
+fn config(source: &Arc<dyn EntropySource>) -> straumr_tls::tls::ClientTarget {
     let mut roots = RootCertStore::new();
     let identity = straumr_server::tls::Identity::self_signed(&["a.test"]).unwrap();
     roots.add_pem(&identity.certificate_pem()).unwrap();

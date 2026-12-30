@@ -19,7 +19,7 @@ use crate::tls::{
     SupportedCipherSuite,
 };
 use alloc::boxed::Box;
-use alloc::string::String;
+
 use alloc::vec::Vec;
 
 /// One decoded inbound message.
@@ -92,8 +92,7 @@ pub(crate) trait RecordLayer: super::records::Writer {
         Ok(())
     }
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error>;
-    /// By which alert this version tells the peer of `error`.
-    fn alert_for(error: &Error) -> AlertDescription;
+    const VERSION: crate::tls::ProtocolVersion;
 
     /// The peer has closed and we must close too. Closing is mutual in TLS 1.2.
     fn reply_required(&self) -> bool;
@@ -264,7 +263,7 @@ pub(crate) struct Observations {
     pub(crate) group: Option<crate::tls::NamedGroup>,
     pub(crate) alpn: Option<crate::tls::config::AlpnName>,
     /// The host name in the hello of a client.
-    pub(crate) server_name: Option<String>,
+    pub(crate) server_name: Option<crate::tls::OfferedName>,
     pub(crate) retried: bool,
     /// Under which the signature of the peer was verified.
     pub(crate) peer_signature_scheme: Option<SignatureScheme>,
@@ -545,8 +544,7 @@ impl<S: Side> Engine<S> {
                         .map_or(Error::AlertReceived(description), |state| {
                             S::peer_alert(state, description)
                         });
-                    self.end();
-                    return Err(error);
+                    return Err(self.fail(error));
                 }
             }
         }
@@ -572,7 +570,9 @@ impl<S: Side> Engine<S> {
 
     /// Attempts the fatal alert for `error` and ends the connection.
     fn fail(&mut self, error: Error) -> Error {
-        self.records.send_alert(S::Records::alert_for(&error));
+        if let Some(alert) = error.reply(S::Records::VERSION) {
+            self.records.send_alert(alert);
+        }
         self.end();
         error
     }

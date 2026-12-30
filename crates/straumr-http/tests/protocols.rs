@@ -146,13 +146,11 @@ fn an_https_server_selects_from_the_offer() {
             });
             let offered = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&offered);
-            let tls = TlsPolicy::custom(move |name, offer| {
+            let tls = TlsPolicy::custom(move |_, offer| {
                 use straumr_tls::tls::{ClientConfig, ClientPolicy};
-                let offer: Vec<_> = offer.iter().map(|p| p.to_vec()).collect();
-                log.lock().unwrap().push(offer.clone());
+                log.lock().unwrap().push(offer.names().to_vec());
                 ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots.clone()).unwrap())
-                    .server_name(name)
-                    .alpn(offer)
+                    .alpn_offer(offer.clone())
                     .build()
                     .map_err(io::Error::other)
             });

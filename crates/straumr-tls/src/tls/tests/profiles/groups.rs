@@ -27,12 +27,15 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     continue;
                 }
                 let what = format!("{policy:?} {version:?} of {versions:?}: {group:?}");
-                let judge = |client: &ClientConfig, server: &ServerConfig, taken: bool, retried| {
+                let judge = |client: &crate::tls::ClientTarget,
+                             server: &ServerConfig,
+                             taken: bool,
+                             retried| {
                     let mut client = Connection::client(client).unwrap();
                     let mut server = Connection::server(server);
                     let out = run(&mut client, &mut server);
                     if !taken {
-                        let expected = Err(Error::NothingInCommon(Negotiated::Group));
+                        let expected = Err(Error::NothingInCommon(Mismatch::Group));
                         assert_eq!(out.server, expected, "{what}");
                         return;
                     }

@@ -32,13 +32,12 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let asked = Asked::default();
     let (let_go, held) = mpsc::channel();
     let slow = Arc::new(Slow(Arc::clone(&asked), std::sync::Mutex::new(held)));
-    let slow = TlsPolicy::custom(move |name, offer| {
+    let slow = TlsPolicy::custom(move |_, offer| {
         ClientConfig::builder(
             ClientPolicy::public(),
             Trust::platform_verifier(Arc::<Slow>::clone(&slow)),
         )
-        .server_name(name)
-        .alpn(offer.iter().map(|p| p.to_vec()).collect())
+        .alpn_offer(offer.clone())
         .build()
         .map_err(std::io::Error::other)
     });
@@ -223,14 +222,13 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     let clock = HandClock::new();
     let jump = Arc::clone(&clock);
     let late = std::sync::Once::new();
-    let policy = TlsPolicy::custom(move |name, offer| {
+    let policy = TlsPolicy::custom(move |_, offer| {
         late.call_once(|| jump.slip(Duration::from_secs(60)));
         ClientConfig::builder(
             ClientPolicy::public(),
             Trust::platform_verifier(Arc::new(Any)),
         )
-        .server_name(name)
-        .alpn(offer.iter().map(|p| p.to_vec()).collect())
+        .alpn_offer(offer.clone())
         .build()
         .map_err(std::io::Error::other)
     });
@@ -248,13 +246,12 @@ fn a_proxy_reached_too_late_is_not_blamed() {
 fn a_share_spent_before_the_dial_leaves_the_rest() {
     let clock = HandClock::new();
     let jump = Arc::clone(&clock);
-    let policy = TlsPolicy::custom(move |name, _| {
+    let policy = TlsPolicy::custom(move |_, _| {
         jump.slip(Duration::from_secs(6));
         straumr_proxy::straumr_tls::tls::ClientConfig::builder(
             straumr_proxy::straumr_tls::tls::ClientPolicy::public(),
             Trust::dangerously_accept_invalid_certificates(),
         )
-        .server_name(name)
         .build()
         .map_err(std::io::Error::other)
     });

@@ -495,3 +495,24 @@ fn an_operation_that_panics_on_drop_revives_nothing() {
         }
     }
 }
+
+#[test]
+fn automatic_driving_refuses_manual_signing_before_reading() {
+    let server = ServerConfig::builder(ServerPolicy::public(), manual())
+        .build()
+        .unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
+        .server_name("signer.example")
+        .identity(manual())
+        .build()
+        .unwrap();
+    let mut client = Connection::client(&client).unwrap();
+    assert!(!client.pop().is_empty());
+    for mut conn in [client, Connection::server(&server)] {
+        let stop = conn.drive_stream().err().unwrap();
+        assert_eq!(stop.error, Error::ManualSignatureRequired);
+        assert!(!stop.send);
+        assert_eq!(conn.wire_received(), 0);
+        assert!(matches!(conn.drive(), Ok(Step::WantRead)));
+    }
+}

@@ -506,7 +506,7 @@ fn tls12_rejects_client_with_no_overlap_suite() {
     assert!(matches!(
         server.process_new_packets(),
         Err(crate::tls::Error::NothingInCommon(
-            crate::tls::Negotiated::CipherSuite
+            crate::tls::Mismatch::CipherSuite
         ))
     ));
 }

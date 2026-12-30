@@ -22,10 +22,11 @@ fn mldsa_local_and_external_identities_match_the_private_profile() {
                     for error in [c.build().err(), s.build().err()] {
                         assert_eq!(
                             error,
-                            (!allowed).then_some(ConfigError::IdentityNotPermitted {
-                                tls12: None,
-                                tls13: Some(crate::tls::IdentityExclusion::NoScheme)
-                            }),
+                            (!allowed).then_some(ConfigError::IdentityNotPermitted(
+                                crate::tls::IdentityRefusal::Tls13(
+                                    crate::tls::IdentityExclusion::NoScheme
+                                )
+                            )),
                             "{kind:?} {auth:?}"
                         );
                     }
@@ -42,17 +43,21 @@ fn mldsa_local_and_external_identities_match_the_private_profile() {
                 let s = server(ServerPolicy::public(), id);
                 assert_eq!(
                     c.build().err(),
-                    Some(ConfigError::IdentityNotPermitted {
-                        tls12: Some(crate::tls::IdentityExclusion::SigningMode),
-                        tls13: Some(crate::tls::IdentityExclusion::NoScheme)
-                    })
+                    Some(ConfigError::IdentityNotPermitted(
+                        crate::tls::IdentityRefusal::Both {
+                            tls12: crate::tls::IdentityExclusion::SigningMode,
+                            tls13: crate::tls::IdentityExclusion::NoScheme
+                        }
+                    ))
                 );
                 assert_eq!(
                     s.build().err(),
-                    Some(ConfigError::IdentityNotPermitted {
-                        tls12: Some(crate::tls::IdentityExclusion::SigningMode),
-                        tls13: Some(crate::tls::IdentityExclusion::NoScheme)
-                    })
+                    Some(ConfigError::IdentityNotPermitted(
+                        crate::tls::IdentityRefusal::Both {
+                            tls12: crate::tls::IdentityExclusion::SigningMode,
+                            tls13: crate::tls::IdentityExclusion::NoScheme
+                        }
+                    ))
                 );
             }
         }
@@ -153,10 +158,9 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
     let wrong = external(vec![SignatureScheme::MLDSA44, SignatureScheme::MLDSA87]);
     assert_eq!(
         server(policy.clone(), wrong).build().err(),
-        Some(ConfigError::IdentityNotPermitted {
-            tls12: None,
-            tls13: Some(crate::tls::IdentityExclusion::NoScheme)
-        })
+        Some(ConfigError::IdentityNotPermitted(
+            crate::tls::IdentityRefusal::Tls13(crate::tls::IdentityExclusion::NoScheme)
+        ))
     );
     let id = external(vec![SignatureScheme::MLDSA87, SignatureScheme::MLDSA65]);
     let c = client(

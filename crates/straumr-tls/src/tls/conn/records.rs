@@ -157,11 +157,11 @@ pub(crate) trait Writer {
     fn send_alert(&mut self, description: AlertDescription) {
         if self.output().fatal == AlertOutcome::None {
             let result = if self.sent_close_notify() {
-                AlertOutcome::Suppressed
+                AlertOutcome::Suppressed(description)
             } else if self.write_alert(Alert::fatal(description)).is_ok() {
-                AlertOutcome::Queued
+                AlertOutcome::Queued(description)
             } else {
-                AlertOutcome::Failed
+                AlertOutcome::Failed(description)
             };
             self.output_mut().fatal = result;
         }

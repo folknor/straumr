@@ -17,8 +17,8 @@ macro_rules! fixture_options {
     )* };
 }
 fixture_options!(
-    ClientConfig, ClientCommon;
-    ClientConfig12, ClientCommon;
+    CompiledClient, ClientCommon;
+
     ServerConfig, ServerCommon;
     ServerConfig12, ServerCommon;
 );

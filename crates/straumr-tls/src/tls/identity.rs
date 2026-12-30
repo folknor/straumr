@@ -66,6 +66,47 @@ pub enum SigningKey {
         /// first.
         schemes: Vec<SignatureScheme>,
     },
+    /// A brokered signature. Only Identity::with_signer binds the device and
+    /// checks its declared key against the leaf.
+    #[non_exhaustive]
+    Device {
+        schemes: Vec<SignatureScheme>,
+        signer: Arc<dyn HandshakeSigner>,
+    },
+}
+
+/// This identity needs a caller to supply its signatures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualSigner;
+impl core::fmt::Display for ManualSigner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the identity needs a caller that signs, and there is none")
+    }
+}
+impl core::error::Error for ManualSigner where Self: Send + Sync + 'static {}
+
+/// What a driver must do when an engine suspends for a signature.
+/// Never retain a local private key in the driver after engine teardown.
+#[derive(Clone)]
+pub(crate) enum Broker {
+    Inline,
+    Manual,
+    Device(Arc<dyn HandshakeSigner>),
+}
+impl Broker {
+    pub(crate) fn for_key(key: &SigningKey) -> Self {
+        match key {
+            SigningKey::Device { signer, .. } => Self::Device(Arc::clone(signer)),
+            SigningKey::External { .. } => Self::Manual,
+            SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => Self::Inline,
+        }
+    }
+    pub(crate) fn automatic(&self) -> Result<(), ManualSigner> {
+        match self {
+            Self::Manual => Err(ManualSigner),
+            Self::Inline | Self::Device(_) => Ok(()),
+        }
+    }
 }
 
 /// A private key intended for key agreement cannot sign a handshake.
@@ -88,25 +129,85 @@ impl TryFrom<AnyPrivateKey> for SigningKey {
         })
     }
 }
-/// The input rejected when constructing a local signing identity.
-#[derive(Debug)]
-pub enum IdentityProblem {
-    MissingChain,
-    Chain(ConfigError),
+/// Why a leaf, chain or signing source cannot form an identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityError {
+    /// The certificate list of the [`Identity`] is empty.
+    ChainEmpty,
+    /// Too many entries to parse as a local identity.
+    Entries { count: usize, maximum: usize },
+    /// Too many distinct candidate issuer links.
+    Links { maximum: usize },
+    /// The certificates of the [`Identity`] do not fit into a message.
+    ChainTooLarge { size: usize, maximum: usize },
+    /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read.
+    /// For issuers this covers the signature identifier and the key usage
+    /// of a recognized ML-DSA public key.
     Certificate {
-        index: IdentityIndex,
-        cause: ConfigError,
+        index: crate::tls::IdentityIndex,
+        cause: crate::x509::Error,
     },
-    LeafUsage,
-    Mismatch,
+    /// This certificate of the [`Identity`] is signed with SHA-1, MD5 or something older, and
+    /// not by itself. That it did is known only if this crate can check it, which of these it
+    /// can for RSA with SHA-1 alone. A root can always be left out. A server may not send one to clients that do not ask for it (RFC 8446
+    /// section 4.4.2.2), and nobody should accept it.
+    WeakSignature { index: crate::tls::IdentityIndex },
+    /// The leaf certificate of the [`Identity`] says what its key is for, and signing is not
+    /// among it. Every handshake here is signed.
+    KeyUsage,
+    /// The public key that a [`HandshakeSigner`](crate::tls::HandshakeSigner)
+    /// declares cannot be read.
+    SignerKey(crate::x509::Error),
+    /// The key of an [`Identity`], or the one that a
+    /// [`HandshakeSigner`](crate::tls::HandshakeSigner) declares, is not the key that the leaf
+    /// certificate certifies. Unchecked, only the *peer* would find out, as a signature
+    /// that does not verify.
+    KeyMismatch,
 }
-impl From<IdentityProblem> for ConfigError {
-    fn from(problem: IdentityProblem) -> Self {
-        match problem {
-            IdentityProblem::MissingChain => Self::IdentityChainEmpty,
-            IdentityProblem::Chain(e) | IdentityProblem::Certificate { cause: e, .. } => e,
-            IdentityProblem::LeafUsage => Self::IdentityKeyUsage,
-            IdentityProblem::Mismatch => Self::IdentityKeyMismatch,
+impl core::fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let text = match self {
+            IdentityError::Entries { count, maximum } => {
+                return write!(f, "identity has {count} certificates, maximum {maximum}");
+            }
+            IdentityError::Links { maximum } => {
+                return write!(f, "identity requires more than {maximum} issuer checks");
+            }
+            IdentityError::ChainEmpty => "the identity has no certificate",
+            IdentityError::ChainTooLarge { size, maximum } => {
+                return write!(
+                    f,
+                    "framed certificate list has {size} bytes, maximum {maximum}"
+                );
+            }
+            IdentityError::Certificate { index, .. } => {
+                return write!(f, "certificate {index} of the identity cannot be read");
+            }
+            IdentityError::WeakSignature { index } => {
+                return write!(
+                    f,
+                    "certificate {index} of the identity is signed with a broken hash"
+                );
+            }
+            IdentityError::KeyUsage => {
+                "the leaf certificate of the identity does not permit its key to sign"
+            }
+            IdentityError::SignerKey(_) => "the public key of the handshake signer cannot be read",
+            IdentityError::KeyMismatch => {
+                "the signing key does not match the public key of the leaf certificate"
+            }
+        };
+        f.write_str(text)
+    }
+}
+impl core::error::Error for IdentityError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Certificate { cause, .. } | Self::SignerKey(cause) => Some(cause),
+            _ => None,
         }
     }
 }
@@ -119,7 +220,7 @@ impl SigningKey {
             Self::Rsa(k) => SigningKeyRef::Rsa(k),
             Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
             Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
-            Self::External { .. } => return None,
+            Self::External { .. } | Self::Device { .. } => return None,
         };
         Some(local.public_key())
     }
@@ -135,7 +236,6 @@ pub struct Identity {
     validity: crate::x509::Validity,
     chain: CertChain,
     key: Arc<SigningKey>,
-    signer: Option<Arc<dyn HandshakeSigner>>,
     /// The key of the leaf, with the restrictions that it has there.
     leaf: AnyPublicKey,
     shown: Arc<ShownChain>,
@@ -160,6 +260,26 @@ fn chain_member_in_tls12(
     Ok(in_tls12(signature) && in_tls12(subject))
 }
 
+/// Why none of the requested versions can use this identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityRefusal {
+    Tls12(IdentityExclusion),
+    Tls13(IdentityExclusion),
+    Both {
+        tls12: IdentityExclusion,
+        tls13: IdentityExclusion,
+    },
+}
+impl core::fmt::Display for IdentityRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Tls12(reason) => write!(f, "TLS 1.2 {reason}"),
+            Self::Tls13(reason) => write!(f, "TLS 1.3 {reason}"),
+            Self::Both { tls12, tls13 } => write!(f, "TLS 1.2 {tls12}, TLS 1.3 {tls13}"),
+        }
+    }
+}
+
 /// Why a requested version cannot use this identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentityExclusion {
@@ -179,6 +299,18 @@ pub enum IdentityExclusion {
     },
 }
 
+impl core::fmt::Display for IdentityExclusion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SigningMode => f.write_str("cannot use this signing mode"),
+            Self::NoScheme => f.write_str("has no permitted signature scheme"),
+            Self::Chain { index } => write!(f, "cannot send certificate {index}"),
+            Self::Unreadable { index } => {
+                write!(f, "cannot establish eligibility of certificate {index}")
+            }
+        }
+    }
+}
 impl Identity {
     pub(crate) fn exclusion(&self, version: ProtocolVersion) -> IdentityExclusion {
         if !self.key.supports_signing_version(version) {
@@ -196,18 +328,18 @@ impl Identity {
     ///
     /// It checks that
     ///
-    /// * there is a leaf ([`ConfigError::IdentityChainEmpty`]) and all
+    /// * there is a leaf ([`IdentityError::ChainEmpty`]) and all
     ///   certificates fit a message
-    ///   ([`ConfigError::IdentityChainTooLarge`]);
+    ///   ([`IdentityError::ChainTooLarge`]);
     /// * no entry is empty, every serial is positive, the leaf and every signature identifier can be
     ///   read, and ML-DSA subject keys carry no usage forbidden by RFC 9881
-    ///   ([`ConfigError::IdentityCertificate`]);
+    ///   ([`IdentityError::Certificate`]);
     /// * the leaf lets its key sign, if it says what the key is for
-    ///   ([`ConfigError::IdentityKeyUsage`]);
+    ///   ([`IdentityError::KeyUsage`]);
     /// * none is signed with SHA-1, MD5 or older
-    ///   ([`ConfigError::IdentityWeakSignature`]). One that signed itself is exempt, as a root
+    ///   ([`IdentityError::WeakSignature`]). One that signed itself is exempt, as a root
     ///   at the end can be. A root that an older one signed is not, and can be left out;
-    /// * `key` is that of the leaf ([`ConfigError::IdentityKeyMismatch`]). Differences
+    /// * `key` is that of the leaf ([`IdentityError::KeyMismatch`]). Differences
     ///   in encoding do not matter, as between `id-RSASSA-PSS` and `rsaEncryption`. A
     ///   [`SigningKey::External`] says nothing of its key, so there the first signature
     ///   shows it.
@@ -223,13 +355,9 @@ impl Identity {
     /// A peer can take less than fits a message. This crate reads 64 certificates, and
     /// in a message 128 KiB unless [more is
     /// configured](super::ClientConfigBuilder::max_certificate_message).
-    pub fn new(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, ConfigError> {
-        Self::from_signing_key(chain, key).map_err(ConfigError::from)
-    }
-    /// Construct an identity retaining the field that failed validation.
-    pub fn from_signing_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, IdentityProblem> {
+    pub fn new(chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, IdentityError> {
         let public = key.public_key();
-        Self::checked(chain, key, None, public.as_ref())
+        Self::checked(chain, key, public.as_ref())
     }
 
     /// The same with a [`HandshakeSigner`], such as a device, that signs for the leaf.
@@ -239,42 +367,37 @@ impl Identity {
     /// If the signer tells its public key, with
     /// [`HandshakeSigner::public_key_spki`], that has to be the leaf's. An RSA key can always
     /// be told as `rsaEncryption`. One told as `id-RSASSA-PSS`, for such a leaf, has to have
-    /// the same restrictions. One that cannot be read is [`ConfigError::SignerKey`].
+    /// the same restrictions. One that cannot be read is [`IdentityError::SignerKey`].
     pub fn with_signer(
         chain: Vec<Vec<u8>>,
         signer: Arc<dyn HandshakeSigner>,
-    ) -> Result<Self, ConfigError> {
+    ) -> Result<Self, IdentityError> {
         // Our own key: it is only compared, so its size does not matter here.
         let declared = signer
             .public_key_spki()
             .map(|spki| AnyPublicKey::parse_spki(&spki));
         let declared = declared
             .transpose()
-            .map_err(|error| ConfigError::SignerKey(error.into()))?;
-        let key = SigningKey::External {
+            .map_err(|error| IdentityError::SignerKey(error.into()))?;
+        let key = SigningKey::Device {
             schemes: signer.schemes(),
+            signer,
         };
-        Self::checked(chain, key, Some(signer), declared.as_ref()).map_err(ConfigError::from)
+        Self::checked(chain, key, declared.as_ref())
     }
 
     fn checked(
         chain: Vec<Vec<u8>>,
         key: SigningKey,
-        signer: Option<Arc<dyn HandshakeSigner>>,
         public: Option<&AnyPublicKey>,
-    ) -> Result<Self, IdentityProblem> {
-        let unreadable = |index| {
-            move |cause| IdentityProblem::Certificate {
-                index,
-                cause: ConfigError::IdentityCertificate { index, cause },
-            }
-        };
+    ) -> Result<Self, IdentityError> {
+        let unreadable = |index| move |cause| IdentityError::Certificate { index, cause };
         let maximum = super::limits::MAX_OWN_CERTIFICATES;
         if chain.len() > maximum {
-            return Err(IdentityProblem::Chain(ConfigError::IdentityEntries {
+            return Err(IdentityError::Entries {
                 count: chain.len(),
                 maximum,
-            }));
+            });
         }
         // Reject empty entries before allocating or checking issuer links.
         if let Some(index) = chain.iter().position(Vec::is_empty) {
@@ -287,18 +410,15 @@ impl Identity {
         let size = size.fold(0, usize::saturating_add);
         let maximum = super::limits::MAX_OWN_CHAIN;
         if size > maximum {
-            return Err(IdentityProblem::Chain(ConfigError::IdentityChainTooLarge {
-                size,
-                maximum,
-            }));
+            return Err(IdentityError::ChainTooLarge { size, maximum });
         }
-        let chain = CertChain::new(chain).ok_or(IdentityProblem::MissingChain)?;
+        let chain = CertChain::new(chain).ok_or(IdentityError::ChainEmpty)?;
 
         let mut tls12_exclusion = None;
         // Inspect only failed reads. An unsupported issuer above the leaf
         // can still be sent if it passes the independent identity checks.
         let mut read = read_chain(chain.as_slice());
-        let shown = ShownChain::of(&read).map_err(IdentityProblem::Chain)?;
+        let shown = ShownChain::of(&read)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let index = IdentityIndex(index);
             let (eligible, broken) = match strict {
@@ -333,10 +453,7 @@ impl Identity {
                 };
             }
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
-                return Err(IdentityProblem::Certificate {
-                    index,
-                    cause: ConfigError::IdentityWeakSignature { index },
-                });
+                return Err(IdentityError::WeakSignature { index });
             }
         }
         // There is a leaf. The others have been judged before it, whatever is wrong with it.
@@ -346,17 +463,18 @@ impl Identity {
             .swap_remove(0)
             .map_err(|error| unreadable(IdentityIndex(0))(error.x509()))?;
         if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
-            return Err(IdentityProblem::LeafUsage);
+            return Err(IdentityError::KeyUsage);
         }
         if public.is_some_and(|public| !certifies(&leaf, public)) {
-            return Err(IdentityProblem::Mismatch);
+            return Err(IdentityError::KeyMismatch);
         }
         // Retain only usable codes, once each, in the device's preference order.
         // Rebuild the vector so a long caller list does not set its capacity.
-        let key = match key {
-            SigningKey::External { schemes } => {
+        let mut key = key;
+        match &mut key {
+            SigningKey::External { schemes } | SigningKey::Device { schemes, .. } => {
                 let mut usable = Vec::new();
-                for scheme in schemes {
+                for &scheme in schemes.iter() {
                     if !usable.contains(&scheme)
                         && find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
                             .and_then(|id| id.with_key(&leaf))
@@ -365,15 +483,14 @@ impl Identity {
                         usable.push(scheme);
                     }
                 }
-                SigningKey::External { schemes: usable }
+                *schemes = usable;
             }
-            local => local,
+            SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => {}
         };
         Ok(Self {
             validity: fields.validity,
             chain,
             key: Arc::new(key),
-            signer,
             leaf,
             shown: Arc::new(shown),
             tls12_exclusion,
@@ -408,26 +525,15 @@ impl Identity {
     /// signatures regardless of locality.
     /// Either kind of signer installed with [`Self::with_signer`] requires TLS 1.3.
     pub fn is_external(&self) -> bool {
-        match &self.signer {
-            Some(signer) => !signer.is_local(),
-            None => matches!(self.key.as_ref(), SigningKey::External { .. }),
+        match self.key.as_ref() {
+            SigningKey::Device { signer, .. } => !signer.is_local(),
+            SigningKey::External { .. } => true,
+            SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => false,
         }
-    }
-
-    /// Fails if a caller has to sign by hand.
-    pub(super) fn check_automatic(&self) -> Result<(), ConfigError> {
-        if self.signer.is_none() && self.is_external() {
-            return Err(ConfigError::ManualSigner);
-        }
-        Ok(())
     }
 
     pub(crate) fn key(&self) -> &Arc<SigningKey> {
         &self.key
-    }
-
-    pub(crate) fn signer(&self) -> Option<&Arc<dyn HandshakeSigner>> {
-        self.signer.as_ref()
     }
 
     pub(crate) fn shown(&self) -> &ShownChain {
@@ -501,7 +607,6 @@ impl Identity {
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
             key: Arc::new(key),
-            signer: None,
             insists: None,
         }
     }
@@ -521,10 +626,10 @@ impl Identity {
             shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
             tls12_exclusion: None,
             chain: CertChain::new(chain).unwrap(),
-            key: Arc::new(SigningKey::External {
+            key: Arc::new(SigningKey::Device {
                 schemes: alloc::vec![scheme],
+                signer,
             }),
-            signer: Some(signer),
             leaf: AnyPublicKey::Ecdsa(leaf),
             insists: Some(scheme),
         }
@@ -719,10 +824,14 @@ mod tests {
             let server = ServerConfig::builder(policy, device.clone());
             assert_eq!(
                 server.build().err(),
-                Some(ConfigError::IdentityNotPermitted {
-                    tls12: old.then_some(IdentityExclusion::SigningMode),
-                    tls13: Some(IdentityExclusion::NoScheme)
-                })
+                Some(ConfigError::IdentityNotPermitted(if old {
+                    crate::tls::IdentityRefusal::Both {
+                        tls12: IdentityExclusion::SigningMode,
+                        tls13: IdentityExclusion::NoScheme,
+                    }
+                } else {
+                    crate::tls::IdentityRefusal::Tls13(IdentityExclusion::NoScheme)
+                }))
             );
         }
     }
@@ -742,21 +851,21 @@ mod tests {
         assert_eq!(of(vec![leaf.clone()], &right), None);
         assert_eq!(
             of(vec![leaf.clone()], &wrong),
-            Some(ConfigError::IdentityKeyMismatch)
+            Some(IdentityError::KeyMismatch)
         );
         let maximum = crate::tls::limits::MAX_OWN_CERTIFICATES;
         assert_eq!(
             of(vec![leaf.clone(); maximum + 1], &right),
-            Some(ConfigError::IdentityEntries {
+            Some(IdentityError::Entries {
                 count: maximum + 1,
                 maximum
             })
         );
-        assert_eq!(of(vec![], &right), Some(ConfigError::IdentityChainEmpty));
+        assert_eq!(of(vec![], &right), Some(IdentityError::ChainEmpty));
         for (index, chain) in [(0, vec![vec![]]), (1, vec![leaf.clone(), vec![]])] {
             assert_eq!(
                 of(chain, &right),
-                Some(ConfigError::IdentityCertificate {
+                Some(IdentityError::Certificate {
                     index: IdentityIndex(index),
                     cause: Certificate::from_der(vec![]).err().unwrap(),
                 })
@@ -764,21 +873,21 @@ mod tests {
         }
         assert_eq!(
             of(vec![leaf.clone(), vec![0; 1 << 24]], &right),
-            Some(ConfigError::IdentityChainTooLarge {
+            Some(IdentityError::ChainTooLarge {
                 size: leaf.len() + (1 << 24) + 10,
                 maximum: crate::tls::limits::MAX_OWN_CHAIN
             })
         );
         assert!(matches!(
             of(vec![vec![0x30, 0]], &right),
-            Some(ConfigError::IdentityCertificate {
+            Some(IdentityError::Certificate {
                 index: crate::tls::IdentityIndex(0),
                 ..
             })
         ));
         assert!(matches!(
             of(vec![leaf, vec![0x30, 0]], &right),
-            Some(ConfigError::IdentityCertificate {
+            Some(IdentityError::Certificate {
                 index: crate::tls::IdentityIndex(1),
                 ..
             })
@@ -828,7 +937,7 @@ mod tests {
         for (index, chain) in [(0, vec![zero.clone()]), (1, vec![leaf_of(&signer), zero])] {
             assert_eq!(
                 Identity::new(chain, SigningKey::Ecdsa(key.clone())).err(),
-                Some(ConfigError::IdentityCertificate {
+                Some(IdentityError::Certificate {
                     index: IdentityIndex(index),
                     cause: crate::x509::Error::Malformed(Fault::SerialZero),
                 })
@@ -875,7 +984,7 @@ mod tests {
             Identity::new(chain, SigningKey::Ecdsa(key.clone()))
         };
         let fault = |index, cause| {
-            Some(ConfigError::IdentityCertificate {
+            Some(IdentityError::Certificate {
                 index: IdentityIndex(index),
                 cause,
             })
@@ -896,7 +1005,7 @@ mod tests {
         let later = of(&[&odd, &junk]).err();
         assert!(matches!(
             later,
-            Some(ConfigError::IdentityCertificate {
+            Some(IdentityError::Certificate {
                 index: crate::tls::IdentityIndex(1),
                 ..
             })
@@ -939,7 +1048,7 @@ mod tests {
             algorithm_oid::SHA1_WITH_RSA,
             straumr_crypto::der::Parameters::Null,
         );
-        let weak = Some(ConfigError::IdentityWeakSignature {
+        let weak = Some(IdentityError::WeakSignature {
             index: crate::tls::IdentityIndex(1),
         });
         for (extensions, expected) in [(vec![], None), (vec![unreadable(oid::EXT_KEY_USAGE)], weak)]
@@ -992,7 +1101,7 @@ mod tests {
         let chain = vec![leaf.clone(), small];
         Identity::new(chain, SigningKey::Ecdsa(key)).unwrap();
         let other = Identity::with_signer(vec![leaf], device(spki)).err();
-        assert_eq!(other, Some(ConfigError::IdentityKeyMismatch));
+        assert_eq!(other, Some(IdentityError::KeyMismatch));
     }
 
     /// A device that cannot read its public key back.
@@ -1037,20 +1146,17 @@ mod tests {
             let identity = signer.unwrap();
             assert!(matches!(
                 identity.key().as_ref(),
-                SigningKey::External { .. }
+                SigningKey::External { .. } | SigningKey::Device { .. }
             ));
             assert_eq!(identity.is_external(), external);
             let policy = SignaturePolicy::modern();
             assert_eq!(identity.schemes(TLSv1_2, &policy), []);
             assert_eq!(numbers(&identity.schemes(TLSv1_3, &policy)), [0x0503]);
         }
-        assert_eq!(
-            of(local(&wrong)).err(),
-            Some(ConfigError::IdentityKeyMismatch)
-        );
+        assert_eq!(of(local(&wrong)).err(), Some(IdentityError::KeyMismatch));
         assert!(matches!(
             of(Arc::new(Device(Some(vec![0x30, 0])))).err(),
-            Some(ConfigError::SignerKey(_))
+            Some(IdentityError::SignerKey(_))
         ));
     }
 

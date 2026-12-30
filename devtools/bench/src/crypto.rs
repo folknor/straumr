@@ -202,7 +202,10 @@ const BULK_SUITES: &[(&str, SupportedCipherSuite)] = &[
 
 /// The issuer of the default identity has a P-256 key, which the policy may
 /// refuse by default one day. The runs before and after that must compare.
-fn client_config(identity: &Identity, policy: ClientPolicy) -> Result<ClientConfig, Failure> {
+fn client_config(
+    identity: &Identity,
+    policy: ClientPolicy,
+) -> Result<straumr_tls::tls::ClientTarget, Failure> {
     ClientConfig::builder(
         policy.issuers(IssuerPolicy::accept_p256()),
         Trust::roots(identity.roots.clone()).map_err(|e| format!("roots: {e:?}"))?,

@@ -5,10 +5,7 @@ use super::client12::{Client12, Ephemerals};
 use super::engine::Received;
 use super::records::Writer;
 use super::records::{HandshakeReassembly, ReceiveBudget, RecordBuffers, drop_read};
-use super::{
-    ClientConfig, ClientConfig12, ClientConnection, ClientConnection12, ServerConnection,
-    ServerConnection12,
-};
+use super::{ClientConnection, ClientConnection12, ServerConnection, ServerConnection12};
 use crate::tls::InternalFault;
 use crate::tls::codec::ServerHello;
 use crate::tls::codec::{
@@ -306,24 +303,21 @@ impl Start {
         }
     }
 
-    pub(crate) fn client(config: &crate::tls::ClientConfig) -> Result<Self, Error> {
+    pub(crate) fn client(config: &crate::tls::ClientTarget) -> Result<Self, Error> {
         let engines = &config.engines;
-        let mut rng = ConfigRng::new(&engines.rng);
+        let mut rng = ConfigRng::new(&engines.common.rng);
         let name = config.server_name.clone();
         let plan = Arc::clone(&engines.plan);
-        let common = Arc::clone(&engines.common);
+
         let (first, hello) = match plan.versions {
             Versions::Tls12 => {
-                let (side, flight, hello) = ClientConnection12::prepare(
-                    ClientConfig12::new(common, Arc::clone(&plan)),
-                    name,
-                    &mut rng,
-                )?;
+                let (side, flight, hello) =
+                    ClientConnection12::prepare((**engines).clone(), name, &mut rng)?;
                 (ClientOpening::Legacy(side, flight), hello)
             }
             Versions::Both | Versions::Tls13 => {
                 let (side, flight, hello) = ClientConnection::prepare(
-                    ClientConfig::new(common, Arc::clone(&plan)),
+                    (**engines).clone(),
                     name,
                     &mut rng,
                     #[cfg(test)]
@@ -460,7 +454,7 @@ impl Start {
         alpn: AlpnList,
         offer: DecodedHello,
     ) -> Result<Started, Error> {
-        let rng = ConfigRng::new(&config.rng);
+        let rng = ConfigRng::new(&config.common.rng);
         let tls12 = match &config.engine {
             ServerEngine::Tls12(old) => old,
             ServerEngine::Both { tls12, .. } if !offer.offers_tls13()? => tls12,

@@ -58,7 +58,7 @@ fn tls13_server_honours_cipher_suites_preference() {
     let ch = client.pop();
     assert_eq!(
         server.feed(&ch),
-        Err(Error::NothingInCommon(Negotiated::CipherSuite))
+        Err(Error::NothingInCommon(Mismatch::CipherSuite))
     );
 
     // A list naming nothing the engine implements fails at `build`.
@@ -194,7 +194,12 @@ fn a_configuration_can_be_shared_under_another_alpn_list() {
                 ClientPolicy::public().versions(&[version]),
                 Trust::dangerously_accept_invalid_certificates(),
             );
-            let client = client.alpn(list(&["one", "two"])).build().unwrap();
+            let client = client
+                .alpn(list(&["one", "two"]))
+                .build()
+                .unwrap()
+                .unnamed()
+                .unwrap();
             for (config, chosen) in [
                 (&server, Some(&b"one"[..])),
                 (&other, Some(b"two")),
@@ -314,7 +319,8 @@ fn offered(record: &[u8]) -> (Vec<NamedGroup>, Option<Vec<NamedGroup>>) {
 #[test]
 fn default_hellos_have_exactly_these_groups_and_shares() {
     use NamedGroup::{Secp256r1, Secp384r1, X25519, X25519MlKem768};
-    let first = |config: &ClientConfig| offered(&Connection::client(config).unwrap().pop());
+    let first =
+        |config: &crate::tls::ClientTarget| offered(&Connection::client(config).unwrap().pop());
     let all = alloc::vec![X25519MlKem768, Secp384r1, X25519, Secp256r1];
     let shares = Some(alloc::vec![X25519MlKem768, Secp384r1]);
     assert_eq!(first(&tls13_client_cfg()), (all.clone(), shares.clone()));
@@ -359,7 +365,7 @@ fn default_peers_agree_on_the_best_group() {
     assert_eq!(
         pair::run(&mut client, &mut server)
             .refused_by(End::Server, AlertDescription::HandshakeFailure),
-        Error::NothingInCommon(Negotiated::Group)
+        Error::NothingInCommon(Mismatch::Group)
     );
 }
 

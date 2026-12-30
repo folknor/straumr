@@ -111,7 +111,7 @@ fn message(kind: u8, body: &[u8]) -> Vec<u8> {
 #[test]
 fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     let mut rng = crate::test_util::drbg(b"handoff", b"nonce");
-    let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+    let config = CompiledClient::trusting(RootCertStore::new()).spanning();
     let (_, first, out) =
         ClientConnection::prepare(config, host("example.com"), &mut rng, None).unwrap();
     let original = first.transcript.buffered_bytes().as_ptr();
@@ -155,7 +155,7 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
         (crate::tls::codec::HRR_RANDOM.0, Message::HelloRetryRequest),
     ] {
         let mut rng = crate::test_util::drbg(b"mixed", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+        let config = CompiledClient::trusting(RootCertStore::new()).spanning();
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let cipher_suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
         assert!(client.offered().offer.suites().contains(&cipher_suite));
@@ -175,9 +175,9 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
 /// TLS 1.2 must check the suite for that version even on a mixed offer.
 #[test]
 fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
-    use crate::tls::conn::{ClientConfig12, ClientConnection12};
+    use crate::tls::conn::ClientConnection12;
     let mut rng = crate::test_util::drbg(b"mixed12", b"nonce");
-    let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+    let config = CompiledClient::trusting(RootCertStore::new()).spanning();
     let (_, first, _) =
         ClientConnection::prepare(config, host("example.com"), &mut rng, None).unwrap();
     let cipher_suite = CipherSuite::AES_128_GCM_SHA256;
@@ -193,7 +193,7 @@ fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
     }
     .encode();
     let side = super::super::client12::Client12 {
-        common: ClientConfig12::trusting(RootCertStore::new()).common,
+        common: CompiledClient::trusting12(RootCertStore::new()).common,
         server_name: host("example.com"),
     };
     let mut adopted = ClientConnection12::opened(
@@ -256,7 +256,7 @@ fn the_first_fault_of_a_server_hello_is_told() {
         ),
     ] {
         let mut rng = crate::test_util::drbg(b"two-faults", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new()).spanning();
+        let config = CompiledClient::trusting(RootCertStore::new()).spanning();
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let raw = ServerHello {
             random: crate::tls::codec::ServerRandom(random),
@@ -274,7 +274,7 @@ fn the_first_fault_of_a_server_hello_is_told() {
 #[test]
 fn client_hello_is_well_formed() {
     let mut rng = crate::test_util::drbg(b"p8-client", b"nonce");
-    let config = ClientConfig::trusting(RootCertStore::new());
+    let config = CompiledClient::trusting(RootCertStore::new());
     let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
     assert!(client.is_handshaking());
 
@@ -328,7 +328,7 @@ fn client_hello_is_well_formed() {
 #[test]
 fn client_hellos_ask_for_no_tickets() {
     for offer_tls12 in [false, true] {
-        let mut config = ClientConfig::trusting(RootCertStore::new());
+        let mut config = CompiledClient::trusting(RootCertStore::new());
         if offer_tls12 {
             config = config.spanning();
         }
@@ -355,7 +355,7 @@ fn client_hellos_ask_for_no_tickets() {
 fn rejects_garbage_server_hello() {
     let mut rng = crate::test_util::drbg(b"p8-client-2", b"nonce");
     let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
+        CompiledClient::trusting(RootCertStore::new()),
         host("h"),
         &mut rng,
     )
@@ -378,7 +378,7 @@ fn rejects_garbage_server_hello() {
 fn rejects_server_hello_with_nonempty_session_id_echo() {
     let mut rng = crate::test_util::drbg(b"sh-sid-echo", b"nonce");
     let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
+        CompiledClient::trusting(RootCertStore::new()),
         host("h"),
         &mut rng,
     )
@@ -404,7 +404,7 @@ fn rejects_server_hello_with_nonempty_session_id_echo() {
 #[test]
 fn alpn_is_unsettled_when_encrypted_extensions_are_refused() {
     let mut rng = crate::test_util::drbg(b"alpn13", b"nonce");
-    let mut config = ClientConfig::trusting(RootCertStore::new());
+    let mut config = CompiledClient::trusting(RootCertStore::new());
     config.options().alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"h2"]);
     let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
     let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS];
@@ -434,7 +434,7 @@ fn alpn_is_unsettled_when_encrypted_extensions_are_refused() {
 #[test]
 fn client_rejects_duplicate_ee_extension() {
     let mut rng = crate::test_util::drbg(b"h1-ee-dup", b"nonce");
-    let mut config = ClientConfig::trusting(RootCertStore::new());
+    let mut config = CompiledClient::trusting(RootCertStore::new());
     // Offer "h2" so the ALPN extension survives the offer-match gate
     // and we actually exercise the duplicate-detection path. (Without
     // this, the second `alpn` is fine on its own but the test would
@@ -483,7 +483,7 @@ fn client_rejects_duplicate_ee_extension() {
 fn client_rejects_trailing_bytes_after_ee_extensions() {
     let receive = |raw: &[u8]| {
         let mut rng = crate::test_util::drbg(b"ee-trailing", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new());
+        let config = CompiledClient::trusting(RootCertStore::new());
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.receive_ee(raw)
     };
@@ -529,7 +529,7 @@ fn chain_verification_without_a_clock_fails_closed() {
         r
     };
     let verify_body = |time: Option<crate::x509::Time>, clock: bool, body: &[u8]| {
-        let mut config = ClientConfig::trusting(roots());
+        let mut config = CompiledClient::trusting(roots());
         config.options().verification_time = time;
         config.options().clock = if clock {
             HandClock::dated(core::time::Duration::from_secs(VALID_FROM + 1))
@@ -621,7 +621,7 @@ fn client_caps_ee_extension_count() {
     // `unsupported_extension`, not the cap's error.
     let mut rng = crate::test_util::drbg(b"h1-ee-cap-ok", b"nonce");
     let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
+        CompiledClient::trusting(RootCertStore::new()),
         host("h"),
         &mut rng,
     )
@@ -640,7 +640,7 @@ fn client_caps_ee_extension_count() {
     // One more crosses the ceiling.
     let mut rng2 = crate::test_util::drbg(b"h1-ee-cap-bad", b"nonce");
     let mut client2 = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
+        CompiledClient::trusting(RootCertStore::new()),
         host("h"),
         &mut rng2,
     )
@@ -673,7 +673,7 @@ fn a_stapled_crl_is_taken_from_an_x509_leaf_that_was_asked() {
         (false, Some(1), Err(unasked())),
     ] {
         let mut rng = crate::test_util::drbg(b"crl-placement", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new())
+        let config = CompiledClient::trusting(RootCertStore::new())
             .configure(|opts| opts.request_stapled_crl = asked);
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.await_certificate();
@@ -777,7 +777,7 @@ fn every_extension_of_a_server_certificate_is_judged() {
     for (index, (entries, expected)) in cases.iter().enumerate() {
         let mut rng = crate::test_util::drbg(b"certificate-extensions", b"nonce");
         // Without a CA to trust it would not ask for OCSP responses.
-        let config = ClientConfig::trusting(RootCertStore::new()).configure(|opts| {
+        let config = CompiledClient::trusting(RootCertStore::new()).configure(|opts| {
             opts.verification = crate::tls::trust::VerificationPlan::Unchecked { extra: None }
         });
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
@@ -906,7 +906,7 @@ fn client_honours_certificate_request_signature_algorithms() {
         let key =
             straumr_crypto::ec::EcdsaPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
         let cc = EngineIdentity::with_ecdsa(alloc::vec![alloc::vec![0x30, 0x00]], key);
-        let config = ClientConfig::trusting(RootCertStore::new())
+        let config = CompiledClient::trusting(RootCertStore::new())
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
         let mut c = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         c.await_certificate();
@@ -939,7 +939,7 @@ fn client_honours_certificate_request_signature_algorithms() {
         (true, &finished[..], early(Due::Certificate)),
     ] {
         let mut rng = crate::test_util::drbg(b"cr-no-identity", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new());
+        let config = CompiledClient::trusting(RootCertStore::new());
         let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         client.await_certificate();
         if asked {
@@ -960,7 +960,7 @@ fn client_honours_certificate_request_signature_algorithms() {
         ],
     );
     let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new())
+        CompiledClient::trusting(RootCertStore::new())
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
         host("h"),
         &mut rng,
@@ -1012,7 +1012,7 @@ fn client_rejects_unsolicited_extensions() {
     let fresh = |tag: &[u8]| {
         let mut rng = crate::test_util::drbg(tag, b"nonce");
         ClientConnection::new(
-            ClientConfig::trusting(RootCertStore::new()),
+            CompiledClient::trusting(RootCertStore::new()),
             host("h"),
             &mut rng,
         )
@@ -1192,7 +1192,7 @@ fn client_rejects_sni_ack_when_connecting_by_ip() {
     ] {
         let mut rng = crate::test_util::drbg(b"sni-ack-ip", b"nonce");
         let mut client = ClientConnection::new(
-            ClientConfig::trusting(RootCertStore::new()),
+            CompiledClient::trusting(RootCertStore::new()),
             host(name),
             &mut rng,
         )
@@ -1224,7 +1224,7 @@ fn client_hello_omits_sni_for_ip_literals() {
             ("2001:db8::1", false),
             ("::ffff:192.0.2.1", false),
         ] {
-            let mut cfg = ClientConfig::trusting(RootCertStore::new());
+            let mut cfg = CompiledClient::trusting(RootCertStore::new());
             if offer_tls12 {
                 cfg = cfg.spanning();
             }
@@ -1294,7 +1294,7 @@ fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
         vec![scheme],
     );
     let mut client = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new())
+        CompiledClient::trusting(RootCertStore::new())
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(own))),
         host("h"),
         &mut rng,
@@ -1532,7 +1532,7 @@ fn client_rejects_oversized_hrr_cookie() {
         };
         let raw = hrr.encode();
         let mut rng = crate::test_util::drbg(b"hrr-big-cookie", b"nonce");
-        let config = ClientConfig::trusting(RootCertStore::new());
+        let config = CompiledClient::trusting(RootCertStore::new());
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         assert_eq!(client.receive_hello(&raw), Err(expected), "{len}");
     }
@@ -1540,7 +1540,7 @@ fn client_rejects_oversized_hrr_cookie() {
     // Control: a small cookie is still accepted and echoed.
     let mut rng2 = crate::test_util::drbg(b"hrr-ok-cookie", b"nonce");
     let mut client2 = ClientConnection::new(
-        ClientConfig::trusting(RootCertStore::new()),
+        CompiledClient::trusting(RootCertStore::new()),
         host("example.com"),
         &mut rng2,
     )

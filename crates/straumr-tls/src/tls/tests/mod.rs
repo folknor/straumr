@@ -8,7 +8,7 @@ use crate::test_util::FixtureDrbg;
 use crate::tls::AlertDescription;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::pair::{self, Driven, End, Endpoint, drive_pair};
-use crate::tls::{ClientPolicy, ConfigError, Identity, Negotiated, ServerPolicy, Trust};
+use crate::tls::{ClientPolicy, ConfigError, Identity, Mismatch, ServerPolicy, Trust};
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time};
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 use straumr_crypto::hash::Sha256;
@@ -45,7 +45,7 @@ impl crate::tls::CertificateVerifier for TestPlatform {
 }
 
 /// Matching TLS 1.3 client configuration (verification off, SNI `tls.example`).
-fn tls13_client_cfg() -> ClientConfig {
+fn tls13_client_cfg() -> crate::tls::ClientTarget {
     tls13_client_builder().build().unwrap()
 }
 
@@ -77,7 +77,7 @@ fn tls13_server_builder() -> super::super::ServerConfigBuilder {
 }
 
 /// The builder behind [`tls13_client_cfg`].
-fn tls13_client_builder() -> super::super::ClientConfigBuilder {
+fn tls13_client_builder() -> super::super::ClientTargetBuilder {
     ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
@@ -116,7 +116,7 @@ fn auto_server_cfg() -> ServerConfig {
 }
 
 /// TLS 1.2-only client configuration (verification off, SNI `tls.example`).
-fn tls12_client_cfg() -> ClientConfig {
+fn tls12_client_cfg() -> crate::tls::ClientTarget {
     ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),
@@ -170,7 +170,7 @@ fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey
 
 /// A version-spanning (auto) client configuration: default min 1.2 / max 1.3,
 /// verification off, SNI `tls.example`.
-fn auto_client_cfg() -> ClientConfig {
+fn auto_client_cfg() -> crate::tls::ClientTarget {
     ClientConfig::builder(
         ClientPolicy::public(),
         Trust::dangerously_accept_invalid_certificates(),

@@ -560,7 +560,7 @@ fn default_server_refuses_clients_without_a_common_group() {
         (GroupCode::SECP256R1, &p256),
     ] {
         let (server, res) = default_server_after_ch(&[group], shares);
-        assert_eq!(res, Err(Error::NothingInCommon(Negotiated::Group)));
+        assert_eq!(res, Err(Error::NothingInCommon(Mismatch::Group)));
         assert!(!server.hello_retry_request_sent());
     }
 }
@@ -614,7 +614,7 @@ fn server_psk_ke_only_without_key_share_is_not_missing_extension() {
         .cloned()
         .collect();
     for exts in [exts, bare] {
-        let expected = Err(Error::NothingInCommon(Negotiated::PskOnly));
+        let expected = Err(Error::NothingInCommon(Mismatch::PskOnly));
         assert_eq!(forged_ch_result(exts), expected);
     }
 }

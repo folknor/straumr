@@ -700,7 +700,7 @@ fn pki_public_hosts() {
 fn survey(
     policy: &ClientPolicy,
     trust: &Trust,
-    configure: impl Fn(straumr_tls::tls::ClientConfigBuilder) -> straumr_tls::tls::ClientConfigBuilder,
+    configure: impl Fn(straumr_tls::tls::ClientTargetBuilder) -> straumr_tls::tls::ClientTargetBuilder,
 ) {
     use std::io;
     use straumr_tls::tls::Connection;
@@ -719,26 +719,27 @@ fn survey(
             (target, config)
         })
         .collect();
-    let ask = |target: visit::Target, config: ClientConfig| -> io::Result<String> {
-        let connection = Connection::client(&config).map_err(io::Error::other)?;
-        let mut tls = target.handshake(connection)?;
-        let info = tls.connection().handshake_info().unwrap();
-        let said = format!(
-            "{:?} {} {} {} {:#06x}{}",
-            info.version(),
-            info.group().name(),
-            if info.retried() { "retried" } else { "direct" },
-            info.cipher_suite().name(),
-            info.peer_signature_scheme().unwrap().codepoint(),
-            match tls.connection().extended_master_secret() {
-                Some(false) => " without EMS",
-                _ => "",
-            },
-        );
-        // The answer is known. How the server says goodbye does not matter.
-        drop(tls.close());
-        Ok(said)
-    };
+    let ask =
+        |target: visit::Target, config: straumr_tls::tls::ClientTarget| -> io::Result<String> {
+            let connection = Connection::client(&config).map_err(io::Error::other)?;
+            let mut tls = target.handshake(connection)?;
+            let info = tls.connection().handshake_info().unwrap();
+            let said = format!(
+                "{:?} {} {} {} {:#06x}{}",
+                info.version(),
+                info.group().name(),
+                if info.retried() { "retried" } else { "direct" },
+                info.cipher_suite().name(),
+                info.peer_signature_scheme().unwrap().codepoint(),
+                match tls.connection().extended_master_secret() {
+                    Some(false) => " without EMS",
+                    _ => "",
+                },
+            );
+            // The answer is known. How the server says goodbye does not matter.
+            drop(tls.close());
+            Ok(said)
+        };
     // real-time: pace live visits separately from their deadlines.
     visit::paced(cases, std::thread::sleep, |id, (target, config)| {
         eprintln!(

@@ -243,7 +243,7 @@ impl EntropySource for Fixed {
     }
 }
 
-static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
+static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLock::new(|| {
     let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture").unwrap();
     let (cert, key) =
         Certificate::loopback_server_with_rng(&validity(), &["localhost"], &mut rng).unwrap();
