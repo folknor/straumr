@@ -297,8 +297,6 @@ pub enum VerifyError {
     InvalidLength,
     /// Signature verification failed.
     Verification,
-    /// PKCS#1 v1.5 encoding capacity and minimum length, in bytes.
-    Pkcs1Capacity { available: usize, required: usize },
 }
 
 impl core::fmt::Display for VerifyError {
@@ -306,15 +304,6 @@ impl core::fmt::Display for VerifyError {
         let msg = match self {
             Self::InvalidLength => "signature length mismatch",
             Self::Verification => "RSA signature verification failed",
-            Self::Pkcs1Capacity {
-                available,
-                required,
-            } => {
-                return write!(
-                    f,
-                    "RSA modulus allows {available} bytes for PKCS#1 v1.5 encoding, need {required}"
-                );
-            }
         };
         f.write_str(msg)
     }

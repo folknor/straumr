@@ -422,7 +422,7 @@ fn narrowings_intersect_in_any_order() {
                 assert_eq!(requested.signatures.min_rsa_bits, bits, "{path:?}");
                 for id in AlgorithmId::ALL {
                     // ECDSA with any curve can be left with some of them.
-                    let Some(operation) = id.kind().one() else {
+                    let Some(operation) = id.concrete() else {
                         continue;
                     };
                     let name = id.as_str();

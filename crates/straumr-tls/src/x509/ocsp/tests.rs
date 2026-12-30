@@ -308,7 +308,7 @@ fn two_phase_external_signing_matches_one_shot() {
     // Two-phase: the responder key is exercised only on the prepared TBS.
     let prepared = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
-        .prepare(SignatureAlgId::RsaPkcs1(
+        .prepare(SignatureAlgorithm::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
         ))
         .unwrap();
@@ -651,7 +651,7 @@ fn a_response_is_signed_and_has_its_time() {
             assert_eq!(builder.as_ref().err(), expected.as_ref());
             if let Ok(builder) = builder {
                 let prepared = builder
-                    .prepare(SignatureAlgId::RsaPkcs1(
+                    .prepare(SignatureAlgorithm::RsaPkcs1(
                         straumr_crypto::hash::HashId::Sha256,
                     ))
                     .unwrap();
@@ -1442,7 +1442,7 @@ fn impossible_times_are_refused() {
         )
         .unwrap()
         .produced_at(now)
-        .prepare(SignatureAlgId::RsaPkcs1(
+        .prepare(SignatureAlgorithm::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
         ))
         .unwrap();

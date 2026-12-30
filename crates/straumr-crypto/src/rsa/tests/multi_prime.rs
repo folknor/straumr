@@ -103,13 +103,13 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
             .sign(&key, b"pss", &mut rng)
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(pk, b"pss", &sig)
+            .verify(pk, b"pss", crate::signature::Signature(&sig))
             .unwrap();
         let sig = PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
             .sign(&key, b"pss", &mut rng)
             .unwrap();
         PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
-            .verify(pk, b"pss", &sig)
+            .verify(pk, b"pss", crate::signature::Signature(&sig))
             .unwrap();
 
         // The blinded operation stays correct across repeated calls (another
@@ -337,7 +337,7 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let sig = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
     assert_eq!(sig, sig_good);
     key.public_key()
-        .verify_pkcs1v15::<Sha256>(b"fault me", &sig)
+        .verify_pkcs1v15::<Sha256>(b"fault me", crate::signature::Signature(&sig))
         .unwrap();
     // The raw faulty CRT output really is wrong (so the check did work).
     let x = BoxedUint::from_u64(0xabcdef);

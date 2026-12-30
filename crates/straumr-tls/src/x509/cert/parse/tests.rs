@@ -846,7 +846,7 @@ fn issue_with_extensions_round_trip() {
 
 #[test]
 fn two_phase_external_signing_matches_one_shot() {
-    use crate::x509::SignatureAlgId;
+    use crate::x509::SignatureAlgorithm;
     use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
 
@@ -873,9 +873,9 @@ fn two_phase_external_signing_matches_one_shot() {
     .unwrap();
 
     // Two-phase: the CA key is invoked only on the prepared TBS - the
-    // builder is handed a SignatureAlgId, not a key.
+    // builder is handed a SignatureAlgorithm, not a key.
     let prepared = Certificate::prepare(
-        SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256),
+        SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha256),
         &subject,
         &subject,
         &subject_key,

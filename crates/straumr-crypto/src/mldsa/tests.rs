@@ -31,10 +31,16 @@ fn sizes_and_round_trips() {
         assert_eq!(sig.parameter_set(), set);
         assert_eq!(Signature::parse(set, &sig).unwrap(), sig);
         assert_eq!(Signature::parse(set, &sig[1..]), Err(MalformedSignature));
-        assert_eq!(pk.verify(b"Message", &sig), Ok(()));
-        assert_eq!(pk.verify(b"message", &sig), Err(VerifyError::Verification));
         assert_eq!(
-            pk.verify(b"Message", &sig[1..]),
+            pk.verify(b"Message", crate::signature::Signature(&sig)),
+            Ok(())
+        );
+        assert_eq!(
+            pk.verify(b"message", crate::signature::Signature(&sig)),
+            Err(VerifyError::Verification)
+        );
+        assert_eq!(
+            pk.verify(b"Message", crate::signature::Signature(&sig[1..])),
             Err(VerifyError::MalformedSignature)
         );
         assert_eq!(PublicKey::from_spki_der(&pk.to_spki_der()).unwrap(), *pk);
@@ -411,7 +417,11 @@ fn a_signature_takes_one_draw() {
             let mut rng = OneDraw(Some(rnd));
             let sig = key.try_sign(&mut rng, b"Message").unwrap();
             assert!(rng.0.is_none());
-            assert_eq!(key.public_key().verify(b"Message", &sig), Ok(()));
+            assert_eq!(
+                key.public_key()
+                    .verify(b"Message", crate::signature::Signature(&sig)),
+                Ok(())
+            );
         }
     }
 }
@@ -425,7 +435,9 @@ fn small_stack() {
         .spawn(|| {
             let key = PrivateKey::from_seed(SETS[2], &[0; 32]);
             let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
-            key.public_key().verify(b"", &sig).unwrap();
+            key.public_key()
+                .verify(b"", crate::signature::Signature(&sig))
+                .unwrap();
         })
         .unwrap()
         .join()
@@ -461,7 +473,7 @@ fn decoder_mutations() {
                             .is_err()
                     );
                 } else {
-                    assert!(pk.verify(b"", &bytes).is_err());
+                    assert!(pk.verify(b"", crate::signature::Signature(&bytes)).is_err());
                 }
                 bytes[i] ^= 1 << (i % 8);
             }

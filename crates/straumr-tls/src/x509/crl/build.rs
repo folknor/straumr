@@ -106,9 +106,10 @@ impl CrlBuilder {
     /// for the mandatory authority key identifier (RFC 5280 §5.2.1).
     pub fn prepare(
         self,
-        sig_alg: SignatureAlgId,
+        sig_alg: SignatureAlgorithm,
         issuer_ski: &KeyIdentifier,
     ) -> Result<PreparedCrl, Error> {
+        crate::x509::signer::check_issuance(sig_alg)?;
         let algid = sig_alg.algorithm_identifier();
         let tbs = encode_tbs_cert_list(
             self.issuer.encoded(),
@@ -136,7 +137,7 @@ impl CrlBuilder {
 /// signature to obtain the complete [`CertificateRevocationList`].
 pub struct PreparedCrl {
     pub(super) tbs: Vec<u8>,
-    pub(super) algorithm: SignatureAlgId,
+    pub(super) algorithm: SignatureAlgorithm,
     entries: usize,
 }
 
@@ -148,7 +149,7 @@ impl PreparedCrl {
         signer: &crate::x509::CertSigner<'_>,
         rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<CertificateRevocationList, CrlError> {
-        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
         self.finish(&signature)
     }
 
@@ -161,7 +162,7 @@ impl PreparedCrl {
 
     /// Assembles the final `CertificateList` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoding as documented on
-    /// the [`SignatureAlgId`] variant).
+    /// the [`SignatureAlgorithm`] variant).
     /// Checks structure without verifying the signature. The list was already
     /// built locally, so no input budget can refuse it after signing.
     pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {

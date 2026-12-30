@@ -13,7 +13,7 @@ use super::{
     CertificateMessageLimit, CertificateVerifier, ClientAuth, CrlStore, Error, Identity, KeyLog,
     RecordSizeLimit, RootCertStore, WallClock,
 };
-use crate::signature_registry::{Use, find_by_tls_scheme, operation};
+use crate::signature_registry::{Use, find_by_tls_scheme};
 use crate::x509::Time;
 use alloc::{sync::Arc, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
@@ -183,59 +183,36 @@ impl EngineIdentity {
         }
     }
 
-    /// One that no policy was asked about, and whose certificates need not be any.
+    /// Engine fixtures allow all implemented schemes. Even malformed chain
+    /// fixtures use the production selection path with a concrete key.
     #[cfg(test)]
-    pub(crate) fn from_key(chain: crate::tls::CertChain, key: SigningKey) -> Self {
-        let form = key.leaf_form(chain.as_slice());
-        Self {
-            signing: super::policy::SigningSchemes {
-                tls12: key
-                    .public_key()
-                    .as_ref()
-                    .and_then(super::crypto::SigKind::of)
-                    .and_then(|kind| {
-                        super::policy::Capability::new(
-                            kind,
-                            key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
-                        )
-                    }),
-                tls13: super::policy::Capability::new(
-                    super::policy::Source13::of(&key),
-                    key.schemes(ProtocolVersion::TLSv1_3, Some(form)),
-                ),
-            },
-            needed: super::shown::ShownChain::of(&super::shown::read_chain(chain.as_slice()))
-                .unwrap()
-                .schemes(),
-            leaf: None,
-            chain,
-            key: Arc::new(key),
-            insists: false,
-        }
+    pub(crate) fn from_key(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        use crate::signature_registry::{AlgorithmId, SignaturePolicy};
+        let policy = AlgorithmId::ALL
+            .iter()
+            .fold(SignaturePolicy::empty().with_min_rsa_bits(256), |p, &id| {
+                p.permit(id)
+            });
+        let identity = Identity::new(chain.clone(), key.clone())
+            .unwrap_or_else(|_| Identity::unchecked(chain, key));
+        let signing =
+            super::policy::SigningSchemes::new(Some(&identity), super::Versions::Both, &policy);
+        Self::new(&identity, signing)
     }
 
     #[cfg(test)]
     pub(crate) fn with_rsa(chain: Vec<Vec<u8>>, key: RsaPrivateKey) -> Self {
-        Self::from_key(
-            crate::tls::CertChain::new(chain).unwrap(),
-            SigningKey::Rsa(key),
-        )
+        Self::from_key(chain, SigningKey::Rsa(key))
     }
 
     #[cfg(test)]
     pub(crate) fn with_ecdsa(chain: Vec<Vec<u8>>, key: EcdsaPrivateKey) -> Self {
-        Self::from_key(
-            crate::tls::CertChain::new(chain).unwrap(),
-            SigningKey::Ecdsa(key),
-        )
+        Self::from_key(chain, SigningKey::Ecdsa(key))
     }
 
     #[cfg(test)]
     pub(crate) fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
-        Self::from_key(
-            crate::tls::CertChain::new(chain).unwrap(),
-            SigningKey::External { schemes },
-        )
+        Self::from_key(chain, SigningKey::External { schemes })
     }
 
     /// What to sign a handshake of `version` with, for a peer that takes `offered`. With
@@ -266,7 +243,7 @@ impl EngineIdentity {
         &self,
         scheme: SignatureScheme,
         content: &[u8],
-        signature: &[u8],
+        signature: straumr_crypto::signature::Signature<'_>,
     ) -> Result<(), Error> {
         #[cfg(test)]
         let Some(leaf) = &self.leaf else {
@@ -277,11 +254,11 @@ impl EngineIdentity {
         // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
         // scheme was chosen. The message has 16 bits for the length.
         let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
-            .filter(|&algorithm| operation(Use::Handshake, algorithm, leaf).is_some())
-            .filter(|_| u16::try_from(signature.len()).is_ok())
+            .and_then(|algorithm| algorithm.with_key(leaf))
+            .filter(|_| u16::try_from(signature.0.len()).is_ok())
             .ok_or(Error::OwnSignatureInvalid)?;
         algorithm
-            .verify(leaf, content, signature)
+            .verify(content, signature)
             .map_err(|_| Error::OwnSignatureInvalid)
     }
 

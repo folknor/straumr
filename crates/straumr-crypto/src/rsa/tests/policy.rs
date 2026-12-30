@@ -94,9 +94,13 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
     assert_eq!(&*sk1.to_pkcs1_pem(), RSA512_PKCS1);
     assert_eq!(&*sk8.to_pkcs8_pem(), RSA512_PKCS8);
 
-    pk.verify_pkcs1v15::<Sha256>(b"hello", &ossl_sig).unwrap();
+    pk.verify_pkcs1v15::<Sha256>(b"hello", crate::signature::Signature(&ossl_sig))
+        .unwrap();
     assert_eq!(sk8.sign_pkcs1v15::<Sha256>(b"hello").unwrap(), ossl_sig);
-    assert!(pk.verify_pkcs1v15::<Sha256>(b"hellO", &ossl_sig).is_err());
+    assert!(
+        pk.verify_pkcs1v15::<Sha256>(b"hellO", crate::signature::Signature(&ossl_sig))
+            .is_err()
+    );
 
     // The DER entry points and the raw-component constructor agree.
     let pk2 = RsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();

@@ -193,7 +193,10 @@ fn signature(data: &[u8], marks: &mut Marks) {
     let (fixture, _, edits) = select(data);
     let key = fixture.key.public_key();
     for input in [data, &edited(&fixture.signature, edits)] {
-        if key.verify(b"m", input).is_ok() {
+        if key
+            .verify(b"m", straumr_crypto::signature::Signature(input))
+            .is_ok()
+        {
             assert_eq!(input.len(), key.parameter_set().signature_len());
             marks.reached("verified");
         }

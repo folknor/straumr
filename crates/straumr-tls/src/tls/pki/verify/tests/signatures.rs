@@ -53,7 +53,7 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
     use straumr_crypto::keys::PssRestriction;
     use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
     let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
-    let mismatch = crate::x509::Error::UnsupportedAlgorithm;
+    let mismatch = crate::x509::Error::KeyMismatch;
     for key in [
         other,
         AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted),
@@ -596,7 +596,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         )
         .verify(&[leaf_v15.to_der().to_vec()])),
         Fault::at(
-            Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+            Reason::InvalidSignature(Some(crate::x509::Error::KeyMismatch)),
             crate::tls::ChainIndex(0)
         )
     );
@@ -650,7 +650,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         )
         .verify(&[leaf_direct.to_der().to_vec()])),
         Fault::at(
-            Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+            Reason::InvalidSignature(Some(crate::x509::Error::KeyMismatch)),
             crate::tls::ChainIndex(0)
         )
     );

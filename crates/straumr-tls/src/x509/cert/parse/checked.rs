@@ -372,10 +372,7 @@ fn check_empty_subject(status: CaStatus, usage: KeyUsage) -> Result<(), Error> {
 
 /// The caller applies its active key policy after structural decoding.
 fn read_subject_key(spki: SpkiRef<'_>) -> Result<AnyPublicKey, Error> {
-    Ok(AnyPublicKey::from_spki_der_with_rsa_policy(
-        spki.as_bytes(),
-        &straumr_crypto::rsa::RsaPolicy::LEGACY,
-    )?)
+    Ok(AnyPublicKey::parse_spki(spki.as_bytes())?)
 }
 
 /// Whether this crate can do what an extension asks of whoever relies on the certificate.

@@ -9,8 +9,8 @@
 //! that reads only the OID verifies under whatever profile it assumed. The
 //! [`SignatureAlgorithmIdentifier`] carries those parameters so dispatch
 //! ([`signature_registry::resolve`](crate::signature_registry::resolve()))
-//! can pick the registry entry for the *signature's* digest and hand its
-//! salt length to the verifier.
+//! fits the entire algorithm to the issuer key. The policy and the verifier
+//! both see the same digest, MGF1 digest and salt length.
 
 use straumr_crypto::algorithm_oid;
 
@@ -19,47 +19,16 @@ use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf};
 use straumr_crypto::keys::PssParamsError;
 use straumr_crypto::rsa::PssParams;
 
-/// The parameters a signature `AlgorithmIdentifier` carries, as far as they
-/// affect verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum SignatureParams {
-    /// No parameters that affect verification: absent (ECDSA) or the `NULL` the PKCS#1 v1.5 OIDs carry.
-    #[default]
-    None,
-    /// The `RSASSA-PSS-params` (RFC 4055 §3.1) following `id-RSASSA-PSS`:
-    /// the digest, the MGF1 digest and the salt length the signature was
-    /// made with. The trailer field can only be 1, or the identifier is refused.
-    RsaPss(PssParams),
-}
+use straumr_crypto::signature::SignatureAlgorithm;
 
-/// A signature `AlgorithmIdentifier` (RFC 5280 §4.1.1.2): the OID plus
-/// [`SignatureParams`].
-///
-/// Built by the X.509 parsers ([`Certificate::signature_algorithm`],
-/// [`CertificateRevocationList::signature_algorithm`],
-/// [`OcspResponse::signature_algorithm`],
-/// [`CertificationRequest::signature_algorithm`]) and consumed by
-/// [`signature_registry::verify`] / [`signature_registry::resolve`]. Callers
-/// that hold a bare OID for an algorithm without parameters use
-/// [`from_oid`](Self::from_oid); an `id-RSASSA-PSS` identifier always needs
-/// its parameters ([`rsa_pss`](Self::rsa_pss)) - RFC 4055 §3.1 requires
-/// them on a signature, and their DER defaults (SHA-1, salt 20) are not
-/// something this crate verifies.
-///
-/// [`Certificate::signature_algorithm`]: super::Certificate::signature_algorithm
-/// [`CertificateRevocationList::signature_algorithm`]: super::CertificateRevocationList::signature_algorithm
-/// [`OcspResponse::signature_algorithm`]: super::OcspResponse::signature_algorithm
-/// [`CertificationRequest::signature_algorithm`]: super::CertificationRequest::signature_algorithm
-/// [`signature_registry::verify`]: crate::signature_registry::verify()
-/// [`signature_registry::resolve`]: crate::signature_registry::resolve()
+/// The decoded algorithm or an unknown OID retained for inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignatureAlgorithmIdentifier<'a>(Identifier<Oid<'a>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Identifier<T> {
-    Plain(T),
-    Pss(PssParams),
+    Known(SignatureAlgorithm),
+    Unknown(T),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +37,8 @@ pub(crate) struct KeptAlgorithm(Identifier<OidBuf>);
 impl KeptAlgorithm {
     pub(crate) fn get(&self) -> SignatureAlgorithmIdentifier<'_> {
         SignatureAlgorithmIdentifier(match &self.0 {
-            Identifier::Plain(oid) => Identifier::Plain(oid.as_oid()),
-            Identifier::Pss(params) => Identifier::Pss(*params),
+            Identifier::Unknown(oid) => Identifier::Unknown(oid.as_oid()),
+            Identifier::Known(algorithm) => Identifier::Known(*algorithm),
         })
     }
 }
@@ -77,95 +46,61 @@ impl KeptAlgorithm {
 impl<'a> SignatureAlgorithmIdentifier<'a> {
     pub(crate) fn keep(self) -> KeptAlgorithm {
         KeptAlgorithm(match self.0 {
-            Identifier::Plain(oid) => Identifier::Plain(oid.into()),
-            Identifier::Pss(params) => Identifier::Pss(params),
+            Identifier::Unknown(oid) => Identifier::Unknown(oid.into()),
+            Identifier::Known(algorithm) => Identifier::Known(algorithm),
         })
     }
 
-    /// A parameterless identifier. RSASSA-PSS requires [Self::rsa_pss].
+    /// An OID that needs no parameters.
     pub fn from_oid(oid: Oid<'a>) -> Result<Self, Error> {
         if oid == algorithm_oid::ID_RSASSA_PSS {
             return Err(Error::UnsupportedAlgorithm);
         }
-        Ok(Self(Identifier::Plain(oid)))
+        Ok(Self(
+            SignatureAlgorithm::from_oid(oid).map_or(Identifier::Unknown(oid), Identifier::Known),
+        ))
     }
 
-    /// `id-RSASSA-PSS` with explicit `RSASSA-PSS-params`.
+    /// A PSS identifier with exact parameters.
     pub fn rsa_pss(params: PssParams) -> Self {
-        Self(Identifier::Pss(params))
+        Self(Identifier::Known(SignatureAlgorithm::Pss(params)))
     }
 
-    /// Decodes one DER `AlgorithmIdentifier` TLV (`SEQUENCE { OID,
-    /// parameters OPTIONAL }`).
-    ///
-    /// `id-RSASSA-PSS` parameters go through the strict RFC 4055 decoder
-    /// shared with SPKIs ([`AnyPublicKey::from_spki_der`]): absent parameters
-    /// (or an empty SEQUENCE, whose DER defaults are SHA-1 / MGF1-SHA-1 /
-    /// salt 20), any digest other than SHA-256/384/512, or a MGF other than
-    /// MGF1 is [`Error::UnsupportedAlgorithm`]; a `trailerField` other than
-    /// 1 and a `saltLength` that writes its default out are
-    /// [`Error::Malformed`] with that rule, and trailing junk a DER error. The RFC 8702
-    /// `id-RSASSA-PSS-SHAKE128` / `-SHAKE256` identifiers must carry no
-    /// parameters at all (§3.1).
-    ///
-    /// The other identifiers carry nothing a verifier reads, but their
-    /// grammar is still checked: a PKCS#1 v1.5 identifier (the pkcs-1 arc,
-    /// `sha256WithRSAEncryption` and kin) takes `NULL` or nothing (RFC 4055
-    /// §5, RFC 3279 §2.2.1); ECDSA (RFC 5758 §3.2), and EdDSA (RFC 8410 §3)
-    /// MUST omit the field, so anything after the
-    /// OID is a DER error. Two verifiers can then never read different
-    /// parameters from the same bytes.
-    ///
-    /// [`AnyPublicKey::from_spki_der`]: straumr_crypto::keys::AnyPublicKey::from_spki_der
+    /// Decode one complete DER identifier.
     pub fn from_der(der: &'a [u8]) -> Result<Self, Error> {
         Self::read(&AlgorithmIdentifier::from_der(der)?)
     }
 
-    /// [`from_der`](Self::from_der) for whoever has read the structure around it.
-    pub(crate) fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
-        let oid = algorithm.oid();
-        if oid == algorithm_oid::ID_RSASSA_PSS {
-            // RFC 4055 §3.1: a signature AlgorithmIdentifier MUST carry
-            // RSASSA-PSS-params; absent ones would mean the SHA-1
-            // defaults, which the crate does not implement.
-            if algorithm.raw_parameters().is_none() {
-                return Err(Error::UnsupportedAlgorithm);
-            }
-            Ok(Self::rsa_pss(
-                PssParams::from_algorithm(algorithm).map_err(in_signature)?,
-            ))
-        } else {
-            // All of pkcs-1 but RSASSA-PSS has a `NULL` or nothing, and only that has one.
-            if is_directly_below(oid, oid::PKCS1_ARC) {
-                algorithm.null_or_nothing()?;
-            } else {
-                algorithm.no_parameters()?;
-            }
-            Self::from_oid(oid)
+    pub(crate) fn read(id: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
+        Ok(Self(
+            SignatureAlgorithm::read(id)
+                .map_err(in_signature)?
+                .map_or(Identifier::Unknown(id.oid()), Identifier::Known),
+        ))
+    }
+
+    /// Algorithm including all parameters, if supported.
+    pub fn algorithm(&self) -> Option<SignatureAlgorithm> {
+        match self.0 {
+            Identifier::Known(a) => Some(a),
+            Identifier::Unknown(_) => None,
         }
     }
 
-    /// The algorithm OID.
+    /// The original OID, including for unknown algorithms.
     pub fn oid(&self) -> Oid<'a> {
         match self.0 {
-            Identifier::Plain(oid) => oid,
-            Identifier::Pss(_) => algorithm_oid::ID_RSASSA_PSS,
+            Identifier::Known(a) => a.oid(),
+            Identifier::Unknown(oid) => oid,
         }
     }
 
-    /// The parameters.
-    pub fn params(&self) -> SignatureParams {
-        self.pss_params()
-            .copied()
-            .map_or(SignatureParams::None, SignatureParams::RsaPss)
-    }
-
-    /// The `RSASSA-PSS-params`, when this is an `id-RSASSA-PSS` identifier
-    /// that carries them.
+    /// Exact RSA-PSS parameters.
     pub fn pss_params(&self) -> Option<&PssParams> {
-        match &self.0 {
-            Identifier::Pss(p) => Some(p),
-            Identifier::Plain(_) => None,
+        if let Identifier::Known(SignatureAlgorithm::Pss(p)) = &self.0 {
+            Some(p)
+        } else {
+            None
         }
     }
 }
@@ -177,13 +112,6 @@ fn in_signature(error: PssParamsError) -> Error {
         PssParamsError::UnsupportedAlgorithm => Error::UnsupportedAlgorithm,
         PssParamsError::Rule(rule) => PssField::Signature.breaks(rule),
     }
-}
-
-/// Whether `oid` has one arc more than `parent`, of whatever size.
-fn is_directly_below(oid: Oid<'_>, parent: Oid<'_>) -> bool {
-    oid.below(parent)
-        .and_then(<[u8]>::split_last)
-        .is_some_and(|(_, before)| before.iter().all(|octet| octet & 0x80 != 0))
 }
 
 /// Whether the signature that `algorithm` names rests on MD2, MD4, MD5 or
@@ -207,7 +135,7 @@ pub(crate) fn uses_broken_hash(algorithm: &AlgorithmIdentifier<'_>) -> Result<bo
         Some([2..=4 | 13 | 15 | 21 | 24 | 25 | 27..=29])
     );
     Ok(oiw
-        || matches!(oid.below(oid::PKCS1_ARC), Some([2..=5]))
+        || matches!(oid.below(algorithm_oid::PKCS1_ARC), Some([2..=5]))
         || matches!(oid, oid::DSA_WITH_SHA1 | oid::ECDSA_WITH_SHA1))
 }
 
@@ -436,7 +364,10 @@ mod tests {
             encode_sequence(&[encode_oid(algorithm_oid::SHA256_WITH_RSA), encode_null()].concat());
         let alg = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
         assert_eq!(alg.oid(), algorithm_oid::SHA256_WITH_RSA);
-        assert_eq!(alg.params(), SignatureParams::None);
+        assert_eq!(
+            alg.algorithm(),
+            Some(SignatureAlgorithm::RsaPkcs1(HashId::Sha256))
+        );
         assert!(alg.pss_params().is_none());
         assert_eq!(
             alg,
@@ -456,7 +387,7 @@ mod tests {
             SignatureAlgorithmIdentifier::from_der(&encode_sequence(
                 &[encode_oid(o), params.to_vec()].concat(),
             ))
-            .map(|alg| assert_eq!((alg.oid(), alg.params()), (o, SignatureParams::None)))
+            .map(|alg| assert_eq!((alg.oid(), alg.pss_params()), (o, None)))
         };
         // PKCS#1 v1.5: absent or NULL, nothing more.
         assert!(with(algorithm_oid::SHA256_WITH_RSA, &[]).is_ok());

@@ -156,6 +156,12 @@ impl AnyPublicKey {
         Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
     }
 
+    /// Decode under structural bounds for a caller applying its own
+    /// strength policy. Admission must happen before authentication.
+    pub fn parse_spki(der: &[u8]) -> Result<Self, PublicKeyError> {
+        Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::LEGACY)
+    }
+
     /// [`from_spki_der`](Self::from_spki_der) with an RSA key
     /// (`rsaEncryption` or `id-RSASSA-PSS`) held to `rsa` instead of
     /// [`RsaPolicy::DEFAULT`]. [`RsaPolicy::LEGACY`] reads keys down to 256

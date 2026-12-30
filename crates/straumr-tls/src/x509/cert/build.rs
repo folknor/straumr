@@ -10,7 +10,7 @@ use crate::x509::fault::{ExtensionsField, NameField};
 use crate::x509::oid;
 use crate::x509::{
     AuthorizedRequest, CertSigner, DeclaredRole, Error, Extension, Fault, GeneralName, Name,
-    SerialNumber, SignatureAlgId, ToName, Validity,
+    SerialNumber, SignatureAlgorithm, ToName, Validity,
 };
 #[cfg(test)]
 use straumr_crypto::der::encode_bit_string;
@@ -319,7 +319,7 @@ fn default_extensions(
 /// signature to obtain the complete [`Certificate`].
 pub struct PreparedCertificate {
     tbs: Vec<u8>,
-    algorithm: SignatureAlgId,
+    algorithm: SignatureAlgorithm,
 }
 
 impl PreparedCertificate {
@@ -330,7 +330,7 @@ impl PreparedCertificate {
         signer: &crate::x509::CertSigner<'_>,
         rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<Certificate, Error> {
-        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
         self.finish(&signature)
     }
 
@@ -342,7 +342,7 @@ impl PreparedCertificate {
     /// (RFC 5280 §4.1.2.2), a name that is blank or has a character that it cannot
     /// hold, and what [`check_extensions`] finds in a `subjectAltName`.
     fn new(
-        algorithm: SignatureAlgId,
+        algorithm: SignatureAlgorithm,
         issuer: &Name,
         subject: &Name,
         subject_key: &AnyPublicKey,
@@ -350,6 +350,7 @@ impl PreparedCertificate {
         serial: SerialNumber,
         extensions: &[Extension],
     ) -> Result<Self, Error> {
+        crate::x509::signer::check_issuance(algorithm)?;
         let algid = algorithm.algorithm_identifier();
         let serial = serial.for_issuance()?;
         issuer.check_for_signing(NameField::Issuer)?;
@@ -377,7 +378,7 @@ impl PreparedCertificate {
 
     /// Assembles the final `Certificate` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoded as documented on
-    /// the [`SignatureAlgId`] variant).
+    /// the [`SignatureAlgorithm`] variant).
     ///
     /// An empty one is [`Error::Malformed`]. Whether it is a signature by the CA's
     /// key is not checked: [`Certificate::verify_signature_with`] does.
@@ -535,7 +536,7 @@ impl Certificate {
 
     /// Prepare the same grant for signing outside the process.
     pub fn prepare_general<S: Into<SerialNumber>>(
-        sig_alg: SignatureAlgId,
+        sig_alg: SignatureAlgorithm,
         request: Issue<'_, S>,
     ) -> Result<PreparedCertificate, Error> {
         let Issue {
@@ -635,7 +636,7 @@ impl Certificate {
     /// `signature` field and the outer `signatureAlgorithm`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
-        sig_alg: SignatureAlgId,
+        sig_alg: SignatureAlgorithm,
         issuer: &dyn ToName,
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
@@ -708,7 +709,7 @@ impl Certificate {
 
     /// Prepare an approved request for external signing.
     pub fn prepare_from_csr(
-        sig_alg: SignatureAlgId,
+        sig_alg: SignatureAlgorithm,
         issuer: &dyn ToName,
         approved: AuthorizedRequest<'_>,
         validity: &Validity,

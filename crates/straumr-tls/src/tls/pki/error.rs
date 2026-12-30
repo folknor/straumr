@@ -8,6 +8,7 @@ use straumr_diagnostics::{CertificateRejection, CrlRejection};
 impl From<SignatureRefusal> for CrlRejection {
     fn from(reason: SignatureRefusal) -> Self {
         match reason {
+            SignatureRefusal::Mismatch => Self::InvalidSignature,
             SignatureRefusal::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
             SignatureRefusal::DisallowedAlgorithm => Self::DisallowedAlgorithm,
             SignatureRefusal::DisallowedKey => Self::DisallowedKey,

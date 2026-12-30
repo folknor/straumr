@@ -1128,6 +1128,10 @@ impl Verifier<'_> {
             .map_err(|fault| match fault {
                 // The child is signed well enough. An anchor's key is only held
                 // to the policy here, a candidate's was before.
+                SignatureFault::Refused(SignatureRefusal::Mismatch) => Fault::at(
+                    Reason::InvalidSignature(Some(crate::x509::Error::KeyMismatch)),
+                    child.id.position(),
+                ),
                 SignatureFault::Refused(SignatureRefusal::DisallowedKey) => {
                     Fault::at(Reason::DisallowedKey, issuer.position)
                 }

@@ -1,49 +1,13 @@
-//! ECDSA signatures: a DER-encoded `Ecdsa-Sig-Value` per RFC 5480, in X.509 as in the
-//! handshakes of TLS.
-//!
-//! The X.509 OID `ecdsa-with-SHA-N` does not pin the curve, and neither do the schemes of TLS
-//! 1.2: the curve is that of the key. TLS 1.3 binds one curve to each scheme, and a policy
-//! permits pairs of curve and hash. The modern default permits all nine pairs for chains, and
-//! for handshakes SHA-256 and SHA-384 with either P-256 or P-384.
-
-use crate::x509::Error;
-use straumr_crypto::ec::{CurveId, EcPublicKey, EcdsaSignature};
-use straumr_crypto::hash::HashId;
-use straumr_crypto::keys::AnyPublicKey;
-
-/// The ECDSA key inside `key` - on `curve` when one is named, on any
-/// supported curve otherwise.
-fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&EcPublicKey, Error> {
-    match key {
-        AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| c == k.curve()) => Ok(k),
-        AnyPublicKey::Ecdsa(_)
-        | AnyPublicKey::Rsa(_)
-        | AnyPublicKey::RsaPss(..)
-        | AnyPublicKey::X25519(_)
-        | AnyPublicKey::MlDsa(_) => Err(Error::UnsupportedAlgorithm),
-    }
-}
-
-/// Verifies over `hash`, by a key on `curve` if one is named.
-pub(super) fn verify(
-    curve: Option<CurveId>,
-    hash: HashId,
-    key: &AnyPublicKey,
-    message: &[u8],
-    signature: &[u8],
-) -> Result<(), Error> {
-    let key = ecdsa_key(key, curve)?;
-    let signature = EcdsaSignature::from_der(signature, key.curve()).map_err(Error::EcSignature)?;
-    straumr_crypto::with_digest!(hash, D => key.verify::<D>(message, &signature)).map_err(Error::Ec)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::signature_registry::verify_named;
     use crate::signature_registry::{SignaturePolicy, find_by_oid};
+    use crate::x509::Error;
     use straumr_crypto::algorithm_oid;
-    use straumr_crypto::ec::EcdsaPrivateKey;
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::hash::Sha256;
+    use straumr_crypto::keys::AnyPublicKey;
+    use straumr_crypto::signature::Signature;
 
     #[test]
     fn ecdsa_p256_sha256_verify_via_registry() {
@@ -53,13 +17,13 @@ mod tests {
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
 
         let algo = crate::signature_registry::AlgorithmId::EcdsaP256Sha256;
-        algo.verify(&pk, b"hi", &sig).unwrap();
+        verify_named(algo, &pk, b"hi", Signature(&sig)).unwrap();
         assert_eq!(
-            algo.verify(&pk, b"other", &sig),
+            verify_named(algo, &pk, b"other", Signature(&sig)),
             Err(Error::Ec(straumr_crypto::ec::VerificationFailed))
         );
         assert_eq!(
-            algo.verify(&pk, b"hi", &sig[..1]),
+            verify_named(algo, &pk, b"hi", Signature(&sig[..1])),
             Err(Error::EcSignature(straumr_crypto::ec::SignatureError::Der(
                 straumr_crypto::der::Error::Truncated
             )))
@@ -71,7 +35,7 @@ mod tests {
             by_oid,
             crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve
         );
-        by_oid.verify(&pk, b"hi", &sig).unwrap();
+        verify_named(by_oid, &pk, b"hi", Signature(&sig)).unwrap();
     }
 
     /// Curves are permitted by name and by use: P-521 signs certificates and no
@@ -93,9 +57,12 @@ mod tests {
                 (Id::EcdsaSha512AnyCurve, true),
             ] {
                 let algo = id;
-                assert!(modern.permits(Use::Chain, algo, &key), "{curve:?} {id}");
+                assert!(
+                    modern.permits_name(Use::Chain, algo, &key),
+                    "{curve:?} {id}"
+                );
                 assert_eq!(
-                    modern.permits(Use::Handshake, algo, &key),
+                    modern.permits_name(Use::Handshake, algo, &key),
                     handshakes && !sha512,
                     "{curve:?} {id}"
                 );
@@ -114,8 +81,8 @@ mod tests {
         let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         let algo = crate::signature_registry::AlgorithmId::EcdsaP384Sha384;
         assert_eq!(
-            algo.verify(&pk, b"hi", &sig).err(),
-            Some(Error::UnsupportedAlgorithm)
+            verify_named(algo, &pk, b"hi", Signature(&sig)).err(),
+            Some(Error::KeyMismatch)
         );
         let rsa = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
         for id in [
@@ -123,8 +90,8 @@ mod tests {
             crate::signature_registry::AlgorithmId::EcdsaP256Sha256,
         ] {
             assert_eq!(
-                id.verify(&rsa, b"hi", &sig).err(),
-                Some(Error::UnsupportedAlgorithm),
+                verify_named(id, &rsa, b"hi", Signature(&sig)).err(),
+                Some(Error::KeyMismatch),
                 "{id}"
             );
         }

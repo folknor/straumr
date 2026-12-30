@@ -247,6 +247,7 @@ macro_rules! faults {
 faults! {
     Unspecified => "Unspecified",
     Entropy => "Entropy",
+    KeyMismatch => "KeyMismatch",
     UnsupportedAlgorithm => "UnsupportedAlgorithm",
     DisallowedAlgorithm => "DisallowedAlgorithm",
     DisallowedKey => "DisallowedKey",

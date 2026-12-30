@@ -7,7 +7,7 @@ use super::pki::StapledCrl;
 use super::shown::{ShownChain, read_chain};
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
-use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme};
+use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls12};
 #[cfg(test)]
 use crate::x509::Certificate;
 #[cfg(test)]
@@ -151,14 +151,13 @@ pub struct Identity {
 fn chain_member_in_tls12(
     cert: &crate::x509::CertificateInspection,
 ) -> Result<bool, crate::x509::Error> {
-    use straumr_crypto::mldsa::ParameterSet;
     let signature = cert.signature_algorithm_oid()?;
     cert.issuer()?;
     cert.validity()?;
     cert.subject()?;
     let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?.as_bytes())?;
     let subject = spki.algorithm().oid();
-    Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
+    Ok(in_tls12(signature) && in_tls12(subject))
 }
 
 /// Why a requested version cannot use this identity.
@@ -246,12 +245,9 @@ impl Identity {
         signer: Arc<dyn HandshakeSigner>,
     ) -> Result<Self, ConfigError> {
         // Our own key: it is only compared, so its size does not matter here.
-        let declared = signer.public_key_spki().map(|spki| {
-            AnyPublicKey::from_spki_der_with_rsa_policy(
-                &spki,
-                &straumr_crypto::rsa::RsaPolicy::LEGACY,
-            )
-        });
+        let declared = signer
+            .public_key_spki()
+            .map(|spki| AnyPublicKey::parse_spki(&spki));
         let declared = declared
             .transpose()
             .map_err(|error| ConfigError::SignerKey(error.into()))?;
@@ -307,10 +303,14 @@ impl Identity {
             let index = IdentityIndex(index);
             let (eligible, broken) = match strict {
                 Ok(cert) => {
-                    use straumr_crypto::mldsa::ParameterSet;
-                    let signature = cert.fields.signed.algorithm().oid();
-                    let allowed = ParameterSet::from_oid(signature).is_none()
-                        && !matches!(cert.key, straumr_crypto::keys::AnyPublicKey::MlDsa(_));
+                    let allowed = in_tls12(cert.fields.signed.algorithm().oid())
+                        && match &cert.key {
+                            AnyPublicKey::MlDsa(key) => in_tls12(key.parameter_set().oid()),
+                            AnyPublicKey::Rsa(_)
+                            | AnyPublicKey::RsaPss(..)
+                            | AnyPublicKey::Ecdsa(_)
+                            | AnyPublicKey::X25519(_) => true,
+                        };
                     (Ok(allowed), cert.fields.broken_hash)
                 }
                 Err(error) => {
@@ -359,9 +359,7 @@ impl Identity {
                 for scheme in schemes {
                     if !usable.contains(&scheme)
                         && find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
-                            .and_then(|id| {
-                                crate::signature_registry::operation(Use::Handshake, id, &leaf)
-                            })
+                            .and_then(|id| id.with_key(&leaf))
                             .is_some()
                     {
                         usable.push(scheme);
@@ -488,12 +486,7 @@ impl Identity {
         }
         // Intrinsic preferences first. The registry binds each operation to the
         // checked leaf, including its RSA family and PSS restrictions.
-        let mut schemes = self.key.preferences(version);
-        schemes.retain(|&scheme| {
-            find_by_tls_scheme(version, Use::Handshake, scheme)
-                .is_some_and(|algo| policy.permits(Use::Handshake, algo, &self.leaf))
-        });
-        schemes
+        self.key.schemes(version, &self.leaf, policy)
     }
 
     /// An identity whose leaf is somebody else's or no certificate at all, to see what

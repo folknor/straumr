@@ -378,7 +378,7 @@ impl CertificateInspection {
         // A pure comparison against a key the caller already holds, so the
         // small-RSA floor of the default parser protects nothing here.
         let certified =
-            self.subject_public_key_with_rsa_policy(&straumr_crypto::rsa::RsaPolicy::LEGACY)?;
+            straumr_crypto::keys::AnyPublicKey::parse_spki(self.spki_der()?.as_bytes())?;
         Ok(certifies(&certified, key))
     }
 

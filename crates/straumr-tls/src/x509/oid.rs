@@ -27,8 +27,6 @@ pub const CERTIFICATE_ISSUER: Oid<'static> = straumr_crypto::oid!(2, 5, 29, 29);
 /// (RFC 5280 §5.3.2). Recognized and ignored.
 pub const INVALIDITY_DATE: Oid<'static> = straumr_crypto::oid!(2, 5, 29, 24);
 
-/// `pkcs-1` (1.2.840.113549.1.1), the arc of the RSA signatures.
-pub(crate) const PKCS1_ARC: Oid<'static> = straumr_crypto::oid!(1, 2, 840, 113549, 1, 1);
 /// The arc of the algorithms that the OSI implementors' workshop named
 /// (1.3.14.3.2), still found in old certificates.
 pub(crate) const OIW: Oid<'static> = straumr_crypto::oid!(1, 3, 14, 3, 2);

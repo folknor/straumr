@@ -39,7 +39,8 @@ fn openssl() {
                 "pkeyutl", "-sign", "-rawin", "-inkey", "sk", "-keyform", "DER", "-in", "msg",
             ];
             let theirs = run(set.signature_len(), &args);
-            pk.verify(msg, &theirs).unwrap();
+            pk.verify(msg, crate::signature::Signature(&theirs))
+                .unwrap();
             let ours = key.try_sign(&mut drbg(b"mldsa", b"sign"), msg).unwrap();
             write("sig", &ours);
             run(

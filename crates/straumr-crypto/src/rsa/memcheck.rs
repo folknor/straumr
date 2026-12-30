@@ -80,7 +80,7 @@ fn sign(key: &RsaPrivateKey) {
         assert_eq!(lengths[1], signature.len());
         assert_eq!(hidden(&signature), 0);
         public
-            .verify_pkcs1v15::<Sha256>(b"message", &signature)
+            .verify_pkcs1v15::<Sha256>(b"message", crate::signature::Signature(&signature))
             .unwrap();
     }
     let pss = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
@@ -88,7 +88,8 @@ fn sign(key: &RsaPrivateKey) {
     assert!(count >= 1);
     assert_eq!(lengths[1], signature.len());
     assert_eq!(hidden(&signature), 0);
-    pss.verify(public, b"message", &signature).unwrap();
+    pss.verify(public, b"message", crate::signature::Signature(&signature))
+        .unwrap();
 }
 
 #[test]

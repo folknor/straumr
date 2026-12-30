@@ -682,9 +682,15 @@ impl Key {
 
     /// Whether `signature` is one of `content` by this key and `scheme`, which that version of TLS has
     /// for such a key (RFC 8446 section 4.2.3, and the ML-DSA draft for TLS).
-    fn has_signed(&self, scheme: [u8; 2], tls13: bool, content: &[u8], signature: &[u8]) -> bool {
+    fn has_signed(
+        &self,
+        scheme: [u8; 2],
+        tls13: bool,
+        content: &[u8],
+        signature: straumr_crypto::signature::Signature<'_>,
+    ) -> bool {
         match (self, scheme) {
-            (Self::Ecdsa(key), [4, 3]) => EcdsaSignature::from_der(signature, CurveId::P256)
+            (Self::Ecdsa(key), [4, 3]) => EcdsaSignature::from_der(signature.0, CurveId::P256)
                 .is_ok_and(|signature| {
                     let key = key.public_key();
                     key.verify::<Sha256>(content, &signature).is_ok()
@@ -729,5 +735,10 @@ pub fn is_signed(signed: &[u8], key: &Key, tls13: bool, content: &[u8]) -> bool 
         return false;
     };
     usize::from(u16::from_be_bytes([*high, *low])) == signature.len()
-        && key.has_signed([*first, *second], tls13, content, signature)
+        && key.has_signed(
+            [*first, *second],
+            tls13,
+            content,
+            straumr_crypto::signature::Signature(signature),
+        )
 }

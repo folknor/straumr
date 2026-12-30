@@ -35,7 +35,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
         assert_eq!(issue(number.clone()), Err(Error::Malformed(fault)));
         assert!(matches!(
             Certificate::prepare(
-                SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+                SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
                 &name,
                 &name,
                 &signer.public_key(),
@@ -495,7 +495,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
     let validity = validity();
     let issue = |issuer: &DistinguishedName, subject: &DistinguishedName, serial, exts: &[_]| {
         let prepared = Certificate::prepare(
-            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             issuer,
             subject,
             &public,
@@ -546,7 +546,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
             issued.err(),
             Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
         );
-        let algorithm = SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384);
+        let algorithm = SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384);
         let prepared = Certificate::prepare(algorithm, issuer, subject, &public, &validity, 1, san);
         assert_eq!(
             prepared.err(),
@@ -594,7 +594,7 @@ fn an_unreadable_extension_hides_nothing() {
     let subject = DistinguishedName::common_name("leaf");
     let issue = |order: &Order| {
         let prepared = Certificate::prepare(
-            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &order.issuer,
             &subject,
             &order.public,
@@ -774,7 +774,7 @@ fn an_unreadable_extension_hides_nothing() {
         }
         // One that never got a signature is none.
         let prepared = Certificate::prepare(
-            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &sound.issuer,
             &subject,
             &sound.public,
@@ -851,7 +851,7 @@ fn what_a_ca_issues_has_its_exact_name() {
     let extensions = legacy_extensions(false, &sans);
     let request = CertificationRequest::create(&holder, &host, &sans).unwrap();
     let prepared = Certificate::prepare(
-        SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+        SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
         &name,
         &host,
         &public,

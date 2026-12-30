@@ -83,3 +83,6 @@ pub const ID_SHA512: Oid<'static> = crate::oid!(2, 16, 840, 1, 101, 3, 4, 2, 3);
 /// `id-mgf1` (1.2.840.113549.1.1.8) - the MGF1 mask generation function
 /// inside `RSASSA-PSS-params` (RFC 4055 §2.2).
 pub const ID_MGF1: Oid<'static> = crate::oid!(1, 2, 840, 113549, 1, 1, 8);
+
+/// `pkcs-1` (1.2.840.113549.1.1), the arc of the RSA signatures.
+pub const PKCS1_ARC: Oid<'static> = crate::oid!(1, 2, 840, 113549, 1, 1);

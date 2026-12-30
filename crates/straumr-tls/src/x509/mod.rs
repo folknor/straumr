@@ -112,13 +112,14 @@ pub use ocsp::{
     OcspSigner, OcspSingleResponse, PreparedOcsp, VerifiedStaple,
 };
 pub use sct::{
-    CheckedScts, CtLog, CtLogError, CtScheme, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct,
-    SctList, SctVerification,
+    CheckedScts, CtLog, CtLogError, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct, SctList,
+    SctVerification,
 };
 pub use serial::{CrlNumber, SerialNumber};
 pub(crate) use sigalg::KeptAlgorithm;
-pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
-pub use signer::{CertSigner, SignatureAlgId};
+pub use sigalg::SignatureAlgorithmIdentifier;
+pub use signer::CertSigner;
+pub use straumr_crypto::signature::SignatureAlgorithm;
 pub use time::{Time, Validity, ValidityError};
 
 use alloc::sync::Arc;
@@ -146,9 +147,10 @@ pub enum Error {
     /// Key generation, nonce generation or signing failed to obtain randomness
     /// or exhausted its retries.
     Entropy(straumr_crypto::rng::RngError),
-    /// An algorithm or a kind of key that this crate does not support, or an algorithm that
-    /// does not go with the key.
+    /// An algorithm or a kind of key that this crate does not support.
     UnsupportedAlgorithm,
+    /// This key cannot produce a signature with these parameters.
+    KeyMismatch,
     /// The [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) does not permit
     /// this signature algorithm. The signature was not checked.
     DisallowedAlgorithm,
@@ -286,12 +288,13 @@ impl core::fmt::Display for Error {
             Error::MlDsa(_) | Error::MlDsaKey(_) | Error::MlDsaSigning(_) => {
                 f.write_str("an ML-DSA key or signature cannot be used")
             }
-            Error::UnsupportedAlgorithm => f.write_str(
-                "the algorithm or the kind of key is not supported, or the two do not go together",
-            ),
+            Error::UnsupportedAlgorithm => {
+                f.write_str("the algorithm or the kind of key is not supported")
+            }
             Error::DisallowedAlgorithm => {
                 f.write_str("the signature policy does not permit the signature algorithm")
             }
+            Error::KeyMismatch => f.write_str("signature algorithm does not fit the key"),
             Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
             Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
             Error::DocumentLimit { bytes, records } => write!(

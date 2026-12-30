@@ -54,34 +54,60 @@ fn mgf1_default_and_mixed_digests() {
         .unwrap();
     assert_eq!(a, b);
     PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
-        .verify(&pk, b"m", &a)
+        .verify(&pk, b"m", crate::signature::Signature(&a))
         .unwrap();
-    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(&pk, b"m", &a).unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::verify_any_salt(
+        &pk,
+        b"m",
+        crate::signature::Signature(&a),
+    )
+    .unwrap();
 
     let sig = PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
         .sign(&sk, b"m", &mut drbg())
         .unwrap();
     PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
-        .verify(&pk, b"m", &sig)
+        .verify(&pk, b"m", crate::signature::Signature(&sig))
         .unwrap();
     PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
-        .verify(&pk, b"m", &sig)
+        .verify(&pk, b"m", crate::signature::Signature(&sig))
         .unwrap();
-    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(&pk, b"m", &sig).unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::verify_any_salt(
+        &pk,
+        b"m",
+        crate::signature::Signature(&sig),
+    )
+    .unwrap();
     assert_eq!(
-        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(
+            &pk,
+            b"m",
+            crate::signature::Signature(&sig)
+        ),
         Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
-        PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(
+            &pk,
+            b"m",
+            crate::signature::Signature(&sig)
+        ),
         Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
-        PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(
+            &pk,
+            b"m",
+            crate::signature::Signature(&sig)
+        ),
         Err(crate::rsa::VerifyError::Verification)
     );
     assert_eq!(
-        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
+        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(
+            &pk,
+            b"other",
+            crate::signature::Signature(&sig)
+        ),
         Err(crate::rsa::VerifyError::Verification)
     );
 }
@@ -105,14 +131,20 @@ fn reconstructed_public_key_verifies_signatures() {
     let mut r = crate::test_util::drbg(b"boxed-rsa", b"nonce");
 
     let s1 = key.sign_pkcs1v15::<Sha256>(b"hello").unwrap();
-    public.verify_pkcs1v15::<Sha256>(b"hello", &s1).unwrap();
-    assert!(public.verify_pkcs1v15::<Sha256>(b"other", &s1).is_err());
+    public
+        .verify_pkcs1v15::<Sha256>(b"hello", crate::signature::Signature(&s1))
+        .unwrap();
+    assert!(
+        public
+            .verify_pkcs1v15::<Sha256>(b"other", crate::signature::Signature(&s1))
+            .is_err()
+    );
 
     let s2 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
         .sign(&key, b"hello", &mut r)
         .unwrap();
     PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-        .verify(&public, b"hello", &s2)
+        .verify(&public, b"hello", crate::signature::Signature(&s2))
         .unwrap();
 }
 
@@ -189,7 +221,7 @@ fn unverifiable_private_op_fails_closed() {
     let key = rsa_test_key_a();
     let sig = key.sign_pkcs1v15::<Sha256>(b"broken key").unwrap();
     key.public_key()
-        .verify_pkcs1v15::<Sha256>(b"broken key", &sig)
+        .verify_pkcs1v15::<Sha256>(b"broken key", crate::signature::Signature(&sig))
         .unwrap();
 }
 
@@ -399,12 +431,13 @@ fn pss_refuses_a_value_above_the_encoded_message() {
     // At least one encoding in eight stays below the modulus with the bit added.
     let verdict = (0..256).find_map(|_| {
         let sig = spec.sign(&key, b"m", &mut rng).unwrap();
-        spec.verify(pk, b"m", &sig).unwrap();
+        spec.verify(pk, b"m", crate::signature::Signature(&sig))
+            .unwrap();
         let mut em = raw_public(pk, &sig).unwrap();
         assert_eq!((em.len(), em[0]), (129, 0));
         em[0] = 1;
         let sig = raw_private(&[0x5a; 16], &key, &em).ok()?;
-        Some(spec.verify(pk, b"m", &sig))
+        Some(spec.verify(pk, b"m", crate::signature::Signature(&sig)))
     });
     assert_eq!(verdict, Some(Err(crate::rsa::VerifyError::Verification)));
 }

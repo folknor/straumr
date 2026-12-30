@@ -34,7 +34,6 @@
 //! those for the byte layout.
 
 use alloc::vec::Vec;
-use straumr_crypto::algorithm_oid;
 
 use super::fault::SctField;
 use super::{Certificate, Error, Fault, ParseLimit, Time, oid};
@@ -103,10 +102,6 @@ impl LogId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CtTimestamp(pub u64);
 
-/// TLS hash and signature codes in wire order, including unknown pairs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CtScheme(pub [u8; 2]);
-
 #[derive(Clone, Copy)]
 enum Entry<'a> {
     Certificate(&'a [u8]),
@@ -129,7 +124,7 @@ pub struct Sct {
     /// `CtExtensions`: opaque, echoed verbatim into the signed structure.
     pub extensions: Vec<u8>,
     /// The TLS signature and hash pair.
-    pub scheme: CtScheme,
+    pub scheme: [u8; 2],
     /// The raw signature bytes (for ECDSA, a DER `Ecdsa-Sig-Value`; for RSA,
     /// the PKCS#1 v1.5 signature octets).
     pub signature: Vec<u8>,
@@ -395,7 +390,7 @@ fn parse_listed_sct(entry: &[u8]) -> Result<ListedSct, Error> {
         log_id: LogId(log_id),
         timestamp: CtTimestamp(timestamp),
         extensions,
-        scheme: CtScheme([sig_hash, sig_alg]),
+        scheme: [sig_hash, sig_alg],
         signature,
     }))
 }
@@ -485,16 +480,27 @@ impl Sct {
     /// Whether that goes with the key is for the registry to say. SHA-256 is the only
     /// `hash` that is taken. RFC 6962 §2.1.4 names it for RSA, and for ECDSA no other.
     fn verify_signature(&self, log: &CtLog, signed_data: &[u8]) -> Result<(), SctVerification> {
-        let sig_alg_oid = match self.scheme.0 {
-            [4, 1] => algorithm_oid::SHA256_WITH_RSA,
-            [4, 3] => algorithm_oid::ECDSA_WITH_SHA256,
-            [4, signature] => return Err(SctVerification::UnsupportedSignature(signature)),
-            [hash, _] => return Err(SctVerification::UnsupportedHash(hash)),
+        use crate::signature_registry::{SignatureScheme, Use, find_by_tls_scheme};
+        let [hash, signature] = self.scheme;
+        if hash != 4 {
+            return Err(SctVerification::UnsupportedHash(hash));
+        }
+        let scheme = match signature {
+            1 | 3 => SignatureScheme::from_codepoint(u16::from_be_bytes(self.scheme)),
+            _ => None,
         };
-        let sig_alg = super::SignatureAlgorithmIdentifier::from_oid(sig_alg_oid)
-            .map_err(SctVerification::BadSignature)?;
-        crate::signature_registry::verify(&log.key, &sig_alg, signed_data, &self.signature)
-            .map_err(SctVerification::BadSignature)
+        let id = scheme
+            .and_then(|s| {
+                find_by_tls_scheme(crate::tls::ProtocolVersion::TLSv1_2, Use::Handshake, s)
+            })
+            .ok_or(SctVerification::UnsupportedSignature(signature))?;
+        id.with_key(&log.key)
+            .ok_or(SctVerification::BadSignature(Error::KeyMismatch))?
+            .verify(
+                signed_data,
+                straumr_crypto::signature::Signature(&self.signature),
+            )
+            .map_err(|e| SctVerification::BadSignature(e.into()))
     }
 
     /// Whether a log of `logs` had signed this by `now`, for `entry`: a certificate, or
@@ -540,7 +546,7 @@ impl Sct {
         out.extend_from_slice(&self.timestamp.0.to_be_bytes());
         out.extend_from_slice(&extensions_len);
         out.extend_from_slice(&self.extensions);
-        out.extend_from_slice(&self.scheme.0);
+        out.extend_from_slice(&self.scheme);
         out.extend_from_slice(&signature_len);
         out.extend_from_slice(&self.signature);
         wire_len(out.len() - start, Fault::SctEntryLength)
@@ -693,7 +699,7 @@ fn debug_omits_payloads() {
         timestamp: CtTimestamp(42),
         extensions: alloc::vec![219;4096],
         signature: alloc::vec![219;4096],
-        scheme: CtScheme([4, 3]),
+        scheme: [4, 3],
     });
     let text = alloc::format!("{item:?} {item:#?}");
     assert!(text.len() < 512 && !text.contains("219"));

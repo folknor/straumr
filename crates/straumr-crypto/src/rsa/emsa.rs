@@ -33,7 +33,7 @@ pub(super) fn pkcs1_fits<D: Pkcs1Digest>(k: usize) -> bool {
     k >= pkcs1_required::<D>()
 }
 
-fn pkcs1_required<D: Pkcs1Digest>() -> usize {
+pub(super) fn pkcs1_required<D: Pkcs1Digest>() -> usize {
     D::DIGEST_INFO_PREFIX.len() + D::OUTPUT_LEN + 11
 }
 
@@ -241,6 +241,14 @@ fn mgf1_xor<D: Digest>(seed: &[u8], dst: &mut [u8]) {
     }
 }
 
+pub(super) fn pss_capacity<S: PssHasher>(em_bits: usize, salt_len: usize) -> crate::rsa::SignError {
+    crate::rsa::SignError::PssCapacity {
+        available: em_bits.div_ceil(8),
+        digest: S::H_LEN,
+        salt: salt_len,
+    }
+}
+
 /// EMSA-PSS-ENCODE (RFC 8017 §9.1.1): the encoded message, `em_bits.div_ceil(8)` octets
 /// long. `S` supplies the message hash and the MGF. `fill_salt` gets the place of the salt
 /// once there is known to be room.
@@ -255,11 +263,7 @@ pub(super) fn pss_encode<S: PssHasher>(
     salt_len: usize,
     fill_salt: impl FnOnce(&mut [u8]) -> Result<(), crate::rsa::SignError>,
 ) -> Result<Vec<u8>, crate::rsa::SignError> {
-    let capacity = crate::rsa::SignError::PssCapacity {
-        available: em_bits.div_ceil(8),
-        digest: S::H_LEN,
-        salt: salt_len,
-    };
+    let capacity = pss_capacity::<S>(em_bits, salt_len);
     let layout = PssLayout::new::<S>(em_bits, SaltMode::Exact(salt_len)).ok_or(capacity)?;
     let salt = layout.salt.ok_or(capacity)?;
     let mut em = vec![0; layout.width];
@@ -383,7 +387,7 @@ mod tests {
 
         // (a) valid signature verifies through the leading-octet drop path.
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(&pk, msg, &sig)
+            .verify(&pk, msg, crate::signature::Signature(&sig))
             .unwrap();
 
         // (b) s + n must be rejected.
@@ -393,7 +397,11 @@ mod tests {
             .unwrap();
         assert_ne!(mal, sig, "s + n must differ from s");
         assert_eq!(
-            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, msg, &mal),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(
+                &pk,
+                msg,
+                crate::signature::Signature(&mal)
+            ),
             Err(crate::rsa::VerifyError::Verification),
             "PSS s + n must be rejected (RSAVP1 step 1)"
         );
@@ -423,7 +431,9 @@ mod tests {
             let msg = i.to_be_bytes();
             let sig = key.sign_pkcs1v15::<Sha256>(&msg).unwrap();
             // Sanity: the honest signature verifies.
-            public.verify_pkcs1v15::<Sha256>(&msg, &sig).unwrap();
+            public
+                .verify_pkcs1v15::<Sha256>(&msg, crate::signature::Signature(&sig))
+                .unwrap();
 
             let s = BoxedUint::from_be_bytes(&sig);
             let sum = s.add(&n);
@@ -433,7 +443,7 @@ mod tests {
             let mal = sum.to_be_bytes(k).unwrap();
             assert_ne!(mal, sig);
             assert_eq!(
-                public.verify_pkcs1v15::<Sha256>(&msg, &mal),
+                public.verify_pkcs1v15::<Sha256>(&msg, crate::signature::Signature(&mal)),
                 Err(crate::rsa::VerifyError::Verification),
                 "s + n must be rejected (RSAVP1 step 1)"
             );

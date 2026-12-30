@@ -548,7 +548,7 @@ mod tests {
             (CertificateReason::InvalidSignature(None), 1),
             // Of a key of another kind than the signature.
             (
-                CertificateReason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+                CertificateReason::InvalidSignature(Some(crate::x509::Error::KeyMismatch)),
                 2,
             ),
             (

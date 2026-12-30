@@ -227,7 +227,7 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
         ),
     ] {
         let prepared = Certificate::prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha512),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha512),
             &name,
             &DistinguishedName::common_name("responder"),
             &AnyPublicKey::Rsa(key.public_key().clone()),
@@ -243,7 +243,7 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
         let cert = prepared.finish(&signature).unwrap();
         let response = good()
             .delegated_responder_cert(cert.to_der().to_vec())
-            .prepare(SignatureAlgId::RsaPkcs1(
+            .prepare(SignatureAlgorithm::RsaPkcs1(
                 straumr_crypto::hash::HashId::Sha512,
             ))
             .unwrap();

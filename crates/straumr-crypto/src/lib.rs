@@ -53,6 +53,7 @@ pub mod probe;
 compile_error!("the probe counts inside the kernels that a benchmark measures");
 pub mod rng;
 pub mod rsa;
+pub mod signature;
 mod tuning;
 mod zeroize;
 pub use zeroize::{SecretBytes, SecretPem, SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};

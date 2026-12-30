@@ -953,7 +953,7 @@ fn client_honours_certificate_request_signature_algorithms() {
     // An external key picks its first scheme the server also offered.
     let mut rng = crate::test_util::drbg(b"cr-external", b"nonce");
     let cc = EngineIdentity::with_external(
-        alloc::vec![alloc::vec![0x30, 0x00]],
+        external_chain(CurveId::P384),
         alloc::vec![
             SignatureScheme::numbered(0x0808),
             SignatureScheme::ECDSA_SECP384R1_SHA384
@@ -1289,7 +1289,10 @@ impl Direction {
 fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
     let mut rng = crate::test_util::drbg(seed, b"nonce");
     let scheme = SignatureScheme::numbered(0x0403);
-    let own = crate::tls::opts::EngineIdentity::with_external(vec![vec![0x30, 0]], vec![scheme]);
+    let own = crate::tls::opts::EngineIdentity::with_external(
+        external_chain(straumr_crypto::ec::CurveId::P256),
+        vec![scheme],
+    );
     let mut client = ClientConnection::new(
         ClientConfig::trusting(RootCertStore::new())
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(own))),
@@ -1382,7 +1385,7 @@ fn provide_signature_after_failure_does_not_resurrect_connection() {
     // Control: while genuinely suspended, the signature is accepted. No key is known for
     // this identity, so nobody asks whose it is.
     let (mut client, _) = awaiting_signature(b"sig-live");
-    assert!(client.provide_signature(&[0x33; 64]).is_ok());
+    supply_signature(&mut client);
     assert!(client.is_handshake_complete());
 }
 
@@ -1418,7 +1421,7 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
     };
 
     let (mut client, mut server) = waiting();
-    client.provide_signature(&[0x33; 64]).unwrap();
+    supply_signature(&mut client);
     let mut wire = client.write_tls();
     let mut handshake = Direction::new(TrafficSecret::aes128(CLIENT_HANDSHAKE));
     for message in [11, 15, 20] {
@@ -1457,7 +1460,7 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
     let (most, last) = update.split_at(update.len() - 1);
     client.read_tls(most);
     client.process_new_packets().unwrap();
-    client.provide_signature(&[0x33; 64]).unwrap();
+    supply_signature(&mut client);
     client.write_tls();
     client.read_tls(last);
     client.process_new_packets().unwrap();
@@ -1587,7 +1590,7 @@ fn unasked_session_tickets_are_dropped() {
         .encode()
     };
     let (mut client, mut server) = awaiting_signature(b"nst-unasked");
-    client.provide_signature(&[0x33; 64]).unwrap();
+    supply_signature(&mut client);
     client.write_tls();
     for (len, lifetime) in [(1, 0), (64, 3600), (60_000, u32::MAX)] {
         client
@@ -1613,4 +1616,33 @@ fn unasked_session_tickets_are_dropped() {
         flood,
         Some(Error::Limit(crate::tls::TlsLimit::QuietMessages))
     );
+}
+
+fn supply_signature(client: &mut ClientConnection) {
+    let (scheme, content) = client.pending_signature().unwrap();
+    assert_eq!(scheme, SignatureScheme::ECDSA_SECP256R1_SHA256);
+    let signature = external_key(straumr_crypto::ec::CurveId::P256)
+        .sign::<straumr_crypto::hash::Sha256>(content)
+        .unwrap()
+        .to_der();
+    client.provide_signature(&signature).unwrap();
+}
+
+fn external_key(curve: straumr_crypto::ec::CurveId) -> straumr_crypto::ec::EcdsaPrivateKey {
+    straumr_crypto::ec::EcdsaPrivateKey::from_bytes(curve, &[1]).unwrap()
+}
+
+fn external_chain(curve: straumr_crypto::ec::CurveId) -> Vec<Vec<u8>> {
+    use crate::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName};
+    let key = external_key(curve);
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("client"),
+        &crate::test_dates::validity(),
+        1,
+        DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap();
+    alloc::vec![cert.to_der().to_vec()]
 }

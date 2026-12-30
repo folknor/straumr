@@ -56,12 +56,20 @@ fn server12_rsa_scheme_follows_the_client_offer() {
     ));
     let mut pss = cfg;
     let identity = Arc::make_mut(&mut pss.identity);
-    let form = LeafRsaForm::RsaPss(straumr_crypto::keys::PssRestriction::for_hash(
-        straumr_crypto::hash::HashId::Sha256,
-    ));
+    let crate::tls::SigningKey::Rsa(key) = identity.key() else {
+        panic!()
+    };
+    let leaf = straumr_crypto::keys::AnyPublicKey::RsaPss(
+        key.public_key().clone(),
+        straumr_crypto::keys::PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256),
+    );
     identity.signing.tls12 = crate::tls::policy::Capability::new(
         crate::tls::crypto::SigKind::Rsa,
-        identity.key.schemes(ProtocolVersion::TLSv1_2, Some(form)),
+        identity.key.schemes(
+            ProtocolVersion::TLSv1_2,
+            &leaf,
+            &crate::signature_registry::SignaturePolicy::modern(),
+        ),
     );
     assert!(matches!(
         pss.signature_scheme(&s(&[0x0401, 0x0804])),

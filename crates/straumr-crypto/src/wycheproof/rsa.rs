@@ -112,7 +112,7 @@ fn pkcs1v15_verify() {
         run_with(&load(name), policy, |group, case| {
             let pk = keys.get(group.str("publicKeyDer"), || public_key(group, false));
             let (msg, sig) = (case.hex("msg"), case.hex("sig"));
-            with_digest!(group.str("sha"), D => outcome_of(&pk.verify_pkcs1v15::<D>(&msg, &sig)))
+            with_digest!(group.str("sha"), D => outcome_of(&pk.verify_pkcs1v15::<D>(&msg, crate::signature::Signature(&sig))))
         });
     }
 }
@@ -175,9 +175,9 @@ fn pss_verify() {
             let (sha, mgf_sha) = (group.str("sha"), group.str("mgfSha"));
             if sha == mgf_sha {
                 with_digest!(sha, D => {
-                    match PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
+                    match PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(slen)).verify(pk,&msg,crate::signature::Signature(&sig)) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if PssSpec::<Mgf1Scheme<D, D>>::verify_any_salt(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, D>>::verify_any_salt(pk, &msg, crate::signature::Signature(&sig)).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,
@@ -185,9 +185,9 @@ fn pss_verify() {
                 })
             } else {
                 with_digest!(sha, D => with_digest!(mgf_sha, M => {
-                    match PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
+                    match PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(slen)).verify(pk,&msg,crate::signature::Signature(&sig)) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::verify_any_salt(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::verify_any_salt(pk, &msg, crate::signature::Signature(&sig)).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,
@@ -212,7 +212,10 @@ fn pkcs1v15_at_every_level() {
         let mut keys = Cached::new();
         run_with(&verify, policy, |group, case| {
             let pk = keys.get(group.str("publicKeyDer"), || public_key(group, false));
-            outcome_of(&pk.verify_pkcs1v15::<Sha256>(&case.hex("msg"), &case.hex("sig")))
+            outcome_of(&pk.verify_pkcs1v15::<Sha256>(
+                &case.hex("msg"),
+                crate::signature::Signature(&case.hex("sig")),
+            ))
         });
         let mut keys = Cached::new();
         run_with(&sign, policy, |group, case| {

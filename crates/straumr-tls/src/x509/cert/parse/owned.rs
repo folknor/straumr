@@ -198,7 +198,7 @@ impl Certificate {
         crate::x509::signed::SignatureInput::stored(
             self.signature_algorithm(),
             &self.0.der[self.0.tbs.clone()],
-            &self.0.der[self.0.signature.clone()],
+            straumr_crypto::signature::Signature(&self.0.der[self.0.signature.clone()]),
         )
     }
     /// Verify the signature alone. This checks neither the path nor algorithm policy.

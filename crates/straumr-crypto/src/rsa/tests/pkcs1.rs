@@ -13,23 +13,26 @@ mod tests {
         let msg = b"sign me";
         let sig = key.sign_pkcs1v15::<Sha256>(msg).unwrap();
         assert_eq!(sig.len(), 256);
-        assert!(pk.verify_pkcs1v15::<Sha256>(msg, &sig).is_ok());
+        assert!(
+            pk.verify_pkcs1v15::<Sha256>(msg, crate::signature::Signature(&sig))
+                .is_ok()
+        );
 
         // Wrong message fails.
         assert_eq!(
-            pk.verify_pkcs1v15::<Sha256>(b"other", &sig),
+            pk.verify_pkcs1v15::<Sha256>(b"other", crate::signature::Signature(&sig)),
             Err(crate::rsa::VerifyError::Verification)
         );
         // Tampered signature fails.
         let mut bad = sig.clone();
         bad[40] ^= 1;
         assert_eq!(
-            pk.verify_pkcs1v15::<Sha256>(msg, &bad),
+            pk.verify_pkcs1v15::<Sha256>(msg, crate::signature::Signature(&bad)),
             Err(crate::rsa::VerifyError::Verification)
         );
         // Wrong hash algorithm fails (different DigestInfo).
         assert_eq!(
-            pk.verify_pkcs1v15::<Sha384>(msg, &sig),
+            pk.verify_pkcs1v15::<Sha384>(msg, crate::signature::Signature(&sig)),
             Err(crate::rsa::VerifyError::Verification)
         );
     }
@@ -67,7 +70,7 @@ mod tests {
 
         // Canonical: 00 01 FF...FF 00 T - must verify (proves the harness).
         let canonical = [&[0x00, 0x01][..], &alloc::vec![0xffu8; ps_len], &[0x00], &t].concat();
-        pk.verify_pkcs1v15::<Sha256>(msg, &sign_em(&canonical))
+        pk.verify_pkcs1v15::<Sha256>(msg, crate::signature::Signature(&sign_em(&canonical)))
             .unwrap();
 
         let garbage = alloc::vec![0x42u8; ps_len - 8];
@@ -112,7 +115,7 @@ mod tests {
         for (what, em) in &malformed {
             assert_eq!(em.len(), k, "{what}");
             assert_eq!(
-                pk.verify_pkcs1v15::<Sha256>(msg, &sign_em(em)),
+                pk.verify_pkcs1v15::<Sha256>(msg, crate::signature::Signature(&sign_em(em))),
                 Err(crate::rsa::VerifyError::Verification),
                 "{what} must be rejected"
             );

@@ -210,7 +210,8 @@ impl OcspResponseBuilder {
     ///
     /// `sig_alg` must match the algorithm of the external signer; it is written
     /// into the `BasicOCSPResponse.signatureAlgorithm` field.
-    pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedOcsp, Error> {
+    pub fn prepare(self, sig_alg: SignatureAlgorithm) -> Result<PreparedOcsp, Error> {
+        crate::x509::signer::check_issuance(sig_alg)?;
         let tbs = self.build_tbs_response_data()?;
         let certs = self.responder.into_iter();
         #[cfg(test)]
@@ -311,7 +312,7 @@ impl OcspResponseBuilder {
 /// the resulting signature to obtain the complete [`OcspResponse`].
 pub struct PreparedOcsp {
     pub(super) tbs: Vec<u8>,
-    pub(super) algorithm: SignatureAlgId,
+    pub(super) algorithm: SignatureAlgorithm,
     pub(super) certs: Vec<Vec<u8>>,
 }
 
@@ -323,7 +324,7 @@ impl PreparedOcsp {
         signer: &crate::x509::CertSigner<'_>,
         rng: &mut impl CryptoRng,
     ) -> Result<OcspResponse, Error> {
-        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
         self.finish(&signature)
     }
 
@@ -336,7 +337,7 @@ impl PreparedOcsp {
 
     /// Assembles the final `OCSPResponse` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoded as documented on
-    /// the [`SignatureAlgId`] variant). An empty one is [`Error::Malformed`].
+    /// the [`SignatureAlgorithm`] variant). An empty one is [`Error::Malformed`].
     /// Reads back the structure without checking embedded certificates or verifying the signature.
     pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
         OcspResponse::from_der(self.assemble(signature)).map_err(|error| match error {

@@ -1,4 +1,5 @@
 //! JSON Web Signature support.
+#[cfg(test)]
 use crate::hash::Sha256;
 use crate::keys::AnyPublicKey;
 use crate::keys::{PrivateKeyError, PrivateKeyReadOptions};
@@ -11,8 +12,12 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-/// JOSE PS256: SHA-256, MGF1-SHA256 and a 32-byte salt.
-type Ps256 = crate::rsa::DigestPss<Sha256>;
+use crate::signature::{SelfCheck, Signature, SignatureAlgorithm};
+
+/// JOSE PS256 uses SHA-256, MGF1-SHA256 and a 32-byte salt.
+fn ps256() -> SignatureAlgorithm {
+    SignatureAlgorithm::rsa_pss(crate::hash::HashId::Sha256)
+}
 
 /// The keys for it, on both sides: RFC 7518 §3.5 demands 2048 bits.
 // The ceiling is that of the parsers. What a peer of a connection may have for a key is
@@ -79,7 +84,18 @@ impl Ps256Signer {
         message: &[u8],
         rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, crate::rsa::SignError> {
-        Ps256::SPEC.sign(&self.0, message, rng)
+        ps256()
+            .with_signer(crate::keys::SigningKeyRef::Rsa(&self.0))
+            .map_err(|cause| match cause {
+                crate::signature::KeyMismatch::NoRoom(error) => error,
+                _ => unreachable!("unrestricted local RSA key"),
+            })?
+            .sign(message, Some(rng), SelfCheck::PrivateOperation)
+            .map_err(|error| match error {
+                crate::signature::SignError::Rsa(e) => e,
+                crate::signature::SignError::Entropy(e) => crate::rsa::SignError::Entropy(e),
+                _ => unreachable!("PS256 signer"),
+            })
     }
 }
 
@@ -112,7 +128,7 @@ where
 }
 /// Verifies JOSE PS256 signatures, as [`Ps256Signer`] makes them, under one key.
 #[derive(Clone, Debug)]
-pub struct Ps256Verifier(RsaPublicKey);
+pub struct Ps256Verifier(crate::signature::Fitting<AnyPublicKey>);
 
 impl Ps256Verifier {
     /// Verifies under `key`, such as that of a certificate. Whether to trust it, and for
@@ -125,26 +141,38 @@ impl Ps256Verifier {
     /// * [`VerifierError::Rsa`] for a modulus outside 2048 to 16384 bits, or a public
     ///   exponent that is no good.
     pub fn new(key: AnyPublicKey) -> Result<Self, VerifierError> {
-        let key = match key {
-            AnyPublicKey::Rsa(key) => key,
-            AnyPublicKey::RsaPss(key, restriction)
-                if restriction.permits_params(&Ps256::parameters()) =>
-            {
-                key
-            }
-            AnyPublicKey::RsaPss(..) => return Err(VerifierError::PssRestriction),
-            AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) | AnyPublicKey::MlDsa(_) => {
-                return Err(VerifierError::RsaRequired);
-            }
+        use crate::signature::KeyMismatch;
+        let policy = match &key {
+            AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => k.check_policy(&POLICY),
+            // Only RSA has a modulus policy. Fitting decides the key kind.
+            AnyPublicKey::Ecdsa(_) | AnyPublicKey::MlDsa(_) | AnyPublicKey::X25519(_) => Ok(()),
         };
-        key.check_policy(&POLICY).map_err(VerifierError::Rsa)?;
-        Ok(Self(key))
+        let pair = ps256().with_owned_key(key).map_err(|cause| match cause {
+            KeyMismatch::Kind | KeyMismatch::VerificationOnly => VerifierError::RsaRequired,
+            KeyMismatch::Restriction => VerifierError::PssRestriction,
+            KeyMismatch::NoRoom(_) => match policy {
+                Err(error) => VerifierError::Rsa(error),
+                Ok(()) => unreachable!("PS256 fits a 2048-bit modulus"),
+            },
+        })?;
+        policy.map_err(VerifierError::Rsa)?;
+        Ok(Self(pair))
     }
 
     /// Checks `signature` over the original message bytes. The salt has to have
     /// exactly 32 bytes (RFC 7518 §3.5).
-    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), crate::rsa::VerifyError> {
-        Ps256::SPEC.verify(&self.0, message, signature)
+    pub fn verify(
+        &self,
+        message: &[u8],
+        signature: Signature<'_>,
+    ) -> Result<(), crate::rsa::VerifyError> {
+        self.0
+            .borrowed()
+            .verify(message, signature)
+            .map_err(|error| match error {
+                crate::signature::VerifyError::Rsa(e) => e,
+                _ => unreachable!("PS256 key"),
+            })
     }
 }
 
@@ -180,7 +208,12 @@ mod tests {
             signer.sign_with_rng(b"m", &mut Dry),
             Err(crate::rsa::SignError::Entropy(RngError::Unavailable))
         );
-        verifier.verify(b"m", &signer.sign(b"m").unwrap()).unwrap();
+        verifier
+            .verify(
+                b"m",
+                crate::signature::Signature(&signer.sign(b"m").unwrap()),
+            )
+            .unwrap();
     }
 
     fn small() -> RsaPrivateKey {
@@ -295,13 +328,16 @@ mod tests {
             .unwrap()
             .sign_with_rng(b"m", &mut rng())
             .unwrap();
-        assert_eq!(verifier.verify(b"m", &good), Ok(()));
         assert_eq!(
-            verifier.verify(b"n", &good),
+            verifier.verify(b"m", crate::signature::Signature(&good)),
+            Ok(())
+        );
+        assert_eq!(
+            verifier.verify(b"n", crate::signature::Signature(&good)),
             Err(crate::rsa::VerifyError::Verification)
         );
         assert_eq!(
-            verifier.verify(b"m", &good[1..]),
+            verifier.verify(b"m", crate::signature::Signature(&good[1..])),
             Err(crate::rsa::VerifyError::InvalidLength)
         );
         let short = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20));
@@ -317,7 +353,7 @@ mod tests {
                 .unwrap(),
         ] {
             assert_eq!(
-                verifier.verify(b"m", &other),
+                verifier.verify(b"m", crate::signature::Signature(&other)),
                 Err(crate::rsa::VerifyError::Verification)
             );
         }

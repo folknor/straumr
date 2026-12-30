@@ -83,10 +83,7 @@ impl ServerConfig {
 
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        let identity = crate::tls::opts::EngineIdentity::from_key(
-            crate::tls::CertChain::new(cert_chain).unwrap(),
-            key,
-        );
+        let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
         let plan = ServerPlan::of_defaults(crate::tls::Versions::Tls13);
         Self::new(Arc::default(), Arc::new(identity), &plan, None, Vec::new())
     }
@@ -460,7 +457,11 @@ impl<R: CryptoRng> Side for Server13<R> {
         };
         let Unsigned { scheme, content } = &flight.unsigned;
         let identity = &cx.side.config.active()?.identity;
-        identity.check_own_signature(*scheme, content, signature)?;
+        identity.check_own_signature(
+            *scheme,
+            content,
+            straumr_crypto::signature::Signature(signature),
+        )?;
         flight.signing.finish(cx, *scheme, signature)
     }
 }

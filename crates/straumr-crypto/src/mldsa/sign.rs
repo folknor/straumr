@@ -145,9 +145,13 @@ impl PrivateKey {
 
 impl PublicKey {
     /// Verifies a pure ML-DSA signature with the empty context.
-    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), VerifyError> {
+    pub fn verify(
+        &self,
+        msg: &[u8],
+        sig: crate::signature::Signature<'_>,
+    ) -> Result<(), VerifyError> {
         let mu = self.representative(&[], msg).expect("empty context");
-        self.verify_mu(&mu, sig)
+        self.verify_mu(&mu, sig.0)
     }
 
     pub(super) fn verify_mu(

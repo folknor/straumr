@@ -8,14 +8,18 @@ fn fixture_signs_and_exports() {
 
     let sig = key.sign_pkcs1v15::<Sha256>(b"runtime keygen").unwrap();
     let pk = key.public_key();
-    pk.verify_pkcs1v15::<Sha256>(b"runtime keygen", &sig)
+    pk.verify_pkcs1v15::<Sha256>(b"runtime keygen", crate::signature::Signature(&sig))
         .unwrap();
-    assert!(pk.verify_pkcs1v15::<Sha256>(b"other", &sig).is_err());
+    assert!(
+        pk.verify_pkcs1v15::<Sha256>(b"other", crate::signature::Signature(&sig))
+            .is_err()
+    );
 
     // PKCS#1 export (with CRT params) round-trips through the parser.
     let parsed = RsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
     let sig2 = parsed.sign_pkcs1v15::<Sha256>(b"via der").unwrap();
-    pk.verify_pkcs1v15::<Sha256>(b"via der", &sig2).unwrap();
+    pk.verify_pkcs1v15::<Sha256>(b"via der", crate::signature::Signature(&sig2))
+        .unwrap();
 }
 
 /// An even public exponent can never be coprime to φ(n), so
@@ -81,7 +85,8 @@ fn fixture_generator_accepts_odd_and_small_sizes() {
         // SHA-256 DigestInfo is 51 octets, so PKCS#1 v1.5 needs k ≥ 62.
         if bits >= 512 {
             let sig = key.sign_pkcs1v15::<Sha256>(b"odd size").unwrap();
-            pk.verify_pkcs1v15::<Sha256>(b"odd size", &sig).unwrap();
+            pk.verify_pkcs1v15::<Sha256>(b"odd size", crate::signature::Signature(&sig))
+                .unwrap();
         }
 
         let rebuilt = from_parts(crt_parts(&key)).expect("own parts must rebuild");

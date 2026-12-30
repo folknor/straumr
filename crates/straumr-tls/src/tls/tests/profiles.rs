@@ -24,7 +24,7 @@ use crate::tls::{
 };
 use crate::tls::{PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgId,
+    CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgorithm,
     extension, oid,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
@@ -948,7 +948,9 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
             unreachable!()
         };
         let prepared = good()
-            .prepare(SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256))
+            .prepare(SignatureAlgorithm::Ecdsa(
+                straumr_crypto::hash::HashId::Sha256,
+            ))
             .unwrap();
         let signed = key.sign::<Sha256>(prepared.tbs()).unwrap().to_der();
         let response = prepared.finish(&signed).unwrap().to_der().to_vec();

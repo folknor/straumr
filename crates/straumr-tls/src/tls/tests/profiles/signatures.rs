@@ -430,7 +430,13 @@ fn a_signature_counts_by_scheme_key_and_version() {
                     let judge = |signed: &[u8]| {
                         let scheme = SignatureScheme::numbered(scheme);
                         verify_signature(
-                            version, SIGNED, scheme, public, b"message", signed, &policy,
+                            version,
+                            SIGNED,
+                            scheme,
+                            public,
+                            b"message",
+                            straumr_crypto::signature::Signature(signed),
+                            &policy,
                         )
                     };
                     let permitted =

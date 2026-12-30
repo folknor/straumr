@@ -118,11 +118,19 @@ fn pki_ps256_and_thumbprints() {
             .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
             .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-            .verify(rsa.public_key(), b"header.assertion", &sig)
+            .verify(
+                rsa.public_key(),
+                b"header.assertion",
+                straumr_crypto::signature::Signature(&sig),
+            )
             .unwrap();
         assert!(
             PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-                .verify(rsa.public_key(), b"other", &sig)
+                .verify(
+                    rsa.public_key(),
+                    b"other",
+                    straumr_crypto::signature::Signature(&sig)
+                )
                 .is_err()
         );
     }
@@ -163,8 +171,17 @@ fn pki_ps256_and_thumbprints() {
     for cert in [own, own_pss] {
         assert!(cert.subject_public_key_matches(&public));
         let verifier = Ps256Verifier::new(cert.decoded_key().clone()).unwrap();
-        verifier.verify(b"header.assertion", &signature).unwrap();
-        assert!(verifier.verify(b"other", &signature).is_err());
+        verifier
+            .verify(
+                b"header.assertion",
+                straumr_crypto::signature::Signature(&signature),
+            )
+            .unwrap();
+        assert!(
+            verifier
+                .verify(b"other", straumr_crypto::signature::Signature(&signature))
+                .is_err()
+        );
     }
     let (cert, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
     assert!(!cert.subject_public_key_matches(&public));

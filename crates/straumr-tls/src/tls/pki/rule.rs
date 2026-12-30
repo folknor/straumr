@@ -40,7 +40,6 @@ pub(super) fn named(error: Option<&Error>) -> C {
         Error::Rsa(e) => C::Rsa(match e {
             rsa::VerifyError::InvalidLength => model::Rsa::InvalidLength,
             rsa::VerifyError::Verification => model::Rsa::Verification,
-            rsa::VerifyError::Pkcs1Capacity { .. } => model::Rsa::EncodingCapacity,
             _ => model::Rsa::Other,
         }),
         Error::RsaSigning(e) => C::Rsa(match e {
@@ -63,6 +62,7 @@ pub(super) fn named(error: Option<&Error>) -> C {
             project!(limit, ParseLimit [Extensions CertificatePolicies PolicyMappings Hosts Scts]),
         ),
         Error::Entropy(_) => C::Entropy,
+        Error::KeyMismatch => C::KeyMismatch,
         Error::UnsupportedAlgorithm => C::UnsupportedAlgorithm,
         Error::DisallowedAlgorithm => C::DisallowedAlgorithm,
         Error::DisallowedKey => C::DisallowedKey,

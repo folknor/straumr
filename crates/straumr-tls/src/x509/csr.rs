@@ -133,7 +133,7 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
 /// A PKCS#10 request ready for the holder of the subject key to sign.
 pub struct PreparedRequest {
     info: Vec<u8>,
-    algorithm: super::SignatureAlgId,
+    algorithm: super::SignatureAlgorithm,
 }
 
 impl PreparedRequest {
@@ -144,12 +144,12 @@ impl PreparedRequest {
         signer: &crate::x509::CertSigner<'_>,
         rng: &mut impl CryptoRng,
     ) -> Result<CertificationRequest, Error> {
-        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
+        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
         self.finish(&signature)
     }
 
     fn encode(
-        algorithm: super::SignatureAlgId,
+        algorithm: super::SignatureAlgorithm,
         subject: &Name,
         key: &AnyPublicKey,
         extensions: &[Extension],
@@ -349,7 +349,7 @@ impl CertificationRequest {
     /// Sign [`PreparedRequest::tbs`] with the private key corresponding to
     /// `subject_key`, using `sig_alg`, then call [`PreparedRequest::finish`].
     pub fn prepare(
-        sig_alg: super::SignatureAlgId,
+        sig_alg: super::SignatureAlgorithm,
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         extensions: &[Extension],
@@ -357,6 +357,7 @@ impl CertificationRequest {
         let subject = subject.to_field(NameField::Subject)?;
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Request, extensions)?;
+        crate::x509::signer::check_issuance(sig_alg)?;
         Ok(PreparedRequest::encode(
             sig_alg,
             &subject,

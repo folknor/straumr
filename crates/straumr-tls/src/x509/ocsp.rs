@@ -76,7 +76,7 @@ use super::signed::{Envelope, KeptSignature, Signed, Unverified};
 use super::time::{MissingNextUpdate, Window};
 use super::{
     CertSigner, Certificate, Error, Extension, Fault, Name, RevocationReason, SerialNumber,
-    SignatureAlgId, SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
+    SignatureAlgorithm, SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
 #[cfg(test)]
@@ -603,6 +603,7 @@ impl From<crate::signature_registry::SignatureRefusal> for OcspCheckError {
     fn from(refusal: crate::signature_registry::SignatureRefusal) -> Self {
         use crate::signature_registry::SignatureRefusal;
         match refusal {
+            SignatureRefusal::Mismatch => Self::ResponderSignature(Error::KeyMismatch),
             SignatureRefusal::UnsupportedAlgorithm => Self::X509(Error::UnsupportedAlgorithm),
             SignatureRefusal::DisallowedAlgorithm => Self::SignaturePolicy,
             SignatureRefusal::DisallowedKey => Self::KeyPolicy,

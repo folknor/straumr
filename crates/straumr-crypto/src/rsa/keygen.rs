@@ -254,7 +254,7 @@ mod tests {
             .unwrap();
         let signature = back.sign_pkcs1v15::<Sha256>(b"m").unwrap();
         key.public_key()
-            .verify_pkcs1v15::<Sha256>(b"m", &signature)
+            .verify_pkcs1v15::<Sha256>(b"m", crate::signature::Signature(&signature))
             .unwrap();
     }
 

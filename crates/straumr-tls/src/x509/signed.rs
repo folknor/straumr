@@ -8,6 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 use straumr_crypto::der::{AlgorithmIdentifier, Oid, OidBuf, Reader};
 use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::signature::Signature;
 
 /// The three common DER fields before the enclosing SEQUENCE.
 /// OCSP may append certificates after the signature.
@@ -147,7 +148,7 @@ impl KeptSignature {
         Evidence {
             algorithm: Ok(self.algorithm()),
             tbs: &self.der[self.tbs.clone()],
-            signature: &self.der[self.signature.clone()],
+            signature: Signature(&self.der[self.signature.clone()]),
         }
     }
     pub(crate) fn der(&self) -> &[u8] {
@@ -214,7 +215,7 @@ impl KeptEnvelope {
         Evidence {
             algorithm: self.algorithm(),
             tbs: &whole[self.tbs.clone()],
-            signature: &whole[self.signature.clone()],
+            signature: Signature(&whole[self.signature.clone()]),
         }
     }
 }
@@ -225,13 +226,13 @@ impl KeptEnvelope {
 pub(crate) struct Evidence<'a> {
     algorithm: Result<SignatureAlgorithmIdentifier<'a>, Error>,
     tbs: &'a [u8],
-    signature: &'a [u8],
+    signature: Signature<'a>,
 }
 
 /// Evidence paired with the exact key that passed policy admission.
 /// The caller can consult a cache or charge its budget before execution.
 pub(crate) struct Admitted<'a> {
-    key: &'a AnyPublicKey,
+    pair: straumr_crypto::signature::Fitting<&'a AnyPublicKey>,
     input: SignatureInput<'a>,
 }
 
@@ -240,14 +241,14 @@ pub(crate) struct Admitted<'a> {
 pub(crate) struct SignatureInput<'a> {
     algorithm: SignatureAlgorithmIdentifier<'a>,
     tbs: &'a [u8],
-    signature: &'a [u8],
+    signature: Signature<'a>,
 }
 impl<'a> Signed<'a> {
     pub(crate) fn input(self) -> Result<SignatureInput<'a>, Error> {
         Ok(SignatureInput {
             algorithm: self.algorithm()?,
             tbs: self.tbs(),
-            signature: self.signature(),
+            signature: Signature(self.signature()),
         })
     }
 }
@@ -255,7 +256,7 @@ impl<'a> SignatureInput<'a> {
     pub(super) fn stored(
         algorithm: SignatureAlgorithmIdentifier<'a>,
         tbs: &'a [u8],
-        signature: &'a [u8],
+        signature: Signature<'a>,
     ) -> Self {
         Self {
             algorithm,
@@ -264,7 +265,7 @@ impl<'a> SignatureInput<'a> {
         }
     }
     pub(super) fn signature(self) -> &'a [u8] {
-        self.signature
+        self.signature.0
     }
     pub(super) fn evidence(self) -> Evidence<'a> {
         Evidence {
@@ -285,8 +286,8 @@ impl<'a> SignatureInput<'a> {
         key: &'a AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<Admitted<'a>, SignatureRefusal> {
-        policy.check_chain_signature(key, &self.algorithm)?;
-        Ok(Admitted { key, input: self })
+        let pair = policy.check_chain_signature(key, &self.algorithm)?;
+        Ok(Admitted { pair, input: self })
     }
     pub(crate) fn verify(self, key: &AnyPublicKey) -> Result<(), Error> {
         signature_registry::verify(key, &self.algorithm, self.tbs, self.signature)
@@ -294,7 +295,9 @@ impl<'a> SignatureInput<'a> {
 }
 impl Admitted<'_> {
     pub(crate) fn verify(self) -> Result<(), Error> {
-        self.input.verify(self.key)
+        self.pair
+            .verify(self.input.tbs, self.input.signature)
+            .map_err(Error::from)
     }
 }
 
@@ -306,6 +309,9 @@ pub(crate) enum AdmissionFailure {
 impl From<AdmissionFailure> for Unverified {
     fn from(refusal: AdmissionFailure) -> Self {
         Self::Unchecked(match refusal {
+            AdmissionFailure::Policy(SignatureRefusal::Mismatch) => {
+                return Self::Failed(Error::KeyMismatch);
+            }
             AdmissionFailure::Algorithm(error) => error,
             AdmissionFailure::Policy(reason) => reason.into(),
         })
@@ -347,9 +353,7 @@ impl<'a> Evidence<'a> {
     }
 }
 
-/// Why a signature does not count. "Could not check" is not "refused", and the error alone
-/// does not tell: a key of another kind than the algorithm is `UnsupportedAlgorithm` too, and
-/// once the policy has passed the two, that means that the signature is not by this key.
+/// Why a signature does not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unverified {
     /// Nobody here verifies such a signature, or the policy does not permit it.

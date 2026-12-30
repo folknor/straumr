@@ -56,7 +56,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
                 .to_spki_der(),
             spki
         );
-        let alg = SignatureAlgId::MlDsa(set).algorithm_identifier();
+        let alg = SignatureAlgorithm::MlDsa(set).algorithm_identifier();
         let expanded = encode_octet_string(key.expanded_bytes());
         let container = |public| {
             encode_sequence(
@@ -113,15 +113,32 @@ fn registry_checks_the_set_even_without_policy() {
                 assert_eq!(only.admit_key(usage, &public).is_ok(), set == other);
             }
             assert_eq!(
-                operation.verify(&public, b"message", &sig).is_ok(),
+                operation
+                    .with_key(&public)
+                    .ok_or(Error::KeyMismatch)
+                    .and_then(|pair| pair
+                        .verify(b"message", straumr_crypto::signature::Signature(&sig))
+                        .map_err(Error::from))
+                    .is_ok(),
                 set == other
             );
             assert_eq!(
-                signature_registry::resolve(&public, &alg).is_some(),
+                signature_registry::resolve(&public, &alg).is_ok(),
                 set == other
             );
-            assert_eq!(policy.permits(Use::Chain, operation, &public), set == other);
-            assert!(operation.verify(&public, b"changed", &sig).is_err());
+            assert_eq!(
+                policy.permits_name(Use::Chain, operation, &public),
+                set == other
+            );
+            assert!(
+                operation
+                    .with_key(&public)
+                    .ok_or(Error::KeyMismatch)
+                    .and_then(|pair| pair
+                        .verify(b"changed", straumr_crypto::signature::Signature(&sig))
+                        .map_err(Error::from))
+                    .is_err()
+            );
             assert!(
                 SignatureAlgorithmIdentifier::from_der(&straumr_crypto::der::algorithm_identifier(
                     other.oid(),
@@ -347,7 +364,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         // The subject key governs this even when the issuer uses ECDSA.
         let public = issuer.public_key();
         let prepared = Certificate::prepare(
-            SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &name,
             &name,
             &public,
@@ -481,11 +498,11 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
             ParameterSet::MlDsa44,
             false,
             Some(CertificateReason::InvalidSignature(Some(
-                Error::UnsupportedAlgorithm,
+                Error::KeyMismatch,
             ))),
         ),
     ] {
-        let alg = SignatureAlgId::MlDsa(set);
+        let alg = SignatureAlgorithm::MlDsa(set);
         let cert = Certificate::prepare(alg, &ca, &ee, &public, &validity(), 2, &[]).unwrap();
         let sig = sign(cert.tbs(), change);
         let leaf = cert.finish(&sig).unwrap();

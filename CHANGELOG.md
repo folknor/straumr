@@ -6,6 +6,11 @@ breaking: raise the requirements on all straumr crates together.
 
 ## Unreleased
 
+- **straumr-crypto** and **straumr-tls** now use `straumr_crypto::signature::SignatureAlgorithm` for signing,
+  verification and DER. Fit it to a public key with `with_key` or a signing key with `with_signer`.
+  Verification takes signature bytes wrapped in `Signature`. `SignaturePolicy::permits` judges the fitted pair,
+  including the PSS mask hash and salt length. Use `permits_name` to ask whether any signature under a name is allowed.
+
 - **straumr-http-core**, **straumr-http**, **straumr-server**: The adaptive window of HTTP/2 could stop growing for good where the
   connection's window was small, or once the round trip had become longer. It grows now if more than half of the window arrives in a
   round trip, whatever earlier ones brought. A window update goes out once a third of a window is released and not half of it, so that
@@ -248,7 +253,7 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-tls**: `OcspSingleResponse::sct_list` gives the SCTs that a responder has sent beside a status.
 - **straumr-tls**: A TLS 1.2 identity on P-256 or P-384 also signs with the hash of the other curve, for a peer that lists no other. Such a handshake failed, although the signature policies of both ends allowed it.
 - **straumr-tls**: **Breaking change**: An issuer whose key cannot have made a signature gives `InvalidSignature` whatever the two kinds are. For ML-DSA keys and RSA keys for PSS alone it was
-  `UnsupportedAlgorithm`, which hid better reasons, such as that a certificate is self-signed. An X25519 key, which signs nothing, stays `DisallowedKey`. `signature_registry::resolve` gives `None` for each such pair. What is refused has not changed.
+  `UnsupportedAlgorithm`, which hid better reasons, such as that a certificate is self-signed. An X25519 key, which signs nothing, stays `DisallowedKey`. `signature_registry::resolve` returns `Err(Error::KeyMismatch)` for a known algorithm that does not fit. What is refused has not changed.
 - **straumr-tls**: `Connection::is_handshake_complete` stays true if code of yours panics in a later step. A TLS 1.2 write whose key is used up says so also if the output queue is full. A client checks
   the `h2` that a TLS 1.2 server has chosen against what it has offered. Too many extensions are documented as the `Error::ExtensionLimit` that they are.
 - **straumr-crypto**: **Breaking change**: The label `keccak_x4` of `kernels()` is `keccak_widest`.

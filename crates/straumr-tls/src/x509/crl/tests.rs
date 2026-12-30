@@ -137,15 +137,15 @@ fn pss_signed_crl_verifies_under_its_parameters() {
     for (hash, alg_id) in [
         (
             straumr_crypto::hash::HashId::Sha256,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha256),
         ),
         (
             straumr_crypto::hash::HashId::Sha384,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha384),
         ),
         (
             straumr_crypto::hash::HashId::Sha512,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha512),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha512),
         ),
     ] {
         let signer = CertSigner::RsaPss(&key, hash);
@@ -174,7 +174,7 @@ fn pss_signed_crl_verifies_under_its_parameters() {
                 PssRestriction::for_hash(other),
             ))
             .err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::KeyMismatch)
         );
         assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0x01])));
         // Two-phase: the same identifier, an external PSS signature.
@@ -469,7 +469,7 @@ fn builder_refuses_a_serial_listed_twice() {
         .revoke(SerialNumber::from_magnitude(&[0x00, 0x05]), at, None);
     assert!(matches!(
         b.prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
             &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()
         )
         .map(drop),
@@ -667,7 +667,7 @@ fn serials_alike_in_their_first_octets_are_told_apart() {
             list.revoke(SerialNumber::from_magnitude(serial), at, None);
         }
         list.prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
             &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
     };
@@ -732,7 +732,7 @@ fn what_is_refused_before_a_serial_listed_twice() {
     let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), at, at).unwrap();
     list.revoke(SerialNumber::from_magnitude(&[5]), at, None)
         .revoke(SerialNumber::from_magnitude(&[5]), at, None);
-    let algorithm = SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
+    let algorithm = SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256);
     assert_eq!(
         list.prepare(
             algorithm,
@@ -1116,7 +1116,7 @@ fn a_broken_field_of_a_crl_is_named() {
         let mut list = CrlBuilder::new(&issuer_dn(), 1.into(), this_update, next_update).unwrap();
         list.revoke(SerialNumber::from_magnitude(&[7]), date, None);
         list.prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
             &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .err()
@@ -1361,7 +1361,7 @@ fn builder_emits_crl_number() {
     .unwrap();
     let prepared = b
         .prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
             &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .unwrap();
@@ -1443,7 +1443,7 @@ fn a_crl_is_signed() {
     let prepared = CrlBuilder::new(&issuer_dn(), 1.into(), from, from)
         .unwrap()
         .prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
             &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap(),
         )
         .unwrap();

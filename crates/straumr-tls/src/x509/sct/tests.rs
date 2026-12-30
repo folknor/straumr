@@ -37,7 +37,7 @@ fn unsigned(log: &TestLog, timestamp: u64) -> Sct {
         log_id: *log.log.log_id(),
         timestamp: CtTimestamp(timestamp),
         extensions: Vec::new(),
-        scheme: CtScheme([4, 3]),
+        scheme: [4, 3],
         signature: Vec::new(),
     }
 }
@@ -285,7 +285,7 @@ fn a_log_has_a_key_that_can_be_used() {
 
     let weak = encode_sequence(&[encode_integer(&[0xff; 128]), encode_integer(&[3])].concat());
     let rsa = algorithm_identifier(
-        algorithm_oid::RSA_ENCRYPTION,
+        straumr_crypto::algorithm_oid::RSA_ENCRYPTION,
         straumr_crypto::der::Parameters::Null,
     );
     let weak = encode_sequence(&[rsa, encode_bit_string(&weak)].concat());
@@ -480,7 +480,7 @@ fn standalone_x509_sct_accepts_and_rejects() {
         ([4, 99], SctVerification::UnsupportedSignature(99)),
     ] {
         let mut other = sct.clone();
-        other.scheme = CtScheme(scheme);
+        other.scheme = scheme;
         assert_eq!(
             standalone(&other, &leaf_der, core::slice::from_ref(&log.log), now),
             expected

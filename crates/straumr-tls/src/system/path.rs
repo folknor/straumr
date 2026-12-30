@@ -206,6 +206,9 @@ fn refused_signature(
     };
     match policy.check_verified_link(key, &algorithm) {
         Ok(()) => None,
+        Err(SignatureRefusal::Mismatch) => Some(CertificateReason::InvalidSignature(Some(
+            crate::x509::Error::KeyMismatch,
+        ))),
         Err(SignatureRefusal::DisallowedKey) => Some(CertificateReason::DisallowedKey),
         Err(SignatureRefusal::DisallowedAlgorithm) => Some(CertificateReason::DisallowedAlgorithm),
         Err(SignatureRefusal::UnsupportedAlgorithm) => {
@@ -275,10 +278,13 @@ mod tests {
         }
         // Neither an RSA key nor one for PSS alone makes an ECDSA signature or that
         // of PKCS#1 respectively.
+        let mismatch = Some(CertificateReason::InvalidSignature(Some(
+            crate::x509::Error::KeyMismatch,
+        )));
         let unknown = Some(CertificateReason::UnsupportedAlgorithm);
-        assert_eq!(judged(&certs[0], &certs[1]), unknown);
-        assert_eq!(judged(&certs[1], &certs[0]), unknown);
-        assert_eq!(judged(&certs[1], &certs[2]), unknown);
+        assert_eq!(judged(&certs[0], &certs[1]), mismatch);
+        assert_eq!(judged(&certs[1], &certs[0]), mismatch);
+        assert_eq!(judged(&certs[1], &certs[2]), mismatch);
 
         let named = |kind: Oid<'_>| {
             straumr_crypto::der::algorithm_identifier(kind, straumr_crypto::der::Parameters::Absent)
@@ -325,7 +331,10 @@ mod tests {
             algorithm_oid::ID_RSASSA_PSS_SHAKE256,
         ] {
             let algorithm = SignatureAlgorithmIdentifier::from_oid(shake).unwrap();
-            assert_eq!(policy.check_chain_signature(&pss, &algorithm), Ok(()));
+            assert_eq!(
+                policy.check_chain_signature(&pss, &algorithm).map(|_| ()),
+                Ok(())
+            );
             assert_eq!(refused_signature(Some(algorithm), &plain, &policy), None);
             assert_eq!(
                 refused_signature(Some(algorithm), &pss, &policy),

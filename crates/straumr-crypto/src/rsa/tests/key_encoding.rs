@@ -8,7 +8,9 @@ fn public_key_from_pkcs1_der() {
     assert_eq!(public.modulus().bit_len(), 2048);
 
     let sig = key.sign_pkcs1v15::<Sha256>(b"via der").unwrap();
-    public.verify_pkcs1v15::<Sha256>(b"via der", &sig).unwrap();
+    public
+        .verify_pkcs1v15::<Sha256>(b"via der", crate::signature::Signature(&sig))
+        .unwrap();
 }
 
 /// A 32768-bit SPKI/PKCS#1 modulus must be rejected at parse time so
@@ -180,7 +182,7 @@ fn rsa_private_key_pkcs8_der_roundtrip() {
     // Functional: the round-tripped key still signs.
     let sig = parsed.sign_pkcs1v15::<Sha256>(b"via pkcs8").unwrap();
     sk.public_key()
-        .verify_pkcs1v15::<Sha256>(b"via pkcs8", &sig)
+        .verify_pkcs1v15::<Sha256>(b"via pkcs8", crate::signature::Signature(&sig))
         .unwrap();
 }
 
@@ -240,7 +242,7 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
         .sign_pkcs1v15::<Sha256>(b"via encrypted pkcs8")
         .unwrap();
     sk.public_key()
-        .verify_pkcs1v15::<Sha256>(b"via encrypted pkcs8", &sig)
+        .verify_pkcs1v15::<Sha256>(b"via encrypted pkcs8", crate::signature::Signature(&sig))
         .unwrap();
 }
 

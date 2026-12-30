@@ -71,7 +71,7 @@ use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
     CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
-    SignatureAlgId, Time, Validity, extension, oid,
+    SignatureAlgorithm, Time, Validity, extension, oid,
 };
 
 pub mod web;
@@ -197,7 +197,7 @@ impl Key {
         // `CertSigner` draws the randomness of ML-DSA signatures from the
         // system, which would make another file on every run.
         if let Self::MlDsa(key) = self {
-            let algorithm = SignatureAlgId::MlDsa(key.parameter_set());
+            let algorithm = SignatureAlgorithm::MlDsa(key.parameter_set());
             let prepared = Certificate::prepare(
                 algorithm, issuer, subject, public, validity, serial, extensions,
             )

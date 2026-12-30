@@ -154,7 +154,8 @@ fn cached_blinding_through_refreshes() {
     assert!(key.blinding.cache.is_empty());
     let pk = key.public_key();
     let sig0 = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
-    pk.verify_pkcs1v15::<Sha256>(b"cache", &sig0).unwrap();
+    pk.verify_pkcs1v15::<Sha256>(b"cache", crate::signature::Signature(&sig0))
+        .unwrap();
     assert_eq!(key.blinding.cache.uses_left(), REFRESH_INTERVAL - 1);
     for i in 0..2 * REFRESH_INTERVAL + 5 {
         let sig = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(b"cache")).unwrap();
@@ -319,7 +320,11 @@ fn a_named_pss_salt_does_not_name_the_blinding() {
     });
     assert_eq!(first, second);
     PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
-        .verify(key.public_key(), b"tbs", &first)
+        .verify(
+            key.public_key(),
+            b"tbs",
+            crate::signature::Signature(&first),
+        )
         .unwrap();
 }
 

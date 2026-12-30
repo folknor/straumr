@@ -32,8 +32,6 @@ use crate::tls::codec::{
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::kex::ecdhe::EcdheKey;
-#[cfg(test)]
-use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{Suite12, Transcript};
 use crate::tls::groups::Group12;
 use crate::tls::limits::RecordLimits;
@@ -76,10 +74,7 @@ pub(crate) struct ServerConfig12 {
 impl ServerConfig12 {
     #[cfg(test)]
     pub(crate) fn from_key(cert_chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        let identity = crate::tls::opts::EngineIdentity::from_key(
-            crate::tls::CertChain::new(cert_chain).unwrap(),
-            key,
-        );
+        let identity = crate::tls::opts::EngineIdentity::from_key(cert_chain, key);
         let mut plan = ServerPlan::of_defaults(crate::tls::Versions::Tls12);
         let kind = identity.signing.tls12.as_ref().map(|cap| cap.source);
         plan.suites.retain(|suite| suite.authentication() == kind);

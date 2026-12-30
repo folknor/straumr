@@ -201,8 +201,6 @@ pub enum InternalFault {
     MissingApplicationEpoch,
     /// The peer's point was read for one curve, and our key is on another.
     KeyExchangeCurve,
-    /// The verifier of a signature scheme does not take the key that the scheme was found to fit.
-    SchemeWithoutVerifier,
     /// A record we built is longer than TLS allows.
     RecordLength,
     /// The cipher did not seal a record we built. The cause is the `source()`.
@@ -432,9 +430,6 @@ impl core::fmt::Display for InternalFault {
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
-            Self::SchemeWithoutVerifier => {
-                "the verifier of a signature scheme does not take a key that fits the scheme"
-            }
             Self::RecordLength => "a TLS record we built is longer than TLS allows",
             Self::RecordSeal(_) => "could not seal an outgoing TLS record",
         })

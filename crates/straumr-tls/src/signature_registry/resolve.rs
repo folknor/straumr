@@ -1,92 +1,58 @@
-//! From the `AlgorithmIdentifier` of a signature and the key that is said to have made it
-//! to the algorithm that verifies it.
-
-use super::{AlgorithmId, Operation, RsaForm, Use, find_by_oid, operation};
+//! Resolve and verify X.509 signatures.
+use super::AlgorithmId;
 use crate::x509::{Error, SignatureAlgorithmIdentifier};
-use straumr_crypto::keys::AnyPublicKey;
+use straumr_crypto::{
+    keys::AnyPublicKey,
+    signature::{Fitting, Signature, VerifyError},
+};
 
-/// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
-/// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
-/// ([`AlgorithmId::verify_with_params`]).
-///
-/// RSA signatures are PKCS#1 v1.5 or RSA-PSS (the OID fixes which; the
-/// `RSASSA-PSS-params` fix the digest, the mask and the salt length); ECDSA signatures
-/// are DER `Ecdsa-Sig-Value`. An unsupported identifier and a key of another kind are
-/// [`Error::UnsupportedAlgorithm`]. So is an [`AnyPublicKey::RsaPss`] key with a
-/// PKCS#1 v1.5 OID, or with parameters that its restriction does not permit
-/// ([`straumr_crypto::keys::PssRestriction::permits_params`]).
-///
-/// This checks the signature without a strength policy: there is an entry for RSA with
-/// SHA-1. Callers must separately apply a [`SignaturePolicy`](super::SignaturePolicy) or
-/// their own rules for algorithms and key sizes.
+impl From<VerifyError> for Error {
+    fn from(e: VerifyError) -> Self {
+        match e {
+            VerifyError::Rsa(e) => Self::Rsa(e),
+            VerifyError::Ec(e) => Self::Ec(e),
+            VerifyError::Encoding(e) => Self::EcSignature(e),
+            VerifyError::MlDsa(e) => Self::MlDsa(e),
+        }
+    }
+}
+
+/// Fit the exact parameters from the identifier, distinguishing an
+/// unknown algorithm from a key that cannot make this signature.
+pub fn resolve<'a>(
+    key: &'a AnyPublicKey,
+    algorithm: &SignatureAlgorithmIdentifier<'_>,
+) -> Result<Fitting<&'a AnyPublicKey>, Error> {
+    algorithm
+        .algorithm()
+        .ok_or(Error::UnsupportedAlgorithm)?
+        .with_key(key)
+        .map_err(|_| Error::KeyMismatch)
+}
+
+/// Verify without applying a signature policy.
 pub fn verify(
     key: &AnyPublicKey,
     algorithm: &SignatureAlgorithmIdentifier<'_>,
     message: &[u8],
-    signature: &[u8],
+    signature: Signature<'_>,
 ) -> Result<(), Error> {
-    let entry = resolve(key, algorithm).ok_or(Error::UnsupportedAlgorithm)?;
-    entry.verify_with_params(key, message, signature, algorithm.params())
+    resolve(key, algorithm)?
+        .verify(message, signature)
+        .map_err(Error::from)
 }
 
-/// The entry for this identifier if the key can make such signatures.
-/// Returns `None` for unknown identifiers and incompatible keys alike.
-/// This checks the key form, ML-DSA parameter set and PSS restrictions.
-/// Key strength and room in an RSA modulus are separate checks.
-///
-/// For `id-RSASSA-PSS` the message digest comes from the signature parameters
-/// and the key selects the RSAE or PSS form. The MGF1 digest can differ from
-/// the message digest. Fixed SHAKE identifiers need no parameters.
-pub fn resolve(
-    key: &AnyPublicKey,
-    algorithm: &SignatureAlgorithmIdentifier<'_>,
-) -> Option<AlgorithmId> {
-    match classify(key, algorithm) {
-        Resolution::Compatible(id, _) => Some(id),
-        Resolution::Unknown | Resolution::Mismatch => None,
-    }
-}
-
-/// Only an unknown identifier says anything about every potential issuer.
-/// A mismatch rules out just the key being tried.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Resolution {
-    Unknown,
-    Mismatch,
-    Compatible(AlgorithmId, Operation),
-}
-
-pub(super) fn classify(
-    key: &AnyPublicKey,
-    algorithm: &SignatureAlgorithmIdentifier<'_>,
-) -> Resolution {
-    let id = if let Some(params) = algorithm.pss_params() {
-        let form = match key {
-            AnyPublicKey::Rsa(_) => RsaForm::RsaEncryption,
-            AnyPublicKey::RsaPss(_, restriction) if restriction.permits_params(params) => {
-                RsaForm::RsassaPss
-            }
-            AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => return Resolution::Mismatch,
-        };
-        Operation::Pss(form, params.hash()).id()
-    } else if let Some(id) = find_by_oid(algorithm.oid()) {
-        id
-    } else {
-        return Resolution::Unknown;
-    };
-    match operation(Use::Chain, id, key) {
-        Some(op) => Resolution::Compatible(id, op),
-        None => Resolution::Mismatch,
+impl AlgorithmId {
+    /// The configuration name of an X.509 signature under its issuer key.
+    pub fn certificate(pair: Fitting<&AnyPublicKey>) -> Self {
+        super::find_by_oid(pair.algorithm().oid()).unwrap_or_else(|| Self::fitted(pair))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{AlgorithmId as Id, SignaturePolicy, SignatureRefusal, Use, operation};
-    use super::{Resolution, classify, resolve, verify};
+    use super::super::{AlgorithmId as Id, SignaturePolicy, SignatureRefusal, Use};
+    use super::{resolve, verify};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
     use crate::x509::{Error, oid};
@@ -209,34 +175,45 @@ mod tests {
             // the key permits but the modulus has no room for.
             (pss_sha256(HashId::Sha384, 32), pss256(NONE)),
             (pss_sha256(HashId::Sha256, 20), pss256(NONE)),
-            (
-                pss_sha256(HashId::Sha256, 223),
-                pss256(Some(Id::PssPssSha256)),
-            ),
+            (pss_sha256(HashId::Sha256, 223), [NONE; 4]),
         ];
 
         let modern = SignaturePolicy::modern();
         let check = |key: &AnyPublicKey, algorithm: &Algorithm, id: Option<Id>| {
-            assert_eq!(resolve(key, algorithm), id, "{key:?} {algorithm:?}");
+            assert_eq!(
+                resolve(key, algorithm).ok().map(Id::certificate),
+                id,
+                "{key:?} {algorithm:?}"
+            );
             if let Some(id) = id {
-                assert!(operation(Use::Chain, id, key).is_some());
-            } else {
-                assert_eq!(classify(key, algorithm), Resolution::Mismatch);
-                let signs = !matches!(key, AnyPublicKey::X25519(_));
+                assert!(id.candidate(Use::Chain, key).is_some());
                 assert_eq!(
-                    modern.check_chain_signature(key, algorithm),
-                    signs.then_some(()).ok_or(SignatureRefusal::DisallowedKey)
+                    Some(resolve(key, algorithm).unwrap().algorithm()),
+                    algorithm.algorithm()
+                );
+            } else {
+                let reason = if matches!(key, AnyPublicKey::X25519(_)) {
+                    SignatureRefusal::DisallowedKey
+                } else {
+                    SignatureRefusal::Mismatch
+                };
+                assert_eq!(
+                    modern.check_chain_signature(key, algorithm).err(),
+                    Some(reason)
                 );
                 #[cfg(feature = "system-trust")]
-                assert_eq!(
-                    modern.check_verified_link(key, algorithm),
-                    Err(SignatureRefusal::UnsupportedAlgorithm)
-                );
+                assert_eq!(modern.check_verified_link(key, algorithm), Err(reason));
             }
             // No signature is empty. Only compatible pairs reach the primitive.
-            let refusal = verify(key, algorithm, b"hi", &[]).unwrap_err();
+            let refusal = verify(
+                key,
+                algorithm,
+                b"hi",
+                straumr_crypto::signature::Signature(&[]),
+            )
+            .unwrap_err();
             assert_eq!(
-                refusal != Error::UnsupportedAlgorithm,
+                refusal != Error::KeyMismatch,
                 id.is_some(),
                 "{key:?} {algorithm:?}: {refusal:?}"
             );
@@ -272,14 +249,21 @@ mod tests {
         ] {
             let algorithm = by_oid(oid);
             for key in classical.clone().chain(&ml) {
-                assert_eq!(classify(key, &algorithm), Resolution::Unknown);
-                assert_eq!(resolve(key, &algorithm), None);
                 assert_eq!(
-                    modern.check_chain_signature(key, &algorithm),
+                    resolve(key, &algorithm).err(),
+                    Some(Error::UnsupportedAlgorithm)
+                );
+                assert_eq!(
+                    modern.check_chain_signature(key, &algorithm).map(|_| ()),
                     Err(SignatureRefusal::UnsupportedAlgorithm)
                 );
                 assert_eq!(
-                    verify(key, &algorithm, b"hi", &[]),
+                    verify(
+                        key,
+                        &algorithm,
+                        b"hi",
+                        straumr_crypto::signature::Signature(&[])
+                    ),
                     Err(Error::UnsupportedAlgorithm)
                 );
             }
@@ -300,6 +284,7 @@ mod tests {
     /// that cannot sign at all is what is wrong, whatever the signature.
     #[test]
     fn a_policy_judges_the_pair_that_was_resolved() {
+        const WRONG: Result<(), SignatureRefusal> = Err(SignatureRefusal::Mismatch);
         const OK: Result<(), SignatureRefusal> = Ok(());
         const ALGORITHM: Result<(), SignatureRefusal> = Err(SignatureRefusal::DisallowedAlgorithm);
         const KEY: Result<(), SignatureRefusal> = Err(SignatureRefusal::DisallowedKey);
@@ -315,26 +300,31 @@ mod tests {
         let sha256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
         let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         for (key, algorithm, by_modern, by_private) in [
-            (&p384, &sha256, OK, OK),
-            (&p384, &by_oid(algorithm_oid::SHA256_WITH_RSA), OK, OK),
-            (&p384, &by_oid(algorithm_oid::SHA1_WITH_RSA), OK, OK),
+            (&p384, &sha256, WRONG, WRONG),
+            (&p384, &by_oid(algorithm_oid::SHA256_WITH_RSA), WRONG, WRONG),
+            (&p384, &by_oid(algorithm_oid::SHA1_WITH_RSA), WRONG, WRONG),
             (
                 &p384,
                 &by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE128),
-                OK,
-                OK,
+                WRONG,
+                WRONG,
             ),
             (&x25519, &sha256, KEY, KEY),
             (&x25519, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), KEY, KEY),
-            (&rsa, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, OK),
+            (
+                &rsa,
+                &by_oid(algorithm_oid::ECDSA_WITH_SHA256),
+                WRONG,
+                WRONG,
+            ),
             (
                 &unrestricted,
                 &by_oid(algorithm_oid::SHA256_WITH_RSA),
-                OK,
-                OK,
+                WRONG,
+                WRONG,
             ),
-            (&ml, &sha256, OK, OK),
-            (&rsa, &by_oid(ParameterSet::MlDsa44.oid()), OK, OK),
+            (&ml, &sha256, WRONG, WRONG),
+            (&rsa, &by_oid(ParameterSet::MlDsa44.oid()), WRONG, WRONG),
             // The hash is permitted with some curve, and this key is on another one.
             (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
             (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA384), OK, KEY),
@@ -352,15 +342,13 @@ mod tests {
                 ALGORITHM,
                 ALGORITHM,
             ),
-            // Room for the salt is looked for with what the key demands. That of the
-            // signature is for the verification.
-            (&rsa, &long, OK, ALGORITHM),
-            (&unrestricted, &long, OK, ALGORITHM),
-            (&demands_long, &long, KEY, ALGORITHM),
+            (&rsa, &long, WRONG, WRONG),
+            (&unrestricted, &long, WRONG, WRONG),
+            (&demands_long, &long, WRONG, WRONG),
         ] {
             for (policy, verdict) in [(&modern, by_modern), (&private, by_private)] {
                 assert_eq!(
-                    policy.check_chain_signature(key, algorithm),
+                    policy.check_chain_signature(key, algorithm).map(|_| ()),
                     verdict,
                     "{key:?} {algorithm:?}"
                 );
@@ -369,13 +357,24 @@ mod tests {
 
         // Even permitting both kinds leaves the pair incompatible.
         let entry = SignaturePolicy::empty().permit(Id::PssPssSha256);
-        assert_eq!(entry.check_chain_signature(&p384, &sha256), OK);
-        let both = entry.permit(Id::EcdsaP384Sha384);
-        assert_eq!(both.check_chain_signature(&p384, &sha256), OK);
-        assert!(!both.permits(Use::Chain, Id::PssPssSha256, &p384));
         assert_eq!(
-            verify(&p384, &sha256, b"hi", &[]),
-            Err(Error::UnsupportedAlgorithm)
+            entry.check_chain_signature(&p384, &sha256).map(|_| ()),
+            WRONG
+        );
+        let both = entry.permit(Id::EcdsaP384Sha384);
+        assert_eq!(
+            both.check_chain_signature(&p384, &sha256).map(|_| ()),
+            WRONG
+        );
+        assert!(!both.permits_name(Use::Chain, Id::PssPssSha256, &p384));
+        assert_eq!(
+            verify(
+                &p384,
+                &sha256,
+                b"hi",
+                straumr_crypto::signature::Signature(&[])
+            ),
+            Err(Error::KeyMismatch)
         );
 
         // The salt that does not fit is refused as a signature.
@@ -383,10 +382,21 @@ mod tests {
         let signature = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .sign(&rsa_test_key_a(), b"hi", &mut rng)
             .unwrap();
-        verify(&rsa, &sha256, b"hi", &signature).unwrap();
+        verify(
+            &rsa,
+            &sha256,
+            b"hi",
+            straumr_crypto::signature::Signature(&signature),
+        )
+        .unwrap();
         assert_eq!(
-            verify(&rsa, &long, b"hi", &signature),
-            Err(Error::Rsa(straumr_crypto::rsa::VerifyError::Verification))
+            verify(
+                &rsa,
+                &long,
+                b"hi",
+                straumr_crypto::signature::Signature(&signature)
+            ),
+            Err(Error::KeyMismatch)
         );
     }
 
@@ -415,8 +425,22 @@ mod tests {
                 CurveId::P521 => sk.sign::<Sha512>(b"hello").unwrap(),
             };
             let sig_alg = Algorithm::from_oid(sig_alg).unwrap();
-            verify(&parsed, &sig_alg, b"hello", &sig.to_der()).unwrap();
-            assert!(verify(&parsed, &sig_alg, b"other", &sig.to_der()).is_err());
+            verify(
+                &parsed,
+                &sig_alg,
+                b"hello",
+                straumr_crypto::signature::Signature(&sig.to_der()),
+            )
+            .unwrap();
+            assert!(
+                verify(
+                    &parsed,
+                    &sig_alg,
+                    b"other",
+                    straumr_crypto::signature::Signature(&sig.to_der())
+                )
+                .is_err()
+            );
         }
     }
 
@@ -470,7 +494,11 @@ mod tests {
             (&plain, &alg384, Some(Id::PssRsaeSha384)),
             (&plain, &alg256_salt20, Some(Id::PssRsaeSha256)),
         ] {
-            assert_eq!(resolve(k, alg), id, "{k:?} / {alg:?}");
+            assert_eq!(
+                resolve(k, alg).ok().map(Id::certificate),
+                id,
+                "{k:?} / {alg:?}"
+            );
         }
         for k in [&unrestricted, &r256, &r384] {
             for pkcs1_oid in [
@@ -479,33 +507,107 @@ mod tests {
                 algorithm_oid::SHA1_WITH_RSA,
             ] {
                 let alg = Algorithm::from_oid(pkcs1_oid).unwrap();
-                assert!(resolve(k, &alg).is_none());
+                assert_eq!(resolve(k, &alg).err(), Some(Error::KeyMismatch));
                 assert_eq!(
-                    verify(k, &alg, b"hi", &pkcs1).err(),
-                    Some(Error::UnsupportedAlgorithm)
+                    verify(k, &alg, b"hi", straumr_crypto::signature::Signature(&pkcs1)).err(),
+                    Some(Error::KeyMismatch)
                 );
             }
         }
-        verify(&unrestricted, &alg256, b"hi", &pss256).unwrap();
-        verify(&unrestricted, &alg384, b"hi", &pss384).unwrap();
+        verify(
+            &unrestricted,
+            &alg256,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256),
+        )
+        .unwrap();
+        verify(
+            &unrestricted,
+            &alg384,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss384),
+        )
+        .unwrap();
         // The signature's salt length is honoured, not assumed.
-        verify(&unrestricted, &alg256_salt20, b"hi", &pss256_salt20).unwrap();
-        assert!(verify(&unrestricted, &alg256, b"hi", &pss256_salt20).is_err());
-        assert!(verify(&unrestricted, &alg256_salt20, b"hi", &pss256).is_err());
-        verify(&r256, &alg256, b"hi", &pss256).unwrap();
-        verify(&r384, &alg384, b"hi", &pss384).unwrap();
+        verify(
+            &unrestricted,
+            &alg256_salt20,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256_salt20),
+        )
+        .unwrap();
+        assert!(
+            verify(
+                &unrestricted,
+                &alg256,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256_salt20)
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &unrestricted,
+                &alg256_salt20,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256)
+            )
+            .is_err()
+        );
+        verify(
+            &r256,
+            &alg256,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256),
+        )
+        .unwrap();
+        verify(
+            &r384,
+            &alg384,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss384),
+        )
+        .unwrap();
         // Digest the restriction forbids, or a salt shorter than the key's:
         // refused before any RSA math.
         assert_eq!(
-            verify(&r256, &alg384, b"hi", &pss384).err(),
-            Some(Error::UnsupportedAlgorithm)
+            verify(
+                &r256,
+                &alg384,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss384)
+            )
+            .err(),
+            Some(Error::KeyMismatch)
         );
         assert_eq!(
-            verify(&r256, &alg256_salt20, b"hi", &pss256_salt20).err(),
-            Some(Error::UnsupportedAlgorithm)
+            verify(
+                &r256,
+                &alg256_salt20,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256_salt20)
+            )
+            .err(),
+            Some(Error::KeyMismatch)
         );
-        assert!(verify(&r384, &alg256, b"hi", &pss256).is_err());
-        assert!(verify(&unrestricted, &alg256, b"other", &pss256).is_err());
+        assert!(
+            verify(
+                &r384,
+                &alg256,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256)
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &unrestricted,
+                &alg256,
+                b"other",
+                straumr_crypto::signature::Signature(&pss256)
+            )
+            .is_err()
+        );
         // A key restricted to a *shorter* salt accepts the longer one
         // (RFC 4055 §3.3) but not a shorter-still one.
         let salt20_key = AnyPublicKey::RsaPss(
@@ -514,10 +616,25 @@ mod tests {
                 PssParams::new(HashId::Sha256, HashId::Sha256, 20).minimum(),
             ),
         );
-        verify(&salt20_key, &alg256, b"hi", &pss256).unwrap();
-        verify(&salt20_key, &alg256_salt20, b"hi", &pss256_salt20).unwrap();
+        verify(
+            &salt20_key,
+            &alg256,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256),
+        )
+        .unwrap();
+        verify(
+            &salt20_key,
+            &alg256_salt20,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256_salt20),
+        )
+        .unwrap();
         let alg256_salt16 = Algorithm::rsa_pss(PssParams::new(HashId::Sha256, HashId::Sha256, 16));
-        assert!(resolve(&salt20_key, &alg256_salt16).is_none());
+        assert_eq!(
+            resolve(&salt20_key, &alg256_salt16).err(),
+            Some(Error::KeyMismatch)
+        );
         // MGF1 over another digest (RFC 8017 §8.1 allows it): a key
         // restricted to SHA-256 / MGF1-SHA-384 refuses the SHA-256 /
         // MGF1-SHA-256 profile, and a signature carrying those parameters
@@ -530,8 +647,16 @@ mod tests {
             key.clone(),
             PssRestriction::Restricted(odd_params.minimum()),
         );
-        assert!(resolve(&odd, &alg256).is_none());
-        assert!(verify(&odd, &alg256, b"hi", &pss256).is_err());
+        assert_eq!(resolve(&odd, &alg256).err(), Some(Error::KeyMismatch));
+        assert!(
+            verify(
+                &odd,
+                &alg256,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256)
+            )
+            .is_err()
+        );
         let odd_alg = Algorithm::rsa_pss(odd_params);
         let pss256_mgf384 = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest)
             .sign(&sk, b"hi", &mut rng)
@@ -541,20 +666,103 @@ mod tests {
             (&unrestricted, Id::PssPssSha256),
             (&odd, Id::PssPssSha256),
         ] {
-            assert_eq!(resolve(k, &odd_alg).unwrap(), id);
-            verify(k, &odd_alg, b"hi", &pss256_mgf384).unwrap();
-            assert!(verify(k, &odd_alg, b"hi", &pss256).is_err());
-            assert!(verify(k, &odd_alg, b"other", &pss256_mgf384).is_err());
+            assert_eq!(Id::certificate(resolve(k, &odd_alg).unwrap()), id);
+            verify(
+                k,
+                &odd_alg,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256_mgf384),
+            )
+            .unwrap();
+            assert!(
+                verify(
+                    k,
+                    &odd_alg,
+                    b"hi",
+                    straumr_crypto::signature::Signature(&pss256)
+                )
+                .is_err()
+            );
+            assert!(
+                verify(
+                    k,
+                    &odd_alg,
+                    b"other",
+                    straumr_crypto::signature::Signature(&pss256_mgf384)
+                )
+                .is_err()
+            );
         }
-        assert!(verify(&plain, &alg256, b"hi", &pss256_mgf384).is_err());
+        assert!(
+            verify(
+                &plain,
+                &alg256,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256_mgf384)
+            )
+            .is_err()
+        );
         // The key pinned to the plain profile refuses the odd parameters.
-        assert!(resolve(&r256, &odd_alg).is_none());
-        assert!(verify(&r256, &odd_alg, b"hi", &pss256_mgf384).is_err());
+        assert_eq!(resolve(&r256, &odd_alg).err(), Some(Error::KeyMismatch));
+        assert!(
+            verify(
+                &r256,
+                &odd_alg,
+                b"hi",
+                straumr_crypto::signature::Signature(&pss256_mgf384)
+            )
+            .is_err()
+        );
         // The unrestricted `rsaEncryption` form of the same key is not bound.
         let pkcs1_alg = Algorithm::from_oid(algorithm_oid::SHA256_WITH_RSA).unwrap();
-        verify(&plain, &pkcs1_alg, b"hi", &pkcs1).unwrap();
-        verify(&plain, &alg256, b"hi", &pss256).unwrap();
-        verify(&plain, &alg384, b"hi", &pss384).unwrap();
-        assert_eq!(resolve(&plain, &pkcs1_alg).unwrap(), Id::Pkcs1Sha256);
+        verify(
+            &plain,
+            &pkcs1_alg,
+            b"hi",
+            straumr_crypto::signature::Signature(&pkcs1),
+        )
+        .unwrap();
+        verify(
+            &plain,
+            &alg256,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss256),
+        )
+        .unwrap();
+        verify(
+            &plain,
+            &alg384,
+            b"hi",
+            straumr_crypto::signature::Signature(&pss384),
+        )
+        .unwrap();
+        assert_eq!(
+            Id::certificate(resolve(&plain, &pkcs1_alg).unwrap()),
+            Id::Pkcs1Sha256
+        );
+    }
+}
+
+#[test]
+fn policy_sees_the_signature_mask_and_exact_salt() {
+    use super::{SignaturePolicy, Use};
+    use straumr_crypto::{hash::HashId, rsa::PssParams, signature::SignatureAlgorithm};
+    let key = AnyPublicKey::Rsa(crate::test_util::rsa_test_key_a().public_key().clone());
+    let policy = SignaturePolicy::modern();
+    for (mask, salt) in [
+        (HashId::Sha384, 32),
+        (HashId::Sha256, 0),
+        (HashId::Sha256, 32),
+    ] {
+        let exact = SignatureAlgorithm::Pss(PssParams::new(HashId::Sha256, mask, salt));
+        let der = exact.algorithm_identifier();
+        let id = SignatureAlgorithmIdentifier::from_der(&der).unwrap();
+        let pair = policy.check_chain_signature(&key, &id).unwrap();
+        assert_eq!(pair.algorithm(), exact);
+        assert!(policy.permits(Use::Chain, pair));
+        assert_eq!(
+            policy.permits(Use::Handshake, pair),
+            mask == HashId::Sha256 && salt == 32
+        );
     }
 }

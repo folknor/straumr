@@ -193,13 +193,6 @@ impl PssRestriction {
         PssRestriction::Restricted(PssParams::for_hash(hash).minimum())
     }
 
-    /// Whether a signature with the parameters [`PssParams::for_hash`] (MGF1
-    /// over `hash`, salt = digest length) is permitted under this
-    /// restriction, see [`permits_params`](Self::permits_params).
-    pub fn permits(&self, hash: HashId) -> bool {
-        self.permits_params(&PssParams::for_hash(hash))
-    }
-
     /// Whether a signature made with `params` is compatible with this
     /// restriction, per RFC 4055 §3.3: always for an unrestricted key;
     /// for a restricted one the digest, the MGF1 digest and the trailer

@@ -43,7 +43,7 @@ use super::fault::{ExtensionsField, NameField, NameRule, TimeField};
 use super::signed::{Envelope, KeptEnvelope, Signed};
 use super::time::read_time;
 use super::{
-    CertSigner, CrlNumber, Error, Fault, Name, SerialNumber, SignatureAlgId, Time, ToName,
+    CertSigner, CrlNumber, Error, Fault, Name, SerialNumber, SignatureAlgorithm, Time, ToName,
     UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;

@@ -45,7 +45,7 @@ fn pss_algid(params: straumr_crypto::rsa::PssParams) -> Vec<u8> {
 #[test]
 fn pss_signature_params_select_the_verifier() {
     use crate::signature_registry::SignaturePolicy;
-    use crate::x509::{CertSigner, SignatureAlgId, SignatureAlgorithmIdentifier};
+    use crate::x509::{CertSigner, SignatureAlgorithm, SignatureAlgorithmIdentifier};
     use straumr_crypto::hash::{Sha384, Sha512};
     use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
     use straumr_crypto::rsa::PssParams;
@@ -60,17 +60,17 @@ fn pss_signature_params_select_the_verifier() {
         (
             straumr_crypto::hash::HashId::Sha256,
             crate::signature_registry::AlgorithmId::PssRsaeSha256,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha256),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha256),
         ),
         (
             straumr_crypto::hash::HashId::Sha384,
             crate::signature_registry::AlgorithmId::PssRsaeSha384,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha384),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha384),
         ),
         (
             straumr_crypto::hash::HashId::Sha512,
             crate::signature_registry::AlgorithmId::PssRsaeSha512,
-            SignatureAlgId::RsaPss(straumr_crypto::hash::HashId::Sha512),
+            SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha512),
         ),
     ] {
         let leaf = Certificate::issue_general(
@@ -94,9 +94,11 @@ fn pss_signature_params_select_the_verifier() {
         assert_eq!(leaf.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
         assert!(Certificate::from_der(leaf.to_der().to_vec()).is_ok());
         leaf.verify_signature_with(&ca_rsa).unwrap();
-        let algo = crate::signature_registry::resolve(&ca_rsa, &alg).unwrap();
+        let algo = crate::signature_registry::resolve(&ca_rsa, &alg)
+            .map(crate::signature_registry::AlgorithmId::certificate)
+            .unwrap();
         assert_eq!(algo, id);
-        assert!(policy.permits(crate::signature_registry::Use::Chain, algo, &ca_rsa));
+        assert!(policy.permits_name(crate::signature_registry::Use::Chain, algo, &ca_rsa));
         // The PSS forms of the issuer key: unrestricted and pinned to
         // the signature's parameter set accept, pinned elsewhere refuses.
         leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -120,7 +122,7 @@ fn pss_signature_params_select_the_verifier() {
                 PssRestriction::for_hash(other),
             ))
             .err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::KeyMismatch)
         );
         // Tampering is caught through the same path.
         let mut der = leaf.to_der().to_vec();
@@ -250,7 +252,7 @@ fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
         assert_eq!(
             cert.verify_signature_with(&AnyPublicKey::RsaPss(pk.clone(), restriction))
                 .err(),
-            Some(Error::UnsupportedAlgorithm)
+            Some(Error::KeyMismatch)
         );
     }
     // The parameters are what is verified with: the same salt-20
@@ -352,7 +354,12 @@ fn openssl_pss_sha384_fixtures_verify() {
         assert_eq!(cert.signature_algorithm(), want);
         assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
         cert.verify_signature_with(key).unwrap();
-        assert_eq!(crate::signature_registry::resolve(key, &want).unwrap(), id);
+        assert_eq!(
+            crate::signature_registry::resolve(key, &want)
+                .map(crate::signature_registry::AlgorithmId::certificate)
+                .unwrap(),
+            id
+        );
         let mut der = cert.to_der().to_vec();
         let i = der.len() / 2;
         der[i] ^= 0x01;

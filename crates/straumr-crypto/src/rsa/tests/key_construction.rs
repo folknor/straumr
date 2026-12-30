@@ -140,7 +140,7 @@ fn from_crt_components_accepts_consistent_parts() {
     let rebuilt = from_parts(parts.clone()).unwrap();
     let sig = rebuilt.sign_pkcs1v15::<Sha256>(b"from parts").unwrap();
     key.public_key()
-        .verify_pkcs1v15::<Sha256>(b"from parts", &sig)
+        .verify_pkcs1v15::<Sha256>(b"from parts", crate::signature::Signature(&sig))
         .unwrap();
     assert_eq!(
         rebuilt.private_exponent().arithmetic(),

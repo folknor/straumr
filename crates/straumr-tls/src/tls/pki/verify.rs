@@ -199,7 +199,12 @@ pub(super) fn verify_cert_against_issuer(
 ) -> Result<(), SignatureFault> {
     cert.signed
         .admit(issuer_key, policy)
-        .map_err(SignatureFault::Refused)?
+        .map_err(|reason| match reason {
+            crate::signature_registry::SignatureRefusal::Mismatch => {
+                SignatureFault::Invalid(crate::x509::Error::KeyMismatch)
+            }
+            other => SignatureFault::Refused(other),
+        })?
         .verify()
         .map_err(SignatureFault::Invalid)
 }

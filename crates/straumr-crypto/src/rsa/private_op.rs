@@ -97,11 +97,7 @@ pub(super) fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), E
     // A number of its own, or a second attempt would derive the same blinder again.
     let nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
     let m = raw_private_crt(key, &c, &Blinder::draw(key, nonce, &salt, &c)?);
-    let back = key
-        .public
-        .mont
-        .pow_public(&m, PublicExponent(key.public.exponent()));
-    if (m.ct_lt(key.public.modulus()) & back.ct_eq(&c)).declassify() {
+    if key.public.is_root(&m, &c) {
         Ok(())
     } else {
         straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault { recovered: false });
@@ -144,10 +140,6 @@ pub(super) fn raw_private_checked(
         reduced = mont.reduce(c).into_integer();
         &reduced
     };
-    let verified = |m: &BoxedUint| {
-        let recovered = mont.pow_public(m, PublicExponent(key.public.exponent()));
-        (m.ct_lt(key.public.modulus()) & recovered.ct_eq(c)).declassify()
-    };
     let draw = |nonce| Blinder::draw(key, nonce, salt, c);
     let t = blind_walk_index(&key.blinding.seed, nonce, salt);
     let pair = match blinding_pair(key, t, || draw(nonce))? {
@@ -155,7 +147,7 @@ pub(super) fn raw_private_checked(
         None => draw(nonce)?,
     };
     let m = raw_private_crt(key, c, &pair);
-    if verified(&m) {
+    if key.public.is_root(&m, c) {
         return Ok(Checked(m));
     }
     // The damage may be in the cached pair, which later ones are made from. The second
@@ -164,7 +156,7 @@ pub(super) fn raw_private_checked(
     let pair = draw(key.blinding.counter.fetch_add(1, Ordering::Relaxed));
     let result = pair.and_then(|pair| {
         let m = raw_private_full_width(key, c, &pair);
-        if verified(&m) {
+        if key.public.is_root(&m, c) {
             Ok(Checked(m))
         } else {
             Err(super::SignError::SelfCheck)
@@ -192,5 +184,12 @@ fn the_full_width_path_is_the_plain_power() {
                 assert!(m == plain, "{value}");
             }
         }
+    }
+}
+
+impl super::RsaPublicKey {
+    fn is_root(&self, m: &BoxedUint, c: &BoxedUint) -> bool {
+        let recovered = self.mont.pow_public(m, PublicExponent(self.exponent()));
+        (m.ct_lt(self.modulus()) & recovered.ct_eq(c)).declassify()
     }
 }

@@ -7,10 +7,9 @@ use crate::manifest::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_bench::figure::field;
-use straumr_crypto::ec::CurveId;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_tls::tls::RootCertStore;
-use straumr_tls::x509::{CertSigner, Certificate, SignatureAlgId};
+use straumr_tls::x509::{CertSigner, Certificate};
 
 /// Where `roots-load` takes the roots from.
 enum Source {
@@ -208,16 +207,7 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let validity = template.validity();
     let extensions = template.extensions();
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
-    let algorithm = match &key {
-        AnyPrivateKey::Rsa(_) => SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-        AnyPrivateKey::MlDsa(key) => SignatureAlgId::MlDsa(key.parameter_set()),
-        AnyPrivateKey::Ecdsa(key) => match key.curve() {
-            CurveId::P256 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha256),
-            CurveId::P384 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha384),
-            CurveId::P521 => SignatureAlgId::Ecdsa(straumr_crypto::hash::HashId::Sha512),
-        },
-        AnyPrivateKey::X25519(_) => return Err("this key signs no certificates".to_owned()),
-    };
+    let algorithm = signer.algorithm();
     // The serial is the only thing that differs from call to call.
     let issue = |serial| {
         Certificate::issue_with_extensions(

@@ -1,22 +1,32 @@
 //! A signing key for issuing certificates and certification requests - RSA
 //! (PKCS#1 v1.5 or PSS), ECDSA or pure ML-DSA.
 
-use alloc::vec::Vec;
-use straumr_crypto::algorithm_oid;
-#[cfg(test)]
-use straumr_crypto::rng::OsRng;
-use straumr_crypto::rng::{CryptoRng, RngCore};
-use straumr_crypto::rsa::DigestPss;
-
 use super::Error;
-use crate::signature_registry::{ecdsa_oid, pkcs1_oid};
-use straumr_crypto::der::algorithm_identifier;
+use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
-use straumr_crypto::hash::{Digest, HashId, Sha256};
+use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssRestriction};
-use straumr_crypto::rsa::PssParams;
+use straumr_crypto::rng::CryptoRng;
+use straumr_crypto::signature::{SelfCheck, SignError, SignatureAlgorithm};
+#[cfg(test)]
+use straumr_crypto::{
+    algorithm_oid,
+    hash::{Digest, Sha256},
+    rng::{OsRng, RngCore},
+};
 
 use straumr_crypto::rsa::RsaPrivateKey;
+
+/// Issuance (including external signers) supports a subset of the
+/// algorithms accepted for inspection and verification.
+pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error> {
+    use SignatureAlgorithm::*;
+    match algorithm {
+        RsaPkcs1(_) | Ecdsa(_) | MlDsa(_) => Ok(()),
+        Pss(p) if algorithm == SignatureAlgorithm::rsa_pss(p.hash()) => Ok(()),
+        Pss(_) | Pkcs1Sha1 | PssShake128 | PssShake256 => Err(Error::UnsupportedAlgorithm),
+    }
+}
 
 /// A certificate/CSR signing key.
 ///
@@ -86,102 +96,6 @@ pub enum CertSigner<'a> {
     MlDsa(&'a straumr_crypto::mldsa::PrivateKey),
 }
 
-/// The signature algorithm of an externally held (TPM/HSM) CA key.
-///
-/// This is the descriptor a caller supplies to the two-phase `prepare` /
-/// `finish` issuance API ([`crate::x509::CrlBuilder::prepare`],
-/// [`crate::x509::OcspResponseBuilder::prepare`],
-/// [`crate::x509::Certificate::prepare`]) when the private key never enters
-/// the process and the signature is produced out-of-band. It carries no key
-/// material - only enough to emit the correct DER `AlgorithmIdentifier` and to
-/// tell the caller which hash/padding their signer must apply to the TBS bytes.
-///
-/// The variants name the exact `signatureAlgorithm` OID written to the wire,
-/// so the caller's signer must produce a matching signature (e.g.
-/// [`Ecdsa`](Self::Ecdsa) with SHA-256 → an ECDSA-over-SHA-256 signature encoded
-/// as the `Ecdsa-Sig-Value` DER `SEQUENCE { r, s }`; [`RsaPkcs1`](Self::RsaPkcs1) → PKCS#1 v1.5
-/// and [`RsaPss`](Self::RsaPss) → RSASSA-PSS, over the named hash). The TBS bytes handed back are unhashed - the signer
-/// applies the algorithm's own hash and encoding.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignatureAlgId {
-    /// `shaNNNWithRSAEncryption` - RSA PKCS#1 v1.5 over this digest.
-    RsaPkcs1(HashId),
-    /// `id-RSASSA-PSS` (RFC 4055) - RSASSA-PSS over this digest, with MGF1 over the same one and
-    /// a salt as long as it ([`PssParams::for_hash`]); the `RSASSA-PSS-params` naming that set
-    /// are written into the `AlgorithmIdentifier`. The signer's key may be
-    /// certified as `rsaEncryption` or as an `id-RSASSA-PSS` key restricted
-    /// to (or compatible with) this set.
-    ///
-    /// [`PssParams::for_hash`]: straumr_crypto::rsa::PssParams::for_hash
-    RsaPss(HashId),
-    /// `ecdsa-with-SHANNN`. Signature is the `Ecdsa-Sig-Value` DER SEQUENCE.
-    Ecdsa(HashId),
-    /// Pure ML-DSA over the TBS bytes with empty context. Supply the raw signature.
-    MlDsa(straumr_crypto::mldsa::ParameterSet),
-}
-
-impl SignatureAlgId {
-    pub(super) fn sign(
-        self,
-        signer: &CertSigner<'_>,
-        tbs: &[u8],
-        rng: &mut impl CryptoRng,
-    ) -> Result<Vec<u8>, Error> {
-        if self != signer.algorithm() {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        signer.sign_with_rng(tbs, rng)
-    }
-
-    /// The DER `AlgorithmIdentifier` for this algorithm. RSA-PKCS1 carries a
-    /// NULL `parameters`, RSA-PSS its `RSASSA-PSS-params`; everything else
-    /// is the bare OID.
-    pub(crate) fn algorithm_identifier(self) -> Vec<u8> {
-        match self {
-            Self::RsaPkcs1(hash) => {
-                algorithm_identifier(pkcs1_oid(hash), straumr_crypto::der::Parameters::Null)
-            }
-            Self::RsaPss(hash) => algorithm_identifier(
-                algorithm_oid::ID_RSASSA_PSS,
-                straumr_crypto::der::Parameters::element(&PssParams::for_hash(hash).encode())
-                    .expect("one encoded parameter"),
-            ),
-            Self::Ecdsa(hash) => {
-                algorithm_identifier(ecdsa_oid(hash), straumr_crypto::der::Parameters::Absent)
-            }
-            Self::MlDsa(set) => {
-                algorithm_identifier(set.oid(), straumr_crypto::der::Parameters::Absent)
-            }
-        }
-    }
-}
-
-/// Signs `tbs` with RSASSA-PSS over `D` and a deterministic salt as long as
-/// the digest. The salt is derived (HMAC-DRBG) from the public key and
-/// the message: PSS's security does not rest on salt secrecy or
-/// unpredictability - a verifier recovers the salt from the signature - so
-/// a public, message-bound derivation keeps PSS issuance deterministic. The
-/// blinding is another matter and takes `rng`: from this derivation it would be
-/// known to everybody.
-fn sign_pss_deterministic<D: straumr_crypto::hash::IdentifiedDigest>(
-    key: &RsaPrivateKey,
-    tbs: &[u8],
-    rng: &mut impl CryptoRng,
-) -> Result<Vec<u8>, Error> {
-    let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
-    let nonce = Sha256::digest(tbs);
-    let mut drbg = straumr_crypto::rng::HmacDrbg::<Sha256>::new(straumr_crypto::rng::DrbgInput {
-        seed: seed.as_ref(),
-        nonce: nonce.as_ref(),
-        personalization: b"straumr x509 RSASSA-PSS salt",
-    })
-    .map_err(Error::Entropy)?;
-    let mut salt = D::zeroed_output();
-    drbg.try_fill_bytes(salt.as_mut()).map_err(Error::Entropy)?;
-    Ok(DigestPss::<D>::sign_with_salt(key, tbs, &salt, rng)?)
-}
-
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
 /// [`Certificate::self_signed_general`](super::Certificate::self_signed_general).
 ///
@@ -207,12 +121,12 @@ impl CertSigner<'_> {
 
     /// The algorithm that this signs with, to [`prepare`](super::Certificate::prepare) a
     /// document for [`sign_with_rng`](Self::sign_with_rng).
-    pub fn algorithm(&self) -> SignatureAlgId {
+    pub fn algorithm(&self) -> SignatureAlgorithm {
         match self {
-            Self::Rsa(_) => SignatureAlgId::RsaPkcs1(Self::PKCS1_HASH),
-            Self::RsaPss(_, hash) => SignatureAlgId::RsaPss(*hash),
-            Self::MlDsa(k) => SignatureAlgId::MlDsa(k.parameter_set()),
-            Self::Ecdsa(k) => SignatureAlgId::Ecdsa(k.curve().natural_hash()),
+            Self::Rsa(_) => SignatureAlgorithm::RsaPkcs1(Self::PKCS1_HASH),
+            Self::RsaPss(_, hash) => SignatureAlgorithm::rsa_pss(*hash),
+            Self::MlDsa(k) => SignatureAlgorithm::MlDsa(k.parameter_set()),
+            Self::Ecdsa(k) => SignatureAlgorithm::Ecdsa(k.curve().natural_hash()),
         }
     }
 
@@ -240,23 +154,37 @@ impl CertSigner<'_> {
     /// # Errors
     /// [`Error::Entropy`] if `rng` fails, whatever kind of key asked it.
     pub fn sign_with_rng(&self, tbs: &[u8], rng: &mut impl CryptoRng) -> Result<Vec<u8>, Error> {
-        match self {
-            // Not `sign_pkcs1v15`, which asks the system.
-            CertSigner::Rsa(k) => {
-                straumr_crypto::with_digest!(Self::PKCS1_HASH, D => Ok(k.sign_pkcs1v15_with_rng::<D, _>(tbs, rng)?))
-            }
-            CertSigner::RsaPss(k, hash) => {
-                straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs, rng))
-            }
-            Self::MlDsa(k) => k
-                .try_sign(rng, tbs)
-                .map(straumr_crypto::mldsa::Signature::into_bytes)
-                .map_err(|cause| match cause {
-                    straumr_crypto::mldsa::SignError::Entropy(e) => Error::Entropy(e),
-                    other => Error::MlDsaSigning(other),
-                }),
-            CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Entropy)?.to_der()),
+        self.sign_as(self.algorithm(), tbs, rng)
+    }
+
+    pub(super) fn sign_as(
+        &self,
+        algorithm: SignatureAlgorithm,
+        tbs: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> Result<Vec<u8>, Error> {
+        use straumr_crypto::keys::SigningKeyRef;
+        if algorithm != self.algorithm() {
+            return Err(Error::KeyMismatch);
         }
+        let key = match self {
+            Self::Rsa(k) | Self::RsaPss(k, _) => SigningKeyRef::Rsa(k),
+            Self::Ecdsa(k) => SigningKeyRef::Ecdsa(k),
+            Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
+        };
+        algorithm
+            .with_signer(key)
+            .map_err(|e| match e {
+                straumr_crypto::signature::KeyMismatch::NoRoom(cause) => Error::RsaSigning(cause),
+                _ => Error::KeyMismatch,
+            })?
+            .issue(tbs, rng, SelfCheck::PrivateOperation)
+            .map_err(|e| match e {
+                SignError::Entropy(e) => Error::Entropy(e),
+                SignError::Rsa(e) => Error::RsaSigning(e),
+                SignError::MlDsa(e) => Error::MlDsaSigning(e),
+                SignError::Unsupported => Error::UnsupportedAlgorithm,
+            })
     }
 
     /// The signer's own public key - the subject key when self-signing.
@@ -338,7 +266,7 @@ mod tests {
             .sign_with_rng(&signer, &mut Source(Some(5), 0))
             .unwrap();
         for (key, expected, draws) in [
-            (&other, Error::UnsupportedAlgorithm, 0),
+            (&other, Error::KeyMismatch, 0),
             (&signer, Error::Entropy(RngError::Os(5)), 1),
         ] {
             let mut dry = Source(None, 0);
@@ -408,7 +336,7 @@ mod tests {
                     &signer.public_key(),
                     &read,
                     b"document",
-                    &signature,
+                    straumr_crypto::signature::Signature(&signature),
                 )
                 .unwrap();
             }
@@ -448,7 +376,28 @@ mod tests {
             assert_eq!(alg.oid(), oid);
             let signature = signer.sign(b"certificate").unwrap();
             let public = signer.public_key();
-            crate::signature_registry::verify(&public, &alg, b"certificate", &signature).unwrap();
+            crate::signature_registry::verify(
+                &public,
+                &alg,
+                b"certificate",
+                straumr_crypto::signature::Signature(&signature),
+            )
+            .unwrap();
         }
+    }
+}
+
+#[test]
+fn verification_profiles_do_not_expand_issuance() {
+    use SignatureAlgorithm::*;
+    use straumr_crypto::rsa::PssParams;
+    for algorithm in [
+        Pkcs1Sha1,
+        PssShake128,
+        PssShake256,
+        Pss(PssParams::new(HashId::Sha256, HashId::Sha384, 32)),
+        Pss(PssParams::new(HashId::Sha256, HashId::Sha256, 0)),
+    ] {
+        assert_eq!(check_issuance(algorithm), Err(Error::UnsupportedAlgorithm));
     }
 }

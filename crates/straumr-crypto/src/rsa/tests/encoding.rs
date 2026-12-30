@@ -118,7 +118,10 @@ fn serialized_keys_still_work() {
     let pub2 = RsaPublicKey::from_pkcs1_der(&pub_der).unwrap();
 
     let sig = priv2.sign_pkcs1v15::<Sha256>(b"serialized").unwrap();
-    assert!(pub2.verify_pkcs1v15::<Sha256>(b"serialized", &sig).is_ok());
+    assert!(
+        pub2.verify_pkcs1v15::<Sha256>(b"serialized", crate::signature::Signature(&sig))
+            .is_ok()
+    );
 }
 
 // ---- SPKI / PKCS#8 round-trip and reject tests ----

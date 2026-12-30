@@ -433,9 +433,11 @@ impl Side for Client13 {
             return Err(Error::Internal(InternalFault::HandshakeState));
         };
         let Unsigned { scheme, content } = &flight.unsigned;
-        flight
-            .identity
-            .check_own_signature(*scheme, content, signature)?;
+        flight.identity.check_own_signature(
+            *scheme,
+            content,
+            straumr_crypto::signature::Signature(signature),
+        )?;
         cx.records.hold_replies();
         flight.finish(cx, signature)
     }

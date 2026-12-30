@@ -11,27 +11,27 @@ impl RsaPublicKey {
         emsa::pkcs1_fits::<D>(self.k)
     }
 
+    pub(crate) fn pkcs1_capacity<D: Pkcs1Digest>(&self) -> Result<(), crate::rsa::SignError> {
+        self.fits_pkcs1v15::<D>()
+            .then_some(())
+            .ok_or(crate::rsa::SignError::Pkcs1Capacity {
+                available: self.k,
+                required: emsa::pkcs1_required::<D>(),
+            })
+    }
+
     /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
     pub fn verify_pkcs1v15<D: Pkcs1Digest>(
         &self,
         msg: &[u8],
-        sig: &[u8],
+        sig: crate::signature::Signature<'_>,
     ) -> Result<(), crate::rsa::VerifyError> {
+        use crate::rsa::VerifyError::Verification;
+        let expected = emsa::pkcs1_encode::<D>(msg, self.k).map_err(|_| Verification)?;
         let em = self
-            .recover(sig)?
+            .recover(sig.0)?
             .to_be_bytes(self.k)
-            .map_err(|_| crate::rsa::VerifyError::Verification)?;
-        let expected = emsa::pkcs1_encode::<D>(msg, self.k).map_err(
-            |emsa::Pkcs1Capacity {
-                 available,
-                 required,
-             }| {
-                crate::rsa::VerifyError::Pkcs1Capacity {
-                    available,
-                    required,
-                }
-            },
-        )?;
+            .map_err(|_| Verification)?;
         if em.ct_eq(&expected).declassify() {
             Ok(())
         } else {

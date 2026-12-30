@@ -288,7 +288,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::MissingTrafficSecrets), 80),
         (Error::Internal(I::MissingApplicationEpoch), 80),
         (Error::Internal(I::KeyExchangeCurve), 80),
-        (Error::Internal(I::SchemeWithoutVerifier), 80),
         (Error::Internal(I::RecordLength), 80),
         (
             Error::Internal(I::RecordSeal(

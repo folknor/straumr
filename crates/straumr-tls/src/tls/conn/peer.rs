@@ -92,7 +92,7 @@ impl ServerCertificates {
             scheme,
             &key,
             &certificate_verify_content(Role::Server, &transcript.current_hash()),
-            signature,
+            straumr_crypto::signature::Signature(signature),
             common.rules.signatures(),
         )?;
         transcript.update(message.raw());
@@ -156,7 +156,7 @@ impl ServerCertificates {
             exchange.scheme,
             &key,
             &signed_message(hello.randoms(), exchange.group, &exchange.point),
-            &exchange.signature,
+            straumr_crypto::signature::Signature(&exchange.signature),
             common.rules.signatures(),
         )?;
         transcript.update(message.raw());
@@ -305,7 +305,12 @@ impl JudgedClient {
     ) -> Result<ClientIdentity, Error> {
         let CertificateVerify { scheme, signature } = verify_message13(message, offered)?;
         let content = certificate_verify_content(Role::Client, &transcript.current_hash());
-        self.verify(ProtocolVersion::TLSv1_3, scheme, &content, signature)?;
+        self.verify(
+            ProtocolVersion::TLSv1_3,
+            scheme,
+            &content,
+            straumr_crypto::signature::Signature(signature),
+        )?;
         transcript.update(message.raw());
         Ok(self.proven(scheme))
     }
@@ -325,7 +330,12 @@ impl JudgedClient {
             return Err(ProtocolFault::UnofferedScheme(THIS).into());
         }
         let content = transcript.buffered_bytes();
-        self.verify(ProtocolVersion::TLSv1_2, scheme, content, signature)?;
+        self.verify(
+            ProtocolVersion::TLSv1_2,
+            scheme,
+            content,
+            straumr_crypto::signature::Signature(signature),
+        )?;
         transcript.update(message.raw());
         Ok(self.proven(scheme))
     }
@@ -335,7 +345,7 @@ impl JudgedClient {
         version: ProtocolVersion,
         scheme: SignatureScheme,
         content: &[u8],
-        signature: &[u8],
+        signature: straumr_crypto::signature::Signature<'_>,
     ) -> Result<(), Error> {
         verify_signature(
             version,

@@ -1,7 +1,7 @@
 //! What the signature schemes of TLS stand for, in each version, for what is offered and for
 //! what is checked alike.
 
-use super::algorithm::{AlgorithmId, Kind, Operation, RsaForm};
+use super::algorithm::{AlgorithmId, Binding, RsaForm};
 use super::{Use, find_by_oid};
 use crate::tls::ProtocolVersion;
 use crate::tls::codec::SignatureScheme;
@@ -124,6 +124,7 @@ impl Defined {
 /// The scheme of an algorithm.
 #[derive(Clone, Copy)]
 struct Scheme {
+    offered: bool,
     code: SignatureScheme,
     family: Family,
     defined: Defined,
@@ -136,28 +137,39 @@ struct Scheme {
 /// wolfSSL does. TLS 1.3 gave the same code points one curve each (RFC 8446 §4.2.3),
 /// and keeps RSA PKCS#1 v1.5 for the signatures of certificates.
 const fn scheme(id: AlgorithmId) -> Option<Scheme> {
-    let (code, family, defined) = match id.kind() {
-        Kind::EcdsaAnyCurve(hash) => (ecdsa_scheme(hash), Family::Ecdsa, Defined::Tls12),
-        Kind::One(operation) => match operation {
-            Operation::Pkcs1(hash) => (
-                pkcs1_scheme(hash),
-                Family::Pkcs1,
-                Defined::NotInTls13Handshakes,
-            ),
-            Operation::Pss(form, hash) => {
-                (pss_scheme(form, hash), Family::Pss, Defined::Everywhere)
-            }
-            Operation::Ecdsa(curve, hash) => {
+    use straumr_crypto::signature::SignatureAlgorithm as A;
+    let (code, family, defined) = match id.algorithm() {
+        A::Ecdsa(hash) => {
+            if let Some(curve) = id.curve() {
                 if curve.natural_hash() as u8 != hash as u8 {
                     return None;
                 }
                 (ecdsa_scheme(hash), Family::Ecdsa, Defined::Tls13)
+            } else {
+                (ecdsa_scheme(hash), Family::Ecdsa, Defined::Tls12)
             }
-            Operation::MlDsa(set) => (mldsa_scheme(set), Family::MlDsa, Defined::Tls13),
-            Operation::Pkcs1Sha1 | Operation::PssShake128 | Operation::PssShake256 => return None,
-        },
+        }
+        A::RsaPkcs1(hash) => (
+            pkcs1_scheme(hash),
+            Family::Pkcs1,
+            Defined::NotInTls13Handshakes,
+        ),
+        A::Pss(p) => {
+            let Binding::Rsa(form) = id.row().1 else {
+                panic!("PSS requires a certification form")
+            };
+            (pss_scheme(form, p.hash()), Family::Pss, Defined::Everywhere)
+        }
+        A::MlDsa(set) => (mldsa_scheme(set), Family::MlDsa, Defined::Tls13),
+        A::Pkcs1Sha1 => (
+            SignatureScheme::RSA_PKCS1_SHA1,
+            Family::Pkcs1,
+            Defined::Tls12,
+        ),
+        A::PssShake128 | A::PssShake256 => return None,
     };
     Some(Scheme {
+        offered: !matches!(id, AlgorithmId::Pkcs1Sha1),
         code,
         family,
         defined,
@@ -202,7 +214,10 @@ const _: () = {
                 one.defined.overlaps(one.defined),
                 "a scheme that is defined nowhere"
             );
-            assert!(listed, "the scheme of an algorithm is not in SCHEMES");
+            assert!(
+                listed == one.offered,
+                "the scheme of an algorithm is not in SCHEMES"
+            );
             let mut later = at + 1;
             while later < all.len() {
                 if let Some(other) = scheme(all[later])
@@ -231,7 +246,8 @@ impl AlgorithmId {
         version: ProtocolVersion,
         usage: Use,
     ) -> Option<SignatureScheme> {
-        let scheme = scheme(self).filter(|scheme| scheme.defined.holds(version, usage))?;
+        let scheme =
+            scheme(self).filter(|scheme| scheme.offered && scheme.defined.holds(version, usage))?;
         Some(scheme.code)
     }
 }
@@ -258,7 +274,7 @@ pub fn find_by_tls_scheme(
 impl SignatureScheme {
     fn family(self) -> Option<Family> {
         let mut all = AlgorithmId::ALL.iter().filter_map(|id| scheme(*id));
-        all.find(|scheme| scheme.code == self)
+        all.find(|scheme| scheme.offered && scheme.code == self)
             .map(|scheme| scheme.family)
     }
 
@@ -302,9 +318,17 @@ pub(crate) fn tls12_names(
         });
     }
     let id = find_by_oid(algorithm.oid())?;
-    if id == AlgorithmId::Pkcs1Sha1 {
-        return Some(alloc::vec![SignatureScheme::RSA_PKCS1_SHA1]);
-    }
-    let name = id.tls_scheme(ProtocolVersion::TLSv1_2, Use::Chain)?;
+    let name = scheme(id)
+        .filter(|s| s.defined.holds(ProtocolVersion::TLSv1_2, Use::Chain))?
+        .code;
     Some(alloc::vec![name])
+}
+
+/// Version eligibility of a chain member, independent of whether the peer
+/// lists its scheme. Unknown identifiers and SHAKE are not version-specific.
+/// ML-DSA uses the same OID for public keys and signatures.
+pub(crate) fn in_tls12(oid: straumr_crypto::der::Oid<'_>) -> bool {
+    find_by_oid(oid)
+        .and_then(scheme)
+        .is_none_or(|s| s.defined.holds(ProtocolVersion::TLSv1_2, Use::Chain))
 }

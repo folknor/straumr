@@ -298,7 +298,9 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
         .ok_or("the scheme is not in the registry")?;
     let verify = |i: u64, signature: &[u8]| {
         algorithm
-            .verify(&public, &message(i), signature)
+            .with_key(&public)
+            .expect("benchmark key fits scheme")
+            .verify(&message(i), straumr_crypto::signature::Signature(signature))
             .map_err(|e| format!("verify: {e:?}"))
     };
     let first = signing.sign(0)?;
