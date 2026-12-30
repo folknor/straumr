@@ -871,10 +871,10 @@ class NotesEntries(unittest.TestCase):
         self.assertEqual(self.contents(), {"bugs.md": self.BUGS[:start] + self.BUGS[end:],
                                            "cons.md": self.CONS[:self.CONS.index(b"## CON-010")]})
         self.assertEqual((self.notes / "bugs.md").stat().st_mode & 0o777, 0o640)
-        self.assertEqual(out, "notes/bugs.md: dropped BUG-002\nnotes/cons.md: dropped CON-010\n"
-                              "still refer to CON-010:\n  notes/bugs.md: BUG-001\n"
-                              "still refer to BUG-002:\n  notes/cons.md: CON-001\n")
-        self.assertIn("  notes/bugs.md: ## Plain\n", self.run_ok("drop", "CON-001").decode())
+        self.assertEqual(out, "bugs.md: dropped BUG-002\ncons.md: dropped CON-010\n"
+                              "still refer to CON-010:\n  bugs.md: BUG-001\n"
+                              "still refer to BUG-002:\n  cons.md: CON-001\n")
+        self.assertIn("  bugs.md: ## Plain\n", self.run_ok("drop", "CON-001").decode())
         self.assertIn("nothing refers to BUG-001", self.run_ok("drop", "BUG-001").decode())
 
     def test_rewrite(self):
@@ -896,7 +896,7 @@ class NotesEntries(unittest.TestCase):
         self.refused("title", "rewrite", "BUG-001", "--title", "a\nb")
         self.write(self.BUGS, self.CONS + b"\n\n## BUG-001 - Again\n")
         for command in ("show", "drop", "rewrite"):
-            self.refused("BUG-001: occurs 2 times, in notes/bugs.md, notes/cons.md", command, "BUG-001")
+            self.refused("BUG-001: occurs 2 times, in bugs.md, cons.md", command, "BUG-001")
         self.write(self.BUGS + b"```\n", self.CONS)
         self.refused("never closed", "drop", "CON-001", "BUG-001")
 

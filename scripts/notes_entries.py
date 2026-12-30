@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show, drop or rewrite entries of the findings files, notes/*.md, by ID.
+"""Show, drop or rewrite entries of the findings files in the notes folder, by ID.
 
 An entry runs from its "## ID - Title" heading to the next "## " heading outside
 a fenced code block. The file is found from the ID. Every ID must name exactly one
@@ -62,9 +62,9 @@ def load(ids):
         documents[path] = data, sections
         found = [name for name, _ in sections if name in places]
         for name in found:
-            places[name].append(f"notes/{path.name}")
+            places[name].append(path.name)
         if found and opened:
-            errors.append(f"notes/{path.name}:{opened}: this code fence is never closed")
+            errors.append(f"{path.name}:{opened}: this code fence is never closed")
     for name, where in places.items():
         if not where:
             errors.append(f"{name}: no such entry")
@@ -100,7 +100,7 @@ def replace(documents, changed):
             os.chmod(name, path.stat().st_mode & 0o7777)
         for path in changed:
             if path.read_bytes() != documents[path][0]:
-                sys.exit(f"notes/{path.name}: edited while this ran, nothing written; run it again")
+                sys.exit(f"{path.name}: edited while this ran, nothing written; run it again")
         for path in changed:
             os.replace(ready[path], path)
             del ready[path]
@@ -127,14 +127,14 @@ def drop(ids):
                 dropped[path] = [name for name, _ in sections if name in ids]
         replace(documents, changed)
     for path, names in dropped.items():
-        print(f"notes/{path.name}: dropped {', '.join(names)}")
+        print(f"{path.name}: dropped {', '.join(names)}")
     for dead in ids:
         mention = re.compile(rf"(?<![A-Za-z0-9-]){dead}(?![0-9])".encode())
         places = []
         for path, name, text in kept:
             if mention.search(text):
                 first = text.splitlines()[0].decode(errors="replace")
-                places.append(f"  notes/{path.name}: {name or first}")
+                places.append(f"  {path.name}: {name or first}")
         print(f"still refer to {dead}:" if places else f"nothing refers to {dead}")
         for place in places:
             print(place)
@@ -163,7 +163,7 @@ def rewrite(name, title, body):
                     sections[index] = name, heading + b"\n\n" + body + text[len(text.rstrip()):]
                     target = path
         replace(documents, {target: b"".join(text for _, text in documents[target][1])})
-    print(f"notes/{target.name}: rewrote {name}")
+    print(f"{target.name}: rewrote {name}")
 
 
 def identifier(text):
