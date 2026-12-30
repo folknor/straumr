@@ -21,6 +21,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+use crate::zeroize::SecretArray;
 use crate::{
     Zeroize, Zeroizing,
     ct::ConstantTimeEq,
@@ -232,7 +233,7 @@ const _: () = <PrivateKey as crate::secret_debug::Check<_>>::OK;
 
 struct Prepared {
     public: PublicKey,
-    seed: Option<Zeroizing<[u8; 32]>>,
+    seed: Option<SecretArray<u8, 32>>,
     expanded: Zeroizing<Vec<u8>>,
     matrix: Vec<Ntt>,
     s1: Zeroizing<Vec<Ntt>>,
@@ -243,20 +244,24 @@ struct Prepared {
 impl PrivateKey {
     /// Generates a fresh key with a cryptographic random source.
     pub fn try_generate<R: CryptoRng>(set: ParameterSet, rng: &mut R) -> Result<Self, RngError> {
-        let mut seed = Zeroizing::new([0; 32]);
+        let mut seed = SecretArray::new();
         rng.try_fill_bytes(&mut seed[..])?;
-        Ok(Self::from_seed(set, &seed))
+        Ok(Self::expand_seed(set, seed))
     }
 
     /// Expands a secret, uniformly random seed. Use a fresh seed for each key.
     pub fn from_seed(set: ParameterSet, seed: &[u8; 32]) -> Self {
+        Self::expand_seed(set, SecretArray::copy_from(seed))
+    }
+
+    fn expand_seed(set: ParameterSet, seed: SecretArray<u8, 32>) -> Self {
         let p = set.params();
         let mut material = Zeroizing::new([0; 128]);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the largest parameter set has eight rows and seven columns"
         )]
-        shake(&[seed, &[p.k as u8, p.l as u8]], &mut material[..]);
+        shake(&[&seed[..], &[p.k as u8, p.l as u8]], &mut material[..]);
         let mut noise = vector(p.k + p.l, Poly::zero);
         for (i, v) in noise.iter_mut().enumerate() {
             #[expect(
@@ -268,7 +273,7 @@ impl PrivateKey {
         let (s1, s2) = noise.split_at(p.l);
         Self::prepare(
             set,
-            Some(Zeroizing::new(*seed)),
+            Some(seed),
             Expansion {
                 rho: material[..32].try_into().unwrap(),
                 key: material[96..].try_into().unwrap(),
@@ -357,7 +362,7 @@ impl PrivateKey {
 
     fn prepare(
         set: ParameterSet,
-        seed: Option<Zeroizing<[u8; 32]>>,
+        seed: Option<SecretArray<u8, 32>>,
         Expansion {
             rho,
             key,

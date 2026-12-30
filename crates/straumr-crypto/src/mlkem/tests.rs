@@ -253,6 +253,24 @@ fn fips203_sizes() {
 }
 
 #[test]
+fn moving_seeds_and_keys_preserves_their_allocations() {
+    use alloc::boxed::Box;
+    let mut rng = crate::test_util::drbg(b"moves", b"nonce");
+    let seeds = KeySeeds::try_generate(&mut rng).unwrap();
+    let address = seeds.0.as_ptr();
+    let seeds = Box::new(seeds);
+    assert_eq!(address, seeds.0.as_ptr());
+    let (small, _) = MlKem768DecapsKey::from_seeds(&seeds);
+    let (large, _) = MlKem1024DecapsKey::from_seeds(&seeds);
+    let addresses = (small.as_bytes().as_ptr(), large.as_bytes().as_ptr());
+    let keys = Box::new((small, large));
+    assert_eq!(
+        addresses,
+        (keys.0.as_bytes().as_ptr(), keys.1.as_bytes().as_ptr())
+    );
+}
+
+#[test]
 fn roundtrip_768() {
     let mut rng = crate::test_util::drbg(b"mlkem-768", b"nonce");
     let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();

@@ -13,7 +13,7 @@
 use super::Uint;
 use super::mul::mac;
 use super::uint::{Limb, adc, sbb};
-use crate::ct::barrier::const_mask_from_bit;
+use crate::ct::barrier::mask_from_bit;
 
 /// Computes `n^-1 mod 2^64` for odd `n` via Newton's iteration (each step
 /// doubles the number of correct low bits; six steps cover 64 bits). Shared
@@ -28,38 +28,11 @@ pub(crate) const fn inv_mod_2_64(n: u64) -> u64 {
     x
 }
 
-/// Returns `a` when `bit == 1`, `b` when `bit == 0`, without branching on
-/// `bit`. A `const` counterpart of
-/// [`ConditionallySelectable::conditional_select`]
-/// with a `black_box`-masked limb select (the `asm!` barrier in
-/// `ct::barrier` is not `const`-callable, so these `const fn`s keep
-/// `black_box`), so that [`MontModulus::new`] can run at compile time.
-#[inline]
-const fn select<const LIMBS: usize>(a: &Uint<LIMBS>, b: &Uint<LIMBS>, bit: Limb) -> Uint<LIMBS> {
-    // All-ones when bit is 1, all-zeros when 0.
-    let mask = const_mask_from_bit(bit);
-    let a = a.as_limbs();
-    let b = b.as_limbs();
-    let mut limbs = [0 as Limb; LIMBS];
-    let mut i = 0;
-    while i < LIMBS {
-        limbs[i] = b[i] ^ (mask & (a[i] ^ b[i]));
-        i += 1;
-    }
-    Uint::from_limbs(limbs)
-}
-
 /// Conditional final subtraction shared by the Montgomery kernels: the
 /// `(l + 1)`-limb value `(t, ts)` is `< 2n`; `out ← t − n` when it is `≥ n`,
-/// else `out ← t`. One opaque mask for the whole select - `black_box` on the
-/// comparison verdict, then plain `&`/`^` across the limbs - so there is
-/// neither a branch nor a per-limb barrier.
-///
-/// `out` may alias `t`'s source only through the caller's buffers (the
-/// borrow checker forbids literal aliasing); it is written limb by limb
-/// after `t[j]` is read, so an `out == t` buffer would also be correct.
+/// else `out ← t`. One opaque mask covers all limbs.
 #[inline(always)]
-pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [Limb]) {
+pub(crate) fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [Limb]) {
     let l = n.len();
     let mut bo: Limb = 0;
     let mut j = 0;
@@ -71,7 +44,7 @@ pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [
     }
     let (_, borrow) = sbb(ts, 0, bo);
     // All-ones when (t, ts) >= n (no borrow): keep the difference.
-    let mask = const_mask_from_bit(borrow ^ 1);
+    let mask = mask_from_bit(borrow ^ 1);
     let mut j = 0;
     while j < l {
         out[j] = t[j] ^ (mask & (out[j] ^ t[j]));
@@ -96,15 +69,9 @@ pub(crate) const fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [
 /// step. Every loop bound is a function of `l` alone; the only conditional
 /// is the odd-`l` tail, a public width.
 ///
-/// `const` so that [`MontModulus::new`] can run at compile time; at runtime
-/// the same code is constant time in `a`, `b` and `n`.
-///
-/// The curve engine in `ec::weierstrass` has a CIOS loop, a modular add and
-/// subtract of its own, on purpose. Its modulus is a compile-time constant
-/// that the loops specialise to, and its masks pass the `asm!` barrier, which a
-/// `const fn` cannot call. The width and the modulus are run-time data here.
+/// The curve engine specialises a separate single-row loop to its fixed moduli.
 #[inline(always)]
-pub(crate) const fn mont_mul_kernel(
+pub(crate) fn mont_mul_kernel(
     n: &[Limb],
     np: Limb,
     a: &[Limb],
@@ -112,6 +79,14 @@ pub(crate) const fn mont_mul_kernel(
     t: &mut [Limb],
     out: &mut [Limb],
 ) {
+    let ts = mont_product(n, np, a, b, t);
+    mont_final_sub(n, t, ts, out);
+}
+
+/// Unreduced product in `t` and the returned high limb. No selection here,
+/// so public parameter construction can share the entire accumulation.
+#[inline(always)]
+const fn mont_product(n: &[Limb], np: Limb, a: &[Limb], b: &[Limb], t: &mut [Limb]) -> Limb {
     let l = n.len();
     let (a, _) = a.split_at(l);
     let (b, _) = b.split_at(l);
@@ -190,7 +165,7 @@ pub(crate) const fn mont_mul_kernel(
         t[l - 1] = s as Limb;
         ts = (s >> 64) as Limb;
     }
-    mont_final_sub(n, t, ts, out);
+    ts
 }
 
 /// Montgomery squaring kernel over limb slices: `out ← a²·R⁻¹ mod n`,
@@ -321,7 +296,7 @@ pub(crate) fn mont_sqr_kernel(n: &[Limb], np: Limb, a: &[Limb], p: &mut [Limb], 
     mont_final_sub(n, &p[l..], hi, out);
 }
 
-/// Returns `(a + b) mod n`, assuming `a, b < n`.
+/// Variable-time addition for public parameters below `n`.
 const fn add_mod<const LIMBS: usize>(
     n: &Uint<LIMBS>,
     a: &Uint<LIMBS>,
@@ -331,7 +306,7 @@ const fn add_mod<const LIMBS: usize>(
     let (diff, borrow) = sum.sbb(n, 0);
     // Subtract n when the sum overflowed (carry) or sum >= n (no borrow).
     let subtract = carry | (borrow ^ 1);
-    select(&diff, &sum, subtract)
+    if subtract == 1 { diff } else { sum }
 }
 
 /// Parameters for modular arithmetic with a fixed odd modulus and `R = 2^(64·LIMBS)`:
@@ -379,7 +354,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         }
         let mut i = 0;
         while i < 6 {
-            x = m.mont_mul(&x, &x);
+            x = m.public_product(&x, &x);
             i += 1;
         }
         m.r2 = x;
@@ -390,7 +365,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// `a*b*R^-1 mod N` (the Montgomery form of the product). CIOS with
     /// merged, two-rows-per-pass inner loops (`mont_mul_kernel`), constant
     /// time.
-    pub(crate) const fn mont_mul(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) fn mont_mul(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         let mut t = [0 as Limb; LIMBS];
         let mut out = [0 as Limb; LIMBS];
         mont_mul_kernel(
@@ -404,13 +379,37 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         Uint::from_limbs(out)
     }
 
-    /// Converts `x` (a plain residue `< N`) into Montgomery form `xR mod N`.
+    /// Variable-time, exclusively for public curve parameters.
+    const fn public_product(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+        let mut t = [0; LIMBS];
+        let high = mont_product(
+            self.modulus.as_limbs(),
+            self.n_prime,
+            a.as_limbs(),
+            b.as_limbs(),
+            &mut t,
+        );
+        let low = Uint::from_limbs(t);
+        let (diff, borrow) = low.sbb(&self.modulus, 0);
+        if high >= borrow { diff } else { low }
+    }
+
+    /// Variable-time conversion of public curve constants to Montgomery form.
     ///
     /// # Panics
     /// Panics if `x >= N`.
     #[inline]
-    pub(crate) const fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) const fn public_to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         // x < N iff x − N borrows (a `const`-usable comparison).
+        assert!(
+            x.sbb(&self.modulus, 0).1 == 1,
+            "to_mont precondition violated: base must be < N"
+        );
+        self.public_product(x, &self.r2)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         assert!(
             x.sbb(&self.modulus, 0).1 == 1,
             "to_mont precondition violated: base must be < N"
@@ -436,7 +435,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     }
 
     /// Converts `x` out of Montgomery form, returning the plain residue.
-    pub(crate) const fn demont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) fn demont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         self.mont_mul(x, &Uint::ONE)
     }
 
@@ -450,7 +449,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         let (diff, borrow) = a.sbb(b, 0);
         let (wrapped, _) = diff.adc(&self.modulus, 0);
         // If a < b (borrow), the true result wrapped negative; add N back.
-        select(&wrapped, &diff, borrow)
+        if borrow == 1 { wrapped } else { diff }
     }
 }
 
@@ -459,6 +458,20 @@ mod tests {
     use super::*;
     use crate::ct::{ConstantTimeEq, ConstantTimeGreater};
     use straumr_test_support::random::Stream;
+
+    #[test]
+    fn secret_products_mask_every_final_subtraction() {
+        use crate::ct::barrier::count_masks;
+        // R = 1 mod n. Squaring n − 1 needs the final subtraction, zero does not.
+        let n = [u64::MAX];
+        let np = inv_mod_2_64(n[0]).wrapping_neg();
+        for x in [[0], [u64::MAX - 1]] {
+            let mut out = [0];
+            let mul = count_masks(|| mont_mul_kernel(&n, np, &x, &x, &mut [0], &mut out));
+            let sqr = count_masks(|| mont_sqr_kernel(&n, np, &x, &mut [0; 2], &mut out));
+            assert_eq!((mul, sqr), (1, 1));
+        }
+    }
 
     // --- independent reference modular arithmetic (comparison-based) ---
 

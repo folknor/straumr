@@ -21,6 +21,7 @@ mod poly;
 mod sampling;
 
 use crate::rng::{CryptoRng, RngError};
+use crate::zeroize::SecretArray;
 use crate::{SharedSecret, Zeroizing};
 use core::ops::Range;
 
@@ -89,20 +90,23 @@ pub struct SeedMaterial<'a> {
     pub z: &'a [u8; 32],
 }
 /// Wiped on drop, including when a reserved exchange is abandoned.
-pub struct KeySeeds(Zeroizing<[[u8; 32]; 2]>);
+pub struct KeySeeds(SecretArray<[u8; 32], 2>);
 impl KeySeeds {
     pub fn import(SeedMaterial { d, z }: SeedMaterial<'_>) -> Self {
-        Self(Zeroizing::new([*d, *z]))
+        let mut pair = Self(SecretArray::new());
+        pair.0[0].copy_from_slice(d);
+        pair.0[1].copy_from_slice(z);
+        pair
     }
     /// Reserve both halves with a single fill for the TLS driver.
-    pub fn reserve(rng: &mut impl CryptoRng) -> Result<alloc::boxed::Box<Self>, RngError> {
-        let mut pair = alloc::boxed::Box::new(Self(Zeroizing::new([[0; 32]; 2])));
+    pub fn reserve(rng: &mut impl CryptoRng) -> Result<Self, RngError> {
+        let mut pair = Self(SecretArray::new());
         rng.try_fill_bytes(pair.0.as_flattened_mut())?;
         Ok(pair)
     }
     /// The standalone generator requests each seed independently.
     pub fn try_generate(rng: &mut impl CryptoRng) -> Result<Self, RngError> {
-        let mut pair = Self(Zeroizing::new([[0; 32]; 2]));
+        let mut pair = Self(SecretArray::new());
         for seed in pair.0.iter_mut() {
             rng.try_fill_bytes(seed)?;
         }
@@ -126,7 +130,7 @@ fn draw(rng: &mut impl CryptoRng) -> Result<Zeroizing<[u8; 32]>, RngError> {
 macro_rules! keys {
     ($set:ident, $dk:ident, $ek:ident, $ct:ident) => {
         /// An ML-KEM decapsulation key, erased on drop.
-        pub struct $dk(Zeroizing<[u8; $set::DECAPS_KEY_BYTES]>);
+        pub struct $dk(SecretArray<u8, { $set::DECAPS_KEY_BYTES }>);
 
         #[cfg(test)]
         const _: () = <$dk as crate::secret_debug::Check<_>>::OK;
@@ -171,7 +175,7 @@ macro_rules! keys {
             /// reservation is wiped in place when its owner drops it.
             pub fn from_seeds(seeds: &KeySeeds) -> (Self, $ek) {
                 let [d, z] = &*seeds.0;
-                let mut dk = Self(Zeroizing::new([0; Self::BYTES]));
+                let mut dk = Self(SecretArray::new());
                 $set::keygen(d, z, &mut dk.0[..]);
                 let ek = dk.encapsulation_key();
                 (dk, ek)
@@ -199,7 +203,7 @@ macro_rules! keys {
                     form: KeyForm::Decapsulation,
                     fault,
                 })?;
-                Ok(Self(Zeroizing::new(*bytes)))
+                Ok(Self(SecretArray::copy_from(bytes)))
             }
 
             /// The expanded encoding. It is the secret itself, and `Debug` or a copy of the

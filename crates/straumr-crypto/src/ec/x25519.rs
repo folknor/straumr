@@ -13,7 +13,7 @@
 use crate::algorithm_oid;
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
-use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use crate::zeroize::{SecretArray, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Errors from reading an X25519 private key and from agreeing on a secret.
 ///
@@ -237,20 +237,11 @@ pub const BASE_POINT: [u8; 32] = {
 /// An X25519 private key (a 32-byte scalar).
 #[derive(Clone)]
 pub struct X25519PrivateKey {
-    scalar: [u8; 32],
+    scalar: SecretArray<u8, 32>,
 }
 
 #[cfg(test)]
 const _: () = <X25519PrivateKey as crate::secret_debug::Check<_>>::OK;
-
-// Best-effort zeroize on drop: the 32-byte scalar is full secret material
-// and would otherwise be returned to the allocator/stack frame intact.
-// `Zeroize` overwrites it in a way that LLVM cannot eliminate as dead stores.
-impl Drop for X25519PrivateKey {
-    fn drop(&mut self) {
-        self.scalar.zeroize();
-    }
-}
 
 impl ZeroizeOnDrop for X25519PrivateKey {}
 
@@ -259,15 +250,19 @@ impl X25519PrivateKey {
     pub fn try_generate<R: crate::rng::CryptoRng>(
         rng: &mut R,
     ) -> Result<Self, crate::rng::RngError> {
-        let mut key = Self { scalar: [0; 32] };
-        rng.try_fill_bytes(&mut key.scalar)?;
+        let mut key = Self {
+            scalar: SecretArray::new(),
+        };
+        rng.try_fill_bytes(&mut key.scalar[..])?;
         Ok(key)
     }
 
     /// Creates a private key from raw scalar bytes (clamped on use). What they are read from
     /// stays with the caller, who wipes it.
     pub fn from_bytes(scalar: &[u8; 32]) -> Self {
-        X25519PrivateKey { scalar: *scalar }
+        X25519PrivateKey {
+            scalar: SecretArray::copy_from(scalar),
+        }
     }
 
     /// The raw 32-byte scalar, as supplied to [`from_bytes`](Self::from_bytes)
@@ -335,7 +330,7 @@ impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         // RFC 8410 §7 wraps the scalar in an OCTET STRING of its own.
-        let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar);
+        let key = crate::der::SecretWriter::tlv(crate::der::tag::OCTET_STRING, &self.scalar[..]);
         let algorithm = crate::keys::Codec::X25519.fixed();
         crate::keys::pkcs8::encode(&algorithm, &key)
     }
@@ -525,6 +520,12 @@ mod tests {
         let scalar =
             from_hex::<32>("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let sk = X25519PrivateKey::from_bytes(&scalar);
+        let address = sk.as_bytes().as_ptr();
+        let sk = alloc::boxed::Box::new(sk);
+        assert_eq!(address, sk.as_bytes().as_ptr());
+        let cloned = (*sk).clone();
+        assert_ne!(address, cloned.as_bytes().as_ptr());
+        assert_eq!(*cloned.as_bytes(), scalar);
         assert_eq!(*sk.as_bytes(), scalar, "as_bytes mirrors from_bytes");
         // The reconstructed key derives the same public key.
         let sk2 = X25519PrivateKey::from_bytes(sk.as_bytes());

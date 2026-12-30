@@ -103,7 +103,8 @@ macro_rules! impl_cond_select_uint {
                 // `mask` is all-ones when choice is true, all-zeros otherwise;
                 // one barrier per scalar select (see `limb_mask` for the
                 // slice forms, which share one mask across all limbs).
-                let mask = (super::barrier::opaque(u64::from(choice.unwrap_u8())) as $t).wrapping_neg();
+                #[allow(clippy::cast_possible_truncation, reason = "every bit of the mask is identical")]
+                let mask = super::barrier::mask_from_bit_u128(u128::from(choice.unwrap_u8())) as $t;
                 // choice => b ^ (a ^ b) = a; !choice => b ^ 0 = b.
                 b ^ (mask & (a ^ b))
             }

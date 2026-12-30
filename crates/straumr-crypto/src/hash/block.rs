@@ -96,16 +96,20 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         true
     }
 
-    pub(super) fn finalize<const N: usize>(mut self) -> [u8; N] {
+    pub(super) fn finalize<const N: usize>(self) -> [u8; N] {
+        let mut out = [0; N];
+        self.finalize_into(&mut out);
+        out
+    }
+
+    pub(super) fn finalize_into(mut self, out: &mut [u8]) {
         if !Self::pad(&mut self.block, self.block_len, self.msg_len) {
             S::block(&mut self.state, &self.block);
             self.block[..Self::LENGTH_START].fill(0);
             Self::put_length(self.msg_len.wrapping_mul(8), &mut self.block);
         }
         S::block(&mut self.state, &self.block);
-        let mut out = [0; N];
-        S::output(&self.state, &mut out);
-        out
+        S::output(&self.state, out);
     }
 
     /// The state has absorbed exactly the HMAC pad block and a buffered tail.

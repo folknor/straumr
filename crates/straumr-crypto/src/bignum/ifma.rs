@@ -34,8 +34,7 @@
 //! follows the bits of its public exponent. IFMA, the shifts, blends and mask moves have
 //! data-independent timing; carry normalisation resolves the
 //! carry-propagation chain with a scalar add over lane masks rather than a
-//! loop; table lookups scan every entry with a masked move whose mask comes
-//! from a comparison against an opaque (`black_box`ed) index vector, to
+//! loop. Table lookups scan every entry with an opaque equality mask to
 //! keep the compiler from turning the scan into an indexed load or a branch.
 //!
 //! A modulus built for the backend carries the proof that the CPU can run it,
@@ -318,7 +317,7 @@ fn normalize<const V: usize>(l: &mut [__m512i; V]) {
         (g << 1).wrapping_add(p) ^ p
     };
     for v in 0..V {
-        let k = (cin >> (8 * v)) as u8;
+        let k = crate::ct::barrier::opaque((cin >> (8 * v)) as u64) as u8;
         l[v] = _mm512_and_si512(_mm512_mask_add_epi64(l[v], k, l[v], one), m52);
     }
 }
@@ -398,14 +397,9 @@ fn amm<const V: usize, const K: usize>(
 #[inline]
 fn gather<const V: usize>(table: &[Zv<V>], idx: usize) -> Zv<V> {
     let zero = _mm512_setzero_si512();
-    // Opaque to the optimiser: it cannot see that every lane holds the same
-    // value, so the per-entry compare stays a per-lane vector mask instead
-    // of collapsing into a scalar `idx == e` branch.
-    // opaque: a mask, and not a wipe.
-    let iv = core::hint::black_box(_mm512_set1_epi64(idx as i64));
     let mut acc = [zero; V];
     for (e, ent) in table.iter().enumerate() {
-        let mask = _mm512_cmpeq_epi64_mask(_mm512_set1_epi64(e as i64), iv);
+        let mask = crate::ct::barrier::eq_mask(e as u64, idx as u64) as u8;
         for v in 0..V {
             acc[v] = _mm512_mask_mov_epi64(acc[v], mask, cpu::from_array(&ent.0[v]));
         }

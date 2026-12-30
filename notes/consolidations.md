@@ -266,60 +266,6 @@ The mapping `UnsupportedCurve -> UnsupportedAlgorithm` is also written twice, in
 They disagree today. Owner: one conversion per family beside `keys::Codec`, used by both directions.
 With STR-032 done the algorithm modules would not see DER for envelopes at all, and most of this goes away.
 
-## CON-012 - Does moving a private key leave a copy of it behind?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-| Secret | Kept |
-|---|---|
-| EC scalars (`ec/values.rs::SecretScalar`) | boxed from the start, "so moving the key leaves no copy behind" |
-| ML-DSA (`Arc<Prepared>`) | behind an `Arc`, but the seed is first built on the stack |
-| RSA limbs | on the heap (`Limbs`) |
-| RSA blinding seed (`Blinding::seed: Zeroizing<[u8; 32]>`) | **inline** in `RsaPrivateKey` |
-| `X25519PrivateKey { scalar: [u8; 32] }` | **inline** |
-| `MlKem768DecapsKey`, `MlKem1024DecapsKey` | **inline** (2400 and 3168 bytes) |
-
-The callers fill the gap where they thought of it. `tls:tls/crypto/kex/ecdhe.rs` boxes X25519 and says
-so: "that of X25519 is boxed for it, and those of the NIST curves have an allocation of their own".
-`tls13.rs` boxes the ML-KEM keys. Nobody does it for `AnyPrivateKey::X25519`, whose key moves through
-`from_pkcs8_info`, `import`, `finish` and `LoadedPrivateKey` by value. Each move can leave the scalar in
-an old stack slot that `Drop` never sees. `try_generate` moves it once as well. Every RSA key that is
-returned from a parser does the same with its blinding seed.
-
-Owner: the key types. Put one `Boxed<[u8; N]>`-like secret buffer that is filled in place into
-`zeroize.rs`, and use it for all of these. The `Box` in TLS can then go.
-
-## CON-013 - Which barrier protects a mask made from a secret?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`ct/barrier.rs` says that every scalar mask goes through the `asm!` barrier, except in the `const fn`s
-of `bignum::montgomery`. That exception is wide in practice, because those kernels also run on secrets:
-
-- `mont_final_sub` is the last step of every portable RSA multiplication and squaring
-  (`mont_mul_kernel`, `mont_sqr_kernel`), and of `ifma::finish`.
-- `MontModulus::mul_mod` computes `r·d` and `k⁻¹·(z + r·d)` for P-256 signatures.
-
-All of these use `const_mask_from_bit`, which is `core::hint::black_box`. The same file calls that
-"best-effort". The generic curve engine uses the strong barrier, so P-384 signatures are better
-protected than P-256 signatures and RSA. `mont_sqr_kernel` is not even `const`. It only shares the final step.
-
-There are three solutions in the scope to "one kernel, compile time and run time":
-
-1. `bignum/montgomery.rs`: one kernel with the weak barrier.
-2. `ec/weierstrass.rs`: a second CIOS loop with the strong one. Its comment, and its counterpart in
-   `montgomery.rs`, say that sharing would lose the specialisation or the barrier.
-3. `ec/p256_field.rs`: `mont_reduce_raw` is `const` and has no mask. `mont_reduce` and
-   `mont_reduce_const` each add their own final step.
-
-The third is right and general. Everything in `mont_mul_kernel` before `mont_final_sub` is free of
-masks. Let the `const` part return `(t, ts)`, then finish with the strong barrier at run time and with
-the plain one in constants. After that `const_mask_from_bit` is reachable from constants alone, and
-the exception in `ct/barrier.rs` can be deleted.
-
-The quick part for ECDSA: P-256 can take its order arithmetic from `Engine<P256Params, 4>::mul_mod_n`,
-which exists and has the right barrier. `MontModulus` is then used only to make constants.
-
 ## CON-014 - Is `x(R) ≡ r (mod n)`?
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*

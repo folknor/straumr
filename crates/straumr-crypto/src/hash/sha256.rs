@@ -396,6 +396,13 @@ pub struct Sha256 {
 
 super::hmac::block_mac!(Sha256);
 
+impl Sha256 {
+    /// Write a key-derived digest directly into guarded storage.
+    pub(crate) fn finalize_into(self, out: &mut [u8; 32]) {
+        self.state.finalize_into(out);
+    }
+}
+
 impl Digest for Sha256 {
     type Output = [u8; 32];
     type Block = [u8; 64];

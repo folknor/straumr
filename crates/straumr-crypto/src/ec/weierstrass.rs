@@ -62,21 +62,21 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// `−n⁻¹ mod 2⁶⁴`.
     const N_INV: Limb = inv_mod_2_64(Self::N.as_limbs()[0]).wrapping_neg();
     /// `R mod p`: the Montgomery form of 1.
-    const ONE_MONT: Uint<L> = Self::FP.to_mont(&Uint::ONE);
+    const ONE_MONT: Uint<L> = Self::FP.public_to_mont(&Uint::ONE);
     /// `R² mod p`: multiplying by it converts into Montgomery form.
-    const R2_P: Uint<L> = Self::FP.to_mont(&Self::ONE_MONT);
+    const R2_P: Uint<L> = Self::FP.public_to_mont(&Self::ONE_MONT);
     /// `R mod n`.
-    const ONE_MONT_N: Uint<L> = Self::FQ.to_mont(&Uint::ONE);
+    const ONE_MONT_N: Uint<L> = Self::FQ.public_to_mont(&Uint::ONE);
     /// `R² mod n`.
-    const R2_N: Uint<L> = Self::FQ.to_mont(&Self::ONE_MONT_N);
+    const R2_N: Uint<L> = Self::FQ.public_to_mont(&Self::ONE_MONT_N);
     /// `a` in Montgomery form.
-    const A_MONT: Uint<L> = Self::FP.to_mont(&Self::A);
+    const A_MONT: Uint<L> = Self::FP.public_to_mont(&Self::A);
     /// `b` in Montgomery form.
-    const B_MONT: Uint<L> = Self::FP.to_mont(&Self::B);
+    const B_MONT: Uint<L> = Self::FP.public_to_mont(&Self::B);
     /// `3b` in Montgomery form.
     #[cfg(test)]
     const B3_MONT: Uint<L> =
-        Self::FP.to_mont(&Self::FP.add_mod(&Self::FP.add_mod(&Self::B, &Self::B), &Self::B));
+        Self::FP.public_to_mont(&Self::FP.add_mod(&Self::FP.add_mod(&Self::B, &Self::B), &Self::B));
     /// `p − 2`, the Fermat inversion exponent.
     const P_MINUS_2: Uint<L> = Self::P.wrapping_sub(&Uint::from_u64(2));
     /// `n − 2`.
@@ -104,12 +104,8 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
 /// loop specialises to the curve's immediates. The final subtraction is a
 /// masked select (no branch on the value).
 ///
-/// `bignum::montgomery` has its own CIOS loop and modular add and subtract, on
-/// purpose. Those take the modulus as run-time data and are `const fn`s, so
-/// their masks can only go through `black_box`. Here the modulus is a
-/// compile-time constant and every mask goes through [`mask_from_bit`], which
-/// is an `asm!` barrier where `ct::barrier` has one and `black_box` elsewhere.
-/// One function for both would lose the specialisation or the barrier.
+/// The runtime-width kernel in `bignum::montgomery` merges pairs of rows
+/// instead. Both pass the final selection through [`mask_from_bit`].
 #[inline(always)]
 pub(crate) fn mont_mul<const L: usize>(
     a: &Uint<L>,

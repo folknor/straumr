@@ -313,7 +313,7 @@ fn select(isa: Avx512IfmaVl, a: &F4, b: &F4, m: __m256i) -> F4 {
 /// `[Y − X, Y + X, 2Z, 2dT]` (the addend of [`ext_add`]), dalek-style.
 mod edwards {
     use super::*;
-    use crate::ec::curve25519::point::Point;
+    use crate::ec::curve25519::point::{Point, signed_digit};
 
     cpu::entry! { Avx512IfmaVl =>
         /// The constant-time fixed-base comb of `point::mul_base` on four
@@ -428,15 +428,13 @@ mod edwards {
             let identity_cached = splat_lanes(isa, [&Fe::ONE, &Fe::ONE, &two, &Fe::ZERO]);
             let mut acc = splat_lanes(isa, [&Fe::ZERO, &Fe::ONE, &Fe::ONE, &Fe::ZERO]);
             for (window, &d) in ED25519_BASE_TABLE.iter().zip(digits.iter()) {
-                // `smask` is 0xff iff d < 0; `mag` = |d| ∈ 0..=8, branch-free.
-                let smask = (d >> 7) as u8;
-                let mag = ((d as u8) ^ smask).wrapping_sub(smask) as u64;
+                let (mag, neg) = signed_digit(d);
                 let mut c = identity_cached;
                 for (j, entry) in window.iter().enumerate() {
                     let m = isa._mm256_set1_epi64x(eq_mask(j as u64 + 1, mag) as i64);
                     c = select(isa, &c, &niels_cached(isa, entry), m);
                 }
-                let mneg = isa._mm256_set1_epi64x(mask_from_bit((smask & 1) as u64) as i64);
+                let mneg = isa._mm256_set1_epi64x(neg as i64);
                 c = select(isa, &c, &neg_cached(isa, &c), mneg);
                 acc = ext_add(isa, &acc, &c);
             }

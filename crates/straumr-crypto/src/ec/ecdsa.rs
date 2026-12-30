@@ -190,6 +190,15 @@ mod tests {
     }
 
     #[test]
+    fn p256_order_product_masks_both_reductions() {
+        let curve = P256::new();
+        let masks = crate::ct::barrier::count_masks(|| {
+            assert_eq!(curve.product(&Fe::ONE, &Fe::ONE), Fe::ONE);
+        });
+        assert_eq!(masks, 2);
+    }
+
+    #[test]
     fn rfc6979_retries_zero_signature_components() {
         // On this small prime-order curve the exceptional results occur
         // frequently enough to exercise the real signing loop.

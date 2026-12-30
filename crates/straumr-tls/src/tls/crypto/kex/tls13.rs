@@ -6,7 +6,7 @@ use super::ecdhe::{Curve, EcdheKey};
 use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
 use crate::tls::groups::Exchange;
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
     KeySeeds, MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
@@ -24,9 +24,8 @@ enum Material<X, P> {
     X25519MlKem768(EcdheKey, X),
     P384MlKem1024(EcdheKey, P),
 }
-type Seeds = Box<KeySeeds>;
-type Reserved = Material<Seeds, Seeds>;
-type Sent = Material<Box<MlKem768DecapsKey>, Box<MlKem1024DecapsKey>>;
+type Reserved = Material<KeySeeds, KeySeeds>;
+type Sent = Material<MlKem768DecapsKey, MlKem1024DecapsKey>;
 impl<X, P> Material<X, P> {
     fn group(&self) -> Option<Group> {
         let kind = match self {
@@ -114,12 +113,12 @@ impl Reserved {
             Self::X25519MlKem768(key, seed) => {
                 let (dk, ek) = MlKem768DecapsKey::from_seeds(&seed);
                 let share = Layout::X768.ordered(&key.share(), &ek.to_bytes()).concat();
-                (share, Sent::X25519MlKem768(key, Box::new(dk)))
+                (share, Sent::X25519MlKem768(key, dk))
             }
             Self::P384MlKem1024(key, seed) => {
                 let (dk, ek) = MlKem1024DecapsKey::from_seeds(&seed);
                 let share = Layout::P1024.ordered(&key.share(), &ek.to_bytes()).concat();
-                (share, Sent::P384MlKem1024(key, Box::new(dk)))
+                (share, Sent::P384MlKem1024(key, dk))
             }
         }
     }

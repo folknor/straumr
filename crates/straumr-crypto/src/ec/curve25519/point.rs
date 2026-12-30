@@ -23,6 +23,17 @@ use super::base_table::{ED25519_BASE_2_256, ED25519_BASE_TABLE};
 use super::field::{Fe, eq_mask, mask_from_bit};
 use crate::zeroize::Zeroize;
 
+/// Both combs need the magnitude and the same opaque sign mask.
+#[inline]
+pub(super) fn signed_digit(d: i8) -> (u64, u64) {
+    let neg = mask_from_bit(u64::from(d.cast_unsigned() >> 7));
+    let mask = neg as u8;
+    (
+        u64::from((d.cast_unsigned() ^ mask).wrapping_sub(mask)),
+        neg,
+    )
+}
+
 /// A curve point in extended homogeneous coordinates `(X:Y:Z:T)`.
 #[derive(Clone, Copy)]
 pub(crate) struct Point {
@@ -116,15 +127,12 @@ impl Niels {
     /// barriered mask (swap `y+x`/`y−x`, negate `2dt`).
     #[inline]
     fn gather(window: &[[u64; 15]; 8], d: i8) -> Niels {
-        // `smask` is 0xff iff d < 0; `mag` = |d| ∈ 0..=8, both branch-free.
-        let smask = (d >> 7) as u8;
-        let mag = ((d as u8) ^ smask).wrapping_sub(smask) as u64;
+        let (mag, neg) = signed_digit(d);
         let mut sel = Niels::IDENTITY;
         for (j, entry) in window.iter().enumerate() {
             let cand = Niels::from_entry(entry);
             sel = Niels::select(&cand, &sel, eq_mask(j as u64 + 1, mag));
         }
-        let neg = mask_from_bit((smask & 1) as u64);
         Fe::cswap(&mut sel.ypx, &mut sel.ymx, neg);
         sel.t2d = Fe::select(&sel.t2d.neg(), &sel.t2d, neg);
         sel

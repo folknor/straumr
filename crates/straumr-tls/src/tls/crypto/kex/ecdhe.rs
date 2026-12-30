@@ -3,7 +3,7 @@
 
 use crate::tls::codec::NamedGroup;
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
 use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
 use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
@@ -27,10 +27,10 @@ impl Curve {
     }
 }
 
-/// Our ephemeral key. This is a handle, so moving it leaves no scalar behind: that of
-/// X25519 is boxed for it, and those of the NIST curves have an allocation of their own.
+/// Our ephemeral key. This is a handle, so moving it leaves no scalar behind: the
+/// crypto key types own their scalar allocations.
 pub(crate) enum EcdheKey {
-    X25519(Box<X25519PrivateKey>),
+    X25519(X25519PrivateKey),
     Nist(EcdhPrivateKey),
 }
 
@@ -68,9 +68,7 @@ impl EcdheKey {
 
     pub(crate) fn generate(curve: Curve, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         match curve {
-            Curve::X25519 => {
-                X25519PrivateKey::try_generate(rng).map(|key| Self::X25519(Box::new(key)))
-            }
+            Curve::X25519 => X25519PrivateKey::try_generate(rng).map(Self::X25519),
             Curve::Nist(curve) => EcdhPrivateKey::try_generate(curve, rng).map(Self::Nist),
         }
         .map_err(Error::Entropy)

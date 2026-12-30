@@ -2,7 +2,7 @@ use super::{BoxedMontModulus, BoxedUint, ConstantTimeEq, PublicExponent, RsaPriv
 use crate::bignum::{Digit, Montgomery, MontgomeryPowers};
 use crate::hash::HmacSha256;
 use crate::locks::BlindingLock;
-use crate::zeroize::Zeroizing;
+use crate::zeroize::{SecretArray, Zeroizing};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::bignum::safegcd::invert_odd;
 
 pub(in crate::rsa) struct Blinding {
-    pub(in crate::rsa) seed: Zeroizing<[u8; 32]>,
+    pub(in crate::rsa) seed: SecretArray<u8, 32>,
     // Also available on 32-bit targets without 64-bit atomics.
     pub(in crate::rsa) counter: AtomicU32,
     pub(in crate::rsa) cache: BlindingCache,
@@ -42,14 +42,16 @@ const SEED_LABEL: &[u8] = b"straumr-rsa-blinding-seed-v1";
 /// big-endian at the full width of its limb storage. Sizing by `bit_len()` would make the hashed
 /// length depend on the leading zero bits of the private exponent. Each
 /// limb's byte image is wiped after hashing.
-pub(in crate::rsa) fn blinding_seed(d: &BoxedUint) -> Zeroizing<[u8; 32]> {
+pub(in crate::rsa) fn blinding_seed(d: &BoxedUint) -> SecretArray<u8, 32> {
     use crate::hash::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(SEED_LABEL);
     for limb in d.as_limbs().iter().rev() {
         h.update(&Zeroizing::new(limb.to_be_bytes())[..]);
     }
-    Zeroizing::new(h.finalize())
+    let mut seed = SecretArray::new();
+    h.finalize_into(&mut seed);
+    seed
 }
 
 const _: () = assert!(Digit::BITS == 4);

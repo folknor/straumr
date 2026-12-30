@@ -64,6 +64,17 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
 }
 
 #[test]
+fn moving_a_key_preserves_its_seed_allocation() {
+    let key = rsa_test_key_a();
+    let address = key.blinding.seed.as_ptr();
+    let moved = alloc::boxed::Box::new(key);
+    assert_eq!(address, moved.blinding.seed.as_ptr());
+    let cloned = (*moved).clone();
+    assert_ne!(address, cloned.blinding.seed.as_ptr());
+    assert!(*cloned.blinding.seed == *moved.blinding.seed);
+}
+
+#[test]
 fn blinding_seed_differs_across_keys() {
     let a = rsa_test_key_a();
     let b = crate::test_util::rsa_test_key_b();
