@@ -220,6 +220,11 @@ impl Attempts<true> {
             _ => None,
         }
     }
+    /// An exchange has ended with nothing more to send, and what found no room in it is out or
+    /// given up. Left there, it would keep back what is queued next.
+    pub(crate) fn unblocked(&mut self) {
+        self.room = Room::Ready;
+    }
     pub(crate) fn exchanged(&mut self, e: io::Error) {
         self.room = Room::Exchange(e);
     }

@@ -26,6 +26,8 @@ struct Wire {
     out_by_read: RefCell<Vec<usize>>,
     /// How many writes have waited for their whole time.
     late_writes: Cell<u32>,
+    /// Whether a read may wait for input alone, which does not come.
+    silent: Cell<bool>,
 }
 
 /// A transport that takes part in waiting both ways.
@@ -73,9 +75,17 @@ impl Read for BothWays {
         }
         let piece = self.wire.input.borrow_mut().pop_front();
         let Some(piece) = piece else {
-            assert!(self.waits.suspended(), "this waits for input alone");
             let own = straumr_time::Deadline::after(self.wire.now.time(), self.read_timeout);
             let until = self.waits.until(Way::Read, own, &self.wire.now.handle());
+            if !self.waits.suspended() {
+                assert!(self.wire.silent.get(), "this waits for input alone");
+                let straumr_time::Deadline::At(end) = until.end() else {
+                    panic!("this waits for ever");
+                };
+                let end = end.on(straumr_time::Clock::base(&*self.wire.now));
+                self.wire.now.set(end.unwrap());
+                return Err(self.waits.nothing_by(&until));
+            }
             self.waits
                 .no_input(&until, || Box::new(Watching(Rc::clone(&self.wire))));
             if let Some(event) = self.wire.after_read.take() {
@@ -135,6 +145,7 @@ fn stuck(read_timeout: straumr_time::Timeout) -> (WebSocket<BothWays>, Rc<Wire>)
         interrupt: RefCell::default(),
         out_by_read: RefCell::default(),
         late_writes: Cell::new(0),
+        silent: Cell::new(false),
     });
     let stream = BothWays {
         wire: Rc::clone(&wire),
@@ -185,6 +196,76 @@ fn test_blocking_read_sends_the_rest_of_a_message() {
     assert_eq!(ws.read().unwrap(), Message::text("answer"));
     assert_eq!(*wire.written.borrow(), server_frame(1, true, b"stuck!"));
     assert_eq!(wire.late_writes.get(), 1);
+}
+
+/// The output was stuck and is out, and then the peer says nothing. The Close that tells it so is
+/// written, though an earlier write of the same call found no room.
+#[test]
+fn test_blocking_an_idle_close_follows_output_that_was_stuck() {
+    let (ws, wire) = stuck(FOREVER);
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(5)));
+    let clock = wire.now.handle();
+    let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, clock);
+    wire.written.borrow_mut().clear();
+    assert!(ws.send_text("again").unwrap_err().is_timeout());
+    wire.silent.set(true);
+    events(&wire, [Box::new(|wire: &Wire| wire.room.set(100)) as Event]);
+    assert!(matches!(
+        ws.read(),
+        Err(Error::Protocol(WsError::IdleTimeout))
+    ));
+    let mut expected = server_frame(1, true, b"again");
+    expected.extend(server_frame(8, true, &close_payload(1001, "")));
+    assert_eq!(*wire.written.borrow(), expected);
+}
+
+/// A write that panics may have sent any part of it, and after a retry the peer would take the
+/// rest for something else.
+#[test]
+fn test_blocking_a_panic_of_the_stream_ends_the_connection() {
+    struct Brittle(Vec<u8>, bool);
+    impl straumr_time::BoundedIo for Brittle {
+        fn bounded(&self) -> bool {
+            true
+        }
+    }
+    impl Read for Brittle {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.1, "read");
+            panic!("used after a panic")
+        }
+    }
+    impl Write for Brittle {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(self.0.is_empty(), "used after a panic");
+            self.0.push(bytes[0]);
+            panic!("write")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("used after a panic")
+        }
+    }
+    for reading in [false, true] {
+        let stream = Brittle(Vec::new(), reading);
+        let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+        let call = std::panic::AssertUnwindSafe(|| {
+            if reading {
+                ws.read().map(drop)
+            } else {
+                ws.send_text("x")
+            }
+        });
+        let panic = std::panic::catch_unwind(call).unwrap_err();
+        let expected = if reading { "read" } else { "write" };
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&expected));
+        assert!(matches!(ws.flush(), Err(Error::Io(_))));
+        assert!(matches!(ws.send_text("y"), Err(Error::Io(_))));
+        assert!(matches!(ws.read(), Err(Error::Io(_))));
+        assert!(matches!(ws.read(), Err(Error::Closed)));
+        ws.shutdown_with(|_| panic!("used after a panic")).unwrap();
+        assert_eq!(ws.get_ref().0.len(), usize::from(!reading));
+    }
 }
 
 /// Waits that end for nothing do not put the read timeout off, and no write waits

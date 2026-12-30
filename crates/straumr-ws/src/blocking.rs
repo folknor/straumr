@@ -139,6 +139,9 @@
 //! that could wait for ever: what was already received is delivered, then the failure.
 //! [`finish`](WebSocket::finish) and `shutdown` do not wait for an answer.
 //!
+//! If the stream or the clock panics, the panic goes on in the call that ran into it, and the
+//! connection is over: nothing more is read or written, and later calls give an [`Error::Io`].
+//!
 //! ## Replies
 //!
 //! [`read`](WebSocket::read) writes the automatic replies (a Pong, the Close

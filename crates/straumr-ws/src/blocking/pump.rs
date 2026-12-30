@@ -4,6 +4,7 @@ use crate::driver::{
     port::{Input, Port},
 };
 use port::Blocking;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 impl<S: BoundedIo> WebSocket<S> {
     pub(super) fn pump<T>(
@@ -14,7 +15,24 @@ impl<S: BoundedIo> WebSocket<S> {
         self.pump_to_the_end(turn, step, |_, _| Err(io::ErrorKind::Unsupported.into()))
     }
 
+    /// If the stream or the clock panics, nobody knows how much of the output is out, so the
+    /// connection is over before the panic goes on.
     pub(super) fn pump_to_the_end<T>(
+        &mut self,
+        turn: &mut Attempts<true>,
+        step: impl FnMut(&mut Session, Duration, &mut Attempts<true>) -> Suspension<T>,
+        end: impl FnMut(&mut S, Goodbye) -> io::Result<()>,
+    ) -> Result<T, Error> {
+        let call = AssertUnwindSafe(|| self.drive(turn, step, end));
+        // panic: goes on once the connection has ended.
+        catch_unwind(call).unwrap_or_else(|panic| {
+            self.driver.abort(crate::DriverAborted::Call);
+            // panic: the caller owns the stream and the clock.
+            resume_unwind(panic)
+        })
+    }
+
+    fn drive<T>(
         &mut self,
         turn: &mut Attempts<true>,
         mut step: impl FnMut(&mut Session, Duration, &mut Attempts<true>) -> Suspension<T>,
@@ -134,7 +152,10 @@ impl<S: BoundedIo> WebSocket<S> {
             })
             .unwrap_or_else(Exchanged::Failed);
         let result = match ended {
-            Exchanged::Done(Ok(None)) => return Ok(()),
+            Exchanged::Done(Ok(None)) => {
+                turn.unblocked();
+                return Ok(());
+            }
             Exchanged::Done(Ok(Some(read))) => read,
             Exchanged::Done(Err(e)) => return Err(e),
             Exchanged::Deferred => {

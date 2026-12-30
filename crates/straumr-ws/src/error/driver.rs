@@ -6,6 +6,8 @@ use super::*;
 pub enum DriverAborted {
     /// A poll unwound while the driver held the connection.
     Poll,
+    /// The stream or the clock unwound out of a blocking call.
+    Call,
     /// The clock panicked during a keepalive change.
     KeepaliveClock,
 }
@@ -14,6 +16,7 @@ impl fmt::Display for DriverAborted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Poll => "a poll of the connection panicked",
+            Self::Call => "a blocking call of the connection panicked",
             Self::KeepaliveClock => "the clock panicked during a keepalive change",
         })
     }
