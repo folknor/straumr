@@ -63,59 +63,6 @@ point, outside tests too. Labels, reports and coverage then all come from the de
 `kernels()` returns `[(Primitive, KernelId)]`. Both of its callers are under `cfg(straumr_bench)`, so it
 can move to `bench.rs` and leave the public API.
 
-## CON-002 - From a comparison to a mask
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ct/barrier.rs` rightly owns the barrier. Above it, the step from "is it equal" or "is it nonzero" to an
-all-ones mask exists many times:
-
-- `barrier::eq_mask(a, b)`, with two barriers.
-- `limb_mask(Choice)`, on `mask_from_bit`.
-- `mask_from_bit(j.ct_eq(&digit).unwrap_u8() as Limb)`, which is `limb_mask` spelled out, in
-  `ec/weierstrass.rs` (`ct_lookup`) and `ec/weierstrass/p384.rs` (`gather`). The latter calls
-  `limb_mask` four lines earlier.
-- `last_nonzero::nonzero_mask`, and `Choice::to_mask_u8`.
-- `impl_cond_select_uint!`, which negates `opaque(bit)` itself, so the test counter `count_masks` does
-  not see it.
-
-The nonzero test `(x | x.wrapping_neg()) >> (BITS - 1)` is written in `Choice::from`, the `ct_eq` macro,
-`eq_mask` and `nonzero_mask`.
-
-For `const` code there are two answers that disagree: `barrier::const_mask_from_bit` uses `black_box`,
-and `mask_from_bit_const` in `ec/p256_field.rs` has no barrier and a comment saying that it never sees a
-secret. Nothing enforces the comment, and the lint `ct-barrier-owner` does not match it.
-
-All of them return `u64`, as do bits, borrows and limbs. `mask_from_bit` takes any `u64` and looks at the
-low bit, so handing it a mask or a word goes unnoticed. `Fe` selection takes `mask: u64`, where 1
-instead of all ones would be a silent wrong result.
-
-**The owner.** `ct` gets `Mask(u64)`, made only from a `Choice` or by `Mask::equal` and
-`Mask::nonzero`, with `select`, `and` and `apply_to(&mut [u64])`. Raw bits enter through
-`Choice::from_low_bit`. For constants, `barrier::public_const_mask` with that name. The consumers in `ec/`
-and `bignum/` belong to another reader, but the type belongs here.
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-| Function | Returns `a` when the mask or bit is |
-|---|---|
-| `ConditionallySelectable::conditional_select` for `Uint` (`bignum/uint.rs`) | true |
-| `select` in `bignum/montgomery.rs` | one |
-| `Fe::select` and `Niels::select` (`ec/curve25519`) | all ones |
-| `select` in `ec/p256_field.rs` | **zero** |
-| `select` in `ec/curve25519/ifma.rs` | **zero** |
-
-All five are called `select` or nearly so, take `(a, b, mask)` and run on secrets. Within the X25519
-backend the portable and the IFMA versions of the same comb use opposite conventions. Today each call
-is correct. A move of code between these files is where that ends.
-
-Proposal: a `Mask` type in `ct::barrier`, made only by `mask_from_bit` and `eq_mask`. This also
-turns "`mask` must come from `mask_from_bit`" (the documentation of `Fe::select`) into a type. Use
-one polarity, or name the arguments in the function (`if_set`, `if_clear`).
-
-`OddScalar::digit_w` in `ec/p256.rs` returns `(u64, u64)`, a table index and a sign mask. Those two
-want a struct for the same reason. `negate_result: u64` is a mask too.
-
 ## CON-003 - What makes a wipe stick
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

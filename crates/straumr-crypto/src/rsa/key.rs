@@ -12,33 +12,33 @@ use alloc::vec::Vec;
 
 use super::private_op::{Blinding, RsaCrt, derive_crt, raw_private_checked, salt_from};
 use super::{Error, RsaPolicy};
-use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
+use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent, SecretInt};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::CryptoRng;
 
 /// Ordered factors supplied by an importer. No primality is implied.
 pub struct Factors {
-    pub p: BoxedUint,
-    pub q: BoxedUint,
-    pub others: Vec<BoxedUint>,
+    pub p: SecretInt,
+    pub q: SecretInt,
+    pub others: Vec<SecretInt>,
 }
 /// The non-redundant fields of an RFC 8017 private key.
 pub struct PrivateComponents {
     pub n: BoxedUint,
     pub e: BoxedUint,
-    pub d: BoxedUint,
+    pub d: SecretInt,
     pub factors: Factors,
 }
 /// Redundant fields for one factor after the first two.
 pub struct ExtraCrt {
-    pub exponent: BoxedUint,
-    pub coefficient: BoxedUint,
+    pub exponent: SecretInt,
+    pub coefficient: SecretInt,
 }
 /// Supplied exponents and coefficients, checked against the factors in order.
 pub struct SuppliedCrt {
-    pub dp: BoxedUint,
-    pub dq: BoxedUint,
-    pub qinv: BoxedUint,
+    pub dp: SecretInt,
+    pub dq: SecretInt,
+    pub qinv: SecretInt,
     pub others: Vec<ExtraCrt>,
 }
 pub(super) enum CrtInput {
@@ -47,6 +47,7 @@ pub(super) enum CrtInput {
     Check(SuppliedCrt),
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct CheckedPublicParts {
     n: BoxedUint,
     e: BoxedUint,
@@ -61,8 +62,7 @@ impl CheckedPublicParts {
 /// A runtime-sized RSA public key.
 #[derive(Clone, Debug)]
 pub struct RsaPublicKey {
-    pub(super) n: BoxedUint,
-    pub(super) e: BoxedUint,
+    parts: CheckedPublicParts,
     pub(super) mont: BoxedMontModulus,
     /// Modulus length in octets.
     pub(super) k: usize,
@@ -106,7 +106,7 @@ pub struct RsaPrivateKey {
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
     /// which the private operations work in too.
     pub(super) public: RsaPublicKey,
-    pub(super) d: BoxedUint,
+    pub(super) d: SecretInt,
     /// CRT parameters (`dP`, `dQ`, `qInv`, and the
     /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). In a `Box` so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
@@ -118,8 +118,8 @@ pub struct RsaPrivateKey {
 impl core::fmt::Debug for RsaPrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RsaPrivateKey")
-            .field("n", &self.public.n)
-            .field("e", &self.public.e)
+            .field("n", self.public.modulus())
+            .field("e", self.public.exponent())
             .field("k", &self.public.k)
             .finish_non_exhaustive()
     }
@@ -284,10 +284,10 @@ pub(super) fn public_exponent_shape(e: &BoxedUint) -> bool {
 }
 
 impl RsaPublicKey {
-    fn from_checked_components(CheckedPublicParts { n, e }: CheckedPublicParts) -> Self {
-        let k = n.bit_len().div_ceil(8);
-        let mont = BoxedMontModulus::new(&n);
-        RsaPublicKey { n, e, mont, k }
+    fn from_checked_components(parts: CheckedPublicParts) -> Self {
+        let k = parts.n.bit_len().div_ceil(8);
+        let mont = BoxedMontModulus::new(&parts.n);
+        RsaPublicKey { parts, mont, k }
     }
 
     /// [`try_new_with_policy`](Self::try_new_with_policy) under
@@ -310,21 +310,21 @@ impl RsaPublicKey {
 
     /// The modulus `n`.
     pub fn modulus(&self) -> &BoxedUint {
-        &self.n
+        &self.parts.n
     }
 
     /// The public exponent `e`. Downstream protocols (SSH `ssh-rsa` key
     /// blobs, JWK `RSAPublicKey`) need to re-emit `(n, e)` byte-for-byte
     /// from a parsed key.
     pub fn exponent(&self) -> &BoxedUint {
-        &self.e
+        &self.parts.e
     }
 
     /// Holds the modulus and the exponent to `policy`, as
     /// [`try_new_with_policy`](Self::try_new_with_policy) does, for a key that may have
     /// been read under another.
     pub(crate) fn check_policy(&self, policy: &RsaPolicy) -> Result<(), Error> {
-        validate_public_params(&self.n, &self.e, policy)
+        validate_public_params(&self.parts.n, &self.parts.e, policy)
     }
 
     /// The integer that `sig` was made from: RSAVP1 (RFC 8017 §5.2.2), with the length
@@ -341,13 +341,13 @@ impl RsaPublicKey {
             return Err(Error::InvalidLength);
         }
         let s = BoxedUint::from_be_bytes(sig);
-        if !s.ct_lt(&self.n).declassify() {
+        if !s.ct_lt(&self.parts.n).declassify() {
             return Err(Error::Verification);
         }
         // `e` and `s` are both public, so the public-exponent modexp - sized to
         // `e`'s bit length instead of the modulus width - is the right tool. (For
         // e = 65537 this is ~17 squarings instead of ~2048.)
-        Ok(self.mont.pow_public(&s, PublicExponent(&self.e)))
+        Ok(self.mont.pow_public(&s, PublicExponent(&self.parts.e)))
     }
 }
 
@@ -391,8 +391,12 @@ impl RsaPrivateKey {
     ) -> Result<Self, Error> {
         Self::assemble(
             CheckedPublicParts { n, e },
-            d,
-            Factors { p, q, others },
+            d.into_secret(),
+            Factors {
+                p: p.into_secret(),
+                q: q.into_secret(),
+                others: others.into_iter().map(BoxedUint::into_secret).collect(),
+            },
             CrtInput::Rebuild,
         )
     }
@@ -407,13 +411,13 @@ impl RsaPrivateKey {
     /// has CRT parameters and what the blinding needs.
     pub(super) fn assemble(
         parts: CheckedPublicParts,
-        d: BoxedUint,
+        d: SecretInt,
         factors: Factors,
         input: CrtInput,
     ) -> Result<Self, Error> {
-        let mut all = alloc::vec![&factors.p, &factors.q];
-        all.extend(&factors.others);
-        validate_private_exponent(&parts.n, &d)?;
+        let mut all = alloc::vec![factors.p.arithmetic(), factors.q.arithmetic()];
+        all.extend(factors.others.iter().map(SecretInt::arithmetic));
+        validate_private_exponent(&parts.n, d.arithmetic())?;
         validate_private_components(&parts.n, &all)?;
         let crt = derive_crt(factors, &parts.e, &d).ok_or(Error::InvalidKey)?;
         if let CrtInput::Check(s) = input {
@@ -422,9 +426,10 @@ impl RsaPrivateKey {
             }
             let mut ok = crt.p.power.exponent().ct_eq(&s.dp)
                 & crt.q.power.exponent().ct_eq(&s.dq)
-                & crt.qinv.ct_eq(&s.qinv);
+                & crt.qinv.integer().ct_eq(s.qinv.arithmetic());
             for (a, b) in crt.others.iter().zip(&s.others) {
-                ok &= a.factor.power.exponent().ct_eq(&b.exponent) & a.t.ct_eq(&b.coefficient);
+                ok &= a.factor.power.exponent().ct_eq(&b.exponent)
+                    & a.t.integer().ct_eq(b.coefficient.arithmetic());
             }
             if !ok.declassify() {
                 return Err(Error::InvalidKey);
@@ -447,19 +452,17 @@ impl RsaPrivateKey {
 
     /// The modulus.
     pub fn modulus(&self) -> &BoxedUint {
-        &self.public.n
+        self.public.modulus()
     }
 
-    /// The private exponent `d`. It is the secret itself: `to_be_bytes` would copy it into an
-    /// ordinary buffer, so write it into a [`Zeroizing`](crate::Zeroizing) one with
-    /// `write_be_bytes`.
-    pub fn private_exponent(&self) -> &BoxedUint {
+    /// The private exponent, exportable only into a guarded buffer.
+    pub fn private_exponent(&self) -> &SecretInt {
         &self.d
     }
 
     /// The public exponent.
     pub fn exponent(&self) -> &BoxedUint {
-        &self.public.e
+        self.public.exponent()
     }
 
     /// Number of factors, at least two.
@@ -467,14 +470,14 @@ impl RsaPrivateKey {
         2 + self.crt.others.len()
     }
     /// All secret factors in RFC 8017 order.
-    pub fn factors(&self) -> impl Iterator<Item = &BoxedUint> {
+    pub fn factors(&self) -> impl Iterator<Item = &SecretInt> {
         let (p, q) = self.first_pair();
         [p, q]
             .into_iter()
             .chain(self.crt.others.iter().map(|o| &o.factor.value))
     }
     /// The two factors with the special coefficient q⁻¹ mod p.
-    pub fn first_pair(&self) -> (&BoxedUint, &BoxedUint) {
+    pub fn first_pair(&self) -> (&SecretInt, &SecretInt) {
         (&self.crt.p.value, &self.crt.q.value)
     }
 

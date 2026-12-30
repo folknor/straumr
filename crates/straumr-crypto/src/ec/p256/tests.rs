@@ -2,8 +2,8 @@ use super::*;
 use crate::rng::RngCore;
 
 /// Any 256 bits, not reduced.
-fn random_fe(rng: &mut impl RngCore) -> Fe {
-    Fe::from_limbs(core::array::from_fn(|_| {
+fn random_fe(rng: &mut impl RngCore) -> Integer {
+    Integer::from_limbs(core::array::from_fn(|_| {
         let mut limb = [0; 8];
         rng.try_fill_bytes(&mut limb).unwrap();
         u64::from_le_bytes(limb)
@@ -34,7 +34,7 @@ fn double_and_triple_generator() {
 
     // 3G via scalar_mul.
     let three_g = curve
-        .to_affine(&curve.mul_generator(&Fe::from_u64(3)))
+        .to_affine(&curve.mul_generator(Multiplier::bits(&Integer::from_u64(3))))
         .unwrap();
     assert_eq!(
         three_g.0,
@@ -54,7 +54,7 @@ fn scalar_mul_matches_repeated_addition() {
     }
     let expected = curve.to_affine(&acc).unwrap();
     let got = curve
-        .to_affine(&curve.mul_generator(&Fe::from_u64(5)))
+        .to_affine(&curve.mul_generator(Multiplier::bits(&Integer::from_u64(5))))
         .unwrap();
     assert_eq!(got, expected);
 }
@@ -63,7 +63,7 @@ fn scalar_mul_matches_repeated_addition() {
 fn order_times_generator_is_identity() {
     let curve = P256::new();
     let n = P256::order();
-    let result = curve.mul_generator(&n);
+    let result = curve.mul_generator(Multiplier::bits(&n));
     assert!(
         curve.to_affine(&result).is_none(),
         "n*G must be the identity"
@@ -89,13 +89,13 @@ fn generator_matches_hex() {
 #[test]
 fn gen_table_matches_computed() {
     let curve = P256::new();
-    let check = |entry: &[u64; 8], acc: &Point| {
+    let check = |entry: &AffineEntry, acc: &Point| {
         assert!(
             !bool::from(acc.z.is_zero()),
             "table entry must not be the identity"
         );
-        let ex = Fe::from_limbs([entry[0], entry[1], entry[2], entry[3]]);
-        let ey = Fe::from_limbs([entry[4], entry[5], entry[6], entry[7]]);
+        let ex = entry.x;
+        let ey = entry.y;
         assert_eq!(curve.mul(&ex, &acc.z), acc.x, "x mismatch");
         assert_eq!(curve.mul(&ey, &acc.z), acc.y, "y mismatch");
     };
@@ -127,23 +127,23 @@ fn mul_generator_matches_generic_scalar_mul() {
     let g = curve.generator();
     let n = P256::order();
 
-    let check = |k: &Fe| {
+    let check = |k: &Integer| {
         assert_eq!(
-            curve.to_affine(&curve.mul_generator(k)),
-            curve.to_affine(&curve.scalar_mul(k, &g)),
+            curve.to_affine(&curve.mul_generator(Multiplier::bits(k))),
+            curve.to_affine(&curve.scalar_mul(Multiplier::bits(k), &g)),
             "comb/ladder mismatch"
         );
     };
 
     let edges = [
-        Fe::ZERO,
-        Fe::ONE,
-        Fe::from_u64(2),
-        n.wrapping_sub(&Fe::ONE),
+        Integer::ZERO,
+        Integer::ONE,
+        Integer::from_u64(2),
+        n.wrapping_sub(&Integer::ONE),
         n,
-        n.wrapping_add(&Fe::ONE),
+        n.wrapping_add(&Integer::ONE),
         fe_from_hex("8000000000000000000000000000000000000000000000000000000000000000"),
-        Fe::from_limbs([u64::MAX; 4]),
+        Integer::from_limbs([u64::MAX; 4]),
     ];
     for k in &edges {
         check(k);
@@ -167,12 +167,17 @@ fn mul_double_vartime_matches_constant_time() {
 
     // A "random" public point Q = t·G.
     let t = random_fe(&mut rng).reduce(&n);
-    let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
-    let q = curve.lift_affine(&qx, &qy);
+    let (qx, qy) = curve
+        .to_affine(&curve.mul_generator(Multiplier::bits(&t)))
+        .unwrap();
+    let q = curve.lift_affine(&crate::ec::values::Affine::checked(qx, qy));
 
-    let check = |u1: &Fe, u2: &Fe| {
-        let ct = curve.point_add(&curve.mul_generator(u1), &curve.scalar_mul(u2, &q));
-        let vt = curve.mul_double_vartime(u1, u2, &q);
+    let check = |u1: &Integer, u2: &Integer| {
+        let ct = curve.point_add(
+            &curve.mul_generator(Multiplier::bits(u1)),
+            &curve.scalar_mul(Multiplier::bits(u2), &q),
+        );
+        let vt = curve.mul_double_vartime(Multiplier::bits(u1), Multiplier::bits(u2), &q);
         assert_eq!(
             curve.to_affine(&ct),
             curve.to_affine(&vt),
@@ -183,14 +188,14 @@ fn mul_double_vartime_matches_constant_time() {
     };
 
     let edges = [
-        Fe::ZERO,
-        Fe::ONE,
-        Fe::from_u64(2),
-        Fe::from_u64(15),
-        Fe::from_u64(16),
-        Fe::from_u64(17),
-        n.wrapping_sub(&Fe::ONE),
-        n.wrapping_sub(&Fe::from_u64(15)),
+        Integer::ZERO,
+        Integer::ONE,
+        Integer::from_u64(2),
+        Integer::from_u64(15),
+        Integer::from_u64(16),
+        Integer::from_u64(17),
+        n.wrapping_sub(&Integer::ONE),
+        n.wrapping_sub(&Integer::from_u64(15)),
         fe_from_hex("8000000000000000000000000000000000000000000000000000000000000000"),
     ];
     for u1 in &edges {
@@ -227,16 +232,16 @@ fn gen_p256_gen_table() {
         let (x, y) = curve
             .to_affine(point)
             .expect("table entry is never identity");
-        print!("{indent}[");
+        print!("{indent}AffineEntry::from_limbs([");
         for l in field::to_mont(&x).as_limbs() {
             print!("0x{l:016x}, ");
         }
         for l in field::to_mont(&y).as_limbs() {
             print!("0x{l:016x}, ");
         }
-        println!("],");
+        println!("]),");
     };
-    println!("pub(crate) static P256_GEN_TABLE: [[[u64; 8]; COMB_ENTRIES]; COMB_WINDOWS] = [");
+    println!("pub(crate) static P256_GEN_TABLE: [[AffineEntry; COMB_ENTRIES]; COMB_WINDOWS] = [");
     for _ in 0..COMB_WINDOWS {
         println!("    [");
         let two_base = curve.double(&base);
@@ -255,13 +260,13 @@ fn gen_p256_gen_table() {
     println!("];");
     println!();
     println!("/// `[B^W]G` (`B = 2^COMB_W`, `W = COMB_WINDOWS`), the comb's starting point.");
-    print!("pub(crate) static P256_GEN_TOP: [u64; 8] = ");
+    print!("pub(crate) static P256_GEN_TOP: AffineEntry = ");
     emit("", &base);
 }
 
 /// Plain left-to-right double-and-add over the bits of `k` with the
 /// complete formulas - the reference for the windowed ladders.
-fn reference_mul(curve: &P256, k: &Fe, p: &Point) -> Point {
+fn reference_mul(curve: &P256, k: &Integer, p: &Point) -> Point {
     let mut acc = curve.identity();
     for i in (0..256).rev() {
         acc = curve.double(&acc);
@@ -276,25 +281,25 @@ fn reference_mul(curve: &P256, k: &Fe, p: &Point) -> Point {
 /// multiples, even and odd values, `n ± 1`, scalars at and above
 /// `2²⁵⁵` and `n` (reduced first), all-ones, powers of 16 (every other
 /// digit even), and the all-`0xf` / alternating-nibble patterns.
-fn recoding_edge_scalars() -> [Fe; 16] {
+fn recoding_edge_scalars() -> [Integer; 16] {
     let n = P256::order();
     [
-        Fe::ZERO,
-        Fe::ONE,
-        Fe::from_u64(2),
-        Fe::from_u64(15),
-        Fe::from_u64(16),
-        Fe::from_u64(17),
-        Fe::from_u64(0x8000_0000_0000_0000),
-        n.wrapping_sub(&Fe::from_u64(2)),
-        n.wrapping_sub(&Fe::ONE),
+        Integer::ZERO,
+        Integer::ONE,
+        Integer::from_u64(2),
+        Integer::from_u64(15),
+        Integer::from_u64(16),
+        Integer::from_u64(17),
+        Integer::from_u64(0x8000_0000_0000_0000),
+        n.wrapping_sub(&Integer::from_u64(2)),
+        n.wrapping_sub(&Integer::ONE),
         n,
-        n.wrapping_add(&Fe::ONE),
-        n.wrapping_add(&Fe::from_u64(16)),
+        n.wrapping_add(&Integer::ONE),
+        n.wrapping_add(&Integer::from_u64(16)),
         fe_from_hex("8000000000000000000000000000000000000000000000000000000000000000"),
         fe_from_hex("7fffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"),
-        Fe::from_limbs([u64::MAX; 4]),
-        Fe::from_limbs([0xf0f0_f0f0_f0f0_f0f0; 4]),
+        Integer::from_limbs([u64::MAX; 4]),
+        Integer::from_limbs([0xf0f0_f0f0_f0f0_f0f0; 4]),
     ]
 }
 
@@ -309,26 +314,26 @@ fn ladders_match_double_and_add_reference() {
     let mut rng = crate::test_util::drbg(b"p256-ladder-reference", b"nonce");
     let mut rand_fe = || random_fe(&mut rng);
     let (qx, qy) = curve
-        .to_affine(&curve.mul_generator(&rand_fe().reduce(&n)))
+        .to_affine(&curve.mul_generator(Multiplier::bits(&rand_fe().reduce(&n))))
         .unwrap();
-    let q = curve.lift_affine(&qx, &qy);
+    let q = curve.lift_affine(&crate::ec::values::Affine::checked(qx, qy));
 
-    let check = |k: &Fe| {
+    let check = |k: &Integer| {
         let want_g = curve.to_affine(&reference_mul(&curve, k, &g));
         assert_eq!(
-            curve.to_affine(&curve.mul_generator(k)),
+            curve.to_affine(&curve.mul_generator(Multiplier::bits(k))),
             want_g,
             "mul_generator mismatch for {:x?}",
             k.as_limbs()
         );
         assert_eq!(
-            curve.to_affine(&curve.scalar_mul(k, &g)),
+            curve.to_affine(&curve.scalar_mul(Multiplier::bits(k), &g)),
             want_g,
             "scalar_mul(G) mismatch for {:x?}",
             k.as_limbs()
         );
         assert_eq!(
-            curve.to_affine(&curve.scalar_mul(k, &q)),
+            curve.to_affine(&curve.scalar_mul(Multiplier::bits(k), &q)),
             curve.to_affine(&reference_mul(&curve, k, &q)),
             "scalar_mul(Q) mismatch for {:x?}",
             k.as_limbs()
@@ -343,7 +348,9 @@ fn ladders_match_double_and_add_reference() {
     // The identity base multiplies to the identity.
     assert!(
         curve
-            .to_affine(&curve.scalar_mul(&Fe::from_u64(7), &curve.identity()))
+            .to_affine(
+                &curve.scalar_mul(Multiplier::bits(&Integer::from_u64(7)), &curve.identity())
+            )
             .is_none()
     );
 }
@@ -361,11 +368,13 @@ fn ladders_final_window_exceptions() {
     let g = curve.generator();
     let mut rng = crate::test_util::drbg(b"p256-final-window", b"nonce");
     let t = random_fe(&mut rng).reduce(&n);
-    let (qx, qy) = curve.to_affine(&curve.mul_generator(&t)).unwrap();
-    let q = curve.lift_affine(&qx, &qy);
-    let small = |v: u64| Fe::from_u64(v);
+    let (qx, qy) = curve
+        .to_affine(&curve.mul_generator(Multiplier::bits(&t)))
+        .unwrap();
+    let q = curve.lift_affine(&crate::ec::values::Affine::checked(qx, qy));
+    let small = |v: u64| Integer::from_u64(v);
     let scalars = [
-        Fe::ZERO,
+        Integer::ZERO,
         n,
         small(1),
         small(2),
@@ -381,17 +390,17 @@ fn ladders_final_window_exceptions() {
     for k in &scalars {
         let want_g = curve.to_affine(&reference_mul(&curve, k, &g));
         assert_eq!(
-            curve.to_affine(&curve.mul_generator(k)),
+            curve.to_affine(&curve.mul_generator(Multiplier::bits(k))),
             want_g,
             "comb {k:x?}"
         );
         assert_eq!(
-            curve.to_affine(&curve.scalar_mul(k, &g)),
+            curve.to_affine(&curve.scalar_mul(Multiplier::bits(k), &g)),
             want_g,
             "ladder(G) {k:x?}"
         );
         assert_eq!(
-            curve.to_affine(&curve.scalar_mul(k, &q)),
+            curve.to_affine(&curve.scalar_mul(Multiplier::bits(k), &q)),
             curve.to_affine(&reference_mul(&curve, k, &q)),
             "ladder(Q) {k:x?}"
         );
@@ -413,18 +422,18 @@ fn odd_scalar_recoding_any_width() {
     }
     for w in 2..=8usize {
         let windows = 256usize.div_ceil(w);
-        let base = Fe::from_u64(1 << w);
+        let base = Integer::from_u64(1 << w);
         for k in &scalars {
-            let odd = OddScalar::new(k);
+            let odd = OddScalar::new(Multiplier::bits(k));
             // Horner mod n from the implicit top digit 1.
-            let mut acc = Fe::ONE;
+            let mut acc = Integer::ONE;
             for i in (0..windows).rev() {
-                let (index, neg) = odd.digit_w(w, i);
+                let Digit { index, neg } = odd.digit_w(w, i);
                 assert!(index < (1 << (w - 1)), "index out of range");
-                assert!(neg == 0 || neg == u64::MAX);
-                let mag = Fe::from_u64(2 * index + 1);
+                assert!(neg.word() == 0 || neg.word() == u64::MAX);
+                let mag = Integer::from_u64(2 * index + 1);
                 acc = fq.mul_mod(&acc, &base);
-                acc = if neg == u64::MAX {
+                acc = if neg.word() == u64::MAX {
                     fq.sub_mod(&acc, &mag)
                 } else {
                     fq.add_mod(&acc, &mag)
@@ -443,11 +452,11 @@ fn odd_scalar_recoding_any_width() {
 fn odd_scalar_recoding_is_exact() {
     let n = P256::order();
     let mut rng = crate::test_util::drbg(b"p256-odd-recoding", b"nonce");
-    let check = |k: &Fe| {
-        let odd = OddScalar::new(k);
+    let check = |k: &Integer| {
+        let odd = OddScalar::new(Multiplier::bits(k));
         let reduced = k.reduce_once(&n);
         let even = !bool::from(reduced.is_odd());
-        assert_eq!(odd.negate_result, if even { u64::MAX } else { 0 });
+        assert_eq!(odd.negate_result.word(), if even { u64::MAX } else { 0 });
         let expect = if even {
             n.wrapping_sub(&reduced)
         } else {
@@ -458,16 +467,16 @@ fn odd_scalar_recoding_is_exact() {
         // Horner evaluation from the implicit top digit, in wrapping
         // 256-bit arithmetic (the true value is < 2²⁵⁶, and every
         // partial sum stays within ±2²⁵⁶ so the wrap is harmless).
-        let mut acc = Fe::ONE;
+        let mut acc = Integer::ONE;
         for i in (0..64).rev() {
-            let (index, neg) = odd.digit(i);
+            let Digit { index, neg } = odd.digit(i);
             assert!(index < 8, "index out of range");
-            assert!(neg == 0 || neg == u64::MAX);
-            let mag = Fe::from_u64(2 * index + 1);
+            assert!(neg.word() == 0 || neg.word() == u64::MAX);
+            let mag = Integer::from_u64(2 * index + 1);
             for _ in 0..4 {
                 acc = acc.wrapping_add(&acc);
             }
-            acc = if neg == u64::MAX {
+            acc = if neg.word() == u64::MAX {
                 acc.wrapping_sub(&mag)
             } else {
                 acc.wrapping_add(&mag)
@@ -514,24 +523,27 @@ fn mul_double_vartime_exceptional_bases() {
         pow2(255),
     ];
     let scalars = [
-        Fe::ZERO,
-        Fe::ONE,
-        Fe::from_u64(2),
-        Fe::from_u64(3),
-        Fe::from_u64(16),
-        Fe::from_u64(17),
-        n.wrapping_sub(&Fe::ONE),
-        n.wrapping_sub(&Fe::from_u64(2)),
+        Integer::ZERO,
+        Integer::ONE,
+        Integer::from_u64(2),
+        Integer::from_u64(3),
+        Integer::from_u64(16),
+        Integer::from_u64(17),
+        n.wrapping_sub(&Integer::ONE),
+        n.wrapping_sub(&Integer::from_u64(2)),
         fe_from_hex("8000000000000000000000000000000000000000000000000000000000000000"),
         fe_from_hex("0000000000000000000000000000000100000000000000000000000000000000"),
     ];
     for base in &bases {
         let (qx, qy) = curve.to_affine(base).unwrap();
-        let q = curve.lift_affine(&qx, &qy);
+        let q = curve.lift_affine(&crate::ec::values::Affine::checked(qx, qy));
         for u1 in &scalars {
             for u2 in &scalars {
-                let ct = curve.point_add(&curve.mul_generator(u1), &curve.scalar_mul(u2, &q));
-                let vt = curve.mul_double_vartime(u1, u2, &q);
+                let ct = curve.point_add(
+                    &curve.mul_generator(Multiplier::bits(u1)),
+                    &curve.scalar_mul(Multiplier::bits(u2), &q),
+                );
+                let vt = curve.mul_double_vartime(Multiplier::bits(u1), Multiplier::bits(u2), &q);
                 assert_eq!(
                     curve.to_affine(&ct),
                     curve.to_affine(&vt),
@@ -546,8 +558,12 @@ fn mul_double_vartime_exceptional_bases() {
     let id = curve.identity();
     for u1 in &scalars {
         assert_eq!(
-            curve.to_affine(&curve.mul_double_vartime(u1, &Fe::from_u64(5), &id)),
-            curve.to_affine(&curve.mul_generator(u1))
+            curve.to_affine(&curve.mul_double_vartime(
+                Multiplier::bits(u1),
+                Multiplier::bits(&Integer::from_u64(5)),
+                &id
+            )),
+            curve.to_affine(&curve.mul_generator(Multiplier::bits(u1)))
         );
     }
 }
@@ -573,7 +589,7 @@ fn jacobian_add_affine_branches() {
     let r = curve.jac_add_affine(&Jacobian::IDENTITY, &gx, &gy);
     assert_eq!(affine_of(&r), curve.to_affine(&g));
     // Non-trivially scaled G (Z ≠ 1) + G = 2G through the doubling branch.
-    let lambda = field::to_mont(&Fe::from_u64(7));
+    let lambda = field::to_mont(&Integer::from_u64(7));
     let l2 = curve.sqr(&lambda);
     let scaled = Jacobian {
         x: curve.mul(&gx, &l2),

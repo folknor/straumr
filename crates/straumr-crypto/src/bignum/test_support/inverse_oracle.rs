@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn inverse_property_128bit_odd() {
         let m = Uint::<2>::from_limbs([0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321]);
-        let modulus = MontModulus::new(m);
+        let modulus = MontModulus::<_>::new(m);
         let a = Uint::<2>::from_u64(0x9e3779b97f4a7c15);
         let inv = inv_mod(&a, &m).expect("a coprime to m");
         assert!(bool::from(modulus.mul_mod(&a, &inv).ct_eq(&Uint::ONE)));
@@ -220,7 +220,11 @@ mod tests {
             if let Some(inv) = inv_mod_boxed(&a, &m) {
                 assert!(inv.lt(&m), "inverse must be reduced");
                 let mont = BoxedMontModulus::new(&m);
-                assert_eq!(mont.mul_mod(&a, &inv), BoxedUint::from_u64(1));
+                assert_eq!(
+                    mont.mul_mod(&mont.reduce(&a), &mont.reduce(&inv))
+                        .into_integer(),
+                    BoxedUint::from_u64(1)
+                );
             }
         }
 

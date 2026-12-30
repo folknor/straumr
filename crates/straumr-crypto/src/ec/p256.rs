@@ -22,10 +22,12 @@ use crate::bignum::{MontModulus, Uint};
 use crate::ct::ConstantTimeEq;
 use crate::ct::barrier::{eq_mask, mask_from_bit};
 use crate::ct::{Choice, ConditionallySelectable};
+use crate::ec::curves::P256Params;
+use crate::ec::values::{Affine, Multiplier, Order};
 use crate::zeroize::Zeroize;
 
-/// Field elements and scalars are four 64-bit limbs (256 bits).
-pub(crate) type Fe = Uint<4>;
+use field::Fe;
+type Integer = Uint<4>;
 
 // Curve parameters (hex, big-endian), from the one table in `curves`.
 const B_HEX: &str = super::CurveId::P256.params().b;
@@ -45,10 +47,10 @@ const GX: Fe = field::to_mont_const(&fe_from_hex(GX_HEX));
 const GY: Fe = field::to_mont_const(&fe_from_hex(GY_HEX));
 const N_HEX: &str = super::CurveId::P256.params().n;
 /// The group order `n`, decoded at compile time.
-const ORDER: Fe = fe_from_hex(N_HEX);
+const ORDER: Integer = fe_from_hex(N_HEX);
 /// The order-`n` Montgomery context, so ECDSA does not redo the `R² mod n`
 /// setup on every sign / verify.
-static ORDER_MODULUS: MontModulus<4> = MontModulus::new(ORDER);
+static ORDER_MODULUS: MontModulus<4, Order<P256Params, 4>> = MontModulus::new(ORDER);
 /// The order-`n` safegcd inversion context, built at compile time.
 static ORDER_SAFEGCD: SafegcdModulus = SafegcdModulus::new(&ORDER);
 
@@ -70,7 +72,7 @@ const G_NAF_W: u32 = COMB_W as u32 + 1;
 
 /// Decodes a 64-character hex string into a [`Fe`] ([`Uint::from_be_hex_const`]
 /// at the P-256 width).
-pub(crate) const fn fe_from_hex(hex: &str) -> Fe {
+pub(crate) const fn fe_from_hex(hex: &str) -> Integer {
     Uint::from_be_hex_const(hex)
 }
 
@@ -117,13 +119,13 @@ impl P256 {
     }
 
     /// The group order `n`.
-    pub(crate) const fn order() -> Fe {
+    pub(crate) const fn order() -> Integer {
         ORDER
     }
 
     /// The scalar-field (order `n`) Montgomery context, built at compile time.
     #[inline]
-    pub(crate) fn order_modulus() -> &'static MontModulus<4> {
+    pub(crate) fn order_modulus() -> &'static MontModulus<4, Order<P256Params, 4>> {
         &ORDER_MODULUS
     }
 
@@ -132,8 +134,8 @@ impl P256 {
     /// ECDSA nonce on the signing path) and ~6× faster than the constant-time
     /// Fermat ladder it replaced.
     #[inline]
-    pub(crate) fn invert_scalar(a: &Fe) -> Fe {
-        ORDER_SAFEGCD.invert(a)
+    pub(crate) fn invert_scalar(a: &Order<P256Params, 4>) -> Order<P256Params, 4> {
+        Order::reduced(ORDER_SAFEGCD.invert(a.integer()))
     }
 
     /// The identity point `(0 : 1 : 0)`. The ladders no longer start from
@@ -159,7 +161,8 @@ impl P256 {
 
     /// Lifts an affine point `(x, y)` - plain residues `< p`, as SEC1
     /// decodes them - to projective form in Montgomery representation.
-    pub(crate) fn lift_affine(&self, x: &Fe, y: &Fe) -> Point {
+    pub(crate) fn lift_affine(&self, point: &Affine<P256Params, 4>) -> Point {
+        let (x, y) = (point.x(), point.y());
         Point {
             x: field::to_mont(x),
             y: field::to_mont(y),
@@ -178,7 +181,7 @@ impl P256 {
     /// Whether the point is the identity is public in every caller: P-256
     /// has prime order, so `[k]P` is the identity iff `k ≡ 0 (mod n)` or `P`
     /// is - a degenerate scalar or peer the caller rejects as an error.
-    pub(crate) fn to_affine(&self, point: &Point) -> Option<(Fe, Fe)> {
+    pub(crate) fn to_affine(&self, point: &Point) -> Option<(Integer, Integer)> {
         if point.z.is_zero().declassify() {
             return None;
         }
@@ -387,15 +390,15 @@ impl P256 {
     ///
     /// Only the scalar is secret; a base point that is the identity (never
     /// produced by SEC1 decoding) maps to the identity.
-    pub(crate) fn scalar_mul(&self, scalar: &Fe, point: &Point) -> Point {
+    pub(crate) fn scalar_mul(&self, scalar: Multiplier<'_, P256Params, 4>, point: &Point) -> Point {
         if point.z.is_zero().declassify() {
             return *point;
         }
         let table = self.odd_multiples_affine(point);
         let mut k = OddScalar::new(scalar);
         let mut acc = Jacobian {
-            x: Fe::from_limbs([table[0][0], table[0][1], table[0][2], table[0][3]]),
-            y: Fe::from_limbs([table[0][4], table[0][5], table[0][6], table[0][7]]),
+            x: table[0].x,
+            y: table[0].y,
             z: field::ONE,
         };
         let mut i = 64;
@@ -426,7 +429,7 @@ impl P256 {
     /// exceptional cases the ladders can reach (`k' = n − 2`: `acc = [d₀]P`,
     /// a doubling; `k' = n`: `acc = −[d₀]P`, the identity). Wipes `acc`.
     #[inline]
-    fn finish_ladder(&self, acc: &mut Jacobian, table: &[[u64; 8]], digit: (u64, u64)) -> Point {
+    fn finish_ladder(&self, acc: &mut Jacobian, table: &[AffineEntry], digit: Digit) -> Point {
         let mut z2 = self.sqr(&acc.z);
         let mut proj = Point {
             x: self.mul(&acc.x, &acc.z),
@@ -461,21 +464,11 @@ impl P256 {
     /// Jacobian `madd-2007-bl` (7M + 4S, see [`Self::jac_madd`]), used
     /// instead of the complete projective mixed addition (11M + 2m_b);
     /// window 0 goes through the complete formula ([`Self::finish_ladder`]).
-    pub(crate) fn mul_generator(&self, scalar: &Fe) -> Point {
+    pub(crate) fn mul_generator(&self, scalar: Multiplier<'_, P256Params, 4>) -> Point {
         let mut k = OddScalar::new(scalar);
         let mut acc = Jacobian {
-            x: Fe::from_limbs([
-                P256_GEN_TOP[0],
-                P256_GEN_TOP[1],
-                P256_GEN_TOP[2],
-                P256_GEN_TOP[3],
-            ]),
-            y: Fe::from_limbs([
-                P256_GEN_TOP[4],
-                P256_GEN_TOP[5],
-                P256_GEN_TOP[6],
-                P256_GEN_TOP[7],
-            ]),
+            x: P256_GEN_TOP.x,
+            y: P256_GEN_TOP.y,
             z: field::ONE,
         };
         let mut i = COMB_WINDOWS;
@@ -510,7 +503,12 @@ impl P256 {
     /// multiples of `G` come straight from the comb table's first window,
     /// and the odd multiples of `Q` are batch-normalised with one inversion
     /// (Montgomery's trick).
-    pub(crate) fn mul_double_vartime(&self, u1: &Fe, u2: &Fe, q: &Point) -> Point {
+    pub(crate) fn mul_double_vartime(
+        &self,
+        u1: Multiplier<'_, P256Params, 4>,
+        u2: Multiplier<'_, P256Params, 4>,
+        q: &Point,
+    ) -> Point {
         let acc = self.straus_vartime(u1, u2, q);
         // Jacobian (X : Y : Z) → projective (X·Z : Y : Z³); the identity
         // (Z = 0) maps to (0 : Y : 0), a valid identity representative.
@@ -524,19 +522,31 @@ impl P256 {
 
     /// The Straus-Shamir ladder behind [`Self::mul_double_vartime`], in
     /// Jacobian coordinates. **Variable-time.**
-    fn straus_vartime(&self, u1: &Fe, u2: &Fe, q: &Point) -> Jacobian {
-        let g_odd: &[[u64; 8]] = &P256_GEN_TABLE[0];
+    fn straus_vartime(
+        &self,
+        u1: Multiplier<'_, P256Params, 4>,
+        u2: Multiplier<'_, P256Params, 4>,
+        q: &Point,
+    ) -> Jacobian {
+        let g_odd: &[AffineEntry] = &P256_GEN_TABLE[0];
 
         // u2·Q vanishes for the identity (and its odd multiples could not
         // be normalised); `q` is public, so the branch is sound.
         let q_identity = q.z.is_zero().declassify();
         let q_odd = if q_identity {
-            [[0u64; 8]; 8]
+            [AffineEntry {
+                x: Fe::ZERO,
+                y: Fe::ZERO,
+            }; 8]
         } else {
             self.odd_multiples_affine(q)
         };
-        let naf1 = wnaf(u1, G_NAF_W);
-        let naf2 = if q_identity { [0i8; 257] } else { wnaf(u2, 5) };
+        let naf1 = wnaf(u1.integer(), G_NAF_W);
+        let naf2 = if q_identity {
+            [0i8; 257]
+        } else {
+            wnaf(u2.integer(), 5)
+        };
 
         let mut acc = Jacobian::IDENTITY;
         let Some(top) = naf1
@@ -561,10 +571,10 @@ impl P256 {
     /// Adds the nonzero wNAF digit `d` (odd, `|d| < 2·odd.len()`) times the point
     /// whose affine odd multiples are `odd`. **Variable-time.**
     #[inline]
-    fn jac_add_naf_digit(&self, acc: &Jacobian, d: i8, odd: &[[u64; 8]]) -> Jacobian {
+    fn jac_add_naf_digit(&self, acc: &Jacobian, d: i8, odd: &[AffineEntry]) -> Jacobian {
         let entry = &odd[(d.unsigned_abs() as usize - 1) / 2];
-        let x = Fe::from_limbs([entry[0], entry[1], entry[2], entry[3]]);
-        let mut y = Fe::from_limbs([entry[4], entry[5], entry[6], entry[7]]);
+        let x = entry.x;
+        let mut y = entry.y;
         if d < 0 {
             y = field::negate(&y);
         }
@@ -578,7 +588,7 @@ impl P256 {
     /// inversions). Branch-free (the inversion is the constant-time
     /// safegcd), though every caller passes a public point: the
     /// verification ladder and the ECDH ladder [`Self::scalar_mul`].
-    fn odd_multiples_affine(&self, point: &Point) -> [[u64; 8]; 8] {
+    fn odd_multiples_affine(&self, point: &Point) -> [AffineEntry; 8] {
         let two_p = self.double(point);
         let mut table = [*point; 8];
         for i in 1..8 {
@@ -590,7 +600,10 @@ impl P256 {
             prefix[i] = self.mul(&prefix[i - 1], &table[i].z);
         }
         let mut inv = field::invert(&prefix[7]);
-        let mut out = [[0u64; 8]; 8];
+        let mut out = [AffineEntry {
+            x: Fe::ZERO,
+            y: Fe::ZERO,
+        }; 8];
         for i in (0..8).rev() {
             let z_inv = if i > 0 {
                 self.mul(&inv, &prefix[i - 1])
@@ -600,8 +613,7 @@ impl P256 {
             inv = self.mul(&inv, &table[i].z);
             let x = self.mul(&table[i].x, &z_inv);
             let y = self.mul(&table[i].y, &z_inv);
-            out[i][..4].copy_from_slice(x.as_limbs());
-            out[i][4..].copy_from_slice(y.as_limbs());
+            out[i] = AffineEntry { x, y };
         }
         out
     }
@@ -727,7 +739,7 @@ impl P256 {
     #[cfg(test)]
     /// Tests whether affine `(x, y)` (plain residues `< p`) satisfies the
     /// curve equation `y^2 = x^3 - 3x + b (mod p)`.
-    pub(crate) fn is_on_curve(&self, x: &Fe, y: &Fe) -> bool {
+    pub(crate) fn is_on_curve(&self, x: &Integer, y: &Integer) -> bool {
         let x = field::to_mont(x);
         let y = field::to_mont(y);
         let lhs = field::square(&y);
@@ -765,18 +777,38 @@ impl Zeroize for Jacobian {
 /// entry over all 8 limbs, no secret-indexed memory access; the table length
 /// is public), with `y` negated through a mask when the digit is negative.
 #[inline(always)]
-fn gather_affine(window: &[[u64; 8]], (index, neg): (u64, u64)) -> (Fe, Fe) {
-    let mut sel = [0u64; 8];
+fn gather_affine(window: &[AffineEntry], Digit { index, neg }: Digit) -> (Fe, Fe) {
+    let mut x = [0; 4];
+    let mut y = [0; 4];
     for (j, entry) in window.iter().enumerate() {
         let mask = eq_mask(j as u64, index);
-        for (s, e) in sel.iter_mut().zip(entry) {
-            *s |= e & mask;
+        for i in 0..4 {
+            x[i] |= entry.x.as_limbs()[i] & mask.word();
+            y[i] |= entry.y.as_limbs()[i] & mask.word();
         }
     }
-    let x = Fe::from_limbs([sel[0], sel[1], sel[2], sel[3]]);
-    let y = negate_masked(&Fe::from_limbs([sel[4], sel[5], sel[6], sel[7]]), neg);
-    sel.zeroize();
-    (x, y)
+    let result = (Fe::from_limbs(x), negate_masked(&Fe::from_limbs(y), neg));
+    x.zeroize();
+    y.zeroize();
+    result
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AffineEntry {
+    x: Fe,
+    y: Fe,
+}
+impl AffineEntry {
+    pub(super) const fn from_limbs(e: [u64; 8]) -> Self {
+        Self {
+            x: Fe::from_limbs([e[0], e[1], e[2], e[3]]),
+            y: Fe::from_limbs([e[4], e[5], e[6], e[7]]),
+        }
+    }
+}
+struct Digit {
+    index: u64,
+    neg: crate::ct::barrier::Mask,
 }
 
 impl Jacobian {
@@ -806,26 +838,26 @@ impl Jacobian {
 /// crate's constant-time single masked subtraction ([`Uint::reduce_once`]).
 struct OddScalar {
     /// The odd representative `k'`.
-    k: Fe,
+    k: Integer,
     /// All-ones iff the ladder's result must be negated (`k mod n` even).
-    negate_result: u64,
+    negate_result: crate::ct::barrier::Mask,
 }
 
 impl OddScalar {
-    fn new(scalar: &Fe) -> Self {
-        let k = scalar.reduce_once(&ORDER);
+    fn new(scalar: Multiplier<'_, P256Params, 4>) -> Self {
+        let k = scalar.integer().reduce_once(&ORDER);
         let even = !k.is_odd();
         let n_minus_k = ORDER.wrapping_sub(&k);
         OddScalar {
-            k: Fe::conditional_select(&n_minus_k, &k, even),
-            negate_result: mask_from_bit(u64::from(even.unwrap_u8())),
+            k: Integer::conditional_select(&n_minus_k, &k, even),
+            negate_result: crate::ct::limb_mask(even),
         }
     }
 
     /// Digit `i` of the base-16 recoding (window `i` of 64); see
     /// [`Self::digit_w`].
     #[inline]
-    fn digit(&self, i: usize) -> (u64, u64) {
+    fn digit(&self, i: usize) -> Digit {
         self.digit_w(4, i)
     }
 
@@ -837,15 +869,18 @@ impl OddScalar {
     /// [`OddScalar`] carries over unchanged). Constant time in the scalar
     /// (`w` and `i` are public).
     #[inline]
-    fn digit_w(&self, w: usize, i: usize) -> (u64, u64) {
+    fn digit_w(&self, w: usize, i: usize) -> Digit {
         let e = self.bits(w * i, w);
         // Lowest bit of window i + 1 (zero above the top window).
         let next_odd = self.bits(w * (i + 1), 1);
         // Odd value in [1, 2^w − 1]; negative iff the window above is even.
         let v = e + 1 - (e & 1);
         let neg = mask_from_bit(next_odd ^ 1);
-        let mag = v ^ ((v ^ ((1u64 << w) - v)) & neg);
-        (mag >> 1, neg)
+        let mag = v ^ ((v ^ ((1u64 << w) - v)) & neg.word());
+        Digit {
+            index: mag >> 1,
+            neg,
+        }
     }
 
     /// The `w` bits of `k'` starting at bit `pos` (zero above bit 255).
@@ -875,15 +910,15 @@ impl Zeroize for OddScalar {
 /// `−y` when `mask` is all-ones, `y` when it is zero (a masked select over
 /// the limbs; the negation itself is always computed).
 #[inline]
-fn negate_masked(y: &Fe, mask: u64) -> Fe {
+fn negate_masked(y: &Fe, mask: crate::ct::barrier::Mask) -> Fe {
     let n = field::negate(y);
     let y = y.as_limbs();
     let n = n.as_limbs();
     Fe::from_limbs([
-        y[0] ^ ((y[0] ^ n[0]) & mask),
-        y[1] ^ ((y[1] ^ n[1]) & mask),
-        y[2] ^ ((y[2] ^ n[2]) & mask),
-        y[3] ^ ((y[3] ^ n[3]) & mask),
+        y[0] ^ ((y[0] ^ n[0]) & mask.word()),
+        y[1] ^ ((y[1] ^ n[1]) & mask.word()),
+        y[2] ^ ((y[2] ^ n[2]) & mask.word()),
+        y[3] ^ ((y[3] ^ n[3]) & mask.word()),
     ])
 }
 
@@ -891,7 +926,7 @@ fn negate_masked(y: &Fe, mask: u64) -> Fe {
 /// odd with `|d| < 2^(w−1)`, or zero, with any two nonzero digits at least
 /// `w` positions apart. **Variable time** in the scalar - public scalars
 /// only.
-fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
+fn wnaf(k: &Integer, w: u32) -> [i8; 257] {
     let mut naf = [0i8; 257];
     let mut k = *k;
     let mut i = 0;
@@ -902,11 +937,11 @@ fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
             let d = if low > full / 2 { low - full } else { low };
             naf[i] = d as i8;
             if d > 0 {
-                k = k.wrapping_sub(&Fe::from_u64(d as u64));
+                k = k.wrapping_sub(&Integer::from_u64(d as u64));
             } else {
                 // k < 2^256 - 63 always holds here (k only shrinks from an
                 // initial value < 2^256 - 2^224), so this cannot wrap.
-                k = k.wrapping_add(&Fe::from_u64((-d) as u64));
+                k = k.wrapping_add(&Integer::from_u64((-d) as u64));
             }
         }
         k = k.shr1();
@@ -934,13 +969,17 @@ impl P256Work {
     /// Cross-check addition, doubling and the fixed-base path outside the window.
     pub fn checked() -> Option<Self> {
         let curve = P256::new();
-        let first = curve.mul_generator(&Fe::from_u64(7));
+        let first = curve.mul_generator(Multiplier::bits(&Integer::from_u64(7)));
         let second = curve.double(&first);
         let (x, y) = curve.to_affine(&curve.point_add(&first, &second))?;
-        let (u, v) = curve.to_affine(&curve.mul_generator(&Fe::from_u64(21)))?;
+        let (u, v) =
+            curve.to_affine(&curve.mul_generator(Multiplier::bits(&Integer::from_u64(21))))?;
         if !x.ct_eq(&u).declassify()
             || !y.ct_eq(&v).declassify()
-            || !curve.mul(&x, &x).ct_eq(&curve.sqr(&x)).declassify()
+            || !curve
+                .mul(&first.x, &first.x)
+                .ct_eq(&curve.sqr(&first.x))
+                .declassify()
         {
             return None;
         }

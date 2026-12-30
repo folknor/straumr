@@ -69,9 +69,9 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     // The derived coefficient is the RFC 8017 §3.2 `t₃ = (p·q)⁻¹ mod r`
     // and the exponent `d₃ = d mod (r − 1)`.
     let pq_inv = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
-    assert_eq!(crt.others[0].t, pq_inv);
+    assert_eq!(*crt.others[0].t.integer(), pq_inv);
     assert_eq!(
-        crt.others[0].factor.power.exponent(),
+        crt.others[0].factor.power.exponent().arithmetic(),
         &c.d.reduce(&c.r.sub(&BoxedUint::from_u64(1)))
     );
 
@@ -142,20 +142,20 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
             PrivateComponents {
                 n: c.n.clone(),
                 e: c.e.clone(),
-                d: c.d.clone(),
+                d: c.d.clone().into_secret(),
                 factors: Factors {
-                    p: c.p.clone(),
-                    q: c.q.clone(),
-                    others: vec![c.r.clone()],
+                    p: c.p.clone().into_secret(),
+                    q: c.q.clone().into_secret(),
+                    others: vec![c.r.clone().into_secret()],
                 },
             },
             SuppliedCrt {
                 dp: key.crt.p.power.exponent().clone(),
                 dq: key.crt.q.power.exponent().clone(),
-                qinv: key.crt.qinv.clone(),
+                qinv: key.crt.qinv.integer().clone().into_secret(),
                 others: vec![ExtraCrt {
-                    exponent: d3.clone(),
-                    coefficient,
+                    exponent: d3.clone().into_secret(),
+                    coefficient: coefficient.into_secret(),
                 }],
             },
             policy,
@@ -187,7 +187,13 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let parsed = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(parsed.factor_count(), 3);
     assert_eq!(parsed.crt.others.len(), 1);
-    assert_eq!(parsed.factors().collect::<Vec<_>>(), vec![&c.p, &c.q, &c.r]);
+    assert_eq!(
+        parsed
+            .factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .collect::<Vec<_>>(),
+        vec![&c.p, &c.q, &c.r]
+    );
     assert_eq!(*parsed.to_pkcs1_der(), *der);
     assert_eq!(
         parsed.sign_pkcs1v15::<Sha256>(b"via der").unwrap(),
@@ -329,9 +335,9 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let salt = crate::Zeroizing::new([0u8; 16]);
     let pair = Blinder::draw(&key, 0, &salt, &x).unwrap();
     let faulty = crt_for_test(&key, &x, &pair);
-    assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
+    assert_ne!(faulty, key.public.mont.pow(&x, &c.d.clone().into_secret()));
     assert_eq!(
         raw_private_checked(&key, &x, &crate::Zeroizing::new([0; 16])).unwrap(),
-        key.public.mont.pow(&x, SecretExponent(&c.d))
+        key.public.mont.pow(&x, &c.d.clone().into_secret())
     );
 }

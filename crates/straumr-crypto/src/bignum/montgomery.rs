@@ -2,7 +2,7 @@
 //!
 //! For an odd modulus `N` of `LIMBS` limbs and `R = 2^(64*LIMBS)`, a value `x`
 //! is represented in *Montgomery form* as `xR mod N`. The product of two
-//! Montgomery-form values is computed with [`MontModulus::mont_mul`], which
+//! Montgomery-form values is computed with [`MontModulus::raw_product`], which
 //! yields `abR^-1 mod N` - i.e. the Montgomery form of `ab mod N` - using the
 //! CIOS algorithm with no data-dependent branches.
 #![allow(
@@ -10,10 +10,68 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::Uint;
 use super::mul::mac;
 use super::uint::{Limb, adc, sbb};
 use crate::ct::barrier::mask_from_bit;
+
+use super::Uint;
+use crate::ct::{Choice, ConstantTimeEq};
+use crate::zeroize::Zeroize;
+/// A Montgomery residue for the modulus named by C. Only the field kernels and the
+/// precomputed tables construct it from an already encoded representative.
+#[repr(transparent)]
+pub(crate) struct MontValue<C, const L: usize>(Uint<L>, core::marker::PhantomData<C>);
+impl<C, const L: usize> Copy for MontValue<C, L> {}
+impl<C, const L: usize> Clone for MontValue<C, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<C, const L: usize> MontValue<C, L> {
+    pub(crate) const ZERO: Self = Self::encoded(Uint::ZERO);
+    pub(crate) const fn encoded(x: Uint<L>) -> Self {
+        Self(x, core::marker::PhantomData)
+    }
+    pub(crate) const fn from_limbs(x: [u64; L]) -> Self {
+        Self::encoded(Uint::from_limbs(x))
+    }
+    pub(crate) const fn raw(&self) -> &Uint<L> {
+        &self.0
+    }
+    pub(crate) const fn as_limbs(&self) -> &[u64; L] {
+        self.0.as_limbs()
+    }
+    pub(crate) fn is_zero(&self) -> Choice {
+        self.0.is_zero()
+    }
+}
+impl<C, const L: usize> Zeroize for MontValue<C, L> {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl<C, const L: usize> ConstantTimeEq for MontValue<C, L> {
+    fn ct_eq(&self, b: &Self) -> Choice {
+        self.0.ct_eq(&b.0)
+    }
+}
+impl<C, const L: usize> crate::ct::ConditionallySelectable for MontValue<C, L> {
+    fn conditional_select(a: &Self, b: &Self, c: Choice) -> Self {
+        Self::encoded(Uint::conditional_select(&a.0, &b.0, c))
+    }
+}
+#[cfg(test)]
+impl<C, const L: usize> PartialEq for MontValue<C, L> {
+    fn eq(&self, b: &Self) -> bool {
+        self.0 == b.0
+    }
+}
+#[cfg(test)]
+impl<C, const L: usize> core::fmt::Debug for MontValue<C, L> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Computes `n^-1 mod 2^64` for odd `n` via Newton's iteration (each step
 /// doubles the number of correct low bits; six steps cover 64 bits). Shared
@@ -47,7 +105,7 @@ pub(crate) fn mont_final_sub(n: &[Limb], t: &[Limb], ts: Limb, out: &mut [Limb])
     let mask = mask_from_bit(borrow ^ 1);
     let mut j = 0;
     while j < l {
-        out[j] = t[j] ^ (mask & (out[j] ^ t[j]));
+        out[j] = mask.select(out[j], t[j]);
         j += 1;
     }
 }
@@ -312,7 +370,8 @@ const fn add_mod<const LIMBS: usize>(
 /// Parameters for modular arithmetic with a fixed odd modulus and `R = 2^(64·LIMBS)`:
 /// the field or the order of a curve, so the modulus is public. An RSA modulus or
 /// prime, whose width is known only at run time, is a [`super::BoxedMontModulus`].
-pub(crate) struct MontModulus<const LIMBS: usize> {
+pub(crate) struct MontModulus<const LIMBS: usize, Domain = ()> {
+    domain: core::marker::PhantomData<Domain>,
     modulus: Uint<LIMBS>,
     /// `-N^-1 mod 2^64`.
     n_prime: Limb,
@@ -320,7 +379,7 @@ pub(crate) struct MontModulus<const LIMBS: usize> {
     r2: Uint<LIMBS>,
 }
 
-impl<const LIMBS: usize> MontModulus<LIMBS> {
+impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     /// Builds modular parameters for an odd `modulus` above one, best once and as a
     /// `const`.
     ///
@@ -340,6 +399,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         let bits = modulus.bit_len();
         assert!(bits > 1, "Montgomery modulus must be above one");
         let mut m = MontModulus {
+            domain: core::marker::PhantomData,
             modulus,
             n_prime: inv_mod_2_64(low).wrapping_neg(),
             r2: Uint::ZERO,
@@ -365,7 +425,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// `a*b*R^-1 mod N` (the Montgomery form of the product). CIOS with
     /// merged, two-rows-per-pass inner loops (`mont_mul_kernel`), constant
     /// time.
-    pub(crate) fn mont_mul(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
+    fn raw_product(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         let mut t = [0 as Limb; LIMBS];
         let mut out = [0 as Limb; LIMBS];
         mont_mul_kernel(
@@ -399,44 +459,65 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// # Panics
     /// Panics if `x >= N`.
     #[inline]
-    pub(crate) const fn public_to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) const fn public_to_mont(&self, x: &Uint<LIMBS>) -> MontValue<Domain, LIMBS> {
         // x < N iff x − N borrows (a `const`-usable comparison).
         assert!(
             x.sbb(&self.modulus, 0).1 == 1,
             "to_mont precondition violated: base must be < N"
         );
-        self.public_product(x, &self.r2)
+        MontValue::encoded(self.public_product(x, &self.r2))
     }
 
     #[cfg(test)]
-    pub(crate) fn to_mont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub(crate) fn to_mont(&self, x: &Uint<LIMBS>) -> MontValue<Domain, LIMBS> {
         assert!(
             x.sbb(&self.modulus, 0).1 == 1,
             "to_mont precondition violated: base must be < N"
         );
-        self.mont_mul(x, &self.r2)
+        MontValue::encoded(self.raw_product(x, &self.r2))
     }
 
     /// Returns `(a * b) mod N` for plain residues `a, b < N`.
     pub(crate) fn mul_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         // mont_mul(a, b) = ab·R^-1; multiplying by R^2 (·R^-1) restores ab.
         // In r·d of ECDSA the first product is as secret as d: r is public.
-        let t = crate::zeroize::Zeroizing::new(self.mont_mul(a, b));
-        self.mont_mul(&t, &self.r2)
+        let t = crate::zeroize::Zeroizing::new(self.raw_product(a, b));
+        self.raw_product(&t, &self.r2)
     }
 }
 
 /// What the tests of the curves compare their own field arithmetic with.
 #[cfg(test)]
-impl<const LIMBS: usize> MontModulus<LIMBS> {
+impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     /// The modulus `N`.
     pub(crate) const fn modulus(&self) -> &Uint<LIMBS> {
         &self.modulus
     }
 
     /// Converts `x` out of Montgomery form, returning the plain residue.
-    pub(crate) fn demont(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
-        self.mont_mul(x, &Uint::ONE)
+    pub(crate) fn demont(&self, x: &MontValue<Domain, LIMBS>) -> Uint<LIMBS> {
+        self.raw_product(x.raw(), &Uint::ONE)
+    }
+    pub(crate) fn mont_mul(
+        &self,
+        a: &MontValue<Domain, LIMBS>,
+        b: &MontValue<Domain, LIMBS>,
+    ) -> MontValue<Domain, LIMBS> {
+        MontValue::encoded(self.raw_product(a.raw(), b.raw()))
+    }
+    pub(crate) fn mont_add(
+        &self,
+        a: &MontValue<Domain, LIMBS>,
+        b: &MontValue<Domain, LIMBS>,
+    ) -> MontValue<Domain, LIMBS> {
+        MontValue::encoded(self.add_mod(a.raw(), b.raw()))
+    }
+    pub(crate) fn mont_sub(
+        &self,
+        a: &MontValue<Domain, LIMBS>,
+        b: &MontValue<Domain, LIMBS>,
+    ) -> MontValue<Domain, LIMBS> {
+        MontValue::encoded(self.sub_mod(a.raw(), b.raw()))
     }
 
     /// Returns `(a + b) mod N` for residues `a, b < N`.
@@ -508,7 +589,7 @@ mod tests {
         let n_vals: [u64; 3] = [0xFFFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0001, 97];
         let vals: [u64; 5] = [0, 1, 2, 0x1234_5678_9abc_def1, 0xfedc_ba98_7654_3211];
         for &nv in &n_vals {
-            let m = MontModulus::new(Uint::<1>::from_u64(nv));
+            let m = MontModulus::<_>::new(Uint::<1>::from_u64(nv));
             for &av in &vals {
                 for &bv in &vals {
                     let a = Uint::<1>::from_u64(av % nv);
@@ -525,13 +606,13 @@ mod tests {
     #[should_panic(expected = "to_mont precondition violated")]
     fn to_mont_rejects_modulus() {
         let n = Uint::<1>::from_u64(17);
-        let _ = MontModulus::new(n).to_mont(&n);
+        let _ = MontModulus::<_>::new(n).to_mont(&n);
     }
 
     #[test]
     #[should_panic(expected = "Montgomery modulus must be above one")]
     fn new_rejects_one() {
-        let _ = MontModulus::new(Uint::<2>::ONE);
+        let _ = MontModulus::<_>::new(Uint::<2>::ONE);
     }
 
     /// Three limbs take a pass over two rows and one over the last row, here also for a
@@ -541,7 +622,7 @@ mod tests {
         let mut rng = Stream::seeded(0x3A5C_96E1_0F7B_2D48);
         for top in [0, 1, u64::MAX >> 1] {
             let n = Uint::<3>::from_limbs([rng.word() | 1, rng.word() >> 1, top]);
-            let m = MontModulus::new(n);
+            let m = MontModulus::<_>::new(n);
             for _ in 0..20 {
                 let [a, b] = [(); 2].map(|()| {
                     let limbs = [(); 3].map(|()| rng.word());
@@ -567,7 +648,7 @@ mod tests {
             Uint::<2>::from_limbs([0xFFFF_FFFF_FFFF_FFFE, 0x7FFF_FFFF_FFFF_FFFE]),
         ];
         for n in &moduli {
-            let m = MontModulus::new(*n);
+            let m = MontModulus::<_>::new(*n);
             for a0 in &vals {
                 // reduce a, b below n
                 let a = reduce(a0, n);
@@ -627,7 +708,11 @@ mod tests {
                 v[0] = 3;
             }
             let n = Uint::<L>::from_limbs(v);
-            assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n), "L={L} {v:x?}");
+            assert_eq!(
+                MontModulus::<_>::new(n).r2,
+                r2_by_doubling(&n),
+                "L={L} {v:x?}"
+            );
         }
     }
 
@@ -636,9 +721,9 @@ mod tests {
         let mut rng = Stream::seeded(0x5151_7E57_0DD5_EED5);
         for v in [3u64, 5, 97, 0xFFFF_FFFF_FFFF_FFC5, u64::MAX] {
             let n = Uint::<1>::from_u64(v);
-            assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n));
+            assert_eq!(MontModulus::<_>::new(n).r2, r2_by_doubling(&n));
             let n = Uint::<3>::from_u64(v);
-            assert_eq!(MontModulus::new(n).r2, r2_by_doubling(&n));
+            assert_eq!(MontModulus::<_>::new(n).r2, r2_by_doubling(&n));
         }
         r2_matches_width::<1>(&mut rng);
         r2_matches_width::<2>(&mut rng);
@@ -656,7 +741,7 @@ mod tests {
     #[test]
     fn sub_mod_wraps() {
         let n = Uint::<2>::from_limbs([101, 0]);
-        let m = MontModulus::new(n);
+        let m = MontModulus::<_>::new(n);
         let a = Uint::<2>::from_u64(3);
         let b = Uint::<2>::from_u64(10);
         // 3 - 10 mod 101 = 94

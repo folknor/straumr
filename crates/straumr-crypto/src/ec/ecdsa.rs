@@ -4,88 +4,124 @@
 use super::{
     Error,
     curves::P256Params,
-    p256::{Fe, P256},
-    values::{Affine, MAX_BYTES, Scalar, Signature, octets},
+    p256::P256,
+    values::{Affine, MAX_BYTES, Product, Scalar, Signature, octets},
     weierstrass::{self, CurveParams, Engine},
 };
 use crate::bignum::Uint;
 use crate::ct::ConstantTimeEq;
+use crate::ec::values::Order;
 use crate::hash::Digest;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
+#[cfg(test)]
+type Integer = Uint<4>;
 
-/// All supported curves use the same integer width for coordinates and
-/// scalars. Projective points are local to each backend.
-///
-/// The multiplications take any integer of the width and give `None` for the identity.
-/// [`Scalar`] and [`Affine`] are what keeps that from happening.
+impl<C: CurveParams<L>, const L: usize> Order<C, L> {
+    fn digest(hash: &[u8]) -> Self {
+        Self::reduced(bits2int(hash, C::N_BITS).reduce_once(&C::N))
+    }
+    fn add(&self, rhs: &Self) -> Self {
+        Self::reduced(weierstrass::add_mod(self.integer(), rhs.integer(), &C::N))
+    }
+}
+
+/// The two public multipliers are named to keep their bases explicit.
+pub(super) struct Verification<C, const L: usize> {
+    generator: Order<C, L>,
+    public_key: Order<C, L>,
+}
+
 pub(super) trait CurveArith<const L: usize> {
     type Params: CurveParams<L>;
-    fn inverse(&self, k: &Uint<L>) -> Uint<L>;
-    fn product(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L>;
-    fn generator_mul(&self, k: &Uint<L>) -> Option<[Uint<L>; 2]>;
-    fn point_mul(&self, k: &Uint<L>, x: &Uint<L>, y: &Uint<L>) -> Option<[Uint<L>; 2]>;
-    /// Public verification inputs only.
+    fn inverse(&self, k: &Scalar<Self::Params, L>) -> Order<Self::Params, L>;
+    fn product(
+        &self,
+        a: &Order<Self::Params, L>,
+        b: &Order<Self::Params, L>,
+    ) -> Order<Self::Params, L>;
+    fn generator_mul(&self, k: &Scalar<Self::Params, L>) -> Product<Self::Params, L>;
+    fn point_mul(
+        &self,
+        k: &Scalar<Self::Params, L>,
+        point: &Affine<Self::Params, L>,
+    ) -> Product<Self::Params, L>;
     fn double_mul_x_eq_vartime(
         &self,
-        u: &Uint<L>,
-        v: &Uint<L>,
-        x: &Uint<L>,
-        y: &Uint<L>,
-        r: &Uint<L>,
+        weights: &Verification<Self::Params, L>,
+        key: &Affine<Self::Params, L>,
+        r: &Scalar<Self::Params, L>,
     ) -> bool;
 }
-
 impl<C: CurveParams<L>, const L: usize> CurveArith<L> for Engine<C, L> {
     type Params = C;
-    fn inverse(&self, k: &Uint<L>) -> Uint<L> {
-        self.invert_mod_n(k)
+    fn inverse(&self, k: &Scalar<C, L>) -> Order<C, L> {
+        self.invert_mod_n(k.residue())
     }
-    fn product(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
+    fn product(&self, a: &Order<C, L>, b: &Order<C, L>) -> Order<C, L> {
         self.mul_mod_n(a, b)
     }
-    fn generator_mul(&self, k: &Uint<L>) -> Option<[Uint<L>; 2]> {
-        self.to_affine(&Zeroizing::new(self.mul_generator(k)))
-            .map(Into::into)
+    fn generator_mul(&self, k: &Scalar<C, L>) -> Product<C, L> {
+        Product::finite(self.to_affine(&Zeroizing::new(
+            self.mul_generator(k.residue().multiplier()),
+        )))
     }
-    fn point_mul(&self, k: &Uint<L>, x: &Uint<L>, y: &Uint<L>) -> Option<[Uint<L>; 2]> {
-        self.to_affine(&Zeroizing::new(self.scalar_mul(k, &self.lift_affine(x, y))))
-            .map(Into::into)
+    fn point_mul(&self, k: &Scalar<C, L>, point: &Affine<C, L>) -> Product<C, L> {
+        Product::finite(self.to_affine(&Zeroizing::new(
+            self.scalar_mul(k.residue().multiplier(), &self.lift_affine(point)),
+        )))
     }
     fn double_mul_x_eq_vartime(
         &self,
-        u: &Uint<L>,
-        v: &Uint<L>,
-        x: &Uint<L>,
-        y: &Uint<L>,
-        r: &Uint<L>,
+        weights: &Verification<C, L>,
+        key: &Affine<C, L>,
+        r: &Scalar<C, L>,
     ) -> bool {
-        self.affine_x_eq_mod_n(&self.mul_double_vartime(u, v, &self.lift_affine(x, y)), r)
+        let point = self.mul_double_vartime(
+            weights.generator.multiplier(),
+            weights.public_key.multiplier(),
+            &self.lift_affine(key),
+        );
+        self.affine_x_eq_mod_n(&point, r.residue())
     }
 }
-
 impl CurveArith<4> for P256 {
     type Params = P256Params;
-    fn inverse(&self, k: &Fe) -> Fe {
-        Self::invert_scalar(k)
+    fn inverse(&self, k: &Scalar<P256Params, 4>) -> Order<P256Params, 4> {
+        Self::invert_scalar(k.residue())
     }
-    fn product(&self, a: &Fe, b: &Fe) -> Fe {
-        Self::order_modulus().mul_mod(a, b)
+    fn product(&self, a: &Order<P256Params, 4>, b: &Order<P256Params, 4>) -> Order<P256Params, 4> {
+        Order::reduced(Self::order_modulus().mul_mod(a.integer(), b.integer()))
     }
-    fn generator_mul(&self, k: &Fe) -> Option<[Fe; 2]> {
-        self.to_affine(&Zeroizing::new(self.mul_generator(k)))
-            .map(Into::into)
+    fn generator_mul(&self, k: &Scalar<P256Params, 4>) -> Product<P256Params, 4> {
+        Product::finite(self.to_affine(&Zeroizing::new(
+            self.mul_generator(k.residue().multiplier()),
+        )))
     }
-    fn point_mul(&self, k: &Fe, x: &Fe, y: &Fe) -> Option<[Fe; 2]> {
-        self.to_affine(&Zeroizing::new(self.scalar_mul(k, &self.lift_affine(x, y))))
-            .map(Into::into)
+    fn point_mul(
+        &self,
+        k: &Scalar<P256Params, 4>,
+        point: &Affine<P256Params, 4>,
+    ) -> Product<P256Params, 4> {
+        Product::finite(self.to_affine(&Zeroizing::new(
+            self.scalar_mul(k.residue().multiplier(), &self.lift_affine(point)),
+        )))
     }
-    fn double_mul_x_eq_vartime(&self, u: &Fe, v: &Fe, x: &Fe, y: &Fe, r: &Fe) -> bool {
-        self.to_affine(&self.mul_double_vartime(u, v, &self.lift_affine(x, y)))
-            .is_some_and(|(vx, _)| vx.reduce_once(&Self::order()).ct_eq(r).declassify())
+    fn double_mul_x_eq_vartime(
+        &self,
+        weights: &Verification<P256Params, 4>,
+        key: &Affine<P256Params, 4>,
+        r: &Scalar<P256Params, 4>,
+    ) -> bool {
+        let point = self.mul_double_vartime(
+            weights.generator.multiplier(),
+            weights.public_key.multiplier(),
+            &self.lift_affine(key),
+        );
+        self.to_affine(&point)
+            .is_some_and(|(vx, _)| vx.reduce_once(&Self::order()).ct_eq(r.value()).declassify())
     }
 }
-
 // RFC 6979 bits2int. P-521 candidates drop seven low bits.
 fn bits2int<const L: usize>(data: &[u8], bits: usize) -> Uint<L> {
     let len = data.len().min(bits.div_ceil(8));
@@ -110,14 +146,14 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
 ) -> Result<Signature<C::Params, L>, crate::rng::RngError> {
     let n = C::Params::N;
     let bits = C::Params::N_BITS;
-    let z = bits2int(hash, bits).reduce_once(&n);
+    let z = Order::digest(hash);
     let start = MAX_BYTES - bits.div_ceil(8);
     let mut scratch = Zeroizing::new([0; MAX_BYTES]);
     // RFC 6979 §§3.2, 3.4 and SEC 1 §4.1.3. Keep the same DRBG until the nonce and
     // both signature components are scalars. Restarting repeats the nonce.
     crate::rng::rfc6979::<D, _>(
         &octets(d.value())[start..],
-        &octets(&z)[start..],
+        &octets(z.integer())[start..],
         &mut scratch[start..],
         |bytes| {
             let k = Scalar::new(Zeroizing::new(bits2int(bytes, bits)))?;
@@ -126,10 +162,9 @@ pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
             // the computation went wrong. Then another nonce is tried, too.
             let r = k.times_generator(c).x().reduce_once(&n);
             let r = Scalar::new(Zeroizing::new(r))?;
-            let inverse = Zeroizing::new(c.inverse(k.value()));
-            let rd = Zeroizing::new(c.product(r.value(), d.value()));
-            let sum = Zeroizing::new(weierstrass::add_mod(&z, &rd, &n));
-            let s = Scalar::new(Zeroizing::new(c.product(&inverse, &sum)))?;
+            let inverse = c.inverse(&k);
+            let rd = c.product(r.residue(), d.residue());
+            let s = Scalar::new(c.product(&inverse, &z.add(&rd)).into_integer())?;
             Some(Signature::finish(r, s))
         },
     )
@@ -141,12 +176,13 @@ pub(super) fn verify<const L: usize, C: CurveArith<L>>(
     hash: &[u8],
     signature: &Signature<C::Params, L>,
 ) -> Result<(), Error> {
-    let r = signature.r().value();
-    let z = bits2int(hash, C::Params::N_BITS).reduce_once(&C::Params::N);
-    let w = c.inverse(signature.s().value());
-    let u = c.product(&z, &w);
-    let v = c.product(r, &w);
-    if c.double_mul_x_eq_vartime(&u, &v, key.x(), key.y(), r) {
+    let r = signature.r();
+    let w = c.inverse(signature.s());
+    let weights = Verification {
+        generator: c.product(&Order::digest(hash), &w),
+        public_key: c.product(r.residue(), &w),
+    };
+    if c.double_mul_x_eq_vartime(&weights, key, r) {
         Ok(())
     } else {
         Err(Error::Verification)
@@ -161,22 +197,23 @@ mod tests {
         p256::{P256, fe_from_hex},
     };
     const CURVE: CurveId = CurveId::P256;
-    fn signature(r: Fe, s: Fe) -> Signature {
-        let octets = |x: Fe| {
+    fn signature(r: Integer, s: Integer) -> Signature {
+        let octets = |x: Integer| {
             let mut bytes = [0; 32];
             x.write_be_bytes(&mut bytes);
             bytes
         };
         Signature::from_components(CURVE, &octets(r), &octets(s)).unwrap()
     }
-    fn components(sig: &Signature) -> (Fe, Fe) {
+    fn components(sig: &Signature) -> (Integer, Integer) {
         (
-            Fe::from_be_bytes(&sig.r_bytes()),
-            Fe::from_be_bytes(&sig.s_bytes()),
+            Integer::from_be_bytes(&sig.r_bytes()),
+            Integer::from_be_bytes(&sig.s_bytes()),
         )
     }
     use super::*;
     use crate::ct::ConstantTimeLess;
+    use crate::ec::values::Multiplier;
     use crate::hash::Sha256;
 
     // RFC 6979 Appendix A.2.5 - P-256, SHA-256.
@@ -193,7 +230,12 @@ mod tests {
     fn p256_order_product_masks_both_reductions() {
         let curve = P256::new();
         let masks = crate::ct::barrier::count_masks(|| {
-            assert_eq!(curve.product(&Fe::ONE, &Fe::ONE), Fe::ONE);
+            assert_eq!(
+                *curve
+                    .product(&Order::reduced(Integer::ONE), &Order::reduced(Integer::ONE))
+                    .integer(),
+                Integer::ONE
+            );
         });
         assert_eq!(masks, 2);
     }
@@ -229,7 +271,10 @@ mod tests {
                         break Uint::from_u64(u64::from(candidate));
                     }
                 };
-                let first_r = curve.generator_mul(&k).unwrap()[0].as_limbs()[0];
+                let first_r = curve
+                    .generator_mul(&Scalar::new(Zeroizing::new(k)).unwrap())
+                    .x()
+                    .as_limbs()[0];
                 if first_r == 0 {
                     saw_zero_r = true;
                 } else if (u64::from(z) + u64::from(scalar) * first_r).is_multiple_of(23) {
@@ -256,11 +301,11 @@ mod tests {
     fn rfc6979_public_key() {
         let pk = priv_key().public_key();
         assert_eq!(
-            Fe::from_be_bytes(&pk.to_sec1()[1..33]),
+            Integer::from_be_bytes(&pk.to_sec1()[1..33]),
             fe_from_hex(RFC6979_UX)
         );
         assert_eq!(
-            Fe::from_be_bytes(&pk.to_sec1()[33..]),
+            Integer::from_be_bytes(&pk.to_sec1()[33..]),
             fe_from_hex(RFC6979_UY)
         );
     }
@@ -357,7 +402,10 @@ mod tests {
         assert!(
             pk.verify::<Sha256>(
                 b"sample",
-                &signature(Fe::from_be_bytes(&raw[..32]), Fe::from_be_bytes(&raw[32..]))
+                &signature(
+                    Integer::from_be_bytes(&raw[..32]),
+                    Integer::from_be_bytes(&raw[32..])
+                )
             )
             .is_err()
         );
@@ -424,11 +472,14 @@ mod tests {
         let u1 = fq.mul_mod(&z, &w);
         let u2 = fq.mul_mod(&r, &w);
         let bytes = pk.to_sec1();
-        let point = curve.lift_affine(
-            &Fe::from_be_bytes(&bytes[1..33]),
-            &Fe::from_be_bytes(&bytes[33..]),
+        let point = curve.lift_affine(&Affine::checked(
+            Integer::from_be_bytes(&bytes[1..33]),
+            Integer::from_be_bytes(&bytes[33..]),
+        ));
+        let sum = curve.point_add(
+            &curve.mul_generator(Multiplier::bits(&u1)),
+            &curve.scalar_mul(Multiplier::bits(&u2), &point),
         );
-        let sum = curve.point_add(&curve.mul_generator(&u1), &curve.scalar_mul(&u2, &point));
         match curve.to_affine(&sum) {
             Some((vx, _)) => bool::from(vx.reduce_once(&n).ct_eq(&r)),
             None => false,
@@ -473,8 +524,14 @@ mod tests {
                 &signature(r, P256::order().wrapping_sub(&s)),
                 &digest
             ));
-            assert!(!agree(&signature(r.wrapping_add(&Fe::ONE), s), &digest));
-            assert!(!agree(&signature(r, s.wrapping_add(&Fe::ONE)), &digest));
+            assert!(!agree(
+                &signature(r.wrapping_add(&Integer::ONE), s),
+                &digest
+            ));
+            assert!(!agree(
+                &signature(r, s.wrapping_add(&Integer::ONE)),
+                &digest
+            ));
             let mut bad_digest = [0u8; 32];
             bad_digest.copy_from_slice(digest.as_ref());
             bad_digest[i as usize % 32] ^= 1 << (i % 8);

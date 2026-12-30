@@ -110,7 +110,7 @@ pub(crate) fn mod_u32_with_recip(v: u64, p: u64, c: u64) -> u64 {
 pub(crate) fn trailing_zeros_step(limb: Limb, tz_acc: &mut u32, still_zero: &mut Limb) {
     let spread = limb | limb.wrapping_neg();
     let tz = LIMB_BITS as u64 - spread.count_ones() as u64;
-    *tz_acc += (tz & (0 as Limb).wrapping_sub(*still_zero)) as u32;
+    *tz_acc += (tz & crate::ct::barrier::mask_from_bit(*still_zero).word()) as u32;
     // `spread >> 63` is 1 iff the limb is nonzero.
     *still_zero &= (spread >> (LIMB_BITS - 1)) ^ 1;
 }
@@ -482,7 +482,7 @@ impl<const LIMBS: usize> ConditionallySelectable for Uint<LIMBS> {
         let mut limbs = [0; LIMBS];
         let mut i = 0;
         while i < LIMBS {
-            limbs[i] = b.limbs[i] ^ (mask & (a.limbs[i] ^ b.limbs[i]));
+            limbs[i] = mask.select(a.limbs[i], b.limbs[i]);
             i += 1;
         }
         Uint { limbs }

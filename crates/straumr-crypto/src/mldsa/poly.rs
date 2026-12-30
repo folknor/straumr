@@ -72,8 +72,8 @@ fn mont(a: i32, b: i32) -> i32 {
 }
 
 #[inline]
-pub(super) fn mask(bit: bool) -> i32 {
-    mask_from_bit(u64::from(bit)) as i32
+pub(super) fn mask(bit: bool) -> crate::ct::barrier::Mask {
+    mask_from_bit(u64::from(bit))
 }
 
 // For |x| <= 8q an approximate division by 2^23 leaves |r| < q.
@@ -85,7 +85,7 @@ fn reduce(x: i32) -> i32 {
 #[inline]
 pub(super) fn canonical(x: i32) -> i32 {
     let r = reduce(x);
-    r + (mask(r < 0) & Q)
+    r + (mask(r < 0).signed() & Q)
 }
 
 impl Ntt {
@@ -141,7 +141,7 @@ impl Acc {
         // 41978 = R^2 / 256 mod q. Return centered coefficients.
         for x in &mut out.0 {
             let v = canonical(mont(41978, *x));
-            *x = v - (mask(v > Q / 2) & Q);
+            *x = v - (mask(v > Q / 2).signed() & Q);
         }
     }
 }
@@ -160,14 +160,14 @@ impl Params {
             super::Gamma2::Div32 => ((x * 1025 + (1 << 21)) >> 22) & 15,
             super::Gamma2::Div88 => {
                 let h = (x * 11275 + (1 << 23)) >> 24;
-                h & mask(h < 44)
+                h & mask(h < 44).signed()
             }
         }
     }
     pub(super) fn decompose(self, r: i32) -> (i32, i32) {
         let hi = self.high(r);
         let lo = r - hi * 2 * self.gamma2.value();
-        (hi, lo - (mask(lo > Q / 2) & Q))
+        (hi, lo - (mask(lo > Q / 2).signed() & Q))
     }
     // Verification only. The hint, coefficient and result are public.
     pub(super) fn use_hint(self, r: i32, h: i32) -> i32 {

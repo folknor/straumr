@@ -32,9 +32,8 @@ macro_rules! impl_ct_eq_uint {
             fn ct_eq(&self, other: &$t) -> Choice {
                 // `x` is zero iff the inputs are equal.
                 let x = self ^ other;
-                // The top bit of `x | -x` is 1 iff `x != 0`; shifting it down
-                // yields 1 for "different" and 0 for "equal".
-                let differ = (x | x.wrapping_neg()) >> (<$t>::BITS - 1);
+                let word=x as u128;
+                let differ=barrier::nonzero_bit((word | (word>>64)) as u64);
                 // Flip to the "equal" sense; `Choice::from` applies the barrier.
                 Choice::from_low_bit((differ as u8) ^ 1)
             }

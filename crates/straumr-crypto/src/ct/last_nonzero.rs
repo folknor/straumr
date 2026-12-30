@@ -1,6 +1,6 @@
 //! The search that strips padding of zeros without showing its length.
 
-use super::barrier::{mask_from_bit, opaque};
+use super::barrier::Mask;
 use super::declassify;
 use crate::zeroize::Zeroize;
 
@@ -49,9 +49,9 @@ pub fn last_nonzero(buf: &[u8]) -> Option<LastNonzero> {
     impl Last {
         #[inline(always)]
         fn see(&mut self, word: u64, at: u64) {
-            let mask = nonzero_mask(word);
-            self.word = (self.word & !mask) | word;
-            self.at = (self.at & !mask) | (at & mask);
+            let mask = Mask::nonzero(word);
+            self.word = (self.word & !mask.word()) | word;
+            self.at = (self.at & !mask.word()) | (at & mask.word());
         }
     }
 
@@ -80,9 +80,9 @@ pub fn last_nonzero(buf: &[u8]) -> Option<LastNonzero> {
     let Last { mut word, mut at } = last;
     for bytes in [4u64, 2, 1] {
         let upper = word >> (8 * bytes);
-        let mask = nonzero_mask(upper);
-        word = (word & !mask) | upper;
-        at |= bytes & mask;
+        let mask = Mask::nonzero(upper);
+        word = (word & !mask.word()) | upper;
+        at |= bytes & mask.word();
     }
 
     // Public from here: whether there is such a byte, and which and where,
@@ -104,17 +104,6 @@ pub fn last_nonzero(buf: &[u8]) -> Option<LastNonzero> {
 const SCAN_BLOCK: usize = 128;
 const _: () = assert!(SCAN_BLOCK >= 8 && SCAN_BLOCK.is_power_of_two());
 
-/// All ones if `x` is not zero, else zero.
-///
-/// The barrier stands on both sides of the test. Before it, to keep the
-/// compiler from stopping at the first part of `x` that settles the answer,
-/// and after it, to keep it from applying the mask with a branch.
-#[inline(always)]
-fn nonzero_mask(x: u64) -> u64 {
-    let x = opaque(x);
-    mask_from_bit((x | x.wrapping_neg()) >> 63)
-}
-
 /// The block step of [`last_nonzero`]: the last block that is not
 /// zero, or a zero one, and the position of its first byte.
 ///
@@ -132,12 +121,12 @@ fn last_nonzero_block(blocks: &[[u8; SCAN_BLOCK]]) -> ([u8; SCAN_BLOCK], u64) {
     let (mut at, mut kept_at) = (0u64, 0u64);
     for block in blocks {
         let any = block.iter().fold(0, |any, byte| any | byte);
-        let mask = nonzero_mask(u64::from(any));
-        let keep = (!mask).to_le_bytes()[0];
+        let mask = Mask::nonzero(u64::from(any));
+        let keep = (!mask.word()).to_le_bytes()[0];
         for (kept, byte) in kept.iter_mut().zip(block) {
             *kept = (*kept & keep) | byte;
         }
-        kept_at = (kept_at & !mask) | (at & mask);
+        kept_at = (kept_at & !mask.word()) | (at & mask.word());
         at += SCAN_BLOCK as u64;
     }
     (kept, kept_at)

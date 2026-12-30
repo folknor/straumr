@@ -25,9 +25,9 @@ use crate::zeroize::Zeroize;
 
 /// Both combs need the magnitude and the same opaque sign mask.
 #[inline]
-pub(super) fn signed_digit(d: i8) -> (u64, u64) {
+pub(super) fn signed_digit(d: i8) -> (u64, crate::ct::barrier::Mask) {
     let neg = mask_from_bit(u64::from(d.cast_unsigned() >> 7));
-    let mask = neg as u8;
+    let mask = neg.word() as u8;
     (
         u64::from((d.cast_unsigned() ^ mask).wrapping_sub(mask)),
         neg,
@@ -62,14 +62,12 @@ impl Point {
     /// only feed multiplications, whose outputs are reduced.
     #[inline]
     fn add_niels(&self, n: &Niels) -> Point {
-        let pp = self.y.add_lazy(&self.x).mul(&n.ypx);
-        let mm = self.y.sub_lazy(&self.x).mul(&n.ymx);
+        let pp = self.y.add_lazy(&self.x).mul(&n.ypx.lazy());
+        let mm = self.y.sub_lazy(&self.x).mul(&n.ymx.lazy());
         let tt = self.t.mul(&n.t2d);
-        let zz2 = self.z.add_lazy(&self.z);
+        let (g, f) = self.z.double_plus_minus(&tt);
         let e = pp.sub_lazy(&mm);
         let h = pp.add_lazy(&mm);
-        let g = zz2.add_lazy(&tt);
-        let f = zz2.sub_lazy(&tt);
         Point {
             x: e.mul(&f),
             y: h.mul(&g),
@@ -85,9 +83,9 @@ impl Point {
 /// negation swaps the first two values and negates the third.
 #[derive(Clone, Copy)]
 pub(crate) struct Niels {
-    ypx: Fe,
-    ymx: Fe,
-    t2d: Fe,
+    pub(super) ypx: Fe,
+    pub(super) ymx: Fe,
+    pub(super) t2d: Fe,
 }
 
 impl Niels {
@@ -101,7 +99,7 @@ impl Niels {
     /// Loads a stored table entry (`(y+x)‖(y−x)‖(2·d·t)`, 5 little-endian
     /// 51-bit limbs each, canonical residues).
     #[inline(always)]
-    fn from_entry(e: &[u64; 15]) -> Niels {
+    pub(super) const fn from_limbs(e: [u64; 15]) -> Niels {
         Niels {
             ypx: Fe([e[0], e[1], e[2], e[3], e[4]]),
             ymx: Fe([e[5], e[6], e[7], e[8], e[9]]),
@@ -112,7 +110,7 @@ impl Niels {
     /// `a` when `mask` is all-ones, `b` when it is zero (same mask contract
     /// as [`Fe::select`]).
     #[inline(always)]
-    fn select(a: &Niels, b: &Niels, mask: u64) -> Niels {
+    fn select(a: &Niels, b: &Niels, mask: crate::ct::barrier::Mask) -> Niels {
         Niels {
             ypx: Fe::select(&a.ypx, &b.ypx, mask),
             ymx: Fe::select(&a.ymx, &b.ymx, mask),
@@ -126,12 +124,11 @@ impl Niels {
     /// secret-indexed memory access), then applies the sign with one
     /// barriered mask (swap `y+x`/`y−x`, negate `2dt`).
     #[inline]
-    fn gather(window: &[[u64; 15]; 8], d: i8) -> Niels {
+    fn gather(window: &[Niels; 8], d: i8) -> Niels {
         let (mag, neg) = signed_digit(d);
         let mut sel = Niels::IDENTITY;
         for (j, entry) in window.iter().enumerate() {
-            let cand = Niels::from_entry(entry);
-            sel = Niels::select(&cand, &sel, eq_mask(j as u64 + 1, mag));
+            sel = Niels::select(entry, &sel, eq_mask(j as u64 + 1, mag));
         }
         Fe::cswap(&mut sel.ypx, &mut sel.ymx, neg);
         sel.t2d = Fe::select(&sel.t2d.neg(), &sel.t2d, neg);
@@ -199,7 +196,7 @@ fn mul_base_portable(digits: &[i8; 65]) -> Point {
     }
     // The carry digit selects [2^256]B or the identity.
     let top = Niels::select(
-        &Niels::from_entry(&ED25519_BASE_2_256),
+        &ED25519_BASE_2_256,
         &Niels::IDENTITY,
         mask_from_bit(digits[64] as u64),
     );
@@ -348,8 +345,8 @@ mod tests {
     #[test]
     fn base_table_matches_computed() {
         let equal = |a: Fe, b: Fe| bool::from(a.ct_eq(&b));
-        let check = |entry: &[u64; 15], acc: &Point| {
-            let n = Niels::from_entry(entry);
+        let check = |entry: &Niels, acc: &Point| {
+            let n = *entry;
             assert!(equal(n.ypx.mul(&acc.z), acc.y.add(&acc.x)), "y+x");
             assert!(equal(n.ymx.mul(&acc.z), acc.y.sub(&acc.x)), "y−x");
             assert!(
@@ -481,15 +478,15 @@ mod tests {
             out
         };
         let print_entry = |e: &[u64; 15]| {
-            print!("        [");
+            print!("        Niels::from_limbs([");
             for l in e {
                 print!("0x{l:013x}, ");
             }
-            println!("],");
+            println!("]),");
         };
         // base = [16^i]B for the current window i.
         let mut base = BASE;
-        println!("pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [");
+        println!("pub(crate) static ED25519_BASE_TABLE: [[Niels; 8]; 64] = [");
         for _ in 0..64 {
             println!("    [");
             let mut acc = base;
@@ -507,12 +504,12 @@ mod tests {
         println!("];");
         println!();
         // base is now [16^64]B = [2^256]B.
-        println!("pub(crate) static ED25519_BASE_2_256: [u64; 15] = [");
+        println!("pub(crate) static ED25519_BASE_2_256: Niels = Niels::from_limbs([");
         print!("    ");
         for l in &niels(&base) {
             print!("0x{l:013x}, ");
         }
         println!();
-        println!("];");
+        println!("]);");
     }
 }

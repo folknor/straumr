@@ -33,12 +33,16 @@ fn is_secret(value: &BoxedUint) -> bool {
 /// `key` made again from its parts, the private ones hidden.
 fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
     let key = RsaPrivateKey::test_key(
-        key.public.n.clone(),
-        key.public.e.clone(),
-        secret(&key.d),
-        secret(&key.crt.p.value),
-        secret(&key.crt.q.value),
-        key.factors().skip(2).map(secret).collect::<Vec<_>>(),
+        key.public.modulus().clone(),
+        key.public.exponent().clone(),
+        secret(key.d.arithmetic()),
+        secret(key.crt.p.value.arithmetic()),
+        secret(key.crt.q.value.arithmetic()),
+        key.factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .skip(2)
+            .map(secret)
+            .collect::<Vec<_>>(),
     )
     .unwrap();
     assert_derived(&key);
@@ -48,11 +52,17 @@ fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
 /// The marks of the parts are on what is derived from them, as far as this looks.
 fn assert_derived(key: &RsaPrivateKey) {
     let crt = &key.crt;
-    for value in [crt.p.power.exponent(), crt.q.power.exponent(), &crt.qinv] {
+    for value in [
+        crt.p.power.exponent().arithmetic(),
+        crt.q.power.exponent().arithmetic(),
+        crt.qinv.integer(),
+    ] {
         assert!(is_secret(value));
     }
     for other in &crt.others {
-        assert!(is_secret(other.factor.power.exponent()) && is_secret(&other.t));
+        assert!(
+            is_secret(other.factor.power.exponent().arithmetic()) && is_secret(other.t.integer())
+        );
     }
     assert!(all_hidden(&key.blinding.seed[..]));
 }
@@ -128,11 +138,15 @@ fn generation() {
         at_every_level("RSA key generation", || {
             let e = BoxedUint::from_u64(65537);
             let key = generate(512, &e, &mut rng(), &super::RsaPolicy::LEGACY).unwrap();
-            assert_eq!(key.public.n.bit_len(), 512);
+            assert_eq!(key.public.modulus().bit_len(), 512);
             assert!(
-                [&key.crt.p.value, &key.crt.q.value, &key.d]
-                    .into_iter()
-                    .all(is_secret)
+                [
+                    key.crt.p.value.arithmetic(),
+                    key.crt.q.value.arithmetic(),
+                    key.d.arithmetic()
+                ]
+                .into_iter()
+                .all(is_secret)
             );
             assert_derived(&key);
         });

@@ -118,10 +118,10 @@ fn long_divide(
 /// An unsigned integer of any width, such as the modulus or a prime of an RSA key.
 /// It is made from big-endian bytes and written as such.
 ///
-/// It wipes itself on drop. Its `Debug` shows only the width in 64-bit limbs, since
-/// the value may be a private exponent or a prime. How long `==` and
-/// [`bit_len`](Self::bit_len) take depends on the value. Compare secret ones with
-/// [`ct_eq`](ConstantTimeEq::ct_eq). Numbers are equal if their values are, whatever
+/// Use this type for public numbers and [`SecretInt`] for private components.
+/// Equality and [`bit_len`](Self::bit_len) take variable time. Internal arithmetic
+/// also uses this storage for intermediates, so it wipes on drop and its debug
+/// output reveals only the width. Numbers are equal if their values are, whatever
 /// the number of bytes they were made from.
 #[derive(Clone)]
 pub struct BoxedUint {
@@ -143,6 +143,53 @@ fn magnitude_bits(lower_limbs: usize, top_zeros: u32) -> usize {
         .saturating_mul(LIMB_BITS)
         .saturating_add(LIMB_BITS - top_zeros as usize)
 }
+
+/// An integer whose value is secret. Only guarded fixed-width exports are available.
+///
+/// ```compile_fail
+/// use straumr_crypto::bignum::SecretInt;
+/// let d = SecretInt::from_be_bytes(&[3]);
+/// let bits = d.bit_len();
+/// ```
+#[derive(Clone)]
+pub struct SecretInt(BoxedUint);
+impl SecretInt {
+    /// Reads a secret without trimming leading zeros.
+    pub fn from_be_bytes(bytes: &[u8]) -> Self {
+        Self(BoxedUint::from_be_bytes(bytes))
+    }
+    /// Writes exactly the requested length into a buffer guarded even on error.
+    pub fn to_be_bytes(&self, len: usize) -> Result<crate::zeroize::SecretBytes, WidthError> {
+        let mut out = crate::zeroize::Zeroizing::new(vec![0; len]);
+        self.0.write_be_bytes(&mut out)?;
+        Ok(crate::zeroize::SecretBytes::new(out))
+    }
+    pub(crate) fn arithmetic(&self) -> &BoxedUint {
+        &self.0
+    }
+    pub(crate) fn declassify(mut self) -> BoxedUint {
+        crate::ct::declassify_mut(&mut self.0.limbs[..]);
+        self.0
+    }
+}
+impl core::fmt::Debug for SecretInt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SecretInt([REDACTED])")
+    }
+}
+impl ConstantTimeEq for SecretInt {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.0.ct_eq(&other.0)
+    }
+}
+impl BoxedUint {
+    /// Moves this allocation into a secret integer without copying it.
+    pub fn into_secret(self) -> SecretInt {
+        SecretInt(self)
+    }
+}
+
+impl crate::zeroize::ZeroizeOnDrop for SecretInt {}
 
 impl BoxedUint {
     #[cfg(test)]
@@ -277,12 +324,6 @@ impl BoxedUint {
         magnitude_bits(limbs - 1, top)
     }
 
-    /// Makes the value public, see [`crate::ct::declassify_mut`].
-    #[inline(always)]
-    pub(crate) fn declassify(&mut self) {
-        crate::ct::declassify_mut(&mut self.limbs[..]);
-    }
-
     /// Whether the value is odd.
     #[inline]
     pub(crate) fn is_odd(&self) -> bool {
@@ -319,16 +360,16 @@ impl BoxedUint {
         n
     }
 
-    /// The limbs padded or truncated to exactly `n` limbs, for read-only
-    /// use: a borrowed prefix when the value already has at least `n` limbs
+    /// The limbs padded to the requested width, borrowed if widths agree
     /// (no allocation, no copy), otherwise a zero-padded copy that is wiped
     /// when dropped. Operands are routinely secret (RSA primes and residues),
     /// so a resized copy must not go back to the allocator intact. Branches only
     /// on the public storage widths.
     #[inline]
     pub(super) fn limbs_at(&self, n: usize) -> LimbsAt<'_> {
-        if self.limbs.len() >= n {
-            LimbsAt::Borrowed(&self.limbs[..n])
+        assert!(self.limbs.len() <= n, "padding cannot truncate");
+        if self.limbs.len() == n {
+            LimbsAt::Borrowed(&self.limbs)
         } else {
             LimbsAt::Owned(self.limbs_resized(n))
         }
@@ -391,10 +432,10 @@ impl BoxedUint {
             "BoxedUint::reduce: modulus must be nonzero"
         );
         let m = modulus.significant_limbs();
-        let n = modulus.limbs_at(m);
+        let n = &modulus.as_limbs()[..m];
         let mut r = Limbs::zeroed(m);
         let mut scratch = Limbs::zeroed(m);
-        long_divide(&self.limbs, &n, &mut r, &mut scratch, |_, _, _| {});
+        long_divide(&self.limbs, n, &mut r, &mut scratch, |_, _, _| {});
         BoxedUint { limbs: r }
     }
 
@@ -464,13 +505,13 @@ impl BoxedUint {
             "BoxedUint::divrem: divisor must be nonzero"
         );
         let m = divisor.significant_limbs();
-        let d = divisor.limbs_at(m);
+        let d = &divisor.as_limbs()[..m];
         let mut q = Limbs::zeroed(self.limbs.len());
         let mut r = Limbs::zeroed(m);
         let mut scratch = Limbs::zeroed(m);
         // Each quotient bit lands at its own (public) position, so it is
         // OR-ed in place rather than shifting the whole quotient per bit.
-        long_divide(&self.limbs, &d, &mut r, &mut scratch, |i, bit, ge| {
+        long_divide(&self.limbs, d, &mut r, &mut scratch, |i, bit, ge| {
             q[i] |= (ge.unwrap_u8() as Limb) << bit;
         });
         (BoxedUint { limbs: q }, BoxedUint { limbs: r })
@@ -563,6 +604,22 @@ impl crate::zeroize::ZeroizeOnDrop for BoxedUint {}
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn secret_exports_are_guarded_and_exact() {
+        let d = SecretInt::from_be_bytes(&[1, 2]);
+        let bytes: crate::zeroize::SecretBytes = d.to_be_bytes(3).unwrap();
+        assert_eq!(&*bytes, &[0, 1, 2]);
+        assert!(d.to_be_bytes(1).is_err());
+        assert_eq!(d.declassify(), BoxedUint::from_u64(258));
+    }
+
+    #[test]
+    #[should_panic(expected = "padding cannot truncate")]
+    fn padding_rejects_truncation() {
+        let x = BoxedUint::from_limbs(vec![1, 2]);
+        let _ = x.limbs_at(1);
+    }
 
     #[test]
     fn byte_roundtrip_and_properties() {

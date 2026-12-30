@@ -5,7 +5,7 @@ mod multi_prime;
 mod policy;
 
 use super::*;
-use crate::bignum::SecretExponent;
+
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::hash::{Sha1, Sha256};
 use crate::rsa::fixtures::{
@@ -15,15 +15,19 @@ use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
 
 fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
-    let m = raw_input(key.k, &key.n, input)?;
-    let c = key.mont.pow_public(&m, PublicExponent(&key.e));
+    let m = raw_input(key.k, key.modulus(), input)?;
+    let c = key.mont.pow_public(&m, PublicExponent(key.exponent()));
     c.to_be_bytes(key.k).map_err(|_| Error::SelfCheck)
 }
 
 /// A finished key of which both the full-width exponent and a CRT one were changed.
 fn wrong_on_both_paths() -> RsaPrivateKey {
     let mut key = rsa_test_key_a();
-    key.d = key.d.sub(&BoxedUint::from_u64(2));
+    key.d = key
+        .d
+        .arithmetic()
+        .sub(&BoxedUint::from_u64(2))
+        .into_secret();
     key.crt.p.power.corrupt(BoxedUint::from_u64(0x1337));
     key
 }
@@ -121,9 +125,9 @@ fn private_key_debug_redacts_secrets() {
     // The number that `private_exponent` hands out does not show itself either.
     let d = alloc::format!("{:?}", key.private_exponent());
     for (name, secret) in [
-        ("d", &key.d),
-        ("p", &key.crt.p.value),
-        ("q", &key.crt.q.value),
+        ("d", key.d.arithmetic()),
+        ("p", key.crt.p.value.arithmetic()),
+        ("q", key.crt.q.value.arithmetic()),
     ] {
         assert!(
             !s.contains(&alloc::format!(" {name}: ")),
@@ -220,7 +224,7 @@ fn raw_private_roundtrips_against_raw_public() {
     let expect = key
         .public
         .mont
-        .pow(&BoxedUint::from_be_bytes(&m), SecretExponent(&key.d))
+        .pow(&BoxedUint::from_be_bytes(&m), &key.d)
         .to_be_bytes(k)
         .unwrap();
     assert_eq!(s, expect);
@@ -236,7 +240,7 @@ fn raw_private_roundtrips_against_raw_public() {
     assert_eq!(raw_public(pk, &[0, 0]).unwrap(), vec![0u8; k]);
 
     // Out of range: n itself, n − 1 is the largest accepted value.
-    let n_be = key.public.n.to_be_bytes(k).unwrap();
+    let n_be = key.public.modulus().to_be_bytes(k).unwrap();
     assert_eq!(
         raw_private(&[0x5a; 16], &key, &n_be),
         Err(Error::RawInputOutOfRange)
@@ -248,7 +252,7 @@ fn raw_private_roundtrips_against_raw_public() {
     );
     let n_minus_1 = key
         .public
-        .n
+        .modulus()
         .sub(&BoxedUint::from_u64(1))
         .to_be_bytes(k)
         .unwrap();
@@ -320,12 +324,12 @@ fn crt_matches_full_width_for_factors_of_any_size() {
     fn check<const N: usize>(bits: [usize; N]) {
         let key = key_with_primes(bits);
         assert_eq!(key.factor_count(), N);
-        let n = &key.public.n;
+        let n = key.public.modulus();
         for v in [0, 1, 2, u64::MAX] {
             assert_crt(&key, &BoxedUint::from_u64(v));
         }
         assert_crt(&key, &n.sub(&BoxedUint::from_u64(1)));
-        for factor in key.factors() {
+        for factor in key.factors().map(crate::bignum::SecretInt::arithmetic) {
             assert_crt(&key, factor);
             assert_crt(&key, &n.divrem(factor).0);
         }

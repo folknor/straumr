@@ -17,7 +17,7 @@ pub(in crate::rsa) struct Blinding {
 }
 
 impl Blinding {
-    pub(in crate::rsa) fn new(d: &BoxedUint) -> Self {
+    pub(in crate::rsa) fn new(d: &crate::bignum::SecretInt) -> Self {
         Self {
             seed: blinding_seed(d),
             counter: AtomicU32::new(0),
@@ -42,11 +42,11 @@ const SEED_LABEL: &[u8] = b"straumr-rsa-blinding-seed-v1";
 /// big-endian at the full width of its limb storage. Sizing by `bit_len()` would make the hashed
 /// length depend on the leading zero bits of the private exponent. Each
 /// limb's byte image is wiped after hashing.
-pub(in crate::rsa) fn blinding_seed(d: &BoxedUint) -> SecretArray<u8, 32> {
+pub(in crate::rsa) fn blinding_seed(d: &crate::bignum::SecretInt) -> SecretArray<u8, 32> {
     use crate::hash::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(SEED_LABEL);
-    for limb in d.as_limbs().iter().rev() {
+    for limb in d.arithmetic().as_limbs().iter().rev() {
         h.update(&Zeroizing::new(limb.to_be_bytes())[..]);
     }
     let mut seed = SecretArray::new();
@@ -99,9 +99,11 @@ impl Blinder {
                 nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
             }
             let r = derive_blinder(&public.mont, &key.blinding.seed, public.k, nonce, salt, c);
-            let (inverse, present) = invert_odd(&r, &public.n);
+            let (inverse, present) = invert_odd(r.arithmetic(), public.modulus());
             present.declassify().then(|| {
-                let power = public.mont.pow_public(&r, PublicExponent(&public.e));
+                let power = public
+                    .mont
+                    .pow_public(r.arithmetic(), PublicExponent(public.exponent()));
                 Blinder {
                     a: public.mont.to_mont(&power),
                     b: public.mont.to_mont(&inverse),
@@ -308,7 +310,7 @@ pub(in crate::rsa) fn derive_blinder(
     nonce: u32,
     salt: &BlindingSalt,
     c: &BoxedUint,
-) -> BoxedUint {
+) -> crate::bignum::SecretInt {
     let c_bytes = Zeroizing::new(
         c.to_be_bytes(k_bytes)
             .expect("representative reduced modulo n"),
@@ -350,11 +352,11 @@ pub(in crate::rsa) fn derive_blinder(
     );
     // Keep the complete last tag in the wipe even for a partial block.
     let r_raw = BoxedUint::from_be_bytes(&blinder_bytes[..k_bytes]);
-    let r = mont.reduce(&r_raw);
+    let r = mont.reduce(&r_raw).into_integer();
     // The blinder is secret: replace the two degenerate values by a masked
     // select rather than an early-exit compare.
     let degenerate = r.ct_is_zero() | r.ct_eq(&BoxedUint::from_u64(1));
-    BoxedUint::conditional_select(&BoxedUint::from_u64(2), &r, degenerate)
+    BoxedUint::conditional_select(&BoxedUint::from_u64(2), &r, degenerate).into_secret()
 }
 
 // Bound work even for factors that are not prime.

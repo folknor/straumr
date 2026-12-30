@@ -161,7 +161,7 @@ impl<S: PssHasher> PssSpec<S> {
 
 /// The length in bits of a message encoded for `key`, one less than that of the modulus.
 fn em_bits(key: &RsaPublicKey) -> usize {
-    key.n.bit_len() - 1
+    key.modulus().bit_len() - 1
 }
 
 // The tests run on the embedded test keys, parsed from PEM fixtures.

@@ -251,7 +251,7 @@ fn table_from(isa: WideXmm, k1: u128) -> HTable {
 fn ghash_table_body(isa: WideXmm, h: u128) -> HTable {
     // mulX in POLYVAL's field: shift, and reduce by x¹²⁸ = x¹²⁷+x¹²⁶+x¹²¹+1.
     let mask = crate::ct::barrier::mask_from_bit_u128(h >> 127);
-    let hx = (h << 1) ^ (mask & 0xc200_0000_0000_0000_0000_0000_0000_0001);
+    let hx = (h << 1) ^ (mask.wide() & 0xc200_0000_0000_0000_0000_0000_0000_0001);
     table_from(isa, hx)
 }
 

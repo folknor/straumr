@@ -59,7 +59,7 @@ use super::{BoxedUint, Uint};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 // The asm barrier, not `black_box`: on the serial divstep chain the
 // `black_box` memory round-trip nearly doubles the inversion time.
-use crate::ct::barrier::opaque;
+use crate::ct::barrier::{Mask, mask_from_bit};
 use crate::zeroize::{Zeroize, Zeroizing};
 
 /// The low-62-bit mask.
@@ -185,13 +185,14 @@ pub(crate) fn invert_odd(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
     let (e, rest) = rest.split_at_mut(n);
     let (f, g) = rest.split_at_mut(n);
     split62(m.as_limbs(), m62);
-    split62(&a.limbs_at(limbs), g);
+    // The input is below m, so any limbs above its width are zero.
+    split62(&a.limbs_resized(limbs), g);
     let m_inv62 = Zeroizing::new(inverse_mod_2_62(m.as_limbs()[0]));
     run(m62, *m_inv62, rounds_for(m.public_bit_len()), d, e, f, g);
 
     let f_top = f[n - 1];
     normalize(m62, d, f_top);
-    let neg = opaque((f_top >> 63) as u64) as i64;
+    let neg = Mask::negative(f_top);
     negate_masked(f, neg);
     carry62(f);
     f[0] ^= 1;
@@ -296,10 +297,10 @@ fn update_de(m: &[i64], m_inv62: u64, d: &mut [i64], e: &mut [i64], t: &Trans) {
     let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
     // Start (md, me) at [u, q] if d < 0 plus [v, r] if e < 0: this, with
     // the correction below, keeps the outputs in range.
-    let sd = opaque((d[n - 1] >> 63) as u64) as i64;
-    let se = opaque((e[n - 1] >> 63) as u64) as i64;
-    let mut md = (t.u & sd).wrapping_add(t.v & se);
-    let mut me = (t.q & sd).wrapping_add(t.r & se);
+    let sd = Mask::negative(d[n - 1]);
+    let se = Mask::negative(e[n - 1]);
+    let mut md = (t.u & sd.word().cast_signed()).wrapping_add(t.v & se.word().cast_signed());
+    let mut me = (t.q & sd.word().cast_signed()).wrapping_add(t.r & se.word().cast_signed());
     let mut cd = u * d[0] as i128 + v * e[0] as i128;
     let mut ce = q * d[0] as i128 + r * e[0] as i128;
     // Correct md, me so the low 62 bits of cd + m·md vanish.
@@ -334,25 +335,26 @@ fn normalize(m: &[i64], d: &mut [i64], f_top: i64) {
     let n = m.len();
     assert!(d.len() == n);
     // Add m if negative: (−2m, m) → (−m, m).
-    let add = opaque((d[n - 1] >> 63) as u64) as i64;
+    let add = Mask::negative(d[n - 1]);
     for i in 0..n {
-        d[i] += m[i] & add;
+        d[i] += m[i] & add.word().cast_signed();
     }
     // Negate if f = −1.
-    let neg = opaque((f_top >> 63) as u64) as i64;
+    let neg = Mask::negative(f_top);
     negate_masked(d, neg);
     carry62(d);
     // Add m again if still negative: (−m, m) → [0, m).
-    let add = opaque((d[n - 1] >> 63) as u64) as i64;
+    let add = Mask::negative(d[n - 1]);
     for i in 0..n {
-        d[i] += m[i] & add;
+        d[i] += m[i] & add.word().cast_signed();
     }
     carry62(d);
 }
 
 /// Negates every limb if `neg` is all ones, and changes nothing if it is zero.
 #[inline(always)]
-fn negate_masked(d: &mut [i64], neg: i64) {
+fn negate_masked(d: &mut [i64], neg: Mask) {
+    let neg = neg.word().cast_signed();
     for x in d {
         *x = (*x ^ neg).wrapping_sub(neg);
     }
@@ -379,18 +381,18 @@ fn divsteps_59(mut zeta: i64, f0: u64, g0: u64) -> (i64, Trans) {
     for _ in 3..62 {
         debug_assert!(f & 1 == 1);
         // c1: δ > 0 (ζ < 0); c2: g odd.
-        let c1 = opaque((zeta >> 63) as u64);
-        let c2 = opaque((g & 1).wrapping_neg());
+        let c1 = Mask::negative(zeta);
+        let c2 = mask_from_bit(g);
         // If g is odd, add (−1)^c1 · (f, u, v) to (g, q, r).
-        let x = (f ^ c1).wrapping_sub(c1);
-        let y = (u ^ c1).wrapping_sub(c1);
-        let z = (v ^ c1).wrapping_sub(c1);
-        g = g.wrapping_add(x & c2);
-        q = q.wrapping_add(y & c2);
-        r = r.wrapping_add(z & c2);
+        let x = (f ^ c1.word()).wrapping_sub(c1.word());
+        let y = (u ^ c1.word()).wrapping_sub(c1.word());
+        let z = (v ^ c1.word()).wrapping_sub(c1.word());
+        g = g.wrapping_add(x & c2.word());
+        q = q.wrapping_add(y & c2.word());
+        r = r.wrapping_add(z & c2.word());
         // If both, swap in the old g: f += (g − f), i.e. f ← g, and
         // δ ← 1 − δ (ζ ← −ζ − 2); otherwise δ ← δ + 1 (ζ ← ζ − 1).
-        let c = c1 & c2;
+        let c = c1.and(c2).word();
         zeta = (zeta ^ c as i64).wrapping_sub(1);
         f = f.wrapping_add(g & c);
         u = u.wrapping_add(q & c);
@@ -529,7 +531,9 @@ mod tests {
                     let (inverse, present) = invert_odd(&a, &m);
                     assert!(present.declassify(), "{bits} {shift}");
                     assert!(inverse.lt(&m), "{bits} {shift}");
-                    let product = mont.mul_mod(&a, &inverse);
+                    let product = mont
+                        .mul_mod(&mont.reduce(&a), &mont.reduce(&inverse))
+                        .into_integer();
                     assert_eq!(product, BoxedUint::from_u64(1), "{bits} {shift}");
                 }
             }
@@ -669,7 +673,7 @@ mod tests {
         let sg = CurveModulus::<L>::new(&m);
         assert_eq!(sg.rounds, rounds, "{name}");
         assert_eq!(round_trip(m.as_limbs()), *m.as_limbs());
-        let mm = MontModulus::new(m);
+        let mm = MontModulus::<_>::new(m);
         let one = Uint::ONE;
         let m1 = m.wrapping_sub(&one);
         let chk = |a: &Uint<L>| {
@@ -745,7 +749,7 @@ mod tests {
         for (name, h) in MODULI {
             let m = hex(h);
             let sg = SafegcdModulus::<4>::new(&m);
-            let mm = MontModulus::new(m);
+            let mm = MontModulus::<_>::new(m);
             assert_eq!(sg.invert(&Uint::ZERO).as_limbs(), &[0; 4], "{name}: 0");
             let one = Uint::ONE;
             let m1 = m.wrapping_sub(&one);
@@ -806,7 +810,7 @@ mod tests {
         for (name, h) in MODULI {
             let m = hex(h);
             let sg = SafegcdModulus::<4>::new(&m);
-            let mm = MontModulus::new(m);
+            let mm = MontModulus::<_>::new(m);
             for _ in 0..8 {
                 let mut a = sample_below(&mut rng, &m);
                 let mut best = divstep_count(&m, &a);

@@ -65,6 +65,7 @@ fn fixture_generator_accepts_odd_and_small_sizes() {
                 .unwrap();
         assert_eq!(key.modulus().bit_len(), bits, "modulus size at {bits}");
         let (p, q) = key.first_pair();
+        let (p, q) = (p.arithmetic(), q.arithmetic());
         assert_eq!(p.bit_len(), bits.div_ceil(2), "p size at {bits}");
         assert_eq!(q.bit_len(), bits / 2, "q size at {bits}");
         assert!(is_prime(p, &mut rng, 20));
@@ -104,7 +105,10 @@ fn fixture_generator_is_reproducible_and_rejects_out_of_range() {
     let a = crate::rsa::fixtures::generate_fixture(1024, e.clone(), &mut r1).unwrap();
     let b = crate::rsa::fixtures::generate_fixture(1024, e.clone(), &mut r2).unwrap();
     assert_eq!(a.modulus(), b.modulus());
-    assert_eq!(a.private_exponent(), b.private_exponent());
+    assert_eq!(
+        a.private_exponent().arithmetic(),
+        b.private_exponent().arithmetic()
+    );
 
     let mut r = crate::test_util::drbg(b"rsa-try-keygen-bad", b"nonce");
     for bits in [0usize, 2, 255, RsaPolicy::DEFAULT.max_bits + 1] {

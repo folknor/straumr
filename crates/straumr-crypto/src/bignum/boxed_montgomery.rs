@@ -16,7 +16,7 @@ use super::boxed::{BoxedUint, LimbsAt, adc_limbs, sbb_limbs, select_limbs};
 use super::limbs::Limbs;
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
-use crate::bignum::{PublicExponent, SecretExponent};
+use crate::bignum::{PublicExponent, SecretInt};
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroizing;
 use alloc::sync::Arc;
@@ -151,46 +151,61 @@ impl Montgomery {
     }
 }
 
+/// Canonical, plain representative bound to its runtime modulus.
+#[derive(Clone)]
+pub(crate) struct Residue {
+    identity: Arc<()>,
+    value: BoxedUint,
+}
+impl Residue {
+    pub(crate) fn integer(&self) -> &BoxedUint {
+        &self.value
+    }
+    pub(crate) fn into_integer(self) -> BoxedUint {
+        self.value
+    }
+}
+
 /// The context and exponent stay together from factor preparation to use.
 #[derive(Clone)]
 pub(crate) struct FactorPower {
     modulus: BoxedMontModulus,
-    exponent: BoxedUint,
+    exponent: SecretInt,
 }
 impl FactorPower {
     pub(crate) fn new(modulus: BoxedMontModulus, exponent: BoxedUint) -> Self {
         assert!(exponent.limbs() <= modulus.limbs());
-        Self { modulus, exponent }
+        Self {
+            modulus,
+            exponent: exponent.into_secret(),
+        }
     }
-    pub(crate) fn exponent(&self) -> &BoxedUint {
+    pub(crate) fn exponent(&self) -> &SecretInt {
         &self.exponent
     }
     #[cfg(test)]
     pub(crate) fn corrupt(&mut self, value: BoxedUint) {
-        self.exponent = value;
+        self.exponent = value.into_secret();
     }
     pub(crate) fn modulus(&self) -> &BoxedMontModulus {
         &self.modulus
     }
-    pub(crate) fn run(&self, base: &BoxedUint) -> BoxedUint {
+    pub(crate) fn run(&self, base: &BoxedUint) -> Residue {
         let m = &self.modulus;
-        m.pow_bits(
-            &m.reduce(base),
-            SecretExponent(&self.exponent),
-            m.limbs() * 64,
-        )
+        m.plain(m.pow_bits(&m.reduce_integer(base), &self.exponent, m.limbs() * 64))
     }
-    pub(crate) fn pair(&self, other: &Self, base: &BoxedUint) -> (BoxedUint, BoxedUint) {
+    pub(crate) fn pair(&self, other: &Self, base: &BoxedUint) -> (Residue, Residue) {
         let (a, b) = (&self.modulus, &other.modulus);
-        BoxedMontModulus::pow_bits_pair(
+        let (x, y) = BoxedMontModulus::pow_bits_pair(
             a,
-            &a.reduce(base),
-            SecretExponent(&self.exponent),
+            &a.reduce_integer(base),
+            &self.exponent,
             b,
-            &b.reduce(base),
-            SecretExponent(&other.exponent),
+            &b.reduce_integer(base),
+            &other.exponent,
             64 * a.limbs().max(b.limbs()),
-        )
+        );
+        (a.plain(x), b.plain(y))
     }
 }
 
@@ -240,7 +255,7 @@ impl PowerTable {
         for (j, entry) in self.entries.chunks_exact(self.width).enumerate() {
             let mask = crate::ct::limb_mask(j.ct_eq(&i.0));
             for (o, e) in out.iter_mut().zip(entry) {
-                *o |= e & mask;
+                *o |= e & mask.word();
             }
         }
     }
@@ -305,7 +320,7 @@ impl BoxedMontModulus {
                 // 2^e mod n through the portable Horner reduction.
                 let mut x = Limbs::zeroed(e / 64 + 1);
                 x[e / 64] = 1 << (e % 64);
-                m.reduce(&BoxedUint { limbs: x }).limbs
+                m.reduce_integer(&BoxedUint { limbs: x }).limbs
             });
         }
         m
@@ -316,7 +331,7 @@ impl BoxedMontModulus {
     /// inspect the significant width of a secret base.
     fn power_base<'a>(&self, base: &'a BoxedUint) -> LimbsAt<'a> {
         if base.limbs() > self.limbs {
-            LimbsAt::Owned(self.reduce(base).limbs)
+            LimbsAt::Owned(self.reduce_integer(base).limbs)
         } else {
             base.limbs_at(self.limbs)
         }
@@ -463,7 +478,7 @@ impl BoxedMontModulus {
     }
     pub(crate) fn to_mont(&self, x: &BoxedUint) -> Montgomery {
         self.residue(BoxedUint {
-            limbs: self.to_mont_limbs(&x.limbs_at(self.limbs)),
+            limbs: self.to_mont_limbs(&self.power_base(x)),
         })
     }
     #[cfg(test)]
@@ -472,17 +487,32 @@ impl BoxedMontModulus {
             limbs: self.demont_limbs(&self.checked(x).limbs_at(self.limbs)),
         }
     }
-    /// One Montgomery reduction cancels the blinder's R, leaving a plain product.
-    pub(crate) fn mul_plain(&self, a: &BoxedUint, b: &Montgomery) -> BoxedUint {
-        BoxedUint {
-            limbs: self.mont_mul_limbs(
-                &a.limbs_at(self.limbs),
-                &self.checked(b).limbs_at(self.limbs),
-            ),
+    fn plain(&self, value: BoxedUint) -> Residue {
+        Residue {
+            identity: Arc::clone(&self.identity),
+            value,
         }
     }
+    fn limbs_of<'a>(&self, x: &'a Residue) -> &'a [Limb] {
+        assert!(
+            Arc::ptr_eq(&self.identity, &x.identity),
+            "wrong plain residue context"
+        );
+        x.value.as_limbs()
+    }
+    pub(crate) fn reduce(&self, x: &BoxedUint) -> Residue {
+        self.plain(self.reduce_integer(x))
+    }
+    /// One Montgomery reduction cancels the blinder's R, leaving a plain product.
+    pub(crate) fn mul_plain(&self, a: &Residue, b: &Montgomery) -> Residue {
+        self.plain(BoxedUint {
+            limbs: self.mont_mul_limbs(self.limbs_of(a), self.checked(b).as_limbs()),
+        })
+    }
     pub(crate) fn mont_mul(&self, a: &Montgomery, b: &Montgomery) -> Montgomery {
-        self.residue(self.mul_plain(self.checked(a), b))
+        self.residue(BoxedUint {
+            limbs: self.mont_mul_limbs(self.checked(a).as_limbs(), self.checked(b).as_limbs()),
+        })
     }
 
     /// Reduces `x` (of any width) modulo `n` - the result is `limbs` wide.
@@ -500,7 +530,7 @@ impl BoxedMontModulus {
     /// the (public) widths of `x` and `n`; the arithmetic is the masked CIOS
     /// and add/select code, so neither the value of `x` nor of a secret `n`
     /// steers anything.
-    pub(crate) fn reduce(&self, x: &BoxedUint) -> BoxedUint {
+    fn reduce_integer(&self, x: &BoxedUint) -> BoxedUint {
         let l = self.limbs;
         let xl = x.as_limbs();
         let chunks = xl.len().div_ceil(l);
@@ -540,11 +570,11 @@ impl BoxedMontModulus {
     }
 
     /// Returns `(a * b) mod n` for `a, b < n`.
-    pub(crate) fn mul_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        let t = self.mont_mul_limbs(&a.limbs_at(self.limbs), &b.limbs_at(self.limbs));
-        BoxedUint {
+    pub(crate) fn mul_mod(&self, a: &Residue, b: &Residue) -> Residue {
+        let t = self.mont_mul_limbs(self.limbs_of(a), self.limbs_of(b));
+        self.plain(BoxedUint {
             limbs: self.mont_mul_limbs(&t, &self.r2),
-        }
+        })
     }
 
     /// Computes `base^exp mod n` in constant time (fixed-window
@@ -558,22 +588,18 @@ impl BoxedMontModulus {
     /// `exp mod 2^(64·self.limbs)`. A caller whose secret exponent has a
     /// smaller public bound should use [`pow_bits`](Self::pow_bits) to skip
     /// the padding.
-    pub(crate) fn pow(
-        &self,
-        base: &BoxedUint,
-        SecretExponent(exp): SecretExponent<'_>,
-    ) -> BoxedUint {
+    pub(crate) fn pow(&self, base: &BoxedUint, exp: &SecretInt) -> BoxedUint {
         // `exp.limbs()` (the storage width) is public; `significant_limbs()`
         // would scan the secret exponent's leading zero limbs.
-        let exp_width = exp.limbs().max(self.limbs);
+        let exp_width = exp.arithmetic().limbs().max(self.limbs);
         #[cfg(target_arch = "x86_64")]
         if self.ifma.is_some()
             && let Some(bits) = exp_width.checked_mul(64)
         {
-            return self.pow_bits(base, SecretExponent(exp), bits);
+            return self.pow_bits(base, exp, bits);
         }
         self.pow_windows(base, nibble_count(exp_width) - 1, |w| {
-            nibble(exp.as_limbs(), w)
+            nibble(exp.arithmetic().as_limbs(), w)
         })
     }
 
@@ -595,24 +621,19 @@ impl BoxedMontModulus {
     /// On x86_64 CPUs with AVX-512 IFMA the same ladder runs on the 52-bit
     /// radix kernels of `bignum::ifma` (5-bit windows, 32-entry table), with
     /// the identical constant-time structure.
-    fn pow_bits(
-        &self,
-        base: &BoxedUint,
-        SecretExponent(exp): SecretExponent<'_>,
-        bits: usize,
-    ) -> BoxedUint {
+    fn pow_bits(&self, base: &BoxedUint, exp: &SecretInt, bits: usize) -> BoxedUint {
         #[cfg(target_arch = "x86_64")]
         if let Some(im) = &self.ifma {
             let mut out = Limbs::zeroed(self.limbs);
             let job = Job {
                 base: &self.power_base(base),
-                exp: exp.as_limbs(),
+                exp: exp.arithmetic().as_limbs(),
                 bits,
             };
             ifma::run([im], [job], [&mut out]);
             return BoxedUint { limbs: out };
         }
-        self.pow_bits_portable(base, exp, bits)
+        self.pow_bits_portable(base, exp.arithmetic(), bits)
     }
 
     /// The first sixteen powers of `base`, which is in Montgomery form and below `n`.
@@ -785,10 +806,10 @@ impl BoxedMontModulus {
     fn pow_bits_pair(
         ma: &Self,
         base_a: &BoxedUint,
-        SecretExponent(exp_a): SecretExponent<'_>,
+        exp_a: &SecretInt,
         mb: &Self,
         base_b: &BoxedUint,
-        SecretExponent(exp_b): SecretExponent<'_>,
+        exp_b: &SecretInt,
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
         #[cfg(target_arch = "x86_64")]
@@ -802,12 +823,12 @@ impl BoxedMontModulus {
                 [
                     Job {
                         base: &ma.power_base(base_a),
-                        exp: exp_a.as_limbs(),
+                        exp: exp_a.arithmetic().as_limbs(),
                         bits,
                     },
                     Job {
                         base: &mb.power_base(base_b),
-                        exp: exp_b.as_limbs(),
+                        exp: exp_b.arithmetic().as_limbs(),
                         bits,
                     },
                 ],
@@ -816,25 +837,25 @@ impl BoxedMontModulus {
             return (BoxedUint { limbs: oa }, BoxedUint { limbs: ob });
         }
         (
-            ma.pow_bits(base_a, SecretExponent(exp_a), bits),
-            mb.pow_bits(base_b, SecretExponent(exp_b), bits),
+            ma.pow_bits(base_a, exp_a, bits),
+            mb.pow_bits(base_b, exp_b, bits),
         )
     }
 
     #[cfg(test)]
     /// Returns `(a + b) mod n` for residues below `n`.
-    pub(crate) fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        BoxedUint {
-            limbs: add_mod_limbs(&self.n, &a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
-        }
+    pub(crate) fn add_mod(&self, a: &Residue, b: &Residue) -> Residue {
+        self.plain(BoxedUint {
+            limbs: add_mod_limbs(&self.n, self.limbs_of(a), self.limbs_of(b)),
+        })
     }
 
     /// Returns `(a - b) mod n` for residues below `n`, as the CRT has them. One
     /// conditional addition of `n` suffices to correct a borrow.
-    pub(crate) fn sub_residues(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        BoxedUint {
-            limbs: sub_mod_limbs(&self.n, &a.limbs_at(self.limbs), &b.limbs_at(self.limbs)),
-        }
+    pub(crate) fn sub_residues(&self, a: &Residue, b: &Residue) -> Residue {
+        self.plain(BoxedUint {
+            limbs: sub_mod_limbs(&self.n, self.limbs_of(a), self.limbs_of(b)),
+        })
     }
 }
 

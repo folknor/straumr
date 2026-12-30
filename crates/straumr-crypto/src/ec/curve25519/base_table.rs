@@ -26,9 +26,11 @@
 //! every entry from the group law on each test run, so these constants are
 //! verified, not trusted.
 
-pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
+use super::point::Niels;
+
+pub(crate) static ED25519_BASE_TABLE: [[Niels; 8]; 64] = [
     [
-        [
+        Niels::from_limbs([
             0x493c6f58c3b85,
             0x0df7181c325f7,
             0x0f50b0b3e4cb7,
@@ -44,8 +46,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x50d66309b67a0,
             0x2d42d0dbee5ee,
             0x6f117b689f0c6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4e7fc933c71d7,
             0x2cf41feb6b244,
             0x7581c0a7d1a76,
@@ -61,8 +63,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4f5a8c4db05af,
             0x5b9a807d04205,
             0x701af5b13ea50,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5b0a84cee9730,
             0x61d10c97155e4,
             0x4059cc8096a10,
@@ -78,8 +80,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3cb6d3162508c,
             0x26368b872a2c6,
             0x5a2826af12b9b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x351b98efc099f,
             0x68fbfa4a7050e,
             0x42a49959d971b,
@@ -95,8 +97,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0ad1251ba78e5,
             0x715aeedee7c88,
             0x7f9d0cbf63553,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2bc4408a5bb33,
             0x078ebdda05442,
             0x2ffb112354123,
@@ -112,8 +114,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6f69cb49c3820,
             0x34d5a0db3858d,
             0x43aabe696b3bb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4eeeb77157131,
             0x1201915f10741,
             0x1669cda6c9c56,
@@ -129,8 +131,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0ef0512f9c380,
             0x0f1a9f2512584,
             0x10b8e91a9f0d6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x25cd0944ea3bf,
             0x75673b81a4d63,
             0x150b925d1c0d4,
@@ -146,8 +148,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1deb7cecc0d7d,
             0x053a94e20dd2c,
             0x7a9fbb1c6a0f9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7596604dd3e8f,
             0x6fc510e058b36,
             0x3670c8db2cc0d,
@@ -163,10 +165,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2d8a8cae28dc5,
             0x74ab1b2090c87,
             0x26907c5c2ecc4,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x504a52d9021f6,
             0x66eb8d7f38645,
             0x3482c26e7067c,
@@ -182,8 +184,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x06025d57d5096,
             0x370e853e9a5f5,
             0x21b546a337412,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x27a45d185218f,
             0x708c09266a921,
             0x0c787da6854dd,
@@ -199,8 +201,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x164b343fd524b,
             0x659281e7614a5,
             0x566943650813a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2f9eb1dabb69d,
             0x6b5fd0a7f8ace,
             0x65b59b6e9c2d4,
@@ -216,8 +218,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4e86a95c0ed95,
             0x23465c292a056,
             0x0900b3f78e4c6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x00fbec816ad31,
             0x37b1cddfc7da5,
             0x3188fd54b6565,
@@ -233,8 +235,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2139a823adc3c,
             0x338100fc819e8,
             0x4c3a5ae1ce7b6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x075e4c93da0dd,
             0x4ee372529b75f,
             0x31b1182e4ca0a,
@@ -250,8 +252,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5742663ebeeb9,
             0x0827b645631aa,
             0x5aac4a412f90b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x20d0abd7f5134,
             0x65c3a75c8cc07,
             0x662f58e022724,
@@ -267,8 +269,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16da078d96e2e,
             0x2f0c1291c5b1c,
             0x234929c1167d6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x45cc21d099fcf,
             0x259851afca902,
             0x091f80514d706,
@@ -284,8 +286,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x423e1f64468ce,
             0x71dec59cfd6ad,
             0x6f05606b4799f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x33149f91b6483,
             0x4ab4597ec4b68,
             0x4a09eceb6d771,
@@ -301,10 +303,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2e5af9ed1b418,
             0x135de4ed04c02,
             0x73e2e62fd96dc,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4dd0e632f9c1d,
             0x2ced12622a5d9,
             0x18de9614742da,
@@ -320,8 +322,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x534fc9bed4f5a,
             0x5d85a39cf5234,
             0x10c697112e864,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x62aa08358c805,
             0x46f440848e194,
             0x447b771a8f52b,
@@ -337,8 +339,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x049a3d5bd61cf,
             0x116505b1ef6e6,
             0x566d78634586e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x54285c65a2fd0,
             0x55e62ccf87420,
             0x46bb961b19044,
@@ -354,8 +356,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5844c7964f97a,
             0x13617e1f95b3d,
             0x14829cea83fc5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x70b2f4e71ecb8,
             0x728148efc643c,
             0x0753e03995b76,
@@ -371,8 +373,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6fa0654d2558e,
             0x78219d25e41d4,
             0x373767475c651,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x095cb14246590,
             0x002d82aa6ac68,
             0x442f183bc4851,
@@ -388,8 +390,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x28a694019027f,
             0x52b37a96bdc4d,
             0x02521cf67a635,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x46720772f5ee4,
             0x632c0f359d622,
             0x2b2092ba3e252,
@@ -405,8 +407,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x247ca14777a1f,
             0x6db556be8fcd0,
             0x12b5fe2fa048e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x37c26ad6f1e92,
             0x46a0971227be5,
             0x4722f0d2d9b4c,
@@ -422,8 +424,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3fdad9b048d47,
             0x0a8b0d4045af7,
             0x0fcec10f01e02,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2d29dc4244e45,
             0x6927b1bc147be,
             0x0308534ac0839,
@@ -439,10 +441,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x01b64e7383de9,
             0x109fbb0587c8f,
             0x41bb887b726d1,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x180e0aa39f7d2,
             0x04a58d6a392fb,
             0x73556a8d740e1,
@@ -458,8 +460,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7e1e96babd1d2,
             0x04a7357c1c154,
             0x0dea6db1879be,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2eb74d6a8797a,
             0x63f5882e642b7,
             0x22c1715fbd573,
@@ -475,8 +477,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0f6519bac3c5c,
             0x63c5419d97d44,
             0x093a7fa775003,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1604460a91286,
             0x08eef1a7bd71d,
             0x62978b5fcff60,
@@ -492,8 +494,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2e644d5484eba,
             0x72b63847502a6,
             0x58ded57f72260,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x553265b0fd48b,
             0x63277f5311b4d,
             0x755f8a2258208,
@@ -509,8 +511,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x53ad390946e9f,
             0x6d284da27c3f7,
             0x7d90ab1bbc6a7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7a3f496b3c397,
             0x311e9c4a64340,
             0x5d46fc0473aa8,
@@ -526,8 +528,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x200e8e1fcd5a3,
             0x1fe43a0f4a911,
             0x483bdab159565,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x74d0ab4da80f6,
             0x0bf060ffc1ad9,
             0x1be76920920f9,
@@ -543,8 +545,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1828e28530d8b,
             0x4202bc0ee6f35,
             0x217dd5eaaa7aa,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x71fb9be8c0ec8,
             0x71c614050517b,
             0x5b13db002eb9f,
@@ -560,8 +562,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x17376d3b497f6,
             0x5e72364098fae,
             0x33b21c13a0cb9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7b9b05ee38c5b,
             0x1c0e34278f355,
             0x4cca42afe74b5,
@@ -577,10 +579,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1296355f5974d,
             0x4c8293a23a828,
             0x09f2606b131a2,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x34c597c6691ae,
             0x7a150b6990fc4,
             0x52beb9d922274,
@@ -596,8 +598,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x75678f1cdaeb8,
             0x23206b0d6f10c,
             0x3ee7300f2685d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x27947841e7518,
             0x32c7388dae87f,
             0x414add3971be9,
@@ -613,8 +615,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2ee055e74f9d2,
             0x64038f6310813,
             0x148cf58d34c9e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x72f7d9ae4756d,
             0x7711e690ffc4a,
             0x582a2355b0d16,
@@ -630,8 +632,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x674f14a308652,
             0x3bd9c88a94890,
             0x4104dd02fe9c6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x14e06db096ab8,
             0x1219c89e6b024,
             0x278abd486a2db,
@@ -647,8 +649,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2a8ae3c4bbfe6,
             0x45c34af14832c,
             0x591b67d9bffec,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1b3719f18b55d,
             0x754318c83d337,
             0x27c17b7919797,
@@ -664,8 +666,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x42ea89385894e,
             0x75f9ebf55f38c,
             0x49f5fbba496cb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5628c1e9c572e,
             0x598b108e822ab,
             0x55d8fae29361a,
@@ -681,8 +683,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2b3db45c95045,
             0x1634f818d300c,
             0x20989e89fe274,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4278b85eaec2e,
             0x0ef59657be2ce,
             0x72fd169588770,
@@ -698,8 +700,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x300d73b179b23,
             0x6e67be5a37d0b,
             0x5bd7454308303,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4932115e7792a,
             0x457b9bbb930b8,
             0x68f5d8b193226,
@@ -715,10 +717,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7551dc013b087,
             0x0690c11b03bcd,
             0x740dca6d58f0e,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6c72aed261ae5,
             0x3311c201ee720,
             0x4d8065e6ada3f,
@@ -734,8 +736,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x09da24d791111,
             0x57aa682e2970c,
             0x27632d9a5a4a4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x285d187eaffdb,
             0x77b1a150c9530,
             0x0998fde96d3ee,
@@ -751,8 +753,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x37cf03194ffe6,
             0x3074d86d3ebde,
             0x43a0eeb6ab54d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6322357875fe8,
             0x59ebf7971e758,
             0x0aed8836753d3,
@@ -768,8 +770,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2367c695318ea,
             0x3fdd705819596,
             0x6f9ce10760296,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x693063520e0b5,
             0x7911d407fc272,
             0x72566f10dff3d,
@@ -785,8 +787,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x17fba3b332e10,
             0x5f6917864519a,
             0x73975a617d39d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7f392f4433e46,
             0x423eacd630de6,
             0x74759883866e6,
@@ -802,8 +804,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7b249743c9ba6,
             0x16f755c8f64de,
             0x4be65bc8f48af,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0fba257c26234,
             0x75bd60cf163aa,
             0x14e2bd5ef5208,
@@ -819,8 +821,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6f6199d25c806,
             0x49c1355aeb0b9,
             0x20b209c2ab204,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4a94516bd3289,
             0x54828408503f9,
             0x2957589123596,
@@ -836,8 +838,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6cab9286fbedf,
             0x504d4318366d8,
             0x3b7ac0cd265c2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x54e4f22ed39a7,
             0x3cac102a15e1a,
             0x76ba1d68aaba4,
@@ -853,10 +855,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ab5b61e93ee3,
             0x12f1efbea101a,
             0x2a14edcc6a1a1,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x28c570478433c,
             0x1d8502873a463,
             0x7641e7eded49c,
@@ -872,8 +874,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5fbdfe4c1ec04,
             0x5d798c81ebb92,
             0x699468bdbd96b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53de66aa91948,
             0x045f81a599b1b,
             0x3f7a8bd214193,
@@ -889,8 +891,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x070c445c0dde2,
             0x411d822c4d7a3,
             0x5b605c447f032,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1fec6f0e7f04c,
             0x3cebc692c477d,
             0x077986a19a95e,
@@ -906,8 +908,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x33fd9a04341b9,
             0x3c863678a20bc,
             0x5e607b2518a43,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4431ca596cf14,
             0x015da7c801405,
             0x03c9b6f8f10b5,
@@ -923,8 +925,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x09692a062c525,
             0x1baea91075817,
             0x397cba8862460,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5c3fbc81379e7,
             0x41bbc255e2f02,
             0x6a3f756998650,
@@ -940,8 +942,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x28a0ecfd6b26d,
             0x53b6835e18d8f,
             0x331a189219971,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x12f3a9d7572af,
             0x10d00e953c4ca,
             0x603df116f2f8a,
@@ -957,8 +959,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x189432141a0d0,
             0x088fe4eb8c225,
             0x612436341f08b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x349e31a2d2638,
             0x0137a7fa6b16c,
             0x681ae92777edc,
@@ -974,8 +976,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x11bc89f6bf902,
             0x036746419c8db,
             0x45fe70f505243,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x24920c8951491,
             0x107ec61944c5e,
             0x72752e017c01f,
@@ -991,10 +993,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x746f1f6a08867,
             0x4636f5c6f2321,
             0x1d81592d60bd3,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x2369a2f89c8a1,
             0x3af91bd01a749,
             0x3b680558c4de8,
@@ -1010,8 +1012,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16f181ccecf76,
             0x1069fa8840444,
             0x24141dc0e6a80,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x25dccbd83157d,
             0x2645990129232,
             0x6435b90f28481,
@@ -1027,8 +1029,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7c0b626dccb0e,
             0x2f8d495a8e04c,
             0x4f3875ad489ca,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x513f6ee73eec0,
             0x5ad2221762f3d,
             0x00e1832971949,
@@ -1044,8 +1046,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2c2731742a655,
             0x04ab7560b9990,
             0x628ecf04331b1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1acf85c74ccf1,
             0x02104ca4a3368,
             0x6b6c51ed9ccc6,
@@ -1061,8 +1063,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7e3d7b5dd719b,
             0x6e050bd50ba97,
             0x11ded9020e01f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x795b03bea93b7,
             0x28662757a68e3,
             0x5f8fdec154b5f,
@@ -1078,8 +1080,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x03b5d76d59361,
             0x3553ed4b16453,
             0x00d0f85b31873,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53c1efd7621c1,
             0x4e88ace3eb4ce,
             0x6c8f045a702d2,
@@ -1095,8 +1097,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x06f58e2b764f8,
             0x3668c26c2a45b,
             0x3f1c62dbd6c9f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53e40148f693d,
             0x4329d734e47f5,
             0x13d38bc14995b,
@@ -1112,8 +1114,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3edcf113efe0c,
             0x7d2bc3ec7273d,
             0x50d83d5be8f58,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4cf90b4d3b66d,
             0x4ac2e65cc1815,
             0x31ac2ea9c1677,
@@ -1129,10 +1131,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x18ae07afce4f1,
             0x2c4f4c6dde771,
             0x02eebd0b3029b,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5b69f7b85c5e8,
             0x17a2d175650ec,
             0x4cc3e6dbfc19e,
@@ -1148,8 +1150,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x79045c01c70d3,
             0x1b37b15251059,
             0x7cd682353cffe,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5cd6068acf4f3,
             0x3079afc7a74cc,
             0x58097650b64b4,
@@ -1165,8 +1167,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2ad0677e925ad,
             0x4094167d7457a,
             0x21dcb8a606a82,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x500fabe7731ba,
             0x7cc53c3113351,
             0x7cf65fe080d81,
@@ -1182,8 +1184,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6b882adbac0b6,
             0x36eabdddd4cbe,
             0x3a4276232ac19,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0c172db447ecb,
             0x3f8c505b7a77f,
             0x6a857f97f3f10,
@@ -1199,8 +1201,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0f8fa26182613,
             0x58f7398048c98,
             0x39f264fd41500,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x34aabfe097be1,
             0x43bfc03253a33,
             0x29bc7fe91b7f3,
@@ -1216,8 +1218,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x073fa0d3440cd,
             0x139020cd49e97,
             0x22f9800ab19ce,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x29fdd9a6efdac,
             0x7c694a9282840,
             0x6f7cdeee44b3a,
@@ -1233,8 +1235,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7694e488c01bd,
             0x0d5fde948eed6,
             0x508214fa574bd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x215bb53d003d6,
             0x1179e792ca8c3,
             0x1a0e96ac840a2,
@@ -1250,8 +1252,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x445799476b887,
             0x24a0912464879,
             0x5d9fd15f8de7f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x44d2aeed7521e,
             0x50865d2c2a7e4,
             0x2705b5238ea40,
@@ -1267,10 +1269,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1980622662adf,
             0x501ebbc195a9d,
             0x450d81ce906fb,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x64d66b2cae0b5,
             0x67d794caec464,
             0x3492b21f6ebb4,
@@ -1286,8 +1288,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x575c328325d19,
             0x1fa97db1939b3,
             0x0ba7250b86440,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3589386f86d9c,
             0x6dc2750b49bac,
             0x2a9f55d85a645,
@@ -1303,8 +1305,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x02acfdfbf133f,
             0x1b8a42a7d894d,
             0x12c49d417238c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a01783799542,
             0x1f55abdc7e136,
             0x5c0527d89b742,
@@ -1320,8 +1322,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4fae7701307d5,
             0x671d6dd2f0605,
             0x2ab5504448a49,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7ac631c5d3afa,
             0x63f3bf18d9b80,
             0x5cf8ac1618545,
@@ -1337,8 +1339,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x08795a699d387,
             0x591de0512759e,
             0x390167d24ebac,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3054ba2f2120b,
             0x5d620b136faf7,
             0x703b6fb8ae73a,
@@ -1354,8 +1356,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3c2b63566238e,
             0x14395db0a09ee,
             0x7b8eec6c74183,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6e570fc386b73,
             0x03b475198e65f,
             0x25a0d676a2c05,
@@ -1371,8 +1373,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x223e894bf8da4,
             0x4976e14e433e8,
             0x13bd1e38d1732,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7b5cf1dfac521,
             0x62deaa88a0447,
             0x645deb0c97094,
@@ -1388,8 +1390,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3169352203e1d,
             0x2ec857c86b677,
             0x746a247a37cdc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4d85278d941ed,
             0x07a45ef086dd9,
             0x6ff36dc8952ba,
@@ -1405,10 +1407,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1954390be2dc7,
             0x395b4924a4add,
             0x539ef98e45d54,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4d8961cae743f,
             0x6bdc38c7dba0e,
             0x7d3b4a7e1b463,
@@ -1424,8 +1426,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4e99067149708,
             0x119d8d1cba5af,
             0x7d7fbcefe2007,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x45dc5f3c29094,
             0x3455220b579af,
             0x070c1631e068a,
@@ -1441,8 +1443,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x070305f434160,
             0x183dd014e56ae,
             0x7ccdd084387a0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x484186760cc93,
             0x7435665533361,
             0x02f686336b801,
@@ -1458,8 +1460,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7f6ef4753630c,
             0x1f346292a2da9,
             0x27398308da2d6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x10e4c0a702453,
             0x4daafa37bd734,
             0x49f6bdc3e8961,
@@ -1475,8 +1477,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1776833937fa3,
             0x5405116441855,
             0x7f985498c05bc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x615520fbf6363,
             0x0b9e9bf74da6a,
             0x4fe8308201169,
@@ -1492,8 +1494,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1beb1c1185e6d,
             0x1ed5490600f07,
             0x2f1273f159647,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x08bd755a70bc0,
             0x49e3a885ce609,
             0x16585881b5ad6,
@@ -1509,8 +1511,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5377925d1f41a,
             0x34e56566008a2,
             0x22dfcd9cbfe9e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x459b4103be0a1,
             0x59a4b3f2d2add,
             0x7d734c8bb8eeb,
@@ -1526,8 +1528,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5e3e0553a8f36,
             0x50bb3041effb2,
             0x4c303f307ff00,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x403580dd94500,
             0x48df77d92653f,
             0x38a9fe3b349ea,
@@ -1543,10 +1545,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x55f82aef41f97,
             0x46957f317ed0d,
             0x191a2af74277e,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4b60b2fe09a14,
             0x5fb762e8fc13a,
             0x2d7f5bb0e13c2,
@@ -1562,8 +1564,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5c0c7d5eb0205,
             0x57295e6b984c2,
             0x62337a6e8ab8f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3324e1b3a1273,
             0x63020aa681a35,
             0x63065b86251f3,
@@ -1579,8 +1581,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x632377600c5f5,
             0x4cc187fd67477,
             0x7e9de97bb6c3e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4be62a24d40dd,
             0x2208a5a83fe00,
             0x29108d2e81966,
@@ -1596,8 +1598,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0123a04207c00,
             0x1161e6be73542,
             0x78af11633f25f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1c00e7d65318c,
             0x39a1d0dbce648,
             0x702309b9afb97,
@@ -1613,8 +1615,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x64e58fb6a90b1,
             0x271be3611cc3f,
             0x210e8cd30c395,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0f16137fe6c26,
             0x30adc809b056a,
             0x1587daf840af3,
@@ -1630,8 +1632,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0ee8c97d26275,
             0x3795efe7532cd,
             0x18a11f1174d1a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x63cdad27a5f2c,
             0x7915420daff7a,
             0x19290c3c03f12,
@@ -1647,8 +1649,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1584287f08d11,
             0x66aaf8f38bda7,
             0x44da5f18c2710,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6fe6b89d8eacc,
             0x23c4624d4322a,
             0x513ad3b9ade51,
@@ -1664,8 +1666,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3116da198b3cc,
             0x65e8c78137eda,
             0x513b5384b5d2e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x702878af34ceb,
             0x13728dad5cbc4,
             0x2f6144a402c10,
@@ -1681,10 +1683,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x52120d28fcf45,
             0x097820b7de93b,
             0x69d45e6f2c708,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x62b434f460efb,
             0x294c6c0fad3fc,
             0x68368937b4c0f,
@@ -1700,8 +1702,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x791fc888c4253,
             0x2f1ba99078ac1,
             0x71afa699b1115,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x23c1c473b50d6,
             0x3e7671de21d48,
             0x326fa5547a1e8,
@@ -1717,8 +1719,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6e8578efe5830,
             0x4045b6d7041b5,
             0x4c4d6f3347e15,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4ddfc988f1970,
             0x4f6173ea365e1,
             0x645daf9ae4588,
@@ -1734,8 +1736,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x49049da8bd879,
             0x4b4a8407ac11c,
             0x6a6fb99ebf0d4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x122b5b6e423c6,
             0x21e50dff1ddd6,
             0x73d76324e75c0,
@@ -1751,8 +1753,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ed62283cd92e,
             0x65d1543ec52e1,
             0x022183510be8d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2710143307a7f,
             0x3d88fb48bf3ab,
             0x249eb4ec18f7a,
@@ -1768,8 +1770,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x51df281c8ad68,
             0x64906bda4245d,
             0x3171b26aaf1ed,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5b7d8b28a47d1,
             0x2c2ee149e34c1,
             0x776f5629afc53,
@@ -1785,8 +1787,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x43c0c3bedcf83,
             0x5557e706ea620,
             0x48daa596fb924,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x61d5dc84c9793,
             0x47de83040c29e,
             0x189deb26507e7,
@@ -1802,8 +1804,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d759a87772ef,
             0x7856e6173bea4,
             0x1c4f73f2c6a57,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6706efc7c3484,
             0x6987839ec366d,
             0x0731f95cf7f26,
@@ -1819,10 +1821,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x631e3715c9a58,
             0x7e9cfefcf728f,
             0x5fe162848ce21,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x429c795115389,
             0x0f0c5ee99c62b,
             0x649d0cb5f8394,
@@ -1838,8 +1840,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7fd44e4142942,
             0x0c5c95dba01d6,
             0x0394d27645be6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x16425b23545a4,
             0x7d31f7652dea7,
             0x5bf7618569e89,
@@ -1855,8 +1857,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x561e6da941362,
             0x5452a06e540d1,
             0x60dd16a379c86,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d6f8153e47b8,
             0x282945ec186a0,
             0x576548edea59d,
@@ -1872,8 +1874,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x408c305656bcc,
             0x0e66b76e91a6d,
             0x0929efe8825b4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x172b7ad56651d,
             0x747f57ae2f166,
             0x137db9005606d,
@@ -1889,8 +1891,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3359641af7073,
             0x0942b2fbd49a5,
             0x53daacec4cb4c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x52bc3852cfdb0,
             0x2ab3adda17330,
             0x56b09ecb304ba,
@@ -1906,8 +1908,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5de2fc86b12a3,
             0x1df6a93dfe7f5,
             0x303337da7012a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53ccbfad2fdd1,
             0x2e6f4c81512ed,
             0x4d32c972e220e,
@@ -1923,8 +1925,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3960bc53660be,
             0x522603f35e6d9,
             0x296c7291df412,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x23205dab8b59e,
             0x41901244a1bf6,
             0x1c97461196baa,
@@ -1940,8 +1942,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1865bd99e5053,
             0x55d5721f86639,
             0x7836c41f8245e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x51e848011937c,
             0x5cdde8345194c,
             0x4fe354b1ac311,
@@ -1957,10 +1959,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x034ec5f1940fd,
             0x5647f77346283,
             0x329293b3dd4a0,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x1852d5d7cb208,
             0x60d0fbe5ce50f,
             0x5a1e246e37b75,
@@ -1976,8 +1978,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x13e419feb1b46,
             0x2721f565de6a4,
             0x60c52eef2bb9a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3c5c27cae6d11,
             0x36a9491956e05,
             0x124bac9131da6,
@@ -1993,8 +1995,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x23a174661a67b,
             0x209bca289f238,
             0x63755bd3a976f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7101897f1acb7,
             0x3d82cb77b07b8,
             0x684083d7769f5,
@@ -2010,8 +2012,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0f1255bc2d139,
             0x373e7d431186a,
             0x70c2dd8a7ad16,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4967db8ed7e13,
             0x15aeed02f523a,
             0x6149591d094bc,
@@ -2027,8 +2029,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3936cb9ab20e9,
             0x7a0fc4fea6cd0,
             0x4179215c735a4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x633b9286bcd34,
             0x6cab3badb9c95,
             0x74e387edfbdfa,
@@ -2044,8 +2046,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4e2448f0480a6,
             0x244cde0dbf095,
             0x24bb2312a9952,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x00c2af5f85c6b,
             0x0609f4cf2883f,
             0x6e86eb5a1ca13,
@@ -2061,8 +2063,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x66b064cc2e08a,
             0x6bb20020cbdd3,
             0x16acd79718531,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1c6c57887b6ad,
             0x5abf21fd7592b,
             0x50bd41253867a,
@@ -2078,8 +2080,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x693789d86b8b3,
             0x1f5c3bdfb69dc,
             0x78da0fc61073f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x780f1680c3a94,
             0x2a35d3cfcd453,
             0x005e5cdc7ddf8,
@@ -2095,10 +2097,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1bbb05c2ca1e2,
             0x3b015758e9533,
             0x134610a6ab7da,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x430e0dc028c3c,
             0x50a42f8ee3b22,
             0x26687e83ae556,
@@ -2114,8 +2116,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4df5a8b08fa33,
             0x50c342ee8a5fd,
             0x0ad6d64415677,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4892847927e9f,
             0x5e6e1550eef22,
             0x4489c0ccf6b5b,
@@ -2131,8 +2133,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x596aabb65c8f5,
             0x404ca600ef82f,
             0x43e4dc3ae14c0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x77ac3adc2c6a3,
             0x6dd2e2f929d4d,
             0x117abd743a4a3,
@@ -2148,8 +2150,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x48c1c512c1b6a,
             0x6213ac4067693,
             0x2b09468fdd2f4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7946582ffa02a,
             0x23fd51ea92b72,
             0x5debe6f6825a9,
@@ -2165,8 +2167,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x48dc7eb58faf7,
             0x76b6ca1be3386,
             0x69e87308d30f8,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0bf028bc80303,
             0x66f4319df61f0,
             0x4b35a8daab85a,
@@ -2182,8 +2184,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x019aa4f03a79d,
             0x6eef44b462ab8,
             0x3c34d1881faaa,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x30b8f2fffe0d9,
             0x207da49f737ab,
             0x1a08711aa8950,
@@ -2199,8 +2201,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x17bb9f7bfa121,
             0x647d88267b20f,
             0x2f50b81c88a71,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x52ca0a7da522a,
             0x6c893604a056a,
             0x2e67ee4c8c2cc,
@@ -2216,8 +2218,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4de393c4b613f,
             0x73a0543a569f1,
             0x000d2b1f7c763,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4778c3e94a8ab,
             0x1dd34f17d92c4,
             0x5d0f13c2b5bcf,
@@ -2233,10 +2235,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5314a67236dd4,
             0x08a23bfa0f347,
             0x588d851cf6c86,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x265e777d1f515,
             0x0f1f54c1e39a5,
             0x2f01b95522646,
@@ -2252,8 +2254,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1f69054daf29d,
             0x15d1d0d7a8bd5,
             0x0ad725db29ecb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7bc0c9b056f85,
             0x51cfebffaffd8,
             0x44abbe94df549,
@@ -2269,8 +2271,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x251444334afbc,
             0x2b0c3853756e8,
             0x0bccbb72a2a86,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x55e4c50fe1296,
             0x05fdd13efc30d,
             0x1c0c6c380e5ee,
@@ -2286,8 +2288,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x27abbf01fda31,
             0x380a7b9e64fbc,
             0x2d42e2108ead4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x17b0d0f537593,
             0x16263c0c9842e,
             0x4ab827e4539a4,
@@ -2303,8 +2305,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0c4d6c219c6db,
             0x0f03dff8658de,
             0x745d2ffa9c0cf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6df5721d34e6a,
             0x4f32f767a0c06,
             0x1d5abeac76e20,
@@ -2320,8 +2322,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2df2814c8d472,
             0x0fbbee20aa4ed,
             0x58ded861278ec,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x35ba8b6c2c9a8,
             0x1dea58b3185bf,
             0x4b455cd23bbbe,
@@ -2337,8 +2339,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x699c72c138154,
             0x72a751ebd1ff8,
             0x120633b4947cf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x531474912100a,
             0x5afcdf7c0d057,
             0x7a9e71b788ded,
@@ -2354,8 +2356,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1da11f15d74f7,
             0x54fac19c0fead,
             0x2d873ede7af6d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x202e14e5df981,
             0x2ea02bc3eb54c,
             0x38875b2883564,
@@ -2371,10 +2373,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x26ae8b2a9bc28,
             0x3068210165c51,
             0x4b1443362d079,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x31c3f57c5715e,
             0x3cd6d0db20533,
             0x48d6ace5b2e4a,
@@ -2390,8 +2392,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x07aedbc3a1455,
             0x4072a7ba2858b,
             0x7bcb4792a0def,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4d0a0045224c2,
             0x36d3ca72a439d,
             0x227da05d5fc6c,
@@ -2407,8 +2409,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x26e9220d4f746,
             0x188c24a3899a6,
             0x63fa6e6843ade,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5becdd24b5eb7,
             0x19819a89f2432,
             0x72a7b797907c6,
@@ -2424,8 +2426,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ce8c782d9301,
             0x164832e77c58c,
             0x3084d66153310,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4e876760321fd,
             0x213d6c75b134d,
             0x3201649ff8ad4,
@@ -2441,8 +2443,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x41298d6a44d3c,
             0x2ed9854a906cd,
             0x6813b8f37973e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4ca56f3157e29,
             0x60bdea514be32,
             0x41666f04db4d5,
@@ -2458,8 +2460,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x273bb38034ef9,
             0x1ad1f954517ce,
             0x5d1aeb7923524,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7bfaeb61ba775,
             0x3fc4c77ffa258,
             0x210373ee13988,
@@ -2475,8 +2477,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3a1663618407c,
             0x2e635d978a8c7,
             0x76b76289fcc47,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5f1a1522ec0b3,
             0x6454eacada848,
             0x286cf01561e16,
@@ -2492,8 +2494,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x04650a127f70a,
             0x7a52275e72e9e,
             0x35e1eb55be947,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x56dfa726ccc74,
             0x7c5ea772ca29f,
             0x28b22d0ec2133,
@@ -2509,10 +2511,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2a7d1446121c6,
             0x5232d9ba19bff,
             0x1865e78ec8e6a,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x454e91c529ccb,
             0x24c98c6bf72cf,
             0x0486594c3d89a,
@@ -2528,8 +2530,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1684d92a0410b,
             0x6e4d90f78c5a7,
             0x0c2a1c4bcda28,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4814869bd6945,
             0x7b7c391a45db8,
             0x57316ac35b641,
@@ -2545,8 +2547,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2f17e904aed8a,
             0x7e1d2861d3c8e,
             0x0404a5ca0afba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x49e1b2a416fd1,
             0x51c6a0b316c57,
             0x575a59ed71bdc,
@@ -2562,8 +2564,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x355bfaa71dd16,
             0x00b77ea5f78aa,
             0x76579a29e822d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4b51352b434f2,
             0x1327bd01c2667,
             0x434d73b60c8a1,
@@ -2579,8 +2581,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6c3494fee2f4d,
             0x02c989c8b6bd4,
             0x1160920961548,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x05616369b4dcd,
             0x4ecab86ac6f47,
             0x3c60085d700b2,
@@ -2596,8 +2598,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x69a67ef580c0d,
             0x54d38ef70cffc,
             0x7f182d06e7ce2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x54b728e217522,
             0x69a90971b0128,
             0x51a40f2a963a3,
@@ -2613,8 +2615,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5ad1a122cd7fb,
             0x0dea56e50e364,
             0x556d1c8312ad7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x06756b11be821,
             0x462147e7bb03e,
             0x26519743ebfe0,
@@ -2630,8 +2632,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x733af49310da5,
             0x25e81161c04fb,
             0x577e14a34bee8,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6cebebd4dd72b,
             0x340c1e442329f,
             0x32347ffd1a93f,
@@ -2647,10 +2649,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2f50bb3cf0c14,
             0x1feb385cac65a,
             0x21398e0ca1635,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5fc16861b7e9a,
             0x0ed44f88a30d8,
             0x7a4d65fda8cc1,
@@ -2666,8 +2668,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5122a9183cad7,
             0x0c96bd45f77d9,
             0x7a2932856f5ea,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4444879639302,
             0x26a18cfe59713,
             0x06be7192b93c6,
@@ -2683,8 +2685,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6df4c61aebfa0,
             0x3677f4ca01696,
             0x2b5b7eec372ba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4404d613ac8f4,
             0x57f52fce594d2,
             0x73b08414030f0,
@@ -2700,8 +2702,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0b1bfb9107851,
             0x65732b341d0eb,
             0x0157d5dc87e0e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x65514d71eb524,
             0x02bbe28b272a4,
             0x5379adf980f62,
@@ -2717,8 +2719,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x550796e4b1d17,
             0x4bc45b0bcb62c,
             0x40a44df0c021f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x16e514bc5d095,
             0x31f94d00950d9,
             0x09ba977c83502,
@@ -2734,8 +2736,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x34d375b1892ba,
             0x2c78f642b71d5,
             0x055b0be0e440e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2a04b6ea33da2,
             0x2bc6c24dba9a2,
             0x113659d5f3d30,
@@ -2751,8 +2753,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16e6357bf30ed,
             0x40ca29175307d,
             0x7064bbab1de4a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0c06142542129,
             0x5d7d1ab721452,
             0x2aff86fcb8b0a,
@@ -2768,8 +2770,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x36ed328b93b99,
             0x2b1c0d1243bb7,
             0x1a944ee88ecd0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0a859182362d6,
             0x6f149a3577768,
             0x61567dae67d55,
@@ -2785,10 +2787,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x490e7459af158,
             0x5a4a3e9f690b2,
             0x49d271acedaf8,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x0aaf9b4b75601,
             0x26b91b5ae44f3,
             0x6de808d7ab1c8,
@@ -2804,8 +2806,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x541bbbb2cac49,
             0x3e63282994cec,
             0x4a07e14e5e895,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x358cdc477a49b,
             0x3cc88fe02e481,
             0x721aab7f4e36b,
@@ -2821,8 +2823,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6b75b64a66098,
             0x0033c0102c085,
             0x1921a316baebd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2ad9ad9f3c18b,
             0x5ec1638339aeb,
             0x5703b6559a83b,
@@ -2838,8 +2840,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x317761dd621e4,
             0x7323c30026189,
             0x6093dccbc2950,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6eebe6084034b,
             0x6cf01f70a8d7b,
             0x0b41a54c6670a,
@@ -2855,8 +2857,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x08584c2930565,
             0x68c7bda6f4159,
             0x363e999ddd97b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x048dce24baec6,
             0x2b75795ec05e3,
             0x3bfa4c5da6dc9,
@@ -2872,8 +2874,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x53ed19ac12ec0,
             0x209dbc6b804e0,
             0x079bfa9b08792,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1ed80a2d54245,
             0x70efec72a5e79,
             0x42151d42a822d,
@@ -2889,8 +2891,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0408665656429,
             0x7ab39596f9a4c,
             0x575ee92a4a0bf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6bc450aa4d801,
             0x4f4a6773b0ba8,
             0x6241b0b0ebc48,
@@ -2906,8 +2908,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1c65fd5c6f262,
             0x71c7f15c2ecab,
             0x050eca52651e4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4397660e668ea,
             0x7c2a75692f2f5,
             0x3b29e7e6c66ef,
@@ -2923,10 +2925,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x05c5c277498bb,
             0x18588d95dc389,
             0x1fef24fa800f0,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x1a66a90166220,
             0x5cb7e3c013ff2,
             0x6437df3c8954a,
@@ -2942,8 +2944,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x05914433ca316,
             0x6424ce4377ce3,
             0x25d448044a256,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x44415c9022b55,
             0x03025d63fc58f,
             0x6d978355a8349,
@@ -2959,8 +2961,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x756d976e9a8e0,
             0x17dcfbe70d7a3,
             0x15e087e55939d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4186efb963f38,
             0x01b8c737ab112,
             0x5b0726522803a,
@@ -2976,8 +2978,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16e2f6740cff5,
             0x03cb617f4eca9,
             0x2edbecf1c11cc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x70fddd087a25f,
             0x2ab87c69dddc1,
             0x6acead671d4c5,
@@ -2993,8 +2995,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ea97e092d4cf,
             0x7469dbb821441,
             0x678f82b898a47,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d94057775696,
             0x3879b2a3b63c1,
             0x2f385bfbb4499,
@@ -3010,8 +3012,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0467336896592,
             0x6afe0b2ca4061,
             0x45306349186e0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x414ec2b072491,
             0x024f4f6cb72d4,
             0x2292bc06ec886,
@@ -3027,8 +3029,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7f4bd2674d874,
             0x7f112f88e91ba,
             0x124cefe80fe10,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0e85b31b16489,
             0x6fb6e217f62a3,
             0x52b88e63eab72,
@@ -3044,8 +3046,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6211e8f1c7fd3,
             0x5d2deaa3746d5,
             0x64666aa0a4d2a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53bf73337e94c,
             0x7c23c29e2b618,
             0x4c31d41f2d5a5,
@@ -3061,10 +3063,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4115f10628f86,
             0x4973d181a4316,
             0x4c498bf78a0c8,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x2aff530976b86,
             0x0d85a48c0845a,
             0x796eb963642e0,
@@ -3080,8 +3082,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3652cd9706ffe,
             0x6fd7baddde6b3,
             0x72e472930f316,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3f635d32a7627,
             0x0cbecacde00fe,
             0x3411141eaa936,
@@ -3097,8 +3099,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x12a23b2936bc9,
             0x2a1bda56ae6e9,
             0x00f94051ee040,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x793bb07af9753,
             0x1e7b6ecd4fafd,
             0x02c7b1560fb43,
@@ -3114,8 +3116,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x47f06fe2819ac,
             0x5db06ab9215ed,
             0x1c3520a35ea64,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x06f40216bc059,
             0x3a2579b0fd9b5,
             0x71c26407eec8c,
@@ -3131,8 +3133,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x13380a72f031c,
             0x43e1080a7f3ba,
             0x0621e2c7d3304,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x61796b0dbf0f3,
             0x73c2f9c32d6f5,
             0x6aa8ed1537ebe,
@@ -3148,8 +3150,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5478bbecb4f0d,
             0x7c3054b0a1c5d,
             0x1583d7783c1cb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x34704cc9d28c7,
             0x3dee598b1f200,
             0x16e1c98746d9e,
@@ -3165,8 +3167,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0444bf7f30fde,
             0x1c40da9ed3c06,
             0x079c170bd843b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6cd50c0d5d056,
             0x5b7606ae779ba,
             0x70fbd226bdda1,
@@ -3182,8 +3184,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5ac980105efce,
             0x17a61165eee36,
             0x51445e14ddcd5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x147ab2bbea455,
             0x1f240f2253126,
             0x0c3de9e314e89,
@@ -3199,10 +3201,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16e60fe7e6a4d,
             0x4d7ef889b621d,
             0x77b2e3f05d3e9,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x2f48fcc5cd29b,
             0x7d479c6ce32a6,
             0x448a504aea146,
@@ -3218,8 +3220,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3c85c09438822,
             0x402d1351144a7,
             0x4dc923343b524,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3e3ebf36c4975,
             0x4a6f0c424a75a,
             0x096945b5d7496,
@@ -3235,8 +3237,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6025cbad89101,
             0x67db7fcdfa41a,
             0x00375883b332a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3ec856c75c99c,
             0x0001c679e9931,
             0x241d8d3910613,
@@ -3252,8 +3254,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x55766c4096ab5,
             0x5dcda3c9f7d1f,
             0x72a1056140678,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x52909e2e505b6,
             0x57805224601b1,
             0x6c48c9e6329e2,
@@ -3269,8 +3271,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x764cac56a7d76,
             0x373cfd21c78bd,
             0x2a381bf01c614,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0be32b534166f,
             0x48339ee1a9ef8,
             0x55e9d649f9b29,
@@ -3286,8 +3288,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6d0fd7c6f7346,
             0x1212f2b00de83,
             0x2555b4e05539a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x09b1d87e463d4,
             0x359bf6c73af08,
             0x4966e72b536a5,
@@ -3303,8 +3305,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7b602f9a31f3b,
             0x625f697c9b0bc,
             0x25d70b885f77b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x59d29bb1ae4d4,
             0x0e73f2a9d9308,
             0x26d2cf95ae713,
@@ -3320,8 +3322,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4c8592348a674,
             0x01ec1204c0c6e,
             0x5c5abeb1e5a2e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5e6de1306a233,
             0x4422df1d8e059,
             0x458ed6ded694a,
@@ -3337,10 +3339,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x176d0aeb9188c,
             0x34a15760b8769,
             0x1d8dfd966645d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x0639c12ddb0a4,
             0x6180490cd7ab3,
             0x3f3918297467c,
@@ -3356,8 +3358,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x504990e410cec,
             0x09bd7d0feaee2,
             0x3e8fe83d032f0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x04c8de8efd13c,
             0x1c67c06e6210e,
             0x183378f7f146a,
@@ -3373,8 +3375,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x500498183fa2a,
             0x72f59c423de75,
             0x0904d07b87779,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x22d6648f940b9,
             0x197a5a1873e86,
             0x207e4c41a54bc,
@@ -3390,8 +3392,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x724c5ab5a51f1,
             0x65633789dd3f3,
             0x56bdaf238db40,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0d36cc19d3bb2,
             0x6ec4470d72262,
             0x6853d7018a9ae,
@@ -3407,8 +3409,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x424d5f38117ab,
             0x42cc46912c10e,
             0x43b261dc9aeb4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x13d8b6c951364,
             0x4c0017e8f632a,
             0x53e559e53f9c4,
@@ -3424,8 +3426,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2090e27ab3119,
             0x208624e7a49b6,
             0x27a6c809ae5d3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4270ac43d6954,
             0x2ed4cd95659a5,
             0x75c0db37528f9,
@@ -3441,8 +3443,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x253c3d2a50881,
             0x21b41448e333d,
             0x7b1df4b73890f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6221807f8f58c,
             0x3fa92813a8be5,
             0x6da98c38d5572,
@@ -3458,8 +3460,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7db120bcf92ab,
             0x0e7a25d714087,
             0x46cf4c473daf0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x46ea7f1498140,
             0x70725690a8427,
             0x0a73ae9f079fb,
@@ -3475,10 +3477,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x60d00c170ecb7,
             0x38b0503f3d8f0,
             0x69a198e64f1ce,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6e56b9e2d4734,
             0x57038c2ceaf64,
             0x27379ff131c4c,
@@ -3494,8 +3496,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6dd0db3dc7fc3,
             0x14130898b3811,
             0x0cf0ea5877da7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2ced43ba6945a,
             0x43d10380bbc66,
             0x19fb4ef782c4d,
@@ -3511,8 +3513,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x025b04dd8653c,
             0x676d2b0a61cd2,
             0x6cd0ff50979fe,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4fabdb04ba18e,
             0x7877bb79eeffd,
             0x5e84c7343f1ef,
@@ -3528,8 +3530,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3f27bfe452dfe,
             0x67e15398fb5a2,
             0x30ddf38562705,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6f2bd68bcd52c,
             0x60d2905de4677,
             0x72c6bbb19276e,
@@ -3545,8 +3547,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x452d38c94488a,
             0x71563ae8293b0,
             0x222d9625d976f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4be7e0a344f85,
             0x190fe458701f2,
             0x385bc3facbeaa,
@@ -3562,8 +3564,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5f773b2f84035,
             0x3725ffc05fc52,
             0x57342dc96d6bc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3bcb71e707bf6,
             0x18e5234ec5e78,
             0x35a68ccd4766e,
@@ -3579,8 +3581,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x628703b246e8e,
             0x0bdd730a59827,
             0x7afcaad70b990,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x141ecef842b6b,
             0x0f2f57cd8b510,
             0x5e13ff9579ec5,
@@ -3596,8 +3598,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2894200611889,
             0x19032f6a2fd72,
             0x0a2862393fda7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6737b6ecb9d17,
             0x11acf9d5c32c1,
             0x5786e27ebc925,
@@ -3613,10 +3615,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6361dbfd07364,
             0x4e30b73610870,
             0x7cacdb0f7f1b0,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x14434dcc5caed,
             0x2c7909f667c20,
             0x61a839d1fb576,
@@ -3632,8 +3634,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x49ced78f297ef,
             0x6697027661def,
             0x1420683db54e4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6bb6fc1cc5ad0,
             0x532c8d591669d,
             0x1af794da86c33,
@@ -3649,8 +3651,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x461a0fd27923d,
             0x18badf670a5b7,
             0x55cf1eb62d550,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6b5e37df58c52,
             0x3bcf33986c60e,
             0x44fb8835ceae7,
@@ -3666,8 +3668,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d1d944c0955e,
             0x52e4c39d72b20,
             0x13c4836799c58,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4fb6a5d8bd080,
             0x58ae34908589b,
             0x3954d977baf13,
@@ -3683,8 +3685,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6dcee58c8d4f8,
             0x2d732581d6192,
             0x1dd56444725fd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7e60008bac89a,
             0x23d5c387c1852,
             0x79e5df1f533a8,
@@ -3700,8 +3702,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x665be00e274c6,
             0x43de8f1b6368b,
             0x318c8d9393a9a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x69e29ab1dd398,
             0x30685b3c76bac,
             0x565cf37f24859,
@@ -3717,8 +3719,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x60cfa25e4fbcf,
             0x1c4c17609404e,
             0x05bff02328a11,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1a0dd0dc512e4,
             0x10894bf5fcd10,
             0x52949013f9c37,
@@ -3734,8 +3736,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x398a836695dfe,
             0x3d0af41528a1a,
             0x5ff418726271b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x347e813b69540,
             0x76864c21c3cbb,
             0x1e049dbcd74a8,
@@ -3751,10 +3753,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x223dfc0e19a76,
             0x77d1e2bb2c564,
             0x4ab38a51052cb,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x7e2e8809de054,
             0x55390575a3ed1,
             0x2b6fd178ef025,
@@ -3770,8 +3772,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x791ad7e5490b8,
             0x2fd93bbb049e9,
             0x2d13d55a28bd8,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x19cce7aee7a52,
             0x6dc8a9d5a77e0,
             0x6a2ec66a37b4a,
@@ -3787,8 +3789,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3231f0193564b,
             0x46bdbe6f6bd94,
             0x6a927b6b7173a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x040863ece88eb,
             0x5301dd81191ae,
             0x5e23f6bc38c1e,
@@ -3804,8 +3806,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x745e461df5ea3,
             0x1fb836d1eb14b,
             0x66fbb494f1235,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x70996f12309d6,
             0x0bd387aa73ada,
             0x55490476fec8e,
@@ -3821,8 +3823,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x744aaee072b02,
             0x439c823c1822a,
             0x19a4bde1945ae,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x709dec076c49f,
             0x64fe7ca7ec818,
             0x2810b1195efeb,
@@ -3838,8 +3840,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6cbdf47ad88d0,
             0x1bd7847070c37,
             0x4f0b1c02700ab,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x521ccc1b2e23f,
             0x028a7bea54f3f,
             0x54521ad2b9f0a,
@@ -3855,8 +3857,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x75013843688c3,
             0x077a558a98f35,
             0x4106b166bcf44,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5ccd539e4ecf2,
             0x5a0aab756b490,
             0x5f7e0b56a8fce,
@@ -3872,8 +3874,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x62af4498241bd,
             0x267f669b3da5c,
             0x2876beb1def34,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4b3333a8a85f8,
             0x13cf1afab1ab2,
             0x238d47d3a8dda,
@@ -3889,10 +3891,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x73399edf2332a,
             0x0f3c8dfd21a08,
             0x5784481964a83,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x7d1ef5fddc09c,
             0x7beeaebb9dad9,
             0x058d30ba0acfb,
@@ -3908,8 +3910,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5b00972b79e5d,
             0x53d8d234c5daf,
             0x104bbd6814049,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x59a5fd67ff163,
             0x3a998ead0352b,
             0x083c95fa4af9a,
@@ -3925,8 +3927,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5b570c5d62455,
             0x30fb29e1e18c7,
             0x2570fb17c2791,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6a9550bb8245a,
             0x511f20a1a2325,
             0x29324d7239bee,
@@ -3942,8 +3944,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x56c07463efcb3,
             0x0728b6bfe6e91,
             0x08420edd5fcdf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0c34e04f410ce,
             0x344edc0d0a06b,
             0x6e45486d84d6d,
@@ -3959,8 +3961,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d28a48a5537a,
             0x56b8e5b040b99,
             0x4a7a4f2618991,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3b291af372a4b,
             0x60e3028fe4498,
             0x2267bca4f6a09,
@@ -3976,8 +3978,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x40acfc9ce385d,
             0x628bb99a45b1e,
             0x4f4bce4dce6bc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2616ec49d0b6f,
             0x1f95d8462e61c,
             0x1ad3e9b9159c6,
@@ -3993,8 +3995,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x61069f2156b8d,
             0x0eb26573b10af,
             0x389e740c9a9ce,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x578f6570eac28,
             0x644f2339c3937,
             0x66e47b7956c2c,
@@ -4010,8 +4012,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x229b1dcfbe5d8,
             0x3acc60a7b1327,
             0x6539a08915484,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4dbd414bb4a19,
             0x7930849f1dbb8,
             0x329c5a466caf0,
@@ -4027,10 +4029,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3ca4e693cff9b,
             0x3952cd45786fd,
             0x4cabc7bdec330,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x0a19c1a54a044,
             0x48ef7b3f77ef8,
             0x3c8a5c9287178,
@@ -4046,8 +4048,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7f98a55f43762,
             0x29245fd85d213,
             0x36ba82e721200,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x69d0a57274ed5,
             0x64c100962f91a,
             0x1577eb116ea00,
@@ -4063,8 +4065,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x70507d296d723,
             0x2c646547682a2,
             0x2c63bec3662d3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x18b3a8586f8bf,
             0x6d97632de134a,
             0x0e173ca7b9c6b,
@@ -4080,8 +4082,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4363d89006ff6,
             0x02f6cbb535f66,
             0x67cfd773a278b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7a9855a4e586a,
             0x48937d56fc5ab,
             0x074cf4d97e3de,
@@ -4097,8 +4099,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x118ee0efc0e4b,
             0x7768131027e68,
             0x3ec91a769eec6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x52fb7b0a3402f,
             0x17f6d3e9501f5,
             0x7e3aa9919857b,
@@ -4114,8 +4116,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x22116ce597b82,
             0x5478b72c6d517,
             0x357d397d5499d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5acb4194bfbf8,
             0x6375cb0532903,
             0x44dca8135df8f,
@@ -4131,8 +4133,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x59489f6e8faa9,
             0x1af3ae091ccc8,
             0x69be1343c2f2b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3bdac684b8de3,
             0x207f940e31057,
             0x25aaaa28bd31f,
@@ -4148,8 +4150,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x697941cfbefc8,
             0x6ca6bb16f586d,
             0x69607bd681bd9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x73bd49323a902,
             0x2cd658dca676f,
             0x1e14a9df086d5,
@@ -4165,10 +4167,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x23394c98d9478,
             0x292246c179014,
             0x3a31abfa36b57,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x7788f3f78d289,
             0x5942809b3f811,
             0x5973277f8c29c,
@@ -4184,8 +4186,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1cbf464acae43,
             0x15373e9576157,
             0x0edf493c85b60,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7c4d284764113,
             0x7fefebf06acec,
             0x39afb7a824100,
@@ -4201,8 +4203,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x31f595dc683cd,
             0x37a57745fd682,
             0x355bb12ab2617,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1dac75a8c7318,
             0x3b679d5423460,
             0x6b8fcb7b6400e,
@@ -4218,8 +4220,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6c747643cb582,
             0x2e20c0ad494e4,
             0x47c3871bbb175,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x65d50c85066b0,
             0x6167453361f7c,
             0x06ba3818bb312,
@@ -4235,8 +4237,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6275997219114,
             0x29bda8a67e6ae,
             0x473829a74f75d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1533aad3902c9,
             0x1dde06b11e47b,
             0x784bed1930b77,
@@ -4252,8 +4254,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x23bb5efdda82a,
             0x19fd4b632d3c6,
             0x7411a6054f8a4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2e53d18b175b4,
             0x33e7254204af3,
             0x3bcd7d5a1c4c5,
@@ -4269,8 +4271,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x655d5866e075c,
             0x2302bf3e64df8,
             0x3add88a5c7cd6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x298d459393046,
             0x30bfecb3d90b8,
             0x3d9b8ea3df8d6,
@@ -4286,8 +4288,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1e0cc1c08edad,
             0x673bdf8ad1f13,
             0x5620310cbbd8e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6b5f477e285d6,
             0x4ed91ec326cc8,
             0x6d6537503a3fd,
@@ -4303,10 +4305,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2627ee04c3c75,
             0x6ea90a647e7d1,
             0x6daaf723399b9,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6bbdd2cd13070,
             0x4bf0b41d3d035,
             0x37ffb2e58b90c,
@@ -4322,8 +4324,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5ab8e30f44a9f,
             0x4ee0132973469,
             0x79d739835a619,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d9920d591737,
             0x25d368d9ac439,
             0x626ff2a6fa907,
@@ -4339,8 +4341,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3ff8e18e1f7ab,
             0x2ccb0da38feab,
             0x31741195b745a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0ba683b02a047,
             0x2dfddf6d902ff,
             0x55b2f89408482,
@@ -4356,8 +4358,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1701d88416f05,
             0x46a0827b22cd3,
             0x567951295b4d3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x42eb30d4b497f,
             0x0d7379990e0e4,
             0x045bd147be58c,
@@ -4373,8 +4375,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4638a3b3b3f5e,
             0x1a9510af16e79,
             0x4599ee919b633,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x46d6b861ae579,
             0x21ed5d53b958e,
             0x095b530c6ac19,
@@ -4390,8 +4392,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d6205dbf9895,
             0x4de2993e8c0a5,
             0x65712585893fe,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x29f1bd708ee3f,
             0x0b5cc80fa1038,
             0x28fae9f772d68,
@@ -4407,8 +4409,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6c65752404f7f,
             0x2318d4b906c55,
             0x1bb9fe452ea98,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x66c95cc36747c,
             0x26d617861b9eb,
             0x1e5ebc0a50805,
@@ -4424,8 +4426,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3a67d00acdee1,
             0x34c3939fa8e5a,
             0x78a2a95823d75,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x23c425ef83207,
             0x279352696b69e,
             0x7f61fdeafe253,
@@ -4441,10 +4443,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x37400fe066f21,
             0x63a083c974d38,
             0x59ad4b7a6e28d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x304bfacad8ea2,
             0x502917d108b07,
             0x043176ca6dd0f,
@@ -4460,8 +4462,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5e71828f06eac,
             0x349ed07f0fffc,
             0x4468de2d7c2dd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2d8c6f86307ce,
             0x6286ba1850973,
             0x5e9dcb08444d4,
@@ -4477,8 +4479,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x565603ee419bb,
             0x6544456c61c46,
             0x58f29abfe79f2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x264bf710ecdf6,
             0x708c58527896b,
             0x42ceae6c53394,
@@ -4494,8 +4496,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0cca27f4b80d8,
             0x0c7c1f11b119e,
             0x701f25bb0caec,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0f6d97cbec113,
             0x4ce97fb7c93a3,
             0x139835a11281b,
@@ -4511,8 +4513,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x08a4d1ba13a2c,
             0x076348a0bf9ae,
             0x0e9b9cbb144ef,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x69bd55db1beee,
             0x6e14e47f731bd,
             0x1a35e47270eac,
@@ -4528,8 +4530,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x29fee5cbb689b,
             0x122665c178734,
             0x4167a4e6bc593,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x62665f8ce8fee,
             0x29d101ac59857,
             0x4d93bbba59ffc,
@@ -4545,8 +4547,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x202220f380842,
             0x2f276ba42e0ac,
             0x1176fc6e2dfe6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0e28949770eb8,
             0x5559e88147b72,
             0x35e1e6e63ef30,
@@ -4562,8 +4564,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5660a55030216,
             0x068f1199f11fb,
             0x4f2fad0116b90,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4d91db73bb638,
             0x55f82538112c5,
             0x6d85a279815de,
@@ -4579,10 +4581,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4a171012a05b2,
             0x1db92c74d5523,
             0x10b89ca604289,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4ded679d34aa0,
             0x01989b673facf,
             0x574643f302e7b,
@@ -4598,8 +4600,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x729a09d987c66,
             0x79312342a415b,
             0x293c778cefe07,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x795d6a11ff200,
             0x4562b02b922d8,
             0x54e56d72dc343,
@@ -4615,8 +4617,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5bf2375bff741,
             0x2c58bd7a7a557,
             0x4b0553b53cdba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5211b27c152d4,
             0x137a35ec737e0,
             0x1beae617b09a1,
@@ -4632,8 +4634,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5013e692d82a2,
             0x114ff6ad612e9,
             0x72e82d5e5505c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1cdfd69771d02,
             0x1ad9f7e2fc01b,
             0x2c4bb1d0409db,
@@ -4649,8 +4651,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7ac3c6f5de77f,
             0x06a5091772f9e,
             0x510df84b485a0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3c887c70ac15e,
             0x2ff7036e64496,
             0x5e3306ec3ce95,
@@ -4666,8 +4668,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1d84316791ccf,
             0x5520849fb1209,
             0x4e05e26ad0a1e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3c773e18fe6c0,
             0x35a790e4ca306,
             0x45aca0f8f11c4,
@@ -4683,8 +4685,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0d58f75eb586a,
             0x05759966c082f,
             0x15f6beae2ae34,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x20f7b9245e215,
             0x5bb3181b77753,
             0x082c083cda184,
@@ -4700,8 +4702,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7a79492f58bef,
             0x1ebebacb65506,
             0x6e8042ccb2b1b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0653616521f7e,
             0x712c407b742a6,
             0x17c21e598341a,
@@ -4717,10 +4719,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ff7de93c3f29,
             0x75bb7d4ea7463,
             0x0dcf2d679b624,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x141be5a45f06e,
             0x5adb38becaea7,
             0x3fd46db41f2bb,
@@ -4736,8 +4738,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x298008bf4ff94,
             0x3539171db961e,
             0x72214f63cc65c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5b7b9f43b29c9,
             0x149ea31eea3b3,
             0x4be7713581609,
@@ -4753,8 +4755,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3ec96891d2307,
             0x2f363fff22e03,
             0x00ba739e2ae39,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x426f5ea88bb26,
             0x33092e77f75c8,
             0x1a53940d819e7,
@@ -4770,8 +4772,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0a24c20cbc66d,
             0x4a2e9efe48681,
             0x05e1296846271,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7bbc8242c4550,
             0x59a06103b35b7,
             0x7237e4af32033,
@@ -4787,8 +4789,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x13be816aa1472,
             0x41964d3ad4bf8,
             0x006b52076b3ff,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x37e16b9ce082d,
             0x1882f57853eb9,
             0x7d29eacd01fc5,
@@ -4804,8 +4806,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7ba6a05200549,
             0x4f6ede4e22069,
             0x6b2a90af1a602,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3f3245bb2d80a,
             0x0e5f720f36efd,
             0x3b9cccf60c06d,
@@ -4821,8 +4823,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0a5a35dc197ed,
             0x3c80c06a53def,
             0x05b32c2b1cb16,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4a42c7ad58195,
             0x5c8667e799eff,
             0x02e5e74c850a1,
@@ -4838,8 +4840,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0ad6bcfb6cd45,
             0x375d1e8b02414,
             0x4fc079d27a733,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x48b440c86c50d,
             0x139929cca3b86,
             0x0f8f2e44cdf2f,
@@ -4855,10 +4857,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x71b12bfc24477,
             0x006a573a83075,
             0x3f8612966c870,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x7dffe638c7bf3,
             0x407116932aa53,
             0x6b409277cae79,
@@ -4874,8 +4876,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x565ad420da5f5,
             0x470748359ffde,
             0x02672b37dd3fb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a729398ca7f5,
             0x4af49093b7dd3,
             0x3151387ae7298,
@@ -4891,8 +4893,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1471ebc2200f3,
             0x0a5f8c3016fcc,
             0x0400f3a049e34,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a412a06e7b06,
             0x0a591a4ac05df,
             0x1ea471c519e15,
@@ -4908,8 +4910,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x733ab84128175,
             0x41014a9291375,
             0x0d794f8383eba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x44ce7a7a2e1ac,
             0x7df5a3716ef7c,
             0x57df26d047f64,
@@ -4925,8 +4927,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x32d0c169b0bab,
             0x533b12e360e63,
             0x7fc90fea93eb3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7deb59c7cb23d,
             0x52a650809d8a4,
             0x33cb1ea554e45,
@@ -4942,8 +4944,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4f794dfad80d0,
             0x581e2f3a8b9f2,
             0x73119fa08c12b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5b94d21f4774d,
             0x58f12f6e4ef08,
             0x15948aefd8bc5,
@@ -4959,8 +4961,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2622b7af6a96c,
             0x01b33dccefe4b,
             0x3f52c02852661,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0bf99eec416c6,
             0x2f53a5ece324b,
             0x37a92aeb22940,
@@ -4976,8 +4978,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4477d97e81ff1,
             0x7269bc6764f87,
             0x36853c69ab96d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3c0b0fac5e7be,
             0x0a9811b97c886,
             0x25e3e6dc92eba,
@@ -4993,10 +4995,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x198642f040b7e,
             0x71bdf84f17afd,
             0x681109bee0dcf,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x0fcfa36048d13,
             0x66e7133bbb383,
             0x64b42a8a45676,
@@ -5012,8 +5014,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x568919d460345,
             0x034c2e0ad1a27,
             0x4041943d9dba3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x17743a26caadd,
             0x48c9156f9c964,
             0x7ef278d1e9ad0,
@@ -5029,8 +5031,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x57fce5578f145,
             0x009220c142a71,
             0x1b4f92314359a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x73030a49866b1,
             0x2442be90b2679,
             0x77bd3d8947dcf,
@@ -5046,8 +5048,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x64facf4a20ead,
             0x365f7a2b9402a,
             0x020c526a758f3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1ef59f042cc89,
             0x3b1c24976dd26,
             0x31d665cb16272,
@@ -5063,8 +5065,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7ec4726ef1190,
             0x3bdd58bf512f8,
             0x4cfb7d7b304b8,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x699c29789ef12,
             0x63beae321bc50,
             0x325c340adbb35,
@@ -5080,8 +5082,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5a69c14e93c38,
             0x6e88980a4c599,
             0x2f98f71258592,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2ae444f54a701,
             0x615397afbc5c2,
             0x60d7783f3f8fb,
@@ -5097,8 +5099,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d2d3a4683aa2,
             0x7f9c6870efdef,
             0x298b8ce8aef25,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x272ea0a2165de,
             0x68179ef3ed06f,
             0x4e2b9c0feac1e,
@@ -5114,8 +5116,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2c895cf56a04f,
             0x6355149d54d52,
             0x71d62bdd465e1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5b5dab1f75ef5,
             0x1e2d60cbeb9a5,
             0x527c2175dfe57,
@@ -5131,10 +5133,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6b188ece62df1,
             0x4c66d36844971,
             0x4aebcc4547e9d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x1b204a059a445,
             0x54962f5a1e1bd,
             0x5e7155f8572d2,
@@ -5150,8 +5152,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5531bfe9ba883,
             0x03d6b30f9f3a1,
             0x5ecb72e6f1a34,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2e106e8e86997,
             0x7f31a12707fdd,
             0x01bafbe618ccd,
@@ -5167,8 +5169,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4932a00c50b42,
             0x7546da6ad0d3f,
             0x21aeba8b59250,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x53600f0087f23,
             0x73b4faaf08a70,
             0x07da181311861,
@@ -5184,8 +5186,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3c2395b331bb6,
             0x1b5efb0496758,
             0x4909b3e22c67c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x16676706ff64e,
             0x3a1b0d4a7ab34,
             0x1702e5842e54f,
@@ -5201,8 +5203,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x40482e5dce885,
             0x536e1c5732070,
             0x09ae23717b2b1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x38fa1ad32b1d0,
             0x37c4ef1648215,
             0x4f7a43fa6b3b4,
@@ -5218,8 +5220,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4bb31fc6edf81,
             0x6e415d3a396fa,
             0x03019b4f646f9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1b214e6b3dc6b,
             0x6b5afa5ecb5e1,
             0x0288ec0fdd5ce,
@@ -5235,8 +5237,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x60d00ab1596f8,
             0x19731edf67e8a,
             0x61722b4aef2e0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x07a5581cb0e3c,
             0x0db28892d3ad6,
             0x373687ca43fc0,
@@ -5252,8 +5254,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x61f656416da96,
             0x7b27974de025b,
             0x6beba1249add7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4ecb943f5a53b,
             0x3a0d811be4b87,
             0x625511e732698,
@@ -5269,10 +5271,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5a7425ce34290,
             0x3e1e21f676a50,
             0x0a1249fff7e58,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x08d9e7354b610,
             0x26b750b6dc168,
             0x162881e01acc9,
@@ -5288,8 +5290,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x59ceb81635960,
             0x18cf37693c764,
             0x06e1cd13b19ea,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3af629e5b0353,
             0x204f1a088e8e5,
             0x10efc9ceea82e,
@@ -5305,8 +5307,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4b18ce656a355,
             0x03f3466bc182c,
             0x30d0fded2e513,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4971e68b84750,
             0x52ccc9779f396,
             0x3e904ae8255c8,
@@ -5322,8 +5324,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x664cbb1571c44,
             0x6ff0736fa80b2,
             0x3bca0d2895ca5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x08eb69ecc01bf,
             0x5b4c8912df38d,
             0x5ea7f8bc2f20e,
@@ -5339,8 +5341,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7c4697d18c14c,
             0x231c890bba2a4,
             0x24ce0930542ca,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7a155fdf30b85,
             0x1c6c6e5d487f9,
             0x24be1134bdc5a,
@@ -5356,8 +5358,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5fd35a6ba4792,
             0x7b55e1de99de8,
             0x491b66dec0dcf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x04a8ed0da64a1,
             0x5ecfc45096ebe,
             0x5edee93b488b2,
@@ -5373,8 +5375,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1ddc18eac9ef0,
             0x54ce09e998dc2,
             0x530d4a82eb078,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x173456c9abf9e,
             0x7892015100dad,
             0x33ee14095fecb,
@@ -5390,8 +5392,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x510ec6a0758b1,
             0x0ed87df022109,
             0x02a4ec1921e1a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x06162f1cf795f,
             0x324ddcafe5eb9,
             0x018d5e0463218,
@@ -5407,10 +5409,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x45e6eb357923d,
             0x42c9b5edb746f,
             0x2ef517885ba82,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x436837c6da1e9,
             0x5e3f737b7c3d4,
             0x1774557e70626,
@@ -5426,8 +5428,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x71d0a8e420647,
             0x262595ca46ba3,
             0x37f33226d7fb4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x12553c821b11d,
             0x0483c603be672,
             0x1088bf59bb50b,
@@ -5443,8 +5445,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2db1ba0bf14da,
             0x7a95f40c187ee,
             0x556c7045827ba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x390022bf44406,
             0x7dff216a69729,
             0x3e1b4eaaf508d,
@@ -5460,8 +5462,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7509f3f963e93,
             0x0f5dad7e62eb7,
             0x6a5393281e1e1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x704fe149443cf,
             0x330cb9bbae1ff,
             0x47b46dd4f2b1b,
@@ -5477,8 +5479,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5ebea659fa2ca,
             0x45922049daf11,
             0x0d414bed8708b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x06a92294ac9e8,
             0x0baaaa8f7d031,
             0x5c5660c8c58ad,
@@ -5494,8 +5496,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2977b86139120,
             0x1693995b9a962,
             0x5d7c7cf1aa7cd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1013e9b73a562,
             0x2e91d84dc267a,
             0x51a01624973bd,
@@ -5511,8 +5513,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7cd946a94cf99,
             0x619f43295d7c3,
             0x0241800059d66,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x50c7dcf38ea01,
             0x016522f56c506,
             0x5c20bddf1b36f,
@@ -5528,8 +5530,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0036f2f2e9d11,
             0x3fc69dad1a39b,
             0x4aeabbe6f9ffd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x134bcc4a9c8f2,
             0x39159c5c6ed44,
             0x44682ebefe3f4,
@@ -5545,10 +5547,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x708c31d280675,
             0x30e34666ff646,
             0x7cfb7e3faf6b8,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6bffb305b2f51,
             0x5b112b2d712dd,
             0x35774974fe4e2,
@@ -5564,8 +5566,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x38bbb47ce4d96,
             0x1f0e7ba84d437,
             0x7dc43e35dc2aa,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x02a5c273e9718,
             0x32bc9dfb28b4f,
             0x48df4f8d5db1a,
@@ -5581,8 +5583,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x006ed255eccdc,
             0x6976538229a59,
             0x7f79823f9c30d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x41ff068f587ba,
             0x1c00a191bcd53,
             0x7b56f9c209e25,
@@ -5598,8 +5600,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x691751ec2d3da,
             0x23638ab6721c4,
             0x071a7d0ace183,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4355220e14431,
             0x0e1362a283981,
             0x2757cd8359654,
@@ -5615,8 +5617,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x45e635c436c60,
             0x28ef4a8d4d18b,
             0x6f5a9a7322aca,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d4eba3d944be,
             0x0100f15f3dce5,
             0x61a700e367825,
@@ -5632,8 +5634,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x47bdb64866889,
             0x59a7d048f8eec,
             0x6b5d76cbea46b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x141171e782522,
             0x6806d26da7c1f,
             0x3f31d1bc79ab9,
@@ -5649,8 +5651,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x64740f893f1ca,
             0x03aa408fbf684,
             0x3f81e38b8f70d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x37f355f17c824,
             0x07ae85334815b,
             0x7e3abddd2e48f,
@@ -5666,8 +5668,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7bbf871d17b78,
             0x75f796b7e8004,
             0x127c158bf0fa1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x28fc4ae51b974,
             0x26e89bfd2dbd4,
             0x4e122a07665cf,
@@ -5683,10 +5685,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7d994f140d4bb,
             0x1b6c404561854,
             0x302d92d205392,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x38b8b0df53c30,
             0x151cc1e1312af,
             0x15e5b78a871dc,
@@ -5702,8 +5704,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0034c15525f35,
             0x09b2a17be8dfa,
             0x4159f47f048d9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x515a8bbd24839,
             0x0f5f6056aae90,
             0x68a85fddc4a0d,
@@ -5719,8 +5721,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5374931b5e60a,
             0x0e1fd34a04210,
             0x71ab966fa3230,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x08a0702809955,
             0x5416878723621,
             0x01a1bb50ec9cf,
@@ -5736,8 +5738,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4c03e2a7f35c5,
             0x17cbaea309fb8,
             0x7a912faf60f54,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x74f8dfa2d5597,
             0x00a8ee26184a7,
             0x5ac4408979271,
@@ -5753,8 +5755,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x085ce1e0a2b10,
             0x1c23820bedef3,
             0x721627aefbac4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x097bc410b2f22,
             0x4f6b9f5089fa6,
             0x55f29d3c68176,
@@ -5770,8 +5772,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x032f5606262e8,
             0x1a8e7b9fcc1b9,
             0x67da12e6b8b56,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6f3d38ec8308c,
             0x58e3d7295656f,
             0x418aaf60a3f5f,
@@ -5787,8 +5789,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6cb1ca2e58d71,
             0x6e58aecd4df6c,
             0x49233ea3f3775,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x185fe1c9f249b,
             0x2b42466526f67,
             0x37d35893f5acb,
@@ -5804,8 +5806,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x46a60a58c5efa,
             0x596ed5dada19e,
             0x074d8d245287f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x075c6c0e31488,
             0x65c4406968903,
             0x4a0ed948650a6,
@@ -5821,10 +5823,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x459100de0987b,
             0x1caa20e050f17,
             0x5aea8e567a87d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x46fb6e4e0f177,
             0x53497ad5265b7,
             0x1ebdba01386fc,
@@ -5840,8 +5842,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x55e288fa7707b,
             0x5395fc3931d81,
             0x45b46c51361cb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x54ddd8a7fe3e4,
             0x2cecc41c619d3,
             0x43a6562ac4d91,
@@ -5857,8 +5859,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x20c921d812204,
             0x2dd843d3b32ce,
             0x4ae619387d8ab,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x17e44985bfb83,
             0x54e32c626cc22,
             0x096412ff38118,
@@ -5874,8 +5876,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3d995a550f43e,
             0x3556fb93a883d,
             0x135529b623b0e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x716bce22e83fe,
             0x33d0130b83eb8,
             0x0952abad0afac,
@@ -5891,8 +5893,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4d810d26a6b4a,
             0x5ede00d96b259,
             0x4f7e9c95905f3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0443d355299fe,
             0x39b7d7d5aee39,
             0x692519a2f34ec,
@@ -5908,8 +5910,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4f04488b06cf6,
             0x53aaa9e724a12,
             0x2a0a65314ef9c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x61acd3c1c793a,
             0x58b46b78779e6,
             0x3369aacbe7af2,
@@ -5925,8 +5927,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x28cb2241f893a,
             0x25b541e3c6772,
             0x121a307710aa2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1713ec77483c9,
             0x6f70572d5facb,
             0x25ef34e22ff81,
@@ -5942,8 +5944,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5936394d01741,
             0x4fba4281aef17,
             0x6b89069b20a7a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2fa8cb5c7db77,
             0x718e6982aa810,
             0x39e95f81a1a1b,
@@ -5959,10 +5961,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x006a53cad2d08,
             0x20d0150f7ba73,
             0x102f73bfde043,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6cba293a36247,
             0x4564d1faca6b1,
             0x2807226be3e61,
@@ -5978,8 +5980,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x46f32b7ce4840,
             0x3c1c58a038f91,
             0x4c817b4bf2344,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a057a40b4484,
             0x349ebed486827,
             0x3875872e930b8,
@@ -5995,8 +5997,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x610939e3b3d20,
             0x2b7ed75e981fe,
             0x72ad82a42e5ec,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0939167024bc3,
             0x5a92a05fb586d,
             0x17d2ca639a745,
@@ -6012,8 +6014,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x69fd456e1a693,
             0x6042507c2a969,
             0x19adeb7c303d7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5ba7d43c31794,
             0x7f26644a4d3a0,
             0x065d0e091c323,
@@ -6029,8 +6031,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x493e1fb4b1ec0,
             0x0eb16de91fa1d,
             0x6551afd77b090,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x24ce3a1d5c9ac,
             0x7a21fec8c2d14,
             0x74c59baedde8c,
@@ -6046,8 +6048,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3676534d4ff8f,
             0x5698ca675cb85,
             0x62fadd7cf9d03,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7bc61e7ce4594,
             0x536fba4cfc79a,
             0x59bbc9f35acd6,
@@ -6063,8 +6065,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0d684e61a5f9b,
             0x44be0577e02f7,
             0x15e80958b5f9d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1ed355bb061c4,
             0x5f28380e009ba,
             0x618d0390b7033,
@@ -6080,8 +6082,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x68e429c0bce89,
             0x1b1d991ecf966,
             0x7be0847b8774d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6f5af5307fa11,
             0x7bdad815e428c,
             0x6928fee05ff31,
@@ -6097,10 +6099,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x49d3f78a594df,
             0x4b30de8329f69,
             0x2f9a2c4476bd2,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4dae0b5511c9a,
             0x5257fffe0d456,
             0x54108d1eb2180,
@@ -6116,8 +6118,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x00a4cb765015e,
             0x36832337c7cc9,
             0x7b7ecc19da60d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x64a51a77cfa9b,
             0x29cf470ca0db5,
             0x4b60b6e0898d9,
@@ -6133,8 +6135,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x38dbb9124a509,
             0x350d0655a11f1,
             0x0e7ce2b0cdf06,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6fedfd94b70f9,
             0x2383f9745bfd4,
             0x4beae27c4c301,
@@ -6150,8 +6152,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7a261773596f3,
             0x7724d5f275d3a,
             0x7f0bc810d514d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x49dad737213a0,
             0x745dee5d31075,
             0x7b1a55e7fdbe2,
@@ -6167,8 +6169,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x40c872ca4ca7e,
             0x6f18094009e01,
             0x00011b44a31bf,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x61f696a0aa75c,
             0x38b0a57ad42ca,
             0x1e59ab706fdc9,
@@ -6184,8 +6186,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x39cae47a4af3a,
             0x0337c0b34d9c2,
             0x33fad52b2368a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4c8d0c422cfe8,
             0x760b4275971a5,
             0x3da95bc1cad3d,
@@ -6201,8 +6203,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2ea4912e29253,
             0x2b4643e68d25d,
             0x631eaf426bae7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x175b9a3700de8,
             0x77c5f00aa48fb,
             0x3917785ca0317,
@@ -6218,8 +6220,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x242a75c52acd4,
             0x5934480220d10,
             0x7b04715f91253,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6c280c4e6bac6,
             0x3ada3b361766e,
             0x42fe5125c3b4f,
@@ -6235,10 +6237,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6580e53c74686,
             0x5eda104673f74,
             0x16234191336d3,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5d1fd3d578bbe,
             0x658650c2110a5,
             0x33889ccad9739,
@@ -6254,8 +6256,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x54e51ca0486ab,
             0x28d52ee0977bd,
             0x07fd47065e453,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x211559ae8e7c3,
             0x532891054a608,
             0x6094393ca06c8,
@@ -6271,8 +6273,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2208cf0cc0181,
             0x1b2149b88cc8d,
             0x291884363d4ed,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x537c3bc1ab6eb,
             0x269aaf4481f73,
             0x29787d80af851,
@@ -6288,8 +6290,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2bfedb9702315,
             0x6c4ef96db0523,
             0x579155c1f856f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x16b630817e7a6,
             0x46786a204d6be,
             0x33bc8060231a4,
@@ -6305,8 +6307,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x29572608c74b6,
             0x2fb05bebb2b71,
             0x3e955cd82aa49,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1f3ef61bb3a3f,
             0x4a5d72327d567,
             0x3047dd23ad001,
@@ -6322,8 +6324,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7e6c2ae0bbabf,
             0x6ddb083edb168,
             0x0b6baac3b4358,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2bad63700a93b,
             0x27b4ef26e6409,
             0x4eadc26f8008f,
@@ -6339,8 +6341,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0372cc01d2150,
             0x591d0a2fdbd9f,
             0x10843f1b43803,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7672de324689b,
             0x5b67295303aad,
             0x5a33fb7476a2b,
@@ -6356,8 +6358,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x730acb17cf2e3,
             0x3388c54b0de99,
             0x710045fb3a9af,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7c862059d699e,
             0x4334c33cd3407,
             0x608f7ac8dc33e,
@@ -6373,10 +6375,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5005a374de6ac,
             0x47226ac62bf02,
             0x566256628442d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x19cd61ff38640,
             0x060c6c4b41ba9,
             0x75cf70ca7366f,
@@ -6392,8 +6394,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3880584c10909,
             0x4fe20000a261d,
             0x5721896d248e4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x55091a1d0da4e,
             0x4f6bfc7c1050b,
             0x64e4ecd2ea9be,
@@ -6409,8 +6411,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x588e8f11f330b,
             0x3d16e694dc26e,
             0x3ec2ab590288c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x13a09ae32d1cb,
             0x3e81eb85ab4e4,
             0x07aaca43cae1f,
@@ -6426,8 +6428,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2b97c78680800,
             0x7afdfdd34e6dd,
             0x730548b35ae88,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3094ba1d6e334,
             0x6e126a7e3300b,
             0x089c0aefcfbc5,
@@ -6443,8 +6445,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4f907fd9a6312,
             0x40fd3c737d29b,
             0x7656278950ef9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x073a3ea86cf9d,
             0x6e0e2abfb9c2e,
             0x60e2a38ea33ee,
@@ -6460,8 +6462,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x779bccebfab44,
             0x3aea93f4d6909,
             0x1e79cb358188f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x153d8f5e08181,
             0x08533bbdb2efd,
             0x1149796129431,
@@ -6477,8 +6479,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x30725bf977786,
             0x10a5c1635a053,
             0x16d87a411a212,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4d5e2d54e0583,
             0x2e5d7b33f5f74,
             0x3a5de3f887ebf,
@@ -6494,8 +6496,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0378149f47943,
             0x69f3be32b4f29,
             0x45882fe1534d6,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x49929943c6fe4,
             0x4347072545b15,
             0x3226bced7e7c5,
@@ -6511,10 +6513,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5771b8754850f,
             0x48dd9df1461c8,
             0x6739687e73271,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5aad0c9cb971f,
             0x533faa945319c,
             0x6be6de0455aaa,
@@ -6530,8 +6532,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1550500e31583,
             0x6b8a802711467,
             0x042418a103429,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x04c6f20816247,
             0x6dc6dfaf26b1d,
             0x521361636caca,
@@ -6547,8 +6549,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6db93ad54e4fd,
             0x751c88694084b,
             0x1ad4548d9d479,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7e66d0fe9fed3,
             0x0038b0f21340d,
             0x7e6254ea1cce9,
@@ -6564,8 +6566,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5e0bf6bab99f0,
             0x0494bcc5ef859,
             0x651e3201fd074,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a4a01efcae9e,
             0x5db86115294af,
             0x00f2cb9da7d2f,
@@ -6581,8 +6583,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x10c37e5f6ba55,
             0x7dac1905506eb,
             0x667282652c4a2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0b6e02946db23,
             0x34f64a756f5b5,
             0x375216c703394,
@@ -6598,8 +6600,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0e93d2c013620,
             0x68a1deb550ec4,
             0x4db9a3a6dfd9f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x300bbcbb77c68,
             0x5523e2f093b2b,
             0x0a366cf76f211,
@@ -6615,8 +6617,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x229967df6481c,
             0x11af339887c48,
             0x50fac2a6efdf0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x31c86f6f449bc,
             0x143e1569ba52b,
             0x239547546cba1,
@@ -6632,8 +6634,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x304310050c4ee,
             0x6adb97adaf274,
             0x7cbfb19936adc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x13a7acc36e6e0,
             0x46fab0dddb1cf,
             0x387d393e7eade,
@@ -6649,10 +6651,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x675b7e95eddb2,
             0x249b194eda207,
             0x5ef43e586a571,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5cc9dc80c1ac0,
             0x683671486d4cd,
             0x76f5f1a5e8173,
@@ -6668,8 +6670,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2c9658076b1bd,
             0x5a581e63010ff,
             0x5a5f887e83674,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x628d3a0a643b9,
             0x01cd8640c93d2,
             0x0b7b0cad70f2c,
@@ -6685,8 +6687,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x098e0459cc075,
             0x4df5ead6c7c1b,
             0x6a21e6cd4fd5e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x129126699b2e3,
             0x0ee11a2603de8,
             0x60ac2f5c74c21,
@@ -6702,8 +6704,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x685bae149e3c3,
             0x0bcd601a4e930,
             0x0eafb03790e52,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0805e0f75ae1d,
             0x464cc59860a28,
             0x248e5b7b00bef,
@@ -6719,8 +6721,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x64d82abcdd83a,
             0x3c78ec172e327,
             0x62d5221b7f946,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5d4263af77a3c,
             0x23fdd2289aeb0,
             0x7dc64f77eb9ec,
@@ -6736,8 +6738,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7b5318887e5c3,
             0x49f6d491a5be1,
             0x5e72365c7bee0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x339062f08b33e,
             0x4bbf3e657cfb2,
             0x67af7f56e5967,
@@ -6753,8 +6755,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x140ed1d9a2108,
             0x02522333bc2af,
             0x0e34398f4a064,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x30b093e4b1928,
             0x1ce7e7ec80312,
             0x4e575bdf78f84,
@@ -6770,8 +6772,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x79a527921ee5f,
             0x74bfccb3e817e,
             0x780de72ec8d3d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7eaf300f42772,
             0x5455188354ce3,
             0x4dcca4a3dcbac,
@@ -6787,10 +6789,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x39768b8523049,
             0x43394c8fbfdbd,
             0x467d201bf8dd2,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x79d56296bc318,
             0x29b02a5ccae8b,
             0x0e7a73a64d603,
@@ -6806,8 +6808,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x092d5c871397b,
             0x5632d9873883a,
             0x6e6b9de84c4f4,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x45f10f80cb088,
             0x38adc842a2d6f,
             0x3be6711cdad53,
@@ -6823,8 +6825,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x58be78e20738c,
             0x6a461da8a782d,
             0x66ed5dd5bec10,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5f3c9cbca047d,
             0x17e8aa5ed7e15,
             0x1cd7e4e070ecb,
@@ -6840,8 +6842,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3e782780f4b64,
             0x62813a94d517e,
             0x0840bef29d34b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4e06b7f37e4eb,
             0x0febd2d9959aa,
             0x565f73a33057e,
@@ -6857,8 +6859,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x52834d61825d5,
             0x192a74d89f7c4,
             0x25a83cac5753d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x766293952b6e2,
             0x1c12684cf73e1,
             0x027fb70cf6d78,
@@ -6874,8 +6876,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2f037f8881431,
             0x38ed3d13c4294,
             0x5e82770a1a1ee,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2e80a42339c74,
             0x4d4ffff5cbd00,
             0x10232b8d05d45,
@@ -6891,8 +6893,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x16ba46081f0bb,
             0x69f1309ec6d99,
             0x7a325d1727741,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x27d017e2a076a,
             0x3e2c6c92bdd9a,
             0x648cf975e21a2,
@@ -6908,8 +6910,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1c604e0626153,
             0x74dd20e1162c9,
             0x27ad5538a43a5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x27d638e47077c,
             0x42414380b396b,
             0x7b7f73236dd4d,
@@ -6925,10 +6927,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6a93b98f4e1bb,
             0x395640bd6ac5e,
             0x23be8d554fe73,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6f4bd567ae7a9,
             0x65ac89317b783,
             0x07d3b20fd8932,
@@ -6944,8 +6946,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7be643bc609e2,
             0x149c12ad9e878,
             0x5a758ca390c5f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0918b1d61dc94,
             0x0d350260cd19c,
             0x7a2ab4e37b4d9,
@@ -6961,8 +6963,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7ec57f4019c34,
             0x34e082e1fa524,
             0x2698ca635126a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5702f5e3dd90e,
             0x31c9a4a70c5c7,
             0x136a5aa78fc24,
@@ -6978,8 +6980,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3351e1c728a12,
             0x10b9f69932fe3,
             0x6b43fd01cd1fd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x742583e760ef3,
             0x73dc1573216b8,
             0x4ae48fdd7714a,
@@ -6995,8 +6997,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7efcdce3d64e4,
             0x64f6d455c4b4c,
             0x3db5632fea34b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x190b1829825d5,
             0x0e7d3513225c9,
             0x1c12be3b7abae,
@@ -7012,8 +7014,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4566a939ded0d,
             0x66063e716e0b7,
             0x45eafdc1f4d70,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x64624cfccb1ed,
             0x257ab8072b6c1,
             0x0120725676f0a,
@@ -7029,8 +7031,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x55ebbeaf95c01,
             0x46db060903f8a,
             0x2605889126621,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x18e3cc676e542,
             0x26079d995a990,
             0x04a7c217908b2,
@@ -7046,8 +7048,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3067f4cdbc58d,
             0x20452da697937,
             0x62ecb2baa77a9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x72836afb62874,
             0x0af3c2094b240,
             0x0c285297f357a,
@@ -7063,10 +7065,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x656533be91d60,
             0x6ae016c00a89f,
             0x3ddbc2a131c05,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x35ac2004a35d1,
             0x0674cc0f87f6e,
             0x4a35664c7783d,
@@ -7082,8 +7084,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x623afac0446cd,
             0x5e6a4496b3637,
             0x770eadb16508f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3b681a05071b9,
             0x346b25fe75e3a,
             0x2079038881d96,
@@ -7099,8 +7101,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x310f7cd0ede78,
             0x36019f0045e27,
             0x06c1b840f0756,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x69e7f9b02805c,
             0x14a8fa2c80d3d,
             0x10c25a32ffe0a,
@@ -7116,8 +7118,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5bbeba532e9af,
             0x65c8e820b45a8,
             0x5ea1391043982,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x33be4d5d3b002,
             0x32d4139100de5,
             0x2f31332bfb0cf,
@@ -7133,8 +7135,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7eef96a26832c,
             0x0833ce54aa984,
             0x0c626616cd7fc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7c379fbf454b1,
             0x61e3496ee31fb,
             0x34d64551696a5,
@@ -7150,8 +7152,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1d7a0802b6b6d,
             0x373907dfefe64,
             0x1cf2bea80c220,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x56e1a02c0412f,
             0x07b6b1d1fd305,
             0x2c62f0243e932,
@@ -7167,8 +7169,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x68df01ed0680a,
             0x186df8cfacc5d,
             0x6a12b8acde484,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3dd801aaeeb5f,
             0x5582a310e2f27,
             0x484dad0028a82,
@@ -7184,8 +7186,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x411a8b800b5b2,
             0x1e8c36e4ffc95,
             0x760360928b049,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x108e5695a0b05,
             0x515a6f4717686,
             0x54dce05b2c03b,
@@ -7201,10 +7203,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7b38b8925de77,
             0x01cc4d0c05dea,
             0x13f098a3cec8e,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x257a22796bb14,
             0x6f360fb443e75,
             0x680e47220eaea,
@@ -7220,8 +7222,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0f231e296b3f6,
             0x684a357c84693,
             0x61d0633c9bca0,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x328bcf8fc73df,
             0x3b4de06ff95b4,
             0x30aa427ba11a5,
@@ -7237,8 +7239,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x43a0b3fa23c66,
             0x76e07388b820a,
             0x79b9bbb9dd95d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x17dae8e9f7374,
             0x719f76102da33,
             0x5117c2a80ca8b,
@@ -7254,8 +7256,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x39916eb851802,
             0x57917555cc538,
             0x3981f39e58a4f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5dfa56de66fde,
             0x0058809075908,
             0x6d3d8cb854a94,
@@ -7271,8 +7273,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3a939c7e84d15,
             0x234c4227e39e0,
             0x632d9a1a593f2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1fd11ed0c84a7,
             0x021b3ed2757e1,
             0x73e1de58fc1c6,
@@ -7288,8 +7290,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x17e6996914e01,
             0x7b1f0ce7fcf80,
             0x34fcf74475481,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x31dab78cfaa98,
             0x4e3216e5e54b7,
             0x249823973b689,
@@ -7305,8 +7307,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x20a8ac19a7697,
             0x539fab2cc72d9,
             0x56c088f1ede20,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x35fac24f38f02,
             0x7d75c6197ab03,
             0x33e4bc2a42fa7,
@@ -7322,8 +7324,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3bcc5d0bd274a,
             0x5b284b8d2d5ad,
             0x6e5e31025969e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4fb0e63066222,
             0x130f59747e660,
             0x041868fecd41a,
@@ -7339,10 +7341,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2653e68170f7c,
             0x64cdee3c55ed6,
             0x26549fa4efe3d,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x3bc17f75396b9,
             0x2fa5f0ce8c09b,
             0x4faaf19a79a8b,
@@ -7358,8 +7360,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x41ae01c24435b,
             0x11aa31a5566ad,
             0x6a39e6356944f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1965774049e9d,
             0x4331fc6a563b4,
             0x148da9bef35ba,
@@ -7375,8 +7377,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7eb9e5abd0a88,
             0x7a8907ded6e2e,
             0x241e246b06bf9,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2fc9a6280bbb8,
             0x25e807b012fd5,
             0x7f234808a9c3c,
@@ -7392,8 +7394,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4617e8f963ec5,
             0x418340a997532,
             0x1fdd6c3b034a7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3a6a52dd8f7a9,
             0x187dfb957f382,
             0x023ded4b6ec7e,
@@ -7409,8 +7411,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7eee44b4892cb,
             0x7d5b01ae4e482,
             0x42d7a91274429,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x48947933da5bc,
             0x1d85d2f3d9534,
             0x796b131296248,
@@ -7426,8 +7428,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x24a299bd0a885,
             0x1162911f114ed,
             0x063f46ba6d38f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x43cb737346921,
             0x0e7191288e730,
             0x114c1fa9d1fec,
@@ -7443,8 +7445,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6609969cb1f4e,
             0x201aa39f4465e,
             0x7324aa515921b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3f6dae82354cb,
             0x556cae34db5a4,
             0x638df45a58940,
@@ -7460,8 +7462,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6f975b96ce810,
             0x781626c530e58,
             0x40fb897bd8861,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6d8475ab10761,
             0x40dfa26e8dcaf,
             0x40958c9c50d78,
@@ -7477,10 +7479,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0fd90277b983c,
             0x425065b44499c,
             0x6183c565f6ff4,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x68549af3f666e,
             0x09e2941d4bb68,
             0x2e8311f5dff3c,
@@ -7496,8 +7498,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7cb03c4bf5455,
             0x68a8ba9917e98,
             0x1fa1d01d861e5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4ac00d1df94ab,
             0x3ba2101bd271b,
             0x7578988b9c4af,
@@ -7513,8 +7515,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x58e24ca924f69,
             0x7a246bbe76456,
             0x1f426b701b864,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x635c891a12552,
             0x26aebd38ede2f,
             0x66dc8faddae05,
@@ -7530,8 +7532,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ee005ef99dc7,
             0x4aa9172b231cc,
             0x7b6dd61eb772a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0abf9ab01d2c7,
             0x3880287630ae6,
             0x32eca045beddb,
@@ -7547,8 +7549,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3596bc610e975,
             0x7a80c0ddb9f5e,
             0x398d93e5c4c61,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x77c60d2e7e3f2,
             0x4061051763870,
             0x67bc4e0ecd2aa,
@@ -7564,8 +7566,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6d3a5d6485c62,
             0x4839466e923c0,
             0x51caf30c6fcdd,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2f99a18ac54c7,
             0x398a39661ee6f,
             0x384331e40cde3,
@@ -7581,8 +7583,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x27138883747bf,
             0x2f52ae53a90e8,
             0x5fd14fe958eba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2fe5ebf93cb8e,
             0x226da8acbe788,
             0x10883a2fb7ea1,
@@ -7598,8 +7600,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x15eb0a5d5cc19,
             0x05209b3929d5a,
             0x2f59bcbc86b47,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d560b691c301,
             0x7f5bafce3ce08,
             0x4cd561614806c,
@@ -7615,10 +7617,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6d721910b1538,
             0x3321a95a6417e,
             0x13e9004a8a768,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x284c5806b467c,
             0x77cebac0f63cc,
             0x5e3498b17da65,
@@ -7634,8 +7636,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x739221dd8bf2b,
             0x7d9bb8ff5e636,
             0x343062158ff05,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x219072a7b31b4,
             0x6b54af002df9c,
             0x51e4c9135eb71,
@@ -7651,8 +7653,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x428145ff65741,
             0x1af54c091bb42,
             0x33384cbabb7f3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4627a26218b8d,
             0x3f8f5018c2677,
             0x4fa7b9baa02c8,
@@ -7668,8 +7670,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x699f0dbb25ebc,
             0x58093735a8311,
             0x5cf0e856f3d4f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6ce313db342a8,
             0x37085b6fdd7d5,
             0x5fc4fbf2e8d8d,
@@ -7685,8 +7687,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x43ef5d819ece7,
             0x4828c92e4d300,
             0x6df9b575cc740,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7c35b48cade41,
             0x3f646504e1d9b,
             0x2806da9aa211c,
@@ -7702,8 +7704,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2baeb89e8908e,
             0x71792662e181c,
             0x50c356afdc5da,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x59cdf1b31b964,
             0x0b194a35e79fd,
             0x2307e13d21aa6,
@@ -7719,8 +7721,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x73c000ddb32d8,
             0x0755209965df2,
             0x3f93d82354f00,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x412d179e14978,
             0x6777d7febdd55,
             0x18f389ffe48ff,
@@ -7736,8 +7738,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5740db0422d85,
             0x7a8106cc365b5,
             0x655957b9fee2a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1409bd002d0ac,
             0x0b6b99b34d7b8,
             0x37a17b1999809,
@@ -7753,10 +7755,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3ca17888a25d8,
             0x52aea67062a67,
             0x30408c048a146,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x600c9193b877f,
             0x21c1b8a0d7765,
             0x379927fb38ea2,
@@ -7772,8 +7774,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x25af71aa744ec,
             0x41af0cb8aaba3,
             0x2cf8a4e891d5e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5487e17d06ba2,
             0x3872a032d6596,
             0x65e28c09348e0,
@@ -7789,8 +7791,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x67aff53c3b982,
             0x20ea610da9628,
             0x6011aadfc5459,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6d0c802cbf890,
             0x141bfed554c7b,
             0x6dbb667ef4263,
@@ -7806,8 +7808,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x27c8d4b746ab8,
             0x0f8893f02210c,
             0x15596b3ae5710,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x731167e5124ca,
             0x17b38e8bbe13f,
             0x3d55b942f9056,
@@ -7823,8 +7825,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5274bad2160fe,
             0x1b6041d58d12a,
             0x32fcaa6e4687a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7a4732787ccdf,
             0x11e427c7f0640,
             0x03659385f8c64,
@@ -7840,8 +7842,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x51061b78a23ad,
             0x14999acb54501,
             0x7b4917007ed66,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x41b28dd53a2dd,
             0x37be85f87ea86,
             0x74be3d2a85e41,
@@ -7857,8 +7859,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x751e7667b43f5,
             0x6261755da5f3e,
             0x02c70bf52b68e,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x532bf458d72e1,
             0x40f96e796b59c,
             0x22ef79d6f9da3,
@@ -7874,8 +7876,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7c34aa4fbc003,
             0x7d74e4e5cac24,
             0x1cc37f43441b2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x656f1c9ceaeb9,
             0x7031cacad5aec,
             0x1308cd0716c57,
@@ -7891,10 +7893,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x319c98ba6f40c,
             0x2e84b03a36ec7,
             0x05911b9f6ef7c,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x18980c5fe9f94,
             0x52e2dfab90038,
             0x656821b35959d,
@@ -7910,8 +7912,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6e04d8277a6ea,
             0x53155db914e5a,
             0x44e2017a6fbeb,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x02cf3b6ca6ecd,
             0x7c31e941850ff,
             0x013955d603e24,
@@ -7927,8 +7929,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4eafbac0c9997,
             0x3031606197883,
             0x6a882014cd7b8,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x1d17caf4feb6e,
             0x0566754947a22,
             0x2d1b0c0142ee9,
@@ -7944,8 +7946,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4cd4d0e8f91bd,
             0x35498a26fe436,
             0x3a96559e7c421,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3896880baaa52,
             0x09e50b281c892,
             0x15122d93262bf,
@@ -7961,8 +7963,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6ba0d9bd5751a,
             0x0b2f837f662c6,
             0x588657668190d,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x034f03de25cc3,
             0x5dad02a92d7eb,
             0x207a24ae21f22,
@@ -7978,8 +7980,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x2013c1cbb33dc,
             0x2738d760f8be0,
             0x0d96bc031856f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x534b0cc7505e1,
             0x682d86a51163a,
             0x58b0a74cb3400,
@@ -7995,8 +7997,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x31f8cd6efa643,
             0x7c47fb8beb725,
             0x4c5cddb325f39,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x50967e7a9f902,
             0x789eb68cfcaee,
             0x5dee918b0dff7,
@@ -8012,8 +8014,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4f2bf439babfa,
             0x1a311e1422c2b,
             0x46b9476f4ff97,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5505c0d58359f,
             0x0ff85188d6242,
             0x7a99938a8804f,
@@ -8029,10 +8031,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x72856c4c7802a,
             0x763a905442bc1,
             0x06aab9875accb,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x1acf3512eeaef,
             0x2639839692a69,
             0x669a234830507,
@@ -8048,8 +8050,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0251bc9892bbc,
             0x24eab9bffcc5a,
             0x675f4de133817,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7f6d93bdab31d,
             0x1f3aca5bfd425,
             0x2fa521c1c9760,
@@ -8065,8 +8067,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4008e813f2da7,
             0x640272f8e0c3a,
             0x1c06de9e55eda,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x52b40ff6d69aa,
             0x31b8809377ffa,
             0x536625cd14c2c,
@@ -8082,8 +8084,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x00dc96fe71278,
             0x55f2784e63eb8,
             0x373cad3a26091,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6a8fb89ddbbad,
             0x78c35d5d97e37,
             0x66e3674ef2cb2,
@@ -8099,8 +8101,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4c466e7d09cb2,
             0x6fa5b95d203dd,
             0x63550a334a254,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2584572547b49,
             0x75c58811c1377,
             0x4d3c637cc171b,
@@ -8116,8 +8118,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x62ace697d8e15,
             0x266b8292ab075,
             0x68436a0665c9c,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6d317e820107c,
             0x090815d2ca3ca,
             0x03ff1eb1499a1,
@@ -8133,8 +8135,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4b47b2a423c82,
             0x688d7e57ac42d,
             0x1cb4b5a678f87,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4aa62a2a007e7,
             0x61e0e38f62d6e,
             0x02f888fcc4782,
@@ -8150,8 +8152,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7254fefe5a57a,
             0x67ae2c560a7df,
             0x3c31be1b369f1,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0bc93f9cb4272,
             0x3f8f9db73182d,
             0x2b235eabae1c4,
@@ -8167,10 +8169,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6877c9eec7f52,
             0x3beb9ebe1b66d,
             0x26b44cd91f287,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x4842db0285f37,
             0x208fdf91bf5e8,
             0x0825e6a1d4c62,
@@ -8186,8 +8188,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0f7bc392f6d6b,
             0x43bbc14d6966b,
             0x078fc54975fd3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x04b5bb833a98a,
             0x585a986661c40,
             0x2b3a44d11dd77,
@@ -8203,8 +8205,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x562e26fc00516,
             0x4d713392fde1b,
             0x4325e4aa73a71,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4629acf69f59d,
             0x1dbab577e9da4,
             0x2cb59eca92873,
@@ -8220,8 +8222,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x62e8f93613968,
             0x21bbc121c3b83,
             0x77ed1eb4184ee,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x543f89e92ed1a,
             0x55fc8e338c30b,
             0x3c0fd3ec1287b,
@@ -8237,8 +8239,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5ebdff75c9197,
             0x6813421de7ee4,
             0x0524b42b55eac,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x0dcad9b829eac,
             0x516beaf3a1783,
             0x4e108cc8eb9f4,
@@ -8254,8 +8256,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x42ad495a125d8,
             0x2a334c2ef60cb,
             0x53045e89dcb1f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x23cde8d45fe12,
             0x31c889c5a509b,
             0x5f8d662f50b08,
@@ -8271,8 +8273,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x164c9bb79a232,
             0x45d1fe2474b0e,
             0x0b2e73ca15c9b,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7bfaf79c03a55,
             0x0a9976b59e1c7,
             0x4f78e7cc1debc,
@@ -8288,8 +8290,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1ae29365580f9,
             0x6e4c1932cd391,
             0x5dd689091f8ee,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x22591a5313084,
             0x5dac4e10e43a0,
             0x42ff48328b52a,
@@ -8305,10 +8307,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x14beb617886b7,
             0x5e0f4aed9f9ab,
             0x0822b5378f08e,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x7f29362730383,
             0x7fd7951459c36,
             0x7504c512d49e7,
@@ -8324,8 +8326,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x42f92d59b2fb0,
             0x1752c40009c07,
             0x08e68e9ff62ce,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x509d50ab8f2f9,
             0x1b8ab247be5e5,
             0x5d9b2e6b2e486,
@@ -8341,8 +8343,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5d46d42965406,
             0x7746106989f9f,
             0x19a1e353c0ae2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x172cdd596bdbd,
             0x0731ddf881684,
             0x10426d64f8115,
@@ -8358,8 +8360,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x1720dd51bf445,
             0x5ae662faf9821,
             0x412295a2b87fa,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x55261e293eac6,
             0x06426759b65cc,
             0x40265ae116a48,
@@ -8375,8 +8377,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x32b32c55c55b6,
             0x2f9165f9347a3,
             0x6b34be9bc33ac,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x469656571f2d3,
             0x0aa61ce6f423f,
             0x3f940d71b27a1,
@@ -8392,8 +8394,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x39db07c520c90,
             0x6f41e9b77efe1,
             0x08af5b784e4ba,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x314d289cc2c4b,
             0x23450e2f1bc4e,
             0x0cd93392f92f4,
@@ -8409,8 +8411,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7974f348af30a,
             0x6e6724ef19c7c,
             0x480a5efbc13e2,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x14ce442ce221f,
             0x18980a72516cc,
             0x072f80db86677,
@@ -8426,8 +8428,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x289e3584693f9,
             0x04a7857b309a7,
             0x545b585d14dda,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x4e4d0e3b321e1,
             0x7451fe3d2ac40,
             0x666f678eea98d,
@@ -8443,10 +8445,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x4ebe81572b9a8,
             0x21b7f5d61694a,
             0x1c0fa01a36371,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x6e5e854c53fae,
             0x02569e7fe9823,
             0x2d9e9c9a82c1b,
@@ -8462,8 +8464,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5256d6018081d,
             0x046ea9dec0961,
             0x08706c9b865f5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x11b4138b41246,
             0x24df3584d7993,
             0x72eaef490ee71,
@@ -8479,8 +8481,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x198f972e5cd2b,
             0x059a0e1ff6833,
             0x0ecfedf8e8e71,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x77463e9403762,
             0x5d1bf99392e89,
             0x793378fde6a37,
@@ -8496,8 +8498,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x42db31ea5299a,
             0x467a360d3bd27,
             0x4236ccffeb733,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x02dbfda777df6,
             0x1817306d3c77b,
             0x430da65c6c5df,
@@ -8513,8 +8515,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0aa2118c9fb18,
             0x5b54e1a391856,
             0x77de29fc11ffe,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x6138fecced2ca,
             0x27d52c773506b,
             0x0583a9a327abc,
@@ -8530,8 +8532,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5b0af94d1699e,
             0x45922cbc4e87f,
             0x62f882651e70a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x22986698a19e0,
             0x42e9af14e2db0,
             0x32c7d1f726087,
@@ -8547,8 +8549,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3056a94421f3c,
             0x610c72930d8b3,
             0x2d5b2d842ed24,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7d13d196ac533,
             0x59b7017c56bd6,
             0x3d6b890ddc8d3,
@@ -8564,8 +8566,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x62b73a5bd7d41,
             0x601f6b9f0f4b6,
             0x27c3da1e1d8cc,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x02e71630ef9f6,
             0x0656c99dc0506,
             0x58a4afb0b5288,
@@ -8581,10 +8583,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x110859a1bc8e8,
             0x3159ed6c68697,
             0x04a8933cab768,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x02b0e8c936a50,
             0x6b83b58b6cd21,
             0x37ed8d3e72680,
@@ -8600,8 +8602,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x553ea38822706,
             0x5a17c24cfc88c,
             0x1fba218aef40a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x657043e7b0194,
             0x5c11b55efe9e7,
             0x7737bc6a074fb,
@@ -8617,8 +8619,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x26ac2acb81e05,
             0x09d8c98ce3b79,
             0x25e17fe4d50ac,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x77ff576f121a7,
             0x4e5f9b0fc722b,
             0x46f949b0d28c8,
@@ -8634,8 +8636,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x611835132d528,
             0x5f24b8eb48a57,
             0x559d504f7f6b7,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x091e7f6d266fd,
             0x36060ef037389,
             0x18788ec1d1286,
@@ -8651,8 +8653,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x0c91766e7b78f,
             0x0aa0f55a138ec,
             0x4a3961e2c918a,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x7d644f3233f1e,
             0x1c69f9e02c064,
             0x36ae5e5266898,
@@ -8668,8 +8670,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x79cf88cc239b8,
             0x2cb9c306cf8db,
             0x595760d5b508f,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2cbebfd022790,
             0x0b8822aec1105,
             0x4d1cfd226bccc,
@@ -8685,8 +8687,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x32ec0eb48af05,
             0x18f9391f9b77c,
             0x70f029ecf0c81,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2afaa5e10b0b9,
             0x61de08355254d,
             0x0eb587de3c28d,
@@ -8702,8 +8704,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x38714adc34e0c,
             0x4f26f0e298e30,
             0x272224512c7de,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3bb8a42a975fc,
             0x6f2d5b46b17ef,
             0x7b6a9223170e5,
@@ -8719,10 +8721,10 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x6925ee7ae1238,
             0x4af9281d0e832,
             0x0fef911191df8,
-        ],
+        ]),
     ],
     [
-        [
+        Niels::from_limbs([
             0x5dcb85b1c16b7,
             0x5078f64f4ad56,
             0x5545efa5303f3,
@@ -8738,8 +8740,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5c1bfbc568231,
             0x06abd78e3532f,
             0x6345fa78f03a3,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x3cbe9bdd8f0a4,
             0x37fa2ee60527a,
             0x45ea1d76c54b0,
@@ -8755,8 +8757,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x5e4031203b78d,
             0x7d0e4401c6669,
             0x2c5fc0231ec31,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2e4d102456e65,
             0x0395a8f723884,
             0x2dbff761d052b,
@@ -8772,8 +8774,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x7c1dece2659a4,
             0x23885208c9eb0,
             0x3097a24200ce5,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x2e7246695c486,
             0x686b512c0f42c,
             0x344a8dc4c758c,
@@ -8789,8 +8791,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x723356179997d,
             0x53f261ad641d1,
             0x2b7a29c010a58,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x10a23bf00086e,
             0x3dce6dfef8670,
             0x1248b52bf3a49,
@@ -8806,8 +8808,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x144f147c50519,
             0x1c9b6aa23e627,
             0x174926be5ef44,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x5d41593ea022e,
             0x441da1ddac7de,
             0x4e0b23172f306,
@@ -8823,8 +8825,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3e91b9dfdf3c0,
             0x64b3f100ff182,
             0x785a36a357808,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x442985d517bc3,
             0x0f5cca6cf00e0,
             0x169dd8dab355b,
@@ -8840,8 +8842,8 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x3306ae859cf71,
             0x512d47c0d2715,
             0x33a92a7924332,
-        ],
-        [
+        ]),
+        Niels::from_limbs([
             0x15ba0218f2ada,
             0x0e661f7394f75,
             0x31b641f3fd08a,
@@ -8857,11 +8859,11 @@ pub(crate) static ED25519_BASE_TABLE: [[[u64; 15]; 8]; 64] = [
             0x76ae914f4261e,
             0x34e684f79b133,
             0x7761455e7b1c6,
-        ],
+        ]),
     ],
 ];
 
-pub(crate) static ED25519_BASE_2_256: [u64; 15] = [
+pub(crate) static ED25519_BASE_2_256: Niels = Niels::from_limbs([
     0x05c014dce6191,
     0x14923f3bf9aad,
     0x0301b7da7914a,
@@ -8877,4 +8879,4 @@ pub(crate) static ED25519_BASE_2_256: [u64; 15] = [
     0x77143370c5c64,
     0x53cc4bb05e3c3,
     0x31a35ea4c1a2f,
-];
+]);

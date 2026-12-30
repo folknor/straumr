@@ -254,7 +254,7 @@ pub(super) fn cbd2(buf: &[u8; 128]) -> Poly {
 /// so hide the mask before LLVM can turn the add-back into a select.
 #[inline]
 fn freeze(x: i16) -> i16 {
-    let mask = mask_from_bit(u64::from((x as u16) >> 15)) as i16;
+    let mask = mask_from_bit(u64::from((x as u16) >> 15)).word() as i16;
     x + (mask & Q)
 }
 
@@ -307,7 +307,7 @@ pub(super) fn from_msg(msg: &[u8; 32]) -> Poly {
     let mut p = Poly::zero();
     for (i, &byte) in msg.iter().enumerate() {
         for j in 0..8 {
-            let mask = mask_from_bit(u64::from(byte >> j)) as i16;
+            let mask = mask_from_bit(u64::from(byte >> j)).word() as i16;
             p.c[8 * i + j] = mask & ((Q + 1) / 2);
         }
     }

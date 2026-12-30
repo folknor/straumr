@@ -287,7 +287,7 @@ mod tests {
         let signer = Ps256Signer::new(rsa_test_key_a()).unwrap();
         let shown = alloc::format!("{signer:?}");
         assert!(shown.starts_with("Ps256Signer(RsaPrivateKey {"), "{shown}");
-        for limb in signer.0.private_exponent().as_limbs() {
+        for limb in signer.0.private_exponent().arithmetic().as_limbs() {
             assert!(!shown.contains(&alloc::format!("{limb}")), "{shown}");
         }
     }

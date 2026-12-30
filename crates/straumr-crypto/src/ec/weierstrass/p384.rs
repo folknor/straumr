@@ -13,8 +13,8 @@
 //! Eight passes reuse the same 24 KiB of rows. Doubling between passes
 //! gives the selection in pass t the remaining weight 2^t.
 
-use super::{CurveParams, Engine, Point, Uint};
-use crate::ct::barrier::mask_from_bit;
+use super::{CurveParams, Engine, Multiplier, Point};
+
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
 use crate::ec::curves::P384Params;
 use crate::zeroize::{Zeroize, Zeroizing};
@@ -24,7 +24,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-type Fe = Uint<6>;
+type Fe = super::Field<P384Params, 6>;
 
 struct Affine {
     x: Fe,
@@ -39,7 +39,7 @@ impl Zeroize for Affine {
 }
 
 impl Affine {
-    fn projective(&self) -> Point<6> {
+    fn projective(&self) -> Point<P384Params, 6> {
         Point {
             x: self.x,
             y: self.y,
@@ -48,9 +48,9 @@ impl Affine {
     }
 }
 
-fn digit(scalar: &Fe, pos: usize) -> usize {
+fn digit(scalar: &Multiplier<'_, P384Params, 6>, pos: usize) -> usize {
     let mut d = 0;
-    for (j, limb) in scalar.as_limbs().iter().enumerate() {
+    for (j, limb) in scalar.integer().as_limbs().iter().enumerate() {
         d |= ((limb >> pos) & 1) << j;
     }
     d as usize
@@ -59,14 +59,14 @@ fn digit(scalar: &Fe, pos: usize) -> usize {
 impl Engine<P384Params, 6> {
     fn gather(&self, row: &[Affine; 32], d: usize) -> Affine {
         let negative = Choice::from_bit(((d >> 5) ^ 1) as u8);
-        let index = (d ^ crate::ct::limb_mask(negative) as usize) & 31;
+        let index = (d ^ crate::ct::limb_mask(negative).word() as usize) & 31;
         let mut x = Zeroizing::new([0u64; 6]);
         let mut y = Zeroizing::new([0u64; 6]);
         for (j, q) in row.iter().enumerate() {
-            let hit = mask_from_bit(j.ct_eq(&index).unwrap_u8() as u64);
+            let hit = crate::ct::limb_mask(j.ct_eq(&index));
             for i in 0..6 {
-                x[i] |= q.x.as_limbs()[i] & hit;
-                y[i] |= q.y.as_limbs()[i] & hit;
+                x[i] |= q.x.as_limbs()[i] & hit.word();
+                y[i] |= q.y.as_limbs()[i] & hit.word();
             }
         }
         let y = Zeroizing::new(Fe::from_limbs(*y));
@@ -77,13 +77,13 @@ impl Engine<P384Params, 6> {
         }
     }
 
-    fn add_mixed(&self, p: &Point<6>, q: &Affine) -> Point<6> {
+    fn add_mixed(&self, p: &Point<P384Params, 6>, q: &Affine) -> Point<P384Params, 6> {
         self.add_complete(p, &q.x, &q.y, None)
     }
 
-    fn comb(&self, scalar: &Fe) -> Point<6> {
+    fn comb(&self, scalar: Multiplier<'_, P384Params, 6>) -> Point<P384Params, 6> {
         let select =
-            |r: usize, t: usize| Zeroizing::new(self.gather(&ROWS[r], digit(scalar, 8 * r + t)));
+            |r: usize, t: usize| Zeroizing::new(self.gather(&ROWS[r], digit(&scalar, 8 * r + t)));
         let mut acc = select(0, 7).projective();
         for t in (0..8).rev() {
             let first = if t == 7 {
@@ -99,7 +99,10 @@ impl Engine<P384Params, 6> {
         acc
     }
 
-    pub(in crate::ec) fn mul_base(&self, scalar: &Fe) -> Point<6> {
+    pub(in crate::ec) fn mul_base(
+        &self,
+        scalar: Multiplier<'_, P384Params, 6>,
+    ) -> Point<P384Params, 6> {
         self.add_mixed(&Zeroizing::new(self.comb(scalar)), &CORRECTION)
     }
 }

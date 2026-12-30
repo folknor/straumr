@@ -102,7 +102,10 @@ fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> Result<()
         let mut found = 0;
         let mut j = 0;
         for (pos, &byte) in (8u32..).zip(&bytes[8..]) {
-            let keep = mask((pos >= cursor) & (usize::from(byte) <= i)).cast_unsigned() & !found;
+            let keep = mask((pos >= cursor) & (usize::from(byte) <= i))
+                .signed()
+                .cast_unsigned()
+                & !found;
             found |= keep;
             j |= keep & u32::from(byte);
             cursor ^= keep & (cursor ^ (pos + 1));
@@ -113,11 +116,11 @@ fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> Result<()
         // The destination i is still empty. When j == i it receives
         // the sign directly. Otherwise it receives the old value at j.
         for (pos, slot) in c.0[..i].iter_mut().enumerate() {
-            let take = mask(pos == j as usize);
+            let take = mask(pos == j as usize).signed();
             old |= take & *slot;
             *slot ^= take & (*slot ^ sign);
         }
-        c.0[i] = old | (mask(i == j as usize) & sign);
+        c.0[i] = old | (mask(i == j as usize).signed() & sign);
     }
     if crate::ct::declassify(failed != 0) {
         Err(Exhausted)

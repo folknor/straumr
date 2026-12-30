@@ -27,8 +27,8 @@ fn power_contract_modulo_one() {
     let m = BoxedMontModulus::new(&one);
     let z = BoxedUint::zero(1);
     assert_eq!(*m.r2, [0]);
-    assert_eq!(m.reduce(&one), z);
-    assert_eq!(m.pow(&z, SecretExponent(&z)), z);
+    assert_eq!(m.reduce(&one).into_integer(), z);
+    assert_eq!(m.pow(&z, &z.clone().into_secret()), z);
     assert_eq!(m.pow_public(&z, PublicExponent(&z)), z);
 }
 
@@ -40,7 +40,7 @@ fn power_contract_wide_bases() {
     let b = BoxedUint::from_limbs(vec![3, 1]);
     let e = BoxedUint::from_u64(2);
     let check = |m: &BoxedMontModulus| {
-        assert_eq!(m.pow(&a, SecretExponent(&e)), BoxedUint::from_u64(9));
+        assert_eq!(m.pow(&a, &e.clone().into_secret()), BoxedUint::from_u64(9));
         assert_eq!(
             m.pow_public(&b, PublicExponent(&e)),
             BoxedUint::from_u64(16)
@@ -67,7 +67,7 @@ fn full_width_powers_count_windows_past_the_bit_limit() {
     let base = BoxedUint::from_u64(3);
     let exp = BoxedUint::from_slice(&[0, 1 << 63, 0]);
     let want = BoxedUint::from_u64(2);
-    assert_eq!(m.pow(&base, SecretExponent(&exp)), want);
+    assert_eq!(m.pow(&base, &exp.clone().into_secret()), want);
     assert_eq!(m.pow_public(&base, PublicExponent(&exp)), want);
 }
 
@@ -84,7 +84,7 @@ fn power_contract_partial_windows() {
             _ => 2,
         });
         assert_eq!(m.pow_bits_portable(&a, &e, bits), want);
-        assert_eq!(m.pow_bits(&a, SecretExponent(&e), bits), want);
+        assert_eq!(m.pow_bits(&a, &e.clone().into_secret(), bits), want);
     }
 }
 
@@ -103,7 +103,7 @@ fn pow_public_matches_pow() {
         for &e in &exps {
             let exp = BoxedUint::from_u64(e);
             assert_eq!(
-                m.pow(&base, SecretExponent(&exp)),
+                m.pow(&base, &exp.clone().into_secret()),
                 m.pow_public(&base, PublicExponent(&exp)),
                 "base={be} e={e}"
             );
@@ -124,7 +124,7 @@ fn modexp_matches_u128() {
                 let got = m
                     .pow(
                         &BoxedUint::from_u64(b % nv),
-                        SecretExponent(&BoxedUint::from_u64(e)),
+                        &BoxedUint::from_u64(e).into_secret(),
                     )
                     .to_be_bytes(8)
                     .unwrap();
@@ -152,9 +152,9 @@ fn textbook_rsa() {
     // n=3233, e=17, d=2753; encrypt/decrypt 65.
     let m = BoxedMontModulus::new(&BoxedUint::from_u64(3233));
     let msg = BoxedUint::from_u64(65);
-    let ct = m.pow(&msg, SecretExponent(&BoxedUint::from_u64(17)));
+    let ct = m.pow(&msg, &BoxedUint::from_u64(17).into_secret());
     assert_eq!(ct, BoxedUint::from_u64(2790));
-    assert_eq!(m.pow(&ct, SecretExponent(&BoxedUint::from_u64(2753))), msg);
+    assert_eq!(m.pow(&ct, &BoxedUint::from_u64(2753).into_secret()), msg);
 }
 
 /// `add_mod` / `sub_residues` against `u128` arithmetic on a 64-bit modulus,
@@ -170,12 +170,22 @@ fn add_sub_mod_match_u128() {
             let (ba, bb) = (BoxedUint::from_u64(a), BoxedUint::from_u64(b));
             let sum = ((a as u128 + b as u128) % n as u128) as u64;
             let diff = ((a as u128 + n as u128 - b as u128) % n as u128) as u64;
-            assert_eq!(m.add_mod(&ba, &bb), BoxedUint::from_u64(sum), "{a}+{b}");
-            let got = m.sub_residues(&ba, &bb);
+            assert_eq!(
+                m.add_mod(&m.reduce(&ba), &m.reduce(&bb)).into_integer(),
+                BoxedUint::from_u64(sum),
+                "{a}+{b}"
+            );
+            let got = m
+                .sub_residues(&m.reduce(&ba), &m.reduce(&bb))
+                .into_integer();
             assert_eq!(got, BoxedUint::from_u64(diff), "{a}-{b}");
             // Wider-than-modulus (zero-padded) operands are resized.
             let wide = BoxedUint::from_limbs(vec![a, 0, 0]);
-            assert_eq!(m.sub_residues(&wide, &bb), BoxedUint::from_u64(diff));
+            assert_eq!(
+                m.sub_residues(&m.reduce(&wide), &m.reduce(&bb))
+                    .into_integer(),
+                BoxedUint::from_u64(diff)
+            );
         }
     }
 }
@@ -200,7 +210,7 @@ fn pow_does_not_truncate_overwide_exponent() {
     // base=3 must equal the iterated 64-square of 3 mod n.
     let exp = BoxedUint::from_limbs(vec![0, 1]);
     let got = m
-        .pow(&BoxedUint::from_u64(3), SecretExponent(&exp))
+        .pow(&BoxedUint::from_u64(3), &exp.clone().into_secret())
         .to_be_bytes(8)
         .unwrap();
 
@@ -357,7 +367,7 @@ fn mont_reduce_matches_long_division() {
                 xs.push(BoxedUint::from_limbs((0..xl).map(|_| rng.word()).collect()));
             }
             for x in &xs {
-                let got = m.reduce(x);
+                let got = m.reduce(x).into_integer();
                 assert_eq!(got.limbs(), m.limbs());
                 let input = (x.as_limbs(), n.as_limbs());
                 assert_eq!(got, x.reduce(&n), "x, n = {input:x?}");
@@ -377,7 +387,7 @@ fn pow_reference(m: &BoxedMontModulus, base: &BoxedUint, exp: &BoxedUint) -> Box
         }
         b = m.mul_mod(&b, &b);
     }
-    acc
+    acc.into_integer()
 }
 
 #[test]
@@ -413,13 +423,17 @@ fn pow_variants_match_reference() {
             BoxedUint::zero(1),
             BoxedUint::from_u64(1),
             n.sub(&BoxedUint::from_u64(1)),
-            m.reduce(&rand(&mut rng, nl)),
+            m.reduce(&rand(&mut rng, nl)).into_integer(),
         ];
         for base in &bases {
             for e in &exps {
                 let limbs = e.as_limbs();
                 let want = pow_reference(&m, base, e);
-                assert_eq!(m.pow(base, SecretExponent(e)), want, "pow {nl} {limbs:x?}");
+                assert_eq!(
+                    m.pow(base, &e.clone().into_secret()),
+                    want,
+                    "pow {nl} {limbs:x?}"
+                );
                 assert_eq!(
                     m.pow_public(base, PublicExponent(e)),
                     want,
@@ -428,12 +442,12 @@ fn pow_variants_match_reference() {
                 // Tightest public bound and a looser, odd one.
                 let bits = e.bit_len();
                 assert_eq!(
-                    m.pow_bits(base, SecretExponent(e), bits),
+                    m.pow_bits(base, &e.clone().into_secret(), bits),
                     want,
                     "pow_bits nl={nl}"
                 );
                 assert_eq!(
-                    m.pow_bits(base, SecretExponent(e), bits + 7),
+                    m.pow_bits(base, &e.clone().into_secret(), bits + 7),
                     want,
                     "pow_bits nl={nl}"
                 );
@@ -456,13 +470,13 @@ fn matches_const_generic_256bit() {
 
     let base4 = Uint::<4>::from_u64(0xdead_beef);
     let exp4 = Uint::<4>::from_u64(65537);
-    let fixed = MontModulus::new(n4).pow_vartime(&base4, &exp4);
+    let fixed = MontModulus::<_>::new(n4).pow_vartime(&base4, &exp4);
     let mut fixed_bytes = [0u8; 32];
     fixed.write_be_bytes(&mut fixed_bytes);
 
     let boxed = BoxedMontModulus::new(&BoxedUint::from_be_bytes(&n_bytes)).pow(
         &BoxedUint::from_u64(0xdead_beef),
-        SecretExponent(&BoxedUint::from_u64(65537)),
+        &BoxedUint::from_u64(65537).into_secret(),
     );
     assert_eq!(boxed.to_be_bytes(32).unwrap(), fixed_bytes);
 }
@@ -563,7 +577,7 @@ fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
                 };
                 let exp = cut(&exp);
                 assert_eq!(
-                    m.pow_bits(&base, SecretExponent(&exp), eb),
+                    m.pow_bits(&base, &exp.clone().into_secret(), eb),
                     m.pow_bits_portable(&base, &exp, eb),
                     "pow_bits bits={bits} eb={eb} t={t}"
                 );
@@ -609,10 +623,10 @@ fn pow_pairs_match_portable() {
         let (ra, rb) = BoxedMontModulus::pow_bits_pair(
             &ma,
             &xa,
-            SecretExponent(&ea),
+            &ea.clone().into_secret(),
             &mb,
             &xb,
-            SecretExponent(&eb),
+            &eb.clone().into_secret(),
             bits,
         );
         assert_eq!(ra, ma.pow_bits_portable(&xa, &ea, bits), "{ba}/{bb}");
@@ -627,6 +641,32 @@ fn rejects_a_residue_from_another_modulus_of_the_same_width() {
     let n = BoxedMontModulus::new(&BoxedUint::from_u64(19));
     let two = BoxedUint::from_u64(2);
     let r = m.to_mont(&two);
-    assert_eq!(m.clone().mul_plain(&two, &r), BoxedUint::from_u64(4));
-    let _ = n.mul_plain(&two, &r);
+    assert_eq!(
+        m.clone().mul_plain(&m.reduce(&two), &r).into_integer(),
+        BoxedUint::from_u64(4)
+    );
+    let _ = n.mul_plain(&n.reduce(&two), &r);
+}
+
+#[test]
+#[should_panic(expected = "wrong plain residue context")]
+fn crt_subtraction_requires_reduction_in_the_destination_context() {
+    let p = BoxedMontModulus::new(&BoxedUint::from_u64(17));
+    let q = BoxedMontModulus::new(&BoxedUint::from_u64(19));
+    let a = p.reduce(&BoxedUint::from_u64(2));
+    let b = q.reduce(&BoxedUint::from_u64(18));
+    assert_eq!(
+        p.clone()
+            .sub_residues(&a, &p.reduce(b.integer()))
+            .into_integer(),
+        BoxedUint::from_u64(1)
+    );
+    let _ = p.sub_residues(&a, &b);
+}
+
+#[test]
+fn montgomery_conversion_reduces_high_limbs() {
+    let p = BoxedMontModulus::new(&BoxedUint::from_u64(17));
+    let x = BoxedUint::from_limbs(vec![2, 1]);
+    assert_eq!(p.demont(&p.to_mont(&x)), BoxedUint::from_u64(3));
 }

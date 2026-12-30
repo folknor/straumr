@@ -58,9 +58,12 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
     let c = BoxedUint::from_u64(7);
     let r0 = derive_blinder(&mont, &seed, k, 0, &salt, &c);
     let r1 = derive_blinder(&mont, &seed, k, 1, &salt, &c);
-    assert!(r0.lt(&n) && r1.lt(&n), "blinder must be reduced mod n");
-    assert!(!r0.is_zero() && r0 != BoxedUint::from_u64(1));
-    assert_ne!(r0, r1);
+    assert!(
+        r0.arithmetic().lt(&n) && r1.arithmetic().lt(&n),
+        "blinder must be reduced mod n"
+    );
+    assert!(!r0.arithmetic().is_zero() && *r0.arithmetic() != BoxedUint::from_u64(1));
+    assert_ne!(r0.arithmetic(), r1.arithmetic());
 }
 
 #[test]
@@ -108,7 +111,11 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
         &salt,
         &c,
     );
-    assert_ne!(r0, r1, "blinder must depend on the operation counter");
+    assert_ne!(
+        r0.arithmetic(),
+        r1.arithmetic(),
+        "blinder must depend on the operation counter"
+    );
     // ...and on the random salt, which is what makes the sequence
     // unpredictable (the counter is public and replayable).
     let other_salt = crate::Zeroizing::new([0xa5u8; 16]);
@@ -120,7 +127,11 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
         &other_salt,
         &c,
     );
-    assert_ne!(r0, r0b, "blinder must depend on the random salt");
+    assert_ne!(
+        r0.arithmetic(),
+        r0b.arithmetic(),
+        "blinder must depend on the random salt"
+    );
 
     assert_eq!(
         sk.sign_pkcs1v15::<Sha256>(b"stable").unwrap(),
@@ -232,7 +243,7 @@ fn each_index_picks_its_multiplier() {
     // Any two numbers will do.
     let first = [
         BoxedUint::from_u64(3),
-        key.public.n.sub(&BoxedUint::from_u64(5)),
+        key.public.modulus().sub(&BoxedUint::from_u64(5)),
     ];
     let [a, b] = first.each_ref().map(|value| mont.to_mont(value));
     let begin = blinding_pair(&key, crate::bignum::Digit::low(7), || Ok(Blinder { a, b }))
@@ -249,9 +260,16 @@ fn each_index_picks_its_multiplier() {
             // Not by `pow`, which can pick from the same kind of table.
             let mut power = BoxedUint::from_u64(1);
             for _ in 0..t {
-                power = mont.mul_mod(&power, base);
+                power = mont
+                    .mul_mod(&mont.reduce(&power), &mont.reduce(base))
+                    .into_integer();
             }
-            *value = mont.mul_mod(&mont.mul_mod(value, value), &power);
+            *value = mont
+                .mul_mod(
+                    &mont.mul_mod(&mont.reduce(value), &mont.reduce(value)),
+                    &mont.reduce(&power),
+                )
+                .into_integer();
         }
         assert!([mont.demont(&a), mont.demont(&b)] == expected, "{t}");
     }
@@ -275,7 +293,12 @@ fn cached_blinding_pairs_are_consistent() {
         .unwrap()
         .unwrap();
         let (a, b) = (mont.demont(&a), mont.demont(&b));
-        let check = mont.mul_mod(&a, &mont.pow_public(&b, PublicExponent(&key.public.e)));
+        let check = mont
+            .mul_mod(
+                &mont.reduce(&a),
+                &mont.reduce(&mont.pow_public(&b, PublicExponent(key.public.exponent()))),
+            )
+            .into_integer();
         assert!(
             check.ct_eq(&BoxedUint::from_u64(1)).declassify(),
             "pair {i}"
@@ -339,7 +362,7 @@ fn blinded_and_unblinded_raw_results_agree() {
             }
         }
         // A number that is not below the modulus is reduced.
-        let wide = key.public.n.add(&small);
+        let wide = key.public.modulus().add(&small);
         assert_eq!(
             raw_private_checked(&key, &wide, &crate::Zeroizing::new([7; 16])).unwrap(),
             of_small

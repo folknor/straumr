@@ -82,8 +82,19 @@ fn private_key_der_pem_roundtrip() {
     let der = key.to_pkcs1_der();
     let decoded = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(decoded.modulus(), key.modulus());
-    assert_eq!(decoded.private_exponent(), key.private_exponent());
-    assert_eq!(decoded.first_pair(), key.first_pair());
+    assert_eq!(
+        decoded.private_exponent().arithmetic(),
+        key.private_exponent().arithmetic()
+    );
+    assert_eq!(
+        decoded
+            .factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .collect::<Vec<_>>(),
+        key.factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .collect::<Vec<_>>()
+    );
 
     let pem = key.to_pkcs1_pem();
     let decoded = RsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
@@ -113,8 +124,19 @@ fn pkcs8_der_roundtrip() {
     assert_eq!(der[0], 0x30);
     let parsed = RsaPrivateKey::from_pkcs8_der(&der).unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
-    assert_eq!(parsed.private_exponent(), key.private_exponent());
-    assert_eq!(parsed.first_pair(), key.first_pair());
+    assert_eq!(
+        parsed.private_exponent().arithmetic(),
+        key.private_exponent().arithmetic()
+    );
+    assert_eq!(
+        parsed
+            .factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .collect::<Vec<_>>(),
+        key.factors()
+            .map(crate::bignum::SecretInt::arithmetic)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -231,6 +253,7 @@ fn from_pkcs1_der_rejects_unit_exponent() {
 fn from_pkcs1_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
     let (p, q) = key_a.first_pair();
+    let (p, q) = (p.arithmetic(), q.arithmetic());
     // Modulus from key A's public key, then perturb the low byte to
     // ensure `p · q != n` while keeping the length identical.
     let mut n_bytes = minimal_octets(key_a.modulus());
@@ -243,7 +266,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
             encode_integer(&[0]),
             encode_integer(&n_bytes),
             encode_integer(&minimal_octets(key_a.exponent())),
-            encode_integer(&minimal_octets(key_a.private_exponent())),
+            encode_integer(&minimal_octets(key_a.private_exponent().arithmetic())),
             encode_integer(&minimal_octets(p)),
             encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),
@@ -265,13 +288,14 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
 fn from_pkcs1_der_rejects_equal_primes() {
     let key = rsa_test_key_a();
     let (p, _q) = key.first_pair();
+    let (p, _q) = (p.arithmetic(), _q.arithmetic());
     let n_sq_lo = p.mul(p);
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
             encode_integer(&minimal_octets(&n_sq_lo)),
             encode_integer(&minimal_octets(key.exponent())),
-            encode_integer(&minimal_octets(key.private_exponent())),
+            encode_integer(&minimal_octets(key.private_exponent().arithmetic())),
             encode_integer(&minimal_octets(p)),
             encode_integer(&minimal_octets(p)), // q := p
             encode_integer(&[1]),
@@ -292,12 +316,13 @@ fn from_pkcs1_der_rejects_equal_primes() {
 fn from_pkcs1_der_rejects_unit_prime() {
     let key = rsa_test_key_a();
     let (_p, q) = key.first_pair();
+    let (_p, q) = (_p.arithmetic(), q.arithmetic());
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
             encode_integer(&minimal_octets(key.modulus())),
             encode_integer(&minimal_octets(key.exponent())),
-            encode_integer(&minimal_octets(key.private_exponent())),
+            encode_integer(&minimal_octets(key.private_exponent().arithmetic())),
             encode_integer(&[1]), // p = 1
             encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),
@@ -458,6 +483,7 @@ fn private_parser_enforces_min_bits() {
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     let key = rsa_test_key_a();
     let (p, q) = key.first_pair();
+    let (p, q) = (p.arithmetic(), q.arithmetic());
     let blob = |d: &[u8]| {
         encode_sequence(
             &[
@@ -474,7 +500,10 @@ fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
             .concat(),
         )
     };
-    assert!(RsaPrivateKey::from_pkcs1_der(&blob(&minimal_octets(key.private_exponent()))).is_ok());
+    assert!(
+        RsaPrivateKey::from_pkcs1_der(&blob(&minimal_octets(key.private_exponent().arithmetic())))
+            .is_ok()
+    );
     assert!(matches!(
         RsaPrivateKey::from_pkcs1_der(&blob(&[0])),
         Err(Error::InvalidKey)
@@ -518,6 +547,7 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
 fn from_pkcs8_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
     let (p, q) = key_a.first_pair();
+    let (p, q) = (p.arithmetic(), q.arithmetic());
     let mut n_bytes = minimal_octets(key_a.modulus());
     let last = n_bytes.len() - 1;
     n_bytes[last] ^= 2;
@@ -526,7 +556,7 @@ fn from_pkcs8_der_rejects_mismatched_modulus() {
             encode_integer(&[0]),
             encode_integer(&n_bytes),
             encode_integer(&minimal_octets(key_a.exponent())),
-            encode_integer(&minimal_octets(key_a.private_exponent())),
+            encode_integer(&minimal_octets(key_a.private_exponent().arithmetic())),
             encode_integer(&minimal_octets(p)),
             encode_integer(&minimal_octets(q)),
             encode_integer(&[1]),

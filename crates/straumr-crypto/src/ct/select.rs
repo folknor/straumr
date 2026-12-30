@@ -63,7 +63,7 @@ pub trait ConditionallySelectable: Copy {
 /// [`u64::conditional_select`] would pay the barrier on each limb (a memory
 /// round-trip on targets without the `asm!` form).
 #[inline]
-pub(crate) fn limb_mask(choice: Choice) -> u64 {
+pub(crate) fn limb_mask(choice: Choice) -> crate::ct::barrier::Mask {
     super::barrier::mask_from_bit(u64::from(choice.unwrap_u8()))
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn select_limbs_into(a: &[u64], b: &[u64], choice: Choice, out: &mut 
     assert_eq!(out.len(), b.len());
     let mask = limb_mask(choice);
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        *o = y ^ (mask & (x ^ y));
+        *o = mask.select(x, y);
     }
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn assign_limbs(dst: &mut [u64], src: &[u64], choice: Choice) {
     assert_eq!(dst.len(), src.len());
     let mask = limb_mask(choice);
     for (d, &s) in dst.iter_mut().zip(src) {
-        *d ^= mask & (*d ^ s);
+        *d ^= mask.word() & (*d ^ s);
     }
 }
 
@@ -104,7 +104,7 @@ macro_rules! impl_cond_select_uint {
                 // one barrier per scalar select (see `limb_mask` for the
                 // slice forms, which share one mask across all limbs).
                 #[allow(clippy::cast_possible_truncation, reason = "every bit of the mask is identical")]
-                let mask = super::barrier::mask_from_bit_u128(u128::from(choice.unwrap_u8())) as $t;
+                let mask = limb_mask(choice).wide() as $t;
                 // choice => b ^ (a ^ b) = a; !choice => b ^ 0 = b.
                 b ^ (mask & (a ^ b))
             }
@@ -227,8 +227,8 @@ mod tests {
 
     #[test]
     fn slice_helpers() {
-        assert_eq!(limb_mask(t()), u64::MAX);
-        assert_eq!(limb_mask(f()), 0);
+        assert_eq!(limb_mask(t()).word(), u64::MAX);
+        assert_eq!(limb_mask(f()).word(), 0);
         let a = [1u64, u64::MAX, 3, 0];
         let b = [9u64, 8, u64::MAX, 0];
         let mut out = [0u64; 4];

@@ -8,7 +8,7 @@
 use super::uint::{
     LIMB_BITS, Limb, mod_small_limbs, mod_u32_with_recip, recip_u32, trailing_zeros_step,
 };
-use super::{BoxedMontModulus, BoxedUint, SecretExponent};
+use super::{BoxedMontModulus, BoxedUint};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{RngCore, RngError};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -157,6 +157,7 @@ pub(crate) fn miller_rabin<R: RngCore>(
     let one = BoxedUint::from_u64(1);
     let n_minus_1 = n.sub(&one);
     let (d, s) = split_pow2(&n_minus_1);
+    let d = d.into_secret();
 
     let modulus = BoxedMontModulus::new(n);
     // The squarings stay in the Montgomery domain (one CIOS squaring each,
@@ -165,7 +166,7 @@ pub(crate) fn miller_rabin<R: RngCore>(
     // `d < n`, so the modulus's (public) width bounds the ladder.
     for _ in 0..rounds {
         let a = random_base(&n_minus_1, rng)?;
-        let x = modulus.pow(&a, SecretExponent(&d));
+        let x = modulus.pow(&a, &d);
         let mut pass = x.ct_eq(&one) | x.ct_eq(&n_minus_1);
         let mut x = modulus.to_mont(&x);
         for j in 1..MR_FIXED_SQUARINGS {

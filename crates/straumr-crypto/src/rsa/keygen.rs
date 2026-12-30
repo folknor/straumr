@@ -77,8 +77,9 @@ pub(super) fn generate<R: CryptoRng>(
     too_close[(q_bits - 100) / 64] = 1 << ((q_bits - 100) % 64);
     let too_close = BoxedUint::from_slice(&too_close);
     for _ in 0..PAIRS {
-        let p = random_prime(rng, p_bits, &table)?;
-        let q = random_prime(rng, q_bits, &table)?;
+        let prime_p = random_prime(rng, p_bits, &table)?;
+        let prime_q = random_prime(rng, q_bits, &table)?;
+        let (p, q) = (prime_p.arithmetic(), prime_q.arithmetic());
         // FIPS 186-5 A.1.3: |p − q| > 2^(bits/2 − 100), or the modulus can be
         // factored with Fermat's method. Primes of different sizes are always
         // further apart. Between two of the same size a random source gets here
@@ -87,7 +88,7 @@ pub(super) fn generate<R: CryptoRng>(
         //
         // Both differences are computed and one is selected, so which prime is
         // larger steers no branch.
-        let diff = BoxedUint::conditional_select(&q.sub(&p), &p.sub(&q), p.ct_lt(&q));
+        let diff = BoxedUint::conditional_select(&q.sub(p), &p.sub(q), p.ct_lt(q));
         if (!too_close.ct_lt(&diff)).declassify() {
             return Err(Error::Search(Search::Pair));
         }
@@ -96,14 +97,13 @@ pub(super) fn generate<R: CryptoRng>(
         // primes it was about are gone.
         let (d, invertible) = invert_public_exponent(e, &phi);
         if invertible.declassify() {
-            let mut n = p.mul(&q);
-            n.declassify();
+            let n = p.mul(q).into_secret().declassify();
             let key = RsaPrivateKey::assemble(
                 super::key::CheckedPublicParts::new(n, e.clone(), policy)?,
-                d,
+                d.into_secret(),
                 super::Factors {
-                    p,
-                    q,
+                    p: prime_p,
+                    q: prime_q,
                     others: Vec::new(),
                 },
                 super::key::CrtInput::Generated,
@@ -120,7 +120,7 @@ pub(super) fn random_prime(
     rng: &mut impl CryptoRng,
     bits: usize,
     table: &TrialDivision,
-) -> Result<BoxedUint, Error> {
+) -> Result<crate::bignum::SecretInt, Error> {
     // A smaller number can be a prime of the table, which would refuse it.
     assert!(bits > 32, "random_prime: more than 32 bits");
     for _ in 0..WINDOWS {
@@ -139,7 +139,7 @@ pub(super) fn random_prime(
                 DrawError::Source(cause) => Error::Entropy(cause),
                 DrawError::Exhausted => Error::Search(Search::Witness),
             })? {
-                return Ok(candidate);
+                return Ok(candidate.into_secret());
             }
         }
     }
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(key.modulus().bit_len(), 2048);
         assert_eq!(key.exponent(), &BoxedUint::from_u64(65537));
         let (p, q) = key.first_pair();
-        for prime in [p, q] {
+        for prime in [p.arithmetic(), q.arithmetic()] {
             assert_eq!(prime.bit_len(), 1024);
             assert!(is_prime(prime, &mut OsRng, 8));
         }
@@ -333,7 +333,7 @@ mod tests {
         let mut rng = crate::test_util::drbg(b"prime-test-seed", b"nonce");
         let table = TrialDivision::new();
         for bits in [33, 63, 64, 65, 96, 128, 129, 512] {
-            let prime = random_prime(&mut rng, bits, &table).unwrap();
+            let prime = random_prime(&mut rng, bits, &table).unwrap().declassify();
             assert_eq!(prime.bit_len(), bits);
             assert_eq!(prime.shr_bits(bits - 2), BoxedUint::from_u64(3));
             assert!(is_prime(&prime, &mut rng, 40), "composite at {bits}");

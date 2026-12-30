@@ -54,17 +54,33 @@ fn validate_private_components_rejects_tiny_primes() {
     let sk = gen_small_key(b"rsa-tiny-prime");
     for tiny in [1u64, 3] {
         let t = BoxedUint::from_u64(tiny);
-        let n = t.mul(&sk.crt.p.value);
-        assert!(validate_private_components(&n, &[&t, &sk.crt.p.value]).is_err());
-        assert!(validate_private_components(&n, &[&sk.crt.p.value, &t]).is_err());
+        let n = t.mul(sk.crt.p.value.arithmetic());
+        assert!(validate_private_components(&n, &[&t, sk.crt.p.value.arithmetic()]).is_err());
+        assert!(validate_private_components(&n, &[sk.crt.p.value.arithmetic(), &t]).is_err());
     }
     let five = BoxedUint::from_u64(5);
-    let n = five.mul(&sk.crt.p.value);
-    assert!(validate_private_components(&n, &[&five, &sk.crt.p.value]).is_ok());
+    let n = five.mul(sk.crt.p.value.arithmetic());
+    assert!(validate_private_components(&n, &[&five, sk.crt.p.value.arithmetic()]).is_ok());
     // Multi-prime: a tiny extra prime is rejected too.
     let three = BoxedUint::from_u64(3);
-    let n = sk.crt.p.value.mul(&sk.crt.q.value).mul(&three);
-    assert!(validate_private_components(&n, &[&sk.crt.p.value, &sk.crt.q.value, &three]).is_err());
+    let n = sk
+        .crt
+        .p
+        .value
+        .arithmetic()
+        .mul(sk.crt.q.value.arithmetic())
+        .mul(&three);
+    assert!(
+        validate_private_components(
+            &n,
+            &[
+                sk.crt.p.value.arithmetic(),
+                sk.crt.q.value.arithmetic(),
+                &three
+            ]
+        )
+        .is_err()
+    );
 }
 
 /// The eight RFC 8017 components of a key, as `from_crt_components`
@@ -72,10 +88,11 @@ fn validate_private_components_rejects_tiny_primes() {
 fn crt_parts(key: &RsaPrivateKey) -> [BoxedUint; 8] {
     let (dp, dq, qinv) = crt_params(key);
     let (p, q) = key.first_pair();
+    let (p, q) = (p.arithmetic(), q.arithmetic());
     [
-        key.public.n.clone(),
-        key.public.e.clone(),
-        key.d.clone(),
+        key.public.modulus().clone(),
+        key.public.exponent().clone(),
+        key.d.arithmetic().clone(),
         p.clone(),
         q.clone(),
         dp.clone(),
@@ -90,17 +107,17 @@ fn from_parts(parts: [BoxedUint; 8]) -> Result<RsaPrivateKey, Error> {
         PrivateComponents {
             n,
             e,
-            d,
+            d: d.into_secret(),
             factors: Factors {
-                p,
-                q,
+                p: p.into_secret(),
+                q: q.into_secret(),
                 others: vec![],
             },
         },
         SuppliedCrt {
-            dp,
-            dq,
-            qinv,
+            dp: dp.into_secret(),
+            dq: dq.into_secret(),
+            qinv: qinv.into_secret(),
             others: vec![],
         },
         &RsaPolicy::LEGACY,
@@ -116,8 +133,8 @@ fn from_crt_components_accepts_consistent_parts() {
     let parts = crt_parts(&key);
     let one = BoxedUint::from_u64(1);
     let (p, q) = (&parts[3], &parts[4]);
-    assert_eq!(parts[5], key.d.reduce(&p.sub(&one)));
-    assert_eq!(parts[6], key.d.reduce(&q.sub(&one)));
+    assert_eq!(parts[5], key.d.arithmetic().reduce(&p.sub(&one)));
+    assert_eq!(parts[6], key.d.arithmetic().reduce(&q.sub(&one)));
     assert_eq!(parts[7], inv_mod_boxed(q, p).unwrap());
 
     let rebuilt = from_parts(parts.clone()).unwrap();
@@ -125,7 +142,10 @@ fn from_crt_components_accepts_consistent_parts() {
     key.public_key()
         .verify_pkcs1v15::<Sha256>(b"from parts", &sig)
         .unwrap();
-    assert_eq!(rebuilt.private_exponent(), key.private_exponent());
+    assert_eq!(
+        rebuilt.private_exponent().arithmetic(),
+        key.private_exponent().arithmetic()
+    );
 
     // d mod λ(n), λ = (p−1)(q−1) / gcd(p−1, q−1).
     let (pm1, qm1) = (p.sub(&one), q.sub(&one));
@@ -136,7 +156,7 @@ fn from_crt_components_accepts_consistent_parts() {
         b = r;
     }
     let lambda = pm1.mul(&qm1).divrem(&a).0;
-    let d_lambda = key.d.reduce(&lambda);
+    let d_lambda = key.d.arithmetic().reduce(&lambda);
     let mut lp = parts.clone();
     lp[2] = d_lambda.clone();
     lp[5] = d_lambda.reduce(&pm1);
@@ -164,7 +184,7 @@ fn from_crt_components_rejects_inconsistent_parts() {
         // n
         (
             "n ≠ p·q",
-            with(0, other.public.n.clone()),
+            with(0, other.public.modulus().clone()),
             Error::InvalidKey
         ),
         ("n even", with(0, n.add(&one)), Error::EvenModulus),
@@ -205,7 +225,7 @@ fn from_crt_components_rejects_inconsistent_parts() {
         ("p even", with(3, p.add(&one)), Error::InvalidKey),
         (
             "p from another key",
-            with(3, other.crt.p.value.clone()),
+            with(3, other.crt.p.value.arithmetic().clone()),
             Error::InvalidKey
         ),
         ("q = p", with(4, p.clone()), Error::InvalidKey),
@@ -289,37 +309,75 @@ fn no_key_is_made_of_parts_that_do_not_fit() {
     let zero = BoxedUint::zero(1);
     let make = |d: &BoxedUint, p: &BoxedUint, q: &BoxedUint, more: &[&BoxedUint]| {
         let more = more.iter().map(|&r| r.clone()).collect();
-        let (n, e) = (good.public.n.clone(), good.public.e.clone());
+        let (n, e) = (
+            good.public.modulus().clone(),
+            good.public.exponent().clone(),
+        );
         RsaPrivateKey::test_key(n, e, d.clone(), p.clone(), q.clone(), more).err()
     };
     let refused = Some(Error::InvalidKey);
     assert_eq!(
-        make(&good.d, &good.crt.p.value, &good.crt.q.value, &[]),
+        make(
+            good.d.arithmetic(),
+            good.crt.p.value.arithmetic(),
+            good.crt.q.value.arithmetic(),
+            &[]
+        ),
         None
     );
     assert_eq!(
-        make(&good.d, &other.crt.p.value, &other.crt.q.value, &[]),
+        make(
+            good.d.arithmetic(),
+            other.crt.p.value.arithmetic(),
+            other.crt.q.value.arithmetic(),
+            &[]
+        ),
         refused
     );
-    assert_eq!(make(&good.d, &zero, &zero, &[]), refused);
+    assert_eq!(make(good.d.arithmetic(), &zero, &zero, &[]), refused);
     assert_eq!(
-        make(&good.d, &good.crt.p.value, &good.crt.p.value, &[]),
-        refused
-    );
-    assert_eq!(
-        make(&good.d, &good.crt.p.value, &good.crt.q.value, &[&one]),
-        refused
-    );
-    assert_eq!(
-        make(&good.d.sub(&two), &good.crt.p.value, &good.crt.q.value, &[]),
-        refused
-    );
-    assert_eq!(
-        make(&zero, &good.crt.p.value, &good.crt.q.value, &[]),
+        make(
+            good.d.arithmetic(),
+            good.crt.p.value.arithmetic(),
+            good.crt.p.value.arithmetic(),
+            &[]
+        ),
         refused
     );
     assert_eq!(
-        make(&good.public.n, &good.crt.p.value, &good.crt.q.value, &[]),
+        make(
+            good.d.arithmetic(),
+            good.crt.p.value.arithmetic(),
+            good.crt.q.value.arithmetic(),
+            &[&one]
+        ),
+        refused
+    );
+    assert_eq!(
+        make(
+            &good.d.arithmetic().sub(&two),
+            good.crt.p.value.arithmetic(),
+            good.crt.q.value.arithmetic(),
+            &[]
+        ),
+        refused
+    );
+    assert_eq!(
+        make(
+            &zero,
+            good.crt.p.value.arithmetic(),
+            good.crt.q.value.arithmetic(),
+            &[]
+        ),
+        refused
+    );
+    assert_eq!(
+        make(
+            good.public.modulus(),
+            good.crt.p.value.arithmetic(),
+            good.crt.q.value.arithmetic(),
+            &[]
+        ),
         refused
     );
 }

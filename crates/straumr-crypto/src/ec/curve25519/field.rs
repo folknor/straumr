@@ -60,7 +60,7 @@ const TWO_P: [u64; 5] = [
 /// A field element of GF(2²⁵⁵−19) in unsaturated 5×51-bit limb form.
 // No Debug: it can hold the state of a secret ladder.
 #[derive(Clone, Copy)]
-pub(crate) struct Fe(pub(crate) [u64; 5]);
+pub(crate) struct Fe(pub(super) [u64; 5]);
 
 /// `p = 2²⁵⁵ − 19` as a saturated integer.
 pub(crate) const P_INT: ScalarInt = ScalarInt::from_limbs([
@@ -77,7 +77,25 @@ fn m(a: u64, b: u64) -> u128 {
 
 pub(crate) use crate::ct::barrier::{eq_mask, mask_from_bit};
 
+/// Multiplier input with limbs below 2^54. Only a product can return it to Fe.
+pub(crate) struct Lazy([u64; 5]);
+
 impl Fe {
+    #[inline(always)]
+    pub(crate) fn lazy(&self) -> Lazy {
+        Lazy(self.0)
+    }
+    /// For mixed addition, 2Z has limbs below 2^52 + 2^14.
+    /// Adding T or adding the 2p bias and subtracting T stays below 2^54.
+    #[inline(always)]
+    pub(crate) fn double_plus_minus(&self, t: &Fe) -> (Lazy, Lazy) {
+        let z = self.add_lazy(self);
+        (
+            Lazy(core::array::from_fn(|i| z.0[i] + t.0[i])),
+            Lazy(core::array::from_fn(|i| z.0[i] + TWO_P[i] - t.0[i])),
+        )
+    }
+
     /// The additive identity `0`.
     pub(crate) const ZERO: Fe = Fe([0; 5]);
     /// The multiplicative identity `1`.
@@ -212,12 +230,12 @@ impl Fe {
     /// (e.g. any output of [`Self::mul`], [`Self::sq`] or a reducing op,
     /// whose limbs are `< 2^51 + 2^13`); the result's limbs are `< 2^53`,
     /// inside the `2^54` input bound of [`Self::mul`] / [`Self::sq`] /
-    /// [`Self::mul_small`]. It must not be fed to another lazy op.
+    /// [`Lazy::mul_small`]. It must not be fed to another lazy op.
     #[inline(always)]
-    pub(crate) fn add_lazy(&self, rhs: &Fe) -> Fe {
+    pub(crate) fn add_lazy(&self, rhs: &Fe) -> Lazy {
         let a = &self.0;
         let b = &rhs.0;
-        Fe([
+        Lazy([
             a[0] + b[0],
             a[1] + b[1],
             a[2] + b[2],
@@ -232,10 +250,10 @@ impl Fe {
     /// `< 2^51 + 2^13`) and `self` limbs `< 2^52`; the result's limbs are
     /// `< 2^53`. Same consumer contract as [`Self::add_lazy`].
     #[inline(always)]
-    pub(crate) fn sub_lazy(&self, rhs: &Fe) -> Fe {
+    pub(crate) fn sub_lazy(&self, rhs: &Fe) -> Lazy {
         let a = &self.0;
         let b = &rhs.0;
-        Fe([
+        Lazy([
             (a[0] + TWO_P[0]) - b[0],
             (a[1] + TWO_P[1]) - b[1],
             (a[2] + TWO_P[2]) - b[2],
@@ -250,11 +268,22 @@ impl Fe {
         Fe::ZERO.sub(self)
     }
 
+    #[inline(always)]
+    pub(crate) fn mul(&self, rhs: &Fe) -> Fe {
+        self.lazy().mul(&rhs.lazy())
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn sq(&self) -> Fe {
+        self.lazy().sq()
+    }
+}
+impl Lazy {
     /// `self · rhs`: 25 `u128` partial products with ×19 folding and a fixed
     /// carry chain. Inputs may have limbs up to `2^54`; output limbs are
     /// `< 2^51 + 2^13`.
     #[inline(always)]
-    pub(crate) fn mul(&self, rhs: &Fe) -> Fe {
+    pub(crate) fn mul(&self, rhs: &Lazy) -> Fe {
         let a = &self.0;
         let b = &rhs.0;
 
@@ -269,7 +298,7 @@ impl Fe {
         let c3 = m(a[0], b[3]) + m(a[1], b[2]) + m(a[2], b[1]) + m(a[3], b[0]) + m(a[4], b4_19);
         let c4 = m(a[0], b[4]) + m(a[1], b[3]) + m(a[2], b[2]) + m(a[3], b[1]) + m(a[4], b[0]);
 
-        Fe::carry_chain(c0, c1, c2, c3, c4)
+        Lazy::carry_chain(c0, c1, c2, c3, c4)
     }
 
     /// `self²`: 15 `u128` partial products (squaring symmetry) with ×19
@@ -293,7 +322,7 @@ impl Fe {
         let c3 = m(a[4], a4_19) + (m(d0, a[3]) + m(d1, a[2]));
         let c4 = m(a[2], a[2]) + (m(d0, a[4]) + m(d1, a[3]));
 
-        Fe::carry_chain(c0, c1, c2, c3, c4)
+        Lazy::carry_chain(c0, c1, c2, c3, c4)
     }
 
     /// The shared post-product carry chain, as two interleaved half-chains
@@ -322,7 +351,8 @@ impl Fe {
         o3 &= M51;
         Fe([o0, o1, o2, o3, o4])
     }
-
+}
+impl Fe {
     /// `self^(2^k)`: `k` back-to-back squarings.
     #[cfg(test)]
     pub(crate) fn sqn(&self, k: u32) -> Fe {
@@ -380,7 +410,8 @@ impl Fe {
         let (z2_250_0, z11) = self.pow22501();
         z2_250_0.sqn(5).mul(&z11) // 2^255 − 21
     }
-
+}
+impl Lazy {
     /// `self · k` for a small public constant `k < 2^17` (the Montgomery
     /// ladder's `a24 = 121665`): five `u128` limb products and one carry
     /// pass, instead of a full 25-product multiplication. Inputs may have
@@ -411,29 +442,30 @@ impl Fe {
         out[0] &= M51;
         Fe(out)
     }
-
+}
+impl Fe {
     /// `a` when `mask` is all-ones, `b` when it is zero. `mask` must come
     /// from [`mask_from_bit`] / [`eq_mask`] (already behind the barrier);
     /// this applies it limbwise with no further barrier.
     #[inline(always)]
-    pub(crate) fn select(a: &Fe, b: &Fe, mask: u64) -> Fe {
+    pub(crate) fn select(a: &Fe, b: &Fe, mask: crate::ct::barrier::Mask) -> Fe {
         let a = &a.0;
         let b = &b.0;
         Fe([
-            b[0] ^ (mask & (a[0] ^ b[0])),
-            b[1] ^ (mask & (a[1] ^ b[1])),
-            b[2] ^ (mask & (a[2] ^ b[2])),
-            b[3] ^ (mask & (a[3] ^ b[3])),
-            b[4] ^ (mask & (a[4] ^ b[4])),
+            mask.select(a[0], b[0]),
+            mask.select(a[1], b[1]),
+            mask.select(a[2], b[2]),
+            mask.select(a[3], b[3]),
+            mask.select(a[4], b[4]),
         ])
     }
 
     /// Swaps `a` and `b` when `mask` is all-ones, leaves them when it is
     /// zero. Same mask contract as [`Self::select`].
     #[inline(always)]
-    pub(crate) fn cswap(a: &mut Fe, b: &mut Fe, mask: u64) {
+    pub(crate) fn cswap(a: &mut Fe, b: &mut Fe, mask: crate::ct::barrier::Mask) {
         for i in 0..5 {
-            let t = mask & (a.0[i] ^ b.0[i]);
+            let t = mask.word() & (a.0[i] ^ b.0[i]);
             a.0[i] ^= t;
             b.0[i] ^= t;
         }
@@ -461,6 +493,7 @@ impl crate::zeroize::Zeroize for Fe {
 mod tests {
     use super::*;
     use crate::bignum::MontModulus;
+    type Encoded = crate::bignum::MontValue<Fe, 4>;
     use crate::zeroize::Zeroize as _;
 
     /// `Fe`'s `Zeroize` must clear every unsaturated limb: ladder and point
@@ -479,7 +512,7 @@ mod tests {
     /// oracle: an entirely independent code path (`bignum::MontModulus`)
     /// operating on the same byte-level values.
     struct Oracle {
-        fp: MontModulus<4>,
+        fp: MontModulus<4, Fe>,
     }
 
     impl Oracle {
@@ -490,18 +523,18 @@ mod tests {
         }
         /// Loads (and reduces) a little-endian 32-byte value into Montgomery
         /// form. The top bit is masked to mirror `Fe::from_bytes`.
-        fn load(&self, b: &[u8; 32]) -> ScalarInt {
+        fn load(&self, b: &[u8; 32]) -> Encoded {
             let mut bb = *b;
             bb[31] &= 0x7f;
             self.fp
                 .to_mont(&ScalarInt::from_le_bytes(&bb).reduce(self.fp.modulus()))
         }
-        fn out(&self, v: &ScalarInt) -> [u8; 32] {
+        fn out(&self, v: &Encoded) -> [u8; 32] {
             let mut o = [0u8; 32];
             self.fp.demont(v).write_le_bytes(&mut o);
             o
         }
-        fn pow(&self, base: &ScalarInt, exp: &ScalarInt) -> ScalarInt {
+        fn pow(&self, base: &Encoded, exp: &ScalarInt) -> Encoded {
             let mut r = self.fp.to_mont(&ScalarInt::ONE);
             let limbs = exp.as_limbs();
             let mut i = 256;
@@ -551,11 +584,11 @@ mod tests {
         let n121666 = ScalarInt::from_u64(121666);
         let p_minus_2 = P_INT.wrapping_sub(&ScalarInt::from_u64(2));
         let inv121666 = o.pow(&o.fp.to_mont(&n121666), &p_minus_2);
-        let d = o.fp.sub_mod(
-            &ScalarInt::ZERO,
+        let d = o.fp.mont_sub(
+            &Encoded::ZERO,
             &o.fp.mont_mul(&o.fp.to_mont(&n121665), &inv121666),
         );
-        let d2 = o.fp.add_mod(&d, &d);
+        let d2 = o.fp.mont_add(&d, &d);
         assert_eq!(o.out(&d2), Fe::D2.to_bytes(), "D2 literal mismatch");
         assert_eq!(
             P_INT,
@@ -585,7 +618,7 @@ mod tests {
             // ladder - pins task-3 semantics), to_bytes canonicalization.
             assert_eq!(
                 a.neg().to_bytes(),
-                o.out(&o.fp.sub_mod(&ScalarInt::ZERO, &am)),
+                o.out(&o.fp.mont_sub(&Encoded::ZERO, &am)),
                 "neg mismatch"
             );
             let square = o.fp.mont_mul(&am, &am);
@@ -608,7 +641,7 @@ mod tests {
             // allowed multiplier.
             for k in [121665u64, 1, 0, (1 << 17) - 1] {
                 assert_eq!(
-                    a.mul_small(k).to_bytes(),
+                    a.lazy().mul_small(k).to_bytes(),
                     a.mul(&Fe::from_u64(k)).to_bytes(),
                     "mul_small({k}) mismatch"
                 );
@@ -626,12 +659,12 @@ mod tests {
                 );
                 assert_eq!(
                     a.add(&b).to_bytes(),
-                    o.out(&o.fp.add_mod(&am, &bm)),
+                    o.out(&o.fp.mont_add(&am, &bm)),
                     "add mismatch"
                 );
                 assert_eq!(
                     a.sub(&b).to_bytes(),
-                    o.out(&o.fp.sub_mod(&am, &bm)),
+                    o.out(&o.fp.mont_sub(&am, &bm)),
                     "sub mismatch"
                 );
             }
@@ -641,8 +674,8 @@ mod tests {
     /// The value of an arbitrary (possibly unreduced) limb vector modulo
     /// `p`, in the oracle's Montgomery domain: `Σ limbs[i]·2^(51·i)`
     /// computed with the independent saturated arithmetic.
-    fn oracle_value(o: &Oracle, limbs: &[u64; 5]) -> ScalarInt {
-        let mut acc = ScalarInt::ZERO;
+    fn oracle_value(o: &Oracle, limbs: &[u64; 5]) -> Encoded {
+        let mut acc = Encoded::ZERO;
         for (i, &l) in limbs.iter().enumerate() {
             let mut w = [0u8; 32];
             let bit = 51 * i;
@@ -650,7 +683,7 @@ mod tests {
             let weight = o.fp.to_mont(&ScalarInt::from_le_bytes(&w));
             let term =
                 o.fp.mont_mul(&o.fp.to_mont(&ScalarInt::from_u64(l)), &weight);
-            acc = o.fp.add_mod(&acc, &term);
+            acc = o.fp.mont_add(&acc, &term);
         }
         acc
     }
@@ -701,7 +734,7 @@ mod tests {
             *slot = rand_below(54);
         }
         for a in &wide {
-            let fa = Fe(*a);
+            let fa = Lazy(*a);
             let va = oracle_value(&o, a);
             let s = fa.sq();
             assert!(reduced_ok(&s), "sq output bound {a:x?}");
@@ -718,7 +751,7 @@ mod tests {
             );
             for b in &wide {
                 let vb = oracle_value(&o, b);
-                let m = fa.mul(&Fe(*b));
+                let m = fa.mul(&Lazy(*b));
                 assert!(reduced_ok(&m), "mul output bound");
                 assert_eq!(m.to_bytes(), o.out(&o.fp.mont_mul(&va, &vb)), "mul");
             }
@@ -733,7 +766,7 @@ mod tests {
         for slot in &mut red[4..] {
             let r = rand_below(51);
             // Mix of random reduced elements and ones pushed to the bound.
-            *slot = Fe(r).sq().0;
+            *slot = Lazy(r).sq().0;
         }
         for a in &red {
             let (fa, va) = (Fe(*a), oracle_value(&o, a));
@@ -743,8 +776,17 @@ mod tests {
                 let diff = fa.sub_lazy(&fb);
                 assert!(sum.0.iter().all(|&l| l < 1 << 53));
                 assert!(diff.0.iter().all(|&l| l < 1 << 53));
-                let vsum = o.fp.add_mod(&va, &vb);
-                let vdiff = o.fp.sub_mod(&va, &vb);
+                let (plus, minus) = fa.double_plus_minus(&fb);
+                let doubled = o.fp.mont_add(&va, &va);
+                for (got, want) in [
+                    (plus, o.fp.mont_add(&doubled, &vb)),
+                    (minus, o.fp.mont_sub(&doubled, &vb)),
+                ] {
+                    assert!(got.0.iter().all(|&l| l < 1 << 54));
+                    assert_eq!(oracle_value(&o, &got.0), want);
+                }
+                let vsum = o.fp.mont_add(&va, &vb);
+                let vdiff = o.fp.mont_sub(&va, &vb);
                 assert_eq!(oracle_value(&o, &sum.0), vsum, "add_lazy");
                 assert_eq!(oracle_value(&o, &diff.0), vdiff, "sub_lazy");
                 assert_eq!(

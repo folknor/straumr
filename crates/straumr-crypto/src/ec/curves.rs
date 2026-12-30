@@ -144,8 +144,8 @@ macro_rules! curve_params {
             $(
                 fn mul_generator(
                     engine: &Engine<Self, $limbs>,
-                    scalar: &Uint<$limbs>,
-                ) -> super::weierstrass::Point<$limbs> {
+                    scalar: super::values::Multiplier<'_,Self,$limbs>,
+                ) -> super::weierstrass::Point<Self,$limbs> {
                     engine.$base(scalar)
                 }
             )?
@@ -292,6 +292,7 @@ pub(super) fn hex(s: &str) -> BoxedUint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ec::values::Multiplier;
     use crate::ec::weierstrass::widen;
 
     fn check<C: CurveParams<L>, const L: usize>(id: CurveId, curve: &Engine<C, L>) {
@@ -301,13 +302,15 @@ mod tests {
         // n * G = identity.
         let n = C::N;
         assert!(
-            curve.to_affine(&curve.mul_generator(&n)).is_none(),
+            curve
+                .to_affine(&curve.mul_generator(Multiplier::bits(&n)))
+                .is_none(),
             "{id:?} n*G != identity"
         );
         // (n - 1) * G = -G = (gx, p - gy).
         let flen = id.field_len();
         let (mx, my) = curve
-            .to_affine(&curve.mul_generator(&n.wrapping_sub(&Uint::ONE)))
+            .to_affine(&curve.mul_generator(Multiplier::bits(&n.wrapping_sub(&Uint::ONE))))
             .unwrap();
         let p = C::P;
         assert_eq!(
@@ -388,14 +391,14 @@ mod tests {
         // Cross-check small multiples against the established P-256 values.
         let curve = &P256_ENGINE;
         let two_g = curve
-            .to_affine(&curve.mul_generator(&Uint::from_u64(2)))
+            .to_affine(&curve.mul_generator(Multiplier::bits(&Uint::from_u64(2))))
             .unwrap();
         assert_eq!(
             widen(&two_g.0).to_be_bytes(32).unwrap(),
             from_hex::<32>("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978")
         );
         let three_g = curve
-            .to_affine(&curve.mul_generator(&Uint::from_u64(3)))
+            .to_affine(&curve.mul_generator(Multiplier::bits(&Uint::from_u64(3))))
             .unwrap();
         assert_eq!(
             widen(&three_g.0).to_be_bytes(32).unwrap(),

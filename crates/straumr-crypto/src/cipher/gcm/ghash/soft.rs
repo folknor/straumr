@@ -12,11 +12,11 @@ pub(in crate::cipher) fn gf_mul(x: u128, y: u128) -> u128 {
     while i < 128 {
         // GCM bit i of x is u128 bit (127 - i): process from the left.
         let xi = (x >> (127 - i)) & 1;
-        z ^= mask_from_bit_u128(xi) & v;
+        z ^= mask_from_bit_u128(xi).wide() & v;
         // Shift v right (toward GCM bit 127); reduce if the bit shifted out set.
         let lsb = v & 1;
         v >>= 1;
-        v ^= mask_from_bit_u128(lsb) & R;
+        v ^= mask_from_bit_u128(lsb).wide() & R;
         i += 1;
     }
     z

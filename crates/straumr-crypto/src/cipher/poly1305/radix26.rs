@@ -89,7 +89,7 @@ impl State {
         let g4 = (h4 + c).wrapping_sub(1 << 26);
 
         // mask = 0 when h < p (g4 borrowed, high bit set), else all-ones.
-        let mask = !crate::ct::barrier::mask_from_bit(u64::from(g4 >> 31)) as u32;
+        let mask = !crate::ct::barrier::mask_from_bit(u64::from(g4 >> 31)).word() as u32;
         g0 &= mask;
         g1 &= mask;
         g2 &= mask;

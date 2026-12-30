@@ -2,7 +2,7 @@
 
 use crate::bignum::{MontModulus, Uint};
 
-impl<const LIMBS: usize> MontModulus<LIMBS> {
+impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     /// `base^exp mod N` for `base < N`. **Not constant time**: it branches on the bits
     /// of `exp`.
     pub(crate) fn pow_vartime(&self, base: &Uint<LIMBS>, exp: &Uint<LIMBS>) -> Uint<LIMBS> {
@@ -27,7 +27,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
 fn powers_match_u128() {
     for n in [3, 97, 1_000_003, u64::MAX] {
         // The second limb of the modulus is empty.
-        let m = MontModulus::new(Uint::<2>::from_u64(n));
+        let m = MontModulus::<_>::new(Uint::<2>::from_u64(n));
         for base in [0, 1, 2, 0x1234_5678_9abc_def1, n - 1] {
             let base = base % n;
             let mut want = 1u128;
@@ -46,7 +46,7 @@ fn powers_match_u128() {
 #[test]
 fn inverse_modulo_a_mersenne_prime() {
     // 2^127 - 1 is prime.
-    let m = MontModulus::new(Uint::<2>::from_limbs([u64::MAX, u64::MAX >> 1]));
+    let m = MontModulus::<_>::new(Uint::<2>::from_limbs([u64::MAX, u64::MAX >> 1]));
     for a in [
         [2, 0],
         [3, 0],

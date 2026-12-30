@@ -80,22 +80,61 @@ fn read<C: CurveParams<L>, const L: usize>(value: &mut Uint<L>, octets: &[u8]) -
     excess.ct_eq(&0) & in_range::<C, L>(value)
 }
 
+/// Full-width input to a group ladder. Unlike a residue modulo n this
+/// includes zero and the values at and above the order.
+pub(super) struct Multiplier<'a, C, const L: usize> {
+    integer: &'a Uint<L>,
+    curve: PhantomData<C>,
+}
+impl<C, const L: usize> Copy for Multiplier<'_, C, L> {}
+impl<C, const L: usize> Clone for Multiplier<'_, C, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<'a, C, const L: usize> Multiplier<'a, C, L> {
+    pub(super) fn bits(integer: &'a Uint<L>) -> Self {
+        Self {
+            integer,
+            curve: PhantomData,
+        }
+    }
+    pub(super) fn integer(self) -> &'a Uint<L> {
+        self.integer
+    }
+}
+
+/// A plain residue modulo C::N, including zero.
+pub(super) struct Order<C, const L: usize>(Zeroizing<Uint<L>>, PhantomData<C>);
+impl<C, const L: usize> Order<C, L> {
+    pub(super) fn reduced(x: Uint<L>) -> Self {
+        Self(Zeroizing::new(x), PhantomData)
+    }
+    pub(super) fn integer(&self) -> &Uint<L> {
+        &self.0
+    }
+    pub(super) fn into_integer(self) -> Zeroizing<Uint<L>> {
+        self.0
+    }
+    pub(super) fn multiplier(&self) -> Multiplier<'_, C, L> {
+        Multiplier::bits(self.integer())
+    }
+}
+
 /// A number in `[1, n-1]`, where `n` is the order of the curve `C`.
 ///
 /// It wipes itself, whether it is secret or half of a signature. That says nothing about
 /// whether it may be shown, so there is neither `Debug` nor `==`. To wipe it earlier
 /// would leave a zero, so that is not offered.
 pub(super) struct Scalar<C, const L: usize> {
-    value: Zeroizing<Uint<L>>,
-    curve: PhantomData<C>,
+    value: Order<C, L>,
 }
 
 impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
     /// `None` for zero and for the order and above. Only that is released.
     pub(super) fn new(value: Zeroizing<Uint<L>>) -> Option<Self> {
         in_range::<C, L>(&value).declassify().then(|| Self {
-            value,
-            curve: PhantomData,
+            value: Order(value, PhantomData),
         })
     }
 
@@ -103,25 +142,27 @@ impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
     pub(super) fn from_be_bytes(octets: &[u8]) -> Option<Self> {
         let mut value = Zeroizing::new(Uint::ZERO);
         read::<C, L>(&mut value, octets).declassify().then(|| Self {
-            value,
-            curve: PhantomData,
+            value: Order(value, PhantomData),
         })
     }
 
     pub(super) fn value(&self) -> &Uint<L> {
+        self.value.integer()
+    }
+    pub(super) fn residue(&self) -> &Order<C, L> {
         &self.value
     }
 
     /// Big-endian, as wide as the order.
     pub(super) fn to_be_bytes(&self) -> SecretBytes {
         let mut out = Zeroizing::new(vec![0; C::N_BITS.div_ceil(8)]);
-        self.value.write_low_be_bytes(&mut out);
+        self.value().write_low_be_bytes(&mut out);
         SecretBytes::new(out)
     }
 
     /// This number times the generator.
     pub(super) fn times_generator<A: CurveArith<L, Params = C>>(&self, c: &A) -> Product<C, L> {
-        Product::finite(c.generator_mul(&self.value))
+        c.generator_mul(self)
     }
 
     /// This number times `point`.
@@ -130,15 +171,14 @@ impl<C: CurveParams<L>, const L: usize> Scalar<C, L> {
         c: &A,
         point: &Affine<C, L>,
     ) -> Product<C, L> {
-        Product::finite(c.point_mul(&self.value, &point.x, &point.y))
+        c.point_mul(self, point)
     }
 }
 
 impl<C, const L: usize> Clone for Scalar<C, L> {
     fn clone(&self) -> Self {
         Self {
-            value: self.value.clone(),
-            curve: PhantomData,
+            value: Order(self.value.0.clone(), PhantomData),
         }
     }
 }
@@ -152,8 +192,7 @@ impl<C, const L: usize> SecretScalar<C, L> {
     /// holds a zero, which no `Scalar` is otherwise, so nothing may be computed with it.
     fn unfilled() -> Self {
         Self(Box::new(Scalar {
-            value: Zeroizing::new(Uint::ZERO),
-            curve: PhantomData,
+            value: Order::reduced(Uint::ZERO),
         }))
     }
 }
@@ -162,7 +201,7 @@ impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
     /// [`Scalar::from_be_bytes`], decoded in place.
     pub(super) fn from_be_bytes(octets: &[u8]) -> Option<Self> {
         let mut key = Self::unfilled();
-        read::<C, L>(&mut key.0.value, octets)
+        read::<C, L>(&mut key.0.value.0, octets)
             .declassify()
             .then_some(key)
     }
@@ -186,7 +225,7 @@ impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
 impl<C, const L: usize> Clone for SecretScalar<C, L> {
     fn clone(&self) -> Self {
         let mut copy = Self::unfilled();
-        *copy.0.value = *self.0.value;
+        *copy.0.value.0 = *self.0.value.0;
         copy
     }
 }
@@ -232,6 +271,15 @@ impl<C: CurveParams<L>, const L: usize> Affine<C, L> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn checked(x: Uint<L>, y: Uint<L>) -> Self {
+        assert!(Engine::<C, L>::new().is_on_curve(&x, &y));
+        Self {
+            x,
+            y,
+            curve: PhantomData,
+        }
+    }
     pub(super) fn compressed_sec1(&self) -> Vec<u8> {
         let mut out = vec![0; 1 + C::P_BITS.div_ceil(8)];
         out[0] = 2 | u8::from(self.y.is_odd().declassify());
@@ -276,9 +324,13 @@ pub(super) struct Product<C, const L: usize> {
 impl<C, const L: usize> Product<C, L> {
     /// The scalar is in `[1, n-1]` and the point on a curve of prime order `n` and not the
     /// identity, as their types say. So no peer can make the product the identity.
-    fn finite(point: Option<[Uint<L>; 2]>) -> Self {
+    pub(super) fn finite(point: Option<(Uint<L>, Uint<L>)>) -> Self {
         Self {
-            at: Zeroizing::new(point.expect("a scalar in [1, n-1] times a point is finite")),
+            at: Zeroizing::new(
+                point
+                    .expect("a scalar in [1, n-1] times a point is finite")
+                    .into(),
+            ),
             curve: PhantomData,
         }
     }
@@ -311,8 +363,8 @@ pub(super) struct Signature<C, const L: usize> {
 impl<C: CurveParams<L>, const L: usize> Signature<C, L> {
     /// Makes public what signing has computed.
     pub(super) fn finish(mut r: Scalar<C, L>, mut s: Scalar<C, L>) -> Self {
-        declassify_mut(&mut *r.value);
-        declassify_mut(&mut *s.value);
+        declassify_mut(&mut *r.value.0);
+        declassify_mut(&mut *s.value.0);
         Self { r, s }
     }
 
@@ -344,7 +396,7 @@ impl<C, const L: usize> Clone for Signature<C, L> {
 
 impl<C, const L: usize> PartialEq for Signature<C, L> {
     fn eq(&self, other: &Self) -> bool {
-        *self.r.value == *other.r.value && *self.s.value == *other.s.value
+        *self.r.value.0 == *other.r.value.0 && *self.s.value.0 == *other.s.value.0
     }
 }
 

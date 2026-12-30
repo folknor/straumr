@@ -117,7 +117,7 @@ impl From<u8> for Choice {
         // and 0 for `x == 0`, with no data-dependent branch on `value`. The
         // barrier keeps LLVM from folding the bit back into whatever
         // comparison produced it and lowering the consumer to a branch.
-        Choice(barrier::opaque(u64::from(((value | value.wrapping_neg()) >> 7) & 1)) as u8)
+        Choice(barrier::opaque(barrier::nonzero_bit(u64::from(value))) as u8)
     }
 }
 
@@ -131,7 +131,7 @@ impl Choice {
     /// Returns a barrier-protected byte mask, all ones for true and zero for false.
     #[inline]
     pub(crate) fn to_mask_u8(self) -> u8 {
-        barrier::mask_from_bit(u64::from(self.0)) as u8
+        limb_mask(self).word() as u8
     }
 
     /// Converts to a [`bool`] that is **public by specification** although it

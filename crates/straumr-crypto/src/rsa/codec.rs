@@ -42,8 +42,8 @@ impl RsaPublicKey {
     /// Encodes the key as a PKCS#1 `RSAPublicKey` DER structure.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_sequence};
-        let n = self.n.minimal_be_bytes();
-        let e = self.e.minimal_be_bytes();
+        let n = self.modulus().minimal_be_bytes();
+        let e = self.exponent().minimal_be_bytes();
         encode_sequence(&[encode_integer(&n), encode_integer(&e)].concat())
     }
 
@@ -142,9 +142,9 @@ impl RsaPrivateKey {
         }
         let n = BoxedUint::from_be_bytes(n_der);
         let e = BoxedUint::from_be_bytes(e_der);
-        let d = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
-        let p = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
-        let q = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
+        let d = crate::bignum::SecretInt::from_be_bytes(bounded(&mut seq, n_len)?);
+        let p = crate::bignum::SecretInt::from_be_bytes(bounded(&mut seq, n_len)?);
+        let q = crate::bignum::SecretInt::from_be_bytes(bounded(&mut seq, n_len)?);
         let _dp = bounded(&mut seq, n_len)?;
         let _dq = bounded(&mut seq, n_len)?;
         let _qinv = bounded(&mut seq, n_len)?;
@@ -161,7 +161,7 @@ impl RsaPrivateKey {
                     });
                 }
                 let mut info = infos.read_sequence()?;
-                let r = BoxedUint::from_be_bytes(bounded(&mut info, n_len)?);
+                let r = crate::bignum::SecretInt::from_be_bytes(bounded(&mut info, n_len)?);
                 let _d_i = bounded(&mut info, n_len)?;
                 let _t_i = bounded(&mut info, n_len)?;
                 info.finish()?;
@@ -215,22 +215,22 @@ impl RsaPrivateKey {
         let multi = !crt.others.is_empty();
         let mut parts: Vec<SecretBytes> = alloc::vec![
             crate::der::SecretWriter::integer(&[u8::from(multi)]),
-            int(&self.public.n),
-            int(&self.public.e),
-            int(&self.d),
-            int(&crt.p.value),
-            int(&crt.q.value),
-            int(crt.p.power.exponent()),
-            int(crt.q.power.exponent()),
-            int(&crt.qinv),
+            int(self.public.modulus()),
+            int(self.public.exponent()),
+            int(self.d.arithmetic()),
+            int(crt.p.value.arithmetic()),
+            int(crt.q.value.arithmetic()),
+            int(crt.p.power.exponent().arithmetic()),
+            int(crt.q.power.exponent().arithmetic()),
+            int(crt.qinv.integer()),
         ];
         if multi {
             let mut infos: Vec<SecretBytes> = Vec::with_capacity(crt.others.len());
             for other in &crt.others {
                 let fields = [
-                    int(&other.factor.value),
-                    int(other.factor.power.exponent()),
-                    int(&other.t),
+                    int(other.factor.value.arithmetic()),
+                    int(other.factor.power.exponent().arithmetic()),
+                    int(other.t.integer()),
                 ];
                 let body = crate::der::SecretWriter::concat(&[&fields[0], &fields[1], &fields[2]]);
                 infos.push(crate::der::SecretWriter::tlv(tag::SEQUENCE, &body));

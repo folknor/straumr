@@ -52,13 +52,13 @@ use crate::ct::barrier::mask_from_bit;
 
 /// A 256-bit base-field element in Montgomery form (`a·R mod p`, `R = 2²⁵⁶`),
 /// four little-endian 64-bit limbs in `[0, p)`.
-pub(crate) type Fe = Uint<4>;
+pub(crate) type Fe = super::weierstrass::Field<super::curves::P256Params, 4>;
 
 /// The prime `p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1` as little-endian 64-bit limbs.
 pub(crate) const P_LIMBS: [u64; 4] = *P.as_limbs();
 
 /// The prime `p` as a [`Uint`].
-pub(crate) const P: Fe = Fe::from_be_hex_const(super::CurveId::P256.params().p);
+pub(crate) const P: Uint<4> = Uint::from_be_hex_const(super::CurveId::P256.params().p);
 
 /// `R mod p = 2²⁵⁶ − p = 2²²⁴ − 2¹⁹² − 2⁹⁶ + 1`: the Montgomery form of `1`.
 const R_LIMBS: [u64; 4] = [
@@ -73,34 +73,25 @@ pub(crate) const ONE: Fe = Fe::from_limbs(R_LIMBS);
 
 /// `R² mod p`, the [`to_mont`] multiplier, derived at compile time by 256
 /// modular doublings of `R mod p`.
-const R2: Fe = {
+const R2: Uint<4> = {
     let mut x = R_LIMBS;
     let mut i = 0;
     while i < 256 {
         x = double_mod_p(&x);
         i += 1;
     }
-    Fe::from_limbs(x)
+    Uint::from_limbs(x)
 };
 
 /// `R³ mod p`: turns the safegcd inverse of a Montgomery representative
 /// (`(aR)⁻¹ = a⁻¹R⁻¹`) back into Montgomery form (`a⁻¹R`) with one
 /// multiplication (`a⁻¹R⁻¹ · R³ · R⁻¹`).
-const R3: Fe = mul_const(&R2, &R2);
-
-/// [`mask_from_bit`] without the barrier, for the `const` chain that
-/// derives compile-time constants (`R2`, `R3`, the Montgomery form of the
-/// curve constants); never used on a runtime secret.
-#[inline(always)]
-const fn mask_from_bit_const(bit: u64) -> u64 {
-    0u64.wrapping_sub(bit & 1)
-}
+const R3: Uint<4> = mul_const(&R2, &R2);
 
 /// Computes `r - p` over four limbs plus an incoming high bit `hi` (so the
 /// operand is `hi·2²⁵⁶ + r`, `hi ∈ {0, 1}`), returning the difference limbs
 /// and a 0/1 bit that is 1 iff `hi·2²⁵⁶ + r >= p` (i.e. the subtraction did
-/// not underflow). The caller turns the bit into a mask with or without
-/// the barrier.
+/// not underflow). The caller applies the runtime or const barrier.
 #[inline(always)]
 const fn sub_p_bit(r: &[u64; 4], hi: u64) -> ([u64; 4], u64) {
     let mut out = [0u64; 4];
@@ -117,13 +108,13 @@ const fn sub_p_bit(r: &[u64; 4], hi: u64) -> ([u64; 4], u64) {
     (out, hi | (borrow as u64 ^ 1))
 }
 
-/// Selects `a` when `mask == 0` and `b` when `mask == 0xFFFF...FF`, per limb.
+/// Selects the first argument for a set mask.
 #[inline(always)]
-const fn select(a: &[u64; 4], b: &[u64; 4], mask: u64) -> [u64; 4] {
+const fn select(a: &[u64; 4], b: &[u64; 4], mask: crate::ct::barrier::Mask) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut i = 0;
     while i < 4 {
-        out[i] = (a[i] & !mask) | (b[i] & mask);
+        out[i] = mask.select(a[i], b[i]);
         i += 1;
     }
     out
@@ -137,14 +128,14 @@ const fn select(a: &[u64; 4], b: &[u64; 4], mask: u64) -> [u64; 4] {
 #[inline(always)]
 fn reduce_once(r: [u64; 4], hi: u64) -> [u64; 4] {
     let (diff, ge) = sub_p_bit(&r, hi);
-    select(&r, &diff, mask_from_bit(ge))
+    select(&diff, &r, mask_from_bit(ge))
 }
 
-/// [`reduce_once`] for the compile-time constant chain (no barrier).
+/// [`reduce_once`] for the compile-time constant chain.
 #[inline(always)]
 const fn reduce_once_const(r: [u64; 4], hi: u64) -> [u64; 4] {
     let (diff, ge) = sub_p_bit(&r, hi);
-    select(&r, &diff, mask_from_bit_const(ge))
+    select(&diff, &r, crate::ct::barrier::Mask::public_const(ge))
 }
 
 /// `2a mod p` for `a < p` (compile-time constant derivation only).
@@ -259,7 +250,7 @@ fn mont_reduce(t: &[u64; 8]) -> [u64; 4] {
     reduce_once(r, hi)
 }
 
-/// [`mont_reduce`] for the compile-time constant chain (no barrier).
+/// [`mont_reduce`] for the compile-time constant chain.
 #[inline(always)]
 const fn mont_reduce_const(t: &[u64; 8]) -> [u64; 4] {
     let (r, hi) = mont_reduce_raw(t);
@@ -335,7 +326,7 @@ fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> Fe {
     let mut carry: u128 = 0;
     let mut j = 0;
     while j < 4 {
-        let acc = (r[j] as u128) + ((P_LIMBS[j] & mask) as u128) + carry;
+        let acc = (r[j] as u128) + ((P_LIMBS[j] & mask.word()) as u128) + carry;
         out[j] = acc as u64;
         carry = acc >> 64;
         j += 1;
@@ -392,9 +383,8 @@ pub(crate) fn negate(a: &Fe) -> Fe {
     }
     // Branch-free zero test: OR the limbs, fold to a 0/1 bit, build a mask.
     let or = a[0] | a[1] | a[2] | a[3];
-    let nonzero_bit = (or | or.wrapping_neg()) >> 63;
-    let zero_mask = mask_from_bit(nonzero_bit ^ 1);
-    Fe::from_limbs(select(&r, &[0u64; 4], zero_mask))
+    let zero_mask = crate::ct::barrier::eq_mask(or, 0);
+    Fe::from_limbs(select(&[0u64; 4], &r, zero_mask))
 }
 
 /// Montgomery product `a·b·R⁻¹ mod p`: the Montgomery form of the product of
@@ -404,12 +394,10 @@ pub(crate) fn mul(a: &Fe, b: &Fe) -> Fe {
     Fe::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), b.as_limbs())))
 }
 
-/// [`mul`] for compile-time constants only: the final reduction's mask
-/// carries no barrier (not `const`-callable), so this must never run on a
-/// secret.
+/// Montgomery reduction for public compile-time constants.
 #[inline]
-pub(crate) const fn mul_const(a: &Fe, b: &Fe) -> Fe {
-    Fe::from_limbs(mont_reduce_const(&mul_wide(a.as_limbs(), b.as_limbs())))
+const fn mul_const(a: &Uint<4>, b: &Uint<4>) -> Uint<4> {
+    Uint::from_limbs(mont_reduce_const(&mul_wide(a.as_limbs(), b.as_limbs())))
 }
 
 /// Montgomery square `a²·R⁻¹ mod p`. The operand must be in `[0, p)`.
@@ -420,20 +408,20 @@ pub(crate) fn square(a: &Fe) -> Fe {
 
 /// Converts a plain residue `a < p` into Montgomery form `a·R mod p`.
 #[inline]
-pub(crate) fn to_mont(a: &Fe) -> Fe {
-    mul(a, &R2)
+pub(crate) fn to_mont(a: &Uint<4>) -> Fe {
+    Fe::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), R2.as_limbs())))
 }
 
 /// [`to_mont`] for compile-time constants (see [`mul_const`]).
 #[inline]
-pub(crate) const fn to_mont_const(a: &Fe) -> Fe {
-    mul_const(a, &R2)
+pub(crate) const fn to_mont_const(a: &Uint<4>) -> Fe {
+    Fe::encoded(mul_const(a, &R2))
 }
 
 /// Converts a Montgomery-form element back into the plain residue `a < p`.
 #[inline]
-pub(crate) fn from_mont(a: &Fe) -> Fe {
-    mul(a, &Fe::ONE)
+pub(crate) fn from_mont(a: &Fe) -> Uint<4> {
+    Uint::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), Uint::ONE.as_limbs())))
 }
 
 /// The safegcd inversion context for `p`, built at compile time.
@@ -445,7 +433,10 @@ const SAFEGCD_P: SafegcdModulus = SafegcdModulus::new(&P);
 /// `R³` turns into `a⁻¹R`. A fixed 590-divstep schedule with masked steps,
 /// so constant time in `a`.
 pub(crate) fn invert(a: &Fe) -> Fe {
-    mul(&SAFEGCD_P.invert(a), &R3)
+    Fe::from_limbs(mont_reduce(&mul_wide(
+        SAFEGCD_P.invert(a.raw()).as_limbs(),
+        R3.as_limbs(),
+    )))
 }
 
 #[cfg(test)]
@@ -455,13 +446,14 @@ mod tests {
     //! same R, so products compare directly) across edge cases and random batches.
 
     use super::*;
+    type Integer = Uint<4>;
     use crate::bignum::MontModulus;
 
     use straumr_test_support::random::Stream;
 
     /// Generic-Montgomery differential oracle over the same prime.
     struct Oracle {
-        fp: MontModulus<4>,
+        fp: MontModulus<4, super::super::curves::P256Params>,
     }
 
     impl Oracle {
@@ -470,66 +462,66 @@ mod tests {
                 fp: MontModulus::new(P),
             }
         }
-        fn add(&self, a: &Fe, b: &Fe) -> Fe {
+        fn add(&self, a: &Integer, b: &Integer) -> Integer {
             self.fp.add_mod(a, b)
         }
-        fn sub(&self, a: &Fe, b: &Fe) -> Fe {
+        fn sub(&self, a: &Integer, b: &Integer) -> Integer {
             self.fp.sub_mod(a, b)
         }
         /// Plain-residue product.
-        fn mul_plain(&self, a: &Fe, b: &Fe) -> Fe {
+        fn mul_plain(&self, a: &Integer, b: &Integer) -> Integer {
             self.fp.mul_mod(a, b)
         }
         /// Montgomery product.
-        fn mont_mul(&self, a: &Fe, b: &Fe) -> Fe {
-            self.fp.mont_mul(a, b)
+        fn mont_mul(&self, a: &Integer, b: &Integer) -> Integer {
+            *self.fp.mont_mul(&Fe::encoded(*a), &Fe::encoded(*b)).raw()
         }
-        fn negate(&self, a: &Fe) -> Fe {
-            self.fp.sub_mod(&Fe::ZERO, a)
+        fn negate(&self, a: &Integer) -> Integer {
+            self.fp.sub_mod(&Integer::ZERO, a)
         }
         /// Plain-residue inverse.
-        fn invert_plain(&self, a: &Fe) -> Fe {
+        fn invert_plain(&self, a: &Integer) -> Integer {
             self.fp.inv_prime(a)
         }
     }
 
     /// A pseudo-random 256-bit value reduced into `[0, p)`.
-    fn rand_fe(rng: &mut Stream) -> Fe {
+    fn rand_fe(rng: &mut Stream) -> Integer {
         let limbs = [rng.word(), rng.word(), rng.word(), rng.word()];
-        Fe::from_limbs(limbs).reduce(&P)
+        Integer::from_limbs(limbs).reduce(&P)
     }
 
     /// Field elements at and around the dangerous boundaries, all in `[0, p)`.
     /// The Montgomery reduction's shifted terms are stressed hardest by power-of-two words
     /// (2⁹⁶, 2¹⁹², 2²²⁴) and saturated-word values.
-    fn edge_cases() -> [Fe; 14] {
-        let p_minus_1 = P.wrapping_sub(&Fe::ONE);
-        let p_minus_2 = P.wrapping_sub(&Fe::from_u64(2));
+    fn edge_cases() -> [Integer; 14] {
+        let p_minus_1 = P.wrapping_sub(&Integer::ONE);
+        let p_minus_2 = P.wrapping_sub(&Integer::from_u64(2));
         // 2²⁵⁶ − 1 reduced mod p (== R − 1, the largest near-2²⁵⁶ pattern).
-        let all_ones = Fe::from_limbs([u64::MAX; 4]).reduce(&P);
+        let all_ones = Integer::from_limbs([u64::MAX; 4]).reduce(&P);
         [
-            Fe::ZERO,
-            Fe::ONE,
-            Fe::from_u64(2),
-            Fe::from_u64(7),
+            Integer::ZERO,
+            Integer::ONE,
+            Integer::from_u64(2),
+            Integer::from_u64(7),
             p_minus_1,
             p_minus_2,
             all_ones,
             // 2⁹⁶, 2¹⁹², 2²²⁴ - the prime's own power-of-two terms.
-            Fe::from_limbs([0, 1 << 32, 0, 0]),
-            Fe::from_limbs([0, 0, 0, 1]),
-            Fe::from_limbs([0, 0, 0, 1 << 32]),
+            Integer::from_limbs([0, 1 << 32, 0, 0]),
+            Integer::from_limbs([0, 0, 0, 1]),
+            Integer::from_limbs([0, 0, 0, 1 << 32]),
             // R mod p and R − 1.
-            ONE,
-            Fe::from_limbs([0, R_LIMBS[1], R_LIMBS[2], R_LIMBS[3]]),
+            *ONE.raw(),
+            Integer::from_limbs([0, R_LIMBS[1], R_LIMBS[2], R_LIMBS[3]]),
             // Alternating saturated 32-bit words.
-            Fe::from_limbs([0xFFFF_FFFF, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF, 0]),
+            Integer::from_limbs([0xFFFF_FFFF, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF, 0]),
             // High half saturated, low half zero.
-            Fe::from_limbs([0, 0, u64::MAX, 0xFFFF_FFFF]),
+            Integer::from_limbs([0, 0, u64::MAX, 0xFFFF_FFFF]),
         ]
     }
 
-    fn bytes(a: &Fe) -> [u8; 32] {
+    fn bytes(a: &Integer) -> [u8; 32] {
         let mut out = [0u8; 32];
         a.write_be_bytes(&mut out);
         out
@@ -537,17 +529,17 @@ mod tests {
 
     /// Binary operations on two residues `a, b` (interpreted both as plain
     /// values and as Montgomery representatives).
-    fn check_pair(g: &Oracle, a: &Fe, b: &Fe) {
+    fn check_pair(g: &Oracle, a: &Integer, b: &Integer) {
         assert_eq!(
             bytes(&g.add(a, b)),
-            bytes(&add(a, b)),
+            bytes(add(&Fe::encoded(*a), &Fe::encoded(*b)).raw()),
             "add mismatch: a={:x?} b={:x?}",
             a.as_limbs(),
             b.as_limbs()
         );
         assert_eq!(
             bytes(&g.sub(a, b)),
-            bytes(&sub(a, b)),
+            bytes(sub(&Fe::encoded(*a), &Fe::encoded(*b)).raw()),
             "sub mismatch: a={:x?} b={:x?}",
             a.as_limbs(),
             b.as_limbs()
@@ -555,32 +547,32 @@ mod tests {
         // Montgomery product against the generic CIOS (same R).
         assert_eq!(
             bytes(&g.mont_mul(a, b)),
-            bytes(&mul(a, b)),
+            bytes(mul(&Fe::encoded(*a), &Fe::encoded(*b)).raw()),
             "mont mul mismatch: a={:x?} b={:x?}",
             a.as_limbs(),
             b.as_limbs()
         );
         // Plain product through the conversion: (aR)·b·R⁻¹ = ab.
-        let plain = mul(&to_mont(a), b);
+        let plain = mul(&to_mont(a), &Fe::encoded(*b));
         assert_eq!(
             bytes(&g.mul_plain(a, b)),
-            bytes(&plain),
+            bytes(plain.raw()),
             "plain mul mismatch: a={:x?} b={:x?}",
             a.as_limbs(),
             b.as_limbs()
         );
     }
 
-    fn check_unary(g: &Oracle, a: &Fe) {
+    fn check_unary(g: &Oracle, a: &Integer) {
         assert_eq!(
             bytes(&g.mont_mul(a, a)),
-            bytes(&square(a)),
+            bytes(square(&Fe::encoded(*a)).raw()),
             "square mismatch: a={:x?}",
             a.as_limbs()
         );
         assert_eq!(
             bytes(&g.negate(a)),
-            bytes(&negate(a)),
+            bytes(negate(&Fe::encoded(*a)).raw()),
             "negate mismatch: a={:x?}",
             a.as_limbs()
         );
@@ -589,7 +581,7 @@ mod tests {
         for c in 1..=8u64 {
             assert_eq!(
                 bytes(&sum),
-                bytes(&mul_small(a, c)),
+                bytes(mul_small(&Fe::encoded(*a), c).raw()),
                 "mul_small({c}) mismatch: a={:x?}",
                 a.as_limbs()
             );
@@ -597,13 +589,17 @@ mod tests {
         }
         // Conversions round-trip and match the generic oracle's.
         let am = to_mont(a);
-        assert_eq!(bytes(&g.fp.to_mont(a)), bytes(&am), "to_mont mismatch");
+        assert_eq!(
+            bytes(g.fp.to_mont(a).raw()),
+            bytes(am.raw()),
+            "to_mont mismatch"
+        );
         assert_eq!(bytes(&from_mont(&am)), bytes(a), "from_mont round trip");
         // Inverse of the Montgomery form is the Montgomery form of the
         // plain inverse.
         assert_eq!(
-            bytes(&to_mont(&g.invert_plain(a))),
-            bytes(&invert(&am)),
+            bytes(to_mont(&g.invert_plain(a)).raw()),
+            bytes(invert(&am).raw()),
             "invert mismatch: a={:x?}",
             a.as_limbs()
         );
@@ -612,11 +608,15 @@ mod tests {
     #[test]
     fn constants() {
         let g = Oracle::new();
-        assert_eq!(bytes(&ONE), bytes(&g.fp.to_mont(&Fe::ONE)), "R mod p");
-        assert_eq!(bytes(&R2), bytes(&g.fp.to_mont(&ONE)), "R² mod p");
-        assert_eq!(bytes(&R3), bytes(&g.fp.to_mont(&R2)), "R³ mod p");
-        assert_eq!(bytes(&from_mont(&ONE)), bytes(&Fe::ONE));
-        assert_eq!(bytes(&to_mont(&Fe::ONE)), bytes(&ONE));
+        assert_eq!(
+            bytes(ONE.raw()),
+            bytes(g.fp.to_mont(&Integer::ONE).raw()),
+            "R mod p"
+        );
+        assert_eq!(bytes(&R2), bytes(g.fp.to_mont(ONE.raw()).raw()), "R² mod p");
+        assert_eq!(bytes(&R3), bytes(g.fp.to_mont(&R2).raw()), "R³ mod p");
+        assert_eq!(bytes(&from_mont(&ONE)), bytes(&Integer::ONE));
+        assert_eq!(bytes(to_mont(&Integer::ONE).raw()), bytes(ONE.raw()));
     }
 
     #[test]
@@ -641,7 +641,10 @@ mod tests {
             let a = rand_fe(&mut rng);
             let b = rand_fe(&mut rng);
             check_pair(&g, &a, &b);
-            assert_eq!(bytes(&g.mont_mul(&a, &a)), bytes(&square(&a)));
+            assert_eq!(
+                bytes(&g.mont_mul(&a, &a)),
+                bytes(square(&Fe::encoded(a)).raw())
+            );
         }
     }
 
@@ -665,9 +668,12 @@ mod tests {
                 continue;
             }
             // In Montgomery form: (aR)·(a⁻¹R)·R⁻¹ = R = ONE.
-            assert_eq!(bytes(&mul(&a, &invert(&a))), bytes(&ONE));
+            assert_eq!(
+                bytes(mul(&Fe::encoded(a), &invert(&Fe::encoded(a))).raw()),
+                bytes(ONE.raw())
+            );
         }
-        assert_eq!(bytes(&invert(&Fe::ZERO)), bytes(&Fe::ZERO));
+        assert_eq!(bytes(invert(&Fe::ZERO).raw()), bytes(&Integer::ZERO));
     }
 
     /// Edge-shaped *operands* whose wide products exercise extreme carry
@@ -676,17 +682,17 @@ mod tests {
     fn extreme_word_patterns() {
         let g = Oracle::new();
         let patterns = [
-            Fe::from_limbs([u64::MAX, 0, u64::MAX, 0]).reduce(&P),
-            Fe::from_limbs([0, u64::MAX, 0, u64::MAX]).reduce(&P),
-            Fe::from_limbs([
+            Integer::from_limbs([u64::MAX, 0, u64::MAX, 0]).reduce(&P),
+            Integer::from_limbs([0, u64::MAX, 0, u64::MAX]).reduce(&P),
+            Integer::from_limbs([
                 0xFFFF_FFFF_0000_0000,
                 0xFFFF_FFFF,
                 0xFFFF_FFFF_0000_0000,
                 0xFFFF_FFFF,
             ])
             .reduce(&P),
-            P.wrapping_sub(&Fe::ONE),
-            Fe::from_limbs([u64::MAX; 4]).reduce(&P),
+            P.wrapping_sub(&Integer::ONE),
+            Integer::from_limbs([u64::MAX; 4]).reduce(&P),
         ];
         for a in &patterns {
             for b in &patterns {

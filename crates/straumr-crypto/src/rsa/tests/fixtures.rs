@@ -2,9 +2,9 @@
 use super::key::public_exponent_shape;
 use super::private_op::{Blinder, crt_for_test, raw_private_checked};
 use super::{Error, RsaPolicy, RsaPrivateKey};
+use crate::bignum::BoxedUint;
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
-use crate::bignum::{BoxedUint, SecretExponent};
 use crate::ct::ConstantTimeLess;
 use crate::rng::CryptoRng;
 use alloc::{vec, vec::Vec};
@@ -47,9 +47,9 @@ pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUi
 /// per-prime `(dᵢ, tᵢ)` are not included.
 pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
     (
-        key.crt.p.power.exponent(),
-        key.crt.q.power.exponent(),
-        &key.crt.qinv,
+        key.crt.p.power.exponent().arithmetic(),
+        key.crt.q.power.exponent().arithmetic(),
+        key.crt.qinv.integer(),
     )
 }
 
@@ -57,8 +57,19 @@ pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &Boxed
 /// parts are consistent, and no parser and no policy takes the public exponent.
 pub(crate) fn with_exponent_one(key: &RsaPrivateKey) -> RsaPrivateKey {
     let one = BoxedUint::from_u64(1);
-    let (p, q) = (key.crt.p.value.clone(), key.crt.q.value.clone());
-    RsaPrivateKey::test_key(key.public.n.clone(), one.clone(), one, p, q, Vec::new()).unwrap()
+    let (p, q) = (
+        key.crt.p.value.arithmetic().clone(),
+        key.crt.q.value.arithmetic().clone(),
+    );
+    RsaPrivateKey::test_key(
+        key.public.modulus().clone(),
+        one.clone(),
+        one,
+        p,
+        q,
+        Vec::new(),
+    )
+    .unwrap()
 }
 
 /// The components of a three-prime key: `n = p · q · r`, `e = 65537`,
@@ -82,7 +93,11 @@ fn components<const N: usize>(
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
     loop {
-        let primes = bits.map(|bits| super::keygen::random_prime(&mut rng, bits, &table).unwrap());
+        let primes = bits.map(|bits| {
+            super::keygen::random_prime(&mut rng, bits, &table)
+                .unwrap()
+                .declassify()
+        });
         let phi = primes
             .iter()
             .fold(one.clone(), |phi, prime| phi.mul(&prime.sub(&one)));
@@ -113,7 +128,7 @@ pub(super) fn key_with_primes<const N: usize>(bits: [usize; N]) -> RsaPrivateKey
 /// [`raw_private_checked`] replaces a wrong one by that of the full-width path.
 #[track_caller]
 pub(super) fn assert_crt(key: &RsaPrivateKey, c: &BoxedUint) -> BoxedUint {
-    let plain = key.public.mont.pow(c, SecretExponent(&key.d));
+    let plain = key.public.mont.pow(c, &key.d);
     for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
         let nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
         let pair = Blinder::draw(key, nonce, &salt, c).unwrap();
@@ -181,7 +196,7 @@ pub(super) fn raw_private(
     key: &RsaPrivateKey,
     input: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let c = raw_input(key.public.k, &key.public.n, input)?;
+    let c = raw_input(key.public.k, key.public.modulus(), input)?;
     let m = raw_private_checked(key, &c, &crate::Zeroizing::new(*salt))?;
     m.to_be_bytes(key.public.k).map_err(|_| Error::SelfCheck)
 }

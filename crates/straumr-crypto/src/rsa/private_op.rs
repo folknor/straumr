@@ -36,8 +36,8 @@
 
 use super::Error;
 use super::RsaPrivateKey;
+use crate::bignum::PublicExponent;
 use crate::bignum::{BoxedMontModulus, BoxedUint};
-use crate::bignum::{PublicExponent, SecretExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::RngCore;
 use alloc::vec::Vec;
@@ -100,8 +100,8 @@ pub(super) fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), E
     let back = key
         .public
         .mont
-        .pow_public(&m, PublicExponent(&key.public.e));
-    if (m.ct_lt(&key.public.n) & back.ct_eq(&c)).declassify() {
+        .pow_public(&m, PublicExponent(key.public.exponent()));
+    if (m.ct_lt(key.public.modulus()) & back.ct_eq(&c)).declassify() {
         Ok(())
     } else {
         straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault { recovered: false });
@@ -112,8 +112,9 @@ pub(super) fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), E
 /// The full-width (non-CRT) private operation `c^d mod n`, blinded with `pair`.
 fn raw_private_full_width(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> BoxedUint {
     let mont = &key.public.mont;
-    let c_blind = mont.mul_plain(c, &pair.a);
-    mont.mul_plain(&mont.pow(&c_blind, SecretExponent(&key.d)), &pair.b)
+    let c_blind = mont.mul_plain(&mont.reduce(c), &pair.a);
+    mont.mul_plain(&mont.reduce(&mont.pow(c_blind.integer(), &key.d)), &pair.b)
+        .into_integer()
 }
 
 /// Check every private result before release: one that went wrong in one half of the
@@ -137,15 +138,15 @@ pub(super) fn raw_private_checked(
     // EMSA always supplies a reduced representative. Normalize wider inputs
     // of the raw primitive before blinding as well as before comparison.
     let reduced;
-    let c = if c.ct_lt(&key.public.n).declassify() {
+    let c = if c.ct_lt(key.public.modulus()).declassify() {
         c
     } else {
-        reduced = mont.reduce(c);
+        reduced = mont.reduce(c).into_integer();
         &reduced
     };
     let verified = |m: &BoxedUint| {
-        let recovered = mont.pow_public(m, PublicExponent(&key.public.e));
-        (m.ct_lt(&key.public.n) & recovered.ct_eq(c)).declassify()
+        let recovered = mont.pow_public(m, PublicExponent(key.public.exponent()));
+        (m.ct_lt(key.public.modulus()) & recovered.ct_eq(c)).declassify()
     };
     let draw = |nonce| Blinder::draw(key, nonce, salt, c);
     let t = blind_walk_index(&key.blinding.seed, nonce, salt);
@@ -184,7 +185,7 @@ fn the_full_width_path_is_the_plain_power() {
     for key in [&two, &three] {
         for value in [0, 1, 2, u64::MAX] {
             let c = BoxedUint::from_u64(value);
-            let plain = key.public.mont.pow(&c, SecretExponent(&key.d));
+            let plain = key.public.mont.pow(&c, &key.d);
             for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
                 let pair = Blinder::draw(key, 3, &salt, &c).unwrap();
                 let m = raw_private_full_width(key, &c, &pair);

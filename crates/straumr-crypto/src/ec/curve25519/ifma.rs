@@ -219,7 +219,7 @@ fn ladder_body(isa: Avx512IfmaVl, k: &crate::ec::x25519::ClampedScalar, x1: &Fe)
         t -= 1;
         let kt = (k.bytes()[t / 8] >> (t % 8)) & 1;
         swap ^= kt;
-        let s = isa._mm256_set1_epi64x((mask_from_bit(swap as u64) & 2) as i64);
+        let s = isa._mm256_set1_epi64x((mask_from_bit(swap as u64).word() & 2) as i64);
         swap = kt;
 
         let p = permute_var(isa, isa._mm256_xor_si256(idx_p, s), &v);
@@ -256,7 +256,7 @@ fn ladder_body(isa: Avx512IfmaVl, k: &crate::ec::x25519::ClampedScalar, x1: &Fe)
         );
         v = mul(isa, &l3, &r3);
     }
-    let s = isa._mm256_set1_epi64x((mask_from_bit(swap as u64) & 2) as i64);
+    let s = isa._mm256_set1_epi64x((mask_from_bit(swap as u64).word() & 2) as i64);
     // Lanes 0, 1 after the final conditional swap.
     let mut fin = permute_var(
         isa,
@@ -296,14 +296,15 @@ const fn sel(a: i32, b: i32, c: i32, d: i32) -> i32 {
     a | (b << 2) | (c << 4) | (d << 6)
 }
 
-/// `a` where the broadcast mask `m` is zero, `b` where it is all-ones.
+/// The first operand for a set mask.
 #[inline(always)]
-fn select(isa: Avx512IfmaVl, a: &F4, b: &F4, m: __m256i) -> F4 {
-    let mut r = a.0;
+fn select(isa: Avx512IfmaVl, if_set: &F4, if_clear: &F4, mask: crate::ct::barrier::Mask) -> F4 {
+    let m = isa._mm256_set1_epi64x(mask.word() as i64);
+    let mut r = if_clear.0;
     for i in 0..5 {
         r[i] = isa._mm256_xor_si256(
-            a.0[i],
-            isa._mm256_and_si256(m, isa._mm256_xor_si256(a.0[i], b.0[i])),
+            if_clear.0[i],
+            isa._mm256_and_si256(m, isa._mm256_xor_si256(if_clear.0[i], if_set.0[i])),
         );
     }
     F4(r)
@@ -405,14 +406,14 @@ mod edwards {
     /// A stored affine Niels entry (`(y+x)‖(y−x)‖(2dt)`, canonical limbs)
     /// as a cached point `[y−x, y+x, 2, 2dt]` (`Z = 1`).
     #[inline(always)]
-    fn niels_cached(isa: Avx512IfmaVl, e: &[u64; 15]) -> F4 {
+    fn niels_cached(isa: Avx512IfmaVl, e: &crate::ec::curve25519::point::Niels) -> F4 {
         let mut r = [isa._mm256_setzero_si256(); 5];
         for l in 0..5 {
             r[l] = isa._mm256_setr_epi64x(
-                e[5 + l] as i64,
-                e[l] as i64,
+                e.ymx.0[l] as i64,
+                e.ypx.0[l] as i64,
                 if l == 0 { 2 } else { 0 },
-                e[10 + l] as i64,
+                e.t2d.0[l] as i64,
             );
         }
         F4(r)
@@ -431,18 +432,17 @@ mod edwards {
                 let (mag, neg) = signed_digit(d);
                 let mut c = identity_cached;
                 for (j, entry) in window.iter().enumerate() {
-                    let m = isa._mm256_set1_epi64x(eq_mask(j as u64 + 1, mag) as i64);
-                    c = select(isa, &c, &niels_cached(isa, entry), m);
+                    let m = eq_mask(j as u64 + 1, mag);
+                    c = select(isa, &niels_cached(isa, entry), &c, m);
                 }
-                let mneg = isa._mm256_set1_epi64x(neg as i64);
-                c = select(isa, &c, &neg_cached(isa, &c), mneg);
+                c = select(isa, &neg_cached(isa, &c), &c, neg);
                 acc = ext_add(isa, &acc, &c);
             }
-            let m = isa._mm256_set1_epi64x(mask_from_bit(digits[64] as u64) as i64);
+            let m = mask_from_bit(digits[64] as u64);
             let top = select(
                 isa,
-                &identity_cached,
                 &niels_cached(isa, &ED25519_BASE_2_256),
+                &identity_cached,
                 m,
             );
             acc = ext_add(isa, &acc, &top);

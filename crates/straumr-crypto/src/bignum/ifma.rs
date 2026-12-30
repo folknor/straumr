@@ -399,7 +399,7 @@ fn gather<const V: usize>(table: &[Zv<V>], idx: usize) -> Zv<V> {
     let zero = _mm512_setzero_si512();
     let mut acc = [zero; V];
     for (e, ent) in table.iter().enumerate() {
-        let mask = crate::ct::barrier::eq_mask(e as u64, idx as u64) as u8;
+        let mask = crate::ct::barrier::eq_mask(e as u64, idx as u64).word() as u8;
         for v in 0..V {
             acc[v] = _mm512_mask_mov_epi64(acc[v], mask, cpu::from_array(&ent.0[v]));
         }
