@@ -6,7 +6,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         let (entry, reservation, _line) =
             Entry::open(connection(), Protocol::Http1, 3, Some(reason), None);
         let cap = entry.capacity();
-        assert!(entry.reserve().is_none());
+        assert!(entry.reserve(straumr_time::Reading::system()).is_none());
         // Looking at an empty queue does not use up the one request.
         assert!(matches!(
             cap.next(straumr_time::Reading::system(), Ready::Anybody),
@@ -15,7 +15,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         assert!(!cap.drained() && !cap.leaving() && entry.busy());
         drop(reservation);
         assert!(cap.drained() && cap.leaving() && !entry.busy());
-        assert!(entry.reserve().is_none());
+        assert!(entry.reserve(straumr_time::Reading::system()).is_none());
         cap.drain(Retirement::Http1NonPersistent);
         let closed = cap.close(None).unwrap();
         assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason)));
@@ -23,9 +23,9 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
     }
     let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 2, None, None);
     let cap = entry.capacity();
-    assert!(entry.reserve().is_some());
+    assert!(entry.reserve(straumr_time::Reading::system()).is_some());
     cap.drain(Retirement::GoAway);
-    assert!(entry.reserve().is_none());
+    assert!(entry.reserve(straumr_time::Reading::system()).is_none());
     assert!(cap.drained() && !cap.leaving(), "a request is on its way");
     drop(reservation);
     assert!(cap.leaving());
@@ -48,7 +48,7 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     w.entry.join(room.clone(), Arc::default(), &Arc::default());
     drop(first);
     assert_eq!(room.available(), 0);
-    let next = w.entry.reserve().unwrap();
+    let next = w.entry.reserve(w.now).unwrap();
     assert_eq!(room.available(), 1);
     let mut call = w.sent(next, Body::empty());
     w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
@@ -172,10 +172,13 @@ fn the_connection_is_free_before_its_reader_sees_the_end() {
             .unwrap();
         let (_, reader) = call.answer().unwrap();
         assert!(!w.released_first(&mut call, |w| w.received(b"a").unwrap()));
-        assert!(w.entry.reserve().is_none(), "the response is still held");
+        assert!(
+            w.entry.reserve(w.now).is_none(),
+            "the response is still held"
+        );
         let (body, end) = read(reader);
         assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
-        reservation = w.entry.reserve().unwrap();
+        reservation = w.entry.reserve(w.now).unwrap();
     }
 }
 
@@ -192,9 +195,12 @@ fn the_connection_is_free_before_a_head_without_content_is_told() {
             let mut call = w.sent(reservation, Body::empty());
             assert!(!w.released_first(&mut call, |w| w.received(response).unwrap()));
             let (_, reader) = call.answer().unwrap();
-            assert!(w.entry.reserve().is_none(), "the response is still held");
+            assert!(
+                w.entry.reserve(w.now).is_none(),
+                "the response is still held"
+            );
             drop(reader);
-            reservation = w.entry.reserve().unwrap();
+            reservation = w.entry.reserve(w.now).unwrap();
         }
     }
     check(
@@ -232,7 +238,7 @@ fn an_h2_head_without_content_can_still_leave_the_stream_open() {
     w.received(&[0, 0, 0, 0, 1, 0, 0, 0, 1]).unwrap();
     assert_eq!(call.place.stage(), Stage::Read);
     assert_eq!(read(reader).1.unwrap(), 0);
-    assert!(w.entry.reserve().is_some());
+    assert!(w.entry.reserve(w.now).is_some());
 }
 
 /// The response can arrive before the pump looks at the upload again.
@@ -253,7 +259,7 @@ fn a_body_of_known_length_ends_with_its_last_byte() {
         }));
         let (_, reader) = call.answer().unwrap();
         assert_eq!(read(reader).1.unwrap(), 0);
-        reservation = w.entry.reserve().unwrap();
+        reservation = w.entry.reserve(w.now).unwrap();
     }
     // Without a length only the reader's end is the end.
     let body = Body::stream(futures_lite::io::Cursor::new(b"a"), None);
@@ -308,7 +314,7 @@ fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
     w.received(&SETTINGS).unwrap();
     for stream in [1, 3] {
@@ -323,7 +329,7 @@ fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
         let (body, end) = read(reader);
         assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
     }
-    assert!(w.entry.reserve().is_some());
+    assert!(w.entry.reserve(w.now).is_some());
 }
 
 /// Whether it waits for its head or for its body. Nobody else has the waker, so it is
@@ -333,7 +339,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
     w.received(&SETTINGS).unwrap();
     let (waker, worst) = straumr_test_support::hostile::waker();
@@ -364,7 +370,7 @@ fn a_task_whose_waker_panics_costs_nobody_the_connection() {
         let (body, end) = read(reader);
         assert_eq!((&body[..], end.unwrap()), (&b"a"[..], 1));
     }
-    assert!(w.entry.reserve().is_some());
+    assert!(w.entry.reserve(w.now).is_some());
 }
 
 /// The pump has the exchange still, and nothing of the caller's task.
@@ -413,7 +419,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     let (w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let mut broken = queued(first, Deadline::Never, panics());
     let mut other = queued(second, Deadline::Never, Body::bytes("abc"));
     let mut p = pump_of(w);
@@ -454,7 +460,7 @@ fn h2_partial_data_keeps_only_its_own_exchange_alive() {
     let (mut w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let mut one = w.sent(first, Body::empty());
     let mut two = w.sent(second, Body::empty());
     w.received(&SETTINGS).unwrap();

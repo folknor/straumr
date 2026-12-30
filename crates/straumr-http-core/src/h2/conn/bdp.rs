@@ -93,7 +93,13 @@ impl Bdp {
         let bytes = std::mem::take(&mut self.bytes);
         // With both ends on one tick of the driver's clock there is no sign that the
         // bytes took a round trip and were not all here before.
-        let grown = if now > sent { self.grow(bytes) } else { None };
+        // A driver can change clocks between polls. As with an untimed
+        // acknowledgement, discard the sample without adjusting the delay.
+        let grown = if now.partial_cmp(&sent)?.is_gt() {
+            self.grow(bytes)
+        } else {
+            None
+        };
         if grown.is_some() {
             self.stable = 0;
             self.delay /= 2;
@@ -128,6 +134,17 @@ impl Bdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_change_discards_the_sample_and_allows_a_new_one() {
+        let mut b = Bdp::new(65_535);
+        let other = straumr_test_support::HandClock::new().time();
+        assert!(b.data(65_535, Reading::system()));
+        assert_eq!(b.pong(other), None);
+        assert!(!b.sampling());
+        assert!(b.data(48 * 1024, other));
+        assert_eq!(b.pong(other + Duration::from_millis(1)), Some(96 * 1024));
+    }
 
     #[test]
     fn keeps_sampling_after_a_pong_without_growth() {

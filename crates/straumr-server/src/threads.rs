@@ -74,7 +74,7 @@ impl Idle {
         // real-time: see `Threads::rest`.
         if self.workers[last]
             .until
-            .passed(straumr_time::TimeBase::System.reading(now))
+            .passed(straumr_time::TimeBase::System.reading(now))?
         {
             return None;
         }
@@ -295,7 +295,10 @@ impl Threads {
         let mut until = Deadline::Never;
         loop {
             // real-time: see `rest`.
-            let next = match until.step(straumr_time::TimeBase::System.reading(host.host_time())) {
+            let next = match until
+                .step(straumr_time::TimeBase::System.reading(host.host_time()))
+                .expect("one server clock")
+            {
                 straumr_time::Remaining::Unlimited => jobs.recv().map_err(Into::into),
                 // real-time: as above.
                 straumr_time::Remaining::For(step) => jobs.recv_timeout(step),
@@ -326,7 +329,10 @@ impl Threads {
                     };
                     until = spare.workers[at].until;
                     // real-time: see `rest`.
-                    if until.passed(straumr_time::TimeBase::System.reading(host.host_time())) {
+                    if until
+                        .passed(straumr_time::TimeBase::System.reading(host.host_time()))
+                        .expect("one server clock")
+                    {
                         spare.workers.remove(at);
                         return;
                     }

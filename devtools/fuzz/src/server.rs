@@ -661,7 +661,7 @@ struct Line {
 }
 impl Line {
     fn now(&self) -> Duration {
-        self.clock.time() - self.start
+        (self.clock.time() - self.start).unwrap()
     }
     fn output<T>(
         &mut self,
@@ -850,7 +850,10 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
                 arm.map(|(at, _)| at.max(now)),
                 stop_at.map(|at| at.max(now)),
             ];
-            let sleeps = clock.pending().into_iter().map(|end| end - start);
+            let sleeps = clock
+                .pending()
+                .into_iter()
+                .map(|end| (end - start).unwrap());
             let sleeps = sleeps.filter(|&at| at > now);
             let next = sleeps.chain(scripted.into_iter().flatten()).min();
             let next = next.unwrap_or_else(|| {
@@ -877,7 +880,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
             wakers.into_iter().flatten().for_each(Waker::wake);
         }
     };
-    let took = clock.time() - start;
+    let took = (clock.time() - start).unwrap();
     assert!(
         straumr_time::Timeout::After(took) <= time,
         "{took:?} is more than {time:?}"

@@ -57,7 +57,9 @@ impl Pace {
         if waits {
             self.since.get_or_insert(now);
         } else if let Some(since) = self.since.take() {
-            self.spent += now.saturating_duration_since(since);
+            self.spent += now
+                .saturating_duration_since(since)
+                .expect("one connection clock");
         }
     }
     /// Since when the peer is waited for. One without a limit is waited for all the same.

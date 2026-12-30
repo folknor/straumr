@@ -383,7 +383,7 @@ mod tests {
                 let (started, clock) = (Arc::clone(&started), Arc::clone(&clock));
                 Box::pin(async move {
                     *started.lock().unwrap() += 1;
-                    assert!(!end.passed(clock.time()));
+                    assert!(!end.passed(clock.time()).expect("one request clock"));
                     Err(fail())
                 })
             };

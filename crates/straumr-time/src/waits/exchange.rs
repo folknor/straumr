@@ -169,7 +169,12 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                     let start = watch.now();
                     match watch.wait(end) {
                         Ok(ready) => {
-                            vain.waited(ready, watch.now().saturating_duration_since(start));
+                            let now = watch.now();
+                            vain.waited(
+                                ready,
+                                now.saturating_duration_since(start)
+                                    .expect("one watch clock"),
+                            );
                         }
                         // It has waited all the same. The end of the first read bounds this.
                         Err(error) if error.kind() == ErrorKind::Interrupted => {}

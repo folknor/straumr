@@ -36,9 +36,7 @@ use straumr_proxy::{Clock, PacScript, PacScriptTuning, Sleep, SystemClock, Targe
 struct Watched(Sender<()>);
 impl Clock for Watched {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        straumr_time::TimeBase::System
     }
     fn now(&self) -> Instant {
         SystemClock.now()

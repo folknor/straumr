@@ -346,7 +346,12 @@ impl<S> Core<S> {
                 .deadline(Duration::from_millis(ms.as_u64()))
                 .expect("finite delay")
         });
-        while let Some(first) = self.wanted.into_iter().flatten().min() {
+        while let Some(first) = self
+            .wanted
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| if a <= b { a } else { b })
+        {
             // Keep an earlier timer through a burst of traffic. Its one
             // extra wake costs less than rearming on every message.
             if self
@@ -1174,17 +1179,15 @@ fn observer_can_access_the_other_half_after_a_turn() {
         }
     }
     type Other = SendHalf<Join<Nested, DuplexStream>>;
-    struct Inspect;
+    struct Inspect(TokioClock);
     // own clock: it looks from inside each reading, sleep and drop.
     impl Clock for Inspect {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            self.0.base()
         }
         fn now(&self) -> Instant {
             inspect();
-            ::tokio::time::Instant::now().into_std()
+            self.0.now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             inspect();
@@ -1243,7 +1246,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
             join(Nested(false), stream),
             &[],
             conn,
-            Arc::new(Inspect),
+            Arc::new(Inspect(TokioClock::current())),
         )
         .split();
         OTHER.with(|slot| *slot.borrow_mut() = Some(send));

@@ -579,7 +579,7 @@ impl Slot {
     #[cfg(feature = "tls")]
     pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = self.check(|| self.stop().now())?;
-        Ok(end.left(now))
+        Ok(end.left(now).expect("one server clock"))
     }
 }
 

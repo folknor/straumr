@@ -39,11 +39,12 @@ impl Turn {
 
 /// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
 /// descriptor, which takes a thread for as long.
-async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> Result<(), Error> {
+async fn wait_for_signer(schedule: Schedule<'_>) -> Result<(), Error> {
     match schedule {
-        Schedule::RetryAt(next) => {
+        Schedule::RetryAt(next, clock) => {
+            let now = straumr_time::now(clock);
             let end = straumr_time::Deadline::At(next);
-            let mut arm = straumr_time::Arm::new(clock, end, straumr_time::now(clock))
+            let mut arm = straumr_time::Arm::new(clock, end, now)
                 .ok_or(Error::Worker(TlsWorkerFailure::MissingDeadline))?;
             poll_fn(|cx| arm.poll(cx)).await;
             arm.retire();
@@ -113,10 +114,8 @@ impl<S> TlsStream<S> {
                         .await?;
                 }
                 Ok(Next::Signer(readiness)) => {
-                    let wait = wait_for_signer(
-                        Schedule::new(readiness, &mut shaking.backoff, clock),
-                        clock,
-                    );
+                    let wait =
+                        wait_for_signer(Schedule::new(readiness, &mut shaking.backoff, clock));
                     let signed;
                     (stream, signed) = stream
                         .await_signer_async::<W>(wait, turn, &mut shaking.storage)

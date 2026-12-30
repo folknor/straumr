@@ -678,7 +678,7 @@ impl Pipes {
     ) -> std::result::Result<(), StepError> {
         loop {
             self.sleeper.begin();
-            if deadline.passed(self.now()) {
+            if deadline.passed(self.now()).expect("one transport clock") {
                 return Err(StepError::Deadline);
             }
             if self
@@ -850,7 +850,7 @@ impl Transport for Pipes {
     }
 
     fn poll_deadline(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
-        if deadline.passed(self.now()) {
+        if deadline.passed(self.now()).expect("one transport clock") {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -1106,7 +1106,10 @@ impl Sftp {
             .then(|| pipes.start_collector(&tail))
             .transpose()?;
         let (reader, writer) = pipes.start_io()?;
-        if deadline.passed(pipes.sleeper.now()) {
+        if deadline
+            .passed(pipes.sleeper.now())
+            .expect("one transport clock")
+        {
             return Err(connect_expired(Some(session), options.connect_timeout));
         }
         let child = command

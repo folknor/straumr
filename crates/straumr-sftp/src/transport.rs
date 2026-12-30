@@ -13,7 +13,7 @@ use crate::error::Failure;
 use crate::session::{Managed as Session, ReceiveError};
 
 pub(crate) fn deadline_poll(deadline: Deadline, now: straumr_time::Reading) -> Poll<()> {
-    if deadline.passed(now) {
+    if deadline.passed(now).expect("one transport clock") {
         Poll::Ready(())
     } else {
         Poll::Pending

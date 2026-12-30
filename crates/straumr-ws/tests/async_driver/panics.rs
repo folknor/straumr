@@ -4,7 +4,7 @@ use super::*;
 /// Its sleeps never end, and may panic when they are dropped.
 #[derive(Clone)]
 struct Brittle {
-    now: std::time::Instant,
+    now: Arc<straumr_time::TimeSource<std::time::Instant>>,
     broken: Arc<AtomicBool>,
     sleeps_break: bool,
 }
@@ -12,7 +12,7 @@ struct Brittle {
 impl Brittle {
     fn new(sleeps_break: bool) -> Self {
         Self {
-            now: std::time::Instant::now(),
+            now: Arc::new(straumr_time::TimeSource::new(std::time::Instant::now())),
             broken: Arc::default(),
             sleeps_break,
         }
@@ -27,15 +27,13 @@ impl Brittle {
 // own clock: a sleep of it can panic when it is dropped.
 impl Clock for Brittle {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.now.base()
     }
     fn now(&self) -> std::time::Instant {
         if self.broken.load(Ordering::SeqCst) {
             panic_any("the clock");
         }
-        self.now
+        **self.now
     }
 
     fn sleep_until(&self, _: std::time::Instant) -> Sleep {

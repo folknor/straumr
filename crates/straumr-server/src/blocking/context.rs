@@ -250,10 +250,10 @@ impl<'a> Context<'a> {
         let more = self.probe()?;
         // One sample for both ends, or the later one could hide that the connection's has passed.
         let (now, end) = self.live()?;
-        if deadline.passed(now) {
+        if deadline.passed(now).expect("one server clock") {
             return Ok(Ok(self.answer(replied)?.unwrap_or(Wait::Expired)));
         }
-        let until = deadline.min(end);
+        let until = deadline.earlier(end).expect("one connection clock");
         Ok(Err(Quiet { until, more }))
     }
 }

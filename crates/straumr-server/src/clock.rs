@@ -152,13 +152,16 @@ pub(crate) mod hand {
         HAND.with(|hand| hand.set(Instant::now()));
     }
     pub fn set(now: straumr_time::Reading) {
-        HAND.with(|hand| hand.set(now.on(hand.base())));
+        HAND.with(|hand| hand.set(now.on(hand.base()).unwrap()));
     }
     pub fn pass(by: Duration) {
         HAND.with(|hand| hand.advance(by));
     }
+    pub fn source() -> Arc<HandClock> {
+        HAND.with(Arc::clone)
+    }
     pub fn clock() -> Arc<dyn Clock> {
-        HAND.with(HandClock::handle)
+        source()
     }
     pub fn clocks() -> Clocks {
         Clocks {

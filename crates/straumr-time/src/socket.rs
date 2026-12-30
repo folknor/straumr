@@ -432,7 +432,8 @@ fn complete<T>(
     let mut vain = Vain::new(PACE);
     let mut cuts = crate::Budget::default();
     loop {
-        let turn = crate::Opportunity::at(steps.now(), end, bar, may_wait);
+        let turn = crate::Opportunity::at(steps.now(), end, bar, may_wait)
+            .unwrap_or(crate::Opportunity::Barred);
         if turn == crate::Opportunity::Barred {
             return not_now();
         }
@@ -449,7 +450,8 @@ fn complete<T>(
             return not_now();
         }
         if vain.failed()
-            && let Err(error) = steps.pause(end.left(steps.now()).capped(PACE))
+            && let Err(error) =
+                steps.pause(end.left(steps.now()).expect("one timer clock").capped(PACE))
         {
             if error.kind() == ErrorKind::Interrupted {
                 continue;
@@ -457,7 +459,7 @@ fn complete<T>(
             return Err(crate::sockets::poll_failure(error));
         }
         let start = steps.now();
-        let left = end.left(start);
+        let left = end.left(start).expect("one timer clock");
         if left.is_zero() {
             continue;
         }
@@ -468,7 +470,12 @@ fn complete<T>(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(crate::sockets::poll_failure(error)),
         };
-        vain.waited(ready, steps.now().saturating_duration_since(start));
+        let now = steps.now();
+        vain.waited(
+            ready,
+            now.saturating_duration_since(start)
+                .expect("one socket clock"),
+        );
     }
 }
 

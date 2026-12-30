@@ -276,7 +276,7 @@ fn no_request_goes_out_behind_an_overdue_ping() {
         ping[4] = 1;
         p.pass(PING_TIMEOUT - stall / 2);
         p.script.0.lock().unwrap().stall = stall;
-        let second = p.entry.reserve().unwrap();
+        let second = p.entry.reserve(p.script.time()).unwrap();
         let mut call = queued(second, Deadline::Never, Body::empty());
         if ready {
             p.push(&ping);
@@ -355,7 +355,7 @@ fn no_request_goes_out_on_the_word_of_an_interrupted_read() {
     p.run();
     drop(call.answer().unwrap());
     let sent = p.output();
-    let second = p.entry.reserve().unwrap();
+    let second = p.entry.reserve(p.script.time()).unwrap();
     let mut call = queued(second, Deadline::Never, Body::empty());
     p.interrupt(Interruptions {
         read: usize::MAX,
@@ -387,7 +387,7 @@ fn no_request_goes_out_on_the_word_of_a_read_that_was_put_off() {
         p.run();
         drop(call.answer().unwrap());
         let sent = p.output();
-        let second = p.entry.reserve().unwrap();
+        let second = p.entry.reserve(p.script.time()).unwrap();
         let mut call = queued(second, Deadline::Never, Body::empty());
         p.put_off(usize::MAX);
         for _ in 0..PUMP_STEPS_PER_POLL * 3 {

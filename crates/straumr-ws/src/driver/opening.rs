@@ -158,14 +158,18 @@ impl Client {
             return;
         }
         self.state = ClientState::Last {
-            end: whole.min(Deadline::after(now, LAST_ANSWER_TIME)),
+            end: whole
+                .earlier(Deadline::after(now, LAST_ANSWER_TIME))
+                .unwrap_or(Deadline::At(now)),
             op,
             error: straumr_time::over(error),
         };
     }
     fn failure(&mut self, now: Reading, whole: Deadline) -> AnswerError {
         match std::mem::replace(&mut self.state, ClientState::Reading) {
-            ClientState::Last { op, error, .. } if !whole.passed(now) => AnswerError::Io(op, error),
+            ClientState::Last { op, error, .. } if !whole.passed(now).unwrap_or(true) => {
+                AnswerError::Io(op, error)
+            }
             _ => AnswerError::Expired,
         }
     }
@@ -190,7 +194,7 @@ impl Phase for Client {
     ) -> Option<Self::Done> {
         use Completion::*;
         let searching = matches!(self.state, ClientState::Last { .. });
-        if matches!(self.state,ClientState::Last{end,..} if end.passed(now)) {
+        if matches!(self.state,ClientState::Last{end,..} if end.passed(now).unwrap_or(true)) {
             return Some(Err(self.failure(now, whole)));
         }
         match done {
@@ -211,7 +215,7 @@ impl Phase for Client {
                 return Some(Err(self.failure(now, whole)));
             }
             Stopped(..) if searching => return Some(Err(self.failure(now, whole))),
-            Stopped(op, _) if whole.passed(now) => {
+            Stopped(op, _) if whole.passed(now).unwrap_or(true) => {
                 return Some(Err(AnswerError::Stopped(
                     op,
                     HandBack::timeout(io::ErrorKind::TimedOut.into()),
@@ -238,7 +242,7 @@ impl Phase for Client {
                 {
                     return Some(Err(self.failure(now, whole)));
                 }
-                if reply.is_ok() && whole.passed(now) {
+                if reply.is_ok() && whole.passed(now).unwrap_or(true) {
                     return Some(Err(AnswerError::Expired));
                 }
                 return Some(reply);
@@ -321,7 +325,8 @@ impl Phase for Server {
         };
         match self.state {
             Refusing(reason, _) => {
-                if whole.passed(now) || failure.is_some() || matches!(done, Expired) {
+                if whole.passed(now).unwrap_or(true) || failure.is_some() || matches!(done, Expired)
+                {
                     Report::RefusalWriteFailed(failure.unwrap_or(io::ErrorKind::TimedOut))
                         .send(self.id);
                     return Some(Err(Error::Request(reason)));
@@ -329,14 +334,18 @@ impl Phase for Server {
                 match done {
                     Sent(n) => self.sent += n,
                     Flushed => {
-                        self.state =
-                            Ending(reason, whole.min(Deadline::after(now, self.drain.timeout)));
+                        self.state = Ending(
+                            reason,
+                            whole
+                                .earlier(Deadline::after(now, self.drain.timeout))
+                                .unwrap_or(Deadline::At(now)),
+                        );
                     }
                     _ => unreachable!("writing refusal"),
                 }
             }
             Ending(reason, end) | Draining(reason, end)
-                if end.passed(now) || matches!(done, Expired) =>
+                if end.passed(now).unwrap_or(true) || matches!(done, Expired) =>
             {
                 report(WsCleanup::Expired);
                 return Some(Err(Error::Request(reason)));
@@ -366,7 +375,7 @@ impl Phase for Server {
             }
             _ => match done {
                 Expired => return Some(Err(AnswerError::Expired.into())),
-                Stopped(op, _) if whole.passed(now) => {
+                Stopped(op, _) if whole.passed(now).unwrap_or(true) => {
                     return Some(Err(AnswerError::Stopped(
                         op,
                         HandBack::timeout(io::ErrorKind::TimedOut.into()),
@@ -391,7 +400,7 @@ impl Phase for Server {
                 }
                 Sent(n) => self.sent += n,
                 Flushed => {
-                    if whole.passed(now) {
+                    if whole.passed(now).unwrap_or(true) {
                         return Some(Err(AnswerError::Expired.into()));
                     }
                     if let Switching(accepted) = std::mem::replace(&mut self.state, Over) {
@@ -426,7 +435,7 @@ pub(crate) fn check_cap() {
             panic!()
         };
         assert_eq!(
-            end.left(clock.time()),
+            end.left(clock.time()).expect("one driver clock"),
             straumr_time::Remaining::For(Duration::from_secs(limit.min(3)))
         );
     }

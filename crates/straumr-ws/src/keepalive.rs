@@ -316,8 +316,10 @@ impl Epoch {
         if now.saturating_add(crate::tuning::CLOCK_STEP) == now {
             Duration::MAX
         } else {
-            self.offset
-                .saturating_add(now.saturating_duration_since(self.start))
+            self.offset.saturating_add(
+                now.saturating_duration_since(self.start)
+                    .expect("one driver clock"),
+            )
         }
     }
     pub(crate) fn deadline(self, at: Duration) -> straumr_time::Deadline {

@@ -348,7 +348,9 @@ impl<'a> Search<'a> {
         let route = &self.routes[index.0];
         // So it is worth to go this way first.
         if let (Reached::Target(_), Route::Proxy(proxy)) = (&reached, route) {
-            let took = now.saturating_duration_since(winner.begun);
+            let took = now
+                .saturating_duration_since(winner.begun)
+                .expect("one search clock");
             let slower = self.unanswered.iter();
             let slower = slower.filter(|(.., waited)| *waited > took);
             let slower = slower.map(|(proxy, place, _)| (*proxy, *place));

@@ -9,7 +9,7 @@ fn idle_eof_retires_both_protocols_without_a_goaway() {
         drop(call.answer().unwrap());
         assert!(w.entry.idle());
         w.work.session.ended(w.now).unwrap();
-        assert!(w.entry.reserve().is_none());
+        assert!(w.entry.reserve(w.now).is_none());
         let end = HttpConnectionEnd::Retired(Retirement::PeerClosed);
         assert_eq!(w.entry.capacity().close(None).unwrap().end, Some(end));
     }
@@ -56,7 +56,7 @@ fn a_failed_connection_is_retired_before_its_exchange_is_released() {
         assert!(w.work.session.judge(PollInterval::at(late)).unwrap().acted);
     }));
     assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
-    assert!(w.entry.reserve().is_none());
+    assert!(w.entry.reserve(w.now).is_none());
 
     // The response says that it is the last one.
     let (mut w, first) = wired(h1);
@@ -66,7 +66,7 @@ fn a_failed_connection_is_retired_before_its_exchange_is_released() {
             .unwrap();
     }));
     drop(call.answer().unwrap());
-    assert!(w.entry.reserve().is_none());
+    assert!(w.entry.reserve(w.now).is_none());
 
     // The pump is gone.
     let (mut w, first) = wired(h1);
@@ -116,7 +116,7 @@ fn excess_behind_the_end_is_never_a_clean_end() {
             Error::from_body(end.unwrap_err()).kind(),
             ErrorKind::Protocol
         );
-        assert!(w.entry.reserve().is_none());
+        assert!(w.entry.reserve(w.now).is_none());
         // The pump has the failure.
         let closed = w.entry.capacity().close(None).unwrap();
         assert_eq!((closed.end, closed.requests), (None, 1));
@@ -129,7 +129,7 @@ fn excess_behind_the_end_is_never_a_clean_end() {
 fn a_lost_pump_answers_every_queued_request() {
     let (w, first) = wired(h1);
     w.entry.capacity().set_max(3);
-    let others = [(); 2].map(|()| w.entry.reserve().unwrap());
+    let others = [(); 2].map(|()| w.entry.reserve(w.now).unwrap());
     let mut waiting = vec![w.queue(first, Deadline::Never, body_bomb())];
     for r in others {
         waiting.push(w.queue(r, Deadline::Never, Body::empty()));
@@ -212,7 +212,7 @@ fn a_request_given_up_before_it_is_admitted_leaves_no_trace() {
         assert_eq!(pipe.progress.dispatch(), Dispatch::NotSent);
         assert!(w.entry.idle());
         assert!(!w.work.session.take(w.now), "the queue is empty");
-        reservation = w.entry.reserve().unwrap();
+        reservation = w.entry.reserve(w.now).unwrap();
     }
     let _call = w.sent(reservation, Body::empty());
     assert_eq!(w.work.session.active.len(), 1);
@@ -259,8 +259,8 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
         .unwrap();
     drop(w.sent(first, Body::empty()));
     assert!(w.entry.idle());
-    let second = w.entry.reserve().unwrap();
-    assert!(w.entry.reserve().is_none());
+    let second = w.entry.reserve(w.now).unwrap();
+    assert!(w.entry.reserve(w.now).is_none());
     let call = w.queue(second, Deadline::Never, Body::empty());
     let quiet = w.work.session.wire.output().len();
     // The pump is past its tick when all of this happens.
@@ -276,7 +276,10 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
     assert_eq!(&out[..13], b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08");
     assert_eq!((out[13 + 3], &out[13 + 5..13 + 9]), (1, &[0, 0, 0, 3][..]));
     assert_eq!(x.span.ahead, quiet + 13);
-    assert!(w.entry.reserve().is_none(), "one place, given out once");
+    assert!(
+        w.entry.reserve(w.now).is_none(),
+        "one place, given out once"
+    );
 }
 
 /// The reader of the exchange that is given up panics as it drops. The
@@ -285,7 +288,7 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
 fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
     let (mut w, first) = wired(h2);
     drop(w.sent(first, body_bomb()));
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let call = w.queue(second, Deadline::Never, Body::empty());
     let s = &mut w.work.session;
     assert!(s.take(w.now));
@@ -305,7 +308,7 @@ fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
         Deadline::Never,
         Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
     );
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let s = &mut w.work.session;
     assert!(s.take(w.now));
     s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
@@ -331,7 +334,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
     ] {
         let (mut w, first) = wired(h2);
         w.entry.capacity().set_max(2);
-        let second = w.entry.reserve().unwrap();
+        let second = w.entry.reserve(w.now).unwrap();
         let _busy = w.queue(
             first,
             Deadline::Never,
@@ -358,7 +361,11 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         while now < start + limit {
             assert!(!s.judge(PollInterval::at(now)).unwrap().acted);
             assert!(!s.take(now));
-            now = (now + step).min(start + limit);
+            now = if now + step < start + limit {
+                now + step
+            } else {
+                start + limit
+            };
             s.received(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0], now)
                 .unwrap();
             if drips {
@@ -373,7 +380,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         let cause = std::error::Error::source(&error).unwrap();
         assert_eq!(cause.downcast_ref::<Error>().unwrap().kind(), kind);
         assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
-        assert!(w.entry.reserve().is_none(), "nobody else is put there");
+        assert!(w.entry.reserve(w.now).is_none(), "nobody else is put there");
         let end = HttpConnectionEnd::Retired(Retirement::OutputStalled);
         assert_eq!(w.entry.capacity().close(None).unwrap().end, Some(end));
     }
@@ -466,7 +473,7 @@ fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears()
         assert_eq!(retired, n == burst, "{n}");
         assert_eq!(call.refusal(), ErrorKind::Protocol);
         drop(call);
-        next = w.entry.reserve();
+        next = w.entry.reserve(w.now);
     }
     assert!(next.is_none() && w.entry.leaving());
 }
@@ -488,7 +495,7 @@ fn a_connection_that_can_open_no_more_streams_is_retired() {
     let (mut w, first) = wired(|_, _, _| Last(false));
     let call = w.sent(first, Body::empty());
     assert_eq!(call.place.stage(), Stage::Admitted);
-    assert!(w.entry.reserve().is_none() && w.entry.busy());
+    assert!(w.entry.reserve(w.now).is_none() && w.entry.busy());
     drop(call);
     assert!(w.entry.leaving());
 }
@@ -591,9 +598,9 @@ fn idle_expiry_never_retires_a_reserved_connection() {
         panic!("no response head")
     };
     assert!(!entry.idle());
-    assert!(entry.reserve().is_none());
+    assert!(entry.reserve(late).is_none());
     assert_eq!(s.tick(late).unwrap(), until(late + timeout));
     assert_eq!(s.tick(late + timeout).unwrap(), None);
     drop(body);
-    assert!(entry.reserve().is_none());
+    assert!(entry.reserve(late).is_none());
 }

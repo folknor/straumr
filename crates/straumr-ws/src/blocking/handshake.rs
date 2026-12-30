@@ -22,7 +22,9 @@ fn run<S: BoundedIo, P: Phase>(
     loop {
         let bounded = port.stream.bounded();
         let at = now();
-        let request = match session.next(bounded, at, |end| end.passed(at).then_some(at)) {
+        let request = match session.next(bounded, at, |end| {
+            end.passed(at).expect("one driver clock").then_some(at)
+        }) {
             Ok(request) => request,
             Err(result) => return result,
         };

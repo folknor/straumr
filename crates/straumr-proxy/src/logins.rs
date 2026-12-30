@@ -141,7 +141,9 @@ impl Entry {
         let waits = |login: &mut Login| match login {
             Login::Refused => true,
             Login::Proven => false,
-            Login::Unknown(state) => state.not_before.is_some_and(|end| !end.passed(now)),
+            Login::Unknown(state) => state
+                .not_before
+                .is_some_and(|end| !end.passed(now).expect("one attempt clock")),
         };
         entry.login.with(waits) || entry.nonces.is_spent()
     }
@@ -918,7 +920,8 @@ mod tests {
                     .unwrap();
                 assert!(end < Deadline::Never);
                 let left = end
-                    .left(straumr_time::TimeBase::System.reading(crate::testing::monotonic_now()));
+                    .left(straumr_time::TimeBase::System.reading(crate::testing::monotonic_now()))
+                    .expect("one attempt clock");
                 if doubts == 0 {
                     assert!(left <= straumr_time::Remaining::For(Duration::from_secs(2)));
                 } else {

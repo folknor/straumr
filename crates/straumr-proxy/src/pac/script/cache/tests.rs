@@ -740,9 +740,7 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
     // own clock: whoever would sleep on it panics.
     impl straumr_time::Clock for Broken {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            straumr_time::TimeBase::System
         }
         fn now(&self) -> Instant {
             crate::testing::monotonic_now()

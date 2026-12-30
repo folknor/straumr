@@ -214,11 +214,14 @@ impl<Upload: Copy> Exchange<Upload> {
         let end = if self.final_status.is_some() {
             self.job.end
         } else {
-            self.job.end.min(self.head_end)
+            self.job
+                .end
+                .earlier(self.head_end)
+                .expect("one session clock")
         };
         let too_late = |wire: &E| {
             let now = time();
-            end.passed(now) || wire.overdue(now)
+            end.passed(now).expect("one request clock") || wire.overdue(now)
         };
         if too_late(wire) {
             return Poll::Pending;
@@ -914,16 +917,16 @@ impl<E: Engine> Session<E> {
                 self.wire.release(key, n);
                 x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
             }
-            if x.job.end.passed(now) {
+            if x.job.end.passed(now).expect("one request clock") {
                 failed.push(key);
                 continue;
             }
-            next = next.min(x.job.end);
+            next = next.earlier(x.job.end).expect("one session clock");
             if let Some(wait) = x.wait_until {
-                if wait.passed(now) {
+                if wait.passed(now).expect("one request clock") {
                     x.wait_until = None;
                 } else {
-                    next = next.min(wait);
+                    next = next.earlier(wait).expect("one session clock");
                 }
             }
         }
@@ -942,13 +945,16 @@ impl<E: Engine> Session<E> {
                 match self.cap.expire(now, pool.timeout.get()) {
                     // Its job is on the way, or its drop wakes the pump.
                     Expiry::Leased => {}
-                    Expiry::At(end) => next = next.min(end),
+                    Expiry::At(end) => next = next.earlier(end).expect("one session clock"),
                     Expiry::Expired => return Ok(None),
                 }
             }
         }
         // Last, since what is done above can free a place.
-        Ok(Some(next.min(self.cap.lapse(now))))
+        Ok(Some(
+            next.earlier(self.cap.lapse(now))
+                .expect("one session clock"),
+        ))
     }
 
     /// The limits on a peer that makes no progress: the head timeout, the idle
@@ -974,9 +980,9 @@ impl<E: Engine> Session<E> {
             let end = if self.recovery.held {
                 timed.end
             } else {
-                timed.end.min(x.last_wait)
+                timed.end.earlier(x.last_wait).expect("one session clock")
             };
-            if end.passed(asked) {
+            if end.passed(asked).expect("one request clock") {
                 // A dead writer owns any expiry while waiting for its last response.
                 let error = self
                     .recovery
@@ -985,16 +991,22 @@ impl<E: Engine> Session<E> {
                     .unwrap_or_else(|| Error::new(timed.kind));
                 failed.push((key, error));
             } else {
-                next = next.min(end);
+                next = next.earlier(end).expect("one session clock");
             }
         }
         if self.active.is_empty() {
-            if self.recovery.search_end.passed(asked)
+            if self
+                .recovery
+                .search_end
+                .passed(asked)
+                .expect("one request clock")
                 && let Some(dead) = self.recovery.dead.take()
             {
                 return Err(dead);
             }
-            next = next.min(self.recovery.search_end);
+            next = next
+                .earlier(self.recovery.search_end)
+                .expect("one session clock");
         }
         let mut acted = !failed.is_empty();
         // Whoever waits for room is refused and can be sent elsewhere, and
@@ -1011,7 +1023,7 @@ impl<E: Engine> Session<E> {
                 end: backlog.room,
                 kind: Reason::HeadTimeout,
             });
-            if end.passed(asked) {
+            if end.passed(asked).expect("one request clock") {
                 // Once is enough: the connection takes no more requests.
                 *backlog = Backlog {
                     byte: Deadline::Never,
@@ -1022,7 +1034,7 @@ impl<E: Engine> Session<E> {
                     .fail(Some(Retirement::OutputStalled), refusal, false);
                 acted = true;
             } else {
-                next = next.min(end);
+                next = next.earlier(end).expect("one session clock");
             }
         }
         for (key, error) in failed {
@@ -1173,9 +1185,10 @@ impl<E: Engine> Session<E> {
     /// HTTP/2, where what is in it cannot be taken back.
     fn withdrawn(&self, now: Reading) -> bool {
         self.wire.serial().is_some_and(|key| {
-            self.active
-                .get(&key)
-                .is_none_or(|x| x.job.end.passed(now) || x.job.pipe().cancel.load(SeqCst))
+            self.active.get(&key).is_none_or(|x| {
+                x.job.end.passed(now).expect("one request clock")
+                    || x.job.pipe().cancel.load(SeqCst)
+            })
         })
     }
 
@@ -1630,7 +1643,12 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 }
                 // Never arms no timer: the wakers registered above are all
                 // that can change anything.
-                alarm.set(next.min(verdict.next).min(waits));
+                alarm.set(
+                    next.earlier(verdict.next)
+                        .expect("one session clock")
+                        .earlier(waits)
+                        .expect("one session clock"),
+                );
                 std::task::ready!(alarm.poll(cx));
             }
         }

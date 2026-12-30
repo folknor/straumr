@@ -92,7 +92,7 @@ impl Line {
     /// Settle ties in FIFO order using the clock sampled with the line locked.
     fn expire(&mut self, now: straumr_time::Reading, wakes: &mut Vec<CallerWaker>) {
         while let Some(first) = self.waiting.first_entry()
-            && first.get().end.passed(now)
+            && first.get().end.passed(now).unwrap_or(true)
         {
             let waiter = first.remove();
             assert!(waiter.outcome.set(Outcome::Late).is_ok());

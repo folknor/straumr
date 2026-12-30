@@ -195,7 +195,6 @@ impl<S: Read + Write> TlsStream<S> {
                     if let Err(error) = self.await_signer(
                         &mut port,
                         &signing::Schedule::new(readiness, &mut shaking.backoff, clock),
-                        clock,
                         wait,
                         storage,
                     )? {
@@ -211,8 +210,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn await_signer(
         &mut self,
         port: &mut Blocking,
-        schedule: &signing::Schedule,
-        clock: &dyn Clock,
+        schedule: &signing::Schedule<'_>,
         wait: &mut Wait<'_, S>,
         storage: &mut Vec<u8>,
     ) -> io::Result<io::Result<()>> {
@@ -221,7 +219,7 @@ impl<S: Read + Write> TlsStream<S> {
         storage.resize(DRIVER_READ_CHUNK, 0);
         // Input ends a wait early, and is no reason to ask the signer again.
         loop {
-            let signer = schedule.remaining(clock);
+            let signer = schedule.remaining()?;
             let room = self.signer_room();
             let mut filled = None;
             let slot = (room != 0).then_some(SignerInput {
@@ -248,7 +246,7 @@ impl<S: Read + Write> TlsStream<S> {
                     drive::News::Signer(result) => return Ok(result),
                 }
             }
-            if matches!(schedule.remaining(clock), SignerWait::Pause(d) if d.is_zero()) {
+            if matches!(schedule.remaining()?, SignerWait::Pause(d) if d.is_zero()) {
                 return Ok(Ok(()));
             }
         }

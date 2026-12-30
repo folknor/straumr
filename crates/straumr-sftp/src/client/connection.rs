@@ -90,7 +90,10 @@ impl<T: Transport> Drop for Wait<'_, T> {
         self.client.transport.disarm();
         if let Some(since) = self.since {
             let transport = &self.client.transport;
-            let spent = transport.now().saturating_duration_since(since);
+            let now = transport.now();
+            let spent = now
+                .saturating_duration_since(since)
+                .expect("one transport clock");
             self.client.account(spent);
         }
         if !self.over {
@@ -115,7 +118,11 @@ impl<T: Transport> Connection<T> {
         self.deadline = Deadline::after(self.transport.now(), timeout);
     }
     pub(super) fn late(&self) -> bool {
-        self.deadline != Deadline::Never && self.deadline.passed(self.transport.now())
+        self.deadline != Deadline::Never
+            && self
+                .deadline
+                .passed(self.transport.now())
+                .expect("one transport clock")
     }
     /// Requests can be admitted only while the session is live. The
     /// last replies can still be consumed after this stops succeeding.
@@ -212,7 +219,11 @@ impl<T: Transport> Connection<T> {
             let result = poll_fn(|cx| {
                 loop {
                     let client = &mut *wait.client;
-                    if limited && hard.passed(client.transport.now()) {
+                    if limited
+                        && hard
+                            .passed(client.transport.now())
+                            .expect("one transport clock")
+                    {
                         return Poll::Ready(Err(Over::Late));
                     }
                     if !matches!(mode, LocalWait::BeforeSettlement) && client.live() {
@@ -306,7 +317,9 @@ impl<T: Transport> Connection<T> {
         self.freeze(changes);
         let error = match reason {
             Reason::Transport(TransportEnd::Ended) => {
-                let until = Deadline::after(self.transport.now(), self.patience).min(self.deadline);
+                let until = Deadline::after(self.transport.now(), self.patience)
+                    .earlier(self.deadline)
+                    .expect("one transport clock");
                 self.life.wait(until);
                 return;
             }
@@ -372,7 +385,9 @@ impl<T: Transport> Connection<T> {
         let mut report = None;
 
         let start = self.transport.now();
-        let until = Deadline::after(start, timeout).min(self.deadline);
+        let until = Deadline::after(start, timeout)
+            .earlier(self.deadline)
+            .expect("one transport clock");
         let (transport, session) = (&mut self.transport, &mut self.session);
         let closed = poll_fn(|cx| transport.poll_close(cx, session, until)).await;
         let late = matches!(closed, Ok(crate::transport::Close::Expired));
@@ -381,7 +396,9 @@ impl<T: Transport> Connection<T> {
         } else {
             // Exit and EOF are independent. A descendant can hold stderr open
             // past both deadlines. Never extend the shutdown budget for it.
-            let words = Deadline::after(transport.now(), self.patience).min(until);
+            let words = Deadline::after(transport.now(), self.patience)
+                .earlier(until)
+                .expect("one transport clock");
             let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
             if snapshot.exit().is_some_and(|status| !status.success()) {
                 report!(Event::SftpUnsuccessfulExit {
@@ -402,7 +419,10 @@ impl<T: Transport> Connection<T> {
         if late {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
                 session,
-                timeout: until.left(start).capped(timeout),
+                timeout: until
+                    .left(start)
+                    .expect("one transport clock")
+                    .capped(timeout),
             });
         }
         Ok(report)

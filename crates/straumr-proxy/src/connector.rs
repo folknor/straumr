@@ -1058,23 +1058,27 @@ mod tests {
     #[cfg(feature = "http-connector")]
     #[test]
     fn lookup_samples_the_budget_once() {
-        struct Tick(Instant, std::sync::atomic::AtomicUsize);
+        struct Tick(
+            straumr_time::TimeSource<Instant>,
+            std::sync::atomic::AtomicUsize,
+        );
         // own clock: every reading advances by one second, including the first cap.
         impl Clock for Tick {
             fn base(&self) -> straumr_time::TimeBase {
-                static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                    std::sync::LazyLock::new(straumr_time::Timeline::unique);
-                straumr_time::TimeBase::Independent(*ID)
+                self.0.base()
             }
             fn now(&self) -> Instant {
-                self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
+                *self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
             }
             fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
                 unreachable!()
             }
         }
         let start = Instant::now();
-        let clock = Arc::new(Tick(start, Default::default()));
+        let clock = Arc::new(Tick(
+            straumr_time::TimeSource::new(start),
+            Default::default(),
+        ));
         let outer = Cutoff::from_engine(
             Arc::clone(&clock) as Arc<dyn Clock>,
             straumr_time::Deadline::after(clock.base().reading(start), Duration::from_millis(1500)),
@@ -1182,22 +1186,20 @@ mod tests {
     fn a_proxy_with_an_untried_address_stays_up() {
         use std::{net::TcpListener, sync::Mutex};
         struct Jump {
-            start: Instant,
+            start: straumr_time::TimeSource<Instant>,
             reads: Mutex<usize>,
             at: usize,
         }
         // own clock: a sleep is over at once if its time has come, and never otherwise.
         impl Clock for Jump {
             fn base(&self) -> straumr_time::TimeBase {
-                static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                    std::sync::LazyLock::new(straumr_time::Timeline::unique);
-                straumr_time::TimeBase::Independent(*ID)
+                self.start.base()
             }
             fn now(&self) -> Instant {
                 let mut reads = self.reads.lock().unwrap();
                 *reads += 1;
                 let passed = if *reads > self.at { 11 } else { 0 };
-                self.start + Duration::from_secs(passed)
+                *self.start + Duration::from_secs(passed)
             }
             fn sleep_until(&self, end: Instant) -> straumr_time::Sleep {
                 if self.now() >= end {
@@ -1231,7 +1233,7 @@ mod tests {
             let mut c = ProxyConnector::new(Resolver::routes(routes))
                 .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)));
             c.clock = Some(Arc::new(Jump {
-                start: crate::testing::monotonic_now(),
+                start: straumr_time::TimeSource::new(crate::testing::monotonic_now()),
                 reads: Mutex::default(),
                 at,
             }));

@@ -26,7 +26,7 @@ impl Plan {
             return;
         }
         if write == WritePolicy::HardStop {
-            self.until.bar = self.until.bar.min(end);
+            self.until.bar = self.until.bar.earlier(end).expect("one transport clock");
         }
         // The outermost bound owns equality among bounds.
         if self.first.is_none_or(|(first, _)| end < first) {

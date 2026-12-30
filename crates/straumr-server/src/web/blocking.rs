@@ -1010,7 +1010,7 @@ impl Wire for Direct<'_> {
             let ask = Ask::Input {
                 times: Times {
                     wake: Deadline::Never,
-                    end: d.0.min(link.total()),
+                    end: d.0.earlier(link.total()).unwrap_or(Deadline::At(now)),
                     look: None,
                 },
                 session: None,
@@ -1182,7 +1182,7 @@ impl h2::Stay for Line<'_> {
         self.wire.phase(phase);
     }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(self.wire.link.now()) {
+        if end.passed(self.wire.link.now()).unwrap_or(true) {
             return Poll::Ready(());
         }
         self.wire.cell.wait(Ask::Duplex {
@@ -1281,7 +1281,7 @@ impl h2::Stay for Ashore<'_> {
         self.io.phase(phase);
     }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(self.io.now()) {
+        if end.passed(self.io.now()).unwrap_or(true) {
             return Poll::Ready(());
         }
         self.cell.wait(Ask::Duplex {
@@ -1821,7 +1821,12 @@ impl Stream {
     ) -> io::Result<T> {
         let now = self.link.now();
         self.pace.watch(true, now);
-        let left = self.pace.end().left(now).timeout();
+        let left = self
+            .pace
+            .end()
+            .left(now)
+            .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO))
+            .timeout();
         let done = if left.is_zero()
             && !self.pace.timeout().is_zero()
             && self.outbox.is_none()

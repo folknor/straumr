@@ -168,14 +168,14 @@ impl Conn {
 
     pub(crate) fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = self.budget()?;
-        Ok(end.left(now))
+        Ok(end.left(now).expect("one server clock"))
     }
 
     /// The same, and when that is.
     #[cfg(feature = "web")]
     pub(crate) fn rest(&self) -> Result<(straumr_time::Remaining, Deadline), Cancelled> {
         let (now, end) = self.budget()?;
-        Ok((end.left(now), end))
+        Ok((end.left(now).expect("one server clock"), end))
     }
 
     pub(crate) fn left(&self, deadline: Wait) -> Transfer<straumr_time::Remaining> {
@@ -185,7 +185,7 @@ impl Conn {
     /// The same, and when it ends.
     pub(crate) fn until(&self, deadline: Wait) -> Transfer<(straumr_time::Remaining, Deadline)> {
         let (now, end) = self.budget()?;
-        let end = deadline.0.min(end);
+        let end = deadline.0.earlier(end).expect("one connection clock");
         Ok((left(end, now, deadline.1)?, end))
     }
 
@@ -201,10 +201,14 @@ impl Conn {
         loop {
             sleeper.begin();
             let (_, end) = self.until(Wait(deadline, Budget::Write))?;
-            if slot.stopping() || until.passed(self.now()) {
+            if slot.stopping() || until.passed(self.now()).expect("one server clock") {
                 return Ok(());
             }
-            let _late = sleeper.sleep(until.min(end), None, |state| !state.stopped());
+            let _late = sleeper.sleep(
+                until.earlier(end).expect("one connection clock"),
+                None,
+                |state| !state.stopped(),
+            );
         }
     }
 
@@ -447,10 +451,12 @@ impl<S: Stream> Closes for Closing<'_, S> {
         let Self(conn, stream) = self;
         // One sample for all of it, or no time would be left of a very short one.
         let (now, outer) = conn.budget()?;
-        let end = Deadline::after(now, time).min(outer);
+        let end = Deadline::after(now, time)
+            .earlier(outer)
+            .expect("one connection clock");
         stream.end_at(conn.clock(), end);
         stream
-            .finish_writing(end.left(now))
+            .finish_writing(end.left(now).expect("one server clock"))
             .map_err(|error| conn.resolve(Halt::Lost(error)))?;
         conn.left(Wait(end, Budget::Write))?;
         Ok(now)
@@ -537,13 +543,19 @@ impl Stream for Queued<'_> {
         socket.read_within(buf, wait, left)
     }
     fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
-        let end =
-            Deadline::after(self.1.now(), left.timeout()).min(self.2.replace(Deadline::Never));
+        let end = Deadline::after(self.1.now(), left.timeout())
+            .earlier(self.2.replace(Deadline::Never))
+            .expect("one connection clock");
         if let Some(n) = self.1.push(data, end).map_err(|e| self.1.reported(e))? {
             return Ok(n);
         }
         let mut socket = self.0;
-        socket.write_within(data, end.left(self.1.now()).min(self.1.look()))
+        socket.write_within(
+            data,
+            end.left(self.1.now())
+                .expect("one server clock")
+                .min(self.1.look()),
+        )
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         if self.1.keeps(clock) {
@@ -591,7 +603,7 @@ impl Transport {
                 acceptor.connection(_http2),
                 tcp.map_err(|kind| Failed::internal(kind.into()))?,
                 Some(Arc::clone(slot)),
-                end.min(conn.life.total),
+                end.earlier(conn.life.total).expect("one connection clock"),
                 Arc::clone(conn.clock()),
             );
             let stream = stream.map_err(Failed::from);
@@ -661,7 +673,11 @@ impl Conn {
             // This waits for nothing, not even for room for what TLS has
             // to answer.
             let (now, outer) = self.budget()?;
-            let write = end.min(outer).left(now);
+            let write = end
+                .earlier(outer)
+                .expect("one connection clock")
+                .left(now)
+                .expect("one server clock");
             match stream.try_read(&mut buf, write, &mut reads) {
                 Ok(Some(0)) => return Err(Cancelled::InputEnded.into()),
                 Ok(Some(_)) => self.discarded.set(true),

@@ -113,7 +113,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             } else {
                 give_up(&mut call);
             }
-            let place = p.entry.reserve().unwrap();
+            let place = p.entry.reserve(p.script.time()).unwrap();
             let mut other = queued(place, Deadline::Never, Body::empty());
             p.run();
             assert_eq!(evidence(&other).reused(), Some(true));

@@ -558,7 +558,7 @@ impl<L: Link> Stay for Quiet<L> {
         self.0.phase(phase);
     }
     fn poll_wait(&mut self, _: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        if end.passed(hand::now()) {
+        if end.passed(hand::now()).unwrap_or(true) {
             return Poll::Ready(());
         }
         Poll::Pending

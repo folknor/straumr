@@ -377,7 +377,7 @@ fn what_is_ready_for_one_request_is_never_used_for_another() {
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     assert_eq!((ready, asked.held()), (Ready::Only(JobId::FIRST), 1));
     drop(gone);
-    let next = w.entry.reserve().unwrap();
+    let next = w.entry.reserve(w.now).unwrap();
     let _call = w.queue(next, Deadline::Never, Body::empty());
     let s = &mut w.work.session;
     assert!(!s.begin_next(w.now, ready), "that one was not asked for");
@@ -451,7 +451,7 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
     let mut cx = Context::from_waker(Waker::noop());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     drop(gone);
-    let next = w.entry.reserve().unwrap();
+    let next = w.entry.reserve(w.now).unwrap();
     let mut call = w.queue(next, w.now.into(), Body::empty());
     let hears = Arc::new(Hears(Arc::clone(&asked), std::sync::OnceLock::new()));
     let waker = Arc::clone(&hears).into();
@@ -480,7 +480,7 @@ fn a_forwarding_connection_takes_one_request_after_the_other() {
         p.run();
         assert_eq!((asked.held(), p.done), (0, false), "it is told of the end");
         drop(call.answer().unwrap());
-        place = p.entry.reserve();
+        place = p.entry.reserve(p.script.time());
     }
 }
 

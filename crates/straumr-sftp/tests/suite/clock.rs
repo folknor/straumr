@@ -102,7 +102,7 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
         let nearly = Duration::MAX - Duration::from_nanos(1);
         let last = straumr_time::Deadline::after(straumr_time::Reading::system(), nearly)
             .expect("finite deadline");
-        let clock = HandClock::at(last.on(straumr_time::TimeBase::System) - SECOND);
+        let clock = HandClock::at(last.on(straumr_time::TimeBase::System).unwrap() - SECOND);
         let mut sftp = scripted(on(&clock), |read, write| {
             write.write_all(&version(&[]))?;
             let request = expect_request(read)?;
@@ -126,7 +126,7 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
 /// clock wakes nobody then: only the reply does.
 struct TooLate {
     clock: Arc<HandClock>,
-    written: mpsc::Receiver<usize>,
+    written: mpsc::Receiver<Option<straumr_test_support::SleepMark>>,
     first: bool,
 }
 
@@ -140,7 +140,9 @@ impl Read for TooLate {
             version(&[])
         } else {
             // The caller has noticed the write and waits again, for the reply.
-            self.clock.sleep_after(before);
+            self.clock
+                .sleep_after(Some(before.expect("write before reply")))
+                .unwrap();
             self.clock.slip(SECOND);
             attrs(0, 1, 1)
         };
@@ -151,18 +153,21 @@ impl Read for TooLate {
 
 /// Takes a message once the caller waits, and passes on in which sleep. Then
 /// says that it was flushed.
-struct WhileWaiting(Arc<HandClock>, mpsc::Sender<usize>);
+struct WhileWaiting(
+    Arc<HandClock>,
+    mpsc::Sender<Option<straumr_test_support::SleepMark>>,
+);
 
 impl Write for WhileWaiting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let sleep = self.0.sleep_after(0);
+        let sleep = self.0.sleep_after(None);
         self.1.send(sleep).map_err(io::Error::other)?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         // Nobody listens any more after the last one.
-        let _flushed = self.1.send(0);
+        let _flushed = self.1.send(None);
         Ok(())
     }
 }
@@ -226,14 +231,12 @@ enum Trick {
     WakesInside,
 }
 
-struct Tricky(Arc<Mutex<Instant>>, Trick);
+struct Tricky(Arc<straumr_time::TimeSource<Mutex<Instant>>>, Trick);
 
 // own clock: the tricks are of its sleeps.
 impl Clock for Tricky {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.0.base()
     }
     fn now(&self) -> Instant {
         *self.0.lock().unwrap()
@@ -264,7 +267,7 @@ impl Clock for Tricky {
 #[test]
 fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
     for trick in [Trick::Leaps, Trick::PassesUnseen, Trick::WakesInside] {
-        let now = Arc::new(Mutex::new(Instant::now()));
+        let now = Arc::new(straumr_time::TimeSource::new(Mutex::new(Instant::now())));
         let options = SessionOptions {
             clock: Some(Arc::new(Tricky(now, trick))),
             ..quick()
@@ -316,7 +319,7 @@ fn a_moved_clock_ends_the_wait_for_a_writer_that_is_stuck() {
         let (started, begun) = (Instant::now(), clock.time());
         clock.run_out(5 * SECOND, || true);
         sftp.close().unwrap();
-        assert_eq!(clock.time() - begun, 5 * SECOND);
+        assert_eq!((clock.time() - begun).unwrap(), 5 * SECOND);
         assert!(started.elapsed() < 30 * SECOND);
         assert_eq!(clock.sleeps(), 0);
     });
@@ -337,7 +340,7 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
         clock.run_out(5 * SECOND, move || input_ended.exists());
         sftp.close().unwrap();
         assert!(marker.exists());
-        assert_eq!(clock.time() - begun, 5 * SECOND);
+        assert_eq!((clock.time() - begun).unwrap(), 5 * SECOND);
 
         // It closes its output and stays, so its last words do not end.
         let clock = HandClock::new();
@@ -347,7 +350,7 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
         clock.run_out(2 * SECOND, || true);
         let error = sftp.stat(remote("/a")).unwrap_err();
         assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!(clock.time() - begun, 2 * SECOND);
+        assert_eq!((clock.time() - begun).unwrap(), 2 * SECOND);
         assert_eq!(clock.sleeps(), 0);
 
         // The same while connecting.
@@ -359,7 +362,7 @@ fn a_moved_clock_ends_the_wait_for_a_process() {
             matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
             "{error}"
         );
-        assert_eq!(clock.time() - begun, 2 * SECOND);
+        assert_eq!((clock.time() - begun).unwrap(), 2 * SECOND);
         assert_eq!(clock.sleeps(), 0);
         assert!(started.elapsed() < 20 * SECOND);
     });

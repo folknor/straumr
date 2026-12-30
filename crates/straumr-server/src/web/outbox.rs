@@ -359,7 +359,7 @@ impl Outbox {
                 return Ok(self.limit - len);
             }
             let (end, moved) = stall.end(len, now, state.timeout);
-            if end.passed(now) {
+            if end.passed(now).unwrap_or(true) {
                 return Err(self.fail_locked(state, Halt::Budget(Budget::Write), now));
             }
             let left = match self.offer(&mut state, 1, now) {
@@ -377,7 +377,11 @@ impl Outbox {
                         // Another thread may have had the room.
                         vain.moved();
                     }
-                    let window = state.pace.end().left(now);
+                    let window = state
+                        .pace
+                        .end()
+                        .left(now)
+                        .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO));
                     crate::time::left(end, now, Budget::Write)
                         .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).capped(SAMPLE)))
                 }
@@ -389,7 +393,8 @@ impl Outbox {
             };
             drop(state);
             // Without what it took to get here, for the lock for one.
-            let left = left.saturating_sub(self.now().saturating_duration_since(now));
+            let left =
+                left.saturating_sub(self.now().saturating_duration_since(now).unwrap_or(left));
             if left.is_zero() {
                 continue;
             }
@@ -539,7 +544,9 @@ impl Outbox {
     /// reads.
     fn cutoff(&self, now: straumr_time::Reading) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = crate::time::budget(self.total, self.stop.check(|| now))?;
-        Ok(end.left(now))
+        Ok(end
+            .left(now)
+            .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO)))
     }
 
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
@@ -556,7 +563,7 @@ impl Outbox {
         if state.pace.since().is_none() {
             return Ok(Offer::Undated);
         }
-        if state.pace.end().passed(now) {
+        if state.pace.end().passed(now).unwrap_or(true) {
             return Err(Halt::Budget(Budget::Write));
         }
         Ok(Offer::Full)
@@ -615,7 +622,7 @@ impl State {
             self.pace.watch(false, now);
         } else if full {
             self.next_block();
-        } else if self.pace.end().passed(now) {
+        } else if self.pace.end().passed(now).unwrap_or(true) {
             return Err(Halt::Budget(Budget::Write));
         }
         Ok(())
@@ -742,7 +749,11 @@ impl Pump {
         };
         let stop = outbox.stop.deadline();
         let end = match stop {
-            Ok(end) => outbox.date().min(end).min(outbox.total),
+            Ok(end) => outbox
+                .date()
+                .earlier(end)
+                .and_then(|end| end.earlier(outbox.total))
+                .unwrap_or_else(|| Deadline::At(outbox.now())),
             Err(_) => Deadline::At(outbox.now()),
         };
         let interest = if self.paused {

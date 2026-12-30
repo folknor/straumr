@@ -250,10 +250,14 @@ mod tests {
 
     /// Moved by hand. It keeps every waker for good, and wakes under its lock.
     #[derive(Clone)]
-    struct Hand(Arc<Mutex<(Instant, Vec<Waker>)>>);
+    struct Hand(Arc<crate::TimeSource<Mutex<State>>>);
+    type State = (Instant, Vec<Waker>);
     impl Hand {
         fn new() -> Self {
-            Self(Arc::new(Mutex::new((Instant::now(), Vec::new()))))
+            Self(Arc::new(crate::TimeSource::new(Mutex::new((
+                Instant::now(),
+                Vec::new(),
+            )))))
         }
         fn pass(&self, time: Duration) {
             let mut hand = self.0.lock().unwrap();
@@ -266,9 +270,7 @@ mod tests {
     }
     impl Clock for Hand {
         fn base(&self) -> crate::TimeBase {
-            static ID: std::sync::LazyLock<crate::Timeline> =
-                std::sync::LazyLock::new(crate::Timeline::unique);
-            crate::TimeBase::Independent(*ID)
+            self.0.base()
         }
         fn now(&self) -> Instant {
             self.0.lock().unwrap().0

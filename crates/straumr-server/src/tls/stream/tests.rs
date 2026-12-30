@@ -307,7 +307,12 @@ fn a_read_on_a_clock_that_stands_still_comes_back() {
         wire.slice = Some(Instant::now() + Duration::from_millis(20));
         let read = wire.read(&mut [0]).unwrap_err();
         assert_eq!(read.kind(), ErrorKind::WouldBlock);
-        assert!(!wire.read_end.passed(clock.time()));
+        assert!(
+            !wire
+                .read_end
+                .passed(clock.time())
+                .expect("one server clock")
+        );
 
         wire.slice = None;
         let read = std::thread::scope(|scope| {

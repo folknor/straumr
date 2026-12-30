@@ -13,32 +13,31 @@ pub(super) type Registration = Box<dyn Send>;
 /// A queue clock driven explicitly, shared by all limits given a clone.
 /// Advancing it settles due waits even if their tasks have stopped polling.
 #[derive(Clone)]
-pub struct ManualQueueClock(Arc<QueueTimeLock<Manual>>);
+pub struct ManualQueueClock(Arc<straumr_time::TimeSource<QueueTimeLock<Manual>>>);
 struct Manual {
-    base: straumr_time::TimeBase,
-    now: Reading,
-    due: BTreeMap<(Reading, TimerId), Waker>,
+    now: Instant,
+    due: BTreeMap<(Instant, TimerId), Waker>,
     next: u64,
     #[cfg(test)]
     refuse: bool,
 }
 impl ManualQueueClock {
     pub fn new(now: Instant) -> Self {
-        let base = straumr_time::TimeBase::Independent(straumr_time::Timeline::unique());
-        Self(Arc::new(QueueTimeLock::new(Manual {
-            base,
-            now: base.reading(now),
-            due: BTreeMap::new(),
-            next: 0,
-            #[cfg(test)]
-            refuse: false,
-        })))
+        Self(Arc::new(straumr_time::TimeSource::new(QueueTimeLock::new(
+            Manual {
+                now,
+                due: BTreeMap::new(),
+                next: 0,
+                #[cfg(test)]
+                refuse: false,
+            },
+        ))))
     }
 
     /// Move forward to an instant. Earlier readings have no effect.
     pub fn advance_to(&self, at: Instant) {
         let mut clock = self.0.lock();
-        clock.now = clock.now.max(clock.base.reading(at));
+        clock.now = clock.now.max(at);
         let mut wakes = Vec::new();
         while clock
             .due
@@ -69,7 +68,7 @@ impl ManualQueueClock {
         self.0.lock().due.len()
     }
 }
-struct Cancel(ManualQueueClock, (Reading, TimerId));
+struct Cancel(ManualQueueClock, (Instant, TimerId));
 impl Drop for Cancel {
     fn drop(&mut self) {
         let old = self.0.0.lock().due.remove(&self.1);
@@ -99,7 +98,10 @@ impl Wake for Due {
 impl Shared {
     pub(super) fn queue_time(&self) -> Reading {
         match &self.clock {
-            Some(clock) => clock.0.lock().now,
+            Some(clock) => {
+                let state = clock.0.lock();
+                clock.0.base().reading(state.now)
+            }
             // real-time: shared queue deadlines run on the system timer service.
             None => Reading::system(),
         }
@@ -112,7 +114,8 @@ impl Shared {
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
             return straumr_time::SystemClock::register(
-                at.on(straumr_time::TimeBase::System),
+                at.on(straumr_time::TimeBase::System)
+                    .ok_or_else(|| io::Error::other("foreign queue deadline"))?,
                 wake,
             );
         };
@@ -121,6 +124,9 @@ impl Shared {
         if state.refuse {
             return Err(io::Error::other("timer refused"));
         }
+        let at = at
+            .on(clock.0.base())
+            .ok_or_else(|| io::Error::other("foreign queue deadline"))?;
         if state.now >= at {
             drop(state);
             straumr_base::wakers::wake(wake);

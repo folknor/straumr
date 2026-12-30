@@ -299,13 +299,20 @@ fn poll_until_ready(
     let mut now = clock();
     let deadline = straumr_time::Deadline::after(now, limit);
     loop {
-        match poll(deadline.step(now)) {
+        match poll(
+            deadline
+                .step(now)
+                .ok_or_else(|| std::io::Error::other("readiness clock changed"))?,
+        ) {
             Ok(false) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             result => return result,
         }
         now = clock();
-        if deadline.passed(now) {
+        if deadline
+            .passed(now)
+            .ok_or_else(|| std::io::Error::other("readiness clock changed"))?
+        {
             return Ok(false);
         }
     }

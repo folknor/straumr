@@ -20,14 +20,14 @@ pub(crate) fn serve(serve: impl FnMut(Peer) + Send + 'static) -> Server {
 /// An hour passes behind this many readings, as when the thread is held up there. Nothing
 /// sleeps to its end on it, so whoever would only wait hangs.
 pub(crate) struct Late {
-    start: Instant,
+    start: straumr_time::TimeSource<Instant>,
     readings: std::sync::Mutex<usize>,
     in_time: usize,
 }
 impl Late {
     pub(crate) fn after(in_time: usize) -> Arc<Self> {
         Arc::new(Self {
-            start: monotonic_now(),
+            start: straumr_time::TimeSource::new(monotonic_now()),
             readings: std::sync::Mutex::default(),
             in_time,
         })
@@ -36,15 +36,13 @@ impl Late {
 // own clock: it counts a reading and gives the time in one step, whatever thread asks.
 impl straumr_time::Clock for Late {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.start.base()
     }
     fn now(&self) -> Instant {
         let mut readings = self.readings.lock().unwrap();
         *readings += 1;
         let late = *readings > self.in_time;
-        self.start + Duration::from_secs(if late { 3600 } else { 0 })
+        *self.start + Duration::from_secs(if late { 3600 } else { 0 })
     }
     fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
         Box::pin(std::future::pending())

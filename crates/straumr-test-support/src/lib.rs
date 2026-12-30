@@ -37,7 +37,7 @@ mod peer;
 pub mod pem;
 pub mod random;
 mod server;
-pub use clock::{AskedClock, HandClock, SkewedClock};
+pub use clock::{AskedClock, HandClock, SkewedClock, SleepMark};
 pub use dates::{
     EXPIRED, FIXTURE, UnixValidity, VALID_FROM, VALID_UNTIL, recent_at, recent_validity,
 };

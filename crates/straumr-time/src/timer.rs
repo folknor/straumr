@@ -16,7 +16,7 @@ impl BlockingClock {
     /// Whether this clock can advance while the calling thread is blocked.
     #[must_use]
     pub fn supports(clock: &dyn Clock) -> bool {
-        !matches!(crate::TimeBase::of(clock), crate::TimeBase::Runtime(_))
+        !crate::TimeBase::of(clock).needs_runtime()
     }
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Option<Self> {
@@ -130,10 +130,15 @@ impl Timer {
         let clock = self.alarm.cutoff().clock();
         if crate::keeps_system_time(clock.as_ref()) {
             let now = crate::now(clock.as_ref());
-            if end.passed(now) {
+            if end.passed(now).expect("one timer clock") {
                 return TimerWait::Expired;
             }
-            return TimerWait::Until(SystemWake::at(end.wake(now).expect("finite deadline").at));
+            return TimerWait::Until(SystemWake::at(
+                end.wake(now)
+                    .expect("one timer clock")
+                    .expect("finite deadline")
+                    .at,
+            ));
         }
         self.alarm.set(end);
         let polled = self.alarm.poll(&mut Context::from_waker(&self.waker));
@@ -195,12 +200,10 @@ mod tests {
     }
 
     /// Its sleeps are over once polled with the time that was set.
-    struct Hand(Arc<Mutex<Instant>>);
+    struct Hand(Arc<crate::TimeSource<Mutex<Instant>>>);
     impl Clock for Hand {
         fn base(&self) -> crate::TimeBase {
-            static ID: std::sync::LazyLock<crate::Timeline> =
-                std::sync::LazyLock::new(crate::Timeline::unique);
-            crate::TimeBase::Independent(*ID)
+            self.0.base()
         }
         fn now(&self) -> Instant {
             *self.0.lock().unwrap()
@@ -239,7 +242,7 @@ mod tests {
 
     #[test]
     fn another_clock_wakes_the_thread() {
-        let time = Arc::new(Mutex::new(Instant::now()));
+        let time = Arc::new(crate::TimeSource::new(Mutex::new(Instant::now())));
 
         let woken = Arc::new(Woken::default());
         let clock = Arc::new(Hand(Arc::clone(&time)));

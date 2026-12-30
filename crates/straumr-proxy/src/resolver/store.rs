@@ -33,8 +33,9 @@ impl Resolver {
             let mut read = read.lock();
             if read.done().is_some_and(|(at, reading)| {
                 reading.retention == Retention::Retry
-                    || reading.ttl
-                        <= straumr_time::Timeout::After(now.saturating_duration_since(at))
+                    || now
+                        .saturating_duration_since(at)
+                        .is_none_or(|age| reading.ttl <= straumr_time::Timeout::After(age))
             }) {
                 expired = Some(std::mem::take(&mut *read));
             }

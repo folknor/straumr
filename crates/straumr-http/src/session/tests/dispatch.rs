@@ -23,7 +23,7 @@ fn a_request_that_was_answered_early_does_not_go_out() {
             }
             assert!(p.done && p.output().is_empty());
             assert!(!evidence(&call).unprocessed);
-            assert!(p.entry.reserve().is_none());
+            assert!(p.entry.reserve(p.script.time()).is_none());
         }
     }
 }
@@ -34,7 +34,7 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
     w.received(&SETTINGS).unwrap();
     let _busy = w.sent(first, Body::empty());
     w.entry.capacity().set_max(2);
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
         .unwrap();
@@ -56,7 +56,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     let prefix = pump.wire.output().len();
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut readers = Vec::new();
-    let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve().unwrap()));
+    let reservations = std::iter::once(first).chain((1..40).map(|_| entry.reserve(now).unwrap()));
     for r in reservations {
         let request = Request::new(Method::POST, "http://example.test/")
             .unwrap()
@@ -74,7 +74,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
         assert!(pump.take(now));
     }
     assert_eq!(pump.active.len(), 40);
-    assert!(entry.reserve().is_none());
+    assert!(entry.reserve(now).is_none());
     assert!(pump.uploads(&mut cx, &|| now));
     assert!(!pump.uploads(&mut cx, &|| now));
     assert!(pump.active.values().all(|x| x.upload.is_none()));

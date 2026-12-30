@@ -196,19 +196,17 @@ impl<'a> Script<'a> {
 /// Its time stands still. It is read in every step of a connection, which is how one that takes
 /// steps without an end is found.
 struct Still {
-    now: Instant,
+    now: straumr_time::TimeSource<Instant>,
     looks: AtomicU64,
 }
 impl Clock for Still {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.now.base()
     }
     fn now(&self) -> Instant {
         let looks = self.looks.fetch_add(1, SeqCst);
         assert!(looks < MAX_STEPS, "the connection does not come to an end");
-        self.now
+        *self.now
     }
     fn sleep_until(&self, _: Instant) -> Sleep {
         Box::pin(std::future::pending())
@@ -390,7 +388,7 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
     };
     let clock = Still {
         // It only ever stands for itself.
-        now: Instant::now(),
+        now: straumr_time::TimeSource::new(Instant::now()),
         looks: AtomicU64::new(0),
     };
     let config = Config {

@@ -955,7 +955,7 @@ fn one_reply_can_pause_without_changing_the_next_reply() {
         stream.delay[1] = ms(9);
         let start = clock();
         let served = serve_connection(stream, &app, config, Default::default(), Default::default());
-        assert!(clock() - start >= ms(9));
+        assert!((clock() - start).unwrap() >= ms(9));
         if next {
             assert_eq!(served.err().unwrap().error.kind(), io::ErrorKind::TimedOut);
         } else {

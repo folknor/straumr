@@ -46,9 +46,7 @@ struct Timers(Mutex<Vec<Duration>>);
 // own clock: the time is the system's, and only what is slept for is kept.
 impl Clock for Timers {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        straumr_time::TimeBase::System
     }
     fn now(&self) -> Instant {
         SystemClock.now()

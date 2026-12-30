@@ -112,7 +112,7 @@ impl Attempt {
         match self.state {
             Life::Opening { until: connect, .. } => {
                 self.state = Life::Login {
-                    until: until.min(connect),
+                    until: until.earlier(connect).expect("one transport clock"),
                 };
             }
             Life::Running { .. } => self.finish(SftpEnd::Transport, End::Waiting(until)),
@@ -266,7 +266,12 @@ mod tests {
             Expired::Deadline
         );
         life.account(idle.get(), Progress::default());
-        assert!(life.bound(now, Deadline::Never).until.passed(now));
+        assert!(
+            life.bound(now, Deadline::Never)
+                .until
+                .passed(now)
+                .expect("one transport clock")
+        );
         life.account(
             Duration::ZERO,
             Progress {

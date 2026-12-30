@@ -3922,26 +3922,15 @@ should be the type that the docs recommend for logs.
 
 *Hunter `test-kit`; paths relative to `crates/`.*
 
-`HandClock::waits(left: Duration)` and `run_out(left, ready)` find "the" wait by an exact remaining
-time. The doc states the condition: "That tells which wait it is, if every limit has another
-length". Dozens of call sites across http, proxy, server, sftp and ws depend on it, and nothing
-checks it. Two drivers that both arm 5 s satisfy each other's condition. `run_out` can then advance
-the clock for the wrong wait and count itself as served. Defaults do coincide in this family
-(5 s closing, 10 s opening, 60 s idle and keepalive), so changing a default can quietly change which
-wait a test is about.
+`HandClock::waits(left: Duration)` and `run_out(left, ready)` identify waits by
+remaining time. Two drivers waiting for 5 s can satisfy each other's condition.
+The mover can advance the wrong wait and count itself served. Several tests
+deliberately serve all waits of one length. Distinguish those from tests
+expecting exactly one match, and fail those tests on ambiguity.
 
-The other observations have the same weakness: `readings()`, `sleeps()` and `made()` are all
-`usize`, and `sleep_after(than: usize) -> usize` takes and returns a sleep's number.
-`sleep_after(clock.sleeps())` compiles and is wrong. It has to be `made()`.
-
-`armed()` keeps the first 4096 entries and gives no sign that it stopped.
-
-**Shape.**
-
-- `SleepId`, with `clock.mark() -> Mark` and `clock.sleep_after(Mark) -> PendingSleep { id, end, ahead }`.
-- `waits` returns the matching sleeps, and a `sole_wait(left)` that fails on two matches replaces
-  most uses. Collisions then fail loudly.
-- `armed()` returns a type that knows whether it is complete, or panics past the cap.
+`sleep_after` now follows a source-specific `SleepMark`. The remaining counters
+`readings()`, `sleeps()` and `made()` are still interchangeable as numbers.
+`armed()` keeps the first 4096 entries without indicating truncation.
 
 ## STR-329 - `Server`: the counted and the draining server are two types in one
 
@@ -4087,21 +4076,16 @@ kit and leave each variable with its suite.
 
 *Hunter `test-kit`; paths relative to `crates/`.*
 
-Every public configuration here takes a `Clock`, so users of the crates need a clock that is moved
-by hand as much as we do. Meanwhile `straumr-time` cannot use the kit's, since that depends on it,
-and has five or six small ones (`Leaping`, `Manual`, `Slow` in `clock.rs`, a `Hand` each in
-`sleeper.rs` and `timer.rs`).
+The tests and devtools now share `straumr_time::TimeSource` for independent
+clock state. Applications still have to build their own manual clocks, and
+the tests of `straumr-time` cannot use `straumr-test-support::HandClock`.
 
-Put it into `straumr-time` behind a `test-clock` feature. The tests of `straumr-time`, of all crates
-and of applications then share one, and the documentation example `Stopped` becomes a use of it.
-Certificate dates should be passed in rather than known to it. While moving it, separate three
-things that are now one struct with flags: the hand, the policy for readings and sleeps (`step`,
-`leaps`, `asked`), and the `run_out` mover threads.
+Consider moving the hand and sleep policies into `straumr-time` under a
+`test-clock` feature. Leave certificate dates and mover threads with test
+support. Reuse the hand for tests that advance at arm, poll or a particular
+reading, keeping specialized clocks for tests of other behavior.
 
-About twenty `// own clock:` implementations remain in the tests. Many are "time moves when a sleep
-is made", "at its first poll", "never", or "on the nth reading". A small policy enum
-(`OnSleep::{Wait, LeapAtArm, LeapAtPoll, Never}`) would take most of them. `leaping()` has a trap
-worth fixing on the way: it passes time without waking other sleeps that have become due.
+`leaping()` passes time without waking other sleeps that have become due.
 
 ## STR-338 - `straumr-family-tests` is four things
 

@@ -5,15 +5,13 @@ use straumr_test_support::HandClock;
 use straumr_time::Timeout;
 
 struct TestClock {
-    time: Arc<Mutex<Instant>>,
+    time: Arc<straumr_time::TimeSource<Mutex<Instant>>>,
     armed: Arc<Mutex<Vec<Instant>>>,
 }
 // own clock: a sleep moves the time at its first poll, and not when it is made.
 impl Clock for TestClock {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.time.base()
     }
     fn now(&self) -> Instant {
         *self.time.lock().unwrap()
@@ -34,7 +32,7 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
     let time = Instant::now();
     let cfg = Config {
         clock: Some(Arc::new(TestClock {
-            time: Arc::new(Mutex::new(time)),
+            time: Arc::new(straumr_time::TimeSource::new(Mutex::new(time))),
             armed: Arc::clone(&armed),
         })),
         total_timeout: Timeout::After(Duration::from_secs(2)),

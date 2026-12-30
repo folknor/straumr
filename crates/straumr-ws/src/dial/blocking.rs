@@ -357,6 +357,7 @@ fn wait<T>(
             };
         }
         Opportunity::at(straumr_time::now(clock.as_ref()), end, bar, may_wait)
+            .unwrap_or(Opportunity::Barred)
     };
     let mut budget = Budget::default();
     let counting = Waker::from(Arc::clone(wakes));
@@ -677,7 +678,7 @@ fn a_loss_below_ends_one_read() {
     let told = told.unwrap_err();
     assert!(is_news_of_loss(&told));
     assert_eq!(loss.unwrap().kind(), ErrorKind::BrokenPipe);
-    assert_eq!(hand.time() - start, Duration::from_secs(3));
+    assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(3));
     assert!(read.resume(&told));
     let (told, _) = read
         .within(None, || read_past_loss(|| stream.read(&mut [0])))
@@ -685,7 +686,7 @@ fn a_loss_below_ends_one_read() {
     let told = told.unwrap_err();
     assert!(!is_news_of_loss(&told) && crate::error::is_timeout(&told));
     // The second look was over the end already, and the last one is made after it.
-    assert_eq!(hand.time() - start, Duration::from_secs(9));
+    assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(9));
 }
 
 /// The process can have been stopped behind a look that found nothing.

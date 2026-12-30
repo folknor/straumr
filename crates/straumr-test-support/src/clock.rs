@@ -49,11 +49,11 @@ impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
 
 /// The time of the system and what a function adds to that, which can grow at any time. Nobody
 /// hears of that, so its sleeps look at it every few milliseconds.
-pub struct SkewedClock<F>(Arc<F>, straumr_time::Timeline);
+pub struct SkewedClock<F>(Arc<straumr_time::TimeSource<F>>);
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
     pub fn new(skew: F) -> Arc<Self> {
-        Arc::new(Self(Arc::new(skew), straumr_time::Timeline::unique()))
+        Arc::new(Self(Arc::new(straumr_time::TimeSource::new(skew))))
     }
 
     /// For whoever takes a clock.
@@ -64,7 +64,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     fn base(&self) -> straumr_time::TimeBase {
-        straumr_time::TimeBase::Independent(self.1)
+        self.0.base()
     }
     fn now(&self) -> Instant {
         Instant::now()
@@ -73,7 +73,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
-        let clock = Self(Arc::clone(&self.0), self.1);
+        let clock = Self(Arc::clone(&self.0));
         Box::pin(async move {
             loop {
                 let left = at.saturating_duration_since(clock.now());
@@ -93,11 +93,17 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     }
 }
 
+/// A position in the sequence of sleeps made on one hand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SleepMark {
+    base: straumr_time::TimeBase,
+    number: usize,
+}
+
 /// A clock that is moved by hand, and its calendar with it. Waker callbacks run outside
 /// the lock. One that nobody moves stands still.
 pub struct HandClock {
-    timeline: straumr_time::Timeline,
-    hand: Arc<Mutex<Hand>>,
+    hand: Arc<straumr_time::TimeSource<Mutex<Hand>>>,
     asked: Option<Asked>,
     movers: Mutex<Vec<Mover>>,
 }
@@ -128,8 +134,7 @@ impl HandClock {
 
     fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
         Self {
-            timeline: straumr_time::Timeline::unique(),
-            hand: Arc::new(Mutex::new(Hand {
+            hand: Arc::new(straumr_time::TimeSource::new(Mutex::new(Hand {
                 now,
                 unix,
                 sleeps: HashMap::new(),
@@ -139,7 +144,7 @@ impl HandClock {
                 armed: Vec::new(),
                 made: 0,
                 failed: None,
-            })),
+            }))),
             asked,
             movers: Mutex::default(),
         }
@@ -239,13 +244,11 @@ impl HandClock {
     /// The ends of the sleeps that are waited for, in their order.
     pub fn pending(&self) -> Vec<straumr_time::Reading> {
         let hand = self.hand.lock().unwrap();
-        let mut ends: Vec<_> = hand
-            .sleeps
-            .values()
-            .map(|(end, _)| self.base().reading(*end))
-            .collect();
+        let mut ends: Vec<_> = hand.sleeps.values().map(|(end, _)| *end).collect();
         ends.sort_unstable();
-        ends
+        ends.into_iter()
+            .map(|end| self.base().reading(end))
+            .collect()
     }
 
     /// How far ahead the first 4096 sleeps were armed, waited for or not.
@@ -264,16 +267,33 @@ impl HandClock {
         self.hand.lock().unwrap().waits(left)
     }
 
-    /// Return once somebody waits in a sleep made after `than`. Returns its
-    /// number.
+    /// Only sleeps made after this call follow the mark.
+    pub fn mark(&self) -> SleepMark {
+        SleepMark {
+            base: self.base(),
+            number: self.made(),
+        }
+    }
+
+    /// Wait for the newest pending sleep after the mark, or any pending
+    /// sleep with None. A mark on a different hand cannot be followed.
     #[track_caller]
-    pub fn sleep_after(&self, than: usize) -> usize {
+    pub fn sleep_after(&self, mark: Option<SleepMark>) -> Option<SleepMark> {
+        let base = self.base();
+        let than = match mark {
+            Some(mark) if mark.base != base => return None,
+            Some(mark) => mark.number,
+            None => 0,
+        };
         let mut newest = None;
         crate::eventually(&format!("a pending sleep after #{than}"), || {
             newest = self.hand.lock().unwrap().sleeps.keys().copied().max();
             newest.is_some_and(|id| id > than)
         });
-        newest.unwrap()
+        Some(SleepMark {
+            base,
+            number: newest?,
+        })
     }
 
     /// From another thread, let the time run out for every wait that has just
@@ -441,7 +461,7 @@ impl Hand {
 
 impl Clock for HandClock {
     fn base(&self) -> straumr_time::TimeBase {
-        straumr_time::TimeBase::Independent(self.timeline)
+        self.hand.base()
     }
     fn now(&self) -> Instant {
         if let Some(asked) = &self.asked {
@@ -481,7 +501,7 @@ impl WallClock for HandClock {
 }
 
 struct HandSleep {
-    clock: Arc<Mutex<Hand>>,
+    clock: Arc<straumr_time::TimeSource<Mutex<Hand>>>,
     id: usize,
     at: Instant,
 }
@@ -530,7 +550,7 @@ mod tests {
             }
         }
         let clock = HandClock::new();
-        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
+        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());
         for _ in 0..2 {
             let waker = Waker::from(Arc::new(Reader(Arc::clone(&clock))));
             assert!(
@@ -543,7 +563,7 @@ mod tests {
         clock.advance(SECOND);
         drop(sleep);
         for _ in 0..5000 {
-            drop(clock.sleep_until((clock.time()).on(clock.base())));
+            drop(clock.sleep_until((clock.time()).on(clock.base()).unwrap()));
         }
         assert_eq!(clock.made(), 5001);
         assert_eq!(clock.armed().len(), 4096);
@@ -576,7 +596,7 @@ mod tests {
             let start = clock.time();
             clock.run_out(SECOND, || true);
             for n in 1..=3 {
-                wait(&mut clock.sleep_until((start + SECOND * n).on(clock.base())));
+                wait(&mut clock.sleep_until((start + SECOND * n).on(clock.base()).unwrap()));
             }
             assert_eq!(clock.time(), start + SECOND * 3);
         });
@@ -589,7 +609,8 @@ mod tests {
         let said = crate::watched(crate::patience(), || {
             let clock = HandClock::new();
             clock.run_out_within(SHORT, SECOND, || true);
-            let mut other = clock.sleep_until((clock.time() + SECOND * 2).on(clock.base()));
+            let mut other =
+                clock.sleep_until((clock.time() + SECOND * 2).on(clock.base()).unwrap());
             let said = panic_text(|| wait(&mut other));
             assert_eq!(panic_text(|| _ = clock.now()), said);
             drop(other);
@@ -625,7 +646,7 @@ mod tests {
         crate::watched(crate::patience(), || {
             let clock = HandClock::new();
             clock.run_out(SECOND, || panic!("the condition"));
-            let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
+            let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());
             let said = panic_text(|| wait(&mut sleep));
             assert!(said.contains("the condition panicked"), "{said}");
             assert!(panic_text(|| drop(clock)).contains("the condition panicked"));
@@ -639,11 +660,24 @@ mod tests {
     /// A due sleep stays until it has said so, or a dropped operation could leave one behind
     /// and nobody would see it.
     #[test]
+    fn sleep_marks_belong_to_the_hand() {
+        let at = Instant::now();
+        let (a, b) = (HandClock::at(at), HandClock::at(at));
+        let before = a.mark();
+        assert_eq!(b.sleep_after(Some(before)), None);
+        let mut sleep = a.sleep_until(at + SECOND);
+        assert!(poll(&mut sleep).is_pending());
+        assert_eq!(a.sleep_after(Some(before)), Some(a.mark()));
+        assert_eq!(a.time() - b.time(), None);
+        assert_eq!(straumr_time::now(a.handle().as_ref()), a.time());
+    }
+
+    #[test]
     fn a_sleep_is_there_until_it_is_over_or_dropped() {
         let clock = HandClock::new();
         let start = clock.time();
         let mut sleeps =
-            [2, 1, 1].map(|n| clock.sleep_until((start + SECOND * n).on(clock.base())));
+            [2, 1, 1].map(|n| clock.sleep_until((start + SECOND * n).on(clock.base()).unwrap()));
         assert_eq!((clock.made(), clock.sleeps()), (3, 0));
         for sleep in &mut sleeps {
             assert!(poll(sleep).is_pending());
@@ -676,9 +710,9 @@ mod tests {
     fn setting_the_hand_moves_the_calendar_too() {
         let clock = HandClock::dated(SECOND);
         let start = clock.time();
-        clock.set((start + SECOND).on(clock.base()));
+        clock.set((start + SECOND).on(clock.base()).unwrap());
         assert_eq!(clock.unix(), Some(SECOND * 2));
-        clock.set(start.on(clock.base()));
+        clock.set(start.on(clock.base()).unwrap());
         assert_eq!(clock.unix(), Some(SECOND));
         clock.date(Some(Duration::MAX));
         clock.advance(SECOND);
@@ -697,7 +731,7 @@ mod tests {
         }
 
         let clock = HandClock::ticking(SECOND);
-        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
+        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());
         let bell = Arc::new(Bell(false.into()));
         let waker = Waker::from(Arc::clone(&bell));
         let mut cx = Context::from_waker(&waker);
@@ -719,7 +753,7 @@ mod tests {
 
         let clock = HandClock::leaping();
         let end = clock.time() + SECOND;
-        let mut sleep = clock.sleep_until((end).on(clock.base()));
+        let mut sleep = clock.sleep_until((end).on(clock.base()).unwrap());
         assert_eq!(straumr_time::now(&*clock), end);
         assert!(poll(&mut sleep).is_ready());
 

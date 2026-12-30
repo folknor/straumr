@@ -246,7 +246,7 @@ impl Transport for Pipes {
         session: &mut Session,
         deadline: Deadline,
     ) -> Poll<std::result::Result<(), StepError>> {
-        if deadline.passed(self.now()) {
+        if deadline.passed(self.now()).expect("one transport clock") {
             return Poll::Ready(Err(StepError::Deadline));
         }
         #[expect(
@@ -696,7 +696,11 @@ impl Sftp {
                 None
             };
 
-            if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref())) {
+            if caller.strong_count() == 0
+                || deadline
+                    .passed(straumr_time::now(clock.as_ref()))
+                    .expect("one transport clock")
+            {
                 return Err(connect_expired(Some(session), timeout));
             }
             let (child, stdio) = child::Child::spawn(reaper, command, session)

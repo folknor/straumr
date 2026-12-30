@@ -22,14 +22,14 @@ impl Scope<'_> {
             return result;
         }
         let now = straumr_time::now(total.clock().as_ref());
-        if total.end().passed(now) {
+        if total.end().passed(now).expect("one request clock") {
             return Err(match result {
                 Ok(_) => Error::new(crate::Reason::TotalTimeout { waiting: None }),
                 Err(error) => error.behind_total(total.end()),
             });
         }
         // The connector's last poll may have a more precise failure.
-        if connect.passed(now) && result.is_ok() {
+        if connect.passed(now).expect("one request clock") && result.is_ok() {
             // What was waited for is known to the call, see `timed_out_in`.
             return Err(Error::new(crate::Reason::AcquisitionTimeout(connect)));
         }

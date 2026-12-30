@@ -91,9 +91,7 @@ impl CountingClock {
 
 impl Clock for CountingClock {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        straumr_time::TimeBase::System
     }
     fn now(&self) -> Instant {
         self.timers.reads.fetch_add(1, Relaxed);

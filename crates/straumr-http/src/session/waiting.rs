@@ -305,7 +305,8 @@ impl Waiting {
             waiters, offers, ..
         } = &mut *table;
         offers.retain(|_, offer| {
-            let over = offer.cap.ptr_eq(cap) && offer.end.is_some_and(|end| end.passed(now));
+            let over = offer.cap.ptr_eq(cap)
+                && offer.end.is_some_and(|end| end.passed(now).unwrap_or(true));
             if over && let Some(seat) = waiters.get_mut(&offer.waiter) {
                 seat.absent = true;
             }
@@ -318,7 +319,7 @@ impl Waiting {
                 let end = offer
                     .end
                     .get_or_insert_with(|| Deadline::after(now, self.turn));
-                next = next.min(*end);
+                next = next.earlier(*end).expect("one session clock");
             }
         }
         (calls, next)
@@ -452,7 +453,7 @@ mod tests {
         let route = Route::new(0);
         let (entry, held, _line) = route.open();
         entry.capacity().set_max(3);
-        let others = [(); 2].map(|()| entry.reserve().unwrap());
+        let others = [(); 2].map(|()| entry.reserve(straumr_time::Reading::system()).unwrap());
         let waiters = [(); 3].map(|()| route.join());
         let woken = Arc::new(Woken::default());
         let seen = [0, 1].map(|index| {
@@ -524,7 +525,7 @@ mod tests {
         drop(second);
         assert_eq!(route.offers(), [late.id]);
         // Who cannot wait takes it all the same, and the offer is over.
-        let held = entry.reserve().unwrap();
+        let held = entry.reserve(straumr_time::Reading::system()).unwrap();
         assert!(route.offers().is_empty());
         drop(held);
         assert_eq!(route.offers(), [late.id]);
@@ -647,7 +648,7 @@ mod tests {
         assert_eq!(cap.lapse(late + OFFER_TIME), Deadline::Never);
         assert!(route.offers().is_empty());
         // Polled again, it is before the other as it was.
-        let held = entry.reserve().unwrap();
+        let held = entry.reserve(straumr_time::Reading::system()).unwrap();
         second.watch(Waker::noop());
         parked.watch(Waker::noop());
         drop(held);

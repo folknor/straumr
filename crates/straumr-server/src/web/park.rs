@@ -155,16 +155,16 @@ pub(crate) struct Times {
 }
 impl Times {
     fn next(self) -> Deadline {
-        self.wake.min(self.end)
+        crate::time::first(self.wake, self.end)
     }
     fn after(self, now: Now) -> Self {
         Self {
-            wake: if self.wake.passed(now.clock) {
+            wake: if self.wake.passed(now.clock).unwrap_or(true) {
                 Deadline::Never
             } else {
                 self.wake
             },
-            end: if self.end.passed(now.clock) {
+            end: if self.end.passed(now.clock).unwrap_or(true) {
                 Deadline::Never
             } else {
                 self.end
@@ -275,7 +275,8 @@ struct Table {
     parked: HashMap<crate::ConnectionId, Parked>,
     /// The next time of each of the parked and the deferred by the server's clock, and no
     /// others: a session parks again for every message, always with the same one.
-    timers: BTreeSet<(straumr_time::Reading, Due)>,
+    timers: BTreeSet<(Instant, Due)>,
+    base: Option<straumr_time::TimeBase>,
     /// The same for the system's time.
     looks: BTreeSet<(SystemWake, Due)>,
     /// Those the watcher is to run, on somebody's word. Each is there once for
@@ -315,13 +316,21 @@ impl Table {
     }
     fn list(&mut self, due: Due, times: Times) {
         if let Deadline::At(at) = times.next() {
-            self.timers.insert((at, due));
+            let base = *self.base.get_or_insert(at.base());
+            if let Some(time) = at.on(base) {
+                self.timers.insert((time, due));
+            } else {
+                // No timer can wake this job on the poller's clock.
+                self.stopping = true;
+            }
         }
         self.looks.extend(times.look.map(|at| (at, due)));
     }
     fn unlist(&mut self, due: Due, times: Times) {
-        if let Deadline::At(at) = times.next() {
-            self.timers.remove(&(at, due));
+        if let Deadline::At(at) = times.next()
+            && let Some(time) = self.base.and_then(|base| at.on(base))
+        {
+            self.timers.remove(&(time, due));
         }
         if let Some(at) = times.look {
             self.looks.remove(&(at, due));
@@ -340,7 +349,10 @@ impl Table {
             clock: self
                 .timers
                 .first()
-                .map_or(Deadline::Never, |(at, _)| Deadline::At(*at)),
+                .zip(self.base)
+                .map_or(Deadline::Never, |((at, _), base)| {
+                    Deadline::At(base.reading(*at))
+                }),
             system: look.into_iter().chain(cap).min(),
         }
     }
@@ -832,7 +844,9 @@ impl Poller {
         loop {
             self.rung.clear();
             // real-time: as above.
-            let left = end.left(straumr_time::Reading::system());
+            let left = end
+                .left(straumr_time::Reading::system())
+                .unwrap_or(straumr_time::Remaining::For(std::time::Duration::ZERO));
             if left.is_zero() || self.table().done {
                 return;
             }
@@ -1004,7 +1018,11 @@ impl Poller {
                     list.remove(&entry);
                     Some(entry.1)
                 }
-                let (due, reason) = if let Some(due) = first(&mut table.timers, now.clock) {
+                let (due, reason) = if let Some(due) = table
+                    .base
+                    .and_then(|base| now.clock.on(base))
+                    .and_then(|at| first(&mut table.timers, at))
+                {
                     (due, Reason::Expired)
                 } else if let Some(due) = first(&mut table.looks, now.system) {
                     (due, Reason::Looked)

@@ -317,7 +317,10 @@ impl Engine for H2Engine {
 
     fn overdue(&self, now: Reading) -> bool {
         // An answer that was just read is known to the core only.
-        self.conn.pending_ping().is_some() && self.ping_end.is_some_and(|end| end.passed(now))
+        self.conn.pending_ping().is_some()
+            && self
+                .ping_end
+                .is_some_and(|end| end.passed(now).expect("one request clock"))
     }
 
     fn tick(&mut self, PollInterval { asked, now }: PollInterval) -> Result<Deadline> {
@@ -325,13 +328,13 @@ impl Engine for H2Engine {
             self.ping_end = None;
         }
         if let Some(end) = self.ping_end {
-            if end.passed(asked) {
+            if end.passed(asked).expect("one request clock") {
                 return Err(Error::new(crate::Reason::PingTimeout));
             }
             return Ok(end);
         }
         let due = Deadline::after(self.quiet, self.ping_interval.get());
-        if !due.passed(asked) {
+        if !due.passed(asked).expect("one request clock") {
             return Ok(due);
         }
         // `due` has passed, so no arm may return it: the pump would find its

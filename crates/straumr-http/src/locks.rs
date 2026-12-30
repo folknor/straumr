@@ -9,8 +9,6 @@
 //! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
 //! code of others is about to run with any held.
 straumr_base::lock_classes! {
-    #[cfg(feature = "tokio")]
-    Clocks: ClocksLock under [];
     /// The load of roots that is current for a policy.
     Roots: RootsLock under [];
     /// A value that is waited for.

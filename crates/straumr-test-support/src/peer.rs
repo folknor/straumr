@@ -102,7 +102,7 @@ fn take<T>(
 ) -> io::Result<Option<T>> {
     let mut late = 0;
     loop {
-        let left = end.step(Reading::system());
+        let left = end.step(Reading::system()).expect("one peer clock");
         if left.is_zero() {
             late += 1;
         }
@@ -267,6 +267,7 @@ impl Peer {
             // Before the look, so that there is one after the end.
             let left = end
                 .left(straumr_time::Reading::system())
+                .expect("one peer clock")
                 .capped(straumr_time::MAX_WAIT);
             match sockets::at_once(|| socket.peek(buf)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}

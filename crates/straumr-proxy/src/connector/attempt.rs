@@ -44,7 +44,11 @@ pub(super) struct Share {
 }
 impl Share {
     pub fn at(limit: straumr_time::Deadline, now: Reading, count: usize) -> Self {
-        Self::between(limit, limit.share(now, divisor(count)), now)
+        Self::between(
+            limit,
+            limit.share(now, divisor(count)).expect("one attempt clock"),
+            now,
+        )
     }
 
     pub fn between(
@@ -54,7 +58,10 @@ impl Share {
     ) -> Self {
         Self {
             end,
-            beyond: limit.left(now).spent_since(end.left(now)),
+            beyond: limit
+                .left(now)
+                .expect("one attempt clock")
+                .spent_since(end.left(now).expect("one attempt clock")),
         }
     }
 }
@@ -62,7 +69,10 @@ impl Share {
 impl Plan {
     pub fn share(&self, now: Reading, count: usize) -> Self {
         Self {
-            end: self.end.share_at(now, divisor(count)),
+            end: self
+                .end
+                .share_at(now, divisor(count))
+                .expect("one attempt clock"),
             shared_out: self.shared_out || count > 1,
             ..*self
         }
@@ -435,7 +445,7 @@ impl Attempt {
     /// The same if nobody waits for it any more at `now`.
     pub fn given_up(&self, now: Reading) -> Judged {
         let wait = *self.waiting.lock();
-        let left = self.plan.end.end().left(now);
+        let left = self.plan.end.end().left(now).expect("one attempt clock");
         let phase = wait.phase.unwrap_or(Phase::Local);
         let waited = if phase == Phase::Local {
             Duration::ZERO
@@ -595,7 +605,7 @@ mod tests {
         for (n, part) in [(2, 5), (3, 3), (usize::MAX, 0)] {
             let split = Share::at(end, now, n);
             assert_eq!(
-                split.end.left(now),
+                split.end.left(now).expect("one attempt clock"),
                 Remaining::For(Duration::from_nanos(part))
             );
             assert_eq!(split.beyond, Duration::from_nanos(11 - part));

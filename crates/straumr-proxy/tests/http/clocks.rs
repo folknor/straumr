@@ -72,7 +72,7 @@ fn a_silent_proxy_leaves_time_on_the_clients_clock() {
     let page = c.send(Request::get(&url).unwrap()).unwrap();
     assert_eq!(page.text().unwrap(), "origin");
     // It was asked, and had its share.
-    assert_eq!(clock.time() - begun, second);
+    assert_eq!((clock.time() - begun).unwrap(), second);
 }
 
 /// The time that ran out was the client's. The connector says so itself.

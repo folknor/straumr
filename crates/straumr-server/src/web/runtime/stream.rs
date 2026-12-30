@@ -76,7 +76,7 @@ impl Stream {
         let now = alarm.reading();
         pace.watch(true, now);
         let end = pace.end();
-        if !end.passed(now) {
+        if !end.passed(now).unwrap_or(true) {
             match op(stream, cx) {
                 Poll::Ready(done) => {
                     alarm.disarm();

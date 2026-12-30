@@ -200,7 +200,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
     for frame in [&PING[..], &SETTINGS] {
         let (w, first) = wired(h2);
         w.entry.capacity().set_max(3);
-        let others = [(); 2].map(|()| w.entry.reserve().unwrap());
+        let others = [(); 2].map(|()| w.entry.reserve(w.now).unwrap());
         let mut calls = vec![queued(first, Deadline::Never, bombs())];
         calls.extend(others.map(|r| queued(r, Deadline::Never, bombs())));
         let mut p = pump_of(w);
@@ -222,7 +222,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
     let (w, first) = wired_with(h2, |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
-    let second = w.entry.reserve().unwrap();
+    let second = w.entry.reserve(w.now).unwrap();
     let calls = [first, second].map(|r| queued(r, Deadline::Never, bombs()));
     let mut p = pump_of(w);
     p.push(&SETTINGS);

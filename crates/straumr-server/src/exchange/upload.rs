@@ -134,7 +134,7 @@ impl UploadPump {
         conn: &'a mut ServerConn,
         now: straumr_time::Reading,
     ) -> Result<UploadStep<'a>, BodyError> {
-        if self.total.passed(now) {
+        if self.total.passed(now).expect("one server clock") {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
         let due = conn.continue_due();
@@ -156,11 +156,15 @@ impl UploadPump {
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
     pub fn need(&self, now: straumr_time::Reading, due: bool) -> Result<UploadNeed, BodyError> {
-        if self.total.passed(now) {
+        if self.total.passed(now).expect("one server clock") {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
         Ok(if due {
-            UploadNeed::Continue(Deadline::after(now, self.write).min(self.total))
+            UploadNeed::Continue(
+                Deadline::after(now, self.write)
+                    .earlier(self.total)
+                    .expect("one connection clock"),
+            )
         } else {
             let (end, limit) = pace::first(self.pace.from(now), self.total);
             UploadNeed::Read(end, limit)

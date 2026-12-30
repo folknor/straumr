@@ -455,14 +455,14 @@ fn system_read_failure_is_shared_and_expires() {
 /// Such a clock cannot wake a thread that waits for a program or a script.
 #[test]
 fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
-    struct OfRuntime(straumr_time::Timeline);
+    struct OfRuntime(straumr_time::TimeSource<std::time::Instant>);
     // own clock: nobody may wait by it.
     impl straumr_time::Clock for OfRuntime {
         fn base(&self) -> straumr_time::TimeBase {
-            straumr_time::TimeBase::Runtime(self.0)
+            self.0.base()
         }
         fn now(&self) -> std::time::Instant {
-            crate::testing::monotonic_now()
+            *self.0
         }
         fn sleep_until(&self, _: std::time::Instant) -> straumr_time::Sleep {
             panic!("a wait by the clock of a runtime")
@@ -474,8 +474,9 @@ fn no_thread_is_blocked_by_the_clock_of_a_runtime() {
             Err(Error::Unsupported(crate::UnsupportedFeature::BlockingClock))
         ));
     };
-    let clock: Arc<dyn straumr_time::Clock> =
-        Arc::new(OfRuntime(straumr_time::Timeline::unique()));
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(OfRuntime(
+        straumr_time::TimeSource::runtime(crate::testing::monotonic_now()),
+    ));
     let builder = || {
         Resolver::builder()
             .environment([("", ""); 0])

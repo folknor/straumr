@@ -110,7 +110,7 @@ fn reply(from: &mut impl BufRead, code: &[u8; 3], phase: &'static str) -> io::Re
 pub(super) struct Socket(straumr_time::TimedSocket<TcpStream>, Reading);
 
 fn remaining(end: Reading, now: Reading) -> io::Result<Remaining> {
-    let left = Deadline::At(end).left(now);
+    let left = Deadline::At(end).left(now).expect("one system clock");
     if left.is_zero() {
         Err(io::ErrorKind::TimedOut.into())
     } else {
@@ -162,7 +162,8 @@ impl Target {
         });
         straumr_test_support::joined(
             "public handshake",
-            end.saturating_duration_since(Reading::system()),
+            end.saturating_duration_since(Reading::system())
+                .expect("one system clock"),
             worker,
         )
     }

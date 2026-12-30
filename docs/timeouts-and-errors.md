@@ -78,8 +78,9 @@ go on under their own timeouts.
 
 To bound a call by an outer deadline, pass a `Cutoff` to
 `BlockingClient::send_within` or `Client::send_within`. Both preserve dispatch
-evidence on timeout. On Tokio, obtain one clock with `Driver::Tokio.clock()`
-and clone that same Arc for `Config::clock` and the cutoff.
+evidence on timeout. With the default Tokio clock, call `Driver::Tokio.clock()`
+in the runtime that will send the request. With a configured clock, use its
+time source for the cutoff too.
 
 ### `straumr-http-core`
 
@@ -443,8 +444,9 @@ Pass `Timeout::Off` to remove it.
 
 - **`Deadline`** is an optional monotonic end (`Deadline::At`, `Deadline::after`,
   `Deadline::Never`). A bare `Deadline` is meaningful only on one known clock.
-  Divide remaining time with `Deadline::share` rather than dividing a duration,
-  so `Deadline::Never` stays unlimited.
+  `Deadline::share` divides the remaining time and keeps `Deadline::Never`
+  unlimited. Comparisons and elapsed time calculations return `None` for
+  readings on unrelated timelines.
 - **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
   called at most `MAX_WAIT` ahead). Drivers provide defaults:
   `straumr_time::SystemClock` (OS clock, with one timer thread for the process) for
@@ -457,10 +459,10 @@ Pass `Timeout::Off` to remove it.
   time of its own bears 1970.
 - **`Cutoff`** pairs a `Deadline` with its `Arc<dyn Clock>` so deadlines cross
   between crates and tasks without mixing clocks (`Cutoff::after`, `within`,
-  `share`, `race`). Both HTTP `send_within` methods require a `Cutoff` built on
-  the client's exact `Arc<dyn Clock>`. Use `Config::clock` explicitly on Tokio.
-  Blocking clients default to `Driver::Blocking.clock()`. A different clock
-  fails with `ErrorKind::Invalid`.
+  `share`, `race`). Both HTTP `send_within` methods check that the cutoff and
+  client read the same source. Separate readers of one Tokio runtime share
+  a timeline. Blocking clients default to `Driver::Blocking.clock()`. A
+  different source fails with `ErrorKind::Invalid`.
 
 Each crate plugs into clocks at its configuration boundary: `straumr-http` via
 `Config::clock`, `straumr-proxy` via `ResolverBuilder::clock` and

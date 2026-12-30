@@ -716,7 +716,7 @@ impl Pool {
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
         let now = straumr_time::now(deadline.clock().as_ref());
-        if deadline.end().passed(now) {
+        if deadline.end().passed(now).expect("one request clock") {
             self.hear(key, &partition, asked, now);
             return Err(timeout());
         }

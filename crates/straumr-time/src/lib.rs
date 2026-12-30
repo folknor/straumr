@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 mod reading;
-pub use reading::{Reading, TimeBase, Timeline};
+pub use reading::{Reading, TimeBase, TimeSource};
 
 #[cfg(feature = "stream")]
 mod ask;
@@ -280,11 +280,11 @@ impl Timeout {
 /// let soon = Deadline::after(now, Duration::from_secs(1));
 /// let off = Deadline::after(now, Timeout::Off);
 /// assert_eq!(off, Deadline::Never);
-/// assert_eq!(soon.min(off), soon);
-/// assert_eq!(soon.left(now), Remaining::For(Duration::from_secs(1)));
-/// assert!(!off.passed(now));
+/// assert_eq!(soon.earlier(off), Some(soon));
+/// assert_eq!(soon.left(now).expect("one timer clock"), Remaining::For(Duration::from_secs(1)));
+/// assert!(!off.passed(now).expect("one timer clock"));
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Hash, Default)]
 pub enum Deadline {
     At(Reading),
     /// Later than every finite deadline.
@@ -293,6 +293,22 @@ pub enum Deadline {
 }
 
 impl Deadline {
+    /// The earlier end on a single clock. An unbounded wait belongs to any clock.
+    pub fn earlier(self, other: Self) -> Option<Self> {
+        Some(if self.partial_cmp(&other)?.is_le() {
+            self
+        } else {
+            other
+        })
+    }
+    /// The later end on a single clock.
+    pub fn later(self, other: Self) -> Option<Self> {
+        Some(if self.partial_cmp(&other)?.is_ge() {
+            self
+        } else {
+            other
+        })
+    }
     pub fn check(self, clock: &dyn Clock) {
         if let Self::At(at) = self {
             at.check(TimeBase::of(clock));
@@ -315,40 +331,40 @@ impl Deadline {
         }
     }
 
-    #[must_use]
-    pub fn passed(self, now: Reading) -> bool {
-        matches!(self, Self::At(end) if now >= end)
+    /// None when the deadline and sample belong to different timelines.
+    pub fn passed(self, now: Reading) -> Option<bool> {
+        Some(self.partial_cmp(&Self::At(now))?.is_le())
     }
 
-    pub fn left(self, now: Reading) -> Remaining {
-        match self {
+    /// None when the deadline and sample belong to different timelines.
+    pub fn left(self, now: Reading) -> Option<Remaining> {
+        Some(match self {
             Self::Never => Remaining::Unlimited,
-            Self::At(at) => Remaining::For(at.saturating_duration_since(now)),
-        }
-    }
-    pub fn share(self, now: Reading, count: NonZeroU32) -> Self {
-        match self {
-            Self::Never => self,
-            Self::At(end) if end <= now => self,
-            Self::At(_) => self.left(now).timeout().share(count).starting(now),
-        }
+            Self::At(at) => Remaining::For(at.saturating_duration_since(now)?),
+        })
     }
 
-    /// One bounded wait. Expired deadlines yield zero, disabled limits yield Remaining::Unlimited.
-    #[must_use]
-    pub fn step(self, now: Reading) -> Remaining {
-        match self.left(now) {
+    pub fn share(self, now: Reading, count: NonZeroU32) -> Option<Self> {
+        Some(match self.left(now)? {
+            Remaining::Unlimited | Remaining::For(Duration::ZERO) => self,
+            left => left.timeout().share(count).starting(now),
+        })
+    }
+
+    /// One bounded wait on this timeline. Expired deadlines yield zero.
+    pub fn step(self, now: Reading) -> Option<Remaining> {
+        Some(match self.left(now)? {
             Remaining::For(t) => Remaining::For(wait_step(t)),
             left => left,
-        }
+        })
     }
 
-    pub fn wake(self, now: Reading) -> Self {
-        let Self::At(end) = self else {
-            return Self::Never;
-        };
-        now.check(end.base);
-        Self::At(now.checked_add(MAX_WAIT).map_or(end, |far| far.min(end)))
+    /// The next wake on this timeline, or None for an unrelated sample.
+    pub fn wake(self, now: Reading) -> Option<Self> {
+        if self == Self::Never {
+            return Some(Self::Never);
+        }
+        self.earlier(Self::At(now.saturating_add(MAX_WAIT)))
     }
 }
 
@@ -449,13 +465,27 @@ mod tests {
     fn never_does_not_pass_or_divide() {
         let now = Reading::system();
         let never = Deadline::Never;
-        assert!(!never.passed(now));
-        assert_eq!(never.left(now), Remaining::Unlimited);
-        assert_eq!(never.share(now, NonZeroU32::new(3).unwrap()), never);
-        assert_eq!(never.step(now), Remaining::Unlimited);
-        assert_eq!(never.wake(now), Deadline::Never);
+        assert!(!never.passed(now).expect("one timer clock"));
+        assert_eq!(
+            never.left(now).expect("one timer clock"),
+            Remaining::Unlimited
+        );
+        assert_eq!(
+            never
+                .share(now, NonZeroU32::new(3).unwrap())
+                .expect("one timer clock"),
+            never
+        );
+        assert_eq!(
+            never.step(now).expect("one timer clock"),
+            Remaining::Unlimited
+        );
+        assert_eq!(never.wake(now).expect("one timer clock"), Deadline::Never);
         // What is left makes the same deadline again.
-        assert_eq!(Deadline::after(now, never.left(now).timeout()), never);
+        assert_eq!(
+            Deadline::after(now, never.left(now).expect("one timer clock").timeout()),
+            never
+        );
     }
 
     #[test]
@@ -475,12 +505,19 @@ mod tests {
         // Only clocks with the full range of signed seconds and nanoseconds
         // can have two instants this far apart.
         if let Some(first) = end.checked_sub(Duration::MAX) {
-            assert_eq!(last.left(first), Remaining::For(Duration::MAX));
+            assert_eq!(
+                last.left(first).expect("one timer clock"),
+                Remaining::For(Duration::MAX)
+            );
             assert_ne!(
-                Deadline::after(first, last.left(first).timeout()),
+                Deadline::after(first, last.left(first).expect("one timer clock").timeout()),
                 Deadline::Never
             );
-            assert_eq!(last.share(first, NonZeroU32::new(1).unwrap()), last);
+            assert_eq!(
+                last.share(first, NonZeroU32::new(1).unwrap())
+                    .expect("one timer clock"),
+                last
+            );
         }
     }
 
@@ -489,17 +526,33 @@ mod tests {
         let now = Reading::system();
         let end = Deadline::after(now, Duration::from_secs(6));
         assert_eq!(
-            end.share(now, NonZeroU32::new(3).unwrap()),
+            end.share(now, NonZeroU32::new(3).unwrap())
+                .expect("one timer clock"),
             Deadline::after(now, Duration::from_secs(2))
         );
-        assert_eq!(end.share(now, NonZeroU32::new(1).unwrap()), end);
+        assert_eq!(
+            end.share(now, NonZeroU32::new(1).unwrap())
+                .expect("one timer clock"),
+            end
+        );
         let late = now + Duration::from_secs(6);
-        assert!(!end.passed(late - Duration::from_micros(1)));
-        assert!(end.passed(late));
-        assert_eq!(end.left(late + MAX_WAIT), Remaining::For(Duration::ZERO));
-        assert_eq!(end.share(late + MAX_WAIT, NonZeroU32::new(2).unwrap()), end);
-        let half =
-            Deadline::after(now, Duration::MAX - TICK).share(now, NonZeroU32::new(2).unwrap());
+        assert!(
+            !end.passed(late - Duration::from_micros(1))
+                .expect("one timer clock")
+        );
+        assert!(end.passed(late).expect("one timer clock"));
+        assert_eq!(
+            end.left(late + MAX_WAIT).expect("one timer clock"),
+            Remaining::For(Duration::ZERO)
+        );
+        assert_eq!(
+            end.share(late + MAX_WAIT, NonZeroU32::new(2).unwrap())
+                .expect("one timer clock"),
+            end
+        );
+        let half = Deadline::after(now, Duration::MAX - TICK)
+            .share(now, NonZeroU32::new(2).unwrap())
+            .expect("one timer clock");
         assert!(half < Deadline::Never && half > end);
     }
 
@@ -507,16 +560,32 @@ mod tests {
     fn a_wake_is_never_more_than_one_wait_ahead() {
         let now = Reading::system();
         let near = Deadline::after(now, Duration::from_secs(1));
-        assert_eq!(near.wake(now), near);
+        assert_eq!(near.wake(now).expect("one timer clock"), near);
         let far = Deadline::after(now, MAX_WAIT * 2);
-        assert_eq!(far.step(now), Remaining::For(MAX_WAIT));
-        assert_eq!(near.step(now + MAX_WAIT), Remaining::For(Duration::ZERO));
-        assert_eq!(far.wake(now), Deadline::At(now + MAX_WAIT));
-        assert_eq!(far.wake(now + MAX_WAIT), far);
+        assert_eq!(
+            far.step(now).expect("one timer clock"),
+            Remaining::For(MAX_WAIT)
+        );
+        assert_eq!(
+            near.step(now + MAX_WAIT).expect("one timer clock"),
+            Remaining::For(Duration::ZERO)
+        );
+        assert_eq!(
+            far.wake(now).expect("one timer clock"),
+            Deadline::At(now + MAX_WAIT)
+        );
+        assert_eq!(far.wake(now + MAX_WAIT).expect("one timer clock"), far);
         // Close to the end of the clock a whole wait does not fit.
         let last = Deadline::after(now, Duration::MAX - TICK);
         let end = last.expect("finite deadline");
-        assert_eq!(last.wake(end - Duration::from_secs(1)), Deadline::At(end));
-        assert_eq!(last.wake(now), Deadline::At(now + MAX_WAIT));
+        assert_eq!(
+            last.wake(end - Duration::from_secs(1))
+                .expect("one timer clock"),
+            Deadline::At(end)
+        );
+        assert_eq!(
+            last.wake(now).expect("one timer clock"),
+            Deadline::At(now + MAX_WAIT)
+        );
     }
 }

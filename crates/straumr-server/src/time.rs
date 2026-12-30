@@ -6,6 +6,13 @@ use std::{
 };
 pub(crate) use straumr_time::{Deadline, MAX_WAIT};
 
+/// Combine limits created by a single server. The connection, poller and
+/// mailboxes all inherit the same immutable clock from the server.
+#[cfg(feature = "web")]
+pub(crate) fn first(a: Deadline, b: Deadline) -> Deadline {
+    a.earlier(b).expect("one server clock")
+}
+
 /// Resolve a fresh observation. The hall checks drain expiry before and
 /// after the clock call. A reason already recorded by an outer timer remains
 /// with that timer and is never re-arbitrated here.
@@ -14,10 +21,10 @@ pub(crate) fn budget(
     observed: Result<(straumr_time::Reading, Deadline), Cancelled>,
 ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
     let (now, drain) = observed?;
-    if total.passed(now) {
+    if total.passed(now).expect("one server clock") {
         return Err(Cancelled::ConnectionDeadline);
     }
-    Ok((now, total.min(drain)))
+    Ok((now, total.earlier(drain).expect("one connection clock")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,10 +138,10 @@ pub(crate) fn left(
     now: straumr_time::Reading,
     b: Budget,
 ) -> Transfer<straumr_time::Remaining> {
-    if end.passed(now) {
+    if end.passed(now).expect("one server clock") {
         Err(Halt::Budget(b))
     } else {
-        Ok(end.left(now))
+        Ok(end.left(now).expect("one server clock"))
     }
 }
 

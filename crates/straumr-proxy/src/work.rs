@@ -410,7 +410,9 @@ impl<T: Taken + Send + 'static> Claim<T> {
         let timed = move |turn: &mut T| {
             let start = straumr_time::now(own.clock.as_ref());
             let result = work(turn, &own.budget());
-            let spent = straumr_time::now(own.clock.as_ref()).saturating_duration_since(start);
+            let spent = straumr_time::now(own.clock.as_ref())
+                .saturating_duration_since(start)
+                .expect("one worker clock");
             (result, spent)
         };
         let (result, spent) = self.run_then(timed, |done| done).await?;
@@ -634,7 +636,17 @@ impl<T: Send + Sync + 'static> Flight<T> {
             .done
             .get()
             .expect("published before giving up the turn");
-        time.charge(done.at.saturating_duration_since(done.started.max(joined)));
+        // A caller on a different timeline cannot date its join relative to
+        // the worker. Charge at most the full duration of the work.
+        let worked = done
+            .at
+            .saturating_duration_since(done.started)
+            .expect("one worker clock");
+        time.charge(
+            done.at
+                .saturating_duration_since(joined)
+                .map_or(worked, |since| since.min(worked)),
+        );
         Ok(&done.value)
     }
 }
@@ -1145,6 +1157,7 @@ mod tests {
         let time = Allowance::new(clock.handle(), seconds(10));
         let mut times = [time.clone(), time.clone()];
         let mut late = time;
+        let mut foreign = Allowance::new(HandClock::new().handle(), seconds(10));
         let (started_tx, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let flight = Arc::new(Flight::default());
@@ -1168,15 +1181,20 @@ mod tests {
             clock.advance(seconds(3));
             let mut third = Box::pin(flight.join(&runner, &mut late, |_| ()));
             assert!(poll_once(&mut third).await.is_none());
+            let mut other = Box::pin(flight.join(&runner, &mut foreign, |_| ()));
+            assert!(poll_once(&mut other).await.is_none());
             clock.advance(seconds(1));
             release.send(()).unwrap();
             first.await.unwrap();
             second.await.unwrap();
             third.await.unwrap();
+            other.await.unwrap();
         });
         assert_eq!(*asked.lock().unwrap(), Some(Remaining::For(seconds(10))));
         assert_eq!(times.map(|t| t.left), [Remaining::For(seconds(6)); 2]);
         assert_eq!(late.left, Remaining::For(seconds(9)));
+        // The worker's duration is known even when the join cannot be dated.
+        assert_eq!(foreign.left, Remaining::For(seconds(6)));
     }
 }
 

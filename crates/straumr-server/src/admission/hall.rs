@@ -147,7 +147,7 @@ impl<W> Registry<W> {
     /// counts, and not a time that ended after it.
     fn check(&mut self, now: straumr_time::Reading) -> Result<Deadline, Cancelled> {
         let end = self.deadline()?;
-        if end.passed(now) {
+        if end.passed(now).expect("one server clock") {
             let reason = Reason::Expired;
             self.stop = Stop::ExpiryPending;
             return Err(reason.into());

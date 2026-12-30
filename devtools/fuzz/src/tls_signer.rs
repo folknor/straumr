@@ -47,16 +47,14 @@ pub const TARGETS: &[Target] = &[Target {
 const NOW: Duration = Duration::ZERO;
 const LEAVES: AlertDescription = AlertDescription::HandshakeFailure;
 
-struct Still(Instant);
+struct Still(straumr_time::TimeSource<Instant>);
 // own clock: it only ever stands for itself.
 impl Clock for Still {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.0.base()
     }
     fn now(&self) -> Instant {
-        self.0
+        *self.0
     }
     fn sleep_until(&self, _: Instant) -> Sleep {
         Box::pin(std::future::pending())
@@ -248,7 +246,7 @@ fn run(data: &[u8], marks: &mut Marks) {
     let mut reason = None;
     // How the peer has left, if nobody has read that yet.
     let mut left = None;
-    let clock = Still(Instant::now());
+    let clock = Still(straumr_time::TimeSource::new(Instant::now()));
     let opened = TlsStream::new_awaiting_on(
         Lent(Rc::clone(&world)),
         conn,

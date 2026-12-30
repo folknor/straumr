@@ -84,9 +84,10 @@ impl Joining {
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Option<Result<usize, Failed>> {
-        let spent = self
-            .times
-            .is_some_and(|(first, next)| next.saturating_duration_since(first) >= JOINING);
+        let spent = self.times.is_some_and(|(first, next)| {
+            next.saturating_duration_since(first)
+                .is_none_or(|elapsed| elapsed >= JOINING)
+        });
         if spent || self.left == 0 {
             return None;
         }
@@ -98,7 +99,9 @@ impl Joining {
         let mut late = false;
         if let (Some((patience, clock)), Some((_, next))) = (&self.clock, &mut self.times) {
             let now = straumr_time::now(clock.as_ref());
-            late = Deadline::after(*next, patience.silence).passed(now);
+            late = Deadline::after(*next, patience.silence)
+                .passed(now)
+                .unwrap_or(true);
             *next = now;
         }
         if !matches!(read, Poll::Ready(Err(_)))
@@ -147,7 +150,11 @@ impl Quiet<'_> {
         self.end
     }
     fn in_time(&self) -> Result<(), Silent> {
-        if self.end.passed(straumr_time::now(self.clock.as_ref())) {
+        if self
+            .end
+            .passed(straumr_time::now(self.clock.as_ref()))
+            .unwrap_or(true)
+        {
             return Err(Silent);
         }
         Ok(())
@@ -170,12 +177,12 @@ impl Quiet<'_> {
     /// not begin the silence anew.
     pub fn wait(&mut self) -> Wait {
         let now = straumr_time::now(self.clock.as_ref());
-        if self.tick.passed(now) {
+        if self.tick.passed(now).unwrap_or(true) {
             self.reader.beat();
             self.tick = tick(self.every, now);
             return Wait::Again;
         }
-        Wait::Until(self.end.min(self.tick))
+        Wait::Until(self.end.earlier(self.tick).unwrap_or(Deadline::At(now)))
     }
 }
 

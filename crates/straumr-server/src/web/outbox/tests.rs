@@ -527,7 +527,7 @@ fn a_wait_for_room_has_the_time_that_is_set_now() {
         // Only now, since the time goes on already.
         let begun = clock.time();
         let error = rig.outbox.room().unwrap_err();
-        (error, clock.time() - begun)
+        (error, (clock.time() - begun).unwrap())
     });
     assert!(late(&error), "{error:?}");
     assert!(waited >= HOUR * 4, "{waited:?}");

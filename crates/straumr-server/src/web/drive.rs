@@ -494,7 +494,7 @@ impl<S> Socket<S> {
                 continue;
             };
             if !more {
-                let end = self.io.end()?.min(until);
+                let end = crate::time::first(self.io.end()?, until);
                 // Whose time is up is found above.
                 let _late = sleeper.sleep(
                     end,

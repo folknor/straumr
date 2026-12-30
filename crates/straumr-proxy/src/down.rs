@@ -25,9 +25,9 @@ use crate::{
     proxy::ProxyAddress,
     tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
 };
+use std::time::Instant;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use straumr_time::Clock;
-use straumr_time::Reading;
 
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
 /// So how long a wait was is told by whoever waited, and which wait came after which by
@@ -73,7 +73,7 @@ struct Record {
     /// that with time.
     marked: bool,
     /// It failed, or was silent for `FAIR_WAIT` at once.
-    down: Option<Reading>,
+    down: Option<Instant>,
     /// Waits too short for that, by the share that the request had for each route. Every
     /// class needs evidence of its own: a proxy that takes 200 ms is of no use to who has
     /// 100 ms, and of use to everybody with more.
@@ -85,13 +85,13 @@ struct Record {
 struct Chain {
     id: ChainId,
     silent: Duration,
-    last: Reading,
+    last: Instant,
 }
 impl Chain {
     /// Nobody asked for so long that the next silence is not a continuation. One that has
     /// come to `FAIR_WAIT` stays, and it is for each reader to say how long it counts.
     /// So one more silent wait confirms it.
-    fn is_over(&self, now: Reading) -> bool {
+    fn is_over(&self, now: Instant) -> bool {
         self.silent < FAIR_WAIT && now.saturating_duration_since(self.last) >= SHORT_GAP
     }
 }
@@ -118,7 +118,7 @@ fn place(target: &Target) -> Place {
 struct Rival {
     winner: ProxyAddress,
     beaten: ProxyAddress,
-    at: Reading,
+    at: Instant,
 }
 
 fn class(share: straumr_time::Remaining) -> usize {
@@ -126,19 +126,19 @@ fn class(share: straumr_time::Remaining) -> usize {
 }
 
 impl Reader {
-    fn is_fresh(self, at: Reading, now: Reading) -> bool {
+    fn is_fresh(self, at: Instant, now: Instant) -> bool {
         straumr_time::Timeout::After(now.saturating_duration_since(at)) < self.ttl
     }
 }
 
 impl Record {
-    fn is_behind(&self, reader: Reader, now: Reading) -> bool {
+    fn is_behind(&self, reader: Reader, now: Instant) -> bool {
         // Who was silent for a second at a time was so for half a second too.
         let mut chains = self.short[class(reader.share)..].iter().flatten();
         self.down.is_some_and(|at| reader.is_fresh(at, now))
             || chains.any(|c| c.silent >= FAIR_WAIT && reader.is_fresh(c.last, now))
     }
-    fn last(&self) -> Option<Reading> {
+    fn last(&self) -> Option<Instant> {
         let chains = self.short.iter().flatten().map(|chain| chain.last);
         chains.chain(self.down).max()
     }
@@ -150,7 +150,7 @@ impl Known {
         &mut self,
         key: ProxyAddress,
         reader: Reader,
-        now: Reading,
+        now: Instant,
         change: impl FnOnce(&mut Record),
     ) -> bool {
         if self.proxies.len() >= DOWN_CAPACITY && !self.proxies.contains_key(&key) {
@@ -202,7 +202,7 @@ impl Known {
         routes: &[Route],
         group: &mut [usize],
         reader: Reader,
-        now: Reading,
+        now: Instant,
     ) {
         let Some(rivals) = self.rivals.get(&place(target.to)) else {
             return;
@@ -270,6 +270,13 @@ impl<'a> Tunnels<'a> {
 }
 
 impl DownList {
+    // Every key and every comparison in this private index comes from this
+    // one immutable source. No timestamp enters or leaves with a request.
+    fn sample(&self) -> Instant {
+        let now = straumr_time::now(self.clock.as_ref());
+        now.on(now.base()).expect("the list clock")
+    }
+
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -279,11 +286,7 @@ impl DownList {
 
     /// Asked right before the proxy is dialled.
     pub fn before(&self, proxy: &Proxy, share: straumr_time::Remaining) -> Wait {
-        let (now, proxy, class) = (
-            straumr_time::now(self.clock.as_ref()),
-            proxy.address().clone(),
-            class(share),
-        );
+        let (now, proxy, class) = (self.sample(), proxy.address().clone(), class(share));
         let mut known = self.known.lock();
         let record = known.proxies.get(&proxy);
         let chain = record.and_then(|record| record.short[class]);
@@ -318,7 +321,7 @@ impl DownList {
     /// The proxy could not be reached. Whether that puts it behind for `reader`, for whom
     /// it was not before.
     pub fn failed(&self, proxy: &Proxy, reader: Reader) -> bool {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = self.sample();
         let mut known = self.known.lock();
         known.change(proxy.address().clone(), reader, now, |record| {
             record.down = record.down.max(Some(now));
@@ -340,7 +343,7 @@ impl DownList {
         reader: Reader,
     ) -> Vec<T> {
         let mut news = Vec::new();
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = self.sample();
         let (place, winner) = (place(target), winner.address().clone());
         let mut known = self.known.lock();
         for (beaten, tag) in beaten.map(|(proxy, tag)| (proxy.address().clone(), tag)) {
@@ -375,7 +378,7 @@ impl DownList {
 
     /// Whether some proxy goes before another for `target`, if both are asked for a tunnel.
     pub fn has_winners(&self, target: &Target, reader: Reader) -> bool {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = self.sample();
         let known = self.known.lock();
         let mut rivals = known.rivals.get(&place(target)).into_iter().flatten();
         rivals.any(|rival| reader.is_fresh(rival.at, now))
@@ -398,7 +401,7 @@ impl DownList {
     /// Indexes of `routes` in the order in which to try them. Nothing here ever moves a
     /// proxy behind a direct route.
     pub fn order(&self, target: &Tunnels<'_>, reader: Reader) -> Vec<usize> {
-        let now = straumr_time::now(self.clock.as_ref());
+        let now = self.sample();
         let routes = target.routes;
         let mut order: Vec<_> = (0..routes.len()).collect();
         let known = self.known.lock();
@@ -441,7 +444,7 @@ impl Wait {
     /// The proxy did not answer while it was waited for. The result is that of
     /// [`DownList::failed`].
     pub fn silent(self, reader: Reader, waited: Duration) -> Option<Mark> {
-        let now = straumr_time::now(self.list.clock.as_ref());
+        let now = self.list.sample();
         let class = self.class;
         let mut known = self.list.known.lock();
         // Somebody was answered in the meantime.

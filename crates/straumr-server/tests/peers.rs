@@ -180,7 +180,10 @@ struct Bounded {
 impl Read for Bounded {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         loop {
-            let left = self.read_end.left(straumr_time::Reading::system());
+            let left = self
+                .read_end
+                .left(straumr_time::Reading::system())
+                .expect("one server clock");
             match self
                 .socket
                 .read_within(b, left.capped(straumr_time::MAX_WAIT), left)
@@ -194,7 +197,10 @@ impl Read for Bounded {
 impl Write for Bounded {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         loop {
-            let left = self.write_end.left(straumr_time::Reading::system());
+            let left = self
+                .write_end
+                .left(straumr_time::Reading::system())
+                .expect("one server clock");
             match self.socket.write_within(b, left) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // Half a record is the end of the stream, so it says so.

@@ -150,7 +150,8 @@ impl Names {
                 Entry::Failed(at) => (at, pause),
                 Entry::Asked(_) => return false,
             };
-            straumr_time::Timeout::After(now.saturating_duration_since(*at)) >= lasts
+            now.saturating_duration_since(*at)
+                .is_none_or(|age| straumr_time::Timeout::After(age) >= lasts)
         });
         let old: Vec<_> = old.map(|(host, _)| host.clone()).collect();
         for host in old {
@@ -171,7 +172,8 @@ impl Names {
             }
             Entry::Asked(_) => None,
         });
-        let first = settled.min_by_key(|(order, _)| *order);
+        let first =
+            settled.min_by(|(a, _), (b, _)| a.partial_cmp(b).expect("one name cache clock"));
         let Some(first) = first.map(|(_, name)| name.clone()) else {
             return false;
         };

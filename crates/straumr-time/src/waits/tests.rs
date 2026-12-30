@@ -61,16 +61,23 @@ fn at(start: crate::Reading, seconds: u32) -> Deadline {
 }
 /// For a read without a bound.
 fn own(waits: &TransportWaits, end: Deadline) -> Until {
-    waits.until(Way::Read, end, &asked(|| panic!("there is no bound")))
+    waits.until(
+        Way::Read,
+        end,
+        &asked(
+            match end {
+                Deadline::At(at) => at,
+                Deadline::Never => start_time(),
+            },
+            || panic!("there is no bound"),
+        ),
+    )
 }
 /// A clock that says what the function does.
-fn base() -> crate::TimeBase {
-    static ID: std::sync::LazyLock<crate::Timeline> =
-        std::sync::LazyLock::new(crate::Timeline::unique);
-    crate::TimeBase::Independent(*ID)
-}
 fn start_time() -> crate::Reading {
-    base().reading(std::time::Instant::now())
+    crate::TimeSource::new(())
+        .base()
+        .reading(std::time::Instant::now())
 }
 struct Asked<F>(F, crate::TimeBase);
 impl<F: Fn() -> crate::Reading + Send + Sync> Clock for Asked<F> {
@@ -84,20 +91,20 @@ impl<F: Fn() -> crate::Reading + Send + Sync> Clock for Asked<F> {
         unreachable!("nobody waits for it")
     }
 }
-fn asked(now: impl Fn() -> crate::Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
-    Arc::new(Asked(now, base()))
+fn asked(
+    start: crate::Reading,
+    now: impl Fn() -> crate::Reading + Send + Sync + 'static,
+) -> Arc<dyn Clock> {
+    Arc::new(Asked(now, start.base()))
 }
 /// A clock that is set.
 fn other(now: impl Fn() -> crate::Reading + Send + Sync + 'static) -> Arc<dyn Clock> {
-    Arc::new(Asked(
-        now,
-        crate::TimeBase::Independent(crate::Timeline::unique()),
-    ))
+    Arc::new(Asked(now, crate::TimeSource::new(()).base()))
 }
 fn hand(now: crate::Reading) -> (Arc<Mutex<crate::Reading>>, Arc<dyn Clock>) {
     let hand = Arc::new(Mutex::new(now));
     let time = Arc::clone(&hand);
-    (hand, asked(move || *time.lock().unwrap()))
+    (hand, asked(now, move || *time.lock().unwrap()))
 }
 struct FakeWatch(crate::Reading, Rc<Cell<u32>>, Option<ErrorKind>);
 impl Watch for FakeWatch {
@@ -376,7 +383,7 @@ impl Timed {
     fn read(&self) -> io::Error {
         let own = Deadline::after(self.now.get(), self.own);
         let now = self.now.get();
-        let until = self.waits.until(Way::Read, own, &asked(move || now));
+        let until = self.waits.until(Way::Read, own, &asked(now, move || now));
         self.now.set(until.end().expect("finite deadline"));
         self.waits.nothing_by(&until)
     }
@@ -417,7 +424,7 @@ fn bounded(end: crate::Reading, clock: &Arc<dyn Clock>, last_look: bool, alone: 
 fn a_bound_on_the_same_clock_keeps_its_end() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let end = start + PACE * 5;
-    let silent = asked(|| panic!("there is nothing to work out"));
+    let silent = other(|| panic!("there is nothing to work out"));
     let system: Arc<dyn Clock> = Arc::new(crate::SystemClock);
     for (driver, transport) in [
         (Arc::clone(&silent), silent),
@@ -472,7 +479,7 @@ fn a_bound_across_the_full_clock_range_keeps_its_mark_and_end() {
     if let Some(first) = end.checked_sub(Duration::MAX) {
         let waits = TransportWaits::default();
         let driver = other(move || first);
-        let transport = asked(move || first);
+        let transport = asked(first, move || first);
         let bound = bounded(end, &driver, HARD, false);
         let until = Operation::default()
             .within(Some(bound), || {
@@ -488,7 +495,7 @@ fn a_bound_across_the_full_clock_range_keeps_its_mark_and_end() {
 #[test]
 fn the_first_hard_bound_bars_writes_whatever_ends_the_wait() {
     let (waits, start) = (TransportWaits::default(), start_time());
-    let clock = asked(move || start);
+    let clock = asked(start, move || start);
     let at = |n: u32| start + PACE * n;
     let until = |own| waits.until(Way::Write, own, &clock);
     for (own, outer, inner, end, cut) in [
@@ -521,7 +528,7 @@ fn the_first_hard_bound_bars_writes_whatever_ends_the_wait() {
 #[test]
 fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let (waits, start) = (TransportWaits::default(), start_time());
-    let clock = asked(move || start);
+    let clock = asked(start, move || start);
     let at = |n: u32| start + PACE * n;
     let never = || Bound {
         cutoff: crate::Cutoff::after(std::sync::Arc::clone(&clock), crate::Timeout::Off),
@@ -593,7 +600,7 @@ fn a_read_that_is_cut_keeps_its_own_end() {
             let error = read.within(Some(bound(PACE * 2)), || timed.read()).unwrap();
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
             assert!(read.resume(&error));
-            assert_eq!(timed.now.get() - begun, PACE * passed);
+            assert_eq!((timed.now.get() - begun).unwrap(), PACE * passed);
         }
         // Also if there is no bound any more.
         let error = read.within(None, || timed.read()).unwrap();
@@ -648,7 +655,7 @@ fn a_bound_without_an_end_has_no_mark() {
     let own = Deadline::At(start + PACE * 5);
     let finite = |length: u32| Bound {
         cutoff: crate::Cutoff::from_engine(
-            asked(move || start),
+            asked(start, move || start),
             Deadline::At(start + PACE * length),
         ),
         write: crate::WritePolicy::FinalAttempt,
@@ -656,7 +663,7 @@ fn a_bound_without_an_end_has_no_mark() {
     };
     let never = |alone| Bound {
         cutoff: crate::Cutoff::from_engine(
-            asked(|| panic!("there is nothing to ask it for")),
+            other(|| panic!("there is nothing to ask it for")),
             Deadline::Never,
         ),
         write: crate::WritePolicy::HardStop,
@@ -666,7 +673,7 @@ fn a_bound_without_an_end_has_no_mark() {
             crate::TransportTimeout::Keep
         },
     };
-    let until = || waits.until(Way::Read, own, &asked(move || start));
+    let until = || waits.until(Way::Read, own, &asked(start, move || start));
     let (mut outer, mut inner) = (Operation::default(), Operation::default());
 
     let alone = inner.within(Some(never(true)), until).unwrap();
@@ -732,7 +739,7 @@ fn the_bound_that_ends_first_is_told() {
 fn a_read_for_want_of_room_has_the_mark_of_the_write() {
     let (waits, start) = (TransportWaits::default(), start_time());
     let mut write = Operation::default();
-    let clock = asked(move || start);
+    let clock = asked(start, move || start);
     let read = |waits: &TransportWaits| waits.until(Way::Read, Deadline::Never, &clock);
     let error = write
         .within(Some(bound(Duration::ZERO)), || {
@@ -770,7 +777,8 @@ fn an_exchange_tells_which_end_it_was() {
                 exchange(&waits.no_room(), |last| {
                     if !last {
                         let now = start + Duration::from_secs(1) * seconds.get();
-                        let until = waits.until(Way::Read, at(start, own), &asked(move || now));
+                        let until =
+                            waits.until(Way::Read, at(start, own), &asked(now, move || now));
                         waits.no_input(&until, || {
                             Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
                         });
@@ -791,7 +799,7 @@ fn an_exchange_tells_which_end_it_was() {
 fn an_exchange_keeps_the_first_mark_across_equal_observations() {
     for same_step in [true, false] {
         let (waits, fake, start) = (TransportWaits::default(), Fake::default(), start_time());
-        let clock = asked(move || start);
+        let clock = asked(start, move || start);
         let mut operations = [Operation::default(), Operation::default()];
         let mut steps = 0;
         let result = exchange(&waits.no_room(), |last| {

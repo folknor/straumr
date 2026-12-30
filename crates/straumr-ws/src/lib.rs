@@ -180,7 +180,7 @@ pub use straumr_base::WithCauses;
 pub use straumr_crypto;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{
-    Clock, Cutoff, Deadline, Reading, Remaining, Sleep, TimeBase, Timeline, Timeout,
+    Clock, Cutoff, Deadline, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout,
 };
 
 pub use server::{

@@ -236,7 +236,7 @@ impl Dial {
         }
         if !state.absent {
             let end = state.end.get_or_insert_with(|| Deadline::after(now, turn));
-            if !end.passed(now) {
+            if !end.passed(now).unwrap_or(true) {
                 return Some(*end);
             }
         }

@@ -26,31 +26,11 @@ impl Driver {
     }
 }
 
-/// Keep identity while a cutoff or a connection is alive, without keeping
-/// the runtime itself alive. A pausable clock is specific to its runtime.
 #[cfg(feature = "tokio")]
 pub(crate) fn runtime_clock(runtime: &tokio::runtime::Handle) -> Option<Arc<dyn Clock>> {
-    use crate::locks::ClocksLock;
-    use std::{
-        collections::HashMap,
-        sync::{LazyLock, Weak},
-    };
-    type Clocks = HashMap<tokio::runtime::Id, Weak<dyn Clock>>;
-    static CLOCKS: LazyLock<ClocksLock<Clocks>> = LazyLock::new(Default::default);
-    if let Some(clock) = CLOCKS.lock().get(&runtime.id()).and_then(Weak::upgrade) {
-        return Some(clock);
-    }
-    // Probe outside the lock. A panic hook can itself ask for a clock.
-    let candidate: Arc<dyn Clock> =
-        Arc::new(straumr_time::TokioClock::try_new(runtime.clone()).ok()?);
-    let mut clocks = CLOCKS.lock();
-    if let Some(clock) = clocks.get(&runtime.id()).and_then(Weak::upgrade) {
-        return Some(clock);
-    }
-    clocks.retain(|_, clock| clock.strong_count() > 0);
-    let clock = candidate;
-    clocks.insert(runtime.id(), Arc::downgrade(&clock));
-    Some(clock)
+    Some(Arc::new(
+        straumr_time::TokioClock::try_new(runtime.clone()).ok()?,
+    ))
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -68,5 +48,8 @@ fn pausable_runtime_clocks_keep_distinct_identities() {
     let first = one.block_on(async { Driver::Tokio.clock() });
     let second = two.block_on(async { Driver::Tokio.clock() });
     assert!(!straumr_time::same_time(&first, &second));
-    assert!(Arc::ptr_eq(&first, &runtime_clock(one.handle()).unwrap()));
+    assert!(straumr_time::same_time(
+        &first,
+        &runtime_clock(one.handle()).unwrap()
+    ));
 }

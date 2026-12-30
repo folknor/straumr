@@ -47,7 +47,7 @@ pub trait Time: Clock {
 /// driver that has used up its turn lets others have theirs before it makes the next.
 #[derive(Clone)]
 pub struct Virtual {
-    state: Arc<Mutex<State>>,
+    state: Arc<straumr_time::TimeSource<Mutex<State>>>,
     parks: bool,
 }
 
@@ -65,7 +65,7 @@ struct State {
 impl Virtual {
     pub fn new(parks: bool) -> Arc<Self> {
         Arc::new(Self {
-            state: Arc::new(Mutex::new(State {
+            state: Arc::new(straumr_time::TimeSource::new(Mutex::new(State {
                 // own clock: only the distance from here counts.
                 now: Instant::now(),
                 moves: 0,
@@ -73,7 +73,7 @@ impl Virtual {
                 off: None,
                 sleeps: BTreeMap::new(),
                 made: 0,
-            })),
+            }))),
             parks,
         })
     }
@@ -124,9 +124,7 @@ impl Virtual {
 // own clock: the target moves it.
 impl Clock for Virtual {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.state.base()
     }
     fn now(&self) -> Instant {
         self.state().now

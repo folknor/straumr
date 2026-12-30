@@ -103,7 +103,7 @@ driver_items! {
     pub use tls::{TlsPeer, TlsPolicy, TlsSetupError, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]
     pub use straumr_time::SystemClock;
-    pub use straumr_time::{Timeout, Reading, Remaining, TimeBase, Timeline, Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
+    pub use straumr_time::{Timeout, Reading, Remaining, TimeBase, TimeSource, Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
 }
 
 #[cfg(feature = "high-level-client")]

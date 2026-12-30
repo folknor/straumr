@@ -50,28 +50,29 @@ impl SignerInput<'_> {
     }
 }
 
-pub(super) enum Schedule {
+pub(super) enum Schedule<'a> {
     Descriptor(Readiness),
-    RetryAt(straumr_time::Reading),
+    RetryAt(straumr_time::Reading, &'a dyn straumr_time::Clock),
 }
-impl Schedule {
+impl<'a> Schedule<'a> {
     pub(super) fn new(
         readiness: Option<Readiness>,
         backoff: &mut SignerPause,
-        clock: &dyn straumr_time::Clock,
+        clock: &'a dyn straumr_time::Clock,
     ) -> Self {
         match readiness {
             Some(r) => Self::Descriptor(r),
-            None => Self::RetryAt(straumr_time::now(clock) + backoff.pause()),
+            None => Self::RetryAt(straumr_time::now(clock) + backoff.pause(), clock),
         }
     }
-    pub(super) fn remaining(&self, clock: &dyn straumr_time::Clock) -> SignerWait<'_> {
-        match self {
+    pub(super) fn remaining(&self) -> io::Result<SignerWait<'_>> {
+        Ok(match self {
             Self::Descriptor(r) => SignerWait::Descriptor(r),
-            Self::RetryAt(at) => {
-                SignerWait::Pause(at.saturating_duration_since(straumr_time::now(clock)))
-            }
-        }
+            Self::RetryAt(at, clock) => SignerWait::Pause(
+                at.saturating_duration_since(straumr_time::now(*clock))
+                    .ok_or_else(|| io::Error::other("signer clock changed"))?,
+            ),
+        })
     }
 }
 
@@ -135,7 +136,7 @@ mod tests {
         for (advance, left) in [(0, 50), (49, 1), (1, 0)] {
             clock.advance(Duration::from_micros(advance));
             assert!(
-                matches!(schedule.remaining(clock.as_ref()),SignerWait::Pause(d) if d==Duration::from_micros(left))
+                matches!(schedule.remaining().unwrap(),SignerWait::Pause(d) if d==Duration::from_micros(left))
             );
         }
     }

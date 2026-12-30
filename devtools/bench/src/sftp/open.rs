@@ -113,9 +113,7 @@ struct Counted {
 
 impl Clock for Counted {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.clock.base()
     }
     fn now(&self) -> Instant {
         self.clock.now()

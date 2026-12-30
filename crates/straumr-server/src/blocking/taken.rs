@@ -135,7 +135,7 @@ impl Taken<'_> {
             let outer = look().map_err(for_application)?;
             let now = straumr_time::now(self.clock.as_ref());
             // If it has just passed, the next look says why.
-            if !outer.passed(now) {
+            if !outer.passed(now).expect("one server clock") {
                 return Ok((now, outer));
             }
         }
@@ -154,7 +154,8 @@ impl Taken<'_> {
         let mut vain = Vain::new(PAUSE);
         loop {
             let (began, outer) = self.begin(&mut look)?;
-            let turn = straumr_time::Opportunity::at(began, until.end(), bar, true);
+            let turn = straumr_time::Opportunity::at(began, until.end(), bar, true)
+                .unwrap_or(straumr_time::Opportunity::Barred);
             if turn == straumr_time::Opportunity::Barred {
                 return Ok(None);
             }
@@ -175,8 +176,10 @@ impl Taken<'_> {
             }
             let left = until
                 .end()
-                .min(outer)
-                .left(straumr_time::now(self.clock.as_ref()));
+                .earlier(outer)
+                .expect("one connection clock")
+                .left(straumr_time::now(self.clock.as_ref()))
+                .expect("one server clock");
             let mut step = left.capped(self.slice);
             if vain.failed() {
                 // real-time: it is about a thread that would spin.
@@ -212,7 +215,7 @@ struct BothWays {
 
 impl BothWays {
     fn step(&self, end: Deadline) -> Duration {
-        self.left(end.min(self.outer))
+        self.left(end.earlier(self.outer).expect("one connection clock"))
             .capped(self.slice)
             .min(SAMPLE)
     }
@@ -540,7 +543,7 @@ mod tests {
                 // It comes back from its waits and goes on, while the clock stands still.
                 eventually("more tries", || tries.load(Ordering::SeqCst) > 3);
                 assert!(!waiting.is_finished(), "by the time of the system");
-                assert!(!end.passed(clock.time()));
+                assert!(!end.passed(clock.time()).expect("one server clock"));
                 clock.slip(HOUR);
                 assert_eq!(waiting.join().unwrap(), ErrorKind::TimedOut);
             }

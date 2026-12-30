@@ -5,14 +5,14 @@ use straumr_time::Timeout;
 /// for the requested durations. These timers are all off or days away.
 struct Recorder {
     clock: Arc<dyn Clock>,
-    offset: AtomicU32,
+    offset: straumr_time::TimeSource<AtomicU32>,
     armed: std::sync::Mutex<Vec<Duration>>,
 }
 impl Recorder {
     fn new(driver: Driver) -> Arc<Self> {
         Arc::new(Self {
             clock: driver.clock(),
-            offset: AtomicU32::new(0),
+            offset: straumr_time::TimeSource::new(AtomicU32::new(0)),
             armed: std::sync::Mutex::default(),
         })
     }
@@ -32,9 +32,7 @@ impl Recorder {
 // own clock: the time of the driver, moved on, whose sleeps are the driver's.
 impl Clock for Recorder {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.offset.base()
     }
     fn now(&self) -> std::time::Instant {
         self.clock.now() + T * self.offset.load(Ordering::SeqCst)

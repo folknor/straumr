@@ -339,7 +339,12 @@ impl Exchange {
         }
         let event = conn.poll();
         // What is malformed is that however late it is found.
-        if event.is_ok() && self.deadline.passed(straumr_time::now(self.clock.as_ref())) {
+        if event.is_ok()
+            && self
+                .deadline
+                .passed(straumr_time::now(self.clock.as_ref()))
+                .expect("one server clock")
+        {
             return Ok(Head::Failed(HeadFailure::Timeout));
         }
         Ok(match event {
@@ -601,7 +606,10 @@ impl UploadState {
     fn is_late(&self) -> bool {
         let total = self.total.as_ref();
         total.is_some_and(|(end, clock)| {
-            *end != Deadline::Never && end.passed(straumr_time::now(clock.as_ref()))
+            *end != Deadline::Never
+                && end
+                    .passed(straumr_time::now(clock.as_ref()))
+                    .expect("one server clock")
         })
     }
     fn flow(&self) -> straumr_base::RankedGuard<'_, UploadFlow> {

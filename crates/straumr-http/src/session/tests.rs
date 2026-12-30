@@ -48,7 +48,9 @@ fn wired_with<E: Engine>(
     engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
     configure: impl FnOnce(&mut Config),
 ) -> (Wired<E>, Reservation) {
-    let now = script_base().reading(Instant::now());
+    let now = straumr_time::TimeSource::new(())
+        .base()
+        .reading(Instant::now());
     let slots = Slots::new(
         crate::ConnectionCount::new(1).unwrap(),
         ClientPurpose::Application,
@@ -323,23 +325,25 @@ impl Scripted {
         })
     }
 }
-pub(super) fn script_base() -> straumr_time::TimeBase {
-    static ID: std::sync::LazyLock<straumr_time::Timeline> =
-        std::sync::LazyLock::new(straumr_time::Timeline::unique);
-    straumr_time::TimeBase::Independent(*ID)
+impl Script {
+    fn time(&self) -> Reading {
+        self.0.lock().unwrap().now
+    }
 }
 // own clock: its time is part of the script, under one lock with the stream.
 impl Clock for Script {
     fn base(&self) -> straumr_time::TimeBase {
-        script_base()
+        self.time().base()
     }
     fn now(&self) -> Instant {
-        self.0.lock().unwrap().now.on(self.base())
+        let now = self.time();
+        now.on(now.base()).unwrap()
     }
     /// Wakes nobody: the test runs the pump when the time has moved.
     fn sleep_until(&self, at: Instant) -> Sleep {
         let script = self.clone();
-        script.0.lock().unwrap().sleeps = Some(self.base().reading(at));
+        let target = self.base().reading(at);
+        script.0.lock().unwrap().sleeps = Some(target);
         Box::pin(std::future::poll_fn(move |_| {
             if script.now() < at {
                 return Poll::Pending;

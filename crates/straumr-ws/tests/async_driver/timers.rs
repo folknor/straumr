@@ -6,7 +6,7 @@ use straumr_test_support::HandClock;
 fn alarm(clock: &HandClock) -> std::time::Instant {
     let ends = clock.pending();
     assert_eq!(ends.len(), 1, "{ends:?}");
-    ends[0].on(straumr_time::Clock::base(clock))
+    ends[0].on(straumr_time::Clock::base(clock)).unwrap()
 }
 
 /// No Tokio timer or runtime. The sender outlives the receiver's earlier
@@ -156,16 +156,14 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
 fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
     /// The idle timeout passes while its sleep is made. A later one pends.
     struct Passing {
-        now: Mutex<std::time::Instant>,
+        now: straumr_time::TimeSource<Mutex<std::time::Instant>>,
         idle: std::time::Instant,
         armed: Arc<()>,
     }
     // own clock: a sleep moves it up to one time and no further.
     impl Clock for Passing {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            self.now.base()
         }
         fn now(&self) -> std::time::Instant {
             *self.now.lock().unwrap()
@@ -187,7 +185,7 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
         let idle = Duration::from_secs(2);
         let armed = Arc::new(());
         let clock = Passing {
-            now: Mutex::new(start),
+            now: straumr_time::TimeSource::new(Mutex::new(start)),
             idle: start + idle,
             armed: Arc::clone(&armed),
         };
@@ -243,13 +241,11 @@ fn test_async_halves_on_two_runtimes_have_one_time() {
 
 #[test]
 fn a_close_that_expires_while_arming_needs_no_timer_wake() {
-    struct Slow(Mutex<std::time::Instant>);
+    struct Slow(straumr_time::TimeSource<Mutex<std::time::Instant>>);
     // own clock: the time is over before the sleep says so.
     impl Clock for Slow {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            self.0.base()
         }
         fn now(&self) -> std::time::Instant {
             *self.0.lock().unwrap()
@@ -261,7 +257,9 @@ fn a_close_that_expires_while_arming_needs_no_timer_wake() {
     }
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let clock = Arc::new(Slow(Mutex::new(std::time::Instant::now())));
+    let clock = Arc::new(Slow(straumr_time::TimeSource::new(Mutex::new(
+        std::time::Instant::now(),
+    ))));
     let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], Connection::server(), clock);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
@@ -277,7 +275,8 @@ fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
         Duration::MAX - Duration::from_nanos(1),
     )
     .expect("finite deadline")
-    .on(straumr_time::TimeBase::System);
+    .on(straumr_time::TimeBase::System)
+    .unwrap();
     let clock = HandClock::at(last - Duration::from_secs(1));
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);

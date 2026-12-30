@@ -476,9 +476,7 @@ fn the_clock_does_not_go_with_a_waker() {
     // own clock: says where it is dropped, which `HandClock` cannot.
     impl Clock for Told {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            self.0.base()
         }
         fn now(&self) -> Instant {
             self.0.now()

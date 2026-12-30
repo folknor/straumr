@@ -201,7 +201,7 @@ impl Shared {
     /// every reservation, since the pump can be late. A permit can have come free by the end of
     /// an excess connection's time.
     fn over(&mut self, now: straumr_time::Reading) -> bool {
-        let passed = |end: Option<Deadline>| end.is_some_and(|end| end.passed(now));
+        let passed = |end: Option<Deadline>| end.is_some_and(|end| end.passed(now).unwrap_or(true));
         if passed(self.idle_end) {
             self.drain(Retirement::IdleTimeout);
             return true;
@@ -390,7 +390,7 @@ impl Capacity {
         let Some(first) = shared.queue.front() else {
             return Next::Idle;
         };
-        let refusal = if first.end.passed(now) {
+        let refusal = if first.end.passed(now).unwrap_or(true) {
             Some(Error::new(crate::Reason::TotalTimeout { waiting: None }))
         } else if !shared.state.admits() {
             Some(self.last_word().get())
@@ -554,7 +554,7 @@ impl Capacity {
             shared.excess_end = Some(Deadline::after(now, EXCESS_TIME));
         }
         if let Some(excess) = shared.excess_end {
-            end = end.min(excess);
+            end = end.earlier(excess).expect("one session clock");
         }
         Expiry::At(end)
     }
@@ -832,11 +832,8 @@ impl Entry {
         !shared.idle() && !shared.leaving()
     }
     #[cfg(test)]
-    pub fn reserve(&self) -> Option<Reservation> {
-        self.reserve_at(
-            super::tests::script_base().reading(std::time::Instant::now()),
-            Claim::Any,
-        )
+    pub fn reserve(&self, now: straumr_time::Reading) -> Option<Reservation> {
+        self.reserve_at(now, Claim::Any)
     }
     /// Whether a place is free, for whomever.
     pub fn has_room(&self) -> bool {

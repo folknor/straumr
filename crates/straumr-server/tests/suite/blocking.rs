@@ -203,7 +203,7 @@ fn test_slow_head_and_body_use_total_deadlines() {
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("HTTP/1.1 408 "), "{out}");
         assert_eq!(drips, Dripping::MOST);
-        assert_eq!(clock.time() - began, budget);
+        assert_eq!((clock.time() - began).unwrap(), budget);
     }
 }
 
@@ -365,7 +365,7 @@ fn a_trickle_cannot_renew_the_write_deadline() {
         );
         if part > 1 {
             result.unwrap();
-            assert!(clock.time() - start > budget * 2);
+            assert!((clock.time() - start).unwrap() > budget * 2);
         } else if bounded {
             let error = result.unwrap_err();
             assert_eq!(error.phase, Phase::Connection);
@@ -375,10 +375,10 @@ fn a_trickle_cannot_renew_the_write_deadline() {
                     straumr_server::Cancelled::ConnectionDeadline
                 )
             );
-            assert_eq!(clock.time() - start, budget / 2);
+            assert_eq!((clock.time() - start).unwrap(), budget / 2);
         } else {
             assert_eq!(result.unwrap_err().phase, Phase::Response);
-            assert_eq!(clock.time() - start, budget);
+            assert_eq!((clock.time() - start).unwrap(), budget);
         }
     }
 }

@@ -54,8 +54,8 @@ use straumr_http_core::{
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
 pub use straumr_time::{
-    Clock, Deadline, NonZeroDuration, Reading, Remaining, SystemClock, TimeBase, Timeline, Timeout,
-    WallClock,
+    Clock, Deadline, NonZeroDuration, Reading, Remaining, SystemClock, TimeBase, TimeSource,
+    Timeout, WallClock,
 };
 
 #[cfg(not(any(unix, windows)))]

@@ -712,17 +712,15 @@ mod tests {
         assert_eq!(second.counts(), (1, 1));
     }
 
-    struct Brittle(AtomicBool);
+    struct Brittle(AtomicBool, straumr_time::TokioClock);
     // own clock: the time is Tokio's, and nobody may sleep on it.
     impl Clock for Brittle {
         fn base(&self) -> straumr_time::TimeBase {
-            static ID: std::sync::LazyLock<straumr_time::Timeline> =
-                std::sync::LazyLock::new(straumr_time::Timeline::unique);
-            straumr_time::TimeBase::Independent(*ID)
+            self.1.base()
         }
         fn now(&self) -> Instant {
             assert!(!self.0.load(Ordering::Relaxed), "clock retired");
-            ::tokio::time::Instant::now().into_std()
+            self.1.now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             unreachable!()
@@ -738,7 +736,10 @@ mod tests {
             }
         }
 
-        let clock = Arc::new(Brittle(AtomicBool::new(false)));
+        let clock = Arc::new(Brittle(
+            AtomicBool::new(false),
+            straumr_time::TokioClock::current(),
+        ));
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (mut recv, mut send) = WebSocket::from_upgraded_with_clock(
             stream,
@@ -766,7 +767,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_panic_during_deferred_admission_releases_the_slot_and_retires_the_clock() {
-        let clock = Arc::new(Brittle(AtomicBool::new(false)));
+        let clock = Arc::new(Brittle(
+            AtomicBool::new(false),
+            straumr_time::TokioClock::current(),
+        ));
         let (stream, _peer) = ::tokio::io::duplex(64);
         let (recv, mut send) = WebSocket::from_upgraded_with_clock(
             stream,

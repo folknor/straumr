@@ -61,7 +61,7 @@ fn a_pooled_connection_that_fails_is_closed_to_the_next_request() {
     p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
     p.run();
     drop(call.answer().unwrap());
-    let next = p.entry.reserve().unwrap();
+    let next = p.entry.reserve(p.script.time()).unwrap();
     p.script.0.lock().unwrap().ends = Some(REFUSED);
     let mut next = queued(next, Deadline::Never, Body::empty());
     p.run();
@@ -111,7 +111,7 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
             let error = if busy {
                 assert!(p.turn());
                 let mut call = queued(first, Deadline::Never, Body::empty());
-                assert!(p.entry.reserve().is_none());
+                assert!(p.entry.reserve(p.script.time()).is_none());
                 p.search();
                 call.answer().err().unwrap()
             } else {
@@ -137,7 +137,7 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
 fn a_failure_behind_a_goaway_is_nobodys_reason() {
     let (w, first) = wired(h2);
     w.entry.capacity().set_max(3);
-    let others = [(); 2].map(|()| w.entry.reserve().unwrap());
+    let others = [(); 2].map(|()| w.entry.reserve(w.now).unwrap());
     let mut p = pump_of(w);
     let [second, late] = others;
     let calls = [first, second].map(|r| queued(r, Deadline::Never, Body::empty()));
@@ -227,7 +227,7 @@ fn every_end_has_the_last_goaway_before_it() {
     // Two that wait, and one of them is given up between two of them.
     let (w, first) = wired(h2);
     w.entry.capacity().set_max(3);
-    let [second, third] = [(); 2].map(|()| w.entry.reserve().unwrap());
+    let [second, third] = [(); 2].map(|()| w.entry.reserve(w.now).unwrap());
     let [early, late] = [&second, &third].map(Reservation::progress);
     let mut p = pump_of(w);
     let mut call = queued(first, Deadline::Never, Body::empty());
@@ -506,7 +506,11 @@ fn what_came_for_others_is_input() {
     p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
     p.run();
     drop(call.answer().unwrap());
-    let mut next = queued(p.entry.reserve().unwrap(), Deadline::Never, Body::empty());
+    let mut next = queued(
+        p.entry.reserve(p.script.time()).unwrap(),
+        Deadline::Never,
+        Body::empty(),
+    );
     p.run();
     p.push(b"");
     p.run();

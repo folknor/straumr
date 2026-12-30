@@ -148,16 +148,14 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
 
 /// Stands still until told to leap, and then jumps to whatever is waited for.
 struct Leap {
-    now: Mutex<Instant>,
+    now: straumr_time::TimeSource<Mutex<Instant>>,
     leaping: AtomicBool,
 }
 
 // own clock: it stands still for the dial and leaps after it.
 impl Clock for Leap {
     fn base(&self) -> straumr_time::TimeBase {
-        static ID: std::sync::LazyLock<straumr_time::Timeline> =
-            std::sync::LazyLock::new(straumr_time::Timeline::unique);
-        straumr_time::TimeBase::Independent(*ID)
+        self.now.base()
     }
     fn now(&self) -> Instant {
         *self.now.lock().unwrap()
@@ -189,7 +187,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     let begun = Instant::now();
 
     let clock = Arc::new(Leap {
-        now: Mutex::new(Instant::now()),
+        now: straumr_time::TimeSource::new(Mutex::new(Instant::now())),
         leaping: AtomicBool::new(false),
     });
     let dialer = Dialer::new().with_clock(Arc::<Leap>::clone(&clock));
@@ -227,7 +225,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
         let [end] = clock.pending()[..] else {
             panic!("{:?}", clock.pending());
         };
-        let left = end - clock.time();
+        let left = (end - clock.time()).unwrap();
         // As above, in whole milliseconds.
         assert!(
             left <= HOUR && left + Duration::from_millis(1) > HOUR,
@@ -287,7 +285,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         }
     }
     let clock = Arc::new(Leap {
-        now: Mutex::new(Instant::now()),
+        now: straumr_time::TimeSource::new(Mutex::new(Instant::now())),
         leaping: AtomicBool::new(false),
     });
     let dialer = Dialer::new()

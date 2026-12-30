@@ -229,11 +229,11 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let mut near = ws.into_inner();
         let mut far = straumr_test_support::joined("the peer", patience(), peer);
         near.shutdown().unwrap();
-        let before = clock.made();
+        let before = clock.mark();
         let peer = thread::spawn(move || {
-            clock.sleep_after(before);
+            clock.sleep_after(Some(before)).unwrap();
             assert!(
-                matches!(&clock.pending()[..], [end] if *end - clock.time() <= LAST_ANSWER_TIME)
+                matches!(&clock.pending()[..], [end] if (*end - clock.time()).unwrap() <= LAST_ANSWER_TIME)
             );
             far.write_all(REFUSAL).unwrap();
             far

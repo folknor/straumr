@@ -293,7 +293,11 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let now = self.host.host_time();
         let listeners = self.listeners.iter().flatten();
         Step::Wait(Wait {
-            until: self.queue.next_deadline().min(next),
+            until: self
+                .queue
+                .next_deadline()
+                .earlier(next)
+                .expect("one connection clock"),
             retry: listeners.filter_map(|l| l.retry.until(now)).min(),
             now,
         })

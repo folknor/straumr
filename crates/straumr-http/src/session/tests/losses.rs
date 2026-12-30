@@ -113,14 +113,14 @@ fn an_idle_connection_that_finds_a_loss_is_over_at_once() {
         drop(call.answer().unwrap());
         let sent = p.output();
         let next = waiting.then(|| {
-            let place = p.entry.reserve().unwrap();
+            let place = p.entry.reserve(p.script.time()).unwrap();
             queued(place, Deadline::Never, Body::empty())
         });
         lose(&p);
         p.run();
         assert!(p.done);
         assert_eq!(p.output(), sent);
-        assert!(p.entry.reserve().is_none());
+        assert!(p.entry.reserve(p.script.time()).is_none());
         if let Some(mut next) = next {
             let error = next.answer().err().unwrap();
             assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
@@ -185,7 +185,7 @@ fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
     });
     p.push(&SETTINGS);
     p.run();
-    let [second, late] = [(); 2].map(|()| p.entry.reserve().unwrap());
+    let [second, late] = [(); 2].map(|()| p.entry.reserve(p.script.time()).unwrap());
     let mut second = queued(second, Deadline::Never, Body::empty());
     p.run();
     let mut late = queued(late, Deadline::Never, Body::empty());

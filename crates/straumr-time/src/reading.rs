@@ -6,18 +6,57 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Stable identity shared by clocks whose readings are interchangeable.
-/// Allocate once per time base and copy it when cloning the clock.
+/// Opaque identity and progress policy of a custom source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct Timeline(usize);
+pub struct Timeline {
+    id: usize,
+    runtime: bool,
+}
 
 impl Timeline {
-    pub fn unique() -> Self {
+    fn unique(runtime: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
-        Self(
-            NEXT.try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-                .expect("clock identity space exhausted"),
-        )
+        let id = NEXT
+            .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .expect("clock identity space exhausted");
+        Self { id, runtime }
+    }
+}
+
+/// The state of one time source and its permanent identity. Share the source
+/// (for example in an Arc) across readers. Copying the state into a new
+/// source gives the copy a distinct timeline, even at the same instant.
+#[derive(Debug)]
+pub struct TimeSource<T> {
+    state: T,
+    base: TimeBase,
+}
+
+impl<T> TimeSource<T> {
+    pub fn new(state: T) -> Self {
+        Self {
+            state,
+            base: TimeBase::Custom(Timeline::unique(false)),
+        }
+    }
+
+    /// A source that requires its executor to make progress.
+    pub fn runtime(state: T) -> Self {
+        Self {
+            state,
+            base: TimeBase::Custom(Timeline::unique(true)),
+        }
+    }
+
+    pub fn base(&self) -> TimeBase {
+        self.base
+    }
+}
+
+impl<T> std::ops::Deref for TimeSource<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.state
     }
 }
 
@@ -26,11 +65,14 @@ impl Timeline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum TimeBase {
     System,
-    Independent(Timeline),
-    Runtime(Timeline),
+    Custom(Timeline),
 }
 
 impl TimeBase {
+    pub fn needs_runtime(self) -> bool {
+        matches!(self, Self::Custom(Timeline { runtime: true, .. }))
+    }
+
     /// Tag a raw sample at the clock implementation boundary.
     pub fn reading(self, at: Instant) -> Reading {
         Reading { at, base: self }
@@ -41,7 +83,7 @@ impl TimeBase {
     }
 }
 
-/// A point on one timeline. Ordering and subtraction across clocks panic.
+/// A point on one timeline. Ordering and subtraction return None across timelines.
 /// Use [projection](crate::Cutoff::project) to move a deadline to another clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Reading {
@@ -54,10 +96,13 @@ impl Reading {
         TimeBase::System.reading(crate::SystemClock::sample())
     }
 
+    pub fn base(self) -> TimeBase {
+        self.base
+    }
+
     /// Extract a coordinate for a timer on this same clock.
-    pub fn on(self, base: TimeBase) -> Instant {
-        self.check(base);
-        self.at
+    pub fn on(self, base: TimeBase) -> Option<Instant> {
+        (self.base == base).then_some(self.at)
     }
     pub(crate) fn check(self, base: TimeBase) {
         assert_eq!(self.base, base, "different clocks");
@@ -82,26 +127,17 @@ impl Reading {
         })
     }
     pub fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
-        self.check(earlier.base);
-        self.at.checked_duration_since(earlier.at)
+        self.on(earlier.base)?.checked_duration_since(earlier.at)
     }
-    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
-        self.checked_duration_since(earlier).unwrap_or_default()
-    }
-    pub fn duration_since(self, earlier: Self) -> Duration {
-        self.saturating_duration_since(earlier)
+    /// Zero for reversed readings, None for unrelated sources.
+    pub fn saturating_duration_since(self, earlier: Self) -> Option<Duration> {
+        Some(self.on(earlier.base)?.saturating_duration_since(earlier.at))
     }
 }
 
-impl Ord for Reading {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.check(other.base);
-        self.at.cmp(&other.at)
-    }
-}
 impl PartialOrd for Reading {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        Some(self.on(other.base)?.cmp(&other.at))
     }
 }
 impl Add<Duration> for Reading {
@@ -133,8 +169,8 @@ impl SubAssign<Duration> for Reading {
     }
 }
 impl Sub for Reading {
-    type Output = Duration;
-    fn sub(self, earlier: Self) -> Duration {
+    type Output = Option<Duration>;
+    fn sub(self, earlier: Self) -> Self::Output {
         self.saturating_duration_since(earlier)
     }
 }

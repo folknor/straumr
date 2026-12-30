@@ -840,7 +840,7 @@ impl<'a> Conn<'a> {
         // dispatch, while the previous field block is still identifiable.
         if self.last.is_none() && !self.input.is_empty() {
             let now = self.now();
-            if self.head_deadline().passed(now) {
+            if self.head_deadline().passed(now).unwrap_or(true) {
                 self.head_timeout(link, cx, now);
                 return Turn::Again;
             }
@@ -1625,10 +1625,10 @@ impl<'a> Conn<'a> {
         let mut end = Deadline::Never;
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
-            if stream.until.passed(now) {
+            if stream.until.passed(now).unwrap_or(true) {
                 stream.until = stream.mail.tick(now);
             }
-            end = end.min(stream.until);
+            end = end.earlier(stream.until).unwrap_or(Deadline::At(now));
             if !stream.open {
                 continue;
             }
@@ -1646,10 +1646,10 @@ impl<'a> Conn<'a> {
             stream.stall.watch(shut && room, now);
             let until = stream.stall.end();
             // Without its input there will never be room.
-            if until.passed(now) || (self.eof && pending && (shut || !room)) {
+            if until.passed(now).unwrap_or(true) || (self.eof && pending && (shut || !room)) {
                 late.push(number);
             }
-            end = end.min(until);
+            end = end.earlier(until).unwrap_or(Deadline::At(now));
         }
         if !late.is_empty() {
             for number in late {
@@ -1677,15 +1677,17 @@ impl<'a> Conn<'a> {
         // Once the goodbye has a deadline, a blocked control frame (even
         // the final GOAWAY) cannot buy another write timeout.
         if !silent && let Some(farewell) = self.farewell {
-            until = until.min(farewell);
+            until = until.earlier(farewell).unwrap_or(Deadline::At(now));
         }
-        let late = until.passed(now);
-        until = until.min(self.starved.end());
-        if until.passed(now) {
+        let late = until.passed(now).unwrap_or(true);
+        until = until
+            .earlier(self.starved.end())
+            .unwrap_or(Deadline::At(now));
+        if until.passed(now).unwrap_or(true) {
             let slow = Halt::Budget(if late { Budget::Write } else { Budget::Idle });
             return Turn::Over(self.cut_off(link, Failed::from(slow)));
         }
-        end = end.min(until);
+        end = end.earlier(until).unwrap_or(Deadline::At(now));
         if self.last.is_some() {
             let excused = self.excused(link);
             link.disposition(Disposition::observed(excused));
@@ -1705,7 +1707,7 @@ impl<'a> Conn<'a> {
         let Some(until) = self.heads(link, cx, now) else {
             return Turn::Again;
         };
-        end = end.min(until);
+        end = end.earlier(until).unwrap_or(Deadline::At(now));
         let done = self.engine.is_done();
         if !open && (done || self.draining) {
             if done && self.confirmed() {
@@ -1718,12 +1720,12 @@ impl<'a> Conn<'a> {
             // The time runs although the goodbye itself finds no room.
             if !self.reply_pending() || self.evicted {
                 let until = self.farewell(now);
-                if until.passed(now) {
+                if until.passed(now).unwrap_or(true) {
                     self.engine.close(ErrorCode::NO_ERROR);
                     self.finish(Ok(()));
                     return Turn::Again;
                 }
-                end = end.min(until);
+                end = end.earlier(until).unwrap_or(Deadline::At(now));
             }
         }
         let excused = self.excused(link);
@@ -1760,7 +1762,9 @@ impl<'a> Conn<'a> {
             }
             let linger = Deadline::after(now, transport.linger_timeout);
             if unread {
-                linger.max(Deadline::after(since, transport.write_timeout))
+                linger
+                    .later(Deadline::after(since, transport.write_timeout))
+                    .unwrap_or(Deadline::At(now))
             } else {
                 linger
             }
@@ -1796,7 +1800,7 @@ impl<'a> Conn<'a> {
             return None;
         }
         let end = self.head_deadline();
-        if !end.passed(now) {
+        if !end.passed(now).unwrap_or(true) {
             return Some(end);
         }
         self.head_timeout(link, cx, now);
@@ -1843,7 +1847,7 @@ impl<'a> Conn<'a> {
                     Deadline::after(since, idle)
                 }
             }
-            (Some(since), _) => block.min(head(since)),
+            (Some(since), _) => crate::time::first(block, head(since)),
             (None, _) => block,
         }
     }
@@ -1924,9 +1928,11 @@ impl<'a> Conn<'a> {
             return self.drain();
         }
         let until = self.idle.map(|since| Deadline::after(since, linger));
-        match until.filter(|until| !self.confirmed() && !until.passed(now)) {
+        match until.filter(|until| !self.confirmed() && !until.passed(now).unwrap_or(true)) {
             Some(until) => {
-                self.farewell = Some(self.farewell.map_or(until, |sooner| sooner.min(until)));
+                self.farewell = Some(self.farewell.map_or(until, |sooner| {
+                    sooner.earlier(until).unwrap_or(Deadline::At(now))
+                }));
                 self.drain();
             }
             None => {
@@ -2068,10 +2074,10 @@ impl<'a> Conn<'a> {
         let now = self.now();
         let mut end = Deadline::Never;
         for stream in self.streams.values_mut() {
-            if stream.until.passed(now) {
+            if stream.until.passed(now).unwrap_or(true) {
                 stream.until = stream.mail.tick(now);
             }
-            end = end.min(stream.until);
+            end = end.earlier(stream.until).unwrap_or(Deadline::At(now));
         }
         Turn::Wait(end)
     }

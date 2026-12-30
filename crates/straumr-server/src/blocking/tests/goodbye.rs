@@ -87,11 +87,14 @@ fn a_goodbye_to_a_client_that_has_left_is_no_failure() {
 #[test]
 fn only_its_own_time_ends_a_connection_that_discards() {
     /// Moves on between a read and whoever asks for the time next but one.
-    struct Later(std::sync::atomic::AtomicUsize);
+    struct Later(
+        std::sync::atomic::AtomicUsize,
+        std::sync::Arc<straumr_test_support::HandClock>,
+    );
     // own clock: it moves the one of the thread, which the stream here waits on.
     impl Clock for Later {
         fn base(&self) -> straumr_time::TimeBase {
-            hand::clock().base()
+            self.1.base()
         }
         fn now(&self) -> Instant {
             let asked = &self.0;
@@ -99,11 +102,11 @@ fn only_its_own_time_ends_a_connection_that_discards() {
                 && asked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1
             {
                 // This one is still in time.
-                let now = hand::now();
-                hand::pass(ms(1000));
-                return now.on(self.base());
+                let now = self.1.now();
+                self.1.advance(ms(1000));
+                return now;
             }
-            hand::now().on(self.base())
+            self.1.now()
         }
         fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             Box::pin(std::future::pending())
@@ -132,7 +135,7 @@ fn only_its_own_time_ends_a_connection_that_discards() {
         (other, straumr_time::Timeout::Off, 1),
     ] {
         hand::reset();
-        let clock = std::sync::Arc::new(Later(0.into()));
+        let clock = std::sync::Arc::new(Later(0.into(), hand::source()));
         let config = Config {
             transport: crate::TransportConfig {
                 connection_timeout: total,
@@ -266,5 +269,5 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     // What is left of the upload has all of its time after that.
     let upload = b"POST / HTTP/1.0\r\nContent-Length: 9\r\n\r\n";
     assert!(serve(upload, &slow).is_none());
-    assert_eq!(clock() - done.get(), ms(1000));
+    assert_eq!(clock() - done.get(), Some(ms(1000)));
 }

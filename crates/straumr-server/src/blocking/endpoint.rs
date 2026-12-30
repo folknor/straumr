@@ -807,7 +807,9 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(error, crate::time::Halt::Budget(_))
-                && end.passed(straumr_time::Reading::system())
+                && end
+                    .passed(straumr_time::Reading::system())
+                    .expect("one server clock")
         );
         peer.write_all(b"in").unwrap();
         let n = socket

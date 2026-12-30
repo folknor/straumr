@@ -224,13 +224,21 @@ impl Own {
     /// A call that goes on has what the one before had left.
     fn min(self, before: Self) -> Self {
         Self {
-            timeout: self.timeout.min(before.timeout),
-            given: self.given.min(before.given),
+            timeout: self
+                .timeout
+                .earlier(before.timeout)
+                .expect("one transport clock"),
+            given: self
+                .given
+                .earlier(before.given)
+                .expect("one transport clock"),
         }
     }
 
     fn end(self) -> Deadline {
-        self.timeout.min(self.given)
+        self.timeout
+            .earlier(self.given)
+            .expect("one transport clock")
     }
 }
 
@@ -400,15 +408,16 @@ pub enum Opportunity {
 
 impl Opportunity {
     /// A hard barrier takes precedence over the ordinary last look.
-    #[must_use]
-    pub fn at(now: crate::Reading, end: Deadline, bar: Deadline, may_wait: bool) -> Self {
-        if bar.passed(now) {
+    /// Unrelated limits cannot authorize an attempt.
+    pub fn at(now: crate::Reading, end: Deadline, bar: Deadline, may_wait: bool) -> Option<Self> {
+        let (barred, expired) = (bar.passed(now)?, end.passed(now)?);
+        Some(if barred {
             Self::Barred
-        } else if !may_wait || end.passed(now) {
+        } else if !may_wait || expired {
             Self::AttemptOnly
         } else {
             Self::AttemptAndWait
-        }
+        })
     }
 }
 
@@ -478,7 +487,7 @@ impl Until {
 pub trait Watch {
     /// The time until `end` on the clock of the transport, as [`Deadline::left`].
     fn left(&self, end: Deadline) -> crate::Remaining {
-        end.left(self.now())
+        end.left(self.now()).expect("one timer clock")
     }
 
     /// Time on the transport clock. Override this and [`Self::pause`] together

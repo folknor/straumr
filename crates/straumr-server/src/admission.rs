@@ -91,7 +91,7 @@ impl<T> AdmissionQueue<T> {
         if self.waiting.len() >= self.capacity {
             return Err((peer, AdmissionRejection::QueueFull));
         }
-        if end.passed(now) {
+        if end.passed(now).expect("one server clock") {
             return Err((peer, AdmissionRejection::AlreadyExpired));
         }
         self.waiting.push_back((end, peer));
@@ -116,7 +116,11 @@ impl<T> AdmissionQueue<T> {
         mut reject: impl FnMut(T),
     ) -> straumr_time::Reading {
         let mut now = clock();
-        while self.waiting.front().is_some_and(|(end, _)| end.passed(now)) {
+        while self
+            .waiting
+            .front()
+            .is_some_and(|(end, _)| end.passed(now).expect("one server clock"))
+        {
             let (_, peer) = self.waiting.pop_front().expect("checked the front");
             reject(peer);
             now = clock();
@@ -216,8 +220,8 @@ impl Entered {
 /// connection number breaks ties within each class.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Priority {
-    Idle(straumr_time::Reading),
-    LateHead(Deadline),
+    Idle(Instant),
+    LateHead(Instant),
 }
 
 impl<W> Places<W> {
@@ -381,10 +385,24 @@ impl<W> Places<W> {
                 _ if place.evicted.is_some() => {}
                 Stage::Busy => {}
                 // The sample may be older than this, and the peers of that time gone.
-                Stage::Idle(since) if since > now => next = next.min(Deadline::At(since)),
-                Stage::Idle(since) => ready.push((Priority::Idle(since), id)),
-                Stage::Head(from) if from.passed(now) => ready.push((Priority::LateHead(from), id)),
-                Stage::Head(from) => next = next.min(from),
+                Stage::Idle(since) if since > now => {
+                    next = next
+                        .earlier(Deadline::At(since))
+                        .expect("one admission clock");
+                }
+                Stage::Idle(since) => ready.push((
+                    Priority::Idle(since.on(now.base()).expect("one admission clock")),
+                    id,
+                )),
+                Stage::Head(from) if from.passed(now).expect("one server clock") => ready.push((
+                    Priority::LateHead(
+                        from.expect("expired")
+                            .on(now.base())
+                            .expect("one admission clock"),
+                    ),
+                    id,
+                )),
+                Stage::Head(from) => next = next.earlier(from).expect("one connection clock"),
             }
         }
         ready.sort_unstable();

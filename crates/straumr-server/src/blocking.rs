@@ -428,7 +428,9 @@ impl Driver {
                 // Keep a parser failure even if decoding took the last of the
                 // budget. Reads and interim writes carry their own deadlines.
                 Err(error) => return Ok(Err(error)),
-                Ok(UploadStep::Data(_) | UploadStep::End) if deadline.passed(self.io.now()) => {
+                Ok(UploadStep::Data(_) | UploadStep::End)
+                    if deadline.passed(self.io.now()).expect("one server clock") =>
+                {
                     return Ok(Err(BodyError::Timeout(UploadLimit::Total)));
                 }
                 Ok(UploadStep::Data(bytes)) => {

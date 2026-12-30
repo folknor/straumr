@@ -91,7 +91,7 @@ pub use straumr_http::Driver;
 pub use straumr_http::socket::DialError;
 /// What a time limit or a clock given to this crate is made of.
 pub use straumr_time::{
-    Clock, Cutoff, Reading, Remaining, Sleep, SystemClock, TimeBase, Timeline, Timeout,
+    Clock, Cutoff, Reading, Remaining, Sleep, SystemClock, TimeBase, TimeSource, Timeout,
 };
 /// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
 pub use straumr_time::{TimedSocket, WallClock};

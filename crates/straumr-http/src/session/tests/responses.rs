@@ -36,7 +36,7 @@ fn an_answer_that_came_before_the_connection_broke_is_read() {
         }
         assert!(p.output().is_empty(), "nothing is written after a failure");
         assert_eq!(evidence(&call).dispatch, Dispatch::MaybeSent);
-        assert!(p.entry.reserve().is_none());
+        assert!(p.entry.reserve(p.script.time()).is_none());
     }
 }
 
@@ -150,7 +150,11 @@ fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
     });
     p.push(&SETTINGS);
     p.run();
-    let mut second = queued(p.entry.reserve().unwrap(), Deadline::Never, Body::empty());
+    let mut second = queued(
+        p.entry.reserve(p.script.time()).unwrap(),
+        Deadline::Never,
+        Body::empty(),
+    );
     broken(&mut p);
     p.push(&H2_HEAD);
     p.run();
@@ -273,7 +277,7 @@ fn what_lies_behind_an_answer_is_never_that_to_the_next_request() {
         p.run();
         let sent = p.output().len();
         p.entry.capacity().set_max(2);
-        let place = p.entry.reserve().unwrap();
+        let place = p.entry.reserve(p.script.time()).unwrap();
         let again = Arc::new(Again(std::sync::Mutex::new((Some(place), None))));
         let waker = Arc::clone(&again).into();
         let mut cx = Context::from_waker(&waker);
@@ -333,7 +337,7 @@ fn each_stream_of_a_broken_connection_ends_for_itself() {
     });
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();
-    let others = [(); 2].map(|()| p.entry.reserve().unwrap());
+    let others = [(); 2].map(|()| p.entry.reserve(p.script.time()).unwrap());
     let [mut second, mut late] = others.map(|place| queued(place, Deadline::Never, Body::empty()));
     // `:status: 200` for the first and no more, `:status: 204` for the
     // second, whose own HEADERS were in the write that failed.

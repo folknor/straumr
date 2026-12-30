@@ -167,7 +167,7 @@ impl Gate {
         let kept = state.finished.as_ref().map(|finished| finished.end);
         // Nobody may dial before its room is given back. If somebody has the turn and is at
         // work, that one sees to it.
-        if open && kept.is_some_and(|end| end.passed(now)) {
+        if open && kept.is_some_and(|end| end.passed(now).unwrap_or(true)) {
             let before = state.turn.replace(Turn {
                 id: Owner::Clearing,
                 hold: Hold::Working,
@@ -177,7 +177,7 @@ impl Gate {
                 id: Owner::Caller(id),
                 hold: Hold::Open(end),
             }) = before
-                && !end.is_some_and(|end| end.passed(now))
+                && !end.is_some_and(|end| end.passed(now).unwrap_or(true))
             {
                 state.queue.entry(id).or_default();
             }
@@ -194,7 +194,7 @@ impl Gate {
                 ..
             }) => {
                 let end = *end.get_or_insert_with(|| Deadline::after(now, turn));
-                if end.passed(now) {
+                if end.passed(now).unwrap_or(true) {
                     return Duty::Wake(state.pass());
                 }
                 end
@@ -209,7 +209,7 @@ impl Gate {
             }) => return Duty::Wait(Deadline::Never),
             None => Deadline::Never,
         };
-        Duty::Wait(kept.map_or(end, |kept| kept.min(end)))
+        Duty::Wait(kept.map_or(end, |kept| kept.earlier(end).unwrap_or(Deadline::At(now))))
     }
 
     /// The attendant is gone before its time: its runtime was shut down, or it panicked.
@@ -324,9 +324,9 @@ impl Grant<'_> {
         if !state.holds(self.0.id) {
             return;
         }
-        let useless = state
-            .finished
-            .take_if(|finished| !finished.number.newer_than(after) || finished.end.passed(now));
+        let useless = state.finished.take_if(|finished| {
+            !finished.number.newer_than(after) || finished.end.passed(now).unwrap_or(true)
+        });
         drop(state);
         discard(useless);
     }
@@ -342,7 +342,7 @@ impl Grant<'_> {
         }
         let finished = state
             .finished
-            .take_if(|f| f.number.newer_than(after) && !f.end.passed(now))?;
+            .take_if(|f| f.number.newer_than(after) && !f.end.passed(now).unwrap_or(true))?;
         Some((finished.transport, finished.ticket))
     }
 }

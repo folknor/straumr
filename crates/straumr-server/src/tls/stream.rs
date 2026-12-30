@@ -585,8 +585,12 @@ impl Channel {
         let wire = self.tls.get_mut();
         let now = straumr_time::now(wire.clock.as_ref());
         let end = std::mem::replace(&mut self.end, Deadline::Never);
-        wire.read_end = Deadline::after(now, read.timeout()).min(end);
-        wire.write_end = Deadline::after(now, write.timeout()).min(end);
+        wire.read_end = Deadline::after(now, read.timeout())
+            .earlier(end)
+            .expect("one connection clock");
+        wire.write_end = Deadline::after(now, write.timeout())
+            .earlier(end)
+            .expect("one connection clock");
         wire.slice = None;
     }
 

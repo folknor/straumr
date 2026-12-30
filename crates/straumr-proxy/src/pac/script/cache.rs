@@ -68,13 +68,13 @@ impl Cache {
             let held = Arc::get_mut(entry).is_none();
             let stays = match entry.done() {
                 Some((_, judged)) if judged.retention == Retention::Retry => false,
-                Some((at, judged)) => {
-                    straumr_time::Timeout::After(now.saturating_duration_since(at))
+                Some((at, judged)) => now.saturating_duration_since(at).is_some_and(|age| {
+                    straumr_time::Timeout::After(age)
                         < match judged.loaded {
                             Loaded::Script(_) => self.script_ttl,
                             _ => self.failure_ttl,
                         }
-                }
+                }),
                 // Every caller gave up before the script was asked for.
                 None => held,
             };
@@ -91,7 +91,9 @@ impl Cache {
             // New ones come from here alone, so `get_mut` tells it for sure.
             let oldest = cache
                 .iter_mut()
-                .filter_map(|(key, entry)| Some((Arc::get_mut(entry)?.done()?.0, key)))
+                .filter_map(|(key, entry)| {
+                    Some((Arc::get_mut(entry)?.done()?.0.on(now.base())?, key))
+                })
                 .min_by_key(|(at, _)| *at)
                 .map(|(_, key)| key.clone())
                 .ok_or_else(|| {

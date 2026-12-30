@@ -26,15 +26,23 @@ let off = Deadline::after(now, Timeout::Off);
 assert_eq!(off, Deadline::Never);
 
 let soon = Deadline::after(now, Duration::from_secs(5));
-assert_eq!(soon.left(now), Remaining::For(Duration::from_secs(5)));
-assert_eq!(soon.min(off), soon);
+assert_eq!(soon.left(now), Some(Remaining::For(Duration::from_secs(5))));
+assert_eq!(soon.earlier(off), Some(soon));
 ```
 
-`now(clock)` produces a `Reading` with a time base. Ordering deadlines from
-different clocks or arming one on the wrong clock panics. Use `Cutoff::project`
-to transfer the remaining budget. Custom clocks allocate a `Timeline::unique()`
-once and share it across clones. Choose `TimeBase::Runtime` if the clock needs
-its executor to advance. `BlockingClock::new` rejects such clocks.
+`now(clock)` produces a `Reading` with a time base. Two readings can be
+ordered or subtracted only when their sources agree. Otherwise `partial_cmp`,
+subtraction and deadline calculations return `None`. An unbounded deadline
+works on any timeline. Arming a deadline on the wrong clock is a programming
+error. Use `Cutoff::project` to transfer the remaining budget.
+
+Wrap independently moving state in a `TimeSource` and share it between readers.
+A wrapper that reads another clock unchanged forwards its `base()`.
+Use `TimeSource::runtime` for a source that needs its executor to advance.
+`BlockingClock::new` rejects such clocks. Each current-thread Tokio runtime
+keeps one timeline through pauses and changes of reader. A dormant task
+holds its registration until shutdown. Multi-thread Tokio runtimes read
+system time.
 
 `Cutoff` pairs a `Deadline` with its `Clock` and is what crosses between crates or tasks;
 `Alarm` drives waits for a `Cutoff`. A bare `Deadline` is for state machines

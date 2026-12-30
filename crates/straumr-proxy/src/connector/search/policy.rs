@@ -47,7 +47,7 @@ impl Policy {
             None => limit.whole(),
         };
         let end = plan.end.end();
-        if end.passed(now) || !self.pending() {
+        if end.passed(now)? || !self.pending() {
             return None;
         }
         let left = self.waiting.len();

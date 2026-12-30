@@ -51,7 +51,7 @@ impl Watch for Watching {
             (None, straumr_time::Deadline::At(end)) => self
                 .0
                 .now
-                .set(end.on(straumr_time::Clock::base(&*self.0.now))),
+                .set(end.on(straumr_time::Clock::base(&*self.0.now)).unwrap()),
             (None, straumr_time::Deadline::Never) => panic!("this waits for ever"),
         }
         Ok(ready)
@@ -197,11 +197,11 @@ fn test_blocking_read_timeout_holds_while_output_is_stuck() {
     let nothing = || Box::new(move |wire: &Wire| wire.now.advance(second)) as Event;
     events(&wire, [nothing(), nothing()]);
     assert!(ws.read().unwrap_err().is_timeout());
-    assert_eq!(wire.now.time() - start, second * 3);
+    assert_eq!((wire.now.time() - start).unwrap(), second * 3);
     assert_eq!(wire.late_writes.get(), 1);
     // And again, for the whole time.
     assert!(ws.read().unwrap_err().is_timeout());
-    assert_eq!(wire.now.time() - start, second * 6);
+    assert_eq!((wire.now.time() - start).unwrap(), second * 6);
 }
 
 /// It comes when the time is up, behind the read that found nothing.
@@ -428,7 +428,7 @@ fn test_blocking_write_timeout_begins_with_the_pong_of_a_read() {
         matches!(error, Error::Protocol(WsError::WriteTimeout)),
         "{error:?}"
     );
-    assert!(wire.now.time() - start >= second * 3);
+    assert!((wire.now.time() - start).unwrap() >= second * 3);
     let stats = ws.connection().stats();
     assert_eq!((stats.pings_in, stats.bytes_out), (1, 0));
 }

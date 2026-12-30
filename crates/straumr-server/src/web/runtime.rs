@@ -359,7 +359,10 @@ async fn within<T>(
     poll_fn(|cx| {
         // Check expiry before starting work. A result from that poll wins,
         // including when the task used the last of its time.
-        if end.passed(straumr_time::now(clock.as_ref())) {
+        if end
+            .passed(straumr_time::now(clock.as_ref()))
+            .unwrap_or(true)
+        {
             return Poll::Ready(None);
         }
         if let Poll::Ready(done) = task.as_mut().poll(cx) {
@@ -472,7 +475,12 @@ async fn bounded<T>(
         return Err(Unfinished::Over);
     };
     match done {
-        Ok(done) if !settled(&done) && end.passed(straumr_time::now(clock.as_ref())) => {
+        Ok(done)
+            if !settled(&done)
+                && end
+                    .passed(straumr_time::now(clock.as_ref()))
+                    .unwrap_or(true) =>
+        {
             Err(Unfinished::Over)
         }
         result => result.map_err(Unfinished::Failed),
@@ -1079,9 +1087,13 @@ impl App {
             let deadline = Deadline::after(straumr_time::now(clock.as_ref()), budget);
             let connection = next.offload.whose.connection();
             let stream = next.offload.whose.stream;
-            if !deadline.passed(straumr_time::now(clock.as_ref()))
+            if !deadline
+                .passed(straumr_time::now(clock.as_ref()))
+                .unwrap_or(true)
                 && let Some(reply) = within(&clock, deadline, next.run(req)).await
-                && !deadline.passed(straumr_time::now(clock.as_ref()))
+                && !deadline
+                    .passed(straumr_time::now(clock.as_ref()))
+                    .unwrap_or(true)
             {
                 return reply;
             }

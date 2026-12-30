@@ -246,7 +246,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         clock.run_out(5 * second, move || input_ended.exists());
         is_woken(sftp.close()).await.unwrap();
         assert!(marker.exists());
-        assert_eq!(clock.time() - begun, 5 * second);
+        assert_eq!((clock.time() - begun).unwrap(), 5 * second);
 
         let clock = HandClock::new();
         let command = common::process(common::HANGS_UP, &marker);
@@ -257,7 +257,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!(clock.time() - begun, 2 * second);
+        assert_eq!((clock.time() - begun).unwrap(), 2 * second);
         assert_eq!(clock.sleeps(), 0);
 
         // The same while connecting.
@@ -273,7 +273,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
             "{error}"
         );
-        assert_eq!(clock.time() - begun, 2 * second);
+        assert_eq!((clock.time() - begun).unwrap(), 2 * second);
         assert_eq!(clock.sleeps(), 0);
     });
 }

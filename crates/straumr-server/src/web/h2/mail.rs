@@ -142,7 +142,7 @@ struct Inner {
 }
 impl Inner {
     fn until(&self) -> Deadline {
-        self.give_up.min(self.alarm)
+        crate::time::first(self.give_up, self.alarm)
     }
     /// The reader is done waiting, for whatever reason.
     fn stop_waiting(&mut self) -> Option<CallerWaker> {
@@ -244,7 +244,7 @@ impl Mail {
         if inner.pace.since().is_some() {
             let (end, limit) = self.read_deadline(&inner.pace);
             inner.pace.watch(false, now);
-            if end.passed(now) {
+            if end.passed(now).unwrap_or(true) {
                 drop(inner);
                 let _told = self.state.fail(BodyError::Timeout(limit));
                 self.stir();
@@ -307,12 +307,12 @@ impl Mail {
     /// Wake whoever has waited for long enough. When to come back.
     pub fn tick(&self, now: straumr_time::Reading) -> Deadline {
         let mut inner = self.inner.lock();
-        let reader = if inner.give_up.passed(now) {
+        let reader = if inner.give_up.passed(now).unwrap_or(true) {
             inner.stop_waiting()
         } else {
             None
         };
-        let writer = if inner.alarm.passed(now) {
+        let writer = if inner.alarm.passed(now).unwrap_or(true) {
             inner.alarm = Deadline::Never;
             inner.writer.take()
         } else {
@@ -557,7 +557,7 @@ impl Mail {
         }
         inner.pace.watch(true, now);
         let (end, limit) = self.read_deadline(&inner.pace);
-        if end.passed(now) {
+        if end.passed(now).unwrap_or(true) {
             drop(inner);
             return Poll::Ready(Err(self.state.fail(BodyError::Timeout(limit))));
         }
