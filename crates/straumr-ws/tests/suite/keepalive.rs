@@ -76,7 +76,7 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
     let e = conn.on_time(Millis(10_000)).unwrap_err();
     assert_eq!(
         (e, e.close_code()),
-        (WsError::IdleTimeout, Some(CloseCode::GOING_AWAY))
+        (WsError::IdleTimeout, CloseCode::GOING_AWAY)
     );
     assert_eq!(drain(&mut conn), [(Opcode::Close, true, vec![0x03, 0xE9])]);
     assert_eq!(conn.state(), State::Closed);
@@ -118,7 +118,7 @@ fn test_keepalive_slow_message_fails_1008() {
     let e = conn.on_time(Millis(11_000)).unwrap_err();
     assert_eq!(
         (e, e.close_code()),
-        (WsError::MessageTimeout, Some(CloseCode::POLICY_VIOLATION))
+        (WsError::MessageTimeout, CloseCode::POLICY_VIOLATION)
     );
     assert_eq!(drain(&mut conn), [(Opcode::Close, true, vec![0x03, 0xF0])]);
 }

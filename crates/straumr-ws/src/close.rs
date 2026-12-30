@@ -226,14 +226,12 @@ impl<'a> CloseFrame<'a> {
     /// # Errors
     ///
     /// Reporting-only or invalid codes and reasons longer than 123 bytes are refused.
-    pub fn new(code: CloseCode, reason: &'a str) -> Result<Self, crate::WsError> {
+    pub fn new(code: CloseCode, reason: &'a str) -> Result<Self, crate::InvalidControl> {
         if !code.is_sendable() {
-            return Err(crate::WsError::Refused(
-                crate::CallRefusal::CloseCodeNotSendable,
-            ));
+            return Err(crate::InvalidControl::CloseCodeNotSendable);
         }
         if reason.len() > crate::frame::MAX_CLOSE_REASON {
-            return Err(crate::WsError::Refused(crate::CallRefusal::ReasonTooLong));
+            return Err(crate::InvalidControl::ReasonTooLong);
         }
         Ok(Self { code, reason })
     }
@@ -247,11 +245,9 @@ impl<'a> CloseFrame<'a> {
     pub fn reason(&self) -> &'a str {
         self.reason
     }
-    pub(crate) fn initiate(self, role: crate::Role) -> Result<Self, crate::WsError> {
+    pub(crate) fn initiate(self, role: crate::Role) -> Result<Self, crate::InvalidControl> {
         if role == crate::Role::Server && self.code == CloseCode::MANDATORY_EXTENSION {
-            return Err(crate::WsError::Refused(
-                crate::CallRefusal::CloseCodeNotSendable,
-            ));
+            return Err(crate::InvalidControl::CloseCodeNotSendable);
         }
         Ok(self)
     }
@@ -262,8 +258,8 @@ impl OwnedCloseFrame {
     /// # Errors
     ///
     /// As [`CloseFrame::new`], or allocation failure.
-    pub fn new(code: CloseCode, reason: &str) -> Result<Self, crate::WsError> {
-        Self::try_from(CloseFrame::new(code, reason)?)
+    pub fn new(code: CloseCode, reason: &str) -> Result<Self, crate::ValueError> {
+        Self::try_from(CloseFrame::new(code, reason)?).map_err(Into::into)
     }
     /// The validated status.
     #[must_use]
@@ -277,13 +273,13 @@ impl OwnedCloseFrame {
     }
 }
 impl TryFrom<CloseFrame<'_>> for OwnedCloseFrame {
-    type Error = crate::WsError;
+    type Error = crate::AllocationFailed;
     fn try_from(frame: CloseFrame<'_>) -> Result<Self, Self::Error> {
         // budget: fixed: a validated reason is at most 123 bytes
         let mut reason = String::new();
         reason
             .try_reserve_exact(frame.reason.len())
-            .map_err(|_| crate::WsError::AllocationFailed)?;
+            .map_err(|_| crate::AllocationFailed)?;
         // budget: capacity
         reason.push_str(frame.reason);
         Ok(Self {
@@ -340,8 +336,8 @@ mod tests {
 fn test_wire_close_construction() {
     assert_eq!(
         OwnedCloseFrame::new(CloseCode::ABNORMAL, &"a".repeat(124)),
-        Err(crate::WsError::Refused(
-            crate::CallRefusal::CloseCodeNotSendable
+        Err(crate::ValueError::Invalid(
+            crate::InvalidControl::CloseCodeNotSendable
         ))
     );
     assert!(OwnedCloseFrame::new(CloseCode::ABNORMAL, "").is_err());

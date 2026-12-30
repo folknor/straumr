@@ -6,32 +6,36 @@ fn test_send_wrong_state_refused() {
     conn.send_text_fragment("a", false).unwrap();
     assert!(matches!(
         conn.send_text("b"),
-        Err(WsError::Refused(CallRefusal::FragmentInProgress {
+        Err(SendRefusal::FragmentInProgress {
             kind: MessageKind::Text
-        }))
+        })
     ));
     assert!(matches!(
         conn.send_binary_fragment(b"b", true),
-        Err(WsError::Refused(CallRefusal::OtherKindInProgress))
+        Err(SendRefusal::OtherKindInProgress)
     ));
     conn.send_text_fragment("c", true).unwrap();
     assert!(matches!(
         conn.close(CloseCode::NO_STATUS, ""),
-        Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
+        Err(crate::SendRefusal::Invalid(
+            crate::InvalidControl::CloseCodeNotSendable
+        ))
     ));
     let long = "x".repeat(124);
     assert!(matches!(
         conn.close(CloseCode::NORMAL, &long),
-        Err(WsError::Refused(CallRefusal::ReasonTooLong))
+        Err(crate::SendRefusal::Invalid(
+            crate::InvalidControl::ReasonTooLong
+        ))
     ));
     conn.close(CloseCode::NORMAL, "").unwrap();
     assert!(matches!(
         conn.close(CloseCode::NORMAL, ""),
-        Err(WsError::Refused(CallRefusal::CloseAlreadySent))
+        Err(SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
         conn.send_ping(b""),
-        Err(WsError::Refused(CallRefusal::CloseAlreadySent))
+        Err(SendRefusal::CloseAlreadySent)
     ));
 }
 
@@ -87,7 +91,7 @@ fn test_output_advance_compacts_written_prefix() {
     for _ in 0..(budget - conn.buffered_output()) / FRAME {
         conn.send_binary(&[3; 1000]).unwrap();
     }
-    assert_eq!(conn.send_binary(&[3; 1000]), Err(WsError::OutputFull));
+    assert_eq!(conn.send_binary(&[3; 1000]), Err(SendRefusal::Busy));
     assert!(conn.output().starts_with(&wire[written..]));
     assert!(conn.buffered_output() <= budget);
     assert!(
@@ -115,15 +119,15 @@ fn protocol_contract_prepared_frames_respect_recipient_limit() {
     let mut conn = Connection::server().with_limits(limits);
     let data = [1; 126];
     let large = crate::PreparedMessage::binary(&data);
-    assert!(matches!(
+    assert_eq!(
         conn.send_prepared(&large),
-        Err(WsError::Refused(_))
-    ));
+        Err(SendRefusal::PreparedFrameTooLarge)
+    );
     let (_, mut sender) = conn.poll_split().unwrap();
-    assert!(matches!(
+    assert_eq!(
         sender.send_prepared(&large),
-        Err(WsError::Refused(_))
-    ));
+        Err(SendRefusal::PreparedFrameTooLarge)
+    );
     assert_eq!(conn.buffered_output(), 0);
     assert_eq!(conn.stats().messages_out, 0);
     let split = crate::PreparedMessage::binary_with(&data, &limits);
@@ -225,9 +229,9 @@ fn ping_mask_failure_is_visible_and_does_not_spin() {
     conn.on_time(Millis(0)).unwrap();
     assert_eq!(
         conn.on_time(Millis(1)),
-        Ok(Tick::PingFailed(WsError::RandomUnavailable(RngError::Os(
-            9
-        ))))
+        Ok(Tick::PingFailed(SendRefusal::RandomUnavailable(
+            RngError::Os(9)
+        )))
     );
     assert!(conn.is_open());
     assert_eq!(conn.next_deadline(), None);
@@ -243,7 +247,7 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();
         assert_eq!(error, WsError::ReplyMaskUnavailable(RngError::Os(9)));
-        assert_eq!(error.close_code(), Some(CloseCode::ABNORMAL));
+        assert_eq!(error.close_code(), CloseCode::ABNORMAL);
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
         assert!(matches!(conn.poll(), Ok(Event::Closed)));

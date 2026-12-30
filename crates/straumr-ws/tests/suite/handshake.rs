@@ -8,7 +8,7 @@ use crate::common;
 use proptest::prelude::*;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, ConfigError, HeadReader, OriginPolicy, PeerError,
-    RequestRefusal, ResponseRejected, ServerHandshake, WsError, accept_key,
+    RequestRefusal, ResponseRejected, ServerHandshake, accept_key,
 };
 
 #[test]
@@ -19,11 +19,11 @@ fn entropy_failure_is_reported_at_construction() {
     let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
         ClientHandshake::try_with_entropy(std::sync::Arc::clone(&fail)),
-        Err(WsError::RandomUnavailable(error)) if error == cause
+        Err(error) if error == cause
     ));
     assert!(matches!(
         straumr_ws::Connection::try_client_with_entropy(fail),
-        Err(WsError::RandomUnavailable(error)) if error == cause
+        Err(error) if error == cause
     ));
 }
 
@@ -927,12 +927,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     let recovered = Upgrade::recover(Box::new(connection)).unwrap();
     assert_eq!(recovered.limits().max_message(), 8192);
     let wrong = Upgrade::recover(Box::new(straumr_ws::Connection::server())).unwrap_err();
-    assert!(
-        wrong
-            .get_ref()
-            .unwrap()
-            .is::<straumr_ws::WrongUpgradeState>()
-    );
+    assert_eq!(wrong, straumr_ws::WrongUpgradeState);
     assert!(Upgrade::recover(Box::new(())).is_err());
     assert!(Upgrade::recover(Box::new(straumr_test_ws::client([7; 32]))).is_err());
 }

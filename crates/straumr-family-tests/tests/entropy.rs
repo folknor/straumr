@@ -16,7 +16,7 @@ use straumr_diagnostics::Event;
 use straumr_http::{Body, Dispatch, Multipart, Request};
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
-use straumr_ws::{ClientHandshake, ClientOpening, WsError};
+use straumr_ws::{ClientHandshake, ClientOpening};
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
@@ -167,7 +167,7 @@ fn exercise() {
     assert_eq!(told(), [Event::EntropyUnavailable]);
     let masks = straumr_ws::Connection::try_client_with_entropy(Arc::clone(&source)).unwrap_err();
     assert_eq!(told(), [Event::EntropyUnavailable]);
-    assert_eq!(masks, WsError::RandomUnavailable(RngError::Os(5)));
+    assert_eq!(masks, RngError::Os(5));
     let (session, name) = upload(&source);
     assert_eq!(told(), [Event::SftpUploadEntropyUnavailable { session }]);
     let error: [&(dyn StdError + 'static); 4] = [&http, &nonce, &masks, &name];

@@ -1,7 +1,7 @@
 //! Wiped storage shared by openings and frame processing. Mutable access stops at the slice so
 //! no caller can accidentally reallocate a buffer with live bytes.
 
-use crate::WsError;
+use crate::AllocationFailed;
 use core::ops::{Deref, DerefMut};
 use straumr_crypto::Zeroizing;
 
@@ -37,12 +37,16 @@ impl DerefMut for WipedVec {
 impl WipedVec {
     /// Keep an opening buffer bounded by the direction's cumulative head
     /// allowance, including at most one trailing server read.
-    pub(crate) fn append_head(&mut self, bytes: &[u8], limit: usize) -> Result<(), WsError> {
+    pub(crate) fn append_head(
+        &mut self,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<(), AllocationFailed> {
         let need = self
             .len()
             .checked_add(bytes.len())
             .filter(|&n| n <= limit)
-            .ok_or(WsError::AllocationFailed)?;
+            .ok_or(AllocationFailed)?;
         if need > self.capacity() {
             let target = self.capacity().saturating_mul(2).clamp(need, limit);
             self.move_to(replacement(need, target)?);
@@ -122,11 +126,11 @@ impl Deref for WipedText {
 }
 
 impl WipedText {
-    pub(crate) fn with_room(capacity: usize) -> Result<Self, WsError> {
+    pub(crate) fn with_room(capacity: usize) -> Result<Self, AllocationFailed> {
         // budget: caller
         let mut text = String::new();
         text.try_reserve_exact(capacity)
-            .map_err(|_| WsError::AllocationFailed)?;
+            .map_err(|_| AllocationFailed)?;
         Ok(Self(Zeroizing::new(text)))
     }
 
@@ -161,7 +165,7 @@ impl WipedText {
 }
 
 /// A speculative growth policy must never decide whether the required bytes fit.
-pub(crate) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsError> {
+pub(crate) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, AllocationFailed> {
     debug_assert!(wanted <= target);
     let mut fresh = Vec::new();
     // budget: caller: bounded by the respective queue, window or message limit
@@ -169,7 +173,7 @@ pub(crate) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsErr
         fresh
             // budget: caller
             .try_reserve_exact(wanted)
-            .map_err(|_| WsError::AllocationFailed)?;
+            .map_err(|_| AllocationFailed)?;
     }
     Ok(fresh)
 }

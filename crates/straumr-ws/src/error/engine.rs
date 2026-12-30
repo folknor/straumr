@@ -1,15 +1,8 @@
 use super::*;
 
-/// Why a connection failed, or why a call was refused.
-///
-/// Two kinds, told apart by [`close_code`](WsError::close_code):
-///
-/// - **Connection failures** (`Some(code)`): the peer broke the protocol, a
-///   budget was exceeded, or the transport ended early. The connection fails
-///   as RFC 6455 section 7.1.7 requires: it queues a Close frame with that
-///   code (except for 1006, which is never sent), stops reading, and reports
-///   the error once. Flush the output, then close the socket.
-/// - **Refused calls** (`None`): the call did nothing and the connection is unchanged.
+/// A terminal WebSocket failure. Flush any queued output if the transport
+/// still permits it, then close the socket. Status 1006 is never sent.
+/// Sends return [`SendRefusal`]. Copying a validated event can only return [`AllocationFailed`].
 ///
 /// # Examples
 ///
@@ -21,7 +14,7 @@ use super::*;
 /// assert_eq!(conn.feed(&[0x81, 0x02, b'h', b'i']), 4);
 /// let err = conn.poll().unwrap_err();
 /// assert_eq!(err, WsError::UnmaskedFrame);
-/// assert_eq!(err.close_code(), Some(CloseCode::PROTOCOL_ERROR));
+/// assert_eq!(err.close_code(), CloseCode::PROTOCOL_ERROR);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,7 +27,7 @@ pub enum WsError {
     /// A control frame (close, ping, pong) without FIN. Close code 1002.
     FragmentedControl,
     /// A received control frame with a payload over 125 bytes. Close code
-    /// 1002. Encoding an oversized control returns [`CallRefusal::ControlTooLong`].
+    /// 1002. Oversized local controls fail validation with [`InvalidControl::ControlTooLong`].
     ControlTooLong,
     /// A payload length not in its shortest encoding, or a 64-bit length
     /// with the most significant bit set. Close code 1002.
@@ -67,22 +60,10 @@ pub enum WsError {
     /// The peer closed the transport without a closing handshake. No Close
     /// frame can be sent; the status is 1006 (abnormal closure).
     UnexpectedEof,
-    /// A call was refused without changing the connection.
-    Refused(CallRefusal),
-    /// The random source failed during opening, setup or a send. The
-    /// operation queued nothing.
-    RandomUnavailable(RngError),
     /// A mandatory reply could not be masked. The connection failed
     /// without a Close frame (abnormal closure, 1006). Flush what was
     /// queued before, then close the transport.
     ReplyMaskUnavailable(RngError),
-    /// Refused: the send would take the pending output over
-    /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
-    /// queued. Write the output and retry once
-    /// [`buffered_output`](crate::Connection::buffered_output) has fallen,
-    /// or close by policy (1008, or 1013 Try Again Later): the peer is not
-    /// reading.
-    OutputFull,
     /// No byte arrived for the keepalive's idle timeout. A Close with 1001
     /// (Going Away) was queued; flush it with a short write deadline, then
     /// close the transport.
@@ -103,7 +84,7 @@ pub enum WsError {
     /// A connection buffer could not grow for input or for a reply, which ends
     /// the connection, with a 1011 Close when there is enough memory to queue it.
     /// A send that finds no memory is refused with
-    /// [`CallRefusal::AllocationFailed`].
+    /// [`SendRefusal::AllocationFailed`].
     AllocationFailed,
 }
 
@@ -111,30 +92,23 @@ impl WsError {
     /// For a connection failure, its status code: the code of the Close
     /// frame to send if possible, or 1006 for abnormal closure (EOF,
     /// close or write timeout, or failure to obtain a mandatory reply's mask).
-    /// `None` for a refused call, which leaves the connection unchanged.
     ///
     /// # Examples
     ///
     /// ```
     /// use straumr_ws::{CloseCode, WsError};
     ///
-    /// assert_eq!(WsError::InvalidUtf8.close_code(), Some(CloseCode::INVALID_PAYLOAD));
-    /// assert_eq!(WsError::FrameTooLarge.close_code(), Some(CloseCode::MESSAGE_TOO_BIG));
-    /// assert_eq!(WsError::UnexpectedEof.close_code(), Some(CloseCode::ABNORMAL));
-    /// assert_eq!(WsError::Refused(straumr_ws::CallRefusal::ReasonTooLong).close_code(), None);
+    /// assert_eq!(WsError::InvalidUtf8.close_code(), CloseCode::INVALID_PAYLOAD);
+    /// assert_eq!(WsError::FrameTooLarge.close_code(), CloseCode::MESSAGE_TOO_BIG);
+    /// assert_eq!(WsError::UnexpectedEof.close_code(), CloseCode::ABNORMAL);
     /// ```
     #[must_use]
-    pub const fn close_code(&self) -> Option<CloseCode> {
-        match self {
-            Self::CloseTimeout | Self::WriteTimeout => Some(CloseCode::ABNORMAL),
-            other => match other.engine_failure() {
-                Some(failure) => Some(failure.status),
-                None => None,
-            },
-        }
+    pub const fn close_code(&self) -> CloseCode {
+        self.disposition().0
     }
 
-    pub(crate) const fn engine_failure(self) -> Option<EngineFailure> {
+    // Transport deadlines have their own diagnostics in the driver.
+    pub(crate) const fn disposition(self) -> (CloseCode, Option<straumr_diagnostics::WsFailure>) {
         use straumr_diagnostics::WsFailure as Cause;
         let (status, cause) = match self {
             Self::ReservedBits
@@ -156,30 +130,9 @@ impl WsError {
             Self::IdleTimeout => (CloseCode::GOING_AWAY, Cause::IdleTimeout),
             Self::MessageTimeout => (CloseCode::POLICY_VIOLATION, Cause::MessageTimeout),
             Self::AllocationFailed => (CloseCode::INTERNAL_ERROR, Cause::AllocationFailed),
-            Self::CloseTimeout
-            | Self::WriteTimeout
-            | Self::Refused(_)
-            | Self::RandomUnavailable(_)
-            | Self::OutputFull => return None,
+            Self::CloseTimeout | Self::WriteTimeout => return (CloseCode::ABNORMAL, None),
         };
-        Some(EngineFailure {
-            error: self,
-            status,
-            cause,
-        })
-    }
-}
-
-/// Only the exhaustive disposition above can authorize a terminal engine transition.
-pub(crate) struct EngineFailure {
-    pub(crate) error: WsError,
-    status: CloseCode,
-    pub(crate) cause: straumr_diagnostics::WsFailure,
-}
-
-impl EngineFailure {
-    pub(crate) fn reply(&self) -> Option<CloseCode> {
-        self.status.is_sendable().then_some(self.status)
+        (status, Some(cause))
     }
 }
 
@@ -201,12 +154,7 @@ impl fmt::Display for WsError {
             Self::InvalidClosePayload => "close frame payload of one byte",
             Self::InvalidCloseCode => "close status code not allowed on the wire",
             Self::UnexpectedEof => "transport closed without a closing handshake",
-            Self::Refused(reason) => return fmt::Display::fmt(reason, f),
-            Self::RandomUnavailable(_) => {
-                "could not obtain random bytes for a nonce or masking key"
-            }
             Self::ReplyMaskUnavailable(_) => "could not mask a mandatory reply",
-            Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the connection did not finish closing within the close timeout",
             Self::MessageTimeout => "a message stayed incomplete past the message timeout",
@@ -223,7 +171,7 @@ where
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::RandomUnavailable(error) | Self::ReplyMaskUnavailable(error) => Some(error),
+            Self::ReplyMaskUnavailable(error) => Some(error),
             _ => None,
         }
     }

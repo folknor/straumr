@@ -642,9 +642,9 @@ proptest! {
                 }
             };
             if let Some(fits) = expected {
-                prop_assert_eq!(r != Err(WsError::OutputFull), fits);
+                prop_assert_eq!(!matches!(r,Err(straumr_ws::SendRefusal::Busy | straumr_ws::SendRefusal::TooLarge{..})), fits);
             }
-            if r == Err(WsError::OutputFull) {
+            if r.is_err() {
                 prop_assert_eq!(conn.output(), &before[..], "a refused send changes nothing");
             }
             prop_assert!(conn.buffered_output() as u64 <= budget + Limits::CONTROL_HEADROOM);

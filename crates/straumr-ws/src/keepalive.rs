@@ -285,7 +285,7 @@ pub enum Tick {
     /// Output had no room. Wait for input before trying again.
     PingFull,
     /// The attempt failed locally. The connection remains usable.
-    PingFailed(crate::WsError),
+    PingFailed(crate::SendRefusal),
 }
 
 /// Map an adopted engine's last sample onto the driver's monotonic clock.

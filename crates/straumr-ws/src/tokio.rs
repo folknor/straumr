@@ -323,7 +323,7 @@ impl<S> Core<S> {
         self.driver.sendable(now)?;
         Item::Message(item)
             .queue(&mut self.driver.conn, now)
-            .map_err(Error::refused)
+            .map_err(Error::from)
     }
 
     fn elapsed(&self) -> Duration {
@@ -581,14 +581,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let conn = &mut driver.conn;
             let queued = conn.buffered_output();
             if let Some(item) = item {
+                // A send that exceeds the budget can never benefit from waiting
+                // for the transport. Let the engine return the precise refusal.
+                let limits = conn.limits();
+                let size = item.size(conn.role(), limits);
                 if item.is_close()
                     || queued == 0
-                    || queued.saturating_add(item.size(conn.role(), conn.limits()))
-                        <= conn.limits().send_ahead()
+                    || !limits.accepts_output(size as u64)
+                    || queued.saturating_add(size) <= limits.send_ahead()
                 {
                     match item.queue(conn, now) {
-                        Err(WsError::OutputFull) if queued > 0 => {}
-                        result => return Ok(result.map_err(Error::refused)),
+                        Err(crate::SendRefusal::Busy) if queued > 0 => {}
+                        result => return Ok(result.map_err(Error::from)),
                     }
                 }
             } else if queued == 0 {
@@ -648,7 +652,7 @@ impl Item<'_> {
         }
     }
 
-    fn queue(&self, conn: &mut Connection, now: Duration) -> Result<(), WsError> {
+    fn queue(&self, conn: &mut Connection, now: Duration) -> Result<(), crate::SendRefusal> {
         conn.enqueue_at(now, |conn| match self {
             Self::Message(m) => conn.send(m),
             Self::Prepared(m) => conn.send_prepared(m),
@@ -1068,8 +1072,8 @@ macro_rules! sending {
             /// # Errors
             ///
             /// [`Error::Closed`] after a Close; [`Error::Io`] once the stream
-            /// failed; [`Error::Protocol`] with
-            /// [`WsError::OutputFull`] for a message larger than
+            /// failed; [`Error::Send`] with
+            /// [`crate::SendRefusal::TooLarge`] for a message larger than
             /// [`Limits::max_output`](crate::Limits::max_output).
             ///
             /// # Examples
@@ -1142,7 +1146,7 @@ macro_rules! sending {
             /// # Errors
             ///
             /// [`Error::Closed`] if the connection is already closing;
-            /// [`Error::Protocol`] for a code or reason that may not be sent;
+            /// [`Error::Send`] for a code or reason that may not be sent;
             /// [`Error::Io`].
             ///
             /// # Examples

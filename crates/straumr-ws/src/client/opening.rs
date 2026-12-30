@@ -1,6 +1,6 @@
 use crate::{
-    ClientHandshake, Connection, Error, HeadReadError, OpeningResponse, ResponseRejected, WsError,
-    head, memory::WipedVec,
+    ClientHandshake, Connection, Error, HeadReadError, OpeningResponse, ResponseRejected, head,
+    memory::WipedVec,
 };
 use std::sync::Arc;
 use straumr_crypto::{Zeroizing, rng::EntropySource};
@@ -167,13 +167,13 @@ impl core::fmt::Debug for Opened<'_> {
 
 pub(crate) enum Preparation {
     Config(crate::ConfigError),
-    Setup(WsError),
+    Setup(straumr_crypto::rng::RngError),
 }
 impl From<Preparation> for Error {
     fn from(error: Preparation) -> Self {
         match error {
             Preparation::Config(e) => Self::Config(e),
-            Preparation::Setup(e) => Self::Protocol(e),
+            Preparation::Setup(e) => Self::Setup(e),
         }
     }
 }
@@ -208,7 +208,7 @@ impl ClientOpening {
     /// # Errors
     ///
     /// Returns [`Error::Config`] for an invalid request
-    /// and [`Error::Protocol`] if masking entropy is unavailable.
+    /// and [`Error::Setup`] if masking entropy is unavailable.
     pub fn new(
         handshake: ClientHandshake,
         destination: crate::Destination<'_>,
@@ -257,7 +257,7 @@ impl ClientOpening {
     fn prepare(
         handshake: ClientHandshake,
         destination: crate::Destination<'_>,
-        connect: impl FnOnce(&ClientHandshake) -> Result<Connection, WsError>,
+        connect: impl FnOnce(&ClientHandshake) -> Result<Connection, straumr_crypto::rng::RngError>,
     ) -> Result<Self, Preparation> {
         let mut request = Zeroizing::default();
         handshake

@@ -218,19 +218,14 @@ impl<S> Shared<S> {
             return Err(io::Error::other(cause).into());
         }
         if !matches!(parked.admission, Admission::Vacant) {
-            return Err(Error::Protocol(WsError::OutputFull));
+            return Err(Error::Send(crate::SendRefusal::Busy));
         }
         // OwnedCloseFrame already checked the code and reason, in that order,
         // and fits the Close headroom. Only the writer checks initiation
         // for this role, so a server's 1010 refusal can still be deferred.
-        match message {
-            Message::Close(_) => {}
-            _ if Item::Message(message).size(self.role, &self.limits) as u64
-                > self.limits.max_output() =>
-            {
-                return Err(Error::Protocol(WsError::OutputFull));
-            }
-            _ => {}
+        if !matches!(message, Message::Close(_)) {
+            let size = Item::Message(message).size(self.role, &self.limits);
+            self.limits.check_send_size(size)?;
         }
         Ok(())
     }
@@ -602,8 +597,8 @@ mod tests {
                     .receive(&mut cx, |_, _| {
                         assert!(matches!(
                             send.start_send_unpin(Message::text("refused")),
-                            Err(Error::Protocol(WsError::Refused(
-                                crate::CallRefusal::CloseCodeNotSendable
+                            Err(Error::Send(crate::SendRefusal::Invalid(
+                                crate::InvalidControl::CloseCodeNotSendable
                             )))
                         ));
                         Poll::Ready(())

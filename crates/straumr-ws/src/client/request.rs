@@ -5,7 +5,7 @@ use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
 
 use crate::{
-    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, WsError, accept_key,
+    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, accept_key,
     conn::settings::ConnectionSettings,
     grammar::{self, Subprotocol, check_extra},
     keys::{EncodedNonce, Nonce, opening_nonce},
@@ -94,7 +94,7 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`WsError::RandomUnavailable`].
+    /// [`straumr_crypto::rng::RngError`].
     ///
     /// # Examples
     ///
@@ -103,7 +103,7 @@ impl ClientHandshake {
     /// assert_eq!(client.key().len(), 24);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_new() -> Result<Self, WsError> {
+    pub fn try_new() -> Result<Self, straumr_crypto::rng::RngError> {
         Ok(Self::with_nonce(opening_nonce(&OsRng)?))
     }
 
@@ -111,8 +111,10 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// Returns [`WsError::RandomUnavailable`] with the entropy source's error.
-    pub fn try_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+    /// Returns [`straumr_crypto::rng::RngError`] with the entropy source's error.
+    pub fn try_with_entropy(
+        source: Arc<dyn EntropySource>,
+    ) -> Result<Self, straumr_crypto::rng::RngError> {
         Self::template().renewed(source)
     }
 
@@ -155,7 +157,7 @@ impl ClientOptions {
     pub(crate) fn renewed(
         &self,
         fallback: Arc<dyn EntropySource>,
-    ) -> Result<ClientHandshake, WsError> {
+    ) -> Result<ClientHandshake, straumr_crypto::rng::RngError> {
         let source = self
             .source
             .as_ref()
@@ -497,7 +499,7 @@ impl<K> ClientRequest<K> {
     ///
     /// # Errors
     ///
-    /// [`WsError::RandomUnavailable`].
+    /// [`straumr_crypto::rng::RngError`].
     ///
     /// # Examples
     ///
@@ -515,14 +517,14 @@ impl<K> ClientRequest<K> {
     /// assert_eq!(conn.output()[1] & 0x80, 0x80); // masked
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn connection(&self) -> Result<Connection, crate::WsError> {
+    pub fn connection(&self) -> Result<Connection, straumr_crypto::rng::RngError> {
         self.numbered_connection(crate::conn::fresh_id())
     }
 
     pub(crate) fn numbered_connection(
         &self,
         id: crate::conn::Id,
-    ) -> Result<Connection, crate::WsError> {
+    ) -> Result<Connection, straumr_crypto::rng::RngError> {
         let source = self.source.as_ref().map_or_else(
             // budget: fixed
             || Arc::new(OsRng) as Arc<dyn EntropySource>,

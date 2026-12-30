@@ -1,6 +1,6 @@
 use super::lifecycle::{Phase, TransportEnd};
 use crate::{
-    CallRefusal, CloseCode, Keepalive, MessageKind, Millis, Tick,
+    CloseCode, Keepalive, MessageKind, Millis, SendRefusal, Tick, WsError,
     frame::{FrameHeader, Opcode, apply_mask},
 };
 use core::time::Duration;

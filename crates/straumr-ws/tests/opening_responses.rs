@@ -251,7 +251,10 @@ fn test_tcp_opening_deadline() {
     assert!(error.is_timeout());
     assert_eq!(
         error.interruption(),
-        Some(straumr_ws::Interruption::OpeningExpired)
+        Some(straumr_ws::Interruption {
+            resume: straumr_ws::Resume::RestartOpening,
+            cause: straumr_ws::InterruptionCause::Timeout
+        })
     );
 }
 
@@ -271,7 +274,10 @@ async fn test_tokio_opening_deadline() {
     assert!(error.is_timeout());
     assert_eq!(
         error.interruption(),
-        Some(straumr_ws::Interruption::OpeningExpired)
+        Some(straumr_ws::Interruption {
+            resume: straumr_ws::Resume::RestartOpening,
+            cause: straumr_ws::InterruptionCause::Timeout
+        })
     );
     assert!(start.elapsed() >= limit);
 }
@@ -669,7 +675,7 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
 
 #[test]
 fn client_opening_terminal_results_and_budget() {
-    use straumr_ws::{ClientOpening, ResponseRejected, WsError};
+    use straumr_ws::{ClientOpening, ResponseRejected};
     const MOST: usize = ClientHandshake::DEFAULT_MAX_RESPONSE_HEAD;
 
     let new = || {
@@ -717,12 +723,7 @@ fn client_opening_terminal_results_and_budget() {
             Ok(())
         });
         let result = ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", source);
-        assert!(matches!(
-            result,
-            Err(Error::Protocol(WsError::RandomUnavailable(
-                RngError::Unavailable
-            )))
-        ));
+        assert!(matches!(result, Err(Error::Setup(RngError::Unavailable))));
     }
 }
 

@@ -123,6 +123,12 @@ stream and any leftover bytes to `WebSocket::from_upgraded`.
 
 ## Errors
 
+Only a failed WebSocket has a close code. The engine returns `WsError` for that
+case and the drivers wrap it in `Error::Protocol`. A `SendRefusal` queues nothing.
+Drain pending output before retrying `Busy`. A `TooLarge` send exceeds the limit
+even when the queue is empty. If `Event::to_message` returns `AllocationFailed`,
+the borrowed event is still available and the connection is unchanged.
+
 Each error describes one layer, so `error.to_string()` leaves out what caused it.
 `WithCauses` prints it with every cause behind it:
 

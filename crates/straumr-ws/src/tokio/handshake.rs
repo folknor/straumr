@@ -180,7 +180,7 @@ fn by_default() -> Result<Cutoff, Error> {
 /// # Errors
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over, [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
-/// [`Error::Protocol`] if the random source fails. If the request cannot be written, the server has
+/// [`Error::Setup`] if the random source fails. If the request cannot be written, the server has
 /// up to a second to say why, and its refusal is the error then.
 ///
 /// # Examples

@@ -116,7 +116,7 @@ struct QueueBytes(u64);
 /// 1009. The frame budget is that of a message until it is set, because most
 /// peers send a message as one frame, whatever its size. A send that would take the
 /// pending output over its budget is
-/// refused with [`WsError::OutputFull`](crate::WsError::OutputFull), and
+/// refused with [`crate::SendRefusal::Busy`] or [`crate::SendRefusal::TooLarge`], and
 /// changes nothing.
 ///
 /// # Examples
@@ -171,6 +171,17 @@ impl Limits {
     }
     pub(crate) fn accepts_output(&self, n: u64) -> bool {
         n <= self.output.0
+    }
+
+    pub(crate) fn check_send_size(&self, size: usize) -> Result<(), crate::SendRefusal> {
+        if self.accepts_output(size as u64) {
+            Ok(())
+        } else {
+            Err(crate::SendRefusal::TooLarge {
+                size,
+                limit: self.max_output(),
+            })
+        }
     }
 
     /// Extra output bytes reserved for automatic frames and the Close.
@@ -337,7 +348,7 @@ impl Limits {
 
     /// Sets the pending-output budget: a send that would take the bytes
     /// waiting for the transport over it is refused with
-    /// [`WsError::OutputFull`](crate::WsError::OutputFull). Keepalive Pings also have to fit this budget,
+    /// [`crate::SendRefusal::Busy`] or [`crate::SendRefusal::TooLarge`]. Keepalive Pings also have to fit this budget,
     /// counting all pending bytes, because they can wait for the next interval.
     /// Automatic Pongs and the Close may use [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes, so a connection whose peer stopped reading can
     /// still answer and close. `u64::MAX`
@@ -346,13 +357,13 @@ impl Limits {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{Connection, Limits, WsError};
+    /// use straumr_ws::{Connection, Limits, SendRefusal};
     ///
     /// let mut conn = Connection::server().with_limits(Limits::new().with_max_output(1024));
     /// conn.send_binary(&[0; 1000])?;
-    /// assert_eq!(conn.send_binary(&[0; 100]), Err(WsError::OutputFull));
+    /// assert_eq!(conn.send_binary(&[0; 100]), Err(SendRefusal::Busy));
     /// conn.close(straumr_ws::CloseCode::GOING_AWAY, "slow reader")?; // the headroom
-    /// # Ok::<(), WsError>(())
+    /// # Ok::<(), SendRefusal>(())
     /// ```
     #[must_use]
     pub const fn with_max_output(mut self, bytes: u64) -> Self {

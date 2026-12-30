@@ -293,7 +293,7 @@ impl Driver {
             if self.pending()
                 && self.output.abandoned.is_none()
                 && let Err(e) = self.drain(now, turn)?
-                && e.is_timeout()
+                && e.interruption().is_some()
             {
                 return Ok(Err(e));
             }
@@ -302,7 +302,7 @@ impl Driver {
         let failure = match self.drain(now, turn)? {
             Err(e)
                 if turn.is_blocking()
-                    && e.is_timeout()
+                    && e.interruption().is_some()
                     && matches!(self.delivery, Delivery::Last(Ok(_))) =>
             {
                 return Ok(Err(e));

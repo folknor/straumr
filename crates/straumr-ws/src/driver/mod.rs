@@ -8,7 +8,7 @@ use std::{io, task::Poll, time::Duration};
 use straumr_time::{LAST_ANSWER_TIME, is_news_of_loss, over};
 
 use crate::{
-    Interruption, IoFailure, IoOperation, OwnedCloseFrame,
+    IoFailure, IoOperation, OwnedCloseFrame, Resume,
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
     error::{Error, WsError, explanation, is_timeout},
@@ -31,8 +31,8 @@ impl Connection {
     pub(crate) fn enqueue_at(
         &mut self,
         now: Duration,
-        send: impl FnOnce(&mut Self) -> Result<(), WsError>,
-    ) -> Result<(), WsError> {
+        send: impl FnOnce(&mut Self) -> Result<(), crate::SendRefusal>,
+    ) -> Result<(), crate::SendRefusal> {
         send(self)?;
         if self.state() == State::Closing {
             self.start_ending(now);
@@ -190,13 +190,13 @@ pub(crate) struct Attempts {
 impl Attempts {
     pub(crate) fn interrupted(&self, op: IoOperation, e: io::Error) -> Error {
         let resume = if self.call == Call::Finish {
-            Interruption::ResumeTeardown
+            Resume::Teardown
         } else if op == IoOperation::Read {
-            Interruption::RetryRead
+            Resume::RetryRead
         } else {
-            Interruption::FlushAccepted
+            Resume::FlushAccepted
         };
-        Error::interrupted(op, e, resume)
+        Error::stream_error(op, e, resume)
     }
 
     pub(crate) fn set_bounded(&mut self, bounded: bool) {
@@ -540,7 +540,7 @@ impl Driver {
         if self.sendable(now).is_ok()
             && let Err(e) = self.conn.enqueue_at(now, |conn| conn.close(code, reason))
         {
-            return Ok(Err(Error::refused(e)));
+            return Ok(Err(Error::from(e)));
         }
         self.drain(now, turn)
     }

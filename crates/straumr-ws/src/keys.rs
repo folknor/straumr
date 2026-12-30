@@ -15,7 +15,7 @@ use straumr_crypto::{
     rng::{EntropySource, RngError},
 };
 
-use crate::{WsError, tuning::OS_BATCH};
+use crate::tuning::OS_BATCH;
 
 pub(crate) type Nonce = [u8; 16];
 #[derive(PartialEq, Eq)]
@@ -121,9 +121,9 @@ fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngEr
     })
 }
 
-pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, WsError> {
+pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, RngError> {
     let mut nonce = Nonce::default();
-    fill_entropy(source, &mut nonce).map_err(WsError::RandomUnavailable)?;
+    fill_entropy(source, &mut nonce)?;
     Ok(nonce)
 }
 
@@ -134,10 +134,10 @@ pub(crate) struct MaskGen {
 }
 
 impl MaskGen {
-    pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+    pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, RngError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = Zeroizing::new(std::vec![0u8; OS_BATCH]);
-        fill_entropy(&*source, &mut pool).map_err(WsError::RandomUnavailable)?;
+        fill_entropy(&*source, &mut pool)?;
         Ok(Self {
             pool,
             used: 0,

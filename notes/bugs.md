@@ -21,43 +21,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## BUG-091 - `WsError` mixes a refused call, a failed connection and a failed value, and `close_code()` is wrong for some
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`error/engine.rs`. The documentation says: `close_code()` is `Some` for a connection that failed, `None` for a
-call that was refused. That contract is a run-time property of a flat enum, and it does not hold:
-
-| Value | What happened | `close_code()` |
-|---|---|---|
-| `AllocationFailed` from `Event::to_message`, `ControlPayload::new`, `OwnedCloseFrame::new`/`try_from` | A copy failed. No connection was touched, there may be none | `Some(1011)`: "the connection failed" |
-| `AllocationFailed` from `WipedVec::append_head` | An opening buffer, or a caller over the limit | `Some(1011)` |
-| `Refused(CallRefusal::AllocationFailed)` from `PreparedMessage::bounded` and sends (`unsent`) | The same event, spelled differently | `None` |
-| `RandomUnavailable` from an opening | There is no connection to be refused by | `None`, so `Error` prints "the WebSocket refused the call" |
-| `OutputFull` | A refused call | `None`, but not a `CallRefusal`, though everything else that is refused is |
-
-`Error`'s `Display` (`error.rs`) and the public documentation both branch on this. Inside the engine,
-`Writer::on_error` accepts any `WsError` and silently does *not* fail the connection when the value happens to
-be a refusal. `unsent()` exists only to translate one variant into the other, and
-`CloseTimeout`/`WriteTimeout` are patched into `close_code()` beside the function that is called "the exhaustive
-disposition" (`engine_failure`).
-
-Proposal, a clean break:
-
-- `Failure` (or `ConnectionFailure`): protocol violations, budgets, timeouts, EOF, reply mask, buffer growth.
-  Always has a `CloseCode` status, and is what `poll` and `on_time` return. `Writer::fail` takes only this.
-- `SendRefusal`: what a send can say: closed, failed, fragment in progress, output full, no memory, no mask.
-- `FrameError` for the raw codec in `frame.rs` (today `CallRefusal` carries `HeaderBufferShort`, `ReservedBits`,
-  `InvalidLength`, `FragmentedControl`, which no connection call can return).
-- `ControlTooLong`, close-frame construction and copies get their own small errors.
-- `advance_output` is the one call that can do both. Return the count error separately (`straumr_base::BadCount`,
-  which `commit` already uses; `advance_output` invents `CallRefusal::OutputCount` for the same fact), and let a
-  failure to append the owed Pong surface from the next `poll`, as an input allocation failure already does.
-
-`Error::refused` in `error/driver.rs`, a hand-written list of every `CallRefusal`, then becomes a two-arm match.
-
-**`close_code()` claims a failed connection** for a failed copy of an event or a control payload (this entry). An application that follows the documentation would close a healthy connection.
-
 ## BUG-013 - The default certificate profile gives a CA no key usage and no key identifiers
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*

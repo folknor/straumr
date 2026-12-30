@@ -1,7 +1,7 @@
 //! Connection phase, EOF and transport completion.
 
 use super::{Connection, Role, State, send::Writer};
-use crate::{CallRefusal, CloseCode, WsError};
+use crate::{CloseCode, SendRefusal, WsError};
 
 #[derive(Clone, Copy)]
 pub(super) enum InputEnd {
@@ -64,15 +64,15 @@ impl Phase {
         }
     }
 
-    pub(super) fn check_can_send(self) -> Result<(), WsError> {
+    pub(super) fn check_can_send(self) -> Result<(), SendRefusal> {
         match self {
             Phase::Open(_) => Ok(()),
             Phase::Closing(_)
             | Phase::Closed {
                 by: ClosedBy::PeerClose,
                 ..
-            } => Err(WsError::Refused(CallRefusal::CloseAlreadySent)),
-            Phase::Closed { .. } => Err(WsError::Refused(CallRefusal::ConnectionFailed)),
+            } => Err(SendRefusal::CloseAlreadySent),
+            Phase::Closed { .. } => Err(SendRefusal::ConnectionFailed),
         }
     }
 
@@ -125,7 +125,7 @@ impl Writer {
     pub(super) fn peer_close(&mut self, code: Option<CloseCode>) -> Result<(), WsError> {
         if self.session.phase.state() == State::Open {
             self.queue_close(code.map(|code| crate::CloseFrame { code, reason: "" }))
-                .map_err(|error| self.reply_mask_failed(error))?;
+                .map_err(|error| self.reply_failed(error))?;
         }
         self.end(ClosedBy::PeerClose);
         Ok(())
@@ -233,7 +233,7 @@ impl Connection {
     /// let n = server.output().len();
     /// server.advance_output(n).unwrap();
     /// assert!(server.should_close_transport());
-    /// # Ok::<(), straumr_ws::WsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn should_close_transport(&self) -> bool {

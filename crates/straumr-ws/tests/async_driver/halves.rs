@@ -313,12 +313,12 @@ async fn test_async_sink_contends_with_receive() {
             s.on_read = Some(Box::new(move || {
                 assert!(matches!(
                     send.start_send_unpin(Message::text("abc")),
-                    Err(Error::Protocol(WsError::OutputFull))
+                    Err(Error::Send(straumr_ws::SendRefusal::TooLarge { .. }))
                 ));
                 send.start_send_unpin(Message::text("ab")).unwrap();
                 assert!(matches!(
                     send.start_send_unpin(Message::text("cd")),
-                    Err(Error::Protocol(WsError::OutputFull))
+                    Err(Error::Send(straumr_ws::SendRefusal::Busy))
                 ));
                 assert!(
                     pin!(send.flush())

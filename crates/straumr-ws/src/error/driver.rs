@@ -45,9 +45,12 @@ pub enum Error {
     /// so its cause is there each time. For one of `straumr_tls::TlsStream` ask
     /// `tls::Error::of`, or with the `dial` feature `Error::tls`.
     Io(IoFailure),
-    /// The connection failed, with its Close frame sent if one could be; or
-    /// a call was refused.
+    /// The WebSocket connection failed.
     Protocol(WsError),
+    /// A send was refused without changing the connection.
+    Send(SendRefusal),
+    /// A nonce or initial masking keys could not be obtained during setup.
+    Setup(RngError),
     /// The server refused the request and attempted to write the refusal.
     Request(RequestRefusal),
     /// The client could not verify the server's response.
@@ -62,29 +65,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// The error of a send the engine refused.
-    pub(crate) fn refused(e: WsError) -> Self {
-        match e {
-            WsError::Refused(reason) => match reason {
-                CallRefusal::CloseAlreadySent | CallRefusal::ConnectionFailed => Self::Closed,
-                CallRefusal::OutputCount { .. }
-                | CallRefusal::ControlTooLong
-                | CallRefusal::CloseCodeNotSendable
-                | CallRefusal::FragmentedControl
-                | CallRefusal::InvalidLength
-                | CallRefusal::ReservedBits
-                | CallRefusal::ReasonTooLong
-                | CallRefusal::FragmentInProgress { .. }
-                | CallRefusal::OtherKindInProgress
-                | CallRefusal::ClientCannotSendPrepared
-                | CallRefusal::PreparedFrameTooLarge
-                | CallRefusal::HeaderBufferShort
-                | CallRefusal::AllocationFailed => Self::Protocol(e),
-            },
-            e => Self::Protocol(e),
-        }
-    }
-
     /// Whether the driver retired after a panic, and where it happened.
     #[must_use]
     pub fn aborted(&self) -> Option<DriverAborted> {
@@ -145,18 +125,35 @@ pub enum IoOperation {
 
 /// How to continue after an interrupted operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interruption {
+pub enum Resume {
     /// Retry the read. A recalled read supplies no evidence of silence.
     RetryRead,
     /// Output was accepted. Flush it without submitting the message again.
     FlushAccepted,
     /// Continue the same finish or shutdown call.
-    ResumeTeardown,
-    /// The stream yielded before the opening could finish. Start a new
-    /// opening on a fresh stream on a later turn.
-    OpeningDeferred,
-    /// The opening timed out. A new connection is required.
-    OpeningExpired,
+    Teardown,
+    /// Start a new opening on a fresh stream.
+    RestartOpening,
+}
+
+/// Why the driver yielded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptionCause {
+    /// The stream would block or a deadline expired.
+    Timeout,
+    /// A server asked the session to return control.
+    Recalled,
+    /// The operation was deferred until another turn.
+    Deferred,
+}
+
+/// Why a call stopped and how the caller can continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interruption {
+    /// The operation to try next.
+    pub resume: Resume,
+    /// What interrupted the operation.
+    pub cause: InterruptionCause,
 }
 
 /// A shared transport failure. Dereferencing borrows the original I/O error.
@@ -166,7 +163,7 @@ pub struct IoFailure {
     pub operation: IoOperation,
     /// The original error including any TLS or transport payload.
     pub source: Arc<io::Error>,
-    resume: Option<Interruption>,
+    interruption: Option<Interruption>,
 }
 impl std::ops::Deref for IoFailure {
     type Target = io::Error;
@@ -188,27 +185,29 @@ impl IoFailure {
         Self {
             operation,
             source: Arc::new(e),
-            resume: None,
+            interruption: None,
         }
     }
 }
 impl Error {
     pub(crate) fn opening(operation: IoOperation, e: io::Error) -> Self {
-        let resume = if is_timeout(&e) {
-            Some(Interruption::OpeningExpired)
-        } else {
-            straumr_time::is_deferred(&e).then_some(Interruption::OpeningDeferred)
-        };
-        let mut failure = IoFailure::new(operation, e);
-        failure.resume = resume;
-        Self::Io(failure)
+        Self::stream_error(operation, e, Resume::RestartOpening)
     }
     pub(crate) fn transport(operation: IoOperation, e: io::Error) -> Self {
         Self::Io(IoFailure::new(operation, e))
     }
-    pub(crate) fn interrupted(operation: IoOperation, e: io::Error, resume: Interruption) -> Self {
+    pub(crate) fn stream_error(operation: IoOperation, e: io::Error, resume: Resume) -> Self {
         let mut failure = IoFailure::new(operation, e);
-        failure.resume = Some(resume);
+        let cause = if straumr_time::is_recalled(&failure) {
+            InterruptionCause::Recalled
+        } else if straumr_time::is_deferred(&failure) {
+            InterruptionCause::Deferred
+        } else if is_timeout(&failure) {
+            InterruptionCause::Timeout
+        } else {
+            return Self::Io(failure);
+        };
+        failure.interruption = Some(Interruption { resume, cause });
         Self::Io(failure)
     }
     /// How to resume an interrupted blocking call. Protocol deadlines are terminal.
@@ -216,15 +215,15 @@ impl Error {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{Error,Interruption};
+    /// use straumr_ws::{Error, Resume};
     /// fn resume_output(error:&Error)->bool{
-    ///  error.interruption()==Some(Interruption::FlushAccepted)
+    ///  error.interruption().is_some_and(|i| i.resume == Resume::FlushAccepted)
     /// }
     /// ```
     #[must_use]
     pub fn interruption(&self) -> Option<Interruption> {
         match self {
-            Self::Io(e) => e.resume,
+            Self::Io(e) => e.interruption,
             _ => None,
         }
     }
@@ -257,5 +256,19 @@ impl From<ResponseRejected> for Error {
 impl From<ConfigError> for Error {
     fn from(e: ConfigError) -> Self {
         Self::Config(e)
+    }
+}
+
+impl From<RngError> for Error {
+    fn from(e: RngError) -> Self {
+        Self::Setup(e)
+    }
+}
+impl From<SendRefusal> for Error {
+    fn from(e: SendRefusal) -> Self {
+        match e {
+            SendRefusal::CloseAlreadySent | SendRefusal::ConnectionFailed => Self::Closed,
+            other => Self::Send(other),
+        }
     }
 }

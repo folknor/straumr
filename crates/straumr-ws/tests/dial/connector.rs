@@ -74,7 +74,6 @@ fn test_invalid_requests_dial_nothing() {
 
 #[test]
 fn nonce_and_mask_failures_precede_connect() {
-    use straumr_ws::WsError;
     use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
     let wrong = Wrong::default();
     let asked = Arc::clone(&wrong.0);
@@ -93,12 +92,7 @@ fn nonce_and_mask_failures_precede_connect() {
             &dialer,
             |e| {
                 assert!(
-                    matches!(
-                        e,
-                        DialError::ConnectionSetup(WsError::RandomUnavailable(
-                            RngError::Unavailable
-                        ))
-                    ),
+                    matches!(e, DialError::ConnectionSetup(RngError::Unavailable)),
                     "{e:?}"
                 );
             },

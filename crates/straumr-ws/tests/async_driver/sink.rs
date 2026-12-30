@@ -104,15 +104,24 @@ async fn test_async_queue_is_bounded() {
 #[tokio::test]
 async fn test_async_oversized_is_refused_not_failed() {
     let stream = Eager::default();
-    let conn = Connection::server().with_limits(Limits::new().with_max_output(1000));
+    let conn =
+        Connection::server().with_limits(Limits::new().with_max_output(1000).with_send_ahead(0));
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
     assert!(matches!(
         ws.feed(vec![0; 1000]).await,
-        Err(Error::Protocol(WsError::OutputFull))
+        Err(Error::Send(straumr_ws::SendRefusal::TooLarge { .. }))
     ));
     assert_eq!(ws.connection().buffered_output(), 0);
     assert_eq!(ws.connection().stats().messages_out, 0);
     ws.feed("small").await.unwrap();
+    assert!(matches!(
+        ws.feed(vec![0; 1000]).await,
+        Err(Error::Send(straumr_ws::SendRefusal::TooLarge {
+            size: 1004,
+            limit: 1000
+        }))
+    ));
+    assert!(stream.output().is_empty());
     ws.flush().await.unwrap();
     assert_eq!(stream.output(), server_frame(0x1, true, b"small"));
 }
@@ -161,7 +170,7 @@ async fn test_async_sink_readiness_survives_a_half_written_pong() {
     // The exemption is the Pongs', not the next message's.
     assert!(matches!(
         SinkExt::start_send_unpin(&mut send, Message::text("cd")),
-        Err(Error::Protocol(WsError::OutputFull))
+        Err(Error::Send(straumr_ws::SendRefusal::Busy))
     ));
 }
 
@@ -232,9 +241,9 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
     let (a, _b) = duplex(64);
     assert!(matches!(
         client(a).send_prepared(&PreparedMessage::text("x")).await,
-        Err(Error::Protocol(WsError::Refused(
-            straumr_ws::CallRefusal::ClientCannotSendPrepared
-        )))
+        Err(Error::Send(
+            straumr_ws::SendRefusal::ClientCannotSendPrepared
+        ))
     ));
 }
 

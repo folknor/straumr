@@ -854,18 +854,21 @@ setting that asks.
   had been used. A request that
   was given a pooled connection and never began on it has `connection_reused() == None`, with
   `ErrorKind::ConnectionClosed`.
-- **`straumr-ws`:** On the blocking driver, `Error::interruption()` tells the caller
-  whether to retry a read, flush accepted output, resume teardown or start
-  a new opening. An opening has consumed its stream, so a new one takes a fresh stream:
-  `OpeningExpired` says that its time was over, and `is_timeout()` holds for it. `OpeningDeferred`
-  says that the stream gave control back before that, as after a turn of interruptions, and then the
-  client does not look for a last answer of the server. `Error::Io` carries the operation and the original shared
-  error. A recalled read has no bearing on peer silence.
-  After `is_timeout()` on `read`,
-  `read_into`, `flush`, `finish`, `shutdown`, or `shutdown_with`, call the same method again. After
-  `is_timeout()` on `send`, `send_text`, `send_binary`, `ping`, or `close`, the
-  message was already accepted: call `flush()`, not `send` again (which can send
-  a second message) or `close` again (which returns `Error::Closed`). On Tokio,
+- **`straumr-ws`** gives a close code only for a terminal `WsError` (`Error::Protocol` in a driver).
+  A failed `Event::to_message` copy gives `AllocationFailed` and leaves the connection alone.
+  A refused send queues nothing. Drain pending output before retrying `SendRefusal::Busy`.
+  `SendRefusal::TooLarge` exceeds the budget even with an empty queue.
+  On the blocking driver, `Error::interruption()` gives both the next operation in
+  `resume` and the reason in `cause`. A server recall (`InterruptionCause::Recalled`)
+  says nothing about peer silence. `Resume::RestartOpening` needs a fresh stream.
+  `InterruptionCause::Timeout` covers a stream that would block and an expired deadline.
+  With `InterruptionCause::Deferred`, control returned early. During opening the client
+  then skips the final check for a server answer. `Error::Io` carries the operation and
+  original shared error. A recall can also satisfy `is_timeout()`, so use `cause` to
+  recognize it before retrying.
+  `Resume::RetryRead` and `Resume::Teardown` let you repeat the same call.
+  With `Resume::FlushAccepted` the message was already accepted. Call `flush()`.
+  Repeating `send` can send a second message. Repeating `close` returns `Error::Closed`. On Tokio,
   `feed` either queued the message or left the connection untouched, while a
   dropped `send` may have queued it already. So do not put a timeout around `send`:
   `with_write_timeout` ends the connection instead, and leaves nothing in doubt but what the

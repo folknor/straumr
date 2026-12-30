@@ -88,7 +88,7 @@ one number for all of them, `straumr_time::Budget::LIMIT`. This is an `Other` er
 `is_deferred`. Blocking TLS passes it through. Return control and resume on a later turn, since
 retrying in place could run forever. The opening of a WebSocket owns its stream and has nothing to
 resume. A deferral ends it at once, with no look for a last answer of the server: as a timeout if its
-deadline has passed by then, and else as `Interruption::OpeningDeferred`.
+deadline has passed by then, and otherwise with `Resume::RestartOpening` and `InterruptionCause::Deferred`.
 No empty read or lack of room was observed. An exchange whose last look and retry are both
 inconclusive returns `Exchanged::Deferred`. Neither carries a timeout mark.
 

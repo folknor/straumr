@@ -250,14 +250,14 @@ fn test_attack_http_bytes_after_upgrade_fail_1002() {
     let mut conn = Connection::server();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: chat.example\r\n\r\n");
     let e = conn.poll().unwrap_err();
-    assert_eq!(e.close_code(), Some(CloseCode::PROTOCOL_ERROR));
+    assert_eq!(e.close_code(), CloseCode::PROTOCOL_ERROR);
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
     // The Close with 1002 is queued.
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEA]);
     // And every later send is refused.
     assert!(matches!(
         conn.send_text("x"),
-        Err(WsError::Refused(straumr_ws::CallRefusal::ConnectionFailed))
+        Err(straumr_ws::SendRefusal::ConnectionFailed)
     ));
 }
 
@@ -463,7 +463,10 @@ fn test_attack_slow_message_idle_and_close_hang_time_out() {
 fn test_attack_slow_consumer_refused_at_budget_close_still_fits() {
     let mut conn = Connection::server().with_limits(Limits::new().with_max_output(4096));
     while conn.send_binary(&[0; 100]).is_ok() {}
-    assert_eq!(conn.send_binary(&[0; 100]), Err(WsError::OutputFull));
+    assert_eq!(
+        conn.send_binary(&[0; 100]),
+        Err(straumr_ws::SendRefusal::Busy)
+    );
     conn.close(CloseCode::TRY_AGAIN_LATER, "slow").unwrap();
     assert!(conn.buffered_output() as u64 <= 4096 + Limits::CONTROL_HEADROOM);
 }
@@ -531,7 +534,7 @@ fn test_attack_invalid_utf8_fails_1007() {
         let e = conn.poll().unwrap_err();
         assert_eq!(
             (e, e.close_code()),
-            (WsError::InvalidUtf8, Some(CloseCode::INVALID_PAYLOAD))
+            (WsError::InvalidUtf8, CloseCode::INVALID_PAYLOAD)
         );
     }
 }
@@ -582,7 +585,7 @@ fn test_attack_revoked_session_close_1008_mid_message_then_input_ignored() {
 fn test_attack_allocation_failure_closes_1011() {
     assert_eq!(
         WsError::AllocationFailed.close_code(),
-        Some(CloseCode::INTERNAL_ERROR)
+        CloseCode::INTERNAL_ERROR
     );
 }
 
@@ -597,11 +600,11 @@ fn test_attack_debug_and_display_leak_no_payload() {
     let debug = format!("{conn:?}");
     assert!(!debug.contains("secret"), "{debug}");
     for e in [
-        WsError::InvalidUtf8,
-        WsError::OutputFull,
-        WsError::AllocationFailed,
+        WsError::InvalidUtf8.to_string(),
+        straumr_ws::SendRefusal::Busy.to_string(),
+        WsError::AllocationFailed.to_string(),
     ] {
-        assert!(!e.to_string().contains("secret"));
+        assert!(!e.contains("secret"));
     }
     let message = straumr_ws::PreparedMessage::text("secret");
     assert!(format!("{message:?}").len() < 200);

@@ -178,26 +178,38 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
         rest = after;
         let before_out = conn.output().to_vec();
         let before_state = conn.state();
-        let result: Result<(), WsError> = match op % 14 {
-            0 => conn.send_text(&String::from_utf8_lossy(arg)),
-            1 => conn.send_binary(arg),
-            2 => conn.send_text_fragment("frag", op & 0x80 != 0),
-            3 => conn.send_binary_fragment(arg, op & 0x80 != 0),
-            4 => conn.send_ping(arg),
-            5 => conn.send_pong(arg),
-            6 => conn.close(CloseCode::new(u16::from(op) * 37 + 990), "bye"),
-            7 => conn.send_prepared(&prepared),
+        let result = match op % 14 {
+            0 => conn
+                .send_text(&String::from_utf8_lossy(arg))
+                .map_err(straumr_ws::Error::Send),
+            1 => conn.send_binary(arg).map_err(straumr_ws::Error::Send),
+            2 => conn
+                .send_text_fragment("frag", op & 0x80 != 0)
+                .map_err(straumr_ws::Error::Send),
+            3 => conn
+                .send_binary_fragment(arg, op & 0x80 != 0)
+                .map_err(straumr_ws::Error::Send),
+            4 => conn.send_ping(arg).map_err(straumr_ws::Error::Send),
+            5 => conn.send_pong(arg).map_err(straumr_ws::Error::Send),
+            6 => conn
+                .close(CloseCode::new(u16::from(op) * 37 + 990), "bye")
+                .map_err(straumr_ws::Error::Send),
+            7 => conn
+                .send_prepared(&prepared)
+                .map_err(straumr_ws::Error::Send),
             8 => {
                 if op & 0x80 != 0 {
                     conn.feed_all(arg);
                 } else {
                     let _outcome = conn.feed(arg);
                 }
-                conn.poll().map(drop)
+                conn.poll().map(drop).map_err(straumr_ws::Error::Protocol)
             }
             9 => {
                 now += u64::from(op);
-                conn.on_time(Millis(now)).map(drop)
+                conn.on_time(Millis(now))
+                    .map(drop)
+                    .map_err(straumr_ws::Error::Protocol)
             }
             10 => {
                 let excess = n > conn.output().len();
@@ -222,7 +234,7 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
         if result.is_ok() && conn.output().len() > before_out.len() {
             marks.reached("sent");
         }
-        if result.is_err_and(|e| e.close_code().is_none()) {
+        if matches!(result, Err(straumr_ws::Error::Send(_))) {
             assert_eq!(conn.output(), &before_out[..], "a refused call wrote");
             assert_eq!(conn.state(), before_state);
         }

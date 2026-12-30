@@ -12,9 +12,10 @@ mod call;
 mod driver;
 mod engine;
 mod opening;
-pub use call::CallRefusal;
-pub use driver::{DriverAborted, Error, Interruption, IoFailure, IoOperation};
-pub(crate) use engine::EngineFailure;
+pub use call::{AdvanceError, AllocationFailed, InvalidControl, SendRefusal, ValueError};
+pub use driver::{
+    DriverAborted, Error, Interruption, InterruptionCause, IoFailure, IoOperation, Resume,
+};
 pub use engine::WsError;
 pub use opening::{ConfigError, HeadReadError, RequestRefusal, ResponseRejected, UrlError};
 
@@ -24,7 +25,15 @@ pub use opening::{ConfigError, HeadReadError, RequestRefusal, ResponseRejected, 
 fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
     let known = straumr_base::plain!(error;
         Error,
+        AllocationFailed,
         WsError,
+        SendRefusal,
+        ValueError,
+        AdvanceError,
+        InvalidControl,
+        crate::frame::EncodeError,
+        crate::frame::DecodeError,
+        crate::WrongUpgradeState,
         RequestRefusal,
         ResponseRejected,
         ConfigError,
@@ -54,6 +63,8 @@ impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => f.debug_tuple("Io").field(&Shown::new(&**e, known)).finish(),
+            Self::Send(e) => f.debug_tuple("Send").field(e).finish(),
+            Self::Setup(e) => f.debug_tuple("Setup").field(e).finish(),
             Self::Protocol(e) => f.debug_tuple("Protocol").field(e).finish(),
             Self::Request(e) => f.debug_tuple("Request").field(e).finish(),
             Self::Response(e) => f.debug_tuple("Response").field(e).finish(),
@@ -93,14 +104,51 @@ pub(crate) fn explanation(error: Error) -> Option<Error> {
     }
 }
 
-/// What a client says of an answer that it could not verify. The peer is not to blame for a limit
-/// or allocation failure at this end.
-pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {
-    match why {
-        ResponseRejected::AllocationFailed => "cannot allocate opening storage",
-        ResponseRejected::HeadTooLarge(_) => TOO_LARGE,
-        ResponseRejected::HttpHead(error) if crate::head::exceeds_budget(*error) => TOO_LARGE,
-        _ => "the server's answer breaks the rules",
+/// What prevented verification of the opening response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResponseRejectionKind {
+    /// The client could not allocate storage.
+    Allocation,
+    /// The response exceeded a client limit.
+    Limit,
+    /// The response violated the protocol.
+    Protocol,
+}
+
+impl ResponseRejected {
+    /// Distinguish client resource limits from a protocol violation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{ResponseRejected, ResponseRejectionKind};
+    /// assert_eq!(ResponseRejected::AcceptMismatch.kind(), ResponseRejectionKind::Protocol);
+    /// ```
+    #[must_use]
+    pub const fn kind(&self) -> ResponseRejectionKind {
+        match self {
+            Self::AllocationFailed => ResponseRejectionKind::Allocation,
+            Self::HeadTooLarge(_) => ResponseRejectionKind::Limit,
+            Self::HttpHead(error) if crate::head::exceeds_budget(*error) => {
+                ResponseRejectionKind::Limit
+            }
+            Self::HttpHead(_)
+            | Self::MalformedHead
+            | Self::MissingUpgrade
+            | Self::MissingConnectionUpgrade
+            | Self::AcceptMismatch
+            | Self::UnexpectedExtension
+            | Self::InvalidProtocol => ResponseRejectionKind::Protocol,
+        }
+    }
+}
+impl ResponseRejectionKind {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Allocation => "cannot retain the server's answer",
+            Self::Limit => TOO_LARGE,
+            Self::Protocol => "the server's answer breaks the rules",
+        }
     }
 }
 
@@ -110,12 +158,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => f.write_str(e.operation.failure()),
-            Self::Protocol(e) if e.close_code().is_none() => {
-                f.write_str("the WebSocket refused the call")
-            }
+            Self::Send(_) => f.write_str("the WebSocket refused the call"),
+            Self::Setup(_) => f.write_str("could not obtain randomness for WebSocket setup"),
             Self::Protocol(_) => f.write_str("the WebSocket connection failed"),
             Self::Request(_) => f.write_str("the opening request was refused"),
-            Self::Response(e) => f.write_str(unverified(e)),
+            Self::Response(e) => f.write_str(e.kind().message()),
             Self::Config(_) => f.write_str("the handshake cannot be sent as configured"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Closed => f.write_str("the connection is closed"),
@@ -131,6 +178,8 @@ where
         match self {
             Self::Io(e) => Some(&**e),
             Self::Protocol(e) => Some(e),
+            Self::Setup(e) => Some(e),
+            Self::Send(e) => Some(e),
             Self::Request(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Config(e) => Some(e),
@@ -149,20 +198,20 @@ mod tests {
     fn test_ws_error_protocol_errors_map_to_close_codes() {
         assert_eq!(
             WsError::ReservedOpcode.close_code(),
-            Some(CloseCode::PROTOCOL_ERROR)
+            CloseCode::PROTOCOL_ERROR
         );
         assert_eq!(
             WsError::MessageTooLarge.close_code(),
-            Some(CloseCode::MESSAGE_TOO_BIG)
+            CloseCode::MESSAGE_TOO_BIG
         );
-        assert_eq!(
-            WsError::UnexpectedEof.close_code(),
-            Some(CloseCode::ABNORMAL)
-        );
-        assert_eq!(
-            WsError::Refused(CallRefusal::ReasonTooLong).close_code(),
-            None
-        );
+        for error in [
+            WsError::UnexpectedEof,
+            WsError::CloseTimeout,
+            WsError::WriteTimeout,
+        ] {
+            assert_eq!(error.close_code(), CloseCode::ABNORMAL);
+        }
+        assert!(matches!(Error::from(SendRefusal::Busy), Error::Send(_)));
     }
 
     #[test]
@@ -183,7 +232,9 @@ mod tests {
         for error in [
             Error::from(io::Error::from(io::ErrorKind::BrokenPipe)),
             Error::from(WsError::InvalidUtf8),
-            Error::from(WsError::OutputFull),
+            Error::from(SendRefusal::Busy),
+            Error::Setup(RngError::Unavailable),
+            Error::Response(ResponseRejected::AllocationFailed),
             Error::from(RequestRefusal::NotGet),
             Error::from(ResponseRejected::AcceptMismatch),
             Error::from(ResponseRejected::HeadTooLarge(crate::head::test_limit())),
@@ -197,6 +248,14 @@ mod tests {
     #[test]
     fn a_limit_of_this_end_is_no_fault_of_the_server() {
         use straumr_http_core::PeerError;
+        assert_eq!(
+            ResponseRejected::AllocationFailed.kind(),
+            ResponseRejectionKind::Allocation
+        );
+        assert_eq!(
+            ResponseRejected::AcceptMismatch.kind(),
+            ResponseRejectionKind::Protocol
+        );
         let says = |why| Error::from(why).to_string();
         assert_eq!(
             says(ResponseRejected::HeadTooLarge(crate::head::test_limit())),
@@ -206,6 +265,10 @@ mod tests {
         let many = [&b"GET / HTTP/1.1\r\n"[..], &b"a:\r\n".repeat(1 << 17)].concat();
         let many = scan.request(&many, many.len() + 1).unwrap_err();
         assert_eq!(many.limit(), Some(straumr_http_core::LimitKind::Headers));
+        assert_eq!(
+            ResponseRejected::HttpHead(many).kind(),
+            ResponseRejectionKind::Limit
+        );
         assert_eq!(says(ResponseRejected::HttpHead(many)), TOO_LARGE);
         let broken = says(ResponseRejected::HttpHead(PeerError::InvalidStatus));
         assert_eq!(broken, says(ResponseRejected::AcceptMismatch));
@@ -214,29 +277,26 @@ mod tests {
 
     #[test]
     fn driver_preserves_fragment_refusal() {
-        let reason = CallRefusal::FragmentInProgress {
+        let reason = SendRefusal::FragmentInProgress {
             kind: MessageKind::Text,
         };
         assert!(matches!(
-            Error::refused(WsError::Refused(reason)),
-            Error::Protocol(WsError::Refused(actual)) if actual == reason
+            Error::from(reason),
+            Error::Send(actual) if actual == reason
         ));
-        for reason in [CallRefusal::CloseAlreadySent, CallRefusal::ConnectionFailed] {
-            assert!(matches!(
-                Error::refused(WsError::Refused(reason)),
-                Error::Closed
-            ));
+        for reason in [SendRefusal::CloseAlreadySent, SendRefusal::ConnectionFailed] {
+            assert!(matches!(Error::from(reason), Error::Closed));
         }
     }
 
     #[test]
     fn test_errors_display_states_rule() {
         assert_eq!(
-            WsError::Refused(CallRefusal::ConnectionFailed).to_string(),
+            SendRefusal::ConnectionFailed.to_string(),
             "the connection failed"
         );
         assert_eq!(
-            WsError::Refused(CallRefusal::ReasonTooLong).to_string(),
+            InvalidControl::ReasonTooLong.to_string(),
             "close reason over 123 bytes"
         );
         assert!(

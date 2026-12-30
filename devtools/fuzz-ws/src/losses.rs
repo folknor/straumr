@@ -17,7 +17,7 @@ use std::{
 use straumr_fuzz_engine::{Marks, Seed, Target, wire::Way};
 use straumr_test_ws::client;
 use straumr_ws::{
-    CloseCode, Connection, Error, Interruption, Keepalive, Message, WsError, blocking,
+    CloseCode, Connection, Error, Keepalive, Message, Resume, WsError, blocking,
     frame::{FrameHeader, Opcode, apply_mask},
     tokio as ws,
 };
@@ -210,7 +210,7 @@ impl Dialled<'_> {
     /// result, so nobody writes it down.
     fn resumed<T>(
         &mut self,
-        how: Interruption,
+        how: Resume,
         mut result: Result<T, Error>,
         again: impl Fn(&mut blocking::WebSocket<blocking::Stream>) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -218,12 +218,18 @@ impl Dialled<'_> {
         for _ in 0..MOST_TURNS {
             match &result {
                 Err(error @ Error::Io(e)) if straumr_time::is_deferred(e) => {
-                    assert_eq!(error.interruption(), Some(how));
+                    assert_eq!(
+                        error.interruption(),
+                        Some(straumr_ws::Interruption {
+                            resume: how,
+                            cause: straumr_ws::InterruptionCause::Deferred
+                        })
+                    );
                 }
                 _ => return result,
             }
             result = again(&mut self.0);
-            if how == Interruption::ResumeTeardown {
+            if how == Resume::Teardown {
                 self.1.reached("shutdown resumed");
             }
         }
@@ -233,34 +239,22 @@ impl Dialled<'_> {
 impl Socket for Dialled<'_> {
     async fn receive(&mut self) -> Result<Option<Message>, Error> {
         let read = self.0.read();
-        match self.resumed(Interruption::RetryRead, read, blocking::WebSocket::read) {
+        match self.resumed(Resume::RetryRead, read, blocking::WebSocket::read) {
             Err(Error::Closed) => Ok(None),
             read => read.map(Some),
         }
     }
     async fn send(&mut self, message: Message) -> Result<(), Error> {
         let sent = self.0.send(&message);
-        self.resumed(
-            Interruption::FlushAccepted,
-            sent,
-            blocking::WebSocket::flush,
-        )
+        self.resumed(Resume::FlushAccepted, sent, blocking::WebSocket::flush)
     }
     async fn close(&mut self) -> Result<(), Error> {
         let closed = self.0.close(CloseCode::NORMAL, "");
-        self.resumed(
-            Interruption::FlushAccepted,
-            closed,
-            blocking::WebSocket::flush,
-        )
+        self.resumed(Resume::FlushAccepted, closed, blocking::WebSocket::flush)
     }
     async fn finish(&mut self) -> Result<(), Error> {
         let finished = self.0.shutdown();
-        self.resumed(
-            Interruption::ResumeTeardown,
-            finished,
-            blocking::WebSocket::shutdown,
-        )
+        self.resumed(Resume::Teardown, finished, blocking::WebSocket::shutdown)
     }
 }
 

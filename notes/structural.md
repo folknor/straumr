@@ -4863,12 +4863,9 @@ It still leaves a gap: a `wss` URL can be opened over a plain stream. `Destinati
 - `RequestRefusal::MalformedHead` is an HTTP version, a target form *or* an extension offer. `MissingKey` is missing or repeated, `UnsupportedVersion` is
   missing, repeated or other, `InvalidProtocol` is malformed, repeated or too many (the reason is computed as a `ConfigError` with an index and thrown
   away in `ServerHandshake::numbered`). Also, a *local configuration* error type is the grammar result for *peer* input there.
-- `ResponseRejected`: whose fault it was (this end's limit or memory, or the peer) is decided in `error.rs::unverified` and comes out as a
-  `&'static str` only. Make it a method that returns an enum, and derive the sentence from it.
 - `ConfigError::InvalidExtraHeader` and `ReservedHeader` do not say which header or why. http-core knows both (`UsageError`,
   `ReservedHeader`, `FieldFailure`).
 - `ConfigError::InvalidHost` also means "the Host allowlist is empty" (`Authorities::parse`), although the sibling case has `EmptyProtocols`.
-- `Upgrade::recover` turns a wrong type into `io::ErrorKind::InvalidInput`. No I/O takes place. Return `WrongUpgradeState`.
 
 ## STR-236 - Give the engine the time, and let the drivers use the public API
 
@@ -5036,11 +5033,7 @@ Require `S: BoundedIo` on `blocking::WebSocket<S>` and provide a wrapper `Untime
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
-- **`Interruption` says how to resume, not why.** A stream timeout, a server's recall and a deferral all give `RetryRead`. `is_timeout()` is true for the first two and false for the third. A session that must say goodbye on a recall has to know `straumr_time::is_recalled` and pass it the inner error. Add `Interruption { resume, cause: StreamTimeout | Recalled | Deferred }`.
-- **The driver uses the public prose-level test internally.** `e.is_timeout()` decides "retryable" in `deliver`, `handshake`, `finish` and `end`, although `turn.interrupted` had just built a typed `resume`. Use the typed value.
-- **`WsError::OutputFull` means three things:** a message that can never fit, a queue that is full now, and, in `Shared::check_reservation`, "a previous `start_send` is still parked". Only the first is final. Split into `TooLarge { size, limit }` and `Busy`.
 - **A missing Tokio runtime** is `DialError::Connector(InvalidRequest::Runtime)` in `dial`, an `Error::Io` with operation `Other` in `accept` and `connect`, and a panic in `from_upgraded`. One typed variant, please.
-- **`DialFailure.connection`** is a `ConnectionId`, but `Connection::id()` returns `u64`, and `Report::send(connection: u64)` documents zero as "none". `Id` is the same type. Use `Id` and `Option<Id>` and delete `ConnectionId::inherited` from this path.
 
 ## STR-249 - Smaller axes of the WebSocket drivers
 

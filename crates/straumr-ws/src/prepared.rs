@@ -23,7 +23,7 @@ use crate::{MessageKind, frame::Fragments, limits::Limits};
 ///     conn.send_prepared(&update)?;
 ///     assert_eq!(conn.output(), update.as_bytes());
 /// }
-/// # Ok::<(), straumr_ws::WsError>(())
+/// # Ok::<(), straumr_ws::SendRefusal>(())
 /// ```
 /// Each recipient checks its output budget and refuses frames larger than
 /// its [`Limits::send_frame`]. Prepare with the smallest recipient frame
@@ -107,14 +107,14 @@ impl PreparedMessage {
     ///
     /// # Errors
     ///
-    /// [`crate::WsError::OutputFull`] before allocation if too large, or
-    /// [`crate::CallRefusal::AllocationFailed`] if the encoding cannot be reserved.
+    /// [`crate::ValueError::TooLarge`] before allocation if too large, or
+    /// [`crate::ValueError::AllocationFailed`] if the encoding cannot be reserved.
     /// The fixed-size reference counter uses the ordinary allocator.
     pub fn try_binary(
         data: &[u8],
         limits: &Limits,
         ceiling: usize,
-    ) -> Result<Self, crate::WsError> {
+    ) -> Result<Self, crate::ValueError> {
         Self::bounded(MessageKind::Binary, data, limits, ceiling)
     }
 
@@ -123,7 +123,11 @@ impl PreparedMessage {
     /// # Errors
     ///
     /// As [`Self::try_binary`].
-    pub fn try_text(text: &str, limits: &Limits, ceiling: usize) -> Result<Self, crate::WsError> {
+    pub fn try_text(
+        text: &str,
+        limits: &Limits,
+        ceiling: usize,
+    ) -> Result<Self, crate::ValueError> {
         Self::bounded(MessageKind::Text, text.as_bytes(), limits, ceiling)
     }
 
@@ -136,20 +140,23 @@ impl PreparedMessage {
         data: &[u8],
         limits: &Limits,
         ceiling: usize,
-    ) -> Result<Self, crate::WsError> {
+    ) -> Result<Self, crate::ValueError> {
         let fragments = Fragments::new(Some(opcode), true, data, limits);
         let size = fragments.encoded_len(false);
         if size > ceiling {
-            return Err(crate::WsError::OutputFull);
+            return Err(crate::ValueError::TooLarge);
         }
         let largest_frame = fragments.largest_frame();
         let mut frames = Vec::new();
         // budget: caller: exact encoded size under the supplied ceiling
         frames
             .try_reserve_exact(size)
-            .map_err(|_| crate::WsError::Refused(crate::CallRefusal::AllocationFailed))?;
+            .map_err(|_| crate::ValueError::AllocationFailed)?;
         for piece in fragments {
-            piece.header(None).encode(&mut frames)?;
+            let mut header = [0; crate::frame::MAX_HEADER_LEN];
+            let n = piece.header(None).encode_header_into(&mut header);
+            // budget: capacity
+            frames.extend_from_slice(&header[..n]);
             // budget: capacity
             frames.extend_from_slice(piece.body);
         }

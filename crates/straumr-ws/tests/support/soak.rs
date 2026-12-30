@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use straumr_ws::{
-    CallRefusal, CloseCode, Connection, Event, Keepalive, Limits, Millis, Role, State, Tick,
+    CloseCode, Connection, Event, Keepalive, Limits, Millis, Role, SendRefusal, State, Tick,
     WsError,
 };
 
@@ -122,10 +122,10 @@ impl End {
 
     /// Queues one frame with `len` bytes of payload, unless the output is full.
     #[track_caller]
-    fn queue(&mut self, len: usize, call: impl FnOnce(&mut Connection) -> Result<(), WsError>) {
+    fn queue(&mut self, len: usize, call: impl FnOnce(&mut Connection) -> Result<(), SendRefusal>) {
         let queued = self.conn.buffered_output();
         self.call(|conn| match call(conn) {
-            Err(WsError::OutputFull) => {
+            Err(SendRefusal::Busy) => {
                 let mask = if conn.role() == Role::Client { 4 } else { 0 };
                 let header = match len {
                     0..=125 => 2,
@@ -149,13 +149,13 @@ impl End {
 
     /// Whether a call may be refused goes by the state before.
     #[track_caller]
-    fn call(&mut self, call: impl FnOnce(&mut Connection) -> Result<(), WsError>) {
-        use CallRefusal::{CloseAlreadySent, ConnectionFailed};
+    fn call(&mut self, call: impl FnOnce(&mut Connection) -> Result<(), SendRefusal>) {
+        use SendRefusal::{CloseAlreadySent, ConnectionFailed};
         let state = self.conn.state();
         match (state, call(&mut self.conn)) {
             (State::Open, Ok(()))
-            | (State::Closing | State::Closed, Err(WsError::Refused(CloseAlreadySent)))
-            | (State::Closed, Err(WsError::Refused(ConnectionFailed))) => {}
+            | (State::Closing | State::Closed, Err(CloseAlreadySent))
+            | (State::Closed, Err(ConnectionFailed)) => {}
             (state, result) => panic!("{result:?} while {state:?}"),
         }
         self.assert_bounds();

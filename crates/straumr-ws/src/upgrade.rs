@@ -1,7 +1,7 @@
 //! WebSocket handoff for HTTP servers using straumr-http-core.
 
 use crate::fields;
-use std::{any::Any, io};
+use std::any::Any;
 
 use straumr_http_core::{RequestHead, Response};
 
@@ -142,12 +142,12 @@ impl Upgrade {
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] with [`WrongUpgradeState`] unless the state came from [`Self::into_state`].
-    pub fn recover(state: Box<dyn Any + Send>) -> io::Result<Connection> {
+    /// Returns [`WrongUpgradeState`] unless the state came from [`Self::into_state`].
+    pub fn recover(state: Box<dyn Any + Send>) -> Result<Connection, WrongUpgradeState> {
         state
             .downcast::<AcceptedState>()
             .map(|accepted| accepted.0)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, WrongUpgradeState))
+            .map_err(|_| WrongUpgradeState)
     }
 }
 

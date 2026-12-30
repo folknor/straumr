@@ -138,7 +138,10 @@ fn stuck(read_timeout: Duration) -> (WebSocket<BothWays>, Rc<Wire>) {
     assert!(error.is_timeout());
     assert_eq!(
         error.interruption(),
-        Some(straumr_ws::Interruption::FlushAccepted)
+        Some(straumr_ws::Interruption {
+            resume: straumr_ws::Resume::FlushAccepted,
+            cause: straumr_ws::InterruptionCause::Timeout
+        })
     );
     assert!(matches!(error,Error::Io(e) if e.operation==straumr_ws::IoOperation::Write));
     assert_eq!(wire.late_writes.take(), 1);
@@ -313,7 +316,15 @@ fn interrupted_read(deferred: bool) {
     };
     let recalled = |error: Error, resume| {
         assert_eq!(error.is_timeout(), !deferred);
-        assert_eq!(error.interruption(), Some(resume));
+        let cause = if deferred {
+            straumr_ws::InterruptionCause::Deferred
+        } else {
+            straumr_ws::InterruptionCause::Recalled
+        };
+        assert_eq!(
+            error.interruption(),
+            Some(straumr_ws::Interruption { resume, cause })
+        );
         let Error::Io(e) = error else {
             panic!("missing I/O error")
         };
@@ -327,7 +338,7 @@ fn interrupted_read(deferred: bool) {
         if stuck {
             assert!(ws.send_text("stuck").unwrap_err().is_timeout());
         }
-        recalled(ws.read().unwrap_err(), straumr_ws::Interruption::RetryRead);
+        recalled(ws.read().unwrap_err(), straumr_ws::Resume::RetryRead);
         assert!(ws.connection().is_open());
         assert_eq!(ws.read().unwrap(), Message::text("here"));
     }
@@ -338,7 +349,7 @@ fn interrupted_read(deferred: bool) {
     ws.get_mut().told = false;
     recalled(
         ws.shutdown_with(|_| Ok(())).unwrap_err(),
-        straumr_ws::Interruption::ResumeTeardown,
+        straumr_ws::Resume::Teardown,
     );
     ws.shutdown_with(|_| panic!("it has ended")).unwrap();
 }
@@ -372,7 +383,10 @@ fn test_blocking_deferred_output_resumes_without_repeating_the_message() {
     assert!(!error.is_timeout());
     assert_eq!(
         error.interruption(),
-        Some(straumr_ws::Interruption::FlushAccepted)
+        Some(straumr_ws::Interruption {
+            resume: straumr_ws::Resume::FlushAccepted,
+            cause: straumr_ws::InterruptionCause::Deferred
+        })
     );
     ws.flush().unwrap();
     assert_eq!(ws.get_ref().sent, [0x81, 1, b'x']);
@@ -515,7 +529,10 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
     let error = ws.read().unwrap_err();
     assert_eq!(
         error.interruption(),
-        Some(straumr_ws::Interruption::RetryRead)
+        Some(straumr_ws::Interruption {
+            resume: straumr_ws::Resume::RetryRead,
+            cause: straumr_ws::InterruptionCause::Deferred
+        })
     );
     assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
     assert!(ws.connection().is_open());

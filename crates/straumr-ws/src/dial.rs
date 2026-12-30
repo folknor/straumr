@@ -572,7 +572,7 @@ pub enum DialError {
     /// The request cannot be sent. Nothing was dialled.
     Config(ConfigError),
     /// The WebSocket connection could not be initialized.
-    ConnectionSetup(crate::WsError),
+    ConnectionSetup(straumr_crypto::rng::RngError),
     /// The name lookup or the connection failed, that of a proxy included. The kind
     /// of the error is `Local` if it failed on this host.
     Connect(HttpError),
@@ -666,7 +666,7 @@ impl fmt::Display for DialError {
             Self::TlsSetup(_) => f.write_str("no TLS session could be prepared"),
             Self::Connector(_) => f.write_str("the connector failed"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
-            Self::Response(e) => f.write_str(crate::error::unverified(e)),
+            Self::Response(e) => f.write_str(e.kind().message()),
             Self::Io(operation, _) => f.write_str(operation.failure()),
             Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
             Self::ConnectorTimeout(error) => f.write_str(match error.connect_stage() {

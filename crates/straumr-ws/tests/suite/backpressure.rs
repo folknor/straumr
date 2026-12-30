@@ -7,7 +7,7 @@ use common::{client_frame, decode_frames, drive};
 use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     CloseCode, Connection, Event, Limits, Message, MessageKind, OwnedCloseFrame, PreparedMessage,
-    State, WsError, frame::Opcode,
+    SendRefusal, State, frame::Opcode,
 };
 
 fn budgeted(bytes: u64) -> Connection {
@@ -21,10 +21,10 @@ fn test_output_budget_exact_fit_accepted_one_more_refused() {
     conn.send_binary(&[0; 996]).unwrap();
     assert_eq!(conn.buffered_output(), 1000);
     let before = conn.output().to_vec();
-    assert_eq!(conn.send_binary(&[]), Err(WsError::OutputFull));
-    assert_eq!(conn.send_text("x"), Err(WsError::OutputFull));
-    assert_eq!(conn.send_ping(b""), Err(WsError::OutputFull));
-    assert_eq!(WsError::OutputFull.close_code(), None);
+    assert_eq!(conn.send_binary(&[]), Err(SendRefusal::Busy));
+    assert_eq!(conn.send_text("x"), Err(SendRefusal::Busy));
+    assert_eq!(conn.send_ping(b""), Err(SendRefusal::Busy));
+    assert_eq!(conn.stats().messages_out, 1);
     assert_eq!(conn.output(), before, "a refused send changes nothing");
     assert!(conn.is_open());
 }
@@ -78,13 +78,13 @@ fn test_output_budget_ping_flood_unread_stays_bounded() {
 fn test_output_budget_drain_then_send_again() {
     let mut conn = budgeted(1000);
     conn.send_binary(&[0; 996]).unwrap();
-    assert_eq!(conn.send_text("x"), Err(WsError::OutputFull));
+    assert_eq!(conn.send_text("x"), Err(SendRefusal::Busy));
     conn.advance_output(500).unwrap();
     conn.send_text("x").unwrap();
     // Fragments are refused whole too.
     assert_eq!(
         conn.send_binary_fragment(&[0; 600], false),
-        Err(WsError::OutputFull)
+        Err(SendRefusal::Busy)
     );
     assert!(conn.can_send());
 }
@@ -103,10 +103,7 @@ fn test_output_budget_exact_after_the_queue_was_compacted() {
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     assert_eq!(conn.buffered_output(), pending + 127);
     let fits = 100_000 - pending - 10;
-    assert_eq!(
-        conn.send_binary(&vec![0; fits + 1]),
-        Err(WsError::OutputFull)
-    );
+    assert_eq!(conn.send_binary(&vec![0; fits + 1]), Err(SendRefusal::Busy));
     conn.send_binary(&vec![0; fits]).unwrap();
 }
 
@@ -207,20 +204,22 @@ fn test_prepared_message_broadcast_and_refusals() {
     // Refused for a client, during fragments, past the budget.
     assert!(matches!(
         client.send_prepared(&msg),
-        Err(WsError::Refused(
-            straumr_ws::CallRefusal::ClientCannotSendPrepared
-        ))
+        Err(straumr_ws::SendRefusal::ClientCannotSendPrepared)
     ));
     let mut c = Connection::server();
     c.send_text_fragment("a", false).unwrap();
     assert!(matches!(
         c.send_prepared(&msg),
-        Err(WsError::Refused(
-            straumr_ws::CallRefusal::FragmentInProgress { .. }
-        ))
+        Err(straumr_ws::SendRefusal::FragmentInProgress { .. })
     ));
     let mut d = budgeted(100);
-    assert_eq!(d.send_prepared(&msg), Err(WsError::OutputFull));
+    assert_eq!(
+        d.send_prepared(&msg),
+        Err(SendRefusal::TooLarge {
+            size: msg.encoded_len(),
+            limit: 100
+        })
+    );
     assert_eq!(a.stats().messages_out, 1);
 }
 
@@ -254,7 +253,7 @@ fn test_send_owned_messages_and_to_message() {
     );
     assert!(matches!(
         conn.send(&Message::Close(None)),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
 
     let mut server = Connection::server();
@@ -391,7 +390,7 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
         );
         assert_eq!(
             PreparedMessage::try_binary(&payload, &limits, len + headers - 1),
-            Err(WsError::OutputFull)
+            Err(straumr_ws::ValueError::TooLarge)
         );
         for masked in [false, true] {
             let expected = len + headers + if masked { count * 4 } else { 0 };
@@ -403,7 +402,13 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
                 }
             };
             let mut short = endpoint().with_limits(limits.with_max_output(expected as u64 - 1));
-            assert_eq!(short.send_binary(&payload), Err(WsError::OutputFull));
+            assert_eq!(
+                short.send_binary(&payload),
+                Err(SendRefusal::TooLarge {
+                    size: expected,
+                    limit: expected as u64 - 1
+                })
+            );
             assert!(short.output().is_empty());
             let mut exact = endpoint().with_limits(limits.with_max_output(expected as u64));
             exact.send_binary(&payload).unwrap();
@@ -430,22 +435,29 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
 
 #[test]
 fn control_payload_checks_the_wire_limit_before_queueing() {
-    use straumr_ws::CallRefusal;
     let max = ControlPayload::new(&[7; 125]).unwrap();
     assert_eq!(max.as_ref(), &[7; 125]);
     assert_eq!(
         ControlPayload::new(&[0; 126]),
-        Err(WsError::Refused(CallRefusal::ControlTooLong))
+        Err(straumr_ws::ValueError::Invalid(
+            straumr_ws::InvalidControl::ControlTooLong
+        ))
     );
     assert_eq!(
         straumr_ws::frame::ControlRef::new(&[0; 126])
-            .and_then(|bytes| Event::Ping(bytes).to_message()),
-        Err(WsError::Refused(CallRefusal::ControlTooLong))
+            .map_err(straumr_ws::ValueError::from)
+            .and_then(|bytes| Event::Ping(bytes).to_message().map_err(Into::into)),
+        Err(straumr_ws::ValueError::Invalid(
+            straumr_ws::InvalidControl::ControlTooLong
+        ))
     );
     assert_eq!(
         straumr_ws::frame::ControlRef::new(&[0; 126])
-            .and_then(|bytes| Event::Pong(bytes).to_message()),
-        Err(WsError::Refused(CallRefusal::ControlTooLong))
+            .map_err(straumr_ws::ValueError::from)
+            .and_then(|bytes| Event::Pong(bytes).to_message().map_err(Into::into)),
+        Err(straumr_ws::ValueError::Invalid(
+            straumr_ws::InvalidControl::ControlTooLong
+        ))
     );
     let mut server = Connection::server();
     for message in [Message::Ping(max.clone()), Message::Pong(max)] {
@@ -482,7 +494,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     assert!(frames > 1);
     assert_eq!(
         client.send_binary(&vec![0; frames * 125]),
-        Err(WsError::RandomUnavailable(RngError::Unavailable))
+        Err(SendRefusal::RandomUnavailable(RngError::Unavailable))
     );
     assert_eq!(client.output(), before);
     assert_eq!(client.stats().messages_out, 0);
@@ -507,7 +519,15 @@ fn test_commit_and_advance_reject_excess_without_progress() {
     let mut conn = Connection::server();
     conn.send_text("abc").unwrap();
     conn.advance_output(1).unwrap();
-    assert!(conn.advance_output(conn.output().len() + 1).is_err());
+    let offered = conn.output().len();
+    assert_eq!(
+        conn.advance_output(offered + 1),
+        Err(straumr_ws::AdvanceError::Count(straumr_base::BadCount {
+            transfer: straumr_base::Transfer::Write,
+            offered,
+            reported: offered + 1
+        }))
+    );
     assert_eq!(conn.output(), b"\x03abc");
     conn.advance_output(4).unwrap();
     assert!(conn.advance_output(1).is_err());

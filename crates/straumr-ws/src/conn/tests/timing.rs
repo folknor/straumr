@@ -83,10 +83,7 @@ fn test_write_failure_deadline_while_parsing_buffered_input() {
     assert_eq!(conn.state(), State::Closed);
     assert!(conn.should_close_transport());
     assert_eq!(conn.next_deadline(), None);
-    assert_eq!(
-        conn.send_text("y"),
-        Err(WsError::Refused(CallRefusal::ConnectionFailed))
-    );
+    assert_eq!(conn.send_text("y"), Err(SendRefusal::ConnectionFailed));
     assert!(matches!(
         conn.writer.session.phase,
         Phase::Closed {

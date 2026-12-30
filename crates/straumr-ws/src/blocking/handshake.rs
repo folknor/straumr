@@ -336,7 +336,7 @@ where
 ///
 /// [`Error::Io`], which [is a timeout](Error::is_timeout) once the time is over,
 /// [`Error::Refused`], [`Error::Response`], [`Error::Config`] or
-/// [`Error::Protocol`] if the random source fails. After a transport write failure the server
+/// [`Error::Setup`] if the random source fails. After a transport write failure the server
 /// has up to a second to say why, and its refusal is the error then. A deferral or an
 /// impossible byte count ends the opening immediately.
 ///
@@ -587,11 +587,17 @@ mod tests {
                 );
                 assert_eq!(error.is_timeout(), expired);
                 let expected = if expired {
-                    crate::Interruption::OpeningExpired
+                    crate::InterruptionCause::Timeout
                 } else {
-                    crate::Interruption::OpeningDeferred
+                    crate::InterruptionCause::Deferred
                 };
-                assert_eq!(error.interruption(), Some(expected));
+                assert_eq!(
+                    error.interruption(),
+                    Some(crate::Interruption {
+                        resume: crate::Resume::RestartOpening,
+                        cause: expected
+                    })
+                );
                 assert!(matches!(error, Error::Io(e)
                     if e.operation == at && straumr_time::is_deferred(&e) != expired));
             }

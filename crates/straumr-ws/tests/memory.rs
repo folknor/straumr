@@ -6,7 +6,7 @@
 //! run in one test function, one after another.
 
 use straumr_ws::{
-    CallRefusal, CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage,
+    CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, SendRefusal,
     ServerHandshake, Tick, WsError,
 };
 
@@ -87,7 +87,7 @@ fn test_memory_per_connection_matches_formula() {
     for _ in 0..sent {
         conn.send_binary(&chunk).unwrap();
     }
-    assert_eq!(conn.send_binary(&chunk), Err(WsError::OutputFull));
+    assert_eq!(conn.send_binary(&chunk), Err(SendRefusal::Busy));
     assert!(conn.buffered_output() as u64 <= limits.max_output());
     let peak = GLOBAL.peak_since(base);
     let bound = 2 * usize::try_from(limits.max_output() + Limits::CONTROL_HEADROOM).unwrap();
@@ -268,10 +268,10 @@ fn test_memory_per_connection_matches_formula() {
     };
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(input_error, Some(WsError::AllocationFailed));
-    let no_memory = WsError::Refused(CallRefusal::AllocationFailed);
+    let no_memory = SendRefusal::AllocationFailed;
     assert_eq!(refused, Err(no_memory));
     assert_eq!(refused_fragment, Err(no_memory));
-    assert_eq!(no_memory.close_code(), None);
+    assert!(sender.is_open());
     assert_eq!(
         straumr_ws::Error::from(no_memory).to_string(),
         "the WebSocket refused the call"
@@ -286,7 +286,7 @@ fn test_memory_per_connection_matches_formula() {
     assert_eq!(reassembly_error, WsError::AllocationFailed);
     assert_eq!(
         WsError::AllocationFailed.close_code(),
-        Some(CloseCode::INTERNAL_ERROR)
+        CloseCode::INTERNAL_ERROR
     );
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF3]);
     assert_eq!(FAILURES.load(Relaxed), 2);
@@ -311,7 +311,10 @@ fn test_memory_per_connection_matches_formula() {
             conn.wipe();
             assert_eq!(conn.memory_in_use(), 0);
         }
-        assert_eq!(failed, Err(WsError::AllocationFailed));
+        assert_eq!(
+            failed,
+            Err(straumr_ws::AdvanceError::Failed(WsError::AllocationFailed))
+        );
         assert!(matches!(conn.poll(), Ok(Event::Closed)));
         assert_eq!(FAILURES.load(Relaxed), before + 1);
     }
@@ -322,11 +325,36 @@ fn test_memory_per_connection_matches_formula() {
     let before = FAILURES.load(Relaxed);
     GLOBAL.fail_above(512);
     let copied = event.to_message();
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(copied, Err(straumr_ws::AllocationFailed));
+    assert!(conn.is_open());
+    assert_eq!(FAILURES.load(Relaxed), before);
+    assert!(conn.output().is_empty());
+    GLOBAL.fail_above(512);
     let detached = conn.detach_message(&mut Vec::new());
     GLOBAL.fail_above(usize::MAX);
-    assert_eq!(copied, Err(WsError::AllocationFailed));
     assert_eq!(detached, Err(WsError::AllocationFailed));
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    assert_eq!(FAILURES.load(Relaxed), before + 1);
+
+    // Copies of validated controls and bounded preparation have no
+    // connection to fail, even when the allocator refuses every request.
+    let close = straumr_ws::CloseFrame::new(CloseCode::NORMAL, "bye").unwrap();
+    let control = straumr_ws::frame::ControlRef::new(b"ping").unwrap();
+    GLOBAL.fail_above(0);
+    let ping = Event::Ping(control).to_message();
+    let pong = Event::Pong(control).to_message();
+    let reason = straumr_ws::OwnedCloseFrame::try_from(close);
+    let payload = straumr_ws::frame::ControlPayload::new(b"ping");
+    let frame = straumr_ws::OwnedCloseFrame::new(CloseCode::NORMAL, "bye");
+    let prepared = PreparedMessage::try_text("text", &Limits::new(), 10);
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(ping, Err(straumr_ws::AllocationFailed));
+    assert_eq!(pong, Err(straumr_ws::AllocationFailed));
+    assert_eq!(reason, Err(straumr_ws::AllocationFailed));
+    assert_eq!(payload, Err(straumr_ws::ValueError::AllocationFailed));
+    assert_eq!(frame, Err(straumr_ws::ValueError::AllocationFailed));
+    assert_eq!(prepared, Err(straumr_ws::ValueError::AllocationFailed));
     assert_eq!(FAILURES.load(Relaxed), before + 1);
 
     // A doubled output allocation fails, but the additional frame still fits.
@@ -346,14 +374,14 @@ fn test_memory_per_connection_matches_formula() {
     GLOBAL.fail_above(0);
     let tick = conn.on_time(Millis(1));
     GLOBAL.fail_above(usize::MAX);
-    assert_eq!(tick, Ok(Tick::PingFailed(WsError::AllocationFailed)));
+    assert_eq!(tick, Ok(Tick::PingFailed(SendRefusal::AllocationFailed)));
     assert_eq!(PING_FAILURES.load(Relaxed), 1);
     assert!(conn.is_open());
     assert_eq!(conn.next_deadline(), None);
 
     // Every other way to send is refused alike, and can be tried again.
     let prepared = PreparedMessage::text("abc");
-    type Send = fn(&mut Connection, &PreparedMessage) -> Result<(), WsError>;
+    type Send = fn(&mut Connection, &PreparedMessage) -> Result<(), SendRefusal>;
     let sends: [Send; 3] = [
         |conn, _| conn.send_ping(b"abc"),
         |conn, prepared| conn.send_prepared(prepared),

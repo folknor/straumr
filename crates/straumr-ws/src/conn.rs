@@ -13,7 +13,7 @@ use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http_core::Hidden;
 
-use crate::{CloseFrame, Limits, Message, Role, Stats, WsError, keys::MaskGen};
+use crate::{AllocationFailed, CloseFrame, Limits, Message, Role, Stats, keys::MaskGen};
 use core::fmt;
 pub(crate) use lifecycle::{Drain, GiveUp};
 use recv::Reader;
@@ -104,7 +104,7 @@ impl Event<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error for an oversized caller-built control or failed allocation.
+    /// Returns [`AllocationFailed`] if the copy cannot be allocated. The connection is unchanged.
     ///
     /// # Examples
     ///
@@ -115,16 +115,16 @@ impl Event<'_> {
     /// assert_eq!(conn.feed(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']), 8);
     /// assert_eq!(conn.poll()?.to_message()?, Some(Message::from("hi")));
     /// assert_eq!(conn.poll()?.to_message()?, None); // NeedInput
-    /// # Ok::<(), straumr_ws::WsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn to_message(&self) -> Result<Option<Message>, WsError> {
+    pub fn to_message(&self) -> Result<Option<Message>, AllocationFailed> {
         Ok(Some(match self {
             Event::Text(text) => {
                 // budget: max_message: validated text, or a caller-built event
                 let mut owned = String::new();
                 owned
                     .try_reserve_exact(text.len())
-                    .map_err(|_| WsError::AllocationFailed)?;
+                    .map_err(|_| AllocationFailed)?;
                 // budget: capacity
                 owned.push_str(text);
                 Message::Text(owned)
@@ -134,20 +134,22 @@ impl Event<'_> {
                 let mut bytes = Vec::new();
                 bytes
                     .try_reserve_exact(data.len())
-                    .map_err(|_| WsError::AllocationFailed)?;
+                    .map_err(|_| AllocationFailed)?;
                 // budget: capacity
                 bytes.extend_from_slice(data);
                 Message::Binary(bytes)
             }
-            Event::Ping(data) => Message::Ping(ControlPayload::new(data.as_ref())?),
-            Event::Pong(data) => Message::Pong(ControlPayload::new(data.as_ref())?),
+            Event::Ping(data) => Message::Ping(ControlPayload::try_from(*data)?),
+            Event::Pong(data) => Message::Pong(ControlPayload::try_from(*data)?),
             Event::Close(frame) => Message::Close(owned_close(*frame)?),
             Event::NeedInput | Event::Closed => return Ok(None),
         }))
     }
 }
 
-fn owned_close(frame: Option<CloseFrame<'_>>) -> Result<Option<crate::OwnedCloseFrame>, WsError> {
+fn owned_close(
+    frame: Option<CloseFrame<'_>>,
+) -> Result<Option<crate::OwnedCloseFrame>, AllocationFailed> {
     frame.map(crate::OwnedCloseFrame::try_from).transpose()
 }
 
@@ -194,7 +196,7 @@ impl Endpoint {
 /// fragmentation order, UTF-8 validity of text (checked incrementally, so a
 /// bad byte fails the connection as soon as it arrives), and close codes.
 /// A violation fails the connection with the matching close code (see
-/// [`WsError::close_code`]).
+/// [`crate::WsError::close_code`]).
 ///
 /// The output queue holds whatever you send; pacing it is the caller's job.
 /// An unwritten Pong at the tail of the queue is replaced by the next
@@ -271,12 +273,17 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::RandomUnavailable`] when it cannot supply the first batch.
-    pub fn try_client_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
+    /// [`straumr_crypto::rng::RngError`] when it cannot supply the first batch.
+    pub fn try_client_with_entropy(
+        source: Arc<dyn EntropySource>,
+    ) -> Result<Self, straumr_crypto::rng::RngError> {
         Self::numbered_client(source, fresh_id())
     }
 
-    pub(crate) fn numbered_client(source: Arc<dyn EntropySource>, id: Id) -> Result<Self, WsError> {
+    pub(crate) fn numbered_client(
+        source: Arc<dyn EntropySource>,
+        id: Id,
+    ) -> Result<Self, straumr_crypto::rng::RngError> {
         let masks = MaskGen::from_source(source)?;
         Ok(Self::with_endpoint(Endpoint::Client(masks), id))
     }
@@ -286,7 +293,7 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::RandomUnavailable`] when the OS random source cannot
+    /// [`straumr_crypto::rng::RngError`] when the OS random source cannot
     /// supply the first batch of masking keys.
     ///
     /// # Examples
@@ -294,9 +301,9 @@ impl Connection {
     /// ```
     /// let conn = straumr_ws::Connection::try_client()?;
     /// assert_eq!(conn.role(), straumr_ws::Role::Client);
-    /// # Ok::<(), straumr_ws::WsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_client() -> Result<Self, WsError> {
+    pub fn try_client() -> Result<Self, straumr_crypto::rng::RngError> {
         // budget: fixed
         Self::try_client_with_entropy(Arc::new(OsRng))
     }
@@ -422,7 +429,7 @@ impl Connection {
     /// conn.advance_output(n).unwrap();
     /// conn.release_memory();
     /// assert_eq!(conn.memory_in_use(), 0);
-    /// # Ok::<(), straumr_ws::WsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn release_memory(&mut self) {
         self.release_buffers();

@@ -345,7 +345,7 @@ impl Connection {
     /// assert_eq!(conn.next_deadline(), Some(Millis(17_000)));
     /// assert_eq!(conn.output_blocked(Millis(17_000)), Err(WsError::WriteTimeout));
     /// assert!(conn.should_close_transport());
-    /// # Ok::<(), WsError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn output_blocked(&mut self, now: Millis) -> Result<(), WsError> {
         if self.output_stalled(Duration::from_millis(now.0)) {
@@ -517,11 +517,11 @@ impl Connection {
         let is_due = |at: Option<Millis>| at.is_some_and(|at| at <= now);
         if is_due(plan.idle) {
             clock.start_ending(elapsed);
-            return Err(writer.on_error(WsError::IdleTimeout));
+            return Err(writer.fail(WsError::IdleTimeout));
         }
         if is_due(plan.progress) {
             clock.start_ending(elapsed);
-            return Err(writer.on_error(WsError::MessageTimeout));
+            return Err(writer.fail(WsError::MessageTimeout));
         }
         if is_due(plan.ping) {
             // Marked as attempted even when the output is full, so the deadline
@@ -531,7 +531,7 @@ impl Connection {
                 Ok(true) => Tick::PingQueued,
                 Ok(false) => Tick::PingFull,
                 Err(error) => {
-                    if error == WsError::AllocationFailed {
+                    if error == crate::SendRefusal::AllocationFailed {
                         crate::reports::Report::PingAllocationFailed.send(writer.connection());
                     }
                     Tick::PingFailed(error)
@@ -586,7 +586,7 @@ impl Connection {
             .is_some_and(|at| at <= now)
         {
             self.start_ending(elapsed);
-            return Err(self.writer.on_error(WsError::MessageTimeout));
+            return Err(self.writer.fail(WsError::MessageTimeout));
         }
         Ok(())
     }

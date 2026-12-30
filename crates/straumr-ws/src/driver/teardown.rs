@@ -110,7 +110,7 @@ impl Driver {
                 .conn
                 .enqueue_at(now, |conn| conn.close(CloseCode::NORMAL, ""))
         {
-            return Ok(Err(Error::refused(e)));
+            return Ok(Err(Error::from(e)));
         }
         // A blocking read could wait forever for the answer to a Close
         // still waiting to leave. This also holds when finish is retried
@@ -122,7 +122,7 @@ impl Driver {
             && !self.output.close_out
             && self.output.abandoned.is_none()
             && let Err(e) = self.drain(now, turn)?
-            && e.is_timeout()
+            && e.interruption().is_some()
         {
             return Ok(Err(e));
         }
@@ -130,7 +130,7 @@ impl Driver {
             match self.receive(now, turn, Connection::poll_close_search, drop)? {
                 Ok(()) => {}
                 Err(Error::Closed) => break,
-                Err(e) if e.is_timeout() => return Ok(Err(e)),
+                Err(e) if e.interruption().is_some() => return Ok(Err(e)),
                 Err(e) => self.delivery = Delivery::Ended(Some(e)),
             }
         }
@@ -138,7 +138,7 @@ impl Driver {
         if self.pending()
             && self.output.abandoned.is_none()
             && let Err(e) = self.drain(now, turn)?
-            && e.is_timeout()
+            && e.interruption().is_some()
         {
             return Ok(Err(e));
         }
@@ -188,7 +188,7 @@ impl Driver {
             && self.can_shut_down()
             && let Err(e) = self.goodbye(now, turn)?
         {
-            if e.is_timeout() {
+            if e.interruption().is_some() {
                 return Ok(Err(e));
             }
             self.give_up_shutdown();

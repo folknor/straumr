@@ -75,6 +75,17 @@
 //! Without an HTTP server, [`blocking::accept`] and its async counterpart read
 //! the request from the stream themselves.
 //!
+//! ## Handling errors
+//!
+//! Only [`WsError`] ends the WebSocket and carries a [`close_code`](WsError::close_code).
+//! A [`SendRefusal`] leaves the send unqueued. An [`AllocationFailed`] from
+//! [`Event::to_message`] leaves the borrowed event and connection intact.
+//! [`Connection::advance_output`] distinguishes a rejected count from a
+//! failure after the bytes were written with [`AdvanceError`].
+//! Drivers report these connection failures as [`Error::Protocol`], refused
+//! sends as [`Error::Send`] or [`Error::Closed`], and missing opening entropy
+//! as [`Error::Setup`]. See [`Error::interruption`] for interrupted I/O.
+//!
 //! ## What is enforced
 //!
 //! Masking direction, reserved bits and opcodes, control-frame rules,
@@ -149,8 +160,9 @@ pub use conn::{Connection, Event, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, DialFailure, Dialer, Stage};
 pub use error::{
-    CallRefusal, ConfigError, DriverAborted, Error, HeadReadError, Interruption, IoFailure,
-    IoOperation, RequestRefusal, ResponseRejected, UrlError, WsError,
+    AdvanceError, AllocationFailed, ConfigError, DriverAborted, Error, HeadReadError, Interruption,
+    InterruptionCause, InvalidControl, IoFailure, IoOperation, RequestRefusal, ResponseRejected,
+    ResponseRejectionKind, Resume, SendRefusal, UrlError, ValueError, WsError,
 };
 pub use head::HeadReader;
 mod refusal;

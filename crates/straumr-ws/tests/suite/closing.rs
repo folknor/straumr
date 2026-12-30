@@ -20,23 +20,23 @@ fn test_close_server_initiated_completes() {
     // The application may not send anything after a Close frame.
     assert!(matches!(
         server.send_text("x"),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
         server.send_binary(b"x"),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
         server.send_text_fragment("x", true),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
         server.send_pong(b""),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
         server.close(CloseCode::NORMAL, ""),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     // The peer may still send data and pings before its Close: data is
     // delivered, pings are answered, and its Close ends the handshake
@@ -75,7 +75,7 @@ fn test_client_close_from_server_echoed_masked() {
     assert_eq!(client.state(), State::Closed);
     assert!(matches!(
         client.send_text("x"),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
 }
 
@@ -120,7 +120,7 @@ fn test_close_during_outgoing_fragments_allowed() {
     server.close(CloseCode::NORMAL, "").unwrap();
     assert!(matches!(
         server.send_text_fragment("t", true),
-        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
+        Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     let frames = decode_frames(server.output());
     assert_eq!(frames.len(), 2);
@@ -187,7 +187,7 @@ fn test_failure_reported_once_then_closed() {
     assert_eq!(server.output(), [0x88, 0x02, 0x03, 0xEA]);
     assert!(matches!(
         server.send_text("x"),
-        Err(WsError::Refused(straumr_ws::CallRefusal::ConnectionFailed))
+        Err(straumr_ws::SendRefusal::ConnectionFailed)
     ));
 }
 
@@ -251,17 +251,19 @@ fn protocol_failures_emit_their_close_code() {
 
 #[test]
 fn test_usage_errors_no_close_code() {
-    // A refused call leaves the connection open, so it must not look like
-    // a connection failure to a caller that checks `close_code()`.
+    use straumr_ws::{InvalidControl, SendRefusal};
     let mut conn = Connection::server();
     let err = conn.send_ping(&[0; 126]).unwrap_err();
-    assert_eq!(err.close_code(), None, "{err:?}");
+    assert_eq!(err, SendRefusal::Invalid(InvalidControl::ControlTooLong));
     let err = conn.send_pong(&[0; 126]).unwrap_err();
-    assert_eq!(err.close_code(), None, "{err:?}");
+    assert_eq!(err, SendRefusal::Invalid(InvalidControl::ControlTooLong));
     let err = conn.close(CloseCode::NO_STATUS, "").unwrap_err();
-    assert_eq!(err.close_code(), None, "{err:?}");
+    assert_eq!(
+        err,
+        SendRefusal::Invalid(InvalidControl::CloseCodeNotSendable)
+    );
     let err = conn.close(CloseCode::NORMAL, &"x".repeat(124)).unwrap_err();
-    assert_eq!(err.close_code(), None, "{err:?}");
+    assert_eq!(err, SendRefusal::Invalid(InvalidControl::ReasonTooLong));
     assert_eq!(conn.state(), State::Open);
     assert!(conn.output().is_empty());
     conn.send_text("still open").unwrap();

@@ -33,10 +33,7 @@ fn send_after_eof_reports_failure_without_a_close_frame() {
     conn.feed_eof();
     assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
     assert!(conn.output().is_empty());
-    assert_eq!(
-        conn.send_text("x"),
-        Err(WsError::Refused(CallRefusal::ConnectionFailed))
-    );
+    assert_eq!(conn.send_text("x"), Err(SendRefusal::ConnectionFailed));
 }
 
 #[test]
@@ -44,7 +41,9 @@ fn protocol_contract_only_client_initiates_extension_close() {
     let mut server = Connection::server();
     assert_eq!(
         server.close(CloseCode::MANDATORY_EXTENSION, ""),
-        Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
+        Err(crate::SendRefusal::Invalid(
+            crate::InvalidControl::CloseCodeNotSendable
+        ))
     );
     assert!(server.output().is_empty());
     let mut client = Connection::try_client().unwrap();

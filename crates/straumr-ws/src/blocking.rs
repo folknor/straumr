@@ -39,7 +39,7 @@
 //!
 //! ## Timeouts
 //!
-//! If all attempts were interrupted or put off, [`straumr_time::is_deferred`]
+//! If all attempts were interrupted or put off, [`crate::InterruptionCause::Deferred`]
 //! identifies the error. It carries no timeout. Give control back and use
 //! [`Error::interruption`] to resume an open connection on a later turn.
 //! An opening consumes its stream. A deferral ends it, with a timeout
@@ -109,7 +109,7 @@
 //! own.
 //!
 //! An upgraded stream of `straumr-server` ends a read early when its server stops. That is an
-//! [`Error::is_timeout`] too, of whatever call was reading, and says nothing about the peer.
+//! [`crate::InterruptionCause::Recalled`]. [`Error::is_timeout`] also holds for it.
 //!
 //! The time is that of `std::time::Instant`, unless the connection was given another clock. Give it
 //! that of the stream. Any other has to go on together with it, or the timers come late.
@@ -750,14 +750,11 @@ impl<S: Read + Write> WebSocket<S> {
 
     fn enqueue(
         &mut self,
-        send: impl FnOnce(&mut Connection) -> Result<(), WsError>,
+        send: impl FnOnce(&mut Connection) -> Result<(), crate::SendRefusal>,
     ) -> Result<(), Error> {
         let now = self.elapsed();
         self.driver.sendable(now)?;
-        self.driver
-            .conn
-            .enqueue_at(now, send)
-            .map_err(Error::refused)
+        self.driver.conn.enqueue_at(now, send).map_err(Error::from)
     }
 
     /// Queue a message without flushing. A Close starts its timer immediately.
@@ -798,7 +795,7 @@ impl<S: Read + Write> WebSocket<S> {
 
     fn queue(
         &mut self,
-        send: impl FnOnce(&mut Connection) -> Result<(), WsError>,
+        send: impl FnOnce(&mut Connection) -> Result<(), crate::SendRefusal>,
     ) -> Result<(), Error> {
         self.enqueue(send)?;
         self.pump(&mut Attempts::blocking(), Driver::drain)
@@ -808,7 +805,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Closed`] after a Close, [`Error::Protocol`] for a send that
+    /// [`Error::Closed`] after a Close, [`Error::Send`] for a send that
     /// is refused for another reason, [`Error::Io`]. After a timeout
     /// ([`Error::is_timeout`]) the message has been accepted: call
     /// [`flush`](Self::flush) to go on, and do not send it again.
@@ -1199,7 +1196,13 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
     }
     let mut ws = WebSocket::from_upgraded(Cuts::default(), &[], Connection::server());
     let error = ws.read().unwrap_err();
-    assert_eq!(error.interruption(), Some(crate::Interruption::RetryRead));
+    assert_eq!(
+        error.interruption(),
+        Some(crate::Interruption {
+            resume: crate::Resume::RetryRead,
+            cause: crate::InterruptionCause::Deferred
+        })
+    );
     assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
     assert_eq!(ws.get_ref().0, straumr_time::Budget::LIMIT);
 }
@@ -1251,7 +1254,10 @@ fn interrupted_output_yields_without_losing_the_frame() {
         let error = ws.send_text("x").unwrap_err();
         assert_eq!(
             error.interruption(),
-            Some(crate::Interruption::FlushAccepted)
+            Some(crate::Interruption {
+                resume: crate::Resume::FlushAccepted,
+                cause: crate::InterruptionCause::Deferred
+            })
         );
         assert!(matches!(error, Error::Io(e) if straumr_time::is_deferred(&e)));
         assert_eq!(ws.get_ref().calls, Budget::LIMIT);
@@ -1283,7 +1289,10 @@ fn interrupted_end_of_output_can_be_resumed() {
     assert_eq!(calls, straumr_time::Budget::LIMIT);
     assert_eq!(
         error.interruption(),
-        Some(crate::Interruption::ResumeTeardown)
+        Some(crate::Interruption {
+            resume: crate::Resume::Teardown,
+            cause: crate::InterruptionCause::Deferred
+        })
     );
     ws.shutdown_with(|_| Ok(())).unwrap();
 }

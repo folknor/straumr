@@ -52,7 +52,7 @@ fn room(
         if target > budget / 2 { budget } else { target }
     }
     .max(wanted);
-    replacement(wanted, target)
+    replacement(wanted, target).map_err(|_| WsError::AllocationFailed)
 }
 
 impl crate::memory::WipedVec {
