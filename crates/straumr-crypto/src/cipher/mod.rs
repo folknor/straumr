@@ -89,8 +89,14 @@ impl Nonce96 {
 }
 
 /// A full-width authentication tag for AES-GCM and ChaCha20-Poly1305.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct AeadTag(pub [u8; Self::LEN]);
+
+impl crate::ct::ConstantTimeEq for AeadTag {
+    fn ct_eq(&self, other: &Self) -> crate::ct::Choice {
+        self.0.ct_eq(&other.0)
+    }
+}
 
 impl AeadTag {
     /// The encoded tag length in bytes.

@@ -4,6 +4,7 @@ use crate::ct::ConstantTimeLess;
 use crate::ec::curves::{P256_ENGINE, P256Params, for_each_engine, hex};
 use crate::ec::weierstrass::{CurveParams, Engine, narrow, widen};
 use crate::hash::{Sha256, Sha384, Sha512};
+use crate::rng::RngCore;
 use alloc::vec;
 use straumr_test_support::from_hex_vec;
 

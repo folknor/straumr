@@ -2,15 +2,12 @@
 
 use super::Salt;
 use crate::hash::{Digest, PreparedHmac};
+use core::num::NonZeroU32;
 
 /// Error returned by [`pbkdf2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// `iterations` was zero. RFC 8018 §5.2 requires at least one PRF round
-    /// (`c` is a positive integer); with zero rounds no output block would
-    /// be derived at all.
-    ZeroIterations,
     /// RFC 8018 §5.2 requires a positive derived key length.
     EmptyOutput,
     /// `out.len()` would need more than `2^32 - 1` output blocks, which the
@@ -21,7 +18,6 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::ZeroIterations => f.write_str("PBKDF2 requires at least one iteration"),
             Error::EmptyOutput => f.write_str("PBKDF2 requires a nonempty output"),
             Error::OutputTooLong => {
                 f.write_str("PBKDF2 output length exceeds RFC 8018 §5.2 limit (2^32 - 1 blocks)")
@@ -38,30 +34,25 @@ impl core::error::Error for Error where Self: Send + Sync + 'static {}
 /// Higher iteration counts increase the cost of brute-force guessing; pick the
 /// largest value tolerable for your latency budget.
 ///
-/// Returns [`Error::ZeroIterations`] when `iterations == 0`,
-/// [`Error::EmptyOutput`] when `out` is empty, and
+/// Returns [`Error::EmptyOutput`] when `out` is empty, and
 /// [`Error::OutputTooLong`] when `out.len()` exceeds the RFC 8018 §5.2
 /// block-counter limit (`(2^32 - 1) * hlen` bytes); `out` is left untouched
 /// on error.
 ///
 /// ```
 /// use straumr_crypto::hash::Sha256;
-/// use straumr_crypto::kdf::{Salt, Pbkdf2Error, pbkdf2};
+/// use straumr_crypto::kdf::{Salt, pbkdf2_array};
+/// use core::num::NonZeroU32;
 ///
-/// let mut key = [0u8; 32];
-/// assert_eq!(
-///     pbkdf2::<Sha256>(b"password", Salt(b"salt"), 0, &mut key),
-///     Err(Pbkdf2Error::ZeroIterations)
-/// );
-/// assert!(pbkdf2::<Sha256>(b"password", Salt(b"salt"), 4096, &mut key).is_ok());
+/// let mut key = [0; 32];
+/// pbkdf2_array::<Sha256, 32>(b"password", Salt(b"salt"), NonZeroU32::new(4096).unwrap(), &mut key);
 /// ```
 pub fn pbkdf2<D: Digest>(
     password: &[u8],
     Salt(salt): Salt<'_>,
-    iterations: u32,
+    iterations: NonZeroU32,
     out: &mut [u8],
 ) -> Result<(), Error> {
-    let iterations = core::num::NonZeroU32::new(iterations).ok_or(Error::ZeroIterations)?;
     if out.is_empty() {
         return Err(Error::EmptyOutput);
     }
@@ -74,6 +65,26 @@ pub fn pbkdf2<D: Digest>(
         return Err(Error::OutputTooLong);
     }
 
+    derive::<D>(password, salt, iterations, out);
+    Ok(())
+}
+
+/// Derives a fixed-size key into caller-owned storage. The length must
+/// be positive and fit the RFC 8018 block counter at compile time.
+pub fn pbkdf2_array<D: Digest, const N: usize>(
+    password: &[u8],
+    Salt(salt): Salt<'_>,
+    iterations: NonZeroU32,
+    out: &mut [u8; N],
+) {
+    const {
+        assert!(N > 0 && N.div_ceil(D::OUTPUT_LEN) <= u32::MAX as usize);
+    }
+    derive::<D>(password, salt, iterations, out);
+}
+
+fn derive<D: Digest>(password: &[u8], salt: &[u8], iterations: NonZeroU32, out: &mut [u8]) {
+    let hlen = D::OUTPUT_LEN;
     // Key the HMAC with the password exactly once. Each U_j is then a cheap
     // `clone()` of this keyed state, which skips re-deriving the ipad/opad
     // key schedule (two extra compressions) on every one of the `iterations`
@@ -88,7 +99,6 @@ pub fn pbkdf2<D: Digest>(
     for (chunk, block_index) in out.chunks_mut(hlen).zip(block_counters()) {
         derive_block::<D>(&prf, salt, iterations, block_index, chunk);
     }
-    Ok(())
 }
 
 /// The RFC 8018 §5.2 block counters `1, 2, ..., 2^32 − 1`, without ever
@@ -149,7 +159,13 @@ mod tests {
     #[test]
     fn sha256_c1() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 1, &mut out).unwrap();
+        pbkdf2::<Sha256>(
+            b"password",
+            Salt(b"salt"),
+            NonZeroU32::new(1).unwrap(),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(
             out,
             from_hex::<32>("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
@@ -159,7 +175,13 @@ mod tests {
     #[test]
     fn sha256_c2() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 2, &mut out).unwrap();
+        pbkdf2::<Sha256>(
+            b"password",
+            Salt(b"salt"),
+            NonZeroU32::new(2).unwrap(),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(
             out,
             from_hex::<32>("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
@@ -169,7 +191,13 @@ mod tests {
     #[test]
     fn sha256_c4096() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 4096, &mut out).unwrap();
+        pbkdf2::<Sha256>(
+            b"password",
+            Salt(b"salt"),
+            NonZeroU32::new(4096).unwrap(),
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(
             out,
             from_hex::<32>("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
@@ -183,7 +211,7 @@ mod tests {
         pbkdf2::<Sha256>(
             b"passwordPASSWORDpassword",
             Salt(b"saltSALTsaltSALTsaltSALTsaltSALTsalt"),
-            4096,
+            NonZeroU32::new(4096).unwrap(),
             &mut out,
         )
         .unwrap();
@@ -199,11 +227,17 @@ mod tests {
     #[test]
     fn request_boundary_requires_positive_key_length() {
         assert_eq!(
-            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 1, &mut []),
+            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), NonZeroU32::new(1).unwrap(), &mut []),
             Err(Error::EmptyOutput)
         );
         let mut byte = [0];
-        pbkdf2::<Sha256>(b"password", Salt(b"salt"), 1, &mut byte).unwrap();
+        pbkdf2::<Sha256>(
+            b"password",
+            Salt(b"salt"),
+            NonZeroU32::new(1).unwrap(),
+            &mut byte,
+        )
+        .unwrap();
         assert_eq!(byte, [0x12]);
     }
 
@@ -211,26 +245,21 @@ mod tests {
     fn partial_block_output() {
         // Output shorter than one digest must match the prefix of a full block.
         let mut full = [0u8; 32];
-        pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 10, &mut full).unwrap();
+        pbkdf2::<Sha256>(
+            b"pw",
+            Salt(b"salt"),
+            NonZeroU32::new(10).unwrap(),
+            &mut full,
+        )
+        .unwrap();
         let mut short = [0u8; 20];
-        pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 10, &mut short).unwrap();
+        pbkdf2::<Sha256>(
+            b"pw",
+            Salt(b"salt"),
+            NonZeroU32::new(10).unwrap(),
+            &mut short,
+        )
+        .unwrap();
         assert_eq!(short, full[..20]);
-    }
-
-    /// A zero iteration count is an error and leaves the output untouched.
-    #[test]
-    fn rejects_zero_iterations_untouched() {
-        let mut out = [0xAAu8; 32];
-        assert_eq!(
-            pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 0, &mut out),
-            Err(Error::ZeroIterations)
-        );
-        assert_eq!(out, [0xAAu8; 32], "output must be untouched on error");
-    }
-
-    #[test]
-    fn zero_iterations_error_message() {
-        let e = pbkdf2::<Sha256>(b"pw", Salt(b"salt"), 0, &mut [0u8; 32]).unwrap_err();
-        assert!(alloc::format!("{e}").contains("at least one iteration"));
     }
 }

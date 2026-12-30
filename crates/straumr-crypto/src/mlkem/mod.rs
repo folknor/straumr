@@ -20,7 +20,7 @@ mod memcheck;
 mod poly;
 mod sampling;
 
-use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::rng::{CryptoRng, RngError};
 use crate::{SharedSecret, Zeroizing};
 use core::ops::Range;
 
@@ -95,15 +95,13 @@ impl KeySeeds {
         Self(Zeroizing::new([*d, *z]))
     }
     /// Reserve both halves with a single fill for the TLS driver.
-    pub fn reserve(
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<alloc::boxed::Box<Self>, RngError> {
+    pub fn reserve(rng: &mut impl CryptoRng) -> Result<alloc::boxed::Box<Self>, RngError> {
         let mut pair = alloc::boxed::Box::new(Self(Zeroizing::new([[0; 32]; 2])));
         rng.try_fill_bytes(pair.0.as_flattened_mut())?;
         Ok(pair)
     }
     /// The standalone generator requests each seed independently.
-    pub fn try_generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, RngError> {
+    pub fn try_generate(rng: &mut impl CryptoRng) -> Result<Self, RngError> {
         let mut pair = Self(Zeroizing::new([[0; 32]; 2]));
         for seed in pair.0.iter_mut() {
             rng.try_fill_bytes(seed)?;
@@ -117,7 +115,7 @@ pub struct EncapsulationRandomness<'a>(pub &'a [u8; 32]);
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
-fn draw(rng: &mut (impl RngCore + CryptoRng)) -> Result<Zeroizing<[u8; 32]>, RngError> {
+fn draw(rng: &mut impl CryptoRng) -> Result<Zeroizing<[u8; 32]>, RngError> {
     let mut bytes = Zeroizing::new([0; 32]);
     rng.try_fill_bytes(&mut bytes[..])?;
     Ok(bytes)
@@ -165,9 +163,7 @@ macro_rules! keys {
             pub const BYTES: usize = $set::DECAPS_KEY_BYTES;
 
             /// Generates a fresh key pair using a cryptographically secure RNG.
-            pub fn try_generate<R: RngCore + CryptoRng>(
-                rng: &mut R,
-            ) -> Result<(Self, $ek), RngError> {
+            pub fn try_generate<R: CryptoRng>(rng: &mut R) -> Result<(Self, $ek), RngError> {
                 Ok(Self::from_seeds(&KeySeeds::try_generate(rng)?))
             }
 
@@ -218,7 +214,7 @@ macro_rules! keys {
             pub const BYTES: usize = $set::ENCAPS_KEY_BYTES;
 
             /// Encapsulates or reports the entropy source's error.
-            pub fn try_encapsulate<R: RngCore + CryptoRng>(
+            pub fn try_encapsulate<R: CryptoRng>(
                 &self,
                 rng: &mut R,
             ) -> Result<($ct, SharedSecret<$ek, SHARED_SECRET_BYTES>), RngError> {

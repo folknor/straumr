@@ -6,7 +6,7 @@ use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
 use crate::bignum::{BoxedUint, SecretExponent};
 use crate::ct::ConstantTimeLess;
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::CryptoRng;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use straumr_diagnostics::Event;
@@ -23,7 +23,9 @@ pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
 /// the key passes `validate_public_exponent` (only binding for sizes
 /// under 257 bits).
 fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
-    public_exponent_shape(e, &RsaPolicy::DEFAULT) && e.bit_len() < bits
+    public_exponent_shape(e)
+        && e.bit_len() <= RsaPolicy::DEFAULT.max_exponent_bits
+        && e.bit_len() < bits
 }
 
 /// The integer of a raw-primitive `input` of at most `k` octets, checked to be a
@@ -203,7 +205,7 @@ pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Rsa
     clippy::needless_pass_by_value,
     reason = "the callers make the exponent on the spot"
 )]
-pub(crate) fn generate_fixture<R: RngCore + CryptoRng>(
+pub(crate) fn generate_fixture<R: CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,

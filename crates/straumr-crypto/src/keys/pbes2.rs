@@ -45,8 +45,8 @@ use crate::der::{
     encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
 };
 use crate::hash::{Sha256, Sha512};
-use crate::kdf::{Salt, pbkdf2};
-use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::kdf::{Salt, pbkdf2_array};
+use crate::rng::{CryptoRng, RngError};
 use crate::zeroize::{SecretBytes, Zeroizing};
 use core::num::NonZeroU32;
 
@@ -62,8 +62,8 @@ macro_rules! prfs {
             fn parse(oid: crate::der::Oid<'_>) -> Result<Self,Error> {
                 match oid { $(algorithm_oid::$oid => Ok(Self::$hash),)+ _ => Err(Error::UnsupportedPrf) }
             }
-            fn derive(self, password: &[u8], salt: &[u8], count: NonZeroU32, out: &mut [u8; KEY_LEN]) -> Result<(), Error> {
-                match self { $(Self::$hash => pbkdf2::<$hash>(password, Salt(salt), count.get(), out),)+ }.map_err(Error::Kdf)
+            fn derive(self, password: &[u8], salt: &[u8], count: NonZeroU32, out: &mut [u8; KEY_LEN]) {
+                match self { $(Self::$hash => pbkdf2_array::<$hash, KEY_LEN>(password, Salt(salt), count, out),)+ }
             }
         }
     };
@@ -109,8 +109,6 @@ pub enum Error {
     Der(crate::der::Error),
     /// GCM could not encrypt the supplied plaintext.
     Encryption(crate::cipher::AeadLengthError),
-    /// PBKDF2 could not derive the encryption key.
-    Kdf(crate::kdf::Pbkdf2Error),
     /// A field has the wrong size or a value outside its supported range.
     BadEncoding,
     /// Unsupported encryption scheme.
@@ -167,7 +165,6 @@ impl core::fmt::Display for Error {
             Error::Entropy(_) => f.write_str("PBES2 could not obtain randomness"),
             Error::Der(_) => f.write_str("the encrypted private key cannot be read"),
             Error::Encryption(_) => f.write_str("PBES2 encryption failed"),
-            Error::Kdf(_) => f.write_str("PBES2 key derivation failed"),
             Error::Capacity => f.write_str("cannot reserve PBES2 payload storage"),
             Error::InvalidLimits => f.write_str("invalid PBES2 reader limits"),
             Error::BadEncoding => f.write_str("malformed EncryptedPrivateKeyInfo"),
@@ -204,7 +201,6 @@ where
         match self {
             Self::Der(cause) => Some(cause),
             Self::Encryption(cause) => Some(cause),
-            Self::Kdf(cause) => Some(cause),
             Self::Entropy(cause) => Some(cause),
             _ => None,
         }
@@ -248,7 +244,7 @@ pub fn encrypt(
     Plaintext(pkcs8_der): Plaintext<'_>,
     Password(password): Password<'_>,
     params: &Pbes2Params,
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
     let kdf = params.kdf;
 
@@ -258,7 +254,7 @@ pub fn encrypt(
 
     // 2. Derive a 32-byte AES-256 key.
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    derive_key(password, &salt, &kdf, &mut key)?;
+    derive_key(password, &salt, &kdf, &mut key);
 
     // 3. Encrypt.
     let cipher = CipherParams::generate(params.cipher, rng)?;
@@ -371,7 +367,7 @@ fn open_envelope(
             let mut buf = payload(ct, 0)?;
             let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
-            derive_key(password, salt, &kdf, &mut key)?;
+            derive_key(password, salt, &kdf, &mut key);
             let gcm = Aead::new(&AeadKey::aes_256_gcm(key));
             gcm.open(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
@@ -383,7 +379,7 @@ fn open_envelope(
             }
             let mut buf = payload(ciphertext, 0)?;
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
-            derive_key(password, salt, &kdf, &mut key)?;
+            derive_key(password, salt, &kdf, &mut key);
             let mut cbc = Cbc::new(Aes256::new(&key), &iv);
             drop(key);
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
@@ -422,7 +418,7 @@ pub fn encrypt_pem(
     pkcs8_der: Plaintext<'_>,
     password: Password<'_>,
     params: &Pbes2Params,
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<String, Error> {
     Ok(pem_encode(
         PEM_LABEL,
@@ -458,12 +454,7 @@ use wire::*;
 /// An out-parameter rather than a returned array so the caller's buffer is
 /// the only copy: returning `[u8; KEY_LEN]` by value would leave a second,
 /// unwiped copy of the key wherever the compiler spilled the return slot.
-fn derive_key(
-    password: &[u8],
-    salt: &[u8],
-    kdf: &ValidatedKdf,
-    out: &mut [u8; KEY_LEN],
-) -> Result<(), Error> {
+fn derive_key(password: &[u8], salt: &[u8], kdf: &ValidatedKdf, out: &mut [u8; KEY_LEN]) {
     kdf.prf.derive(password, salt, kdf.iterations, out)
 }
 

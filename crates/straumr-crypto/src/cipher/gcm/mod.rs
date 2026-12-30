@@ -635,7 +635,7 @@ mod tests {
                 assert_eq!(partial[done..], pt[done..]);
             }
             assert_eq!(a, b, "ciphertext len={len} aad={}", aad.len());
-            assert_eq!(ta, tb, "tag len={len} aad={}", aad.len());
+            assert_eq!(ta.0, tb.0, "tag len={len} aad={}", aad.len());
 
             // Fused decrypt round-trips.
             fused
@@ -788,7 +788,7 @@ mod tests {
                     .encrypt_with_variable_nonce(n, &aad, &mut buf[7..])
                     .unwrap();
                 assert_eq!(&buf[7..], &want[..], "{name} ct len={len} aad={aad_len}");
-                assert_eq!(tag, want_tag, "{name} tag len={len} aad={aad_len}");
+                assert_eq!(tag.0, want_tag.0, "{name} tag len={len} aad={aad_len}");
                 let mut bad = tag;
                 bad.0[0] ^= 0x80;
                 assert!(
@@ -1090,8 +1090,9 @@ mod tests {
         let g = gcm128("00000000000000000000000000000000");
         let mut buf = *b"twelve bytes";
         assert_eq!(
-            g.encrypt_with_variable_nonce(&[], b"", &mut buf),
-            Err(VectorError::InvalidNonceLength)
+            g.encrypt_with_variable_nonce(&[], b"", &mut buf)
+                .unwrap_err(),
+            VectorError::InvalidNonceLength
         );
         assert_eq!(&buf, b"twelve bytes", "buffer untouched on error");
         assert_eq!(
@@ -1108,7 +1109,7 @@ mod tests {
             .encrypt_with_variable_nonce(&nonce, b"aad", &mut b)
             .unwrap();
         assert_eq!(a, b);
-        assert_eq!(tag_a, tag_b);
+        assert_eq!(tag_a.0, tag_b.0);
 
         let ciphertext = a;
         let mut bad = tag_b;

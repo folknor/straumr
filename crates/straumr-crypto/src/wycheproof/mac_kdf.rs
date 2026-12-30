@@ -98,7 +98,10 @@ hkdf_tests! {
 fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
     let iterations = case.int("iterationCount");
 
-    let Ok(iterations) = u32::try_from(iterations) else {
+    let Some(iterations) = u32::try_from(iterations)
+        .ok()
+        .and_then(core::num::NonZeroU32::new)
+    else {
         return Outcome::Rejected;
     };
     let mut out = vec![0u8; usize::try_from(case.int("dkLen")).unwrap()];
@@ -170,7 +173,10 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
     let Some(iv) = case.hex_array::<16>("iv") else {
         return Outcome::Rejected;
     };
-    let Ok(iterations) = u32::try_from(case.int("iterationCount")) else {
+    let Some(iterations) = u32::try_from(case.int("iterationCount"))
+        .ok()
+        .and_then(core::num::NonZeroU32::new)
+    else {
         return Outcome::Rejected;
     };
     let msg = case.hex("msg");

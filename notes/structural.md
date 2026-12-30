@@ -75,11 +75,6 @@ that `poly1305.rs` made for this.
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-**`AeadTag` derives `PartialEq` and `Eq`.** It is a public type with a public array in it, so
-`expected == received` compiles and is variable time. `Zeroizing` leaves equality out on purpose and
-says so. `MacTag` has none either. Remove the derive and implement `ConstantTimeEq`, and let tests
-compare `.0`.
-
 **`MacTag` is not wiped.** It holds `D::Output` bare. Whether it is a public tag or a derived key is left
 to whoever remembers `into_secret()`. `Hmac::verify` wraps the computed tag before comparing, while
 `MacTag::verify` leaves it. In TLS, `Secret::hmac` calls `into_bytes()` and rewraps a plain array,
@@ -176,12 +171,6 @@ whole hashers, and `Engine`, `Streaming`, `Blocks` and `block_mac!` go.
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-**Two traits that are always written together.** Nearly every function that draws secrets says
-`R: RngCore + CryptoRng`, dozens of times across straumr-crypto, straumr-tls, straumr-server and
-straumr-test-tls. `CryptoRng` is not a subtrait of `RngCore`, so a bound can forget it, and
-`rsa/keygen.rs` does: `window_start(rng: &mut impl RngCore, ..)` draws prime candidates. Make it
-`CryptoRng: RngCore`, so that the short spelling is the safe one.
-
 **`EntropySource` is a third trait for the same thing.** `ConfigRng` in
 `crates/straumr-tls/src/tls/connection/mod.rs` implements all three by hand, though
 `&dyn EntropySource` already is an `RngCore + CryptoRng`. If the drawing functions took
@@ -197,15 +186,9 @@ into `SourceError` and `DrbgError`, with `KeygenError::Exhausted` where sampling
 **`TrustedSeed`** is described as an assertion by the caller, but is a struct with public fields, as easy
 to write as `DrbgInput`. Give it a constructor whose name says what is promised.
 
-## STR-009 - PBKDF2's iteration count
+## STR-009 - Where Password belongs
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`keys::pbes2` validates a `NonZeroU32`, calls `pbkdf2(.., count.get(), ..)`, and `pbkdf2` makes a
-`NonZeroU32` again and can return `Error::ZeroIterations`. PBES2 therefore carries an
-`Error::Kdf(Pbkdf2Error)` whose causes cannot occur: the count is nonzero, and the output is a fixed
-32 bytes. Take `NonZeroU32`, add `pbkdf2_array::<N>` in the manner of `Prk::expand_array`, and both
-errors go.
 
 `Salt` is a type, while `password`, `ikm` and `info` are `&[u8]`. `Password` exists, but in
 `keys::pbes2`. It belongs in `kdf`.
@@ -561,14 +544,6 @@ settle it. The IFMA backend has a third bound (`F4` limbs below `2^52`), with `c
 are `[u64; 15]`, split separately in `Niels::from_entry` and in `ifma.rs::niels_cached`. The P-384
 table is typed (`ROWS: [[Affine; 32]; ..]` in `ec/weierstrass/p384.rs`), so a static table of structs
 is known to work here. Do the same for the other two.
-
-## STR-027 - A `bool` that means failure
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`mldsa/sample.rs::challenge` and `from_bytes` return `true` when sampling **failed**. Callers read
-`if sample::challenge(..) { return Err(..) }`. A `bool` from a function of that name reads as success.
-Return `Result<(), Exhausted>`.
 
 ## STR-028 - RSA sizes, salt lengths and `RsaPolicy`
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::hash::Sha256;
+use crate::rng::RngCore;
 use crate::test_util::FixtureDrbg;
 
 /// Test RNG seeded deterministically so failures reproduce.

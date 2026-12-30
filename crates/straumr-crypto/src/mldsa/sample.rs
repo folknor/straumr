@@ -81,7 +81,10 @@ pub(super) fn masks(p: Params, seed: &super::MaskSeed, nonce: u16, out: &mut [Po
     }
 }
 
-pub(super) fn challenge(seed: &[u8], tau: u8, c: &mut Poly) -> bool {
+#[derive(Debug)]
+pub(super) struct Exhausted;
+
+pub(super) fn challenge(seed: &[u8], tau: u8, c: &mut Poly) -> Result<(), Exhausted> {
     let mut bytes = Zeroizing::new([0; CHALLENGE_BYTES]);
     shake(&[seed], &mut bytes[..]);
     from_bytes(&bytes, tau, c)
@@ -91,7 +94,7 @@ pub(super) fn challenge(seed: &[u8], tau: u8, c: &mut Poly) -> bool {
 // blocks (including eight sign bytes) and touch every possible destination
 // in public order. A missing selection sticks even if a later round finds
 // a usable byte. Only exhaustion may be released before the norm checks.
-fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> bool {
+fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> Result<(), Exhausted> {
     c.0.fill(0);
     let mut cursor = 8u32;
     let mut failed = 0;
@@ -116,7 +119,11 @@ fn from_bytes(bytes: &[u8; CHALLENGE_BYTES], tau: u8, c: &mut Poly) -> bool {
         }
         c.0[i] = old | (mask(i == j as usize) & sign);
     }
-    crate::ct::declassify(failed != 0)
+    if crate::ct::declassify(failed != 0) {
+        Err(Exhausted)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -166,8 +173,8 @@ mod tests {
                 bytes
             })) {
                 let mut c = Poly::zero();
-                let failed = from_bytes(&bytes, tau, &mut c);
-                assert_eq!((!failed).then_some(c.0), literal(&bytes, tau));
+                let result = from_bytes(&bytes, tau, &mut c);
+                assert_eq!(result.ok().map(|()| c.0), literal(&bytes, tau));
             }
         }
     }

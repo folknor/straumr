@@ -277,7 +277,7 @@ mod tests {
                 let tag = reference(nonce, aad, &mut sealed).unwrap();
 
                 let mut buffer = plain.clone();
-                assert_eq!(aead.seal(nonce, aad, &mut buffer), Ok(tag));
+                assert_eq!(aead.seal(nonce, aad, &mut buffer).unwrap().0, tag.0);
                 assert!(buffer == sealed, "{algorithm:?} {len}");
 
                 let mut wrong = tag;

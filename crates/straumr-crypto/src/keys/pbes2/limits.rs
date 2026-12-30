@@ -105,10 +105,8 @@ impl Pbes2Limits {
 
     /// Writer profile. Both supported ciphers may be selected explicitly.
     pub const WRITE: Self = Self {
-        min_salt_len: 8,
         min_iterations: Pbes2Params::MIN_ITERATIONS,
-        max_iterations: 10_000_000,
-        allow_cbc: true,
+        ..Self::DEFAULT
     };
 
     /// Construct inclusive bounds. Zero minima, reversed iteration ranges

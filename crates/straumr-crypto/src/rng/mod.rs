@@ -107,7 +107,7 @@ pub trait RngCore {
 ///
 /// This is a promise about the implementation, not something the type system
 /// can verify; do not implement it for non-CSPRNGs.
-pub trait CryptoRng {}
+pub trait CryptoRng: RngCore {}
 
 // Forwarding impls so a `&mut R` (and therefore a `&mut dyn RngCore`) can be
 // used anywhere an `R: RngCore` is expected by value. Generic primitives in the

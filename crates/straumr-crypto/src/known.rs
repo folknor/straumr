@@ -30,7 +30,7 @@ reviewed! {
     crate::ec::Error => crate::ec::Error::InvalidPoint,
     crate::ec::X25519Error => crate::ec::X25519Error::SmallOrderPeer,
     crate::kdf::HkdfError => crate::kdf::HkdfError::OutputTooLong,
-    crate::kdf::Pbkdf2Error => crate::kdf::Pbkdf2Error::ZeroIterations,
+    crate::kdf::Pbkdf2Error => crate::kdf::Pbkdf2Error::EmptyOutput,
     crate::keys::PrivateKeyError => crate::keys::PrivateKeyError::EncryptionRequired,
     crate::keys::PssParamsError => crate::keys::PssParamsError::Der(crate::der::Error::Truncated),
     crate::keys::PublicKeyError => crate::keys::PublicKeyError::Der(crate::der::Error::Truncated),

@@ -126,7 +126,7 @@ macro_rules! pkcs8_writers {
                 &self,
                 password: &[u8],
                 params: &$crate::keys::pbes2::Pbes2Params,
-                rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
+                rng: &mut impl $crate::rng::CryptoRng,
             ) -> Result<alloc::vec::Vec<u8>, $crate::keys::pbes2::Error> {
                 $crate::keys::pbes2::encrypt(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),
@@ -142,7 +142,7 @@ macro_rules! pkcs8_writers {
                 &self,
                 password: &[u8],
                 params: &$crate::keys::pbes2::Pbes2Params,
-                rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
+                rng: &mut impl $crate::rng::CryptoRng,
             ) -> Result<alloc::string::String, $crate::keys::pbes2::Error> {
                 $crate::keys::pbes2::encrypt_pem(
                     $crate::keys::pbes2::Plaintext(&self.to_pkcs8_der()),

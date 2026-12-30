@@ -1,4 +1,5 @@
 use super::*;
+use crate::rng::RngCore;
 mod interop;
 use straumr_test_support::{from_hex, from_hex_vec};
 

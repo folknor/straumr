@@ -1,6 +1,7 @@
 use super::*;
 use crate::der::{encode_integer, encode_octet_string, encode_sequence, encode_tlv};
 use crate::hash::sha256;
+use crate::rng::RngCore;
 use crate::test_util::drbg;
 use std::fs;
 use straumr_test_support::Scratch;

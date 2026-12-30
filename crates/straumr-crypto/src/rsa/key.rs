@@ -14,7 +14,7 @@ use super::private_op::{Blinding, RsaCrt, derive_crt, raw_private_checked, salt_
 use super::{Error, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::CryptoRng;
 
 /// Ordered factors supplied by an importer. No primality is implied.
 pub struct Factors {
@@ -155,7 +155,7 @@ pub(super) fn validate_public_params(
     policy: &RsaPolicy,
 ) -> Result<(), Error> {
     check_public_sizes(n.bit_len(), e.bit_len(), policy)?;
-    validate_public_exponent(n, e, policy)
+    validate_public_exponent(n, e)
 }
 
 /// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
@@ -168,12 +168,12 @@ pub(super) fn validate_public_params(
 /// check is load-bearing: an even (or zero) modulus reaches
 /// `BoxedMontModulus::new`, which asserts an odd modulus and would otherwise
 /// panic on attacker-controlled input.
-fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
+fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint) -> Result<(), Error> {
     // A zero modulus is even, so the odd check also rejects `n = 0`.
     if !n.is_odd() {
         return Err(Error::EvenModulus);
     }
-    if !public_exponent_shape(e, policy) || !e.lt(n) {
+    if !public_exponent_shape(e) || !e.lt(n) {
         return Err(Error::Exponent);
     }
     Ok(())
@@ -279,8 +279,8 @@ pub(super) fn crt_exponent(
     }
 }
 
-pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
-    e.is_odd() && (2..=policy.max_exponent_bits).contains(&e.bit_len())
+pub(super) fn public_exponent_shape(e: &BoxedUint) -> bool {
+    e.is_odd() && e.bit_len() >= 2
 }
 
 impl RsaPublicKey {
@@ -486,7 +486,7 @@ impl RsaPrivateKey {
     pub(super) fn sign_encoded(
         &self,
         em: Vec<u8>,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         let salt = salt_from(rng).map_err(Error::Entropy)?;
         let m = BoxedUint::from_be_bytes(&em);

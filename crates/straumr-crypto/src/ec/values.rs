@@ -9,7 +9,7 @@ use super::ecdsa::CurveArith;
 use super::weierstrass::{CurveParams, Engine, MAX_LIMBS};
 use crate::bignum::Uint;
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess, declassify_mut};
-use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::rng::{CryptoRng, RngError};
 use crate::zeroize::{SecretBytes, Zeroizing};
 use alloc::boxed::Box;
 use alloc::vec;
@@ -168,7 +168,7 @@ impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
     }
 
     /// A uniformly random one.
-    pub(super) fn try_generate<R: RngCore + CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
+    pub(super) fn try_generate<R: CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
         use crate::bignum::prime::DrawError;
         crate::bignum::prime::draw(C::N_BITS, rng, Self::from_be_bytes).map_err(|error| match error
         {

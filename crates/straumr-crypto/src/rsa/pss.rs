@@ -1,7 +1,7 @@
 //! Parameterized RSA-PSS signatures.
 use super::emsa;
 use super::{Error, PssHasher, RsaPrivateKey, RsaPublicKey};
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::CryptoRng;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
@@ -41,7 +41,7 @@ impl<D: crate::hash::IdentifiedDigest> DigestPss<D> {
         key: &RsaPrivateKey,
         msg: &[u8],
         salt: &D::Output,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         PssSpec::<super::Mgf1Scheme<D>>::sign_with_salt(key, msg, salt.as_ref(), rng)
     }
@@ -85,7 +85,7 @@ impl<S: PssHasher> PssSpec<S> {
         &self,
         key: &RsaPrivateKey,
         msg: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), self.salt_len(), |salt| {
             rng.try_fill_bytes(salt).map_err(Error::Entropy)
@@ -110,7 +110,7 @@ impl<S: PssHasher> PssSpec<S> {
         key: &RsaPrivateKey,
         msg: &[u8],
         salt: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         let em = emsa::pss_encode::<S>(msg, em_bits(&key.public), salt.len(), |place| {
             place.copy_from_slice(salt);

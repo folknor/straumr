@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
-fn rng() -> HiddenRng<impl crate::rng::RngCore + crate::rng::CryptoRng> {
+fn rng() -> HiddenRng<impl crate::rng::CryptoRng> {
     HiddenRng(crate::test_util::drbg(b"memcheck", b"rsa"))
 }
 

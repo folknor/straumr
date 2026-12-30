@@ -2,7 +2,7 @@
 use crate::der;
 use crate::hash::Sha256;
 use crate::keys::{AnyPublicKey, PublicKeyError};
-use crate::rng::{CryptoRng, OsRng, RngCore};
+use crate::rng::{CryptoRng, OsRng};
 use crate::rsa::{Error, RsaPolicy, RsaPrivateKey, RsaPublicKey};
 #[cfg(test)]
 use crate::{
@@ -82,7 +82,7 @@ impl Ps256Signer {
     pub fn sign_with_rng(
         &self,
         message: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         Ps256::SPEC.sign(&self.0, message, rng)
     }
@@ -136,7 +136,7 @@ mod tests {
         p384_key, rsa_key_with_a_composite_factor, rsa_test_key_a, rsa_test_key_b,
     };
 
-    fn rng() -> impl RngCore + CryptoRng {
+    fn rng() -> impl CryptoRng {
         crate::test_util::drbg(b"jose", b"ps256")
     }
 
@@ -145,7 +145,7 @@ mod tests {
         use crate::rng::RngError;
         struct Dry;
         impl CryptoRng for Dry {}
-        impl RngCore for Dry {
+        impl crate::rng::RngCore for Dry {
             fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
                 Err(RngError::Unavailable)
             }

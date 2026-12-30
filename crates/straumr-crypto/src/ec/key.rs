@@ -8,7 +8,7 @@ use super::ecdsa;
 use super::values::{Affine, SecretScalar, Signature};
 use crate::der::PemLabel;
 use crate::hash::Digest;
-use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::rng::{CryptoRng, RngError};
 use crate::zeroize::{SecretBytes, SecretPem};
 use alloc::vec::Vec;
 
@@ -70,7 +70,7 @@ fn read_secret(curve: CurveId, octets: &[u8]) -> Result<SecretOn, Error> {
         SecretScalar::from_be_bytes(octets).ok_or(Error::InvalidKey)?))
 }
 
-fn draw_secret<R: RngCore + CryptoRng>(curve: CurveId, rng: &mut R) -> Result<SecretOn, RngError> {
+fn draw_secret<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<SecretOn, RngError> {
     Ok(on_curve!(make curve => SecretOn, SecretScalar::try_generate(rng)?))
 }
 
@@ -163,10 +163,7 @@ impl EcdsaPrivateKey {
     ///
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
-    pub fn try_generate<R: RngCore + CryptoRng>(
-        curve: CurveId,
-        rng: &mut R,
-    ) -> Result<Self, RngError> {
+    pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
         draw_secret(curve, rng).map(Self)
     }
 
@@ -495,10 +492,7 @@ impl EcdhPrivateKey {
     ///
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all allowed draws are rejected.
-    pub fn try_generate<R: RngCore + CryptoRng>(
-        curve: CurveId,
-        rng: &mut R,
-    ) -> Result<Self, RngError> {
+    pub fn try_generate<R: CryptoRng>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
         draw_secret(curve, rng).map(Self)
     }
 

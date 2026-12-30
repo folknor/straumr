@@ -25,7 +25,7 @@ use crate::{
     Zeroize, Zeroizing,
     ct::ConstantTimeEq,
     hash::{ExtendableOutput, Shake256},
-    rng::{CryptoRng, RngCore, RngError},
+    rng::{CryptoRng, RngError},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use poly::{Acc, N, Ntt, Poly, Q, canonical, power2round, vector};
@@ -242,10 +242,7 @@ struct Prepared {
 
 impl PrivateKey {
     /// Generates a fresh key with a cryptographic random source.
-    pub fn try_generate<R: RngCore + CryptoRng>(
-        set: ParameterSet,
-        rng: &mut R,
-    ) -> Result<Self, RngError> {
+    pub fn try_generate<R: CryptoRng>(set: ParameterSet, rng: &mut R) -> Result<Self, RngError> {
         let mut seed = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut seed[..])?;
         Ok(Self::from_seed(set, &seed))

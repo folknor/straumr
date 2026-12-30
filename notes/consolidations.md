@@ -384,16 +384,6 @@ anyway. If compatibility argues against it, report it as an observation of the r
 
 `from_crt_components` and its four public structs have no caller in this workspace outside tests.
 
-## CON-018 - Is this public exponent within the size limit?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`check_public_sizes` refuses more than `max_exponent_bits` with `Error::ExponentBits`.
-`public_exponent_shape` then asks the same with `(2..=policy.max_exponent_bits)` and would answer
-`Error::Exponent`. In production both run in this order inside `validate_public_params`, so the upper
-end of the second is dead. It is alive for the test fixture `keygen_exponent_ok`, which is the only
-reason the function takes a policy. Drop the upper bound from the shape.
-
 ## CON-019 - Did the private operation give the right result?
 
 *Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
@@ -643,14 +633,6 @@ roots only the reason of a text with no certificate at all.
 
 *Owner:* one iterator in `straumr-crypto`'s `der` (or `x509`), generic over the wanted label, that yields a typed
 `BlockIndex`, with one report type.
-
-## CON-031 - Where are the bounds of PBES2 for writer and reader defined?
-
-*Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
-
-`Pbes2Limits::DEFAULT` and `WRITE` each spell `10_000_000` and `8`. The doc promises that the writer writes nothing
-the reader refuses. Tests check it at the corners, and one also searches the text of `docs/tls-trust.md`. Define
-`WRITE` as `Self { min_iterations: MIN_ITERATIONS, ..Self::DEFAULT }` and the promise needs no test.
 
 ## CON-032 - Are two public keys the same key?
 

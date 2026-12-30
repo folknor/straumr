@@ -13,7 +13,7 @@ use straumr_crypto::{
     ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature, X25519PrivateKey},
     hash::{HashId, Sha256, Sha512, sha256},
     jose::Ps256Signer,
-    kdf::{Salt, pbkdf2},
+    kdf::{Salt, pbkdf2_array},
     keys::{
         AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions, PssParams, PssRestriction,
         pbes2::{self, Pbes2Limits},
@@ -526,11 +526,12 @@ fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
     let salt: Vec<u8> = (0..8 + rng.below(9)).map(|_| rng.byte()).collect();
     let nonce = [(); 12].map(|()| rng.byte());
     let mut key = straumr_crypto::Zeroizing::new([0; 32]);
+    let count = core::num::NonZeroU32::new(iterations).expect("positive iterations");
     let hash = if rng.below(2) == 0 {
-        pbkdf2::<Sha256>(PASSWORD, Salt(&salt), iterations, &mut key[..]).expect("some iterations");
+        pbkdf2_array::<Sha256, 32>(PASSWORD, Salt(&salt), count, &mut key);
         id::HMAC_WITH_SHA256
     } else {
-        pbkdf2::<Sha512>(PASSWORD, Salt(&salt), iterations, &mut key[..]).expect("some iterations");
+        pbkdf2_array::<Sha512, 32>(PASSWORD, Salt(&salt), count, &mut key);
         id::HMAC_WITH_SHA512
     };
     let mut sealed = plain.to_vec();

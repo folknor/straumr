@@ -13,7 +13,6 @@
 use crate::algorithm_oid;
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
-use crate::rng::RngCore;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Errors from reading an X25519 private key and from agreeing on a secret.
@@ -257,7 +256,7 @@ impl ZeroizeOnDrop for X25519PrivateKey {}
 
 impl X25519PrivateKey {
     /// Generates a private key or returns the entropy source's error.
-    pub fn try_generate<R: RngCore + crate::rng::CryptoRng>(
+    pub fn try_generate<R: crate::rng::CryptoRng>(
         rng: &mut R,
     ) -> Result<Self, crate::rng::RngError> {
         let mut key = Self { scalar: [0; 32] };

@@ -17,7 +17,7 @@ use crate::bignum::inverse::invert_public_exponent;
 use crate::bignum::prime::DrawError;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
 use crate::ct::{Choice, ConstantTimeLess};
-use crate::rng::{CryptoRng, RngCore, RngError};
+use crate::rng::{CryptoRng, RngError};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
@@ -47,7 +47,7 @@ impl RsaPrivateKey {
     /// let key = RsaPrivateKey::try_generate(3072, &mut OsRng)?;
     /// # Ok::<_, straumr_crypto::rsa::Error>(())
     /// ```
-    pub fn try_generate<R: RngCore + CryptoRng>(bits: usize, rng: &mut R) -> Result<Self, Error> {
+    pub fn try_generate<R: CryptoRng>(bits: usize, rng: &mut R) -> Result<Self, Error> {
         if !(GENERATED.min_bits..=GENERATED.max_bits).contains(&bits) {
             return Err(Error::ModulusBits {
                 bits,
@@ -60,7 +60,7 @@ impl RsaPrivateKey {
 
 /// A key of any size and with any exponent, which the caller has checked: `bits`
 /// are at least 256, and `e` is odd, at least 3 and below `2^(bits - 1)`.
-pub(super) fn generate<R: RngCore + CryptoRng>(
+pub(super) fn generate<R: CryptoRng>(
     bits: usize,
     e: &BoxedUint,
     rng: &mut R,
@@ -117,7 +117,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
 
 /// A random prime of exactly `bits` bits, more than 32, with its top two bits set.
 pub(super) fn random_prime(
-    rng: &mut impl RngCore,
+    rng: &mut impl CryptoRng,
     bits: usize,
     table: &TrialDivision,
 ) -> Result<BoxedUint, Error> {
@@ -147,7 +147,7 @@ pub(super) fn random_prime(
 }
 
 /// A random odd number of exactly `bits` bits, with the second highest set too.
-fn window_start(rng: &mut impl RngCore, bits: usize) -> Result<Zeroizing<Vec<u64>>, RngError> {
+fn window_start(rng: &mut impl CryptoRng, bits: usize) -> Result<Zeroizing<Vec<u64>>, RngError> {
     let mut limbs = Zeroizing::new(alloc::vec![0u64; bits.div_ceil(64)]);
     for limb in limbs.iter_mut() {
         let mut bytes = Zeroizing::new([0u8; 8]);
@@ -215,7 +215,7 @@ mod tests {
             }
         }
     }
-    impl RngCore for Source {
+    impl crate::rng::RngCore for Source {
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             self.asked.push(dest.len());
             if self.good > 0 {

@@ -1,6 +1,6 @@
 use super::{Error, Pkcs1Digest, RsaPrivateKey, RsaPublicKey, emsa};
 use crate::ct::ConstantTimeEq;
-use crate::rng::{CryptoRng, OsRng, RngCore};
+use crate::rng::{CryptoRng, OsRng};
 use alloc::vec::Vec;
 
 impl RsaPublicKey {
@@ -38,7 +38,7 @@ impl RsaPrivateKey {
     /// operation and has no part in the signature, which is the same each time. A
     /// failing source is [`Error::Entropy`]. It is not asked if the modulus is too
     /// short.
-    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore + CryptoRng>(
+    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: CryptoRng>(
         &self,
         msg: &[u8],
         rng: &mut R,

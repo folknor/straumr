@@ -69,10 +69,7 @@ impl CipherChoice {
 }
 
 impl CipherParams {
-    pub(super) fn generate(
-        choice: CipherChoice,
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Self, Error> {
+    pub(super) fn generate(choice: CipherChoice, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         match choice {
             CipherChoice::Aes256Gcm => {
                 let mut iv = [0u8; Nonce96::LEN];

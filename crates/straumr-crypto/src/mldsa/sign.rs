@@ -28,11 +28,7 @@ impl PrivateKey {
     /// signature is not verified before it is returned.
     /// Returns the entropy error or [`Error::Search`] on
     /// candidate or challenge sampler exhaustion.
-    pub fn try_sign<R: RngCore + CryptoRng>(
-        &self,
-        rng: &mut R,
-        msg: &[u8],
-    ) -> Result<Signature, Error> {
+    pub fn try_sign<R: CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, Error> {
         let mut rnd = Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut rnd[..]).map_err(Error::Entropy)?;
         let mu = self
@@ -84,9 +80,8 @@ impl PrivateKey {
                 h.update(packed);
             }
             h.finalize_into(digest);
-            if sample::challenge(digest, p.tau, &mut tmp) {
-                return Err(Error::Search(Search::Challenge));
-            }
+            sample::challenge(digest, p.tau, &mut tmp)
+                .map_err(|_| Error::Search(Search::Challenge))?;
             c.transform(&tmp);
 
             let mut bad = 0u64;
@@ -175,9 +170,7 @@ impl PublicKey {
             v.transform(&tmp);
             z.push(v);
         }
-        if sample::challenge(digest, p.tau, &mut tmp) {
-            return Err(Error::Verification);
-        }
+        sample::challenge(digest, p.tau, &mut tmp).map_err(|_| Error::Verification)?;
         let mut c = Ntt::zero();
         c.transform(&tmp);
         let public = p.public();
