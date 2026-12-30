@@ -13,7 +13,7 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
         }
     }
     let mut cfg = Config::default();
-    cfg.limits.connections.0 = 1;
+    cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b) = (key("a.test"), key("b.test"));
     let home = home();
@@ -86,7 +86,7 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
 #[tokio::test]
 async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
     let mut cfg = Config::default();
-    cfg.limits.connections.0 = 1;
+    cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
     let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);

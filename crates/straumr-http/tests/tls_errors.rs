@@ -30,7 +30,7 @@ fn serve(f: impl FnOnce(Peer) + Send + 'static) -> (SocketAddr, thread::JoinHand
 fn config(connector: impl Connector + 'static, address: SocketAddr) -> Config {
     Config {
         connector: Arc::new(connector),
-        addresses: [("localhost".into(), address)].into(),
+        addresses: [("localhost", address)].try_into().unwrap(),
         total_timeout: patience(),
         ..Config::default()
     }

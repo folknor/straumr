@@ -66,8 +66,8 @@ proptest! {
         headers.insert("range",text.parse().unwrap());
         headers.insert("retry-after",text.parse().unwrap());
         let _result = retry_after(&headers,std::time::UNIX_EPOCH);
-        if let Ok(offset) = resume::parse_acknowledgement(straumr_http::StatusCode::PERMANENT_REDIRECT,&headers,n) { prop_assert!(offset.next_offset()<=n); }
+        if let Ok(offset) = resume::parse_acknowledgement(straumr_http::StatusCode::PERMANENT_REDIRECT,&headers,resume::CompleteLength(n)) { prop_assert!(offset.next_offset().0<=n); }
         let value = serde_json::json!({"nextExpectedRanges":[text]});
-        if let Ok(offset) = resume::next_expected(&value,n) { prop_assert!(offset.start<n); }
+        if let Ok(offset) = resume::next_expected(&value,resume::CompleteLength(n)) { prop_assert!(offset.start.0<n); }
     }
 }

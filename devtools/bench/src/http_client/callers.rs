@@ -78,13 +78,23 @@ impl Caller {
 
 /// Room for this many callers with a connection each, and the limits that a
 /// workload sets.
-fn configure(config: &mut Config, callers: usize, streams: usize, idle: usize) {
-    config.max_connections_per_host = config.max_connections_per_host.max(callers);
-    config.limits.connections.0 = config.limits.connections.0.max(callers);
-    config.limits.h2_streams.0 = u32::try_from(streams).unwrap_or(u32::MAX);
+fn configure(config: &mut Config, callers: usize, streams: usize, idle: usize) -> Outcome {
+    config.max_connections_per_host =
+        straumr_http::ConnectionsPerHost::new(config.max_connections_per_host.get().max(callers))
+            .map_err(|error| error.to_string())?;
+    config.limits.connections =
+        straumr_http::ConnectionCount::new(config.limits.connections.get().max(callers))
+            .map_err(|error| error.to_string())?;
+    config
+        .limits
+        .h2_streams(straumr_http::StreamCount(
+            u32::try_from(streams).unwrap_or(u32::MAX),
+        ))
+        .map_err(|error| error.to_string())?;
     if let (Some(pool), Some(idle)) = (&mut config.idle_pool, NonZeroUsize::new(idle)) {
         pool.max_per_host = idle;
     }
+    Ok(())
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
@@ -117,7 +127,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &script, stalled)?;
     let mut config = bench.config(&files)?;
-    configure(&mut config, callers, streams, idle);
+    configure(&mut config, callers, streams, idle)?;
     if stalled {
         // Its timers are armed, and end nobody who waits for the whole run.
         config.connect_timeout = straumr_http::NonZeroDuration::new(LONG).ok_or("zero timeout")?;
@@ -267,7 +277,7 @@ pub fn burst(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let mut phases = Phases::start(markers);
     let mut bench = Bench::start(driver, wire, &files, &script, false)?;
     let mut config = bench.config(&files)?;
-    configure(&mut config, callers, streams, idle);
+    configure(&mut config, callers, streams, idle)?;
     let caller = Caller {
         agent: bench.agent(config)?,
         wire,

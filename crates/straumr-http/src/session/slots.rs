@@ -18,7 +18,7 @@ use straumr_diagnostics::ConnectionId;
 /// cannot be undone. A slot that comes back goes to the caller that has waited
 /// longest, and a newcomer cannot take it.
 pub(crate) struct Slots {
-    max: usize,
+    max: crate::ConnectionCount,
     /// Of all connections here.
     purpose: ClientPurpose,
     table: SlotsLock<Table>,
@@ -51,7 +51,7 @@ impl Slots {
         self.purpose
     }
 
-    pub(crate) fn new(max: usize, purpose: ClientPurpose) -> Arc<Self> {
+    pub(crate) fn new(max: crate::ConnectionCount, purpose: ClientPurpose) -> Arc<Self> {
         Arc::new(Self {
             max,
             purpose,
@@ -68,7 +68,7 @@ impl Slots {
     /// it: its executor has to run, and its socket has to be dropped.
     pub(crate) fn claim(self: &Arc<Self>) -> Option<Slot> {
         let mut table = self.lock();
-        let free = table.held.len() < self.max;
+        let free = table.held.len() < self.max.get();
         if !free {
             // Leaving is irreversible. Stop as soon as one more departure
             // than queued callers is certain, even in a very large pool.
@@ -215,7 +215,10 @@ mod tests {
     /// This can run while a connection unwinds, where another panic would end the process.
     #[test]
     fn a_waker_that_panics_is_not_heard_of_where_the_slot_goes() {
-        let slots = Slots::new(1, ClientPurpose::Application);
+        let slots = Slots::new(
+            crate::ConnectionCount::new(1).unwrap(),
+            ClientPurpose::Application,
+        );
         let held = slots.claim().unwrap();
         // Its connection takes no more requests.
         let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
@@ -236,7 +239,10 @@ mod tests {
 
     #[test]
     fn a_detached_wait_ends_on_cancellation_and_cannot_be_displaced() {
-        let slots = Slots::new(1, ClientPurpose::Application);
+        let slots = Slots::new(
+            crate::ConnectionCount::new(1).unwrap(),
+            ClientPurpose::Application,
+        );
         let held = slots.claim().unwrap().grant().unwrap();
         let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
         let _held = held.serve(entry.capacity());
@@ -258,7 +264,10 @@ mod tests {
 
     #[test]
     fn a_wait_is_backed_by_a_leaving_connection_and_served_in_order() {
-        let slots = Slots::new(2, ClientPurpose::Application);
+        let slots = Slots::new(
+            crate::ConnectionCount::new(2).unwrap(),
+            ClientPurpose::Application,
+        );
         let dialing = slots.claim().unwrap();
         let slot = slots.claim().unwrap();
         assert!(slots.claim().is_none(), "nothing is on its way back");
@@ -293,7 +302,10 @@ mod tests {
     /// it looked again.
     #[test]
     fn a_granted_slot_nobody_took_goes_on_to_the_next() {
-        let slots = Slots::new(2, ClientPurpose::Application);
+        let slots = Slots::new(
+            crate::ConnectionCount::new(2).unwrap(),
+            ClientPurpose::Application,
+        );
         let leaving = [(); 2].map(|()| {
             let slot = slots.claim().unwrap();
             let (entry, _, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);

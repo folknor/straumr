@@ -47,7 +47,9 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
 
 #[test]
 fn multiplexed_uploads_track_each_request_past_the_preface() {
-    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams.0 = 40);
+    let (mut w, first) = wired_with(h2, |cfg| {
+        cfg.limits.h2_streams(crate::StreamCount(40)).unwrap();
+    });
     let now = w.now;
     let entry = &w.entry;
     let pump = &mut w.work.session;

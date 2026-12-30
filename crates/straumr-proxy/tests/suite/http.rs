@@ -201,7 +201,7 @@ fn origin_certificates_and_address_overrides() {
         connector: Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit(&route)).with_origin_tls(policy),
         )),
-        addresses: [("localhost".to_string(), https)].into(),
+        addresses: [("localhost", https)].try_into().unwrap(),
         ..Config::default()
     })
     .unwrap();
@@ -290,7 +290,7 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
         "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
     );
     let c = BlockingClient::try_new(Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         connector: Arc::new(HttpConnector::new(ProxyConnector::new(
             Resolver::pac_script(&script),
         ))),

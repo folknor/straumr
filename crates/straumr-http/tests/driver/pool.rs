@@ -64,7 +64,7 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
         }
     });
     let c = BlockingClient::try_new(Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
         total_timeout: Duration::from_secs(60),
         ..setup()
@@ -99,12 +99,12 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
             }
         });
         let mut cfg = Config {
-            max_connections_per_host: per_host,
+            max_connections_per_host: straumr_http::ConnectionsPerHost::new(per_host).unwrap(),
             redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
             total_timeout: Duration::from_secs(60),
             ..setup()
         };
-        cfg.limits.connections.0 = total;
+        cfg.limits.connections = straumr_http::ConnectionCount::new(total).unwrap();
         let c = BlockingClient::try_new(cfg).unwrap();
         for _ in 0..ROUNDS {
             let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -129,12 +129,12 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
     });
     let mut cfg = Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        max_connections_per_host: 1,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
         total_timeout: Duration::from_secs(60),
         ..setup()
     };
-    cfg.limits.h2_streams.0 = 1;
+    cfg.limits.h2_streams(straumr_http::StreamCount(1)).unwrap();
     let c = BlockingClient::try_new(cfg).unwrap();
     for _ in 0..200 {
         let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -224,7 +224,7 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
         connector: Arc::new(Dial(dropping, Arc::new(Mutex::new(wait)), Arc::default())),
         ..setup()
     };
-    cfg.limits.connections.0 = 1;
+    cfg.limits.connections = straumr_http::ConnectionCount::new(1).unwrap();
     let c = BlockingClient::try_new(cfg).unwrap();
     let get = || Request::get("http://a.test/").unwrap();
     c.send(get()).unwrap();

@@ -173,10 +173,10 @@ impl Client {
 
     pub(super) async fn send_until(
         &self,
-        req: Request,
+        req: resume::Outgoing,
         outer: Option<&Cutoff>,
     ) -> Result<Response> {
-        let mut call = Connecting::new(req.url.origin());
+        let mut call = Connecting::new(req.request().url.origin());
         // Once for the whole request: what it leaves with a connection is
         // judged there, on the same time.
         let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
@@ -189,7 +189,7 @@ impl Client {
                 call.hop
                     .failure(crate::Error::invalid(crate::InvalidRequest::Runtime))
             })?;
-        let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
+        let timeout = req.request().timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
             None => Cutoff::after(clock, timeout),
             // Connections are pooled on the client's clock, and are given the
@@ -219,16 +219,16 @@ impl Client {
     }
     async fn follow(
         &self,
-        req: Request,
+        req: resume::Outgoing,
         total: &Cutoff,
         home: &Home,
         call: &mut Connecting,
     ) -> Result<impl FnOnce(History) -> Response + use<>> {
         let cfg = &self.cfg;
-        let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
-        let replay = req.replay.unwrap_or(cfg.replay);
+        let mut redirects = RedirectPolicy::new(req.request().redirects.unwrap_or(cfg.redirects));
+        let replay = req.request().replay.unwrap_or(cfg.replay);
         let mut attempt = Attempt::Initial;
-        let mut prepared = RequestPolicy::admit(req, cfg, false)?
+        let mut prepared = RequestPolicy::admit(req, cfg)?
             .prepare_in_time(total)
             .await?;
         loop {

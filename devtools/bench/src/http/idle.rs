@@ -99,21 +99,24 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             timeout: pool_timeout,
             max_per_host: pool_size,
         }),
-        max_connections_per_host: opened_usize,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(opened_usize)
+            .map_err(|error| error.to_string())?,
         idle_timeout: beyond,
         total_timeout: TOTAL,
         dial: straumr_http::DialOptions {
             keepalive: Duration::MAX,
             ..Default::default()
         },
-        limits: ClientLimits {
-            // One stream per HTTP/2 connection, so N concurrent requests
-            // open N connections as they do on HTTP/1.1.
-            h2_streams: straumr_http::StreamCount(1),
-            connections: straumr_http::ConnectionCount(
-                opened_usize.max(ClientLimits::default().connections.0),
-            ),
-            ..ClientLimits::default()
+        limits: {
+            let mut limits = ClientLimits::default();
+            // One stream per connection forces N concurrent requests to open N connections.
+            limits
+                .h2_streams(straumr_http::StreamCount(1))
+                .map_err(|error| error.to_string())?;
+            limits.connections =
+                straumr_http::ConnectionCount::new(opened_usize.max(limits.connections.get()))
+                    .map_err(|error| error.to_string())?;
+            limits
         },
         ..base
     };

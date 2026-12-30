@@ -5,7 +5,7 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     let cfg = Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     };
     let timeout = cfg.idle_pool.unwrap().timeout.get();
@@ -123,7 +123,7 @@ async fn idle_limit_retires_excess_without_another_checkout() {
 #[tokio::test]
 async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     let mut cfg = Config::default();
-    cfg.limits.origins.0 = 2;
+    cfg.limits.origins = crate::OriginCount::new(2).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b, c) = (key("a.test"), key("b.test"), key("c.test"));
     let home = home();
@@ -180,7 +180,7 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
             }),
             ..Config::default()
         };
-        cfg.limits.h2_streams.0 = 1;
+        cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
@@ -268,14 +268,15 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
 async fn an_excess_connection_is_the_first_to_give_way() {
     for same_host in [true, false] {
         let mut cfg = Config {
-            max_connections_per_host: if same_host { 2 } else { 9 },
+            max_connections_per_host: crate::ConnectionsPerHost::new(if same_host { 2 } else { 9 })
+                .unwrap(),
             idle_pool: Some(IdlePool {
                 timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
                 max_per_host: NonZeroUsize::new(1).unwrap(),
             }),
             ..Config::default()
         };
-        cfg.limits.connections.0 = 6;
+        cfg.limits.connections = crate::ConnectionCount::new(6).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let (home, end) = (home(), deadline());
         // The order of the origins is another each time, and that of the connections is that of
@@ -369,11 +370,11 @@ async fn a_new_connection_over_the_idle_limit_is_there_for_who_waits() {
 async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
     for (origins, per_host, same_host) in [(1, 1, false), (2, 1, true), (2, 2, false)] {
         let mut cfg = Config {
-            max_connections_per_host: per_host,
+            max_connections_per_host: crate::ConnectionsPerHost::new(per_host).unwrap(),
             ..Config::default()
         };
-        cfg.limits.origins.0 = origins;
-        cfg.limits.connections.0 = 1;
+        cfg.limits.origins = crate::OriginCount::new(origins).unwrap();
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let (a, b) = (key("a.test"), key("b.test"));
         let home = home();

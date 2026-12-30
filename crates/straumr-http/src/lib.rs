@@ -116,14 +116,18 @@ driver_items! {
     #[cfg(feature = "blocking")]
     pub use client::{BlockingClient, BlockingResponse};
     pub use client::{
-        AdmissionFailure, Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
+        AddressPins, AdmissionFailure, Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
         ReservedHeader, Response, SchemePolicy,
     };
     pub use reason::{
         BodyMismatch, DecodeError, InvalidJson, InvalidSetting, JsonFault, ResumeError,
     };
-    pub use limits::{BufferedBytes, ClientLimits, ClientSetting, DecodedBytes, WireBytes,
-        OriginCount, ConnectionCount, PendingDialCount, ReadAheadBytes, StreamCount, StreamWindow, ConnectionWindow};
+    pub use limits::{
+        BufferedBytes, ClientLimits, ClientSetting, ConnectionCount, ConnectionWindow,
+        ConnectionsPerHost, DecodedBytes, H1ResponseFields, H1ResponseHeadBytes,
+        H2ResponseHeaderListSize, InterimCount, OriginCount, PendingDialCount, ReadAheadBytes,
+        RequestFieldBytes, RequestFields, StreamCount, StreamWindow, UrlBytes, WireBytes,
+    };
     pub use error::RequestBodyFailure;
     pub use request::*;
     use serde::Serialize;

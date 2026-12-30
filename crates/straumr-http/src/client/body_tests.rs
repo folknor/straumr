@@ -6,9 +6,15 @@ use super::*;
 fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
     for (bytes, fields) in [(2, 0), (1 << 20, 5_000)] {
         let mut config = Config::default();
-        config.limits.h1_response_head_bytes = bytes;
-        config.limits.h1_response_fields = fields;
-        let h1 = Settings::new(config).unwrap().h1;
+        config
+            .limits
+            .h1_response_head_bytes(crate::H1ResponseHeadBytes(bytes))
+            .unwrap();
+        config
+            .limits
+            .h1_response_fields(crate::H1ResponseFields(fields))
+            .unwrap();
+        let h1 = Settings::new(config).unwrap().limits.http1();
         assert_eq!(h1.max_header_bytes(), bytes);
         assert_eq!(h1.max_trailer_bytes(), bytes);
         assert_eq!(h1.max_chunk_extension_bytes(), bytes);

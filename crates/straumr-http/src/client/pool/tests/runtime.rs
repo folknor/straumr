@@ -29,7 +29,7 @@ fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
 #[test]
 fn a_connection_is_not_shared_between_runtimes() {
     let mut cfg = Config::default();
-    cfg.limits.connections.0 = 1;
+    cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let [one, two] = [(); 2].map(|()| {

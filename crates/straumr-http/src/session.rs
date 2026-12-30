@@ -546,10 +546,6 @@ trait Engine: Send + 'static {
     }
 }
 
-pub(crate) fn request_path(url: &Url) -> &str {
-    &url[url::Position::BeforePath..url::Position::AfterQuery]
-}
-
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
     use straumr_http_core::HeaderMapError;
     let full = ErrorKind::Limit(LimitKind::HeaderMap);

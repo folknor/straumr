@@ -93,9 +93,21 @@ fn interop_streams() {
         assert!(r["headers"]["content-type"].is_null());
         let r = c.send(p.get("/progress")).unwrap();
         assert_eq!(r.status, 308);
-        assert_eq!(resume::acknowledged(&r, 100).unwrap().next_offset(), 43);
+        assert_eq!(
+            resume::acknowledged(&r, resume::CompleteLength(100))
+                .unwrap()
+                .next_offset(),
+            resume::ByteOffset(43)
+        );
         let r = c
-            .send(resume::download(&(p.base.clone() + "/range"), 3, "\"v1\"").unwrap())
+            .send(
+                resume::download(
+                    &(p.base.clone() + "/range"),
+                    resume::ByteOffset(3),
+                    "\"v1\"",
+                )
+                .unwrap(),
+            )
             .unwrap();
         assert_eq!(r.text().unwrap(), "defg");
     });
@@ -122,7 +134,13 @@ fn interop_payloads() {
         assert_eq!(result["url"], "/details?q=a+b");
         let r = c
             .send(
-                resume::upload(&(p.base.clone() + "/details"), 3, 7, Body::bytes("defg")).unwrap(),
+                resume::upload(
+                    &(p.base.clone() + "/details"),
+                    resume::ByteOffset(3),
+                    resume::CompleteLength(7),
+                    Body::bytes("defg"),
+                )
+                .unwrap(),
             )
             .unwrap()
             .json::<Value>()
@@ -397,11 +415,9 @@ lines.on("close",()=>process.exit(0))
         let address = format!("127.0.0.1:{}", port.trim()).parse().unwrap();
         let mut cfg = Config {
             protocol: ProtocolPolicy::NegotiateHttp2OverTls,
-            addresses: [
-                ("localhost".into(), address),
-                ("wrong.invalid".into(), address),
-            ]
-            .into(),
+            addresses: [("localhost", address), ("wrong.invalid", address)]
+                .try_into()
+                .unwrap(),
             ..peer.config()
         };
         // Not the default policy: with `native-roots` that depends on the root

@@ -180,7 +180,7 @@ fn a_loss_beside_an_interrupted_read_counts() {
 #[test]
 fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
     let (mut p, mut first) = pumped_with(h2, Duration::MAX, stuck(), |cfg| {
-        cfg.limits.h2_streams.0 = 3;
+        cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();
     });
     p.push(&SETTINGS);
     p.run();

@@ -47,7 +47,6 @@ impl Default for ReaderService {
 /// A replayable byte string or a one-shot reader. A declared length is checked
 /// against EOF including a final read for excess bytes.
 pub struct Body {
-    pub(crate) upload_pin: Option<Arc<()>>,
     source: Source,
 }
 enum Source {
@@ -79,7 +78,6 @@ impl Content {
     }
     pub(crate) fn redirect(&self) -> Option<Body> {
         Some(Body {
-            upload_pin: None,
             source: Source::Bytes(self.replay_bytes()?),
         })
     }
@@ -139,7 +137,6 @@ impl Body {
     }
     pub fn bytes(data: impl Into<Bytes>) -> Self {
         Self {
-            upload_pin: None,
             source: Source::Bytes(data.into()),
         }
     }
@@ -154,7 +151,6 @@ impl Body {
     /// the panic goes on in the task of the caller.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
-            upload_pin: None,
             source: Source::Stream(Box::new(Guarded(Contained::new(reader))), length),
         }
     }

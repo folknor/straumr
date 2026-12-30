@@ -763,7 +763,7 @@ fn pump(data: &[u8], marks: &mut Marks) {
     };
     let mut limits = ClientLimits::default();
     if plan.slow {
-        limits.h1_read_ahead.0 = READ_AHEAD;
+        limits.h1_read_ahead = straumr_http::ReadAheadBytes::new(READ_AHEAD).unwrap();
     }
     let config = Config {
         clock: Some(shared()),

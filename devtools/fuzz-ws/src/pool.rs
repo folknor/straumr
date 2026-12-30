@@ -389,7 +389,7 @@ fn pool(data: &[u8], marks: &mut Marks) {
             timeout: NonZeroDuration::new(ms(IDLE)).unwrap(),
             max_per_host: NonZeroUsize::new(LIMIT).unwrap(),
         }),
-        max_connections_per_host: LIMIT,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(LIMIT).unwrap(),
         replay: if replays {
             Replay::StaleConnection
         } else {

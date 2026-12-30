@@ -47,7 +47,10 @@ fn wired_with<E: Engine>(
     configure: impl FnOnce(&mut Config),
 ) -> (Wired<E>, Reservation) {
     let now = Instant::now();
-    let slots = Slots::new(1, ClientPurpose::Application);
+    let slots = Slots::new(
+        crate::ConnectionCount::new(1).unwrap(),
+        ClientPurpose::Application,
+    );
     let slot = slots.claim().unwrap();
     let connection = slot.connection();
     let mut cfg = Config {
@@ -58,7 +61,7 @@ fn wired_with<E: Engine>(
         ping_timeout: NonZeroDuration::new(PING_TIMEOUT).unwrap(),
         ..Config::default()
     };
-    cfg.limits.h2_streams.0 = 1;
+    cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     configure(&mut cfg);
     let cfg = Settings::new(cfg).unwrap();
     let wire = engine(&cfg, connection, now);

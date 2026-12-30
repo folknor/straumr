@@ -36,7 +36,6 @@ reasons! {
         SchemePolicy => "the scheme policy refuses a request without TLS",
         /// The policy lets only loopback go without TLS, and the address that is
         /// pinned for the host is another.
-        PinnedAddress => "the pinned address is not a loopback one",
         /// `CONNECT` is a connector's to send.
         Method => "the method cannot be sent by this client",
         /// Anything but a body whose length is known to be zero.
@@ -60,8 +59,7 @@ reasons! {
         UploadChunk => "the chunk has no length, or it does not fit in the upload",
         /// The URL, the method, the body, the redirect policy or one of the
         /// fields that pin the download.
-        ResumedUpload => "the pinned upload was changed after it was made",
-        ResumedDownload => "the pinned download was changed after it was made",
+        PinnedHeader => "a resume field cannot be replaced",
         /// The path given to the `Unix` connector is empty, too long or has a zero
         /// byte in it. A name outside the file system, which Linux has, begins with
         /// one and can have more.

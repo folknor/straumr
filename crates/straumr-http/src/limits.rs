@@ -69,84 +69,123 @@ macro_rules! quantities {
     )+};
 }
 quantities! {
-    OriginCount(usize), ConnectionCount(usize), PendingDialCount(usize),
-    ReadAheadBytes(usize), StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32),
+    PendingDialCount(usize), RequestFields(usize), RequestFieldBytes(usize),
+    H1ResponseHeadBytes(usize), H1ResponseFields(usize), H2ResponseHeaderListSize(u32),
+    StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32), InterimCount(u16),
 }
 
-// A field has one unit, path, identifier and default. Keep the consumer
-// groups exhaustive in the configuration compiler.
-macro_rules! limits {
-    ($($(#[$attr:meta])* pub $field:ident : $unit:ty => $id:ident = $default:expr,)+) => {
-        /// Resource limits for requests, responses and connection admission.
-        #[derive(Clone,Debug)]
-        pub struct ClientLimits { $($(#[$attr])* pub $field:$unit,)+ }
-        impl Default for ClientLimits {
-            fn default()->Self { Self { $($field:$default,)+ } }
-        }
-        /// The setting responsible for a configuration refusal.
-        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-        #[non_exhaustive]
-        pub enum ClientSetting { Addresses, MaxConnectionsPerHost, SchemePolicy, $($id,)+ }
-        impl ClientSetting {
-            pub fn path(self)->&'static str {
-                match self {
-                    Self::Addresses=>"addresses",
-                    Self::SchemePolicy=>"scheme_policy",
-                    Self::MaxConnectionsPerHost=>"max_connections_per_host",
-                    $(Self::$id=>concat!("limits.",stringify!($field)),)+
-                }
+use crate::InvalidSetting;
+use straumr_http_core::{self as h1, h2};
+
+macro_rules! positive {
+    ($($name:ident => $id:ident),+ $(,)?) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name(std::num::NonZeroUsize);
+        impl $name {
+            pub fn new(n: usize) -> Result<Self, InvalidSetting> {
+                std::num::NonZeroUsize::new(n).map(Self).ok_or(InvalidSetting::$id)
             }
+            pub fn get(self) -> usize { self.0.get() }
         }
-    };
+    )+};
 }
-limits! {
+positive! {
+    OriginCount => Origins, ConnectionCount => Connections,
+    ConnectionsPerHost => MaxConnectionsPerHost, ReadAheadBytes => H1ReadAhead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UrlBytes(usize);
+impl UrlBytes {
+    pub fn new(n: usize) -> Result<Self, InvalidSetting> {
+        (n >= "http://a/".len())
+            .then_some(Self(n))
+            .ok_or(InvalidSetting::UrlBytes)
+    }
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// The setting responsible for a configuration refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientSetting {
+    Addresses,
+    MaxConnectionsPerHost,
+    SchemePolicy,
+    Origins,
+    RequestFields,
+    UrlBytes,
+    RequestFieldBytes,
+    H1ResponseHeadBytes,
+    H1ResponseFields,
+    Interim,
+    H2ResponseHeaderListSize,
+    H1ReadAhead,
+    H2Streams,
+    H2StreamWindow,
+    H2ConnectionWindow,
+    BufferedBody,
+    Connections,
+    PendingDials,
+}
+impl ClientSetting {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Addresses => "addresses",
+            Self::SchemePolicy => "scheme_policy",
+            Self::MaxConnectionsPerHost => "max_connections_per_host",
+            Self::Origins => "limits.origins",
+            Self::RequestFields => "limits.request_fields",
+            Self::UrlBytes => "limits.url_bytes",
+            Self::RequestFieldBytes => "limits.request_field_bytes",
+            Self::H1ResponseHeadBytes => "limits.h1_response_head_bytes",
+            Self::H1ResponseFields => "limits.h1_response_fields",
+            Self::Interim => "limits.interim",
+            Self::H2ResponseHeaderListSize => "limits.h2_response_header_list_size",
+            Self::H1ReadAhead => "limits.h1_read_ahead",
+            Self::H2Streams => "limits.h2_streams",
+            Self::H2StreamWindow => "limits.h2_stream_window",
+            Self::H2ConnectionWindow => "limits.h2_connection_window",
+            Self::BufferedBody => "limits.buffered_body",
+            Self::Connections => "limits.connections",
+            Self::PendingDials => "limits.pending_dials",
+        }
+    }
+}
+
+/// Resource limits. Protocol setters commit the complete change only on success.
+///
+/// ```compile_fail
+/// let mut limits = straumr_http::ClientLimits::default();
+/// limits.request_fields = limits.request_field_bytes;
+/// ```
+#[derive(Clone, Debug)]
+pub struct ClientLimits {
+    h1: h1::Limits,
+    h2: h2::conn::Config,
     /// Origins a client keeps connections for. A request to one more takes the place of the
     /// origin that has not been asked for the longest, unless all of them are in use: then it is
     /// refused with [`PoolLimit::Origins`](crate::PoolLimit::Origins). At least 1.
     /// Default: 256.
-    pub origins: OriginCount => Origins = OriginCount(MAX_ORIGINS),
+    pub origins: OriginCount,
     /// Default: 1,024.
-    pub request_fields: usize => RequestFields = MAX_REQUEST_FIELDS,
+    pub request_fields: RequestFields,
     /// Longest request URL, without its fragment. At least 9, the length of
     /// `http://a/`.
     /// Default: 64 KiB.
-    pub url_bytes: usize => UrlBytes = MAX_URL_BYTES,
+    pub url_bytes: UrlBytes,
     /// Name and value lengths plus 32 bytes per field, including defaults.
     /// Default: 64 KiB.
-    pub request_field_bytes: usize => RequestFieldBytes = MAX_REQUEST_FIELD_BYTES,
-    /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
-    /// line after them. The range is that of
-    /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
-    /// Default: 64 KiB.
-    pub h1_response_head_bytes: usize => H1ResponseHeadBytes = MAX_H1_RESPONSE_HEAD_BYTES,
-    /// Fields in one HTTP/1.1 response head. The range is that of
-    /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
-    /// Default: 100.
-    pub h1_response_fields: usize => H1ResponseFields = straumr_http_core::Limits::new().max_headers(),
-    /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
-    /// Default: 16.
-    pub interim: u16 => Interim = straumr_http_core::Limits::new().max_interim(),
-    /// Size of one HTTP/2 response head, counting 32 bytes for each field
-    /// beside its name and value. The range is that of
-    /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::Config::try_max_header_list_size).
-    /// Default: 64 KiB.
-    pub h2_response_header_list_size: u32 => H2ResponseHeaderListSize = MAX_H2_RESPONSE_HEADER_LIST_SIZE,
+    pub request_field_bytes: RequestFieldBytes,
     /// Bytes of an HTTP/1.1 response body read before the caller asks for them.
     /// At least 1.
     /// Default: 65,535 bytes.
-    pub h1_read_ahead: ReadAheadBytes => H1ReadAhead = ReadAheadBytes(H1_READ_AHEAD),
-    /// Requests at once on one HTTP/2 connection, if the peer allows as many,
-    /// in 1..=2^32-1.
-    /// Default: 32.
-    pub h2_streams: StreamCount => H2Streams = StreamCount(32),
-    /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
-    /// Default: 65,535 bytes.
-    pub h2_stream_window: StreamWindow => H2StreamWindow = StreamWindow(straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE),
-    /// Default: 8 MiB.
-    pub h2_connection_window: ConnectionWindow => H2ConnectionWindow = ConnectionWindow(1 << 23),
+    pub h1_read_ahead: ReadAheadBytes,
     /// Maximum bytes collected by response buffering helpers.
     /// Default: 32 MiB.
-    pub buffered_body: BufferedBytes => BufferedBody = BufferedBytes(32 * 1024 * 1024),
+    pub buffered_body: BufferedBytes,
     /// Maximum simultaneous connections per client. One counts from its dial
     /// until its socket is closed, also while it no longer takes requests. A
     /// request that needs another takes the place of an idle one, or waits for
@@ -157,17 +196,183 @@ limits! {
     /// with the default stack, including while idle. A full pool may check
     /// every connection under the pool lock when admitting a new dial.
     /// Default: 256 total, with 64 per host by default.
-    pub connections: ConnectionCount => Connections = ConnectionCount(256),
+    pub connections: ConnectionCount,
     /// Callers that can join shared dial queues across this client. This includes the
     /// caller claiming the next turn until it starts dialing. Zero refuses new shared
     /// dials. Existing available connections remain usable.
     /// Default: 1,024.
-    pub pending_dials: PendingDialCount => PendingDials = PendingDialCount(1024),
+    pub pending_dials: PendingDialCount,
+}
+impl ClientLimits {
+    pub(crate) fn http1(&self) -> h1::Limits {
+        self.h1
+    }
+    pub(crate) fn http2(&self) -> h2::conn::Config {
+        self.h2
+    }
+    /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
+    /// line after them. The range is that of
+    /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
+    /// Default: 64 KiB.
+    pub fn h1_response_head_bytes(
+        &mut self,
+        value: H1ResponseHeadBytes,
+    ) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H1ResponseHeadBytes;
+        self.h1 = self
+            .h1
+            .try_with_max_header_bytes(value.0)
+            .map_err(invalid)?
+            .try_with_max_trailer_bytes(value.0)
+            .map_err(invalid)?
+            .try_with_max_chunk_extension_bytes(value.0)
+            .map_err(invalid)?
+            .try_with_max_interim_bytes(value.0)
+            .map_err(invalid)?;
+        Ok(())
+    }
+    /// Fields in one HTTP/1.1 response head. The range is that of
+    /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
+    /// Default: 100.
+    pub fn h1_response_fields(&mut self, value: H1ResponseFields) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H1ResponseFields;
+        self.h1 = self
+            .h1
+            .try_with_max_headers(value.0)
+            .map_err(invalid)?
+            .try_with_max_trailer_fields(value.0)
+            .map_err(invalid)?;
+        Ok(())
+    }
+    /// Maximum informational responses per request on HTTP/1.1 and HTTP/2.
+    /// Default: 16.
+    pub fn interim(&mut self, count: InterimCount) {
+        self.h1 = self.h1.with_max_interim(count.0);
+        self.h2 = self.h2.max_interim(count.0);
+    }
+    /// Size of one HTTP/2 response head, counting 32 bytes for each field
+    /// beside its name and value. The range is that of
+    /// [`Config::try_max_header_list_size`](straumr_http_core::h2::conn::Config::try_max_header_list_size).
+    /// Default: 64 KiB.
+    pub fn h2_response_header_list_size(
+        &mut self,
+        value: H2ResponseHeaderListSize,
+    ) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H2ResponseHeaderListSize;
+        self.h2 = self.h2.try_max_header_list_size(value.0).map_err(invalid)?;
+        Ok(())
+    }
+    /// Requests at once on one HTTP/2 connection, if the peer allows as many,
+    /// in 1..=2^32-1.
+    /// Default: 32.
+    pub fn h2_streams(&mut self, value: StreamCount) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H2Streams;
+        self.h2 = self
+            .h2
+            .try_max_concurrent_streams(value.0)
+            .map_err(invalid)?
+            .client_stream_limit(value.0);
+        Ok(())
+    }
+    /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
+    /// Default: 65,535 bytes.
+    pub fn h2_stream_window(&mut self, value: StreamWindow) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H2StreamWindow;
+        self.h2 = self.h2.try_stream_window(value.0).map_err(invalid)?;
+        Ok(())
+    }
+    /// Default: 8 MiB.
+    pub fn h2_connection_window(&mut self, value: ConnectionWindow) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::H2ConnectionWindow;
+        self.h2 = self.h2.try_connection_window(value.0).map_err(invalid)?;
+        Ok(())
+    }
+}
+impl Default for ClientLimits {
+    fn default() -> Self {
+        let mut limits = Self {
+            h1: h1::Limits::new().with_max_body(h1::BodyLimit(u64::MAX)),
+            h2: h2::conn::Config::new(),
+            origins: OriginCount::new(MAX_ORIGINS).unwrap(),
+            request_fields: RequestFields(MAX_REQUEST_FIELDS),
+            url_bytes: UrlBytes::new(MAX_URL_BYTES).unwrap(),
+            request_field_bytes: RequestFieldBytes(MAX_REQUEST_FIELD_BYTES),
+            h1_read_ahead: ReadAheadBytes::new(H1_READ_AHEAD).unwrap(),
+            buffered_body: BufferedBytes(32 * 1024 * 1024),
+            connections: ConnectionCount::new(256).unwrap(),
+            pending_dials: PendingDialCount(1024),
+        };
+        limits
+            .h1_response_head_bytes(H1ResponseHeadBytes(MAX_H1_RESPONSE_HEAD_BYTES))
+            .unwrap();
+        limits
+            .h1_response_fields(H1ResponseFields(
+                straumr_http_core::Limits::new().max_headers(),
+            ))
+            .unwrap();
+        limits.interim(InterimCount(straumr_http_core::Limits::new().max_interim()));
+        limits
+            .h2_response_header_list_size(H2ResponseHeaderListSize(
+                MAX_H2_RESPONSE_HEADER_LIST_SIZE,
+            ))
+            .unwrap();
+        limits.h2_streams(StreamCount(32)).unwrap();
+        limits
+            .h2_stream_window(StreamWindow(
+                straumr_http_core::h2::frame::INITIAL_WINDOW_SIZE,
+            ))
+            .unwrap();
+        limits
+            .h2_connection_window(ConnectionWindow(1 << 23))
+            .unwrap();
+        limits
+    }
+}
+
+impl ClientLimits {
+    pub fn get_h1_response_head_bytes(&self) -> H1ResponseHeadBytes {
+        H1ResponseHeadBytes(self.h1.max_header_bytes())
+    }
+    pub fn get_h1_response_fields(&self) -> H1ResponseFields {
+        H1ResponseFields(self.h1.max_headers())
+    }
+    pub fn get_interim(&self) -> InterimCount {
+        InterimCount(self.h1.max_interim())
+    }
+    pub fn get_h2_response_header_list_size(&self) -> H2ResponseHeaderListSize {
+        H2ResponseHeaderListSize(self.h2.get_max_header_list_size())
+    }
+    pub fn get_h2_streams(&self) -> StreamCount {
+        StreamCount(self.h2.get_max_concurrent_streams())
+    }
+    pub fn get_h2_stream_window(&self) -> StreamWindow {
+        StreamWindow(self.h2.get_stream_window())
+    }
+    pub fn get_h2_connection_window(&self) -> ConnectionWindow {
+        ConnectionWindow(self.h2.get_connection_window())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_protocol_limits_are_atomic() {
+        let mut limits = ClientLimits::default();
+        limits
+            .h1_response_head_bytes(H1ResponseHeadBytes(128))
+            .unwrap();
+        limits.h2_streams(StreamCount(8)).unwrap();
+        let before = (limits.http1(), limits.http2());
+        assert!(
+            limits
+                .h1_response_head_bytes(H1ResponseHeadBytes(1))
+                .is_err()
+        );
+        assert!(limits.h2_streams(StreamCount(0)).is_err());
+        assert_eq!((limits.http1(), limits.http2()), before);
+    }
 
     #[test]
     fn settings_refill() {

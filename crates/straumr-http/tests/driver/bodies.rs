@@ -4,8 +4,8 @@ use super::*;
 /// failure, and never a clean end.
 #[test]
 fn driver_a_failed_body_never_reads_as_complete() {
-    type Ask = fn(&str) -> Request;
-    let get: Ask = |url| Request::get(url).unwrap();
+    type Ask = fn(&str) -> resume::Outgoing;
+    let get: Ask = |url| Request::get(url).unwrap().into();
     let whole = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
     for (wire, ask, reply, kind) in [
         (
@@ -20,7 +20,7 @@ fn driver_a_failed_body_never_reads_as_complete() {
             |url| {
                 let mut request = Request::get(url).unwrap();
                 request.decoded_limit = Some(DecodedBytes(2));
-                request
+                request.into()
             },
             whole,
             ErrorKind::Limit(LimitKind::DecodedBody),
@@ -34,7 +34,11 @@ fn driver_a_failed_body_never_reads_as_complete() {
         // Framed correctly to its end, and shorter than the range it states.
         (
             u64::MAX,
-            |url| resume::download(url, 3, "\"one\"").unwrap(),
+            |url| {
+                resume::download(url, resume::ByteOffset(3), "\"one\"")
+                    .unwrap()
+                    .into()
+            },
             "HTTP/1.1 206 Partial\r\nETag: \"one\"\r\nContent-Range: bytes 3-5/6\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
             ErrorKind::Resume,
         ),
@@ -359,9 +363,10 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
 #[test]
 fn buffered_helpers_have_a_separate_limit() {
     let cfg = Config {
-        limits: ClientLimits {
-            buffered_body: BufferedBytes(2),
-            ..ClientLimits::default()
+        limits: {
+            let mut limits = ClientLimits::default();
+            limits.buffered_body = BufferedBytes(2);
+            limits
         },
         ..setup()
     };

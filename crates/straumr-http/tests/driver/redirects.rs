@@ -29,10 +29,9 @@ fn driver_override_redirect() {
         }),
         ..setup()
     };
-    cfg.addresses.insert(
-        "site.invalid".into(),
-        from[7..from.len() - 1].parse().unwrap(),
-    );
+    cfg.addresses
+        .insert("site.invalid", from[7..from.len() - 1].parse().unwrap())
+        .unwrap();
     let r = Request::get("http://site.invalid/")
         .unwrap()
         .bearer("secret")
@@ -203,7 +202,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
         s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 4\r\n\r\npage")
             .unwrap();
     });
-    let pinned = resume::download(&url, 3, "\"one\"").unwrap();
+    let pinned = resume::download(&url, resume::ByteOffset(3), "\"one\"").unwrap();
     let error = BlockingClient::try_new(setup())
         .unwrap()
         .send(pinned)

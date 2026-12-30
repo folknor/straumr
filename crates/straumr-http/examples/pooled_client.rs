@@ -6,7 +6,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .unwrap_or_else(|| "https://example.com/".into());
     let client = Client::try_tokio(Config {
-        max_connections_per_host: 4,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(4)?,
         ..Config::default()
     })?;
     for _ in 0..2 {

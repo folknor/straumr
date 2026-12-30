@@ -219,7 +219,9 @@ fn readers_that_panic_cost_nobody_an_answer() {
         }
     }
     // Two under way when the runtime goes.
-    let (w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams.0 = 2);
+    let (w, first) = wired_with(h2, |cfg| {
+        cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
+    });
     let second = w.entry.reserve().unwrap();
     let calls = [first, second].map(|r| queued(r, Deadline::NEVER, bombs()));
     let mut p = pump_of(w);
@@ -298,7 +300,10 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         }
     }
     for idle in [true, false] {
-        let slots = Slots::new(1, ClientPurpose::Application);
+        let slots = Slots::new(
+            crate::ConnectionCount::new(1).unwrap(),
+            ClientPurpose::Application,
+        );
         let slot = slots.claim().unwrap();
         let free = Arc::new(AtomicBool::new(false));
         let cfg = Arc::new(Settings::new(Config::default()).unwrap());

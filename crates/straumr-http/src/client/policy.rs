@@ -1,6 +1,5 @@
 //! Socket-free decisions for one request and the redirect chain it belongs to.
 use super::*;
-use crate::transport::http_scheme;
 use straumr_http_core::{Scheme, Status};
 
 pub use straumr_http_core::fields::ReservedHeader;
@@ -18,12 +17,12 @@ pub(super) enum Route {
 pub(super) struct LocalAddress(SocketAddr);
 
 impl LocalAddress {
-    fn checked(address: SocketAddr) -> std::result::Result<Self, AdmissionFailure> {
-        if address.ip().to_canonical().is_loopback() {
-            Ok(Self(address))
-        } else {
-            Err(AdmissionFailure::Request(InvalidRequest::PinnedAddress))
-        }
+    pub(super) fn new(address: SocketAddr) -> Option<Self> {
+        address
+            .ip()
+            .to_canonical()
+            .is_loopback()
+            .then_some(Self(address))
     }
     pub(super) fn socket(self) -> SocketAddr {
         self.0
@@ -40,11 +39,10 @@ enum Plan {
 }
 
 impl Plan {
-    fn prepare(req: &mut Request, enabled: bool) -> std::result::Result<Self, AdmissionFailure> {
-        if let Some(pin) = req.resume.take() {
-            pin.validate(req).map_err(AdmissionFailure::Request)?;
-            return Ok(Self::Resume(std::sync::Arc::new(pin)));
-        }
+    fn prepare(
+        req: &mut Request<OriginHost>,
+        enabled: bool,
+    ) -> std::result::Result<Self, AdmissionFailure> {
         let headers = &mut req.headers;
         let missing = !headers.contains_key(ACCEPT_ENCODING);
         let (plan, offer) = if headers.contains_key(RANGE) {
@@ -83,34 +81,31 @@ impl Plan {
     fn automatic(&self, status: straumr_http_core::Status) -> bool {
         matches!(self, Self::Automatic) && status.has_complete_representation()
     }
-
-    fn expected(
-        &self,
-        status: straumr_http_core::Status,
-        headers: &HeaderMap,
-    ) -> Result<Option<u64>> {
-        match self {
-            Self::Resume(pin) => pin.expected(status, headers).map(Some),
-            _ => Ok(None),
-        }
-    }
 }
 
 pub(super) struct Admitted {
-    pub request: Request,
+    pub request: Request<OriginHost>,
     pub route: Route,
-    pub host: OriginHost,
     decoded_limit: DecodedBytes,
     decode: Plan,
 }
 
-/// The URL parser lets targets pass that HTTP does not have, such as one with a
-/// broken percent escape. Found out while the request is written, a connection
-/// would have been made for it, or a redirect given up.
-fn well_formed(url: &Url, scheme: Option<Scheme>) -> bool {
-    scheme.is_none() || straumr_http_core::OriginForm::parse(session::request_path(url)).is_some()
+fn origin_failure(reason: InvalidOrigin) -> AdmissionFailure {
+    AdmissionFailure::Request(match reason {
+        InvalidOrigin::Target => InvalidRequest::Target,
+        InvalidOrigin::Credentials => InvalidRequest::UrlCredentials,
+        InvalidOrigin::Scheme => InvalidRequest::Scheme,
+        InvalidOrigin::Identity | InvalidOrigin::Url(_) | InvalidOrigin::Authority => {
+            InvalidRequest::Host
+        }
+    })
 }
 
+enum Chain {
+    Initial(Option<resume::Download>),
+    SameOrigin,
+    LeftOrigin,
+}
 pub(super) struct RequestPolicy;
 
 /// The rule that prevented dispatch, including when a redirect was refused.
@@ -132,14 +127,17 @@ impl From<AdmissionFailure> for Error {
 }
 
 impl RequestPolicy {
-    fn route(endpoint: &OriginHost, cfg: &Config) -> std::result::Result<Route, AdmissionFailure> {
-        let url = endpoint.url();
+    fn route(
+        endpoint: &OriginHost,
+        cfg: &Settings,
+    ) -> std::result::Result<Route, AdmissionFailure> {
+        let host = endpoint.host_str();
         let refused = || AdmissionFailure::Request(InvalidRequest::SchemePolicy);
-        let no_host = || AdmissionFailure::Request(InvalidRequest::Host);
-        let host = url.host_str().ok_or_else(no_host)?;
-        let pin = cfg.addresses.get(host).copied();
+
         match (endpoint.scheme(), cfg.scheme_policy) {
-            (Scheme::Https, _) | (Scheme::Http, SchemePolicy::Any) => Ok(Route::Configured(pin)),
+            (Scheme::Https, _) | (Scheme::Http, SchemePolicy::Any) => {
+                Ok(Route::Configured(cfg.addresses.get(host)))
+            }
             (Scheme::Http, SchemePolicy::HttpsOrLoopback) => {
                 use straumr_http_core::grammar::Loopback;
                 let literal = match endpoint.loopback() {
@@ -147,33 +145,29 @@ impl RequestPolicy {
                     Some(Loopback::Literal(ip)) => Some(ip),
                     None => return Err(refused()),
                 };
-                match pin.or_else(|| literal.map(|ip| SocketAddr::new(ip, endpoint.port()))) {
-                    Some(address) => LocalAddress::checked(address).map(Route::Loopback),
-                    None => Ok(Route::Localhost),
-                }
+                let local = cfg.local_pin(host).or_else(|| {
+                    literal.map(|ip| LocalAddress(SocketAddr::new(ip, endpoint.port())))
+                });
+                Ok(local.map_or(Route::Localhost, Route::Loopback))
             }
             (Scheme::Http, SchemePolicy::HttpsOnly) => Err(refused()),
             _ => Err(AdmissionFailure::Request(InvalidRequest::Scheme)),
         }
     }
 
-    pub fn admit(request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
-        Self::check(request, cfg, left_origin).map_err(Error::from)
+    pub fn admit(request: impl Into<resume::Outgoing>, cfg: &Settings) -> Result<Admitted> {
+        let (request, resume) = request.into().into_parts();
+        let request = request
+            .map_url(OriginHost::from_url)
+            .map_err(origin_failure)?;
+        Self::check(request, cfg, Chain::Initial(resume)).map_err(Error::from)
     }
 
     fn check(
-        mut request: Request,
-        cfg: &Config,
-        left_origin: bool,
+        mut request: Request<OriginHost>,
+        cfg: &Settings,
+        chain: Chain,
     ) -> std::result::Result<Admitted, AdmissionFailure> {
-        let sanitized = OriginHost::sanitize(&mut request.url);
-        let scheme = http_scheme(&request.url);
-        if !well_formed(&request.url, scheme) {
-            return Err(AdmissionFailure::Request(InvalidRequest::Target));
-        }
-        if sanitized.is_err() {
-            return Err(AdmissionFailure::Request(InvalidRequest::UrlCredentials));
-        }
         if request.method == Method::CONNECT {
             return Err(AdmissionFailure::Request(InvalidRequest::Method));
         }
@@ -186,21 +180,15 @@ impl RequestPolicy {
         if request.method == Method::TRACE && request.body.length() != Some(0) {
             return Err(AdmissionFailure::Request(InvalidRequest::TraceBody));
         }
-        if request.url.as_str().len() > cfg.limits.url_bytes {
+        if request.url.url().as_str().len() > cfg.limits.url_bytes.get() {
             return Err(AdmissionFailure::Limit(LimitKind::UrlBytes));
         }
-        if scheme.is_none() {
-            return Err(AdmissionFailure::Request(InvalidRequest::Scheme));
-        }
-        let host = OriginHost::from_url(request.url.clone())
-            .map_err(|_| AdmissionFailure::Request(InvalidRequest::Host))?;
-        let route = Self::route(&host, cfg)?;
-        if let Some(upload) = request.upload.take() {
-            upload
-                .validate(&request)
-                .map_err(AdmissionFailure::Request)?;
-        }
-        let decode = Plan::prepare(&mut request, cfg.decode)?;
+        let route = Self::route(&request.url, cfg)?;
+        let left_origin = matches!(chain, Chain::LeftOrigin);
+        let decode = match chain {
+            Chain::Initial(Some(pin)) => Plan::Resume(Arc::new(pin)),
+            _ => Plan::prepare(&mut request, cfg.decode)?,
+        };
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
             && (!left_origin || repeat::can_forward_cross_origin(&USER_AGENT, agent))
@@ -221,19 +209,18 @@ impl RequestPolicy {
         {
             return Err(AdmissionFailure::Request(InvalidRequest::TraceCredentials));
         }
-        if headers.len() > cfg.limits.request_fields {
+        if headers.len() > cfg.limits.request_fields.0 {
             return Err(AdmissionFailure::Limit(LimitKind::RequestFields));
         }
         let left = headers
             .iter()
-            .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
+            .try_fold(cfg.limits.request_field_bytes.0, |left, (k, v)| {
                 left.checked_sub(straumr_http_core::HeaderField::from((k, v)).size())
             });
         if left.is_none() {
             return Err(AdmissionFailure::Limit(LimitKind::RequestFieldBytes));
         }
         Ok(Admitted {
-            host,
             decoded_limit: request.decoded_limit.unwrap_or(cfg.decoded_limit),
             request,
             route,
@@ -267,7 +254,7 @@ impl Admitted {
         self.prepare().await
     }
     async fn prepare(self) -> Result<Hop> {
-        let (head, content) = session::Prepared::prepare(self.request, self.host).await?;
+        let (head, content) = session::Prepared::prepare(self.request).await?;
         Ok(Hop {
             head,
             content,
@@ -316,12 +303,13 @@ impl Hop {
 
 impl Sent {
     pub fn response(&self, head: &session::Head) -> Result<decode::ResponsePlan> {
-        let exact = self.decode.expected(head.status, &head.headers)?;
-        Ok(decode::ResponsePlan::select(
-            exact,
-            self.decode(head.status),
-            &head.headers,
-        ))
+        Ok(match &self.decode {
+            Plan::Resume(pin) => {
+                decode::ResponsePlan::exact(pin.expected(head.status, &head.headers)?)
+            }
+            _ if self.decode(head.status) => decode::ResponsePlan::automatic(&head.headers),
+            _ => decode::ResponsePlan::pass(),
+        })
     }
 
     pub fn decode(&self, status: Status) -> bool {
@@ -369,7 +357,7 @@ impl RedirectPolicy {
         sent: &mut Sent,
         from: &url::Origin,
         head: &mut session::Head,
-        cfg: &Config,
+        cfg: &Settings,
     ) -> RedirectStep {
         let cap = match self.mode {
             Redirect::Manual => return RedirectStep::Final,
@@ -386,12 +374,16 @@ impl RedirectPolicy {
         let url = location
             .to_str()
             .ok()
-            .and_then(|text| sent.head.host.url().join(text).ok())
-            .filter(|url| well_formed(url, http_scheme(url)));
+            .and_then(|text| sent.head.host.url().join(text).ok());
         let Some(url) = url else {
             return RedirectStep::Refused(RedirectRefusal::InvalidLocation);
         };
         let origin = url.origin();
+        let https = url.scheme() == "https";
+        let url = OriginHost::from_url(url);
+        if matches!(url, Err(InvalidOrigin::Target)) {
+            return RedirectStep::Refused(RedirectRefusal::InvalidLocation);
+        }
         let cross_origin = origin != *from;
         if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
             return RedirectStep::Refused(RedirectRefusal::CrossOrigin);
@@ -403,11 +395,17 @@ impl RedirectPolicy {
         if self.followed >= cap {
             return RedirectStep::Refused(RedirectRefusal::TooManyRedirects);
         }
-        if http_scheme(sent.head.host.url()) == Some(Scheme::Https)
-            && http_scheme(&url) != Some(Scheme::Https)
-        {
+        if sent.head.host.scheme() == Scheme::Https && !https {
             return RedirectStep::Refused(RedirectRefusal::Downgrade);
         }
+        let url = match url {
+            Ok(url) => url,
+            Err(reason) => {
+                return RedirectStep::Refused(RedirectRefusal::Inadmissible(origin_failure(
+                    reason,
+                )));
+            }
+        };
         let (method, body, expect_continue, mut headers) =
             transition.apply(&sent.head, cross_origin);
         sent.decode.redirect(&mut headers);
@@ -419,8 +417,6 @@ impl RedirectPolicy {
             expect_continue,
             timeout: None,
             head_timeout: sent.head.head_timeout,
-            upload: None,
-            resume: None,
             // Both were settled for the whole call.
             redirects: None,
             replay: None,
@@ -430,7 +426,15 @@ impl RedirectPolicy {
             never_index_target: sent.head.never_index_target || location.is_sensitive(),
         };
         let left_origin = self.left_origin || cross_origin;
-        let next = match RequestPolicy::check(request, cfg, left_origin) {
+        let next = match RequestPolicy::check(
+            request,
+            cfg,
+            if left_origin {
+                Chain::LeftOrigin
+            } else {
+                Chain::SameOrigin
+            },
+        ) {
             Ok(next) => next,
             Err(reason) => return RedirectStep::Refused(RedirectRefusal::Inadmissible(reason)),
         };
@@ -446,6 +450,9 @@ impl RedirectPolicy {
 
 #[cfg(test)]
 mod tests {
+    fn admit(request: Request, cfg: &Config) -> Result<Admitted> {
+        RequestPolicy::admit(request, &Settings::new(cfg.clone())?)
+    }
     use super::*;
     use std::error::Error as _;
 
@@ -456,7 +463,7 @@ mod tests {
         let prepare = |body| {
             let mut request = get().body(body);
             request.expect_continue = true;
-            let admitted = RequestPolicy::admit(request, &Config::default(), false).unwrap();
+            let admitted = admit(request, &Config::default()).unwrap();
             futures_lite::future::block_on(admitted.prepare()).unwrap()
         };
         for data in [&b""[..], b"123"] {
@@ -485,7 +492,7 @@ mod tests {
     }
 
     fn reject(request: Request, cfg: &Config) -> Error {
-        RequestPolicy::admit(request, cfg, false).err().unwrap()
+        admit(request, cfg).err().unwrap()
     }
 
     #[test]
@@ -591,18 +598,26 @@ mod tests {
     fn both_default_field_limits_bind() {
         let cfg = Config::default();
         let mut request = get();
-        for _ in 1..cfg.limits.request_fields {
+        for _ in 1..cfg.limits.request_fields.0 {
             request.headers.append("x", HeaderValue::from_static(""));
         }
-        let mut request = RequestPolicy::admit(request, &cfg, false).unwrap().request;
+        let mut request = admit(request, &cfg).unwrap().request;
         request.headers.append("x", HeaderValue::from_static(""));
-        let count = RequestPolicy::admit(request, &cfg, false).err().unwrap();
+        let count = Error::from(
+            RequestPolicy::check(
+                request,
+                &Settings::new(cfg.clone()).unwrap(),
+                Chain::Initial(None),
+            )
+            .err()
+            .unwrap(),
+        );
         assert_eq!(count.kind(), ErrorKind::Limit(LimitKind::RequestFields));
 
         let request = get()
-            .header("x", vec![b'a'; cfg.limits.request_field_bytes])
+            .header("x", vec![b'a'; cfg.limits.request_field_bytes.0])
             .unwrap();
-        let bytes = RequestPolicy::admit(request, &cfg, false).err().unwrap();
+        let bytes = admit(request, &cfg).err().unwrap();
         assert_eq!(bytes.kind(), ErrorKind::Limit(LimitKind::RequestFieldBytes));
     }
 
@@ -641,7 +656,7 @@ mod tests {
             (trace().header("x-id", "1").unwrap(), None),
             (get().bearer("secret").unwrap(), None),
         ] {
-            let refused = RequestPolicy::admit(request, &Config::default(), false).err();
+            let refused = admit(request, &Config::default()).err();
             let source = refused.map(|error| {
                 assert_eq!(error.kind(), ErrorKind::Invalid);
                 let source = error.source().unwrap();
@@ -659,7 +674,7 @@ mod tests {
         };
         let route = |host: &str, cfg: &Config| {
             let req = Request::get(&format!("http://{host}:88")).unwrap();
-            RequestPolicy::admit(req, cfg, false).map(|a| a.route)
+            admit(req, cfg).map(|a| a.route)
         };
         for name in ["localhost", "LOCALHOST.", "app.localhost", "a.b.localhost."] {
             assert_eq!(route(name, &cfg).unwrap(), Route::Localhost);
@@ -684,8 +699,8 @@ mod tests {
             assert_eq!(route(name, &cfg).unwrap_err().kind(), ErrorKind::Invalid);
         }
         let pin = "[::1]:8080".parse().unwrap();
-        cfg.addresses.insert("app.localhost".into(), pin);
-        cfg.addresses.insert("example.test".into(), pin);
+        cfg.addresses.insert("app.localhost", pin).unwrap();
+        cfg.addresses.insert("example.test", pin).unwrap();
         assert_eq!(
             route("app.localhost", &cfg).unwrap(),
             Route::Loopback(LocalAddress(pin))
@@ -695,18 +710,27 @@ mod tests {
             ErrorKind::Invalid
         );
         cfg.addresses
-            .insert("app.localhost".into(), "192.0.2.1:80".parse().unwrap());
+            .insert("app.localhost", "192.0.2.1:80".parse().unwrap())
+            .unwrap();
         assert_eq!(
             route("app.localhost", &cfg).unwrap_err().kind(),
             ErrorKind::Invalid
         );
+        assert!(matches!(
+            cfg.validate()
+                .unwrap_err()
+                .source()
+                .unwrap()
+                .downcast_ref::<InvalidSetting>(),
+            Some(InvalidSetting::NonlocalPin)
+        ));
         cfg.scheme_policy = SchemePolicy::HttpsOnly;
         assert_eq!(
             route("localhost", &cfg).unwrap_err().kind(),
             ErrorKind::Invalid
         );
         assert_eq!(
-            RequestPolicy::admit(get(), &cfg, false).unwrap().route,
+            admit(get(), &cfg).unwrap().route,
             Route::Configured(Some(pin))
         );
     }
@@ -717,40 +741,36 @@ mod tests {
             user_agent: Some(HeaderValue::from_static("agent")),
             ..Config::default()
         };
-        cfg.limits.url_bytes = URL.len();
-        cfg.limits.request_fields = 2;
-        cfg.limits.request_field_bytes = 2 * h2::hpack::FIELD_OVERHEAD
-            + "user-agent".len()
-            + "agent".len()
-            + "accept-encoding".len()
-            + decode::ACCEPTED_CODINGS.len();
-        let admitted = RequestPolicy::admit(
-            Request::get(&format!("{URL}#fragment")).unwrap(),
-            &cfg,
-            false,
-        )
-        .unwrap();
-        assert_eq!(admitted.request.url.as_str(), URL);
+        cfg.limits.url_bytes = UrlBytes::new(URL.len()).unwrap();
+        cfg.limits.request_fields = RequestFields(2);
+        cfg.limits.request_field_bytes = RequestFieldBytes(
+            2 * h2::hpack::FIELD_OVERHEAD
+                + "user-agent".len()
+                + "agent".len()
+                + "accept-encoding".len()
+                + decode::ACCEPTED_CODINGS.len(),
+        );
+        let admitted = admit(Request::get(&format!("{URL}#fragment")).unwrap(), &cfg).unwrap();
+        assert_eq!(admitted.request.url.url().as_str(), URL);
         assert_eq!(admitted.request.headers[USER_AGENT], "agent");
-        cfg.limits.request_field_bytes -= 1;
+        cfg.limits.request_field_bytes.0 -= 1;
         let limit = |cfg: &Config| match reject(get(), cfg).kind() {
             ErrorKind::Limit(limit) => limit,
             kind => panic!("{kind:?}"),
         };
         assert_eq!(limit(&cfg), LimitKind::RequestFieldBytes);
-        cfg.limits.request_field_bytes += 1;
-        cfg.limits.request_fields -= 1;
+        cfg.limits.request_field_bytes.0 += 1;
+        cfg.limits.request_fields.0 -= 1;
         assert_eq!(limit(&cfg), LimitKind::RequestFields);
-        cfg.limits.request_fields += 1;
-        cfg.limits.url_bytes -= 1;
+        cfg.limits.request_fields.0 += 1;
+        cfg.limits.url_bytes = UrlBytes::new(URL.len() - 1).unwrap();
         assert_eq!(limit(&cfg), LimitKind::UrlBytes);
 
-        let mut download = resume::download(URL, 4, "\"tag\"").unwrap();
-        download.headers.remove(IF_RANGE);
-        let error = reject(download, &Config::default());
+        let download = resume::download(URL, resume::ByteOffset(4), "\"tag\"").unwrap();
+        let error = download.header("If-Range", "other").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Invalid);
         let source = error.source().unwrap().downcast_ref::<InvalidRequest>();
-        assert_eq!(source, Some(&InvalidRequest::ResumedDownload));
+        assert_eq!(source, Some(&InvalidRequest::PinnedHeader));
     }
 
     #[test]
@@ -760,9 +780,7 @@ mod tests {
             (get().range(1, None).unwrap(), false),
             (Request::new(Method::HEAD, URL).unwrap(), false),
         ] {
-            let sent = RequestPolicy::admit(req, &Config::default(), false)
-                .unwrap()
-                .sent();
+            let sent = admit(req, &Config::default()).unwrap().sent();
             assert_eq!(sent.decode(straumr_http_core::status::OK), decode);
             for status in [
                 straumr_http_core::status::PARTIAL_CONTENT,
@@ -780,7 +798,7 @@ mod tests {
         status: u16,
         locations: &[&str],
     ) -> Result<RedirectStep> {
-        let admitted = RequestPolicy::admit(request, &Config::default(), policy.left_origin)?;
+        let admitted = admit(request, &Config::default())?;
         let mut sent = admitted.sent();
         let origin = sent.head.host.url().origin();
         let mut head = session::Head {
@@ -795,7 +813,12 @@ mod tests {
                 HeaderValue::from_str(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
             );
         }
-        Ok(policy.next(&mut sent, &origin, &mut head, &Config::default()))
+        Ok(policy.next(
+            &mut sent,
+            &origin,
+            &mut head,
+            &Settings::new(Config::default())?,
+        ))
     }
 
     /// The next hop as the client makes it: admitted once, and with what its own
@@ -814,7 +837,12 @@ mod tests {
             protocol: Protocol::Http1,
             handshake: None,
         };
-        match policy.next(&mut sent, &origin, &mut head, cfg) {
+        match policy.next(
+            &mut sent,
+            &origin,
+            &mut head,
+            &Settings::new(cfg.clone()).unwrap(),
+        ) {
             RedirectStep::Follow { next, .. } => next,
             _ => panic!("{location} is not followed"),
         }
@@ -831,7 +859,7 @@ mod tests {
             if explicit {
                 req = req.header("accept-encoding", "br").unwrap();
             }
-            let admitted = RequestPolicy::admit(req, &Config::default(), false).unwrap();
+            let admitted = admit(req, &Config::default()).unwrap();
             assert_eq!(
                 admitted.request.headers[ACCEPT_ENCODING],
                 if explicit { "br" } else { "identity" }
@@ -849,7 +877,7 @@ mod tests {
             let mut redirects =
                 RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
             let cfg = Config::default();
-            let admitted = RequestPolicy::admit(req, &cfg, false).unwrap();
+            let admitted = admit(req, &cfg).unwrap();
             let next = follow_on(&mut redirects, admitted, "/same-origin", &cfg);
             assert!(next.request.headers.contains_key(RANGE));
             let next = follow_on(&mut redirects, next, "https://other.test/", &cfg);
@@ -897,7 +925,7 @@ mod tests {
                     panic!()
                 };
                 let request = next.request;
-                assert_eq!(request.url.as_str(), "https://example.test/b");
+                assert_eq!(request.url.url().as_str(), "https://example.test/b");
                 assert_eq!(request.method, if rewrite { Method::GET } else { method });
                 assert_eq!(request.expect_continue, !rewrite);
                 assert_eq!(request.body.is_empty(), rewrite);
@@ -966,7 +994,7 @@ mod tests {
             ..Config::default()
         };
         let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
-        let mut admitted = RequestPolicy::admit(req, &cfg, false).unwrap();
+        let mut admitted = admit(req, &cfg).unwrap();
         assert!(admitted.request.headers.contains_key(USER_AGENT));
         for location in ["https://other.test", "/next"] {
             admitted = follow_on(&mut policy, admitted, location, &cfg);
@@ -1001,7 +1029,7 @@ mod tests {
         // A marked Location starts it, and the hops after that keep it.
         let mut policy = RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(4).unwrap()));
         let cfg = Config::default();
-        let mut admitted = RequestPolicy::admit(get(), &cfg, false).unwrap();
+        let mut admitted = admit(get(), &cfg).unwrap();
         for (sensitive, expected) in [(false, false), (true, true), (true, true), (false, true)] {
             let mut sent = admitted.sent();
             let origin = sent.head.host.url().origin();
@@ -1013,7 +1041,12 @@ mod tests {
                 protocol: Protocol::Http2,
                 handshake: None,
             };
-            let next = policy.next(&mut sent, &origin, &mut head, &cfg);
+            let next = policy.next(
+                &mut sent,
+                &origin,
+                &mut head,
+                &Settings::new(cfg.clone()).unwrap(),
+            );
             let RedirectStep::Follow { next, .. } = next else {
                 panic!()
             };

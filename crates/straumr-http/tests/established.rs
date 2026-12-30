@@ -54,7 +54,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
     let client = BlockingClient::try_new(Config {
         connector: Arc::new(Direct(tls)),
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
-        addresses: [("localhost".into(), address)].into(),
+        addresses: [("localhost", address)].try_into().unwrap(),
         total_timeout: patience(),
         ..Config::default()
     })

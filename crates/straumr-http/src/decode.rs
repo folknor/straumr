@@ -86,14 +86,14 @@ enum Representation {
     Exact(u64),
 }
 impl ResponsePlan {
-    pub(crate) fn select(exact: Option<u64>, automatic: bool, headers: &HeaderMap) -> Self {
-        Self(match exact {
-            Some(length) => Representation::Exact(length),
-            None if automatic => {
-                coding(headers).map_or(Representation::Pass, Representation::Decode)
-            }
-            None => Representation::Pass,
-        })
+    pub(crate) fn exact(length: u64) -> Self {
+        Self(Representation::Exact(length))
+    }
+    pub(crate) fn automatic(headers: &HeaderMap) -> Self {
+        Self(coding(headers).map_or(Representation::Pass, Representation::Decode))
+    }
+    pub(crate) fn pass() -> Self {
+        Self(Representation::Pass)
     }
 
     pub(crate) fn open(

@@ -3296,23 +3296,6 @@ Consequences in this scope:
 
 `straumr_time::Timeout::{Off, After}` exists. `TimedSocket` and `dial::blocking::Stream` store `Option<Duration>`. The server's taken-over `Stream` takes a raw `Duration` with `MAX` as off. `Dialer::with_timeout`, `with_tcp_keepalive` and `with_attempt_delay` use the sentinel. `conn/timers.rs` defines its own `Timeout`. The three blocking streams are alternatives for the same `WebSocket<S>`, yet `set_read_timeout` has two signatures. Use `straumr_time::Timeout` throughout.
 
-## STR-155 - `ClientLimits` is half typed, and the types stop at the pool
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`limits.rs` has newtypes for `OriginCount`, `ConnectionCount`, `PendingDialCount`,
-`ReadAheadBytes`, `StreamCount` and the windows. In the same struct `request_fields`,
-`url_bytes`, `request_field_bytes`, `h1_response_head_bytes` and `h1_response_fields` are
-`usize`: two counts and three sizes that can be swapped silently.
-`Config::max_connections_per_host` is a bare `usize` outside `limits`, beside
-`limits.connections`, which is typed.
-
-- The newtypes have public fields and check nothing. "At least 1" is a runtime test in
-  `Config::derive`. `NonZero` inside `OriginCount`, `ConnectionCount`, `StreamCount` and
-  `ReadAheadBytes` removes those rows and their tests.
-- `Pool::new` unwraps everything again into `max_origins`, `max_connections_per_host`,
-  `max_idle` and `pending`.
-
 ## STR-156 - Two `pending` counters that count in opposite directions
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -3325,75 +3308,26 @@ third of the same type, counting down. Passing the wrong one compiles. A `Permit
 (`try_take() -> Option<Permit>`) for the two that count down and an `InFlight` type for the other
 settle it.
 
-## STR-157 - Offsets and lengths in `resume`
+## STR-160 - Carry the checked request target into the HTTP/1 writer
 
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
+`straumr-http::OriginHost` retains the parsed authority and origin form for the
+lifetime of the URL. HTTP/2 consumes both directly. In `session/http1.rs`,
+`straumr_http_core::Request::new` takes only a string and checks its grammar
+again. Give the core writer a constructor for a checked origin form and one
+for the absolute form used by forward proxies. Preserve the method rules,
+authority and Host agreement, and validation for raw input. An owned core
+target could also let the client dispense with self_cell.
 
-`download_sized(url, offset, etag, total)`, `upload(url, offset, total, chunk)`,
-`probe(url, total)` and `parse_acknowledgement(.., total)` take bare `u64`s. In `upload` the two
-are adjacent. The module turns them into a checked `Span` internally and then hands back bare
-numbers (`Prefix::next_offset`, `EarliestGap::start`). `CompleteLength(u64)` and a `ByteOffset`
-that comes from `Prefix`, from `EarliestGap` or from an explicit constructor would also say
-where an offset came from, which is the module's stated rule ("server-confirmed offsets only").
+## STR-161 - HTTP pool and slot ownership
 
-`ResumeError` holds two status types: `UploadStatus(http::StatusCode)` and
-`Status(straumr_http_core::Status)`.
+In straumr-http the scheduler still carries some facts twice.
 
-## STR-158 - A pinned request is an ordinary request that is checked later
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`resume::{download, upload, probe}` return a `Request` whose fields are all public, so nothing
-stops an edit that breaks the pin. The repair is `Download::validate` and `Upload::validate`,
-which re-check URL, method, body, redirect policy and three fields at send, plus
-`Body::upload_pin: Option<Arc<()>>`, a field on every body used only to recognise one by
-address.
-
-A `ResumeRequest` that owns the pinned parts and offers only the safe edits (credentials,
-timeouts, extra fields that are not pinned) makes the broken state impossible. The variants
-`ResumedDownload` and `ResumedUpload`, both `validate`s and `upload_pin` go.
-
-## STR-159 - `Config::addresses` is a map keyed by a string with rules
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-The key has to be spelled exactly as `Url::host_str` gives it: lower case, `xn--`, brackets, dot.
-`config.rs::is_url_host` finds out by parsing a made-up URL. A `HostKey` with a parsing
-constructor puts the rule where the mistake is made. `InvalidSetting::rejected_host` and the
-port check go with it if the value is a pinned address with a non-zero port.
-
-Under `HttpsOrLoopback`, a pin for `localhost` that is not loopback can be known when the client
-is built. It is found per request as `InvalidRequest::PinnedAddress`.
-
-## STR-160 - A URL that HTTP can send is checked four times and never recorded
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-"Is this path and query a valid request target?" is asked in `policy.rs::well_formed` by
-`RequestPolicy::check`, again by `RedirectPolicy::next`, again in `session/http2.rs` (where
-failure is an invariant) and once more by the HTTP/1 request writer. `OriginHost`, "the validated
-endpoint", owns a parsed authority but not a parsed target, so it can hold `/%zz`.
-
-Let `OriginHost::from_url` parse the `OriginForm` and keep it. `session::request_path`,
-`well_formed` and the HTTP/2 invariant disappear, and connectors get the guarantee too.
-
-## STR-161 - Smaller axes of the HTTP client
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-- `InvalidSetting { id, pin: Option, limit: Option }` is a sum type written as a product.
-- `decode::ResponsePlan::select(exact: Option<u64>, automatic: bool, ..)` can be asked for both.
-  Pass the plan.
-- `RequestPolicy::admit(request, cfg, left_origin: bool)`: an enum `Hop::{First, SameOrigin,
-  LeftOrigin}` says it at the call.
-- `Dispatch::join` is written out as a match, though the type derives `Ord` "in the order of
-  progress" and `join` is `max`.
-- `pool::Asked` carries its origin and home, and `Pool::checkout` compares them with its other
-  arguments and reports an invariant if they differ. Take origin and home from it instead.
-- `Slot::granted()` followed by `Slot::grant() -> Result<Granted>` is a check and an invariant.
-  A wait that resolves to `Granted` needs neither.
-- `Pool` has four places that look an origin up again and report `Error::invariant()` if it is
-  gone. A handle to the origin held by the ticket or the spot would not need the lookup.
+- `Pool::checkout` compares the origin and home of `Asked` with separate
+  arguments. Have the ticket supply the identity for the chosen route.
+- `Slot::granted` and `Slot::grant` check the same state. Have the wait
+  deliver a `Granted` while preserving the cancellation handoff.
+- Several transitions look the origin up again and report an invariant
+  if it is gone. Investigate holding it through the ticket or spot.
 
 ## STR-162 - A crate for dialling is hiding inside the HTTP client
 
@@ -3548,7 +3482,7 @@ of these edges shows in the imports. Explicit imports would have made this one o
 field, step, builder. Also `Request::headers` is both a public field and a method.
 
 Since compatibility is free, make the builder the one way to build, with every setting, and `Request`
-the finished value with accessors. That is also what STR-158 needs.
+the finished value with accessors.
 
 ## STR-167 - Tests of the HTTP client
 

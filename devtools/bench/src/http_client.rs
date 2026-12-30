@@ -709,7 +709,10 @@ impl Bench {
             ..Config::default()
         };
         let pin = ([127, 0, 0, 1], self.peer.port).into();
-        config.addresses.insert("localhost".to_owned(), pin);
+        config
+            .addresses
+            .insert("localhost", pin)
+            .map_err(|error| error.to_string())?;
         Ok(config)
     }
 

@@ -42,7 +42,7 @@ fn driver_resume_rejects_unverified_responses() {
         });
         let result = BlockingClient::try_new(setup())
             .unwrap()
-            .send(resume::download(&url, 3, "\"one\"").unwrap())
+            .send(resume::download(&url, resume::ByteOffset(3), "\"one\"").unwrap())
             .and_then(BlockingResponse::bytes);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Resume);
         straumr_test_support::joined("the peer", patience(), t);
@@ -59,7 +59,13 @@ fn driver_resume_pins_size_and_representation() {
             head(&mut s);
             write!(s,"HTTP/1.1 206 Partial\r\nETag: \"a\"\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n{extra}\r\ndef").unwrap();
         });
-        let request = resume::download_sized(&url, 3, "\"a\"", size).unwrap();
+        let request = resume::download_sized(
+            &url,
+            resume::ByteOffset(3),
+            "\"a\"",
+            resume::CompleteLength(size),
+        )
+        .unwrap();
         assert_eq!(
             BlockingClient::try_new(setup())
                 .unwrap()
@@ -87,21 +93,12 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
         c.send(request).err().map(|e| e.kind()),
         Some(ErrorKind::RequestBody)
     );
-    for i in 0..5 {
-        let mut request = resume::download("http://a/a#fragment", 123, "\"tag\"").unwrap();
-        match i {
-            0 => request.url.set_path("/b"),
-            1 => request.method = Method::HEAD,
-            2 => request.headers.clear(),
-            3 => {
-                request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(2).unwrap()));
-            }
-            _ => request = request.header("accept-encoding", "gzip").unwrap(),
-        }
-        assert_eq!(
-            c.send(request).err().map(|e| e.kind()),
-            Some(ErrorKind::Invalid)
-        );
+    for field in ["Range", "IF-RANGE", "accept-Encoding"] {
+        let request =
+            resume::download("http://a/a#fragment", resume::ByteOffset(123), "\"tag\"").unwrap();
+        let error = request.header(field, "changed").unwrap_err();
+        assert!(error.unprocessed());
+        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
     assert_eq!(never.0.load(Ordering::SeqCst), 0);
 }
@@ -127,7 +124,7 @@ fn driver_a_range_that_goes_on_is_no_limit() {
             ..setup()
         })
         .unwrap();
-        let request = resume::download(&url, 3, "\"one\"").unwrap();
+        let request = resume::download(&url, resume::ByteOffset(3), "\"one\"").unwrap();
         let error = client.send(request).unwrap().bytes().unwrap_err();
         assert_eq!(error.kind(), kind);
         let source = std::error::Error::source(&error);

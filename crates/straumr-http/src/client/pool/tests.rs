@@ -78,8 +78,8 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
     }
     for replaced in [true, false] {
         let mut cfg = Config::default();
-        cfg.limits.origins.0 = 1;
-        cfg.limits.connections.0 = 1;
+        cfg.limits.origins = crate::OriginCount::new(1).unwrap();
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let late = |key, open| Late {
             pool: Arc::clone(&pool),
@@ -145,7 +145,10 @@ impl Pool {
 }
 #[test]
 fn observing_the_pending_count_does_not_occupy_a_dial() {
-    let mut origin = Origin::new(session::Sequence::default().issue(), 1);
+    let mut origin = Origin::new(
+        session::Sequence::default().issue(),
+        Some(NonZeroUsize::MIN),
+    );
     let observer = Arc::clone(&origin.pending);
     let dial = origin.begin_dial();
     assert_eq!(origin.dialing(), 1);

@@ -75,7 +75,7 @@ impl Ways {
 #[tokio::test]
 async fn a_departed_http1_fallback_allows_a_shared_dial() {
     let ways = Ways::new(Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     });
     let way = RouteId::new();
@@ -190,7 +190,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     };
     let [one, two] = two_ways();
     let ways = Ways::new(Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     });
     let first = ways.ask("/a");
@@ -218,7 +218,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
 
     // There is not even room for the origin.
     let mut cfg = Config::default();
-    cfg.limits.origins.0 = 1;
+    cfg.limits.origins = crate::OriginCount::new(1).unwrap();
     let ways = Ways::new(cfg);
     let other = key("b.test");
     let dial =
@@ -239,7 +239,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
 async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
     for whole_origin in [false, true] {
         let mut cfg = Config::default();
-        cfg.limits.origins.0 = 1;
+        cfg.limits.origins = crate::OriginCount::new(1).unwrap();
         let ways = Ways::new(cfg);
         let [one, two] = two_ways();
         let old = ways.ask("/a");

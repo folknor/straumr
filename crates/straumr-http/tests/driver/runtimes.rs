@@ -117,7 +117,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
     let c = Client::try_tokio(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        max_connections_per_host: 1,
+        max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         ..setup()
     })
     .unwrap();

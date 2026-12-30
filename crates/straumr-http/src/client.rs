@@ -4,7 +4,9 @@ mod dial;
 mod gate;
 mod policy;
 mod repeat;
-use straumr_http_core::{self as h1, h2};
+use straumr_http_core as h1;
+#[cfg(test)]
+use straumr_http_core::h2;
 pub(crate) mod pool;
 
 use super::*;
@@ -44,7 +46,7 @@ mod timing;
 use call::{Connecting, ReservationSource};
 pub(crate) use config::Settings;
 pub use config::{
-    Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay, SchemePolicy,
+    AddressPins, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay, SchemePolicy,
 };
 #[cfg(feature = "blocking")]
 pub use response::BlockingResponse;
@@ -95,8 +97,8 @@ impl Client {
     ///
     /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
-    pub async fn send(&self, req: Request) -> Result<Response> {
-        self.send_until(req, None).await
+    pub async fn send(&self, req: impl Into<resume::Outgoing>) -> Result<Response> {
+        self.send_until(req.into(), None).await
     }
 
     /// Like [`Self::send`], with an outer deadline through the last body read.
@@ -106,8 +108,12 @@ impl Client {
     ///
     /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
-    pub async fn send_within(&self, req: Request, cutoff: &Cutoff) -> Result<Response> {
-        self.send_until(req, Some(cutoff)).await
+    pub async fn send_within(
+        &self,
+        req: impl Into<resume::Outgoing>,
+        cutoff: &Cutoff,
+    ) -> Result<Response> {
+        self.send_until(req.into(), Some(cutoff)).await
     }
 }
 
@@ -123,7 +129,7 @@ impl BlockingClient {
     pub fn for_pac_script(config: Config) -> Result<Self> {
         Client::for_purpose(config, Driver::Blocking, ClientPurpose::PacScript).map(Self)
     }
-    pub fn send(&self, r: Request) -> Result<BlockingResponse> {
+    pub fn send(&self, r: impl Into<resume::Outgoing>) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)
     }
 
@@ -135,7 +141,11 @@ impl BlockingClient {
     ///
     /// The clocks must share a time base according to [`straumr_time::same_time`].
     /// Timers always run on the client's clock.
-    pub fn send_within(&self, r: Request, cutoff: &Cutoff) -> Result<BlockingResponse> {
+    pub fn send_within(
+        &self,
+        r: impl Into<resume::Outgoing>,
+        cutoff: &Cutoff,
+    ) -> Result<BlockingResponse> {
         block_on(self.0.send_within(r, cutoff)).map(BlockingResponse)
     }
 }

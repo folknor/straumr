@@ -25,16 +25,13 @@ pub(crate) struct Prepared {
     pub never_index_target: bool,
 }
 impl Prepared {
-    pub(crate) async fn prepare(
-        request: Request,
-        host: OriginHost,
-    ) -> Result<(Arc<Self>, Content)> {
+    pub(crate) async fn prepare(request: Request<OriginHost>) -> Result<(Arc<Self>, Content)> {
         let content = request.body.prepare().await?;
         let upload = UploadPlan::new(content.length(), request.expect_continue);
         Ok((
             Arc::new(Self {
                 method: request.method,
-                host,
+                host: request.url,
                 headers: request.headers,
                 upload,
                 head_timeout: request.head_timeout,
@@ -77,7 +74,7 @@ impl Reservation {
         host: OriginHost,
         times: Deadlines,
     ) -> Result<(Head, Reader)> {
-        let (head, content) = Prepared::prepare(request, host).await?;
+        let (head, content) = Prepared::prepare(request.map_url(|_| Ok::<_, Error>(host))?).await?;
         self.submit(Submission::new(head, content), times).await
     }
 }

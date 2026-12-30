@@ -453,7 +453,7 @@ fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears()
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
     let mut next = Some(first);
-    let burst = w.work.session.cfg.h2.get_reset_budget().burst;
+    let burst = w.work.session.cfg.limits.http2().get_reset_budget().burst;
     for n in 0..=burst {
         let place = next.take().expect("the connection takes one more");
         let mut call = w.sent(place, Body::empty());

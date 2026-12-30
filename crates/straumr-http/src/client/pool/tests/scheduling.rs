@@ -3,10 +3,10 @@ use super::*;
 #[tokio::test]
 async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
     let mut cfg = Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     };
-    cfg.limits.connections.0 = 1;
+    cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, b) = (key("a.test"), key("b.test"));
     let home = home();
@@ -255,7 +255,7 @@ async fn who_finds_a_place_at_once_never_waits() {
 #[tokio::test(start_paused = true)]
 async fn a_place_that_comes_free_is_used_beside_a_dial() {
     let mut cfg = Config::default();
-    cfg.limits.h2_streams.0 = 1;
+    cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
@@ -298,10 +298,10 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
     const TURNS: usize = 20;
     for given_up in [false, true] {
         let mut cfg = Config {
-            max_connections_per_host: 2,
+            max_connections_per_host: crate::ConnectionsPerHost::new(2).unwrap(),
             ..Config::default()
         };
-        cfg.limits.h2_streams.0 = 2;
+        cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
@@ -393,7 +393,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
 #[tokio::test(start_paused = true)]
 async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
     let mut cfg = Config::default();
-    cfg.limits.h2_streams.0 = 1;
+    cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
@@ -439,7 +439,7 @@ async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
 async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
     for protocol in [Protocol::Http1, Protocol::Http2] {
         let mut cfg = Config::default();
-        cfg.limits.h2_streams.0 = 1;
+        cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
@@ -496,7 +496,7 @@ async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
 #[tokio::test]
 async fn h2_waiter_uses_checked_in_capacity() {
     let cfg = Config {
-        max_connections_per_host: 1,
+        max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     };
     let pool = Pool::new(&cfg, ClientPurpose::Application);
@@ -547,7 +547,7 @@ async fn an_unasked_h2_connection_is_shared_but_its_dial_is_not() {
 #[tokio::test]
 async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
     let cfg = Config {
-        max_connections_per_host: 2,
+        max_connections_per_host: crate::ConnectionsPerHost::new(2).unwrap(),
         idle_pool: None,
         ..Config::default()
     };
@@ -580,8 +580,8 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
     // With room for one origin it is that which is evicted.
     for origins in [3, 1] {
         let mut cfg = Config::default();
-        cfg.limits.connections.0 = 1;
-        cfg.limits.origins.0 = origins;
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
+        cfg.limits.origins = crate::OriginCount::new(origins).unwrap();
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let (a, b) = (key("a.test"), key("b.test"));
         let c = if origins == 1 { &b } else { &key("c.test") };
@@ -633,7 +633,7 @@ async fn parked_turns(turn: Duration) {
         }),
         ..Config::default()
     };
-    cfg.limits.h2_streams.0 = 1;
+    cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     let mut pool = Pool::new(&cfg, ClientPurpose::Application);
     Arc::get_mut(&mut pool).unwrap().turn = turn;
     let (a, home) = (key("a.test"), home());

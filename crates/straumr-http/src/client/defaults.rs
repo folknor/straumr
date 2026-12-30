@@ -2,7 +2,6 @@
 //! and in the table of `docs/timeouts-and-errors.md`. The code is what counts, and the
 //! other two are held to it here, in its words.
 use super::*;
-use crate::ClientLimits;
 
 /// Setting and default.
 type Row = (String, String);
@@ -76,20 +75,27 @@ fn table() -> Vec<Row> {
 /// The fields of a struct, each with what follows `Default:` in its rustdoc.
 fn rustdoc(source: &str, item: &str, prefix: &str) -> Vec<Row> {
     let mut lines = source.lines();
-    let head = if item == "ClientLimits" {
-        "limits! {".to_owned()
-    } else {
-        format!("pub struct {item} {{")
-    };
+    let head = format!("pub struct {item} {{");
     assert!(lines.any(|line| line == head));
     let mut rows = Vec::new();
     let mut default = None;
-    for line in lines.take_while(|line| *line != "}") {
+    for line in lines.take_while(|line| {
+        if item == "ClientLimits" {
+            !line.starts_with("impl Default for ClientLimits")
+        } else {
+            *line != "}"
+        }
+    }) {
         let line = line.trim();
         if let Some(text) = line.strip_prefix("/// Default: ") {
             default = Some(text.strip_suffix('.').unwrap().to_owned());
         } else if let Some(field) = line.strip_prefix("pub ") {
-            let (name, _) = field.split_once(':').unwrap();
+            let name = field
+                .strip_prefix("fn ")
+                .unwrap_or(field)
+                .split([':', '('])
+                .next()
+                .unwrap();
             let default = default.take();
             let default = default.unwrap_or_else(|| panic!("{name} has no default"));
             rows.push((format!("{prefix}{name}"), default));
@@ -110,6 +116,9 @@ fn documented_defaults_are_those_of_the_code() {
         "DialOptions",
         "dial.",
     ));
+    let mut actual = actual;
+    fields.sort();
+    actual.sort();
     assert_eq!(fields, actual);
 }
 

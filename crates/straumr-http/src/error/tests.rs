@@ -143,7 +143,9 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         unreachable!()
     };
     let form = Multipart::new;
-    let invalid = |result: Result<Request>, why| (result.err().unwrap(), Some(why));
+    fn invalid<T>(result: Result<T>, why: Why) -> (Error, Option<Why>) {
+        (result.err().unwrap(), Some(why))
+    }
     let part = |form: Multipart, why| invalid(get().multipart(form), why);
     for (error, why) in [
         invalid(Request::new(http::Method::PUT, "a"), Why::Url),
@@ -170,15 +172,42 @@ fn a_request_that_could_not_be_made_was_not_sent() {
                 .text("\n", ""),
             Why::PartType,
         ),
-        invalid(resume::download("a", 0, "\"e\""), Why::Url),
-        invalid(resume::download(URL, 0, "e"), Why::EntityTag),
         invalid(
-            resume::download_sized(URL, 1, "\"e\"", 1),
+            resume::download("a", resume::ByteOffset(0), "\"e\""),
+            Why::Url,
+        ),
+        invalid(
+            resume::download(URL, resume::ByteOffset(0), "e"),
+            Why::EntityTag,
+        ),
+        invalid(
+            resume::download_sized(
+                URL,
+                resume::ByteOffset(1),
+                "\"e\"",
+                resume::CompleteLength(1),
+            ),
             Why::ResumeOffset,
         ),
-        invalid(resume::upload(URL, 0, 1, Body::empty()), Why::UploadChunk),
-        invalid(resume::upload("a", 0, 1, Body::bytes("b")), Why::Url),
-        invalid(resume::probe("a", 1), Why::Url),
+        invalid(
+            resume::upload(
+                URL,
+                resume::ByteOffset(0),
+                resume::CompleteLength(1),
+                Body::empty(),
+            ),
+            Why::UploadChunk,
+        ),
+        invalid(
+            resume::upload(
+                "a",
+                resume::ByteOffset(0),
+                resume::CompleteLength(1),
+                Body::bytes("b"),
+            ),
+            Why::Url,
+        ),
+        invalid(resume::probe("a", resume::CompleteLength(1)), Why::Url),
         (full(), None),
         (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
         // The system does not fail to order.
@@ -196,15 +225,26 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     }
     assert_eq!(full().kind(), ErrorKind::Limit(LimitKind::HeaderMap));
 
-    let answer = resume::next_expected(&serde_json::Value::Null, 1).unwrap_err();
+    let answer =
+        resume::next_expected(&serde_json::Value::Null, resume::CompleteLength(1)).unwrap_err();
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::RANGE, http::HeaderValue::from_static("x"));
-    let mut config = crate::Config::default();
-    config.limits.origins.0 = 0;
+    let mut config = crate::Config {
+        scheme_policy: crate::SchemePolicy::HttpsOrLoopback,
+        ..crate::Config::default()
+    };
+    config
+        .addresses
+        .insert("localhost", "192.0.2.1:80".parse().unwrap())
+        .unwrap();
     for error in [
         answer,
-        resume::parse_acknowledgement(crate::StatusCode::PERMANENT_REDIRECT, &headers, 1)
-            .unwrap_err(),
+        resume::parse_acknowledgement(
+            crate::StatusCode::PERMANENT_REDIRECT,
+            &headers,
+            resume::CompleteLength(1),
+        )
+        .unwrap_err(),
         config.validate().unwrap_err(),
         // As a connector or a response gives them, until the client knows better.
         Error::invalid(Why::Scheme),

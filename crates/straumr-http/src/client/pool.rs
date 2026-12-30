@@ -26,9 +26,9 @@ pub(super) struct Pool {
     slots: Arc<Slots>,
     turn: Duration,
     pending: Arc<AtomicUsize>,
-    max_origins: usize,
-    max_connections_per_host: usize,
-    max_idle: usize,
+    max_origins: OriginCount,
+    max_connections_per_host: ConnectionsPerHost,
+    max_idle: Option<NonZeroUsize>,
     /// For how long a route is remembered. If there is none, no connection can be used by others
     /// than the caller it was opened for.
     idle_time: Option<Duration>,
@@ -153,10 +153,10 @@ impl Drop for PendingDial {
 }
 
 impl Origin {
-    fn new(number: Stamp, max_idle: usize) -> Self {
+    fn new(number: Stamp, max_idle: Option<NonZeroUsize>) -> Self {
         Self {
             last_checkout: number,
-            idle_room: Arc::new(AtomicUsize::new(max_idle)),
+            idle_room: Arc::new(AtomicUsize::new(max_idle.map_or(0, NonZeroUsize::get))),
             connections: Vec::new(),
             routes: HashMap::new(),
             paths: HashMap::new(),
@@ -445,12 +445,12 @@ impl Pool {
         Arc::new(Self {
             origins: PoolLock::default(),
             count: Arc::default(),
-            slots: Slots::new(cfg.limits.connections.0, purpose),
+            slots: Slots::new(cfg.limits.connections, purpose),
             turn: OFFER_TIME,
             pending: Arc::new(AtomicUsize::new(cfg.limits.pending_dials.0)),
-            max_origins: cfg.limits.origins.0,
+            max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
-            max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
+            max_idle: cfg.idle_pool.map(|p| p.max_per_host),
             idle_time: cfg.idle_pool.map(|p| p.timeout.get()),
             forgotten: AtomicU64::new(0),
         })
@@ -494,7 +494,7 @@ impl Pool {
         (|| {
             let mut origins = self.lock();
             let number = self.number(&mut origins);
-            if origins.len() >= self.max_origins && !origins.contains_key(key) {
+            if origins.len() >= self.max_origins.get() && !origins.contains_key(key) {
                 let victim = origins
                     .iter()
                     .filter(|(_, p)| p.evictable())
@@ -784,7 +784,7 @@ impl Pool {
         if let Some(reservation) = origin.reserve(route, now, Claim::Any) {
             return Ok(Decision::Reused(reservation));
         }
-        if origin.connections.len() + origin.dialing() >= self.max_connections_per_host
+        if origin.connections.len() + origin.dialing() >= self.max_connections_per_host.get()
             && !EXCESS_FIRST
                 .into_iter()
                 .any(|excess| origin.evict(Retirement::EvictedForHost, excess))

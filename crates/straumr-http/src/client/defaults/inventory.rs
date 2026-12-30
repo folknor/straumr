@@ -37,23 +37,21 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
         decoded_limit,
         user_agent,
     } = Config::default();
-    let ClientLimits {
-        origins: OriginCount(origins),
-        request_fields,
-        url_bytes,
-        request_field_bytes,
-        h1_response_head_bytes,
-        h1_response_fields,
-        interim,
-        h2_response_header_list_size,
-        h1_read_ahead: ReadAheadBytes(h1_read_ahead),
-        h2_streams: StreamCount(h2_streams),
-        h2_stream_window: StreamWindow(h2_stream_window),
-        h2_connection_window: ConnectionWindow(h2_connection_window),
-        buffered_body,
-        connections: ConnectionCount(connections),
-        pending_dials: PendingDialCount(pending_dials),
-    } = limits;
+    let origins = limits.origins.get();
+    let request_fields = limits.request_fields.0;
+    let url_bytes = limits.url_bytes.get();
+    let request_field_bytes = limits.request_field_bytes.0;
+    let h1_response_head_bytes = limits.get_h1_response_head_bytes().0;
+    let h1_response_fields = limits.get_h1_response_fields().0;
+    let interim = limits.get_interim().0;
+    let h2_response_header_list_size = limits.get_h2_response_header_list_size().0;
+    let h1_read_ahead = limits.h1_read_ahead.get();
+    let h2_streams = limits.get_h2_streams().0;
+    let h2_stream_window = limits.get_h2_stream_window().0;
+    let h2_connection_window = limits.get_h2_connection_window().0;
+    let buffered_body = limits.buffered_body;
+    let connections = limits.connections.get();
+    let pending_dials = limits.pending_dials.0;
     let crate::DialOptions {
         resolver,
         dns,
@@ -98,7 +96,7 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
             )
         },
     );
-    let per_host = max_connections_per_host;
+    let per_host = max_connections_per_host.get();
     [
         (
             "limits",

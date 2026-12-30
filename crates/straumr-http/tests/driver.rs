@@ -262,19 +262,30 @@ fn driver_policy() {
         Some(Duration::from_secs(123))
     );
     assert_eq!(
-        resume::next_expected(&serde_json::json!({"nextExpectedRanges":["10-","2-5"]}), 15)
-            .unwrap()
-            .start,
-        2
+        resume::next_expected(
+            &serde_json::json!({"nextExpectedRanges":["10-","2-5"]}),
+            resume::CompleteLength(15)
+        )
+        .unwrap()
+        .start,
+        resume::ByteOffset(2)
     );
-    assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());
-    assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes("a")).is_err());
+    assert!(resume::download("http://localhost", resume::ByteOffset(3), "W/\"x\"").is_err());
+    assert!(
+        resume::upload(
+            "http://localhost",
+            resume::ByteOffset(u64::MAX),
+            resume::CompleteLength(10),
+            Body::bytes("a")
+        )
+        .is_err()
+    );
     let form = Multipart::new().part("file", Some("bad\r\nInjected"), "text/plain", Body::empty());
     let request = Request::get("http://localhost").unwrap();
     assert!(request.multipart(form).is_err());
     let closed = straumr_test_support::ClosedPort::new();
     let error = BlockingClient::try_new(Config {
-        addresses: [("localhost".into(), closed.address())].into(),
+        addresses: [("localhost", closed.address())].try_into().unwrap(),
         ..Config::default()
     })
     .unwrap()
@@ -420,19 +431,30 @@ fn driver_auth_and_form() {
 #[test]
 fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
-    let c = BlockingClient::try_new(Config {
+    let mut cfg = Config {
         connector: std::sync::Arc::<Never>::clone(&never),
-        scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
-        addresses: [("localhost".into(), "192.0.2.1:80".parse().unwrap())].into(),
+        scheme_policy: SchemePolicy::HttpsOrLoopback,
+        addresses: [("localhost", "192.0.2.1:80".parse().unwrap())]
+            .try_into()
+            .unwrap(),
         ..setup()
-    })
-    .unwrap();
-    for url in ["http://localhost/", "http://a.test/"] {
-        assert_eq!(
-            c.send(Request::get(url).unwrap()).err().map(|e| e.kind()),
-            Some(ErrorKind::Invalid)
-        );
-    }
+    };
+    let error = BlockingClient::try_new(cfg.clone()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Invalid);
+    assert_eq!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<InvalidSetting>(),
+        Some(&InvalidSetting::NonlocalPin)
+    );
+    cfg.addresses.clear();
+    let c = BlockingClient::try_new(cfg).unwrap();
+    assert_eq!(
+        c.send(Request::get("http://a.test/").unwrap())
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::Invalid)
+    );
     let (url, t) = server(|mut s| {
         head(&mut s);
         s.write_all(b"HTTP/1.1 407 Origin\r\nContent-Length: 0\r\n\r\n")

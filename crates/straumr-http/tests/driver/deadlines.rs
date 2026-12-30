@@ -464,7 +464,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&route),
-        addresses: [("a.test".into(), address)].into(),
+        addresses: [("a.test", address)].try_into().unwrap(),
         connect_timeout: NonZeroDuration::new(T).unwrap(),
         ..setup()
     })

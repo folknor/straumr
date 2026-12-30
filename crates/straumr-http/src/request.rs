@@ -13,17 +13,15 @@ pub use straumr_http_core::HeaderInput;
 /// [`Error::unprocessed`] is true of its error. To hear of the first mistake only when
 /// the request is sent, start with [`Client::get`] and the like, which give a
 /// [`RequestBuilder`].
-pub struct Request {
+pub struct Request<T = Url> {
     pub method: Method,
-    pub url: Url,
+    pub url: T,
     pub headers: HeaderMap,
     pub body: Body,
     // None means: that of the configuration
     pub timeout: Option<Duration>,
     // None means: that of the configuration
     pub head_timeout: Option<Duration>,
-    pub(crate) upload: Option<Box<resume::Upload>>,
-    pub(crate) resume: Option<resume::Download>,
     pub expect_continue: bool,
     pub redirects: Option<Redirect>,
     /// Override [`Config::replay`], for the redirects that are followed as well.
@@ -106,6 +104,24 @@ impl std::fmt::Debug for Request {
 }
 
 impl Request {
+    pub(crate) fn map_url<T, E>(
+        self,
+        f: impl FnOnce(Url) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Request<T>, E> {
+        Ok(Request {
+            url: f(self.url)?,
+            method: self.method,
+            headers: self.headers,
+            body: self.body,
+            timeout: self.timeout,
+            head_timeout: self.head_timeout,
+            expect_continue: self.expect_continue,
+            redirects: self.redirects,
+            replay: self.replay,
+            decoded_limit: self.decoded_limit,
+            never_index_target: self.never_index_target,
+        })
+    }
     pub fn new(method: Method, url: &str) -> Result<Self> {
         let url = Url::parse(url).map_err(|e| Unbuilt::Construction(ConstructionError::Url(e)))?;
         Ok(Self {
@@ -115,8 +131,6 @@ impl Request {
             body: Body::empty(),
             timeout: None,
             head_timeout: None,
-            upload: None,
-            resume: None,
             expect_continue: false,
             redirects: None,
             replay: None,
@@ -260,7 +274,7 @@ enum Insertion {
     Append,
 }
 
-pub(crate) fn range_field(start: u64, end: Option<u64>) -> Option<String> {
+fn range_field(start: u64, end: Option<u64>) -> Option<String> {
     match end {
         Some(last) if last < start => None,
         Some(last) => Some(format!("bytes={start}-{last}")),

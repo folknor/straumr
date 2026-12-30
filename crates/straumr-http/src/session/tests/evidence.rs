@@ -100,7 +100,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             let total = Duration::from_secs(5);
             let (mut p, mut call) = pumped_with(h2, total, body, |cfg| {
                 // A second request can wait behind the first.
-                cfg.limits.h2_streams.0 = 2;
+                cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
             });
             p.script.0.lock().unwrap().writes = false;
             p.push(&SETTINGS);
@@ -279,8 +279,10 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
         let (mut w, first) = wired_with(
             |cfg, _, _| http1::H1Engine::new(cfg, Some(forwards_one(hook))),
             |cfg| {
-                cfg.limits.interim = interim;
-                cfg.limits.h1_response_head_bytes = 16;
+                cfg.limits.interim(crate::InterimCount(interim));
+                cfg.limits
+                    .h1_response_head_bytes(crate::H1ResponseHeadBytes(16))
+                    .unwrap();
             },
         );
         let mut call = w.queue(first, Deadline::NEVER, Body::empty());

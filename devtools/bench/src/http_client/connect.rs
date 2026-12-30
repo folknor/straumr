@@ -99,8 +99,13 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     // caller waits for the dial of another either.
     config.idle_pool = None;
     // Twice as many: one that is closing still counts.
-    config.max_connections_per_host = config.max_connections_per_host.max(callers * 2);
-    config.limits.connections.0 = config.limits.connections.0.max(callers * 2);
+    config.max_connections_per_host = straumr_http::ConnectionsPerHost::new(
+        config.max_connections_per_host.get().max(callers * 2),
+    )
+    .map_err(|error| error.to_string())?;
+    config.limits.connections =
+        straumr_http::ConnectionCount::new(config.limits.connections.get().max(callers * 2))
+            .map_err(|error| error.to_string())?;
     if lookup != "pinned" {
         config.addresses.clear();
     }

@@ -19,70 +19,105 @@ fn a_keepalive_of_any_length_works() {
 /// value next to it is accepted.
 #[test]
 fn driver_refuses_a_setting_that_no_request_can_work_with() {
-    type Set = fn(&mut Config, usize);
+    type Set = fn(&mut Config, usize) -> std::result::Result<(), InvalidSetting>;
     fn narrow(n: usize) -> u32 {
         u32::try_from(n).unwrap()
     }
     const WINDOW: usize = (1 << 31) - 1;
     let cases: [(&str, Set, &[usize], &[usize]); 11] = [
-        ("limits.origins", |c, n| c.limits.origins.0 = n, &[0], &[1]),
+        (
+            "limits.origins",
+            |c, n| {
+                c.limits.origins = straumr_http::OriginCount::new(n)?;
+                Ok(())
+            },
+            &[0],
+            &[1],
+        ),
         (
             "limits.connections",
-            |c, n| c.limits.connections.0 = n,
+            |c, n| {
+                c.limits.connections = straumr_http::ConnectionCount::new(n)?;
+                Ok(())
+            },
             &[0],
             &[1],
         ),
         (
             "limits.url_bytes",
-            |c, n| c.limits.url_bytes = n,
+            |c, n| {
+                c.limits.url_bytes = straumr_http::UrlBytes::new(n)?;
+                Ok(())
+            },
             &[0, 8],
             &[9],
         ),
         (
             "limits.h1_read_ahead",
-            |c, n| c.limits.h1_read_ahead.0 = n,
+            |c, n| {
+                c.limits.h1_read_ahead = straumr_http::ReadAheadBytes::new(n)?;
+                Ok(())
+            },
             &[0],
             &[1],
         ),
         (
             "limits.h1_response_head_bytes",
-            |c, n| c.limits.h1_response_head_bytes = n,
+            |c, n| {
+                c.limits
+                    .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(n))
+            },
             &[0, 1, (16 << 20) + 1],
             &[2, 16 << 20],
         ),
         (
             "limits.h1_response_fields",
-            |c, n| c.limits.h1_response_fields = n,
+            |c, n| {
+                c.limits
+                    .h1_response_fields(straumr_http::H1ResponseFields(n))
+            },
             &[65_537],
             &[0, 65_536],
         ),
         (
             "limits.h2_response_header_list_size",
-            |c, n| c.limits.h2_response_header_list_size = narrow(n),
+            |c, n| {
+                c.limits
+                    .h2_response_header_list_size(straumr_http::H2ResponseHeaderListSize(narrow(n)))
+            },
             &[0, 41, 54_526_209],
             &[42, 16 << 20, 54_526_208],
         ),
         (
             "limits.h2_streams",
-            |c, n| c.limits.h2_streams.0 = narrow(n),
+            |c, n| c.limits.h2_streams(straumr_http::StreamCount(narrow(n))),
             &[0],
             &[1, u32::MAX as usize],
         ),
         (
             "limits.h2_stream_window",
-            |c, n| c.limits.h2_stream_window.0 = narrow(n),
+            |c, n| {
+                c.limits
+                    .h2_stream_window(straumr_http::StreamWindow(narrow(n)))
+            },
             &[65_534, WINDOW + 1],
             &[65_535, WINDOW],
         ),
         (
             "limits.h2_connection_window",
-            |c, n| c.limits.h2_connection_window.0 = narrow(n),
+            |c, n| {
+                c.limits
+                    .h2_connection_window(straumr_http::ConnectionWindow(narrow(n)))
+            },
             &[65_534, WINDOW + 1],
             &[65_535, WINDOW],
         ),
         (
             "max_connections_per_host",
-            |c, n| c.max_connections_per_host = n,
+            |c, n| {
+                c.max_connections_per_host = straumr_http::ConnectionsPerHost::new(n)?;
+                Ok(())
+            },
             &[0],
             &[1],
         ),
@@ -94,36 +129,26 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
                     protocol: spoken(protocol),
                     ..setup()
                 };
-                set(&mut cfg, n);
-                cfg
+                set(&mut cfg, n).map(|()| cfg)
             };
             for &n in *refused {
-                assert!(with(n).validate().is_err(), "{name} = {n}");
-                let error = BlockingClient::try_new(with(n)).err().unwrap();
-                assert_eq!(error.kind(), ErrorKind::Invalid);
-                let source = std::error::Error::source(&error).unwrap();
-                let setting = source.downcast_ref::<InvalidSetting>().unwrap();
+                let setting = with(n).unwrap_err();
                 assert_eq!(setting.setting(), *name);
                 if name.starts_with("limits.h2_") || name.starts_with("limits.h1_response") {
                     assert_eq!(setting.limit().unwrap().supplied, n as u64);
                 }
             }
             for &n in *accepted {
-                with(n).validate().unwrap();
-                assert!(BlockingClient::try_new(with(n)).is_ok());
+                with(n).unwrap().validate().unwrap();
+                assert!(BlockingClient::try_new(with(n).unwrap()).is_ok());
             }
         }
     }
-    let name = |cfg: &Config| {
-        let error = cfg.validate().unwrap_err();
-        std::error::Error::source(&error)
-            .and_then(|e| e.downcast_ref::<InvalidSetting>())
-            .map(straumr_http::InvalidSetting::setting)
-    };
-    let mut zero = setup();
-    zero.addresses
-        .insert("a.test".into(), "127.0.0.1:0".parse().unwrap());
-    assert_eq!(name(&zero), Some("addresses"));
+    let mut pins = AddressPins::default();
+    assert_eq!(
+        pins.insert("a.test", "127.0.0.1:0".parse().unwrap()),
+        Err(InvalidSetting::Port)
+    );
     // A pin that no URL can ask for would not be noticed.
     for (host, valid) in [
         ("a.test", true),
@@ -140,11 +165,12 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
     ] {
         let mut cfg = setup();
         let address = "127.0.0.1:1".parse().unwrap();
-        cfg.addresses.insert(host.into(), address);
+        let result = cfg.addresses.insert(host, address);
+        assert_eq!(result.is_ok(), valid, "{host}");
         if valid {
             cfg.validate().unwrap();
         } else {
-            assert_eq!(name(&cfg), Some("addresses"), "{host}");
+            assert_eq!(result, Err(InvalidSetting::Host));
         }
     }
 }
@@ -182,7 +208,7 @@ fn driver_checks_combined_field_limits_before_dialing() {
         user_agent: Some(http::HeaderValue::from_static("agent")),
         ..setup()
     };
-    cfg.limits.request_fields = 0;
+    cfg.limits.request_fields = RequestFields(0);
     let client = BlockingClient::try_new(cfg).unwrap();
     let error = client
         .send(Request::get("http://a/").unwrap())
@@ -201,10 +227,14 @@ fn driver_smallest_response_heads_fit() {
     let h1 = |bytes: Option<usize>, fields: Option<usize>, response: &'static [u8]| {
         let mut cfg = setup();
         if let Some(n) = bytes {
-            cfg.limits.h1_response_head_bytes = n;
+            cfg.limits
+                .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(n))
+                .unwrap();
         }
         if let Some(n) = fields {
-            cfg.limits.h1_response_fields = n;
+            cfg.limits
+                .h1_response_fields(straumr_http::H1ResponseFields(n))
+                .unwrap();
         }
         exchange(cfg, |s| drop(s.write_all(response)))
     };
@@ -234,7 +264,9 @@ fn driver_smallest_response_heads_fit() {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             ..setup()
         };
-        cfg.limits.h2_response_header_list_size = 42;
+        cfg.limits
+            .h2_response_header_list_size(straumr_http::H2ResponseHeaderListSize(42))
+            .unwrap();
         let client = BlockingClient::try_new(cfg).unwrap();
         let result = client.send(Request::get(&url).unwrap());
         if fits {
@@ -282,7 +314,9 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
         ),
     ] {
         let mut cfg = setup();
-        cfg.limits.h1_response_head_bytes = head_bytes;
+        cfg.limits
+            .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(head_bytes))
+            .unwrap();
         let error = exchange(cfg, move |s| {
             drop(s.write_all(reply.as_bytes()));
             until_closed(s);
@@ -338,20 +372,13 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
 }
 
 #[test]
-fn rejected_pin_is_available_only_on_request() {
-    let mut cfg = setup();
-    for host in ["a.test", "b.test", "PRIVATE:80"] {
-        cfg.addresses
-            .insert(host.into(), "127.0.0.1:1".parse().unwrap());
-    }
-    let error = cfg.validate().unwrap_err();
-    let setting = std::error::Error::source(&error)
-        .unwrap()
-        .downcast_ref::<InvalidSetting>()
-        .unwrap();
+fn rejected_host_is_not_retained() {
+    let mut pins = AddressPins::default();
+    let setting = pins
+        .insert("PRIVATE:80", "127.0.0.1:1".parse().unwrap())
+        .unwrap_err();
     assert_eq!(setting.id(), ClientSetting::Addresses);
-    assert_eq!(setting.rejected_host(), Some("PRIVATE:80"));
-    assert!(!format!("{setting} {setting:?} {error:?}").contains("PRIVATE"));
+    assert!(!format!("{setting} {setting:?}").contains("PRIVATE"));
 }
 
 /// A loopback URL can bypass the configured connector. Route an ordinary
@@ -360,7 +387,9 @@ fn rejected_pin_is_available_only_on_request() {
 fn documented_defaults_reach_the_peer_directly() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = BlockingClient::try_new(Config {
-        addresses: [("example.test".into(), listener.local_addr().unwrap())].into(),
+        addresses: [("example.test", listener.local_addr().unwrap())]
+            .try_into()
+            .unwrap(),
         ..Config::default()
     })
     .unwrap();
@@ -372,4 +401,39 @@ fn documented_defaults_reach_the_peer_directly() {
     let request = Request::get("http://example.test/here").unwrap();
     assert_eq!(client.send(request).unwrap().status, 204);
     straumr_test_support::joined("the peer", patience(), peer);
+}
+
+#[test]
+fn failed_replacements_leave_valid_settings_usable() {
+    let mut cfg = setup();
+    let local = "127.0.0.1:1234".parse().unwrap();
+    cfg.addresses.insert("localhost", local).unwrap();
+    assert_eq!(
+        cfg.addresses
+            .insert("localhost", "127.0.0.1:0".parse().unwrap()),
+        Err(InvalidSetting::Port)
+    );
+    assert_eq!(cfg.addresses.get("localhost"), Some(local));
+    cfg.scheme_policy = SchemePolicy::HttpsOrLoopback;
+    cfg.validate().unwrap();
+    for host in [
+        "localhost",
+        "app.localhost.",
+        "127.0.0.1",
+        "[::1]",
+        "[::ffff:7f00:1]",
+    ] {
+        cfg.addresses
+            .insert(host, "192.0.2.1:80".parse().unwrap())
+            .unwrap();
+        let error = cfg.validate().unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<InvalidSetting>(),
+            Some(&InvalidSetting::NonlocalPin)
+        );
+        cfg.addresses.remove(host);
+    }
+    cfg.validate().unwrap();
 }

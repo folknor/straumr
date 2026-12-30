@@ -25,7 +25,7 @@ pub(super) struct H2Engine {
 impl H2Engine {
     pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Instant) -> Self {
         Self {
-            conn: conn::ClientConn::new(cfg.h2),
+            conn: conn::ClientConn::new(cfg.limits.http2()),
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -103,7 +103,6 @@ impl Engine for H2Engine {
 
     fn begin_prepared(&mut self, _: JobId, r: &Prepared) -> Result<(StreamId, Option<StreamId>)> {
         let host = &r.host;
-        let path = request_path(host.url());
         let empty = r.upload.is_none();
         let length = match r.upload {
             Some(plan) => plan.length,
@@ -139,8 +138,7 @@ impl Engine for H2Engine {
                     target: straumr_http_core::h2::conn::RequestTarget::origin(
                         host.scheme(),
                         host.authority(),
-                        straumr_http_core::OriginForm::parse(path)
-                            .ok_or_else(crate::Error::invariant)?,
+                        host.target(),
                     ),
                     fields: &fields,
                     marks: conn::RequestMarks {
@@ -373,14 +371,24 @@ mod tests {
     #[test]
     fn client_window_limits_drive_the_initial_frames() {
         let mut cfg = Config::default();
-        cfg.limits.h2_stream_window.0 = 65_534;
-        assert!(cfg.validate().is_err());
-        cfg.limits.h2_stream_window.0 = 123_456;
-        cfg.limits.h2_connection_window.0 = frame::MAX_WINDOW + 1;
-        assert!(cfg.validate().is_err());
-        cfg.limits.h2_connection_window.0 = 654_321;
+        assert!(
+            cfg.limits
+                .h2_stream_window(crate::StreamWindow(65_534))
+                .is_err()
+        );
+        cfg.limits
+            .h2_stream_window(crate::StreamWindow(123_456))
+            .unwrap();
+        assert!(
+            cfg.limits
+                .h2_connection_window(crate::ConnectionWindow(frame::MAX_WINDOW + 1))
+                .is_err()
+        );
+        cfg.limits
+            .h2_connection_window(crate::ConnectionWindow(654_321))
+            .unwrap();
         let settings = Settings::new(cfg).unwrap();
-        assert_eq!(settings.h2.get_max_output(), 256 * 1024);
+        assert_eq!(settings.limits.http2().get_max_output(), 256 * 1024);
         let engine = H2Engine::new(&settings, connection(), Instant::now());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
@@ -520,7 +528,7 @@ mod tests {
     #[test]
     fn a_request_larger_than_the_engine_section_limit_keeps_the_limit_error() {
         let mut cfg = Config::default();
-        cfg.limits.request_field_bytes = 1 << 20;
+        cfg.limits.request_field_bytes = crate::RequestFieldBytes(1 << 20);
         let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), Instant::now());
         let request = Request::new(Method::GET, "https://example.com/")
             .unwrap()
@@ -588,7 +596,9 @@ mod tests {
         ] {
             let now = Instant::now();
             let mut cfg = Config::default();
-            cfg.limits.h2_response_header_list_size = 1 << 20;
+            cfg.limits
+                .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
+                .unwrap();
             let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), now);
             for _ in 0..2 {
                 let request = Request::get("https://example.com/").unwrap();
@@ -671,7 +681,7 @@ mod tests {
     fn too_many_bad_responses_retire_the_connection() {
         let now = Instant::now();
         let cfg = Settings::new(Config::default()).unwrap();
-        let burst = cfg.h2.get_reset_budget().burst;
+        let burst = cfg.limits.http2().get_reset_budget().burst;
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut wire = Vec::new();
         frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
@@ -744,7 +754,7 @@ mod tests {
     fn answers_that_nobody_takes_are_over_a_limit() {
         let now = Instant::now();
         let cfg = Settings::new(Config::default()).unwrap();
-        let limit = cfg.h2.get_max_unread_answers();
+        let limit = cfg.limits.http2().get_max_unread_answers();
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut answer = |frame: &[u8]| -> Result<()> {
             assert_eq!(engine.feed(frame, false, now)?, frame.len());
@@ -765,7 +775,9 @@ mod tests {
     fn a_long_head_within_its_limit_is_taken() {
         let now = Instant::now();
         let mut cfg = Config::default();
-        cfg.limits.h2_response_header_list_size = 1 << 20;
+        cfg.limits
+            .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
+            .unwrap();
         let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), now);
         let request = Request::get("https://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();

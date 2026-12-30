@@ -145,7 +145,7 @@ fn a_failed_write_gives_a_request_no_more_time() {
 #[test]
 fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
     let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::empty(), |cfg| {
-        cfg.limits.h2_streams.0 = 2;
+        cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     p.push(&SETTINGS);
     p.run();
@@ -203,7 +203,7 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
 fn small_http1_body_reads_refill_in_blocks() {
     for limit in [2000, READ_BLOCK * 3] {
         let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
-            cfg.limits.h1_read_ahead.0 = limit;
+            cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(limit).unwrap();
         });
         p.run();
         let n = 2 * limit;
@@ -232,7 +232,7 @@ fn http1_read_ahead_never_exceeds_the_room_in_the_pipe() {
         "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n",
     ] {
         let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
-            cfg.limits.h1_read_ahead.0 = 3;
+            cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(3).unwrap();
         });
         p.run();
         p.push(format!("HTTP/1.1 200 OK\r\n{body}").as_bytes());
@@ -267,7 +267,7 @@ fn what_lies_behind_an_answer_is_never_that_to_the_next_request() {
     }
     for excess in [false, true] {
         let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
-            cfg.limits.h1_read_ahead.0 = ANSWER.len();
+            cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(ANSWER.len()).unwrap();
         });
         p.run();
         let sent = p.output().len();
@@ -328,7 +328,7 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
 #[test]
 fn each_stream_of_a_broken_connection_ends_for_itself() {
     let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::bytes("abcdefg"), |cfg| {
-        cfg.limits.h2_streams.0 = 3;
+        cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();
     });
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();

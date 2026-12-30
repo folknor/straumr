@@ -71,7 +71,7 @@ fn an_expired_connection_says_goodbye_over_tls() {
         let clock = HandClock::new();
         let client = BlockingClient::try_new(Config {
             connector: Arc::new(Direct(TlsPolicy::with_trust(own.trust()))),
-            addresses: [("localhost".into(), address)].into(),
+            addresses: [("localhost", address)].try_into().unwrap(),
             protocol: if http2 {
                 ProtocolPolicy::NegotiateHttp2OverTls
             } else {

@@ -89,8 +89,24 @@ engines live in `straumr-http-core`.
 
 ## Configuration and TLS
 
-Use `BlockingClient::try_new` or `Client::try_tokio` (or `Config::validate`) to
-check settings at construction. Invalid settings return an error.
+Limit constructors, protocol setters and address insertion return an
+`InvalidSetting` for invalid input. A failed update leaves the old setting
+in place. Client construction checks combinations such as a loopback name
+pinned to a remote address under `SchemePolicy::HttpsOrLoopback`.
+`Config::validate` runs those checks without building a client.
+
+```rust
+# fn settings() -> Result<(), Box<dyn std::error::Error>> {
+use straumr_http::{Config, ConnectionsPerHost, RequestFields, StreamCount};
+
+let mut cfg = Config::default();
+cfg.max_connections_per_host = ConnectionsPerHost::new(4)?;
+cfg.limits.request_fields = RequestFields(128);
+cfg.limits.h2_streams(StreamCount(8))?;
+cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
+# Ok(())
+# }
+```
 
 - **TLS roots and policy**: Enabled root features combine across the dependency
   graph. Without any root source, the default `TlsPolicy` fails every TLS
@@ -194,7 +210,13 @@ check settings at construction. Invalid settings return an error.
   `ErrorKind::Invalid` (`ReservedHeader`).
 - **Resumable transfers**: The `resume` module provides `download`,
   `download_sized`, `upload`, `probe`, `acknowledged`, and `next_expected` for
-  range-based downloads and Drive/Graph-style resumable uploads.
+  range-based downloads and Drive/Graph-style resumable uploads. Supply
+  a `resume::ByteOffset` and, when known, a `resume::CompleteLength`.
+  Pass the returned `ResumeRequest` directly to `send`. Its URL, method,
+  body and manual redirect policy are fixed. Use `bearer`, `basic`,
+  `timeout`, `head_timeout` or `header` for other settings. Replacing
+  a pinned header fails immediately. A resumed download also checks the
+  response status, validator, range and body length.
 - **Lookups and dials**: `Config::dial.resolver`, `DialOptions::dns`,
   `DialOptions::attempt_delay` and `Config::dial.keepalive` reach every connector
   in `Target::context`, with the number that the connection has in the diagnostics. The

@@ -1,57 +1,59 @@
 use super::*;
 use crate::ClientSetting;
 use straumr_http_core::ContentCoding;
-/// The setting a client was refused for. It is the source of the
-/// [`ErrorKind::Invalid`](crate::ErrorKind::Invalid) that
-/// `Config::validate` and the client constructors
-/// give.
-#[derive(Clone, PartialEq, Eq)]
-pub struct InvalidSetting {
-    id: ClientSetting,
-    pin: Option<String>,
-    limit: Option<straumr_http_core::InvalidLimit>,
-}
+use straumr_http_core::InvalidLimit;
 
+/// A constructor or client configuration refusal. Host text is never retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidSetting {
+    Origins,
+    Connections,
+    MaxConnectionsPerHost,
+    H1ReadAhead,
+    UrlBytes,
+    H1ResponseHeadBytes(InvalidLimit),
+    H1ResponseFields(InvalidLimit),
+    H2ResponseHeaderListSize(InvalidLimit),
+    H2Streams(InvalidLimit),
+    H2StreamWindow(InvalidLimit),
+    H2ConnectionWindow(InvalidLimit),
+    Host,
+    Port,
+    NonlocalPin,
+    ConnectorPolicy,
+}
 impl InvalidSetting {
-    pub(crate) fn new(id: ClientSetting) -> Self {
-        Self {
-            id,
-            pin: None,
-            limit: None,
-        }
-    }
-    pub(crate) fn address(host: &str) -> Self {
-        Self {
-            pin: Some(host.into()),
-            ..Self::new(ClientSetting::Addresses)
-        }
-    }
-    pub(crate) fn protocol(id: ClientSetting, limit: straumr_http_core::InvalidLimit) -> Self {
-        Self {
-            limit: Some(limit),
-            ..Self::new(id)
-        }
-    }
     pub fn id(&self) -> ClientSetting {
-        self.id
+        match self {
+            Self::Origins => ClientSetting::Origins,
+            Self::Connections => ClientSetting::Connections,
+            Self::MaxConnectionsPerHost => ClientSetting::MaxConnectionsPerHost,
+            Self::H1ReadAhead => ClientSetting::H1ReadAhead,
+            Self::UrlBytes => ClientSetting::UrlBytes,
+            Self::H1ResponseHeadBytes(_) => ClientSetting::H1ResponseHeadBytes,
+            Self::H1ResponseFields(_) => ClientSetting::H1ResponseFields,
+            Self::H2ResponseHeaderListSize(_) => ClientSetting::H2ResponseHeaderListSize,
+            Self::H2Streams(_) => ClientSetting::H2Streams,
+            Self::H2StreamWindow(_) => ClientSetting::H2StreamWindow,
+            Self::H2ConnectionWindow(_) => ClientSetting::H2ConnectionWindow,
+            Self::Host | Self::Port | Self::NonlocalPin => ClientSetting::Addresses,
+            Self::ConnectorPolicy => ClientSetting::SchemePolicy,
+        }
     }
     pub fn setting(&self) -> &'static str {
-        self.id.path()
+        self.id().path()
     }
-    /// The exact rejected map key. May contain private data.
-    pub fn rejected_host(&self) -> Option<&str> {
-        self.pin.as_deref()
-    }
-    pub fn limit(&self) -> Option<straumr_http_core::InvalidLimit> {
-        self.limit
-    }
-}
-impl fmt::Debug for InvalidSetting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InvalidSetting")
-            .field("id", &self.id)
-            .field("limit", &self.limit)
-            .finish_non_exhaustive()
+    pub fn limit(&self) -> Option<&InvalidLimit> {
+        match self {
+            Self::H1ResponseHeadBytes(why)
+            | Self::H1ResponseFields(why)
+            | Self::H2ResponseHeaderListSize(why)
+            | Self::H2Streams(why)
+            | Self::H2StreamWindow(why)
+            | Self::H2ConnectionWindow(why) => Some(why),
+            _ => None,
+        }
     }
 }
 impl fmt::Display for InvalidSetting {
@@ -64,7 +66,7 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.limit.as_ref().map(|limit| limit as _)
+        self.limit().map(|why| why as _)
     }
 }
 
@@ -84,7 +86,7 @@ reasons! {
     ResumeError {
         UploadStatus(status:crate::StatusCode) => "expected upload status {}, received {}"; expected = straumr_http_core::status::PERMANENT_REDIRECT,
         /// Another status than 206, such as a 200 that starts again.
-        Status(status: straumr_http_core::Status) => "expected status {}, received {}"; expected = straumr_http_core::status::PARTIAL_CONTENT,
+        Status(status: crate::StatusCode) => "expected status {}, received {}"; expected = straumr_http_core::status::PARTIAL_CONTENT,
         /// `ETag` is missing or is another one: the file changed.
         EntityTag => "the entity tag is not the one asked for",
         ContentEncoding => "the response has a content coding",

@@ -158,7 +158,7 @@ fn an_https_server_selects_from_the_offer() {
             });
             let client = BlockingClient::try_new(Config {
                 connector: Arc::new(Direct(tls)),
-                addresses: [("localhost".into(), address)].into(),
+                addresses: [("localhost", address)].try_into().unwrap(),
                 ..config(policy)
             })
             .unwrap();
@@ -220,11 +220,12 @@ fn one_client_changes_the_version_with_the_scheme() {
     let client = BlockingClient::try_new(Config {
         connector: Arc::<Asked>::clone(&asked),
         addresses: [
-            ("first.test".into(), first_address),
-            ("secure.test".into(), tls_address),
-            ("last.test".into(), last_address),
+            ("first.test", first_address),
+            ("secure.test", tls_address),
+            ("last.test", last_address),
         ]
-        .into(),
+        .try_into()
+        .unwrap(),
         redirects: Redirect::Follow(NonZeroUsize::new(5).unwrap()),
         ..config(ProtocolPolicy::NegotiateHttp2OverTls)
     })

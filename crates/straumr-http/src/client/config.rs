@@ -209,7 +209,7 @@ pub struct Config {
     /// but a redirect or an attempt before it can have: see
     /// [`Error::unprocessed`].
     /// Default: 64 across the 256 total connections allowed by default.
-    pub max_connections_per_host: usize,
+    pub max_connections_per_host: ConnectionsPerHost,
     /// Where a host is dialed, whatever the port in the URL, instead of looking
     /// it up. The host as `Url::host_str` gives it: in lower case, an
     /// international name in its `xn--` form, an IPv6 address in brackets, and
@@ -217,7 +217,7 @@ pub struct Config {
     /// that is an invalid setting. The host must pass origin validation and the
     /// socket address must have a nonzero port.
     /// Default: empty.
-    pub addresses: HashMap<String, SocketAddr>,
+    pub addresses: AddressPins,
     /// Its future is polled by the request that needs the connection. If that is not
     /// polled itself while others wait for the dial, a task on the same Tokio runtime does
     /// it, so do not count on task-local values. If it panics there, the panic goes on in
@@ -267,9 +267,65 @@ impl std::fmt::Debug for Config {
             .finish_non_exhaustive()
     }
 }
+/// Host overrides, keyed by the exact spelling used by URL serialization.
+#[derive(Clone, Default)]
+pub struct AddressPins(HashMap<String, PinAddress>);
+#[derive(Clone, Copy)]
+struct PinAddress {
+    socket: SocketAddr,
+    local: Option<policy::LocalAddress>,
+    loopback_host: bool,
+}
+impl<const N: usize> TryFrom<[(&str, SocketAddr); N]> for AddressPins {
+    type Error = InvalidSetting;
+    fn try_from(entries: [(&str, SocketAddr); N]) -> std::result::Result<Self, Self::Error> {
+        let mut pins = Self::default();
+        for (host, socket) in entries {
+            pins.insert(host, socket)?;
+        }
+        Ok(pins)
+    }
+}
+impl AddressPins {
+    /// Replace a pin only after both the host and port have been admitted.
+    pub fn insert(
+        &mut self,
+        host: &str,
+        socket: SocketAddr,
+    ) -> std::result::Result<Option<SocketAddr>, InvalidSetting> {
+        let parsed = url::Host::parse(host).map_err(|_| InvalidSetting::Host)?;
+        let authority = h1::Authority::parse(host).ok_or(InvalidSetting::Host)?;
+        let name = authority.endpoint().host;
+        if parsed.to_string() != host || !name.is_web_host() {
+            return Err(InvalidSetting::Host);
+        }
+        if socket.port() == 0 {
+            return Err(InvalidSetting::Port);
+        }
+        let pin = PinAddress {
+            socket,
+            local: policy::LocalAddress::new(socket),
+            loopback_host: name.map_name(|_| host).loopback().is_some(),
+        };
+        Ok(self.0.insert(host.to_owned(), pin).map(|old| old.socket))
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn get(&self, host: &str) -> Option<SocketAddr> {
+        self.0.get(host).map(|pin| pin.socket)
+    }
+    pub fn remove(&mut self, host: &str) -> Option<SocketAddr> {
+        self.0.remove(host).map(|pin| pin.socket)
+    }
+}
+
 impl Config {
-    /// Check client settings before constructing a client. A rejected limit,
-    /// pin or combination of scheme policy and connector gives
+    /// Check client settings before constructing a client. A conflict between
+    /// the scheme policy and a pin or connector gives
     /// [`ErrorKind::Invalid`] with an [`InvalidSetting`] as its source.
     ///
     /// After those checks, any error from [`Connector::check`] is returned
@@ -281,152 +337,40 @@ impl Config {
     /// A request that the settings together leave no room for is refused when
     /// it is sent.
     pub fn validate(&self) -> Result<()> {
-        self.derive().map(drop)
-    }
-
-    /// The limits of both cores, if every setting is valid.
-    fn derive(&self) -> Result<(h1::Limits, h2::conn::Config)> {
-        let invalid =
-            |setting| Error::with_source(ErrorKind::Invalid, InvalidSetting::new(setting));
-        let limits = &self.limits;
-        // Pool and response reader settings are consumed by their owners.
-        // Decode the protocol units here, so streams and bytes cannot be exchanged.
-        let crate::ClientLimits {
-            origins: OriginCount(origins),
-            connections: ConnectionCount(connections),
-            h1_read_ahead: ReadAheadBytes(read_ahead),
-            h2_streams: StreamCount(streams),
-            h2_stream_window: StreamWindow(stream_window),
-            h2_connection_window: ConnectionWindow(connection_window),
-            h1_response_head_bytes,
-            h1_response_fields,
-            h2_response_header_list_size,
-            interim,
-            request_fields: _,
-            request_field_bytes: _,
-            url_bytes,
-            buffered_body: _,
-            pending_dials: _,
-        } = *limits;
-        use ClientSetting::*;
-        for (id, valid) in [
-            (Origins, origins > 0),
-            (Connections, connections > 0),
-            (UrlBytes, url_bytes >= "http://a/".len()),
-            (H1ReadAhead, read_ahead > 0),
-            (MaxConnectionsPerHost, self.max_connections_per_host > 0),
-        ] {
-            if !valid {
-                return Err(invalid(id));
+        if self.scheme_policy == SchemePolicy::HttpsOrLoopback {
+            if self
+                .addresses
+                .0
+                .values()
+                .any(|pin| pin.loopback_host && pin.local.is_none())
+            {
+                return Err(Error::with_source(
+                    ErrorKind::Invalid,
+                    InvalidSetting::NonlocalPin,
+                ));
+            }
+            if !self.connector.allows_loopback_bypass() {
+                return Err(Error::with_source(
+                    ErrorKind::Invalid,
+                    InvalidSetting::ConnectorPolicy,
+                ));
             }
         }
-        // Silently ignoring an invalid pin would let DNS choose the destination.
-        if let Some((host, _)) = self
-            .addresses
-            .iter()
-            .find(|(host, addr)| addr.port() == 0 || !is_url_host(host))
-        {
-            return Err(Error::with_source(
-                ErrorKind::Invalid,
-                InvalidSetting::address(host),
-            ));
-        }
-        macro_rules! apply {
-            ($builder:expr, $method:ident, $field:ident,$id:ident) => {
-                $builder.$method($field).map_err(|why| {
-                    Error::with_source(ErrorKind::Invalid, InvalidSetting::protocol($id, why))
-                })
-            };
-        }
-        let h1 = h1::Limits::new()
-            .with_max_body(h1::BodyLimit(u64::MAX))
-            .with_max_interim(interim);
-        let h1 = apply!(
-            h1,
-            try_with_max_header_bytes,
-            h1_response_head_bytes,
-            H1ResponseHeadBytes
-        )?;
-        let h1 = apply!(
-            h1,
-            try_with_max_headers,
-            h1_response_fields,
-            H1ResponseFields
-        )?;
-        // One setting is for all of these, so they also go up with it, which the
-        // core would not have them do by itself.
-        let h1 = apply!(
-            h1,
-            try_with_max_trailer_bytes,
-            h1_response_head_bytes,
-            H1ResponseHeadBytes
-        )?;
-        let h1 = apply!(
-            h1,
-            try_with_max_chunk_extension_bytes,
-            h1_response_head_bytes,
-            H1ResponseHeadBytes
-        )?;
-        let h1 = apply!(
-            h1,
-            try_with_max_interim_bytes,
-            h1_response_head_bytes,
-            H1ResponseHeadBytes
-        )?;
-        let h1 = apply!(
-            h1,
-            try_with_max_trailer_fields,
-            h1_response_fields,
-            H1ResponseFields
-        )?;
-        // The engine derives separate limits on encoded bytes and CONTINUATION
-        // frames from the decoded list size. A block must satisfy all three.
-        // Even a small list can be split across too many frames.
-        let h2 = h2::conn::Config::new().max_interim(interim);
-        let h2 = apply!(
-            h2,
-            try_max_header_list_size,
-            h2_response_header_list_size,
-            H2ResponseHeaderListSize
-        )?;
-        let h2 = apply!(h2, try_max_concurrent_streams, streams, H2Streams)?
-            .client_stream_limit(streams);
-        let h2 = apply!(h2, try_stream_window, stream_window, H2StreamWindow)?;
-        let h2 = apply!(
-            h2,
-            try_connection_window,
-            connection_window,
-            H2ConnectionWindow
-        )?;
-        if self.scheme_policy == crate::SchemePolicy::HttpsOrLoopback
-            && !self.connector.allows_loopback_bypass()
-        {
-            return Err(invalid(ClientSetting::SchemePolicy));
-        }
-        self.connector.check()?;
-        Ok((h1, h2))
+        self.connector.check()
     }
 }
 
-/// Whether a URL can have this very host, in this spelling.
-fn is_url_host(host: &str) -> bool {
-    Url::parse(&format!("http://{host}/"))
-        .is_ok_and(|url| url.host_str() == Some(host) && OriginHost::from_url(url).is_ok())
-}
-
-/// A configuration that has been found valid, with the limits of both cores worked
-/// out from it. Nothing can change it, so a connection that has been made finds no
-/// limit it cannot use.
 pub(crate) struct Settings {
     config: Config,
-    pub(crate) h1: h1::Limits,
-    pub(crate) h2: h2::conn::Config,
 }
 
 impl Settings {
+    pub(super) fn local_pin(&self, host: &str) -> Option<policy::LocalAddress> {
+        self.addresses.0.get(host).and_then(|pin| pin.local)
+    }
     pub(crate) fn new(config: Config) -> Result<Self> {
-        let (h1, h2) = config.derive()?;
-        Ok(Self { config, h1, h2 })
+        config.validate()?;
+        Ok(Self { config })
     }
 }
 
@@ -459,8 +403,8 @@ impl Default for Config {
                 timeout: NonZeroDuration::new(defaults::IDLE_RETENTION).unwrap(),
                 max_per_host: NonZeroUsize::new(defaults::IDLE_PER_HOST).unwrap(),
             }),
-            max_connections_per_host: defaults::PER_HOST,
-            addresses: HashMap::new(),
+            max_connections_per_host: ConnectionsPerHost::new(defaults::PER_HOST).unwrap(),
+            addresses: AddressPins::default(),
             connector: Arc::new(Direct::default()),
             redirects: Redirect::default(),
             replay: Replay::default(),

@@ -135,11 +135,11 @@ impl Scene {
         let mut cfg = Config {
             connector: Arc::<Steps>::clone(&steps),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            max_connections_per_host: 1,
+            max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
             connect_timeout: NonZeroDuration::new(Duration::from_secs(10)).unwrap(),
             ..Config::default()
         };
-        cfg.limits.h2_streams.0 = 1;
+        cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
         change(&mut cfg);
         let client = Client::try_tokio(cfg).unwrap();
         Self { steps, client }
@@ -287,7 +287,9 @@ fn a_wake_during_the_last_poll_is_heard() {
 /// The attendant got the slot for it and let the connector begin.
 #[tokio::test(start_paused = true)]
 async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.connections.0 = 1);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
+    });
     scene.go();
     drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
     let mut request = Request::get("http://a.test/").unwrap();
@@ -308,7 +310,9 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
 /// A connector that is not ready is left alone, however long it takes.
 #[tokio::test(start_paused = true)]
 async fn a_dial_that_waits_for_its_peer_is_not_overtaken() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.max_connections_per_host = 9);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.max_connections_per_host = crate::ConnectionsPerHost::new(9).unwrap();
+    });
     let mut first = scene.parked().await;
     let mut second = scene.parked().await;
     paused::pass(Duration::from_secs(5)).await;
@@ -322,7 +326,9 @@ async fn a_dial_that_waits_for_its_peer_is_not_overtaken() {
 /// A lets go, C is there before B has run, and then C lets go too.
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_is_not_taken_goes_to_the_next() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.h2_streams.0 = 9);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.limits.h2_streams(crate::StreamCount(9)).unwrap();
+    });
     let first = scene.parked().await;
     let parked = [scene.parked().await, scene.parked().await];
     let mut last = scene.parked().await;
@@ -361,7 +367,9 @@ async fn who_loses_its_turn_keeps_its_order() {
 /// The only slot is that of a connection which is on its way out.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_slot_goes_on_without_its_caller() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.connections.0 = 1);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
+    });
     scene.go();
     drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
     let _first = scene.parked().await;
@@ -442,7 +450,9 @@ async fn a_forward_connection_is_handed_over() {
 #[tokio::test(start_paused = true)]
 async fn a_caller_can_go_or_come_back_during_the_poll_in_its_place() {
     for goes in [true, false] {
-        let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.h2_streams.0 = 9);
+        let scene = Scene::with(&[Ends::Connects], |cfg| {
+            cfg.limits.h2_streams(crate::StreamCount(9)).unwrap();
+        });
         let first = Arc::new(Lock::new(Some(scene.parked().await)));
         let second = scene.parked().await;
         let kept = Arc::clone(&first);
@@ -472,7 +482,9 @@ async fn a_caller_can_go_or_come_back_during_the_poll_in_its_place() {
 /// new by one who comes back later.
 #[tokio::test(start_paused = true)]
 async fn what_nobody_takes_over_is_not_kept() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.connections.0 = 1);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
+    });
     let _first = scene.parked().await;
     let mut second = scene.parked().await;
     scene.go();
@@ -548,7 +560,9 @@ async fn who_comes_as_the_last_one_leaves_waits_for_the_room() {
 /// One that lost its turn still means this gate and these connections, so they stay.
 #[tokio::test(start_paused = true)]
 async fn an_origin_stays_while_anybody_waits_there() {
-    let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.origins.0 = 1);
+    let scene = Scene::with(&[Ends::Connects], |cfg| {
+        cfg.limits.origins = crate::OriginCount::new(1).unwrap();
+    });
     let first = scene.parked().await;
     let parked = [scene.parked().await, scene.parked().await];
     drop(first);

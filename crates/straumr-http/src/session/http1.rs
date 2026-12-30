@@ -92,14 +92,14 @@ pub(super) struct H1Engine {
     reused: bool,
     /// The response before was an interim one, and ended.
     interim: bool,
-    read_ahead: usize,
+    read_ahead: crate::ReadAheadBytes,
     /// A head was reported as the end, and the core still owes `ResponseEnd`.
     bare: bool,
 }
 
 impl H1Engine {
     pub(super) fn new(cfg: &Settings, forward: Option<Box<dyn ForwardProxy>>) -> Self {
-        let mut conn = h1::ClientConn::with_limits(cfg.h1);
+        let mut conn = h1::ClientConn::with_limits(cfg.limits.http1());
         conn.set_report_informational(true);
         Self {
             conn,
@@ -117,7 +117,7 @@ impl H1Engine {
             began_at: None,
             reused: false,
             interim: false,
-            read_ahead: cfg.limits.h1_read_ahead.0,
+            read_ahead: cfg.limits.h1_read_ahead,
             bare: false,
         }
     }
@@ -214,7 +214,7 @@ impl Engine for H1Engine {
         Some(())
     }
     fn input_credit(&self) -> Option<((), usize)> {
-        Some(((), self.read_ahead))
+        Some(((), self.read_ahead.get()))
     }
 
     fn feed_eof(&mut self) -> Result<()> {
@@ -339,7 +339,7 @@ impl Engine for H1Engine {
         let target = if forward {
             host.url().as_str()
         } else {
-            request_path(host.url())
+            host.target().as_str()
         };
         // Whatever fails from here on lets go of what the proxy had for this request, and the
         // connection is there for the next.
