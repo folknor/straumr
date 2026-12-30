@@ -1333,32 +1333,17 @@ local ones under `Connector`.
 **Wanted:** one method beside the kinds, `ErrorKind::party() -> Party { Request, Host, Peer, Proxy,
 Time }`, or two if time is orthogonal, with the three consumers built on it.
 
-## CON-105 - "Is this content in a coding?"
+## CON-105 - Content coding in the HTTP client when resuming a download
 
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+In `crates/straumr-http/src/resume.rs`, a present Content-Encoding must be a
+single field equal to identity. In `decode.rs`, the decoder walks the list
+elements of all the fields, ignoring identity and empty elements.
 
-| Site | Rule |
-|---|---|
-| `request::is_coded` | any list element other than `identity`, empty fields do not count |
-| `Reply::compress_for` | the field exists at all |
-| `dispatch::Endpoint::call` | `is_coded`, unless the body is known to be empty |
-| `media::uncoded` | `is_coded`, also for an empty body |
-| `coding` in `crates/straumr-http/src/decode.rs` | parses every element, unknown or several are "pass on" |
-| `is_identity` in `crates/straumr-http/src/resume.rs` | exactly one field that is `identity` |
-| `crates/straumr-proxy/src/pac/script/document.rs` | splits on `,` by hand, `identity` and empty do not count |
-
-Disagreements today:
-
-- A reply with `content-encoding: identity`, or an empty one, is "coded" for `compress_for` and is not
-  compressed, while the same field on a request means "not coded".
-- For a request with an empty body and `content-encoding: gzip`, the route says yes and `req.json()` says
-  415. Tests hold this in place on purpose (`no_reader_takes_a_coding_for_the_content`), but it is one
-  question with two answers inside one request.
-- An empty field is "no coding" on the server and in the PAC reader, and `ResumeError::ContentEncoding` in
-  the client.
-
-Owner: http-core, beside `ContentCoding`. For example `ContentCodings::of(fields) -> { None, One(coding),
-Other }`, over the shared list splitter. Better still, see STR-223: the coding is a property of the body.
+Check whether resuming a download needs the stricter spelling. If it does,
+document why and cover the difference in tests. Otherwise the predicate
+`straumr_http_core::ContentCoding::is_coded` over the shared list splitter
+already answers whether any coding changes the bytes. Keep the separate
+checks for unknown and stacked codings when choosing a decoder.
 
 ## CON-106 - What is a byte range?
 
@@ -1600,26 +1585,6 @@ Owner: one `HttpProtocol` in `straumr-http-core` with `alpn()` and `from_alpn()`
 And let the offer be a value that comes back from the handshake: `Acceptor` takes the driver's
 capability and returns a stream typed with what was agreed, so `drive` receives `Http1`, `Http2` or
 `Cleartext` and has nothing to check.
-
-## CON-119 - May this response hand the connection over, and what is answered if it cannot be sent?
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Driver::send` (refuses every one), `stub::Reply::reply` (`self.hand_off ==
-conn.would_hand_off(..)`), and `answer` in `web/drive.rs` (`tunnel`, `unread`, `takes`). Each
-combines `ServerConn::would_hand_off` with its own means and makes `HandoffRefused` itself. The
-callback driver and the stub could go through one `Exchange::handoff(conn, status, offered)`, with the
-web driver's extra condition on unread input made explicit there. That a tunnel must not begin behind
-unread input holds for every driver.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`drive::answer` and `h2::job::answer` share `furnish`, `Unsent::stand_in`, `Blocks` and `ended`, and
-the comment at `drive::answer` says which parts are each protocol's own. That is well done. Two
-decisions are still made on both sides: whether the reply is a refused handoff (see STR-204), and which
-bodies may carry trailers. For the first, both have to ask the engine and then look at `ReplyBody`.
-
-**Owner:** `stage::furnish` could take the outcome of one `Reply::handoff(kind)`.
 
 ## CON-121 - How does an HTTP/1.1 upload go on, and what does its failure mean?
 

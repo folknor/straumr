@@ -1636,37 +1636,6 @@ a custom transport below, as the documentation of `agent` says. A typed failure 
 **`examples/https_get.rs`** is fine. There is no example of `TlsStream` itself, blocking or async, though it is
 the main type here.
 
-## STR-110 - The protocol of an upgrade is stored as two serialized header lines
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`Response::switching_protocols`, `Response::upgrade_required` and `Request::upgrade` check a protocol, then
-push `connection: upgrade` and `upgrade: X` into `FieldLines` as text. Everything that later needs to know
-"does this message switch or advertise, and what" reads it back out of the text:
-
-- `Response::upgrade_protocol()` is `header_value("upgrade")`.
-- `Response::header` subtracts 2 from the field index in an error if that lookup finds something.
-- `Response::without_header` has a special case for the names `connection` and `upgrade`, which removes both.
-- `FieldLines` has `push_upgrade`, `upgrade_with_limit` and `remove_upgrade`, with rollback, only for this.
-- `Request::upgrade` adds 2 to `generated` for the same index arithmetic.
-- `UpgradeOffer::from_request` (`client/prepare.rs`) re-splits the `upgrade` lines it has just been given and
-  parses each again in `switches_to_offered`.
-- `h2::conn::ResponseHead::make` filters out `connection` and `upgrade` by name, since HTTP/2 has neither.
-- `ResponseHeadRef` does hold it as data (`upgrade: Option<&str>`), so the two sources of a head already
-  disagree about what it is.
-
-The matching rule "101 and 426 need a protocol, no other status may have one" is written out in
-`Response::validate` (`matches!(.., 101 | 426)`), `Selection::check` in `server/plan.rs` (numeric patterns),
-and `HeadSource::check for ResponseHeadRef` (`self.status == 426`). `Response::new(FinalStatus::SWITCHING_PROTOCOLS)`
-compiles and can never be sent on either protocol. `FinalStatus` itself is defined as `101 | 200..=599`, so
-"final" includes a status that is not one.
-
-Suggested shape: `FinalStatus` is `200..=599`. A response is `Final { status, .. }`, `Switch { protocol: Protocol }`
-or `UpgradeRequired { protocols: ProtocolList }`, or a `Response` with one field `upgrade: Upgrade` of those kinds.
-`Protocol` already exists as `grammar::Protocol`, but is `pub(crate)`, borrowed, and thrown away after the check.
-The HTTP/1.1 writer alone emits the two lines, and HTTP/2 ignores the field. `Selection`, the three status
-matches, the pair functions of `FieldLines`, the filter in h2 and the index arithmetic all go.
-
 ## STR-111 - `PeerError` says two things: which rule, and that a peer broke it
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -3417,9 +3386,6 @@ and the like.
 - `Directory::open` and `open_at` return a bare `ErrorKind::InvalidInput` for a relative root, a relative
   base, an absolute child and a Windows prefix. Four mistakes, one value, and no text at all. "The document
   root is not a directory" exists only as prose. A `RootError` fits beside `AssetError`.
-- `InvalidReply::SettledErrorTooLarge` is not an invalid reply but a limit that a filter exceeded. It sits
-  in that enum because there was no better place. A caller matching on `InvalidReply` to find programming
-  mistakes gets a size limit as well.
 - What became of a request is spread over `Reply::timed_out()`, `refusal()`, `error()` and
   `upload_failure()`, with no statement of which can occur together. A logging layer has to ask four
   questions in the right order. The private `Trouble` holds six fields for it. One
@@ -3436,53 +3402,6 @@ and the like.
 application must invent an address, presumably loopback, and then trust that address in its predicate. Take
 `Peer`, and let the trust decision be made on it. `Policy::new` could then also be tied to a `ListenerId`
 (STR-185), since the documentation demands one policy per listener.
-
-## STR-220 - `Response` and `Reply`: separate the head from the body
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-This is the change with the largest payoff.
-
-`straumr_http_core::Response` holds status, fields and *either* bytes *or* a promise of framing without a
-body (`content_length(n)`, `chunked()`). That suits the sans-IO engine. The web layer builds
-`Reply { response, body: ReplyBody, beside }` on it, and the two halves have to agree. They are kept in step
-by constructors, by `debug_assert!`s ("it is buffered"), by the swap with `invalid_response()` whenever a
-builder method needs the value, and at the end by the driver. What this costs today:
-
-- `InvalidReply::{MissingProducer, InvalidHandoff, SwitchingStream}`: all are run-time 500s for something the
-  signature could rule out.
-- `DriverFault::{MissingSource, MissingBody, HandoffMismatch}`, for the case that they disagree anyway.
-- BUG-079: the promise without a body is legitimate in answer to `HEAD`, and is refused.
-- BUG-080: `Reply::stream(Response::text(..), ..)` compiles, and drops the text.
-- `Beside::undeclared` and `Reply::answers`, which exist only because "nothing was said of a body" gets lost
-  once a filter is added.
-- The length is worked out by `Streamed::declared`, `Streamed::length`, `Reply::length` and `Owed::of`, each
-  matching on `OutgoingBody` with its own idea of the remaining variants.
-
-Shape to aim for:
-
-```rust
-struct ResponseHead { status, fields, close }       // no body, no framing
-
-enum ReplyBody {
-    Unsaid,                                         // Response::new: HEAD learns nothing
-    Whole(Bytes),
-    Promised(u64),                                  // only for HEAD, no source
-    Stream { source: Source, declared: Option<BodyLength>, chain: Option<Chain> },
-    Handoff(Upgrade),                               // made from a SwitchHead or a CONNECT success
-}
-```
-
-- `Response` remains as "head and whole body", the thing handlers return, without `chunked` and
-  `content_length`.
-- `Reply::stream` takes a `ResponseHead`, which has no body to lose.
-- `Reply::takeover` takes what `Response::switching_protocols` returns, a type of its own, so
-  `InvalidHandoff` and `SwitchingStream` cannot be written.
-- Framing is *derived* from `ReplyBody` in one function, for HTTP/1 and HTTP/2.
-
-This crosses into `crates/straumr-http-core/src/out/response.rs` and the drivers. It is a real rewrite and
-I would do it. Much of the defensive code in `reply.rs`, `stage.rs` and both `answer` functions exists for
-this one missing distinction.
 
 ## STR-221 - The folder does not show the layers, and the dependencies run upwards
 
@@ -3552,22 +3471,6 @@ routes.add(Method::POST, "/sum", LIMIT, collected(&few, typed(&state, sum)))?;
 with `impl IntoHandler` for async closures and constructors `blocking(f)`, `limited(&few, f)` and
 `collected(&few, f)`. One `add`, one panicking form, and `App` exposes `routes()` instead of forwarding.
 `collected` then can put the received body back for a typed handler itself.
-
-## STR-223 - A request's head and body disagree by design
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`Request { pub head, pub body }` lets a layer replace either. The comments keep warning about it ("the
-`content-length` that a handler finds in the head may be that of another one"). Whether content is coded is
-read from the head, whether it is empty from the body, its length from the body, its type from the head. A
-layer that decodes has to edit `content-encoding`, `transfer-encoding` and `content-length` by hand and then
-assign the body, which takes twenty lines of example in `Route::any_content_coding`.
-
-Move the facts about the content to the content: `Body` carries its length (as now), its codings and its
-media type, taken from the head once by the driver. `Request::replace_content(body, codings)` changes body
-and head together. `Route::any_content_coding`, `media::uncoded` and `media::declared` then ask the body,
-and CON-105 has one answer inside a request. A builder for layers that *do* want a mismatch can keep the raw
-fields.
 
 ## STR-224 - `Upgrade` lists every driver
 
