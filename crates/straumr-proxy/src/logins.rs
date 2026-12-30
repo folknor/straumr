@@ -1,6 +1,6 @@
 //! Keeps a rejected password from being sent again until the account locks.
 use crate::{
-    Credentials, Error, Proxy, Result,
+    Credentials, HandshakeError as Error, HandshakeResult as Result, Proxy,
     auth::{LoginVerdict, Nonces},
     locks::LoginsLock,
     proxy::ProxyAddress,
@@ -417,8 +417,8 @@ impl Permit {
     /// accepted plaintext even when pushing the record out stalls or fails.
     pub fn poll_send(
         &mut self,
-        write: impl FnOnce() -> Poll<Result<usize>>,
-    ) -> Poll<Result<usize>> {
+        write: impl FnOnce() -> Poll<crate::error::RouteResult<usize>>,
+    ) -> Poll<crate::error::RouteResult<usize>> {
         self.check()?;
         sending(self.delivery.flag(), write)
     }
@@ -682,7 +682,9 @@ mod tests {
             assert!(c.check().is_err(), "refused between admission and sending");
             assert!(matches!(
                 c.poll_send(|| panic!("a refused password reached the transport")),
-                Poll::Ready(Err(Error::AuthenticationRejected { remembered: true }))
+                Poll::Ready(Err(crate::RouteError::Handshake(
+                    Error::AuthenticationRejected { remembered: true }
+                )))
             ));
             drop((b, c));
             assert!(logins.refusal(&proxy).is_some());
@@ -841,7 +843,7 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 permit.poll_send(|| {
                     assert!(!unwind, "writer panicked");
-                    Poll::Ready(Err(Error::Closed))
+                    Poll::Ready(Err(Error::Closed.into()))
                 })
             }));
             assert_eq!(result.is_err(), unwind);

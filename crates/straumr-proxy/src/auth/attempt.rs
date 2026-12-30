@@ -4,7 +4,7 @@ use super::{
     Answer, Challenges, Exchange, HttpLogin, Judgement, LoginScheme, LoginVerdict, Next, Nonces,
     Proof, Refusal, Seen, Selected, Sent,
 };
-use crate::{Error, Proxy, Result};
+use crate::{HandshakeError as Error, HandshakeResult as Result, Proxy};
 use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;
 type Password = Arc<crate::Credentials>;

@@ -11,14 +11,14 @@
 //!
 //! At most one attempt still has its turn, and it is the one that began last.
 use super::{
-    Connected, Opened, ProxyConnector, Reached, Tunnel,
-    attempt::{Attempt, AttemptProgress, Judged, Plan, Share},
+    Candidate, Connected, ProxyConnector, Reached, Service, Tunnel,
+    attempt::{Attempt, AttemptProgress, Ended, Judged, Plan, Share},
     job::{self, Rest},
-    report::{SelectionFailure, place, route_failure},
-    verdict::{Evidence, Phase, Reach, Standing, told},
+    report::SelectionFailure,
+    verdict::{Evidence, Reach, Standing, told},
 };
 use crate::{
-    ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target,
+    ConnectError, FailedRoute, Proxy, Route, RouteError as Error, Target,
     connector::network::Means,
     down::{Mark, Reader},
     route::Way,
@@ -37,20 +37,19 @@ use policy::{Allocation, Policy};
 /// Only remembered refusals are known before dialing. Stop at the first
 /// candidate whose outcome would depend on a peer.
 pub(super) fn check(
-    order: Vec<usize>,
-    routes: &[Route],
-    blocked: impl Fn(usize, &Proxy) -> Option<Error>,
+    order: Vec<Candidate<'_>>,
+    blocked: impl Fn(&super::Choice, &Proxy) -> Option<Error>,
 ) -> Result<(), ConnectError> {
     let mut policy = Policy::new(order);
-    while let Some((start, index)) = policy.next() {
-        let route = &routes[index.0];
+    while let Some((start, candidate)) = policy.next() {
+        let route = candidate.route;
         let Route::Proxy(proxy) = route else {
             return Ok(());
         };
-        let Some(error) = blocked(index.0, proxy) else {
+        let Some(error) = blocked(&candidate.choice, proxy) else {
             return Ok(());
         };
-        policy.decide(index, start, &error);
+        policy.decide(candidate.index(), start, &error);
         policy.record(
             start,
             FailedRoute {
@@ -74,36 +73,36 @@ enum Turn {
 }
 
 /// One that is given up after its turn, how it has failed, and what speaks against its proxy.
-struct Over {
-    running: Running,
+struct Over<'a, F: Service> {
+    running: Running<'a, F>,
     error: Error,
     evidence: Evidence,
+    standing: Standing,
     /// Dropped only once all that is known is told.
-    _rest: Rest<Result<Reached, Judged>>,
+    _rest: Rest<Ended<Reached<F>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Position(usize);
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Start(usize);
 
-struct Running {
+struct Running<'a, F: Service> {
     /// Which one it was to begin.
     order: Start,
     /// Of its route.
-    index: Position,
+    candidate: Candidate<'a>,
+    place: ProxyRoute,
     begun: straumr_time::Reading,
     attempt: Arc<Attempt>,
     /// `None` for a direct connection.
     proxy: Option<Arc<AttemptProgress>>,
     /// Others can poll it too. What comes of it is judged here alone.
-    work: job::Running<Result<Reached, Judged>>,
+    work: job::Running<Ended<Reached<F>>>,
     turn: Turn,
 }
 
-impl Running {
+impl<F: Service> Running<'_, F> {
     /// Its end, or `None` once it has had its turn and the next one may begin.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Reached, Judged>>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Ended<Reached<F>>>> {
         // Before the alarm, so that what has ended in time is not taken to be silent.
         if let Poll::Ready(done) = self.work.poll(cx) {
             return Poll::Ready(Some(self.attempt.accept(done)));
@@ -111,9 +110,9 @@ impl Running {
         if let Turn::Within { alarm, beyond } = &mut self.turn
             && alarm.poll(cx).is_ready()
         {
-            let (error, phase) = self.attempt.turn_over(*beyond);
+            let Judged(error, standing) = self.attempt.turn_over(*beyond);
             // Nothing counts that it was silent for: this is not its end.
-            if self.standing(phase, Duration::ZERO).leaves_next(&error) {
+            if standing.leaves_next(&error) {
                 self.turn = Turn::Over(error);
                 return Poll::Ready(None);
             }
@@ -121,33 +120,6 @@ impl Running {
         }
         Poll::Pending
     }
-    /// How it stands with this wait. Asked anew each time that something is judged.
-    ///
-    /// Others can poll the work, so what is read here can be later than the wait. That can only
-    /// keep the next route from being tried: no step from an answer or a refusal leads back to
-    /// where one may be, see [`Reach`]. As evidence it is good only once nobody polls the work.
-    fn standing(&self, phase: Phase, waited: Duration) -> Standing {
-        let (reach, refused) = match &self.proxy {
-            Some(seen) => (seen.reach.get(), seen.refusal.lock().is_some()),
-            None => (Reach::Dialing, false),
-        };
-        Standing {
-            reach,
-            refused,
-            phase,
-            waited,
-        }
-    }
-    /// Even after its turn, SOCKS can refuse one address and wait for another.
-    /// That refusal outweighs a timeout however the wait ends.
-    fn reported(&self, error: Error) -> Error {
-        let refusal = self
-            .proxy
-            .as_ref()
-            .and_then(|seen| seen.refusal.lock().take());
-        told(error, refusal.map(Error::Socks))
-    }
-
     /// Tells the memory, if there is a proxy to hold it against. The result is that of
     /// [`Evidence::Unanswered`].
     fn hold_against(&self, evidence: Evidence, error: &Error) -> Option<Duration> {
@@ -158,14 +130,13 @@ impl Running {
                 .failed(&seen.proxy, seen.reader)
                 .then_some(Mark::Single),
             Evidence::Silent(waited) => {
-                let wait = seen.wait.lock().take();
+                let wait = seen.attempt.take_wait();
                 wait.and_then(|wait| wait.silent(seen.reader, waited))
             }
             Evidence::Nothing | Evidence::Unanswered(_) => None,
         };
-        if let Some(mark) = mark
-            && let Some(cause) = route_failure(error)
-        {
+        if let Some(mark) = mark {
+            let cause = error.assess().cause;
             report!(Event::ProxyMarkedDown {
                 route: seen.place,
                 cause,
@@ -179,27 +150,25 @@ impl Running {
     }
 }
 
-pub(super) struct Search<'a> {
+pub(super) struct Search<'a, F: Service> {
     connector: &'a ProxyConnector,
     target: &'a Target,
     means: &'a Means,
     plan: &'a Plan,
     reader: Reader,
-    routes: &'a [Route],
-    policy: Policy,
-    choices: Vec<super::Choice>,
-    running: Vec<Running>,
+    policy: Policy<'a>,
+    running: Vec<Running<'a, F>>,
     unanswered: Vec<(&'a Proxy, ProxyRoute, Duration)>,
 }
 
-impl<'a> Search<'a> {
+impl<'a, F: Service> Search<'a, F> {
     pub fn new(
         connector: &'a ProxyConnector,
         target: &'a Target,
         means: &'a Means,
         plan: &'a Plan,
         reader: Reader,
-        (routes, order, choices): (&'a [Route], Vec<usize>, Vec<super::Choice>),
+        order: Vec<Candidate<'a>>,
     ) -> Self {
         Self {
             connector,
@@ -207,15 +176,13 @@ impl<'a> Search<'a> {
             means,
             plan,
             reader,
-            routes,
             policy: Policy::new(order),
-            choices,
             running: Vec::new(),
             unanswered: Vec::new(),
         }
     }
 
-    pub async fn run(mut self) -> Connected<Opened> {
+    pub async fn run(mut self) -> Connected<F::Opened> {
         loop {
             let may_begin = self.running.iter().all(|r| matches!(r.turn, Turn::Over(_)));
             if may_begin && self.policy.pending() && !self.begin() && self.running.is_empty() {
@@ -223,9 +190,10 @@ impl<'a> Search<'a> {
                     break;
                 }
                 // Without time a route is not tried, so it has not failed either.
-                let error = self.plan.timeout(ConnectStep::Routes);
-                return Err(SelectionFailure::new(error, Some(self.policy.failures()))
-                    .report(Some(self.means.context.connection())));
+                return Err(
+                    SelectionFailure::BeforeNext(self.plan.limit, self.policy.failures())
+                        .report(Some(self.means.context.connection())),
+                );
             }
             if self.running.is_empty() {
                 break;
@@ -242,19 +210,15 @@ impl<'a> Search<'a> {
             })
             .await;
             match end {
-                Some(Ok(reached)) => return Ok(self.opened(i, reached)),
-                Some(Err(judged)) => self.failed(i, judged),
+                Some(Ended::Reached(reached)) => return Ok(self.opened(i, reached)),
+                Some(Ended::Failed(judged)) => self.failed(i, judged),
+                Some(Ended::NotStarted) => self.policy.unstarted(self.running.remove(i).candidate),
                 None => {}
             }
         }
         Err(self.policy.final_failure().unwrap_or_else(|| {
-            SelectionFailure::new(Error::Internal(crate::Invariant::EmptyPlan), None)
-                .report(Some(self.means.context.connection()))
+            SelectionFailure::EmptyPlan.report(Some(self.means.context.connection()))
         }))
-    }
-
-    fn place(&self, index: Position) -> ProxyRoute {
-        place(self.means.context.connection(), self.routes, index.0)
     }
 
     fn now(&self) -> straumr_time::Reading {
@@ -266,7 +230,7 @@ impl<'a> Search<'a> {
         let begun = self.now();
         let Some(Allocation {
             plan,
-            index,
+            candidate,
             order,
             share,
         }) = self.policy.allocate(self.plan, begun)
@@ -283,12 +247,19 @@ impl<'a> Search<'a> {
         } else {
             Turn::Keeps
         };
-        let attempt = Arc::new(Attempt::new(plan));
+        let place = candidate.place(self.means.context.connection());
+        let first = match candidate.route {
+            Route::Direct => {
+                crate::RouteStep::Dial(crate::DialTarget::Origin, crate::DialStep::Lookup)
+            }
+            Route::Proxy(_) => crate::RouteStep::Login,
+        };
+        let attempt = Arc::new(Attempt::new(plan, first));
         let current = Arc::clone(&attempt);
         // All that the work needs is its own: others can have it while nobody polls this.
         let (connector, means) = (self.connector.clone(), self.means.clone());
         let target = self.target.clone();
-        let (proxy, work) = match &self.routes[index.0] {
+        let (proxy, work) = match candidate.route {
             Route::Direct => {
                 let work = job::Running::new(|_| async move {
                     let work = connector.direct(&current, &target, &means);
@@ -307,12 +278,12 @@ impl<'a> Search<'a> {
                     Arc::clone(&attempt),
                     self.connector.shared.down.clone(),
                     proxy.clone(),
-                    self.place(index),
+                    place,
                     target,
                     self.reader,
                 ));
                 let progress = Arc::clone(&seen);
-                let choice = self.choices[index.0].clone();
+                let choice = candidate.choice.clone();
                 let work = job::Running::new(|own| async move {
                     let work = connector.via_proxy(&means, choice, &progress, own);
                     current.run(work).await
@@ -322,7 +293,8 @@ impl<'a> Search<'a> {
         };
         self.running.push(Running {
             order,
-            index,
+            candidate,
+            place,
             begun,
             attempt,
             proxy,
@@ -333,19 +305,19 @@ impl<'a> Search<'a> {
     }
 
     /// The origin can be reached that way.
-    fn opened(&mut self, i: usize, reached: Reached) -> Opened {
+    fn opened(&mut self, i: usize, reached: Reached<F>) -> F::Opened {
         let now = self.now();
         let winner = self.running.remove(i);
         self.policy.won(winner.order);
-        let index = winner.index;
-        let place = self.place(index);
+        let candidate = winner.candidate;
+        let place = winner.place;
         let over = self.take_over(now, |_| true);
         self.give_up(over);
         // Those that still had their turn have not failed.
         for running in std::mem::take(&mut self.running) {
-            self.forgive(&running);
+            self.forgive(&running, running.attempt.reached());
         }
-        let route = &self.routes[index.0];
+        let route = candidate.route;
         // So it is worth to go this way first.
         if let (Reached::Target(_), Route::Proxy(proxy)) = (&reached, route) {
             let took = now
@@ -375,24 +347,18 @@ impl<'a> Search<'a> {
             others: Arc::new(self.policy.failures()),
         };
         match reached {
-            Reached::Target(inner) => Opened::Target(Tunnel {
+            Reached::Target(inner) => F::target(Tunnel {
                 inner: inner.into_inner(),
                 way,
             }),
-            Reached::Forward(inner, login) => Opened::Forward(inner, way, login),
+            Reached::Forward(inner, login) => login.forward(inner, way),
         }
     }
 
-    fn failed(&mut self, i: usize, Judged(error, phase, waited): Judged) {
+    fn failed(&mut self, i: usize, Judged(error, standing): Judged) {
         let now = self.now();
         let running = self.running.remove(i);
-        let standing = running.standing(phase, waited.duration());
-        // It never came to anything of this route.
-        if matches!(error, Error::Timeout { step, .. } if step == ConnectStep::Routes) {
-            self.policy.unstarted(running.index);
-            return;
-        }
-        let (order, index) = (running.order, running.index);
+        let (order, index) = (running.order, running.candidate.index());
         let last = !standing.leaves_next(&error);
         // They have had what they were due.
         let over = if last {
@@ -404,20 +370,25 @@ impl<'a> Search<'a> {
             Vec::new()
         };
         let unanswered = running.hold_against(standing.evidence(&error), &error);
-        let error = running.reported(error);
+        let error = told(
+            error,
+            standing
+                .refusal
+                .map(|reply| crate::HandshakeError::Socks(reply).into()),
+        );
         if last {
             self.policy.decide(index, order, &error);
         }
-        self.tell(&running, error, unanswered);
+        self.tell(&running, error, standing, unanswered);
         if !last {
             return;
         }
         self.give_up(over);
         for running in std::mem::take(&mut self.running) {
-            if running.index < index {
+            if running.candidate.index() < index {
                 self.running.push(running);
             } else {
-                self.forgive(&running);
+                self.forgive(&running, running.attempt.reached());
             }
         }
     }
@@ -444,8 +415,8 @@ impl<'a> Search<'a> {
     fn take_over(
         &mut self,
         now: straumr_time::Reading,
-        which: impl Fn(&Running) -> bool,
-    ) -> Vec<Over> {
+        which: impl Fn(&Running<'_, F>) -> bool,
+    ) -> Vec<Over<'a, F>> {
         let mut over = Vec::new();
         for mut running in std::mem::take(&mut self.running) {
             if which(&running)
@@ -454,19 +425,25 @@ impl<'a> Search<'a> {
             {
                 // First, so that nobody polls it from here on.
                 let (rest, at_rest) = running.work.give_up();
-                let Judged(_, phase, waited) = running.attempt.given_up(now);
+                let Judged(_, standing) = running.attempt.given_up(now);
                 // If somebody does right now, something has happened there, and nobody can
                 // say yet that it was silence.
                 let evidence = if at_rest {
-                    running.standing(phase, waited.duration()).evidence(&error)
+                    standing.evidence(&error)
                 } else {
                     Evidence::Nothing
                 };
-                let error = running.reported(error);
+                let error = told(
+                    error,
+                    standing
+                        .refusal
+                        .map(|reply| crate::HandshakeError::Socks(reply).into()),
+                );
                 over.push(Over {
                     running,
                     error,
                     evidence,
+                    standing,
                     _rest: rest,
                 });
             } else {
@@ -476,41 +453,48 @@ impl<'a> Search<'a> {
         over
     }
     /// They have failed.
-    fn give_up(&mut self, over: Vec<Over>) {
+    fn give_up(&mut self, over: Vec<Over<'a, F>>) {
         for over in over {
             let unanswered = over.running.hold_against(over.evidence, &over.error);
-            self.tell(&over.running, over.error, unanswered);
+            self.tell(&over.running, over.error, over.standing, unanswered);
         }
     }
     /// If the proxy has answered here, what it did not answer before counts no more.
-    fn forgive(&mut self, running: &Running) {
+    fn forgive(&mut self, running: &Running<'_, F>, reach: Reach) {
         if let Some(seen) = &running.proxy
-            && seen.reach.get() == Reach::Answered
+            && reach == Reach::Answered
         {
             let address = seen.proxy.address();
-            (self.unanswered).retain(|(proxy, ..)| address != proxy.address());
+            self.unanswered
+                .retain(|(proxy, ..)| address != proxy.address());
         }
     }
 
-    fn tell(&mut self, running: &Running, error: Error, unanswered: Option<Duration>) {
-        let place = self.place(running.index);
-        if let Some(cause) = route_failure(&error) {
+    fn tell(
+        &mut self,
+        running: &Running<'a, F>,
+        error: Error,
+        standing: Standing,
+        unanswered: Option<Duration>,
+    ) {
+        let place = running.place;
+        {
+            let cause = error.assess().cause;
             report!(Event::ProxyRouteFailed {
                 route: place,
                 cause
             });
         }
         if let Some(seen) = &running.proxy
-            && seen.asked_for_tunnel()
+            && standing.asked == Some(super::attempt::Asked::Tunnel)
         {
             seen.down.failed_for(self.target, &seen.proxy);
-            if let (Some(waited), Route::Proxy(proxy)) = (unanswered, &self.routes[running.index.0])
-            {
+            if let (Some(waited), Route::Proxy(proxy)) = (unanswered, running.candidate.route) {
                 self.unanswered.push((proxy, place, waited));
             }
         }
-        self.forgive(running);
-        let route = (&self.routes[running.index.0]).into();
+        self.forgive(running, standing.reach);
+        let route = running.candidate.route.into();
         self.policy
             .record(running.order, FailedRoute { route, error });
     }

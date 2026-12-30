@@ -74,7 +74,7 @@ mod reentry {
     /// A script that keeps silent. Whoever is told that it is set aside asks it again.
     #[cfg(feature = "pac")]
     pub fn check_a_silent_script(target: &Target) {
-        use straumr_proxy::{Error, PacScript, PacScriptTuning, ScriptFailure};
+        use straumr_proxy::{LookupError as Error, PacScript, PacScriptTuning, ScriptFailure};
         let (release, hold) = std::sync::mpsc::channel::<()>();
         let hold = Mutex::new(hold);
         let script = PacScript::with_date_sources(
@@ -103,7 +103,7 @@ mod reentry {
     static SET_ASIDE: AtomicBool = AtomicBool::new(false);
     #[cfg(feature = "pac")]
     fn ask_the_script() {
-        use straumr_proxy::{Error, ScriptFailure};
+        use straumr_proxy::{LookupError as Error, ScriptFailure};
         let script = SCRIPT.lock().unwrap().take();
         if let Some(script) = script {
             let answer = script.find_proxy(&Target::parse("https://logger.test").unwrap());
@@ -169,11 +169,7 @@ fn failures_before_and_after_route_attempts() {
     );
     one(Event::ProxyLookupFailed {
         connection: Some(connection()),
-        cause: Cause::Timeout {
-            caller: false,
-            shared_out: false,
-            routes_known: false,
-        },
+        cause: Cause::Timeout(straumr_proxy::TimeLimit::Connector),
     });
     let client = |connector| {
         BlockingClient::try_new(Config {
@@ -185,7 +181,9 @@ fn failures_before_and_after_route_attempts() {
     let failed_read = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(straumr_proxy::SettingsSource::reader(|_| {
-            Err(straumr_proxy::Error::Closed)
+            Err(straumr_proxy::LookupError::Io(
+                std::io::ErrorKind::UnexpectedEof.into(),
+            ))
         }))
         .build();
     let routes = ProxyConnector::new(failed_read);
@@ -195,7 +193,7 @@ fn failures_before_and_after_route_attempts() {
             let told = EVENTS.lock().unwrap().remove(0);
             let failed = Event::ProxySettingsReadFailed {
                 origin: ProxySettingsOrigin::Application,
-                cause: ProxySettingsFailure::Other,
+                cause: ProxySettingsFailure::Io(std::io::ErrorKind::UnexpectedEof),
             };
             assert_eq!(told, failed);
         }
@@ -340,7 +338,9 @@ fn ends_behind_the_hello(listener: &std::net::TcpListener) {
 /// A reader is asked for every lookup here. It is told what is new.
 fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     use ProxySettingsNews::{Changed, First, Recovered};
-    use straumr_proxy::{Bypass, Dialect, Error, FileFailure, Origin, ProxySlot, SystemSettings};
+    use straumr_proxy::{
+        Bypass, Dialect, FileFailure, LookupError as Error, Origin, ProxySlot, SystemSettings,
+    };
     type Reading = Result<Option<SystemSettings>, Error>;
     let next: Arc<Mutex<Option<Reading>>> = Arc::default();
     let reading = Arc::clone(&next);
@@ -545,35 +545,35 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     struct Net(Arc<[AtomicU8; 3]>);
     impl Network for Net {
         fn lookup(&self, _: Lookup) -> Looking {
-            Box::pin(async { Ok(Found::ByName) })
+            Looking::local(async { Ok(Found::ByName) })
         }
         fn connect(&self, ask: Dial) -> Dialling {
             let does = self.0[usize::from(ask.host() == "b.test")].load(SeqCst);
             self.0[2].fetch_add(1, SeqCst);
-            Box::pin(async move {
-                ask.trying(straumr_proxy::Coverage::All)?;
-                match does {
-                    GONE => Err(DialError::Unreachable(
-                        std::io::ErrorKind::ConnectionRefused.into(),
-                    )),
-                    UNREACHED => std::future::pending().await,
-                    SLOW => {
-                        std::future::poll_fn(|_| match ask.cutoff().left() > SECOND.into() {
-                            true => std::task::Poll::Pending,
-                            false => std::task::Poll::Ready(()),
-                        })
-                        .await;
-                        Ok(NetworkStream::new(Peer {
-                            mute: false,
+            ask.clone()
+                .trying(straumr_proxy::Coverage::All, async move {
+                    match does {
+                        GONE => Err(DialError::Unreachable(
+                            std::io::ErrorKind::ConnectionRefused.into(),
+                        )),
+                        UNREACHED => std::future::pending().await,
+                        SLOW => {
+                            std::future::poll_fn(|_| match ask.cutoff().left() > SECOND.into() {
+                                true => std::task::Poll::Pending,
+                                false => std::task::Poll::Ready(()),
+                            })
+                            .await;
+                            Ok(NetworkStream::new(Peer {
+                                mute: false,
+                                reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
+                            }))
+                        }
+                        does => Ok(NetworkStream::new(Peer {
+                            mute: does == MUTE,
                             reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
-                        }))
+                        })),
                     }
-                    does => Ok(NetworkStream::new(Peer {
-                        mute: does == MUTE,
-                        reply: futures_lite::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n"),
-                    })),
-                }
-            })
+                })
         }
     }
     let does = Arc::new([GONE, OPEN, 0].map(AtomicU8::new));
@@ -617,7 +617,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     };
     let again = Event::ProxyAnsweredAgain { route: first };
     let refused = ProxyRouteFailure::ProxyUnreachable(std::io::ErrorKind::ConnectionRefused);
-    let timeout = ProxyRouteFailure::Timeout;
+    let timeout = ProxyRouteFailure::Timeout(straumr_proxy::TimeLimit::ConnectorShare);
     assert_eq!(
         connect(&ten, None),
         [down(refused, false), failed(refused), over]
@@ -977,7 +977,7 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
 #[test]
 fn a_helper_that_somebody_else_reaped_gives_no_settings() {
     use std::os::unix::fs::PermissionsExt;
-    use straumr_proxy::{Error, SettingsHelper, SettingsProgramFailure};
+    use straumr_proxy::{LookupError as Error, SettingsHelper, SettingsProgramFailure};
     const TEST: &str = "a_helper_that_somebody_else_reaped_gives_no_settings";
     const SIGCHLD: std::ffi::c_int = 17;
     const SIG_IGN: usize = 1;
@@ -1024,7 +1024,7 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
 #[cfg(all(feature = "pac", unix, not(target_os = "macos")))]
 #[test]
 fn the_scripts_of_a_process_share_their_places() {
-    use straumr_proxy::{Error, PacScript, PacScriptTuning, ScriptFailure};
+    use straumr_proxy::{LookupError as Error, PacScript, PacScriptTuning, ScriptFailure};
     const TEST: &str = "the_scripts_of_a_process_share_their_places";
     if !alone(TEST, &[]) {
         return;

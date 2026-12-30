@@ -1,8 +1,5 @@
 //! What the socket under the TLS with a proxy says of the proxy.
-use super::{
-    attempt::{Attempt, ProgressMark},
-    verdict::Reach,
-};
+use super::{attempt::Attempt, verdict::Reach};
 use crate::NetworkStream;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -37,20 +34,35 @@ where
 /// evidence: an error `Heard` marked as the socket's, or the TLS driver's
 /// `Truncated`, which it makes from nothing but a socket read of zero bytes.
 /// A handshake that fails returns the socket's error as it was, mark and all.
-pub(super) fn fault(e: &io::Error) -> crate::ProxyTlsFault {
-    use crate::ProxyTlsFault;
-    let tls = straumr_tls::tls::Error::of(e);
-    if tls.is_some_and(|tls| tls.certificate().is_some()) {
-        return ProxyTlsFault::Certificate;
+#[derive(Clone, Copy)]
+pub(super) enum Stage {
+    Opening,
+    Established,
+}
+fn fault(e: &io::Error, stage: Stage) -> crate::ProxyTlsFault {
+    use crate::ProxyTlsFault::*;
+    use straumr_tls::{StreamFailure, tls::Error};
+    match StreamFailure::of(e) {
+        StreamFailure::Tls(Error::Truncated) => Transport,
+        StreamFailure::Tls(tls) if tls.certificate().is_some() => Certificate,
+        StreamFailure::Transport(_)
+            if matches!(stage, Stage::Established)
+                || e.get_ref()
+                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>) =>
+        {
+            Transport
+        }
+        _ => Handshake,
     }
-    let truncated = tls.is_some_and(|tls| *tls == straumr_tls::tls::Error::Truncated);
-    if truncated
-        || e.get_ref()
-            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>)
-    {
-        ProxyTlsFault::Transport
+}
+
+pub(super) fn failure(source: io::Error, stage: Stage) -> crate::RouteError {
+    let fault = fault(&source, stage);
+    // After opening, an end of the transport interrupts the proxy protocol.
+    if matches!(stage, Stage::Established) && fault == crate::ProxyTlsFault::Transport {
+        crate::HandshakeError::Io(source).into()
     } else {
-        ProxyTlsFault::Handshake
+        crate::RouteError::ProxyTls { source, fault }
     }
 }
 
@@ -66,7 +78,6 @@ pub(super) fn fault(e: &io::Error) -> crate::ProxyTlsFault {
 /// transport's failures may fall through to the next route.
 pub(crate) struct Heard {
     pub(super) socket: NetworkStream,
-    pub(super) first_byte: Option<Arc<ProgressMark>>,
     /// Set until the handshake ends.
     pub(super) handshake: Option<Arc<Attempt>>,
 }
@@ -105,7 +116,7 @@ impl AsyncRead for Heard {
         // First, since the attempt asks the clock, which can be the application's. Whoever
         // judges the attempt meanwhile must not take the proxy to be silent.
         if matches!(read, Poll::Ready(Ok(n)) if n > 0)
-            && let Some(progress) = this.first_byte.take()
+            && let Some(progress) = &this.handshake
         {
             progress.advance(Reach::TlsAnswered);
         }
@@ -158,7 +169,7 @@ mod tests {
         super::verdict::{Evidence, Phase, cases::*},
         *,
     };
-    use crate::{Error, TlsPolicy};
+    use crate::{RouteError as Error, TlsPolicy};
 
     /// The evidence `fault` reads: the socket's own errors under `Heard`'s
     /// mark, and the driver's `Truncated`; a TLS error without either, even
@@ -181,7 +192,7 @@ mod tests {
             (io::Error::other("failed to spawn a thread"), Handshake),
             (bad, Handshake),
         ] {
-            assert_eq!(fault(&error), expected, "{error:?}");
+            assert_eq!(fault(&error, Stage::Opening), expected, "{error:?}");
         }
     }
 
@@ -223,7 +234,7 @@ mod tests {
         });
         let source = error;
         let error = Error::ProxyTls {
-            fault: fault(&source),
+            fault: fault(&source, Stage::Opening),
             source,
         };
         let standing = at(Reach::Dialing, Phase::Network);
@@ -234,27 +245,31 @@ mod tests {
     /// Another attempt can be judged by whoever the clock belongs to, while it is asked.
     #[test]
     fn the_first_byte_counts_before_the_clock_is_asked() {
-        use crate::{ConnectStep, TimeLimit, connector::attempt::Plan, forward::Mode};
+        use crate::{RouteStep, TimeLimit, connector::attempt::Plan, forward::Mode};
         use std::{sync::Mutex, time::Duration};
-        let mark = Arc::<ProgressMark>::default();
+        let mark = Arc::new(std::sync::OnceLock::<std::sync::Weak<Attempt>>::new());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (looks, reached) = (Arc::clone(&mark), Arc::clone(&seen));
         let clock = straumr_test_support::HandClock::asked(move |_| {
-            reached.lock().unwrap().push(looks.get());
+            if let Some(a) = looks.get().and_then(std::sync::Weak::upgrade) {
+                reached.lock().unwrap().push(a.reached());
+            }
         });
         let end = straumr_time::Cutoff::after(clock.handle(), Duration::from_secs(1));
-        let attempt = Arc::new(Attempt::new(Plan {
-            end,
-            limit: TimeLimit::Connector,
-            shared_out: false,
-            mode: Mode::Tunnel,
-        }));
-        attempt.start(ConnectStep::ProxyTls).unwrap();
+        let attempt = Arc::new(Attempt::new(
+            Plan {
+                end,
+                limit: TimeLimit::Connector,
+                mode: Mode::Tunnel,
+            },
+            RouteStep::ProxyTls,
+        ));
+        mark.set(Arc::downgrade(&attempt)).unwrap();
+        attempt.start(RouteStep::ProxyTls).unwrap();
         attempt.network();
         seen.lock().unwrap().clear();
         let mut heard = Heard {
             socket: NetworkStream::new(futures_lite::io::Cursor::new(vec![1])),
-            first_byte: Some(mark),
             handshake: Some(attempt),
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());

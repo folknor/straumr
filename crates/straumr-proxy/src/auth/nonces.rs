@@ -9,7 +9,7 @@
 struct Generation(u64);
 
 use super::digest::Session;
-use crate::{Credentials, Result, locks::NoncesLock};
+use crate::{Credentials, HandshakeResult as Result, locks::NoncesLock};
 use std::sync::Arc;
 use straumr_base::RankedGuard;
 use straumr_crypto::rng::EntropySource;

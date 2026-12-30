@@ -1,7 +1,7 @@
 //! What the programs run in that a system keeps its settings behind.
-use crate::Result;
+use crate::LookupResult as Result;
 #[cfg(all(unix, any(test, not(target_os = "macos"))))]
-use crate::{Error, InvalidInput};
+use crate::{InvalidInput, LookupError as Error};
 use std::{ffi::OsString, sync::Arc};
 
 type Variables = Vec<(OsString, OsString)>;

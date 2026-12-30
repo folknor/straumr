@@ -292,7 +292,7 @@ mod tests {
             self.0.swap(0, SeqCst)
         }
     }
-    type Waiting = Pin<Box<dyn Future<Output = crate::Result<Option<Permit>>> + Send>>;
+    type Waiting = Pin<Box<dyn Future<Output = crate::HandshakeResult<Option<Permit>>> + Send>>;
     /// The memory of one login, and callers that wait for it.
     #[derive(Clone)]
     struct Login(Arc<Logins>, Arc<HandClock>);

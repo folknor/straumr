@@ -17,8 +17,8 @@ use std::{
 };
 use straumr_http::{Connector, ConnectorStage, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
 use straumr_proxy::{
-    ConnectError, Dial, Dialling, Error, Found, HttpConnector, Looking, Lookup, Network,
-    NetworkStream, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy,
+    ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
+    Proxy, ProxyConnector, Resolver, Route, RouteError as Error, Target, TlsPolicy,
     straumr_tls::{
         TlsStream,
         tls::{
@@ -96,7 +96,10 @@ fn origin() -> Target {
 fn why<T>(result: Result<T, ConnectError>) -> Error {
     match result {
         Ok(_) => panic!("it connected"),
-        Err(e) => e.into_error(),
+        Err(e) => match e.into_error() {
+            straumr_proxy::ConnectFailure::Route(f) => f.error,
+            other => panic!("{other:?}"),
+        },
     }
 }
 
@@ -112,7 +115,13 @@ fn a_refusal_and_a_new_connection_for_a_login_are_meant_to_end() {
             })],
         );
         let error = why(block_on(refusing.through(&clock).connect(&origin())));
-        assert!(matches!(error, Error::Refused { .. }), "{error:?}");
+        assert!(
+            matches!(
+                error,
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+            ),
+            "{error:?}"
+        );
         assert!(refusing.announced());
 
         // The second one leads to a tunnel. What becomes of that is its user's business.
@@ -441,7 +450,7 @@ impl AsyncWrite for Line {
 struct Lines(ServerConfig, Then, Arc<Seen>);
 impl Network for Lines {
     fn lookup(&self, _: Lookup) -> Looking {
-        Box::pin(async { Ok(Found::ByName) })
+        Looking::local(async { Ok(Found::ByName) })
     }
     fn connect(&self, _: Dial) -> Dialling {
         self.2.dials.fetch_add(1, SeqCst);
@@ -453,7 +462,7 @@ impl Network for Lines {
             then: self.1,
             seen: Arc::clone(&self.2),
         };
-        Box::pin(async { Ok(NetworkStream::new(line)) })
+        Dialling::local(async { Ok(NetworkStream::new(line)) })
     }
 }
 struct Woken(AtomicBool);
@@ -526,7 +535,13 @@ fn a_stream_that_panics_at_its_end_does_not_hide_the_refusal() {
         .with_proxy_tls(policy)
         .with_network(Arc::new(lines));
     let error = why(block_on(c.connect(&origin())));
-    assert!(matches!(error, Error::Refused { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+        ),
+        "{error:?}"
+    );
     assert_eq!(seen.calls.lock().unwrap().last(), Some(&Call::Write));
 }
 
@@ -552,9 +567,18 @@ fn the_turn_with_a_password_goes_on_after_the_goodbye() {
         tx.send((waits, log.dials.load(SeqCst), next)).unwrap();
     }));
     let error = why(block_on(c.connect(&origin())));
-    assert!(matches!(error, Error::Refused { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+        ),
+        "{error:?}"
+    );
     let (waits, dials, next) = waited.try_recv().unwrap();
     assert!(waits && dials == 1, "{dials}");
-    assert!(matches!(why(block_on(next)), Error::Refused { .. }));
+    assert!(matches!(
+        why(block_on(next)),
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+    ));
     assert_eq!(seen.dials.load(SeqCst), 2);
 }

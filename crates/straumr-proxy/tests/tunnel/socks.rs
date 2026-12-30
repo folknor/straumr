@@ -45,7 +45,7 @@ fn refusal_before_silence(code: u8) {
     assert!(tried.len() == 2 && tried[0] != tried[1], "{tried:?}");
     // The refusal survives the silence, and direct is never tried.
     assert!(
-        matches!(e, Error::Socks(reply) if reply == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(code).unwrap_err())),
+        matches!(e, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(reply)) if reply == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(code).unwrap_err())),
         "{e:?}"
     );
 }
@@ -64,8 +64,8 @@ fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
                 "[2001:db8::4]:0",
                 "192.0.2.5:0",
             ]
-            .map(|a| a.parse().unwrap());
-            Box::pin(async move { Ok(Found::Addresses(list.to_vec())) })
+            .map(|a| a.parse::<SocketAddr>().unwrap().ip());
+            Looking::local(async move { Ok(Found::Addresses(list.to_vec())) })
         }
         fn connect(&self, ask: Dial) -> Dialling {
             SystemNetwork.connect(ask)
@@ -99,7 +99,7 @@ fn socks_skips_an_unsupported_family_without_spending_the_address_limit() {
             result.unwrap();
         } else {
             assert!(
-                matches!(why(result), Error::Socks(r) if r == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(expected).unwrap_err()))
+                matches!(why(result), straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(r)) if r == SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(expected).unwrap_err()))
             );
         }
         let v6 = "2001:db8::1"
@@ -122,7 +122,9 @@ fn a_mapped_address_is_of_the_family_that_it_is_sent_as() {
     impl Network for Mapped {
         fn lookup(&self, _: Lookup) -> Looking {
             let list = self.0.clone();
-            Box::pin(async move { Ok(Found::Addresses(list)) })
+            Looking::local(async move {
+                Ok(Found::Addresses(list.iter().map(SocketAddr::ip).collect()))
+            })
         }
         fn connect(&self, ask: Dial) -> Dialling {
             SystemNetwork.connect(ask)
@@ -227,7 +229,10 @@ fn a_socks_code_is_read_by_its_version() {
         // `localhost` has two addresses, one of which SOCKS 4 can take.
         let c = through(&[&format!("{scheme}://{addr}")]);
         let e = why(c.connect_blocking(&Target::new("x", "localhost", 9).unwrap()));
-        assert!(matches!(e, Error::Socks(r) if r == reply), "{e:?}");
+        assert!(
+            matches!(e, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(r)) if r == reply),
+            "{e:?}"
+        );
         assert_eq!(count.load(SeqCst), tries, "{scheme} {code}");
     }
 }

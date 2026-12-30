@@ -28,8 +28,11 @@ fn a_forwarded_refusal_without_a_socket() {
     let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
     let told = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&told);
-    let routes = through(&["http://u:p@proxy.test:8080"], &fake)
-        .on_failure(move |_, e| log.lock().unwrap().push(format!("{:?}", e.error())));
+    let routes = through(&["http://u:p@proxy.test:8080"], &fake).on_failure(move |_, e| {
+        log.lock()
+            .unwrap()
+            .push(format!("{:?}", e.route_error().unwrap()));
+    });
     let connector = HttpConnector::new(routes).forward_http();
     let c = client(connector.clone().refusals_as_responses());
     let response = c.send(get("http://o.test/a?b")).unwrap();
@@ -44,13 +47,15 @@ fn a_forwarded_refusal_without_a_socket() {
         .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"));
     assert_eq!(logins.next().unwrap().1, "Basic dTpw");
     assert_eq!(fake.dialled(), ["proxy.test:8080"]);
-    let fresh = "AuthenticationRejected { remembered: false }";
+    let fresh = "Handshake(AuthenticationRejected { remembered: false })";
     assert_eq!(*told.lock().unwrap(), [fresh]);
 
     let error = c.send(get("http://o.test/")).err().unwrap();
     assert!(matches!(
         own(&error),
-        Error::AuthenticationRejected { remembered: true }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+        )
     ));
     assert!(fake.dialled().is_empty());
 
@@ -80,7 +85,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
         .with_network(network)
         .on_failure(move |_, e| {
-            if matches!(e.error(), Error::Entropy(_)) {
+            if matches!(
+                e.route_error().unwrap(),
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Entropy(_))
+            ) {
                 seen.fetch_add(1, SeqCst);
             }
         })
@@ -115,7 +123,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
 
     let error = authorize(turn).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
-    assert!(matches!(own(&error), Error::Entropy(_)));
+    assert!(matches!(
+        own(&error),
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Entropy(_))
+    ));
     assert_eq!(failures.load(SeqCst), 1);
     let next = block_on(poll_once(&mut waiting)).expect("still waits");
     assert_eq!(fake.dialled().len(), 1);
@@ -138,7 +149,10 @@ fn a_failure_before_writing_is_reported_once() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&told);
     let routes = through(&["http://u:p@proxy.test"], &fake).on_failure(move |_, e| {
-        if let Error::AuthenticationRejected { remembered } = e.error() {
+        if let straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered },
+        ) = e.route_error().unwrap()
+        {
             log.lock().unwrap().push(*remembered);
         }
     });
@@ -175,7 +189,9 @@ fn a_failure_before_writing_is_reported_once() {
     let error = ready.before_write().unwrap_err();
     assert!(matches!(
         own(&error),
-        Error::AuthenticationRejected { remembered: true }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+        )
     ));
     assert_eq!(*told.lock().unwrap(), [false, true]);
 }
@@ -239,7 +255,7 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
         let case = format!("{login} {writes:?}");
         let fake = Fake::new(move |_| {
             let stream = Scripted(writes.iter());
-            Box::pin(async { Ok(NetworkStream::new(stream)) })
+            Dialling::local(async { Ok(NetworkStream::new(stream)) })
         });
         let clock = HandClock::new();
         let route = Route::Proxy(Proxy::parse(login).unwrap());
@@ -409,7 +425,10 @@ fn both_routes_remember_a_rejected_basic_login() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&log);
         let routes = through(&["http://u:p@proxy.test"], &fake).on_failure(move |_, failure| {
-            let Error::AuthenticationRejected { remembered } = failure.error() else {
+            let straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered },
+            ) = failure.route_error().unwrap()
+            else {
                 panic!("{failure:?}")
             };
             seen.lock().unwrap().push(*remembered);
@@ -422,7 +441,7 @@ fn both_routes_remember_a_rejected_basic_login() {
         for expected in [false, true] {
             let error = client.send(get("http://o.test/")).err().unwrap();
             assert!(
-                matches!(own(&error),Error::AuthenticationRejected{remembered} if *remembered==expected),
+                matches!(own(&error),straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::AuthenticationRejected{remembered}) if *remembered==expected),
                 "{error:?}"
             );
         }
@@ -489,7 +508,9 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
             assert_eq!(error.kind(), ErrorKind::ProxyDigestRenewalExhausted);
             assert!(matches!(
                 own(&error),
-                Error::DigestRenewalExhausted { remembered: false }
+                straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::DigestRenewalExhausted { remembered: false }
+                )
             ));
         }
         assert!(
@@ -511,8 +532,10 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
         );
         let error = block_on(routes.check(&origin())).unwrap_err();
         assert!(matches!(
-            error.error(),
-            Error::DigestRenewalExhausted { remembered: true }
+            error.route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::DigestRenewalExhausted { remembered: true }
+            )
         ));
         pending.response(OK, &[], Dispatch::Sent).unwrap();
         block_on(routes.check(&origin())).unwrap();

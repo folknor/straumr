@@ -7,6 +7,7 @@ pub enum ProxyViolation {
     /// The replies went over the handshake's total byte budget, whatever the
     /// protocol.
     ReplyTooLong,
+    SspiTokenLength,
     Http(HttpViolation),
     HttpResponse(PeerError),
     Socks(SocksViolation),
@@ -15,6 +16,7 @@ pub enum ProxyViolation {
 impl fmt::Display for ProxyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SspiTokenLength => f.write_str("SSPI token length"),
             Self::ReplyTooLong => f.write_str("reply too long"),
             Self::HttpResponse(PeerError::OverLimit(over)) => write!(
                 f,
@@ -71,9 +73,6 @@ reasons! {
 reasons! {
     /// Internal states that should be impossible.
     Invariant {
-        NamedSearch => "search result for a configured script",
-        UnexpectedForward => "forwarding on a tunnel-only route",
-        EmptyPlan => "no route or address to try",
         HttpEvent => "unexpected HTTP client event",
         HttpInput => "HTTP client did not accept the requested input",
         LoginPlan => "a login step without its login",

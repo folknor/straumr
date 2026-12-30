@@ -1,7 +1,7 @@
 //! Interpret a source and decide which failures can be cached.
 use super::{Runtime, Shared};
 use crate::{
-    Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy,
+    LookupError as Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy,
     pac::PortableSource as Source,
     system::HelperEnvironment,
     work::{Budget, Retention},

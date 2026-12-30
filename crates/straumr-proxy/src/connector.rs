@@ -1,10 +1,12 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
-    ConnectError, ConnectStep, DialStep, DialTarget, Error, Handshake, Limits, LoginProvider,
-    Network, Proxy, Resolver, Result, Route, SystemNetwork, Target, TimeLimit, TlsPolicy,
+    ConnectError, ConnectFailure, DialStep, DialTarget, Handshake, HandshakeError as H, Limits,
+    LoginProvider, Network, Proxy, Resolver, Route, RouteError as Error, RouteStep, SystemNetwork,
+    Target, TimeLimit, TlsPolicy,
     auth::{Decision, Gate},
-    down::{DownList, Reader, Tunnels},
+    down::{DownList, Reader},
     drive::Progress,
+    error::RouteResult as Result,
     forward::{Forward, Mode},
     logins::{Key, Logins, Permit},
     socket::Driver,
@@ -17,7 +19,7 @@ use std::time::Duration;
 use std::{
     fmt,
     net::SocketAddr,
-    sync::{Arc, OnceLock, Weak, atomic::Ordering::Relaxed},
+    sync::{Arc, OnceLock, Weak},
 };
 use straumr_diagnostics::{Socks5Reply, SocksReply};
 use straumr_http::{DialContext, DialOptions};
@@ -38,7 +40,7 @@ mod verdict;
 use attempt::{Attempt, AttemptProgress};
 pub(crate) use attempt::{Plan, WaitSink};
 use leg::negotiate;
-use proxy_tls::{Heard, fault};
+use proxy_tls::Heard;
 use report::SelectionFailure;
 use search::Search;
 use tunnel::Inner;
@@ -48,7 +50,7 @@ use verdict::Reach;
 /// A provider can change its answer. Ordering and dialing see only
 /// its first answer for this candidate, even across SOCKS retries.
 #[derive(Clone)]
-struct Choice {
+pub(crate) struct Choice {
     mode: Mode,
     decision: Arc<OnceLock<Decision>>,
 }
@@ -67,6 +69,58 @@ impl Choice {
         // Ordering alone need not consult a provider on a mandatory tunnel.
         !self.mode.allows_forwarding(proxy)
             || matches!(self.select(connector, proxy), Decision::Tunnel(_))
+    }
+}
+
+/// Resolver identity stays with the same login decision through reordering.
+#[derive(Clone)]
+pub(crate) struct Candidate<'a> {
+    pub route: &'a Route,
+    position: straumr_diagnostics::RoutePosition,
+    choice: Choice,
+    pub compares_tunnels: bool,
+}
+impl<'a> Candidate<'a> {
+    pub fn list(
+        routes: &'a [Route],
+        mode: Mode,
+        through: impl Fn(usize, &Proxy, &Choice) -> bool,
+    ) -> Vec<Self> {
+        routes
+            .iter()
+            .enumerate()
+            .map(|(i, route)| {
+                let choice = Choice::new(mode);
+                let compares_tunnels = match route {
+                    Route::Direct => false,
+                    Route::Proxy(p) => through(i, p, &choice),
+                };
+                let position = straumr_diagnostics::RoutePosition::new(i, routes.len())
+                    .expect("enumerated route");
+                Self {
+                    route,
+                    choice,
+                    compares_tunnels,
+                    position,
+                }
+            })
+            .collect()
+    }
+    fn place(
+        &self,
+        connection: straumr_diagnostics::ClientConnection,
+    ) -> straumr_diagnostics::ProxyRoute {
+        straumr_diagnostics::ProxyRoute {
+            connection,
+            position: self.position,
+            proxy: match self.route {
+                Route::Direct => None,
+                Route::Proxy(proxy) => Some(proxy.scheme().into()),
+            },
+        }
+    }
+    pub fn index(&self) -> usize {
+        self.position.index()
     }
 }
 
@@ -158,19 +212,60 @@ impl fmt::Debug for ProxyConnector {
     }
 }
 
+/// A standalone tunnel has no forwarding case. The login for it is
+/// selected lazily when the attempt starts, as for any mandatory tunnel.
+pub(crate) trait Service: Send + Sized + 'static {
+    type Opened;
+    fn target(tunnel: Tunnel) -> Self::Opened;
+    fn forward(self, inner: Unclaimed<Inner>, way: crate::route::Way) -> Self::Opened;
+    fn select(choice: &Choice, connector: &ProxyConnector, proxy: &Proxy) -> Decision<Self>;
+    fn login(&self) -> &Forward;
+}
+impl Service for std::convert::Infallible {
+    type Opened = Tunnel;
+    fn target(tunnel: Tunnel) -> Tunnel {
+        tunnel
+    }
+    fn forward(self, _: Unclaimed<Inner>, _: crate::route::Way) -> Tunnel {
+        match self {}
+    }
+    fn select(_: &Choice, connector: &ProxyConnector, proxy: &Proxy) -> Decision<Self> {
+        Decision::Tunnel(crate::auth::RouteLogin::select(
+            proxy,
+            connector.provider.clone(),
+        ))
+    }
+    fn login(&self) -> &Forward {
+        match *self {}
+    }
+}
+#[cfg(feature = "http-connector")]
+impl Service for Forward {
+    type Opened = Opened;
+    fn target(tunnel: Tunnel) -> Opened {
+        Opened::Target(tunnel)
+    }
+    fn forward(self, inner: Unclaimed<Inner>, way: crate::route::Way) -> Opened {
+        Opened::Forward(inner, way, self)
+    }
+    fn select(choice: &Choice, connector: &ProxyConnector, proxy: &Proxy) -> Decision<Self> {
+        choice.select(connector, proxy).clone()
+    }
+    fn login(&self) -> &Forward {
+        self
+    }
+}
+
+#[cfg(feature = "http-connector")]
 pub(crate) enum Opened {
     Target(Tunnel),
-    #[cfg_attr(
-        not(feature = "http-connector"),
-        expect(dead_code, reason = "Consumed by the HTTP integration")
-    )]
     Forward(Unclaimed<Inner>, crate::route::Way, Forward),
 }
 /// The stream comes first, so that it is dropped before the login is let go of: another
 /// connection can try the password from then on.
-enum Reached {
+enum Reached<F> {
     Target(Unclaimed<Inner>),
-    Forward(Unclaimed<Inner>, Forward),
+    Forward(Unclaimed<Inner>, F),
 }
 
 /// Effective connection budgets, including any builder overrides.
@@ -524,7 +619,7 @@ impl ProxyConnector {
         self.check_timeout(self.resolver.validate())
     }
     /// Also check one system settings snapshot. May block and run helpers.
-    pub fn validate_with_settings(&self) -> (Vec<crate::ConfigIssue>, Result<()>) {
+    pub fn validate_with_settings(&self) -> (Vec<crate::ConfigIssue>, crate::LookupResult<()>) {
         let (issues, read) = self.resolver.validate_with_settings();
         (self.check_timeout(issues), read)
     }
@@ -581,36 +676,38 @@ impl ProxyConnector {
         limit: TimeLimit,
     ) -> Connected<()> {
         let routes = self.find(target, &end, limit, None).await?;
-        let asked = Self::asked(target, address).map_err(ConnectError::without_route)?;
-        let (_, order, choices) = self.ordered(&asked, &routes, mode, end.left());
-        search::check(order, &routes, |i, p| {
+        let asked = Self::asked(target, address).map_err(ConnectError::lookup)?;
+        let (_, order) = self.ordered(&asked, &routes, mode, end.left());
+        search::check(order, |choice, p| {
             // With no block to explain, a tunnel check need not call a
             // stateful provider that would otherwise see only the dial.
             let error = self.shared.logins.blocked(&Key::configured(p)?)?;
-            choices[i].select(self, p).needs_turn().then_some(error)
+            choice.select(self, p).needs_turn().then_some(error.into())
         })
     }
 
-    fn asked(target: &Target, address: Option<SocketAddr>) -> Result<Target> {
+    fn asked(target: &Target, address: Option<SocketAddr>) -> crate::LookupResult<Target> {
         match address {
             Some(a) => target.at_address(a),
             None => Ok(target.clone()),
         }
     }
 
-    fn ordered(
+    fn ordered<'a>(
         &self,
         asked: &Target,
-        routes: &[Route],
+        routes: &'a [Route],
         mode: Mode,
         left: straumr_time::Remaining,
-    ) -> (Reader, Vec<usize>, Vec<Choice>) {
+    ) -> (Reader, Vec<Candidate<'a>>) {
         let down = &self.shared.down;
         let reader = self.reader(left, routes);
         let ordered = down.has_winners(asked, reader);
-        let choices: Vec<_> = routes.iter().map(|_| Choice::new(mode)).collect();
-        let tunnels = Tunnels::new(asked, routes, |i, p| ordered && choices[i].tunnels(self, p));
-        (reader, down.order(&tunnels, reader), choices)
+        let mut order = Candidate::list(routes, mode, |_, p, choice| {
+            ordered && choice.tunnels(self, p)
+        });
+        down.order(asked, &mut order, reader);
+        (reader, order)
     }
 
     /// `left` is for all of `routes`.
@@ -647,7 +744,6 @@ impl ProxyConnector {
         let plan = Plan {
             end: Cutoff::after(clock, self.timeout),
             limit: TimeLimit::Connector,
-            shared_out: false,
             mode: Mode::Tunnel,
         };
         let means = Means {
@@ -667,20 +763,13 @@ impl ProxyConnector {
                     Some(means.context.connection()),
                 )
                 .await?;
-            self.open(target, &routes, None, means, plan).await
+            self.open::<std::convert::Infallible>(target, &routes, None, means, plan)
+                .await
         };
-        self.report(
-            target,
-            opened.await.and_then(|opened| match opened {
-                Opened::Target(t) => Ok(t),
-                Opened::Forward(_, way, _) => {
-                    Err(way.failed(Error::Internal(crate::Invariant::UnexpectedForward)))
-                }
-            }),
-        )
+        self.report(target, opened.await)
     }
     /// The same for blocking code. The socket has no timeouts set. Fails with
-    /// [`UnsupportedFeature::BlockingStream`](crate::UnsupportedFeature::BlockingStream) if a
+    /// [`RouteError::BlockingStream`](crate::RouteError::BlockingStream) if a
     /// [`Network`] has given a stream of its own, which is told nothing.
     pub fn connect_blocking(
         &self,
@@ -688,9 +777,9 @@ impl ProxyConnector {
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
         self.resolver
             .check_blocking()
-            .map_err(ConnectError::without_route)?;
+            .map_err(ConnectError::lookup)?;
         if let Some(clock) = &self.clock {
-            crate::work::check_blocking(clock.as_ref()).map_err(ConnectError::without_route)?;
+            crate::work::check_blocking(clock.as_ref()).map_err(ConnectError::lookup)?;
         }
         // A losing route may own the next lookup permit or root load. Let the
         // search drop every such claim before a synchronous logger can join it.
@@ -717,20 +806,20 @@ impl ProxyConnector {
     /// What is wrong with a TLS policy, as far as that shows without a target. That for
     /// proxies counts only if one with TLS is known already.
     #[cfg(feature = "http-connector")]
-    pub(crate) fn check_policies(&self) -> Result<()> {
+    pub(crate) fn check_policies(&self) -> std::result::Result<(), ConnectFailure> {
         self.origin_tls
             .check()
-            .map_err(|e| Error::OriginTlsSetup(e.into()))?;
+            .map_err(|e| ConnectFailure::OriginTlsSetup(e.into()))?;
         self.prepare()
     }
     /// Check the TLS policy for statically known HTTPS proxies before dialing.
     /// Standalone tunnels leave origin TLS to their caller. Dynamic routes are
     /// checked when selected. Unlike validation this can invoke policy callbacks.
-    pub fn prepare(&self) -> Result<()> {
+    pub fn prepare(&self) -> std::result::Result<(), ConnectFailure> {
         if self.resolver.names_https_proxy() {
             self.proxy_tls
                 .check()
-                .map_err(|e| Error::ProxyTlsSetup(e.into()))?;
+                .map_err(|e| ConnectFailure::ProxyTlsSetup(e.into()))?;
         }
         Ok(())
     }
@@ -742,21 +831,21 @@ impl ProxyConnector {
     /// This connector's own time from now, whatever limits it from outside.
     #[cfg(feature = "http-connector")]
     pub(crate) fn lookup_budget(&self, outer: &Cutoff) -> (Cutoff, Cutoff, TimeLimit) {
-        let own = Cutoff::after(Arc::clone(outer.clock()), self.timeout);
-        if own.end() <= outer.end() {
-            (own.clone(), own, TimeLimit::Connector)
-        } else {
-            (own, outer.clone(), TimeLimit::Caller)
-        }
+        Self::budget(outer, self.timeout)
     }
     #[cfg(feature = "http-connector")]
     pub(crate) fn capped(outer: &Cutoff, own: straumr_time::Timeout) -> (Cutoff, TimeLimit) {
-        let (end, first) = outer.cap(own);
+        let (_, end, limit) = Self::budget(outer, own);
+        (end, limit)
+    }
+    #[cfg(feature = "http-connector")]
+    fn budget(outer: &Cutoff, own: straumr_time::Timeout) -> (Cutoff, Cutoff, TimeLimit) {
+        let (own, end, first) = outer.cap_with_budget(own);
         let limit = match first {
             straumr_time::CutoffSource::Added => TimeLimit::Connector,
             straumr_time::CutoffSource::Outer => TimeLimit::Caller,
         };
-        (end, limit)
+        (own, end, limit)
     }
     /// The routes for a target, in the order of the resolver.
     pub(crate) async fn find(
@@ -766,17 +855,15 @@ impl ProxyConnector {
         limit: TimeLimit,
         connection: Option<straumr_diagnostics::ClientConnection>,
     ) -> Connected<Vec<Route>> {
-        let lookup = self.resolver.lookup_async(target);
-        // A late poll of the lookup could start more work. Only Attempt::run
-        // needs a final poll to learn whether a proxy answered.
-        let late = Error::Timeout {
-            step: ConnectStep::Routes,
-            limit,
-            shared_out: false,
-            waiting: None,
+        let lookup = async {
+            self.resolver
+                .lookup_async(target)
+                .await
+                .map_err(SelectionFailure::Lookup)
         };
-        let routes = end.race(lookup, late).await;
-        routes.map_err(|e| SelectionFailure::lookup(e).report(connection))
+        end.race(lookup, SelectionFailure::Timeout(limit))
+            .await
+            .map_err(|e| e.report(connection))
     }
     /// `routes` are those of [`Self::find`]. `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
@@ -790,25 +877,18 @@ impl ProxyConnector {
     ///
     /// The time that is left is shared out in the order of the attempts, see [`Search`], and
     /// a login that one of them has spent stays spent. Neither is made up for.
-    pub(crate) async fn open(
+    pub(crate) async fn open<F: Service>(
         &self,
         target: &Target,
         routes: &[Route],
         address: Option<SocketAddr>,
         means: Means,
         plan: Plan,
-    ) -> Connected<Opened> {
+    ) -> Connected<F::Opened> {
         let asked = Self::asked(target, address)
-            .map_err(|e| SelectionFailure::lookup(e).report(Some(means.context.connection())))?;
-        let (reader, order, choices) = self.ordered(&asked, routes, plan.mode, plan.end.left());
-        let search = Search::new(
-            self,
-            &asked,
-            &means,
-            &plan,
-            reader,
-            (routes, order, choices),
-        );
+            .map_err(|e| SelectionFailure::Lookup(e).report(Some(means.context.connection())))?;
+        let (reader, order) = self.ordered(&asked, routes, plan.mode, plan.end.left());
+        let search = Search::<F>::new(self, &asked, &means, &plan, reader, order);
         search.run().await
     }
 
@@ -818,12 +898,12 @@ impl ProxyConnector {
         route: straumr_diagnostics::ProxyRoute,
         key: &Key,
         attempt: Option<Weak<dyn Helped>>,
-    ) -> Result<Permit> {
+    ) -> crate::HandshakeResult<Permit> {
         let logins = &self.shared.logins;
         logins.admit(route, key, self.login_backoff, attempt).await
     }
     /// Until a login could have its turn, which it does not take.
-    pub(crate) async fn login_is_free(&self, key: &Key) -> Result<()> {
+    pub(crate) async fn login_is_free(&self, key: &Key) -> crate::HandshakeResult<()> {
         self.shared.logins.free(key).await
     }
 }
@@ -915,10 +995,17 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.route(), Some(&route));
             assert_eq!(error.error().step(), None);
-            assert!(error.error().to_string().contains("blocking I/O"));
+            assert!(
+                error
+                    .route_error()
+                    .unwrap()
+                    .to_string()
+                    .contains("blocking I/O")
+            );
             assert_eq!(
                 error
-                    .error()
+                    .route_error()
+                    .unwrap()
                     .source()
                     .unwrap()
                     .downcast_ref::<io::Error>()
@@ -941,12 +1028,7 @@ mod tests {
         let error = future::block_on(connector.check(&target)).unwrap_err();
         assert!(matches!(
             error.error(),
-            Error::Timeout {
-                step: ConnectStep::Routes,
-                limit: TimeLimit::Connector,
-                shared_out: false,
-                waiting: None
-            }
+            ConnectFailure::LookupTimeout(TimeLimit::Connector)
         ));
     }
 
@@ -991,7 +1073,10 @@ mod tests {
         let check = |error: ConnectError, other: bool| {
             assert!(matches!(
                 error.error(),
-                Error::AuthenticationRejected { remembered: true }
+                ConnectFailure::Route(crate::FailedRoute {
+                    error: Error::Handshake(H::AuthenticationRejected { remembered: true }),
+                    ..
+                })
             ));
             assert_eq!(error.route(), Some(&RouteTaken::from(&routes[0])));
             assert_eq!(error.others().len(), usize::from(other));
@@ -1068,7 +1153,10 @@ mod tests {
                 self.0.base()
             }
             fn now(&self) -> Instant {
-                *self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
+                *self.0
+                    + Duration::from_secs(
+                        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64
+                    )
             }
             fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
                 unreachable!()
@@ -1144,14 +1232,14 @@ mod tests {
             fn lookup(&self, ask: Lookup) -> Looking {
                 assert_eq!(ask.target(), DialTarget::Origin);
                 assert_eq!(ask.host(), "only.test");
-                let address = "[2001:db8::1]:80".parse().unwrap();
-                Box::pin(async move { Ok(Found::Addresses(vec![address])) })
+                let address = "2001:db8::1".parse().unwrap();
+                Looking::local(async move { Ok(Found::Addresses(vec![address])) })
             }
 
             fn connect(&self, ask: Dial) -> Dialling {
                 assert_eq!(ask.target(), DialTarget::Origin);
                 let stream = futures_lite::io::Cursor::new(Vec::<u8>::new());
-                Box::pin(async move { Ok(NetworkStream::new(stream)) })
+                Dialling::local(async move { Ok(NetworkStream::new(stream)) })
             }
         }
 
@@ -1173,7 +1261,7 @@ mod tests {
             assert_eq!(failed.route, RouteTaken::Proxy(proxy.address().clone()));
             assert!(matches!(
                 failed.error,
-                Error::Unsupported(crate::UnsupportedFeature::Ipv6ThroughSocks4)
+                Error::Handshake(H::Unsupported(crate::Incompatibility::Ipv6ThroughSocks4))
             ));
             assert!(!connector.shared.down.holds(&proxy));
         }

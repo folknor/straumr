@@ -377,11 +377,11 @@ fn a_blocking_close_without_room_goes_on_later() {
             way: Box::new(Way {
                 route: RouteTaken::Direct,
                 #[cfg(feature = "http-connector")]
-                place: super::report::place(
-                    straumr_http::DialContext::new(Default::default()).connection(),
-                    &[crate::Route::Direct],
-                    0,
-                ),
+                place: straumr_diagnostics::ProxyRoute {
+                    connection: straumr_http::DialContext::new(Default::default()).connection(),
+                    position: straumr_diagnostics::RoutePosition::new(0, 1).unwrap(),
+                    proxy: None,
+                },
                 others: std::sync::Arc::default(),
             }),
             end: End::Open,

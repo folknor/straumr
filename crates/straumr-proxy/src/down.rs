@@ -198,17 +198,16 @@ impl Known {
     /// comes first gives way.
     fn prefer_winners(
         &self,
-        target: &Tunnels<'_>,
-        routes: &[Route],
-        group: &mut [usize],
+        target: &Target,
+        group: &mut [Candidate<'_>],
         reader: Reader,
         now: Instant,
     ) {
-        let Some(rivals) = self.rivals.get(&place(target.to)) else {
+        let Some(rivals) = self.rivals.get(&place(target)) else {
             return;
         };
-        let is = |address: &ProxyAddress, i: usize| match &routes[i] {
-            Route::Proxy(proxy) => target.through[i] && address == proxy.address(),
+        let is = |address: &ProxyAddress, i: usize| match group[i].route {
+            Route::Proxy(proxy) => group[i].compares_tunnels && address == proxy.address(),
             Route::Direct => false,
         };
         let beat = |winner: usize, beaten: usize| {
@@ -219,14 +218,14 @@ impl Known {
             })
         };
         let mut placed = Vec::with_capacity(group.len());
-        let mut waiting: Vec<_> = group.iter().rev().copied().collect();
+        let mut waiting: Vec<_> = (0..group.len()).rev().collect();
         // Those that wait for a winner of theirs to be placed.
         let mut begun = Vec::new();
         while let Some(i) = waiting.pop() {
             if placed.contains(&i) {
                 continue;
             }
-            let mut winners: Vec<_> = group.iter().copied().filter(|w| beat(*w, i)).collect();
+            let mut winners: Vec<_> = (0..group.len()).filter(|w| beat(*w, i)).collect();
             winners.retain(|w| !placed.contains(w) && !begun.contains(w) && *w != i);
             if winners.is_empty() || begun.contains(&i) {
                 placed.push(i);
@@ -236,38 +235,11 @@ impl Known {
             waiting.push(i);
             waiting.extend(winners.iter().rev());
         }
-        group.copy_from_slice(&placed);
+        let sorted: Vec<_> = placed.into_iter().map(|i| group[i].clone()).collect();
+        group.clone_from_slice(&sorted);
     }
 }
-
-/// What a tunnel is asked for, and by which of the routes: another one would forward the
-/// request, and what is known of a tunnel says nothing about that.
-pub(crate) struct Tunnels<'a> {
-    pub to: &'a Target,
-    routes: &'a [Route],
-    through: Vec<bool>,
-}
-impl<'a> Tunnels<'a> {
-    pub fn new(
-        to: &'a Target,
-        routes: &'a [Route],
-        through: impl Fn(usize, &Proxy) -> bool,
-    ) -> Self {
-        let through = routes
-            .iter()
-            .enumerate()
-            .map(|(i, route)| match route {
-                Route::Direct => false,
-                Route::Proxy(p) => through(i, p),
-            })
-            .collect();
-        Self {
-            to,
-            routes,
-            through,
-        }
-    }
-}
+use crate::connector::Candidate;
 
 impl DownList {
     // Every key and every comparison in this private index comes from this
@@ -400,32 +372,29 @@ impl DownList {
 
     /// Indexes of `routes` in the order in which to try them. Nothing here ever moves a
     /// proxy behind a direct route.
-    pub fn order(&self, target: &Tunnels<'_>, reader: Reader) -> Vec<usize> {
+    pub fn order(&self, target: &Target, order: &mut [Candidate<'_>], reader: Reader) {
         let now = self.sample();
-        let routes = target.routes;
-        let mut order: Vec<_> = (0..routes.len()).collect();
         let known = self.known.lock();
         if known.proxies.is_empty() && known.rivals.is_empty() {
-            return order;
+            return;
         }
-        let proxy = |i: usize| matches!(routes[i], Route::Proxy(_));
-        let is_behind = |i: usize| match &routes[i] {
+        let proxy = |c: &Candidate<'_>| matches!(c.route, Route::Proxy(_));
+        let is_behind = |c: &Candidate<'_>| match c.route {
             Route::Direct => false,
             Route::Proxy(p) => known
                 .proxies
                 .get(p.address())
                 .is_some_and(|record| record.is_behind(reader, now)),
         };
-        for group in order.chunk_by_mut(|a, b| proxy(*a) && proxy(*b)) {
-            group.sort_by_cached_key(|i| is_behind(*i));
+        for group in order.chunk_by_mut(|a, b| proxy(a) && proxy(b)) {
+            group.sort_by_cached_key(|i| is_behind(i));
             // Who has won something and is down stays behind those that are not.
-            let up = group.partition_point(|i| !is_behind(*i));
+            let up = group.partition_point(|i| !is_behind(i));
             let (up, down) = group.split_at_mut(up);
             for part in [up, down] {
-                known.prefer_winners(target, routes, part, reader, now);
+                known.prefer_winners(target, part, reader, now);
             }
         }
-        order
     }
 
     #[cfg(test)]

@@ -74,10 +74,10 @@ pub use http::{
 pub use model::{HelperInvocation, Level, ProcessOwner, ProcessStopOp, ThreadRole};
 pub use proxy::{
     DiscoveryAction, DiscoveryCause, DiscoveryStage, ForwardDispatch, ForwardLogin, HttpStatusCode,
-    ProxyBypassList, ProxyHelperExit, ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure,
-    ProxyPacShortage, ProxyRoute, ProxyRouteFailure, ProxyScheme, ProxySettingsFailure,
-    ProxySettingsNews, ProxySettingsOrigin, ProxySettingsState, ProxySourceProblem, RoutePosition,
-    SspiCleanup,
+    ProxyBypassList, ProxyHelperExit, ProxyHelperQuery, ProxyLimit, ProxyLookupFailure,
+    ProxyOriginTlsFailure, ProxyPacShortage, ProxyRoute, ProxyRouteFailure, ProxyScheme,
+    ProxySettingsFailure, ProxySettingsNews, ProxySettingsOrigin, ProxySettingsState,
+    ProxySourceProblem, RoutePosition, SspiCleanup,
 };
 pub use server::{
     AdmissionRejection, DrainReason, HandlerWaitFailure, PathOperation, ServerCause,

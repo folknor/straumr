@@ -58,7 +58,7 @@ fn a_deadline_is_judged_by_what_it_interrupted() {
     let whole = matches!(
         e,
         Error::Timeout {
-            shared_out: false,
+            limit: straumr_proxy::TimeLimit::Connector,
             ..
         }
     );
@@ -90,17 +90,16 @@ fn timeouts() {
             e,
             Error::Timeout {
                 step,
-                limit: TimeLimit::Connector,
-                shared_out: false,..
+                limit: TimeLimit::Connector,..
             } if step == expected
         );
         assert!(expected, "{e:?}");
     };
     type Hear = fn(&mut Peer);
     for (scheme, hear, expected) in [
-        ("http", whole_head as Hear, ConnectStep::Handshake),
-        ("socks5h", socks_greeting, ConnectStep::Handshake),
-        ("https", client_hello, ConnectStep::ProxyTls),
+        ("http", whole_head as Hear, RouteStep::Handshake),
+        ("socks5h", socks_greeting, RouteStep::Handshake),
+        ("https", client_hello, RouteStep::ProxyTls),
     ] {
         let (silent, asked) = silent_after(hear);
         let silent = silent.address();
@@ -135,7 +134,7 @@ fn timeouts() {
         attempt.waits();
         clock.advance(CONNECT_TIME / 10);
     }
-    expect(why(attempt.end()), ConnectStep::Handshake);
+    expect(why(attempt.end()), RouteStep::Handshake);
     drop(more);
 
     // A silent proxy leaves time for the next route.
@@ -156,8 +155,8 @@ fn timeouts() {
     assert!(matches!(
         first.error,
         Error::Timeout {
-            step: ConnectStep::Handshake,
-            shared_out: true,
+            step: RouteStep::Handshake,
+            limit: straumr_proxy::TimeLimit::ConnectorShare,
             ..
         }
     ));
@@ -182,8 +181,16 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     let (third, log) = proxy(Rules::default());
     let routes = [first, second_addr, third.address()].map(|a| format!("http://{a}"));
     let c = through_on(&clock, &[&routes[0], &routes[1], &routes[2]]);
-    let e = why(c.connect_blocking(&at(origin)));
-    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    assert!(
+        matches!(
+            e.error(),
+            straumr_proxy::ConnectFailure::BeforeNextRoute(straumr_proxy::TimeLimit::Connector)
+        ),
+        "{e:?}"
+    );
+    assert!(e.route().is_none());
+    assert_eq!(e.others().len(), 1);
     let dialled = second.accept().map(|(_, from)| from);
     assert_eq!(
         dialled.as_ref().map_err(std::io::Error::kind).unwrap_err(),
@@ -335,8 +342,14 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
         let mut attempt = Attempt::new(hung.connect(&target));
         attempt.waits_after(|| entered.load(SeqCst) > 0 && clock.waits(CONNECT_TIME));
         clock.advance(CONNECT_TIME);
-        let e = why(attempt.end());
-        assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+        let e = attempt.end().unwrap_err();
+        assert!(
+            matches!(
+                e.error(),
+                straumr_proxy::ConnectFailure::LookupTimeout(TimeLimit::Connector)
+            ),
+            "{e:?}"
+        );
     }
     let other =
         with(Resolver::builder().settings(straumr_proxy::SettingsSource::reader(|_| Ok(None))));
@@ -445,7 +458,7 @@ fn a_late_read_does_not_start_more_reads_to_finish_a_head() {
         matches!(
             failure,
             Error::Timeout {
-                step: ConnectStep::Handshake,
+                step: RouteStep::Handshake,
                 ..
             }
         ),

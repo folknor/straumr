@@ -4,11 +4,11 @@ use crate::{Bypass, Proxy, ProxySlot, RouteSlot, Scheme, SecretText, proxy::Voca
 
 /// Reject unpaired surrogates. A replacement character could change a
 /// destination or a password. Wipe even the prefix on a decoding failure.
-pub(super) fn decoded(units: &[u16]) -> crate::Result<SecretText> {
+pub(super) fn decoded(units: &[u16]) -> crate::LookupResult<SecretText> {
     let mut text = straumr_crypto::Zeroizing::new(String::with_capacity(units.len() * 3));
     for c in char::decode_utf16(units.iter().copied()) {
         text.push(c.map_err(|_| {
-            crate::Error::InvalidSystemSettings(crate::SystemProblem {
+            crate::LookupError::InvalidSystemSettings(crate::SystemProblem {
                 origin: Origin::Windows,
                 field: crate::SettingField::Source,
                 cause: crate::SettingCause::Encoding,
@@ -145,7 +145,7 @@ mod tests {
             assert!(
                 matches!(
                     read(list, "").manual(&Target::parse("http://a.x/").unwrap()),
-                    Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                    Err(crate::LookupError::InvalidSystemSettings(crate::SystemProblem {
                         index: Some(actual),
                         ..
                     })) if actual.0 == index
@@ -202,10 +202,12 @@ mod tests {
             let s = read(list, "*.local");
             assert!(matches!(
                 s.manual(&Target::parse("http://a.x/").unwrap()),
-                Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
-                    origin: Origin::Windows,
-                    ..
-                }))
+                Err(crate::LookupError::InvalidSystemSettings(
+                    crate::SystemProblem {
+                        origin: Origin::Windows,
+                        ..
+                    }
+                ))
             ));
             assert_eq!(via(&s, "http://a.local/"), "direct");
         }
@@ -239,10 +241,12 @@ mod tests {
             assert!(
                 matches!(
                     s.manual(&Target::parse(FTP).unwrap()),
-                    Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
-                        origin: Origin::Windows,
-                        ..
-                    }))
+                    Err(crate::LookupError::InvalidSystemSettings(
+                        crate::SystemProblem {
+                            origin: Origin::Windows,
+                            ..
+                        }
+                    ))
                 ),
                 "{list}"
             );
@@ -257,10 +261,12 @@ mod tests {
         for url in ["http://a.x/", "ws://a.x/"] {
             assert!(matches!(
                 s.manual(&Target::parse(url).unwrap()),
-                Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
-                    origin: Origin::Windows,
-                    ..
-                }))
+                Err(crate::LookupError::InvalidSystemSettings(
+                    crate::SystemProblem {
+                        origin: Origin::Windows,
+                        ..
+                    }
+                ))
             ));
         }
         assert_eq!(via(&s, "https://a.x/"), "socks4://d:1080");

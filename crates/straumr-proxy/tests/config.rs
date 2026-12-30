@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 use straumr_proxy::{
-    Bypass, ConfigIssue::*, Dialect, Error, InvalidInput, Origin, PacFailure, PacSource, Proxy,
-    ProxyConfig, ProxyConnector, ProxySlot, Resolver, SettingsSource, SystemRules, Target,
+    Bypass, ConfigIssue::*, Dialect, InvalidInput, LookupError as Error, Origin, PacFailure,
+    PacSource, Proxy, ProxyConfig, ProxyConnector, ProxySlot, Resolver, SettingsSource,
+    SystemRules, Target,
 };
 
 #[test]

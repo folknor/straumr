@@ -130,7 +130,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
         parse_response_head,
     };
 
-    use straumr_proxy::{Error, Handshake, Proxy, ProxyViolation, Step, Target};
+    use straumr_proxy::{Handshake, HandshakeError as Error, Proxy, ProxyViolation, Step, Target};
 
     let proxy = Proxy::parse("http://proxy.example:8080").unwrap();
     let target = Target::new("https", "example.com", 443).unwrap();

@@ -268,9 +268,6 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
         Error::LookupCapacity,
         Error::SettingsThread(std::io::ErrorKind::WouldBlock.into()),
         Error::Io(std::io::ErrorKind::OutOfMemory.into()),
-        Error::ProxyTlsSetup(
-            straumr_http::TlsSetupError::Factory(std::io::ErrorKind::NotFound.into()).into(),
-        ),
         Error::PacLookup {
             discovery: crate::PacDiscovery::Inline,
             cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::WorkerCapacity).into(),

@@ -4,312 +4,6 @@ use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 use straumr_time::tcp::exhausted;
 
-/// Why a lookup or a connection failed. A message never quotes a URL, a
-/// credential, a script or anything a proxy sent. A source is the error of
-/// the layer below, including whatever a custom `TlsPolicy` or `LoginProvider`
-/// puts in its own. `Debug` shows of such an error only its `io::ErrorKind`.
-///
-/// Every reason is a closed type, so callers branch on it and `Display` is a
-/// function of it. The variant names whose fault it was: the origin, the
-/// proxy (`ProxyTls`, `Io`, `Closed`, `Protocol`, refusals), local settings,
-/// the caller (`Misuse`) or a PAC script. For a failed dial its source does.
-/// Which proxy it was, and what went wrong on other routes, is in the
-/// [`ConnectError`](crate::ConnectError) around it.
-#[non_exhaustive]
-pub enum Error {
-    /// Lookup caller or worker capacity exhausted.
-    LookupCapacity,
-    /// A setting, a target or a credential that cannot be used.
-    Invalid(InvalidInput),
-    /// The CONNECT authority or a field cannot be written.
-    InvalidConnect(UsageError),
-    InvalidLimit(InvalidLimit),
-    Unsupported(UnsupportedFeature),
-    /// Looking up or reaching `target` failed, and `source` says whose failure
-    /// that was.
-    ///
-    /// After [`DialError::Local`], such as an option that cannot be set, a local
-    /// policy or a resource that ran out, no route behind this one is tried. After the
-    /// others one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
-    /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Error::Timeout`].
-    Dial {
-        target: DialTarget,
-        step: DialStep,
-        source: DialError,
-    },
-    /// A named environment setting could not be read as a proxy.
-    InvalidEnvironment(crate::VariableProblem),
-    /// A system settings source supplied an unusable proxy setting.
-    InvalidSystemSettings(crate::SystemProblem),
-    /// A system settings helper failed to provide readable settings.
-    SettingsProgram {
-        program: SettingsHelper,
-        cause: SettingsProgramFailure,
-    },
-    /// The `kioslaverc` files of KDE could not be read.
-    KdeSettings {
-        root: Option<crate::DesktopRoot>,
-        cause: FileFailure,
-    },
-    /// System Configuration of macOS did not give its proxy settings.
-    MacOsSettings(NativeSettingsFailure),
-    /// A shared system settings read failure.
-    SystemRead(std::sync::Arc<Error>),
-    /// The system refused the thread that would have read its settings. Nothing was read, and
-    /// the next lookup tries again.
-    SettingsThread(io::Error),
-    /// WinHTTP could not return the current user's proxy configuration.
-    WinHttpSettings(NativeSettingsFailure),
-    /// The connection broke after it was made. Whatever kind of error that is, it
-    /// is the end of this connection.
-    Io(io::Error),
-    /// Local socket setup failed after the tunnel was established.
-    BlockingSetup(io::Error),
-    /// The proxy called even the renewed Digest nonce stale. An outstanding
-    /// success can lift this block without clearing the login.
-    DigestRenewalExhausted {
-        remembered: bool,
-    },
-    /// The stream given to [`drive`](crate::drive) is not ready, its own time
-    /// limit for one call ran out, or it has put the operation off
-    /// ([`straumr_time::is_deferred`] tells). Nothing has failed: call `drive` again with the
-    /// same stream and handshake, on a later turn if the operation was put off. Until
-    /// then there is no tunnel.
-    NotReady(io::Error),
-    /// The time ran out in `step`, the last one that began in time.
-    Timeout {
-        step: ConnectStep,
-        /// Whose limit it was.
-        limit: TimeLimit,
-        /// Only the part of that time was over that this route had, since there
-        /// were others to try. It can have been waited for beside them until one opened or
-        /// failed for good.
-        shared_out: bool,
-        /// The last observed wait when a lookup or socket attempt was interrupted.
-        waiting: Option<straumr_http::socket::DialWait>,
-    },
-    /// The TLS policy for an `https://` proxy could not build a session: its
-    /// roots failed to load, or its factory or the session setup failed. A
-    /// setting that cannot be used, so the dial it was for is not made and
-    /// no route behind this one is tried.
-    ProxyTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
-    /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
-    /// handshake, or while the tunnel was asked for. Only a
-    /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.
-    ProxyTls {
-        source: io::Error,
-        fault: ProxyTlsFault,
-    },
-    /// The TLS policy for the origin could not build a session, for the same
-    /// reasons. No route was tried.
-    OriginTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
-    /// TLS to the origin failed, over a tunnel or a direct connection.
-    OriginTls(io::Error),
-    /// The proxy wants a login and none is configured that it accepts.
-    AuthenticationRequired,
-    /// Could not obtain entropy for proxy authentication.
-    Entropy(straumr_crypto::rng::RngError),
-    /// The caller's Proxy-Authorization header was refused. Never remembered.
-    HeaderRejected,
-    /// The exchange failed without evidence against a configured password.
-    ExchangeRejected,
-    /// The configured password was refused. Connectors block it.
-    ///
-    /// Fresh, it was the proxy that refused, and no route behind this one is tried. A
-    /// fresh refusal that ends a connection is heard once by
-    /// [`ProxyConnector::on_failure`](crate::ProxyConnector::on_failure), so that is
-    /// where to count them: an HTTP client gives one failure to every request that
-    /// waited for the connection. One that a proxy which had been passed over made up
-    /// for is in [`Tunnel::earlier`](crate::Tunnel::earlier), and one that did not decide
-    /// in [`ConnectError::others`](crate::ConnectError::others).
-    AuthenticationRejected {
-        /// This connector decided it, because these credentials were refused before,
-        /// by the proxy or as [`Error::LoginDenied`], and they are not sent again.
-        /// Bytes of an attempt that was under way when that came to be known can
-        /// have gone out all the same. See
-        /// [`ProxyConnector::clear_refusals`](crate::ProxyConnector::clear_refusals).
-        remembered: bool,
-    },
-    /// A `LoginProvider`, or whom it asked, such as a domain controller, refused the
-    /// login. The proxy did not. It is remembered like a refusal by the proxy if the
-    /// provider [uses](crate::LoginProvider::select) the credentials
-    /// of the proxy.
-    LoginDenied {
-        identity: crate::LoginIdentity,
-        cause: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
-    /// that says of a proxy or of TLS is not about this connection.
-    LoginProvider(Box<dyn std::error::Error + Send + Sync>),
-    /// No unused count remains for this Digest nonce.
-    DigestCountExhausted,
-    /// All tracked proxy login slots are occupied.
-    LoginCapacity,
-    /// CONNECT was answered with this status.
-    Refused {
-        status: straumr_http_core::Status,
-    },
-    /// The answer of a SOCKS proxy that did not connect.
-    Socks(SocksReply),
-    /// What the proxy sent broke its protocol or went over a limit.
-    Protocol(ProxyViolation),
-    /// A sans-IO `Handshake`, or a proxy that forwards, was driven in a way its contract
-    /// forbids.
-    Misuse(Misuse),
-    /// An internal invariant of the connector or handshake did not hold. A bug here.
-    Internal(Invariant),
-    /// The proxy closed the connection during the handshake.
-    Closed,
-    /// A standalone `PacScript` failed or `parse_pac_result` found no usable route.
-    /// Resolver lookups report script failures through [`Self::PacLookup`].
-    Script(ScriptFailure),
-    /// A PAC lookup failed: which script it was about, and why. All who asked while
-    /// that failure was kept share the cause. Neither has an address, a path or a
-    /// host name.
-    PacLookup {
-        discovery: PacDiscovery,
-        cause: Arc<PacFailureCause>,
-    },
-    /// This build cannot evaluate the requested PAC script.
-    MissingEngine,
-}
-impl Error {
-    pub(crate) const REFUSED: Self = Self::AuthenticationRejected { remembered: false };
-    pub(crate) const REMEMBERED: Self = Self::AuthenticationRejected { remembered: true };
-    pub(crate) const PROVIDER_FAILED: &'static str = "the login provider failed";
-    pub(crate) const PROVIDER_DENIED: &'static str = "the login provider refused the login";
-
-    /// The TLS error behind this one, and whose TLS it is. `None` also if the
-    /// connection under it failed, and for an [`Error::Io`], since the stream it
-    /// comes from can be anybody's. For [`Error::PacLookup`] it is
-    /// [`TlsPeer::PacServer`]: the server of the script, and nobody on the way to
-    /// the target.
-    pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
-        let (peer, error) = match self.failure() {
-            Failure::Origin(Some(error)) => (TlsPeer::Origin, error),
-            Failure::Route(RouteFault::ProxyTls(Some(source))) => (TlsPeer::Proxy, source),
-            // To the client that fetched it, that server was the origin.
-            #[cfg(feature = "pac")]
-            Failure::Lookup(Lookup::Pac(cause)) => {
-                return cause
-                    .http()?
-                    .tls()
-                    .map(|(_, error)| (TlsPeer::PacServer, error));
-            }
-            _ => return None,
-        };
-        Some((peer, straumr_tls::tls::Error::of(error)?))
-    }
-
-    /// Whether the connection failed without a definitive peer or local error.
-    pub(crate) fn unreachable(&self) -> bool {
-        match self {
-            Self::Timeout { .. } | Self::Closed | Self::Io(_) => true,
-            // Attempt::undialled turns Expired into a Timeout if the cutoff passed,
-            // or a local failure otherwise. A bare Expired has no cutoff evidence
-            // to justify another route or count against the proxy.
-            Self::Dial { source, .. } => matches!(
-                source,
-                DialError::Unreachable(_)
-                    | DialError::Silent(_)
-                    | DialError::Retired
-                    | DialError::NoRoute(_)
-            ),
-            Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
-            Self::ProxyTlsSetup(_)
-            | Self::BlockingSetup(_)
-            | Self::NotReady(_)
-            | Self::Invalid(_)
-            | Self::InvalidConnect(_)
-            | Self::InvalidLimit(_)
-            | Self::Unsupported(_)
-            | Self::InvalidEnvironment(_)
-            | Self::InvalidSystemSettings(_)
-            | Self::SettingsProgram { .. }
-            | Self::KdeSettings { .. }
-            | Self::MacOsSettings(_)
-            | Self::WinHttpSettings(_)
-            | Self::SystemRead(_)
-            | Self::SettingsThread(_)
-            | Self::OriginTls(_)
-            | Self::OriginTlsSetup(_)
-            | Self::LoginProvider(_)
-            | Self::AuthenticationRequired
-            | Self::Entropy(_)
-            | Self::AuthenticationRejected { .. }
-            | Self::HeaderRejected
-            | Self::ExchangeRejected
-            | Self::LoginDenied { .. }
-            | Self::DigestRenewalExhausted { .. }
-            | Self::DigestCountExhausted
-            | Self::LookupCapacity
-            | Self::LoginCapacity
-            | Self::Refused { .. }
-            | Self::Socks(_)
-            | Self::Protocol(_)
-            | Self::Misuse(_)
-            | Self::Internal(_)
-            | Self::Script(_)
-            | Self::PacLookup { .. }
-            | Self::MissingEngine => false,
-        }
-    }
-}
-
-// A settings reader can forward any error from another resolver.
-impl Error {
-    pub(crate) fn says(&self) -> Says {
-        match self {
-            Self::SystemRead(inner) => inner.says(),
-            Self::SettingsProgram { cause, .. } => cause.says(),
-            Self::KdeSettings { cause, .. } => cause.says(),
-            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.says(),
-            Self::Io(e) if exhausted(e) => Says::Here,
-            // What this host or this process lacks, and policies that cannot be used.
-            Self::SettingsThread(_)
-            | Self::LookupCapacity
-            | Self::LoginCapacity
-            | Self::LoginProvider(_)
-            | Self::DigestCountExhausted
-            | Self::Entropy(_)
-            | Self::BlockingSetup(_)
-            | Self::ProxyTlsSetup(_)
-            | Self::OriginTlsSetup(_)
-            | Self::Dial {
-                source: DialError::Local(_),
-                ..
-            } => Says::Here,
-            Self::PacLookup { cause, .. } => cause.says(),
-            Self::Script(cause) => cause.says(),
-            Self::Timeout { .. } => Says::Time,
-            Self::Closed
-            | Self::Io(_)
-            | Self::Dial { .. }
-            | Self::ProxyTls { .. }
-            | Self::NotReady(_)
-            | Self::Invalid(_)
-            | Self::InvalidConnect(_)
-            | Self::InvalidLimit(_)
-            | Self::Unsupported(_)
-            | Self::InvalidEnvironment(_)
-            | Self::InvalidSystemSettings(_)
-            | Self::OriginTls(_)
-            | Self::AuthenticationRequired
-            | Self::AuthenticationRejected { .. }
-            | Self::HeaderRejected
-            | Self::ExchangeRejected
-            | Self::LoginDenied { .. }
-            | Self::DigestRenewalExhausted { .. }
-            | Self::Refused { .. }
-            | Self::Socks(_)
-            | Self::Protocol(_)
-            | Self::Misuse(_)
-            | Self::Internal(_)
-            | Self::MissingEngine => Says::Source,
-        }
-    }
-}
-
 impl ScriptFailure {
     fn says(&self) -> Says {
         match self {
@@ -407,8 +101,12 @@ macro_rules! reasons {
     };
 }
 
+mod discovery;
 mod stage;
-pub(crate) use stage::{Failure, Lookup, RouteFault};
+#[cfg(feature = "http-connector")]
+pub(crate) use stage::HandshakeFault;
+pub(crate) use stage::Retry;
+
 mod dial;
 mod protocol;
 mod script;
@@ -427,12 +125,7 @@ reasons! {
         ProxyHost => "proxy host",
         ProxyLogin => "proxy URL login",
         ProxyScheme => "proxy scheme",
-        BasicCredentials => "Basic credentials",
         SocksCredentials => "SOCKS credentials",
-        DigestCredentials => "Digest credentials",
-        NtlmCredentials => "NTLM credentials",
-        WindowsCredentials => "Windows credentials",
-        SspiTokenLength => "SSPI token length",
         TargetScheme => "target scheme",
         TargetPort => "target port",
         TargetHost => "target host",
@@ -442,56 +135,103 @@ reasons! {
         HelperVariable => "environment variable for the settings helpers",
         /// That environment has no `PATH` with an absolute directory.
         HelperPath => "PATH for the settings helpers",
-        /// The request URI a Digest answer covers cannot go in a header.
-        RequestUri => "request URI",
         EmptyRouteList => "empty route list",
         ConflictingLogin => "credentials conflict with proxy authorization",
         DuplicateProxyAuthorization => "duplicate proxy authorization",
-        TotalLimit => "proxy total limit",
-        LoginLimit => "proxy login limit",
         LoginHeaders => "header fields in a default proxy login",
         /// An entry of a [`LoginPolicy`](crate::LoginPolicy) is no host.
         LoginHost => "host in a login policy",
+    }
+}
+
+reasons! {
+    /// Input needed to negotiate this request.
+    HandshakeInput {
+        TargetHost => "target host",
+        BasicCredentials => "Basic credentials",
+        DigestCredentials => "Digest credentials",
+        NtlmCredentials => "NTLM credentials",
+        WindowsCredentials => "Windows credentials",
+        RequestUri => "request URI",
+        TotalLimit => "proxy total limit",
+        LoginLimit => "proxy login limit",
         UnresolvedSocks4Target => "unresolved target for a socks4 proxy",
         UnresolvedSocks5Target => "unresolved target for a socks5 proxy",
     }
 }
-
-/// What this build or this proxy cannot do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum UnsupportedFeature {
-    /// A blocking operation needs an independent clock.
-    BlockingClock,
-    Socks4Password,
-    SocksPath,
-    SocksHeaders,
-    Ipv6ThroughSocks4,
-    /// A `LoginProvider` was asked for a scheme it does not offer.
-    ProviderScheme,
-    NtlmWithoutUnicode,
-    /// Blocking code needs a socket, and a [`Network`](crate::Network) gave a stream that
-    /// is none.
-    BlockingStream,
+reasons! {
+    /// Unsupported settings.
+    UnsupportedFeature {
+        BlockingClock => "a runtime-dependent clock for blocking code",
+        Socks4Password => "a password for a SOCKS 4 proxy",
+        SocksHeaders => "HTTP header fields for a SOCKS proxy",
+        SocksPath => "a SOCKS proxy with a path",
+    }
 }
-impl fmt::Display for UnsupportedFeature {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Socks4Password => "a password for a SOCKS 4 proxy",
-            Self::SocksHeaders => "HTTP header fields for a SOCKS proxy",
-            Self::SocksPath => "a SOCKS proxy with a path",
-            Self::Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
-            Self::ProviderScheme => "a login scheme the provider does not offer",
-            Self::NtlmWithoutUnicode => "an NTLM proxy without Unicode",
-            Self::BlockingClock => "a runtime-dependent clock for blocking code",
-            Self::BlockingStream => "a stream without a socket for blocking code",
-        })
+reasons! {
+    /// An incompatibility found while negotiating a route.
+    Incompatibility {
+        Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
+        ProviderScheme => "a login scheme the provider does not offer",
+        NtlmWithoutUnicode => "an NTLM proxy without Unicode",
     }
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type LookupResult<T> = std::result::Result<T, LookupError>;
+pub type HandshakeResult<T> = std::result::Result<T, HandshakeError>;
+pub(crate) type RouteResult<T> = std::result::Result<T, RouteError>;
 
-impl fmt::Debug for Error {
+/// Settings, target validation and script discovery. A shared settings
+/// read can only retain another lookup failure.
+#[non_exhaustive]
+pub enum LookupError {
+    /// Lookup caller or worker capacity exhausted.
+    LookupCapacity,
+    /// A setting, a target or a credential that cannot be used.
+    Invalid(InvalidInput),
+    Unsupported(UnsupportedFeature),
+    /// The CONNECT authority or a field cannot be written.
+    InvalidConnect(UsageError),
+    /// A named environment setting could not be read as a proxy.
+    InvalidEnvironment(crate::VariableProblem),
+    /// A system settings source supplied an unusable proxy setting.
+    InvalidSystemSettings(crate::SystemProblem),
+    /// A system settings helper failed to provide readable settings.
+    SettingsProgram {
+        program: SettingsHelper,
+        cause: SettingsProgramFailure,
+    },
+    /// The `kioslaverc` files of KDE could not be read.
+    KdeSettings {
+        root: Option<crate::DesktopRoot>,
+        cause: FileFailure,
+    },
+    /// System Configuration of macOS did not give its proxy settings.
+    MacOsSettings(NativeSettingsFailure),
+    /// A shared system settings read failure.
+    SystemRead(std::sync::Arc<LookupError>),
+    /// The system refused the thread that would have read its settings. Nothing was read, and
+    /// the next lookup tries again.
+    SettingsThread(io::Error),
+    /// WinHTTP could not return the current user's proxy configuration.
+    WinHttpSettings(NativeSettingsFailure),
+    /// A standalone `PacScript` failed or `parse_pac_result` found no usable route.
+    /// Resolver lookups report script failures through [`Self::PacLookup`].
+    Script(ScriptFailure),
+    /// A PAC lookup failed: which script it was about, and why. All who asked while
+    /// that failure was kept share the cause. Neither has an address, a path or a
+    /// host name.
+    PacLookup {
+        discovery: PacDiscovery,
+        cause: Arc<PacFailureCause>,
+    },
+    /// This build cannot evaluate the requested PAC script.
+    MissingEngine,
+    /// Discovery returned a search result for a configured script.
+    NamedSearch,
+    Io(io::Error),
+}
+impl fmt::Debug for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let one = |f: &mut fmt::Formatter<'_>, name, field: &dyn fmt::Debug| {
             f.debug_tuple(name).field(field).finish()
@@ -499,18 +239,7 @@ impl fmt::Debug for Error {
         match self {
             Self::Invalid(what) => one(f, "Invalid", what),
             Self::InvalidConnect(why) => one(f, "InvalidConnect", why),
-            Self::InvalidLimit(why) => one(f, "InvalidLimit", why),
             Self::Unsupported(what) => one(f, "Unsupported", what),
-            Self::Dial {
-                target,
-                step,
-                source,
-            } => f
-                .debug_struct("Dial")
-                .field("target", target)
-                .field("step", step)
-                .field("source", source)
-                .finish(),
             Self::InvalidEnvironment(variable) => one(f, "InvalidEnvironment", variable),
             Self::InvalidSystemSettings(problem) => one(f, "InvalidSystemSettings", problem),
             Self::SettingsProgram { program, cause } => f
@@ -523,51 +252,9 @@ impl fmt::Debug for Error {
             Self::SystemRead(e) => one(f, "SystemRead", e),
             Self::SettingsThread(e) => one(f, "SettingsThread", &SafeDebug(e)),
             Self::WinHttpSettings(code) => one(f, "WinHttpSettings", code),
-            Self::BlockingSetup(e) => one(f, "BlockingSetup", &SafeDebug(e)),
-            Self::DigestRenewalExhausted { remembered } => f
-                .debug_struct("DigestRenewalExhausted")
-                .field("remembered", remembered)
-                .finish(),
             Self::Io(e) => one(f, "Io", &SafeDebug(e)),
-            Self::NotReady(e) => one(f, "NotReady", &SafeDebug(e)),
-            Self::Timeout {
-                step,
-                limit,
-                shared_out,
-                ..
-            } => f
-                .debug_struct("Timeout")
-                .field("step", step)
-                .field("limit", limit)
-                .field("shared_out", shared_out)
-                .finish(),
-            Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
-            Self::ProxyTls { source, fault } => f
-                .debug_struct("ProxyTls")
-                .field("source", &SafeDebug(source))
-                .field("fault", fault)
-                .finish(),
-            Self::OriginTlsSetup(e) => one(f, "OriginTlsSetup", e),
-            Self::OriginTls(e) => one(f, "OriginTls", &SafeDebug(e)),
-            Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
-            Self::Entropy(e) => one(f, "Entropy", e),
-            Self::HeaderRejected => f.write_str("HeaderRejected"),
-            Self::ExchangeRejected => f.write_str("ExchangeRejected"),
-            Self::AuthenticationRejected { remembered } => f
-                .debug_struct("AuthenticationRejected")
-                .field("remembered", remembered)
-                .finish(),
-            Self::LoginDenied { .. } => f.write_str("LoginDenied(..)"),
-            Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
-            Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
             Self::LookupCapacity => f.write_str("LookupCapacity"),
-            Self::LoginCapacity => f.write_str("LoginCapacity"),
-            Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
-            Self::Socks(code) => one(f, "Socks", code),
-            Self::Protocol(what) => one(f, "Protocol", what),
-            Self::Misuse(what) => one(f, "Misuse", what),
-            Self::Internal(what) => one(f, "Internal", what),
-            Self::Closed => f.write_str("Closed"),
+            Self::NamedSearch => f.write_str("NamedSearch"),
             Self::Script(what) => one(f, "Script", what),
             Self::PacLookup { discovery, cause } => f
                 .debug_struct("PacLookup")
@@ -578,8 +265,7 @@ impl fmt::Debug for Error {
         }
     }
 }
-
-impl fmt::Display for Error {
+impl fmt::Display for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SettingsProgram { program, cause } => write!(f, "{program}: {cause}"),
@@ -601,20 +287,9 @@ impl fmt::Display for Error {
             Self::InvalidSystemSettings(problem) => {
                 write!(f, "invalid system proxy settings ({problem})")
             }
-            Self::InvalidLimit(_) => f.write_str("a limit on the proxy's replies cannot be used"),
             Self::InvalidConnect(_) => f.write_str("the CONNECT request cannot be written"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Self::Dial { target, step, .. } => f.write_str(match (target, step) {
-                (DialTarget::Origin, DialStep::Lookup) => "the origin could not be looked up",
-                (DialTarget::Origin, DialStep::Connect) => {
-                    "no connection to the origin could be made"
-                }
-                (DialTarget::Proxy, DialStep::Lookup) => "the proxy could not be looked up",
-                (DialTarget::Proxy, DialStep::Connect) => {
-                    "no connection to the proxy could be made"
-                }
-            }),
             Self::InvalidEnvironment(variable) => {
                 write!(
                     f,
@@ -622,51 +297,11 @@ impl fmt::Display for Error {
                     variable.variable
                 )
             }
-            Self::BlockingSetup(_) => {
-                f.write_str("could not configure the tunnel for blocking I/O")
-            }
-            Self::DigestRenewalExhausted { remembered: false } => {
-                f.write_str("Digest nonce renewal exhausted")
-            }
-            Self::DigestRenewalExhausted { remembered: true } => {
-                f.write_str("Digest nonce renewal was already exhausted")
-            }
-            Self::Io(_) => f.write_str("connection to the proxy broke"),
-            Self::NotReady(_) => f.write_str("the stream to the proxy is not ready"),
-            Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
-            Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
-            Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
-            Self::OriginTlsSetup(_) => {
-                f.write_str("the TLS settings for the origin cannot be used")
-            }
-            Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
-            Self::LoginProvider(_) => f.write_str(Self::PROVIDER_FAILED),
-            Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
-            Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
-            Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
+            Self::Io(_) => f.write_str("reading proxy settings failed"),
             Self::LookupCapacity => f.write_str("proxy lookup capacity exhausted"),
-            Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
-            Self::HeaderRejected => f.write_str("the proxy refused the authorization header"),
-            Self::ExchangeRejected => f.write_str("the proxy refused the login exchange"),
-            Self::AuthenticationRejected { remembered: false } => {
-                f.write_str("the proxy refused the login")
+            Self::NamedSearch => {
+                f.write_str("proxy lookup bug: search result for a configured script")
             }
-            Self::AuthenticationRejected { remembered: true } => {
-                f.write_str("these credentials were refused before, and are not sent again")
-            }
-            Self::LoginDenied { .. } => f.write_str(Self::PROVIDER_DENIED),
-            Self::Refused { status } => {
-                write!(f, "the proxy refused the tunnel with HTTP {status}")
-            }
-            Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
-            Self::Protocol(what @ ProxyViolation::HttpResponse(PeerError::OverLimit(_))) => {
-                what.fmt(f)
-            }
-            Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
-            Self::Misuse(what) => write!(f, "proxy misuse: {what}"),
-            Self::Internal(Invariant::EmptyPlan) => f.write_str("proxy connector bug: empty plan"),
-            Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
-            Self::Closed => f.write_str("the proxy closed the connection during setup"),
             Self::PacLookup { discovery, .. } => f.write_str(match discovery {
                 PacDiscovery::Named => "the named PAC script gave no route",
                 PacDiscovery::Inline => "the given PAC script gave no route",
@@ -691,7 +326,249 @@ impl fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error
+impl std::error::Error for LookupError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidConnect(error) => Some(error),
+            Self::SystemRead(error) => Some(error.as_ref()),
+            Self::PacLookup { cause, .. } => Some(cause.as_ref()),
+            Self::SettingsProgram { cause, .. } => cause.source(),
+            Self::KdeSettings { cause, .. } => cause.source(),
+            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
+            Self::Script(why) => why.source(),
+            Self::Io(e) | Self::SettingsThread(e) => Some(e),
+            Self::Invalid(_)
+            | Self::Unsupported(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::LookupCapacity
+            | Self::NamedSearch
+            | Self::MissingEngine => None,
+        }
+    }
+}
+impl LookupError {
+    pub(crate) fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Io(e) => e.kind(),
+            Self::Invalid(_)
+            | Self::InvalidConnect(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_) => io::ErrorKind::InvalidInput,
+            Self::Unsupported(_) | Self::MissingEngine => io::ErrorKind::Unsupported,
+            Self::LookupCapacity => io::ErrorKind::QuotaExceeded,
+            // The detail is in the wrapped error; io has no kind for these.
+            Self::SettingsProgram { .. }
+            | Self::KdeSettings { .. }
+            | Self::MacOsSettings(_)
+            | Self::WinHttpSettings(_)
+            | Self::SystemRead(_)
+            | Self::SettingsThread(_)
+            | Self::NamedSearch
+            | Self::Script(_)
+            | Self::PacLookup { .. } => io::ErrorKind::Other,
+        }
+    }
+}
+impl From<LookupError> for io::Error {
+    fn from(e: LookupError) -> Self {
+        Self::new(e.io_kind(), e)
+    }
+}
+
+impl LookupError {
+    pub(crate) fn says(&self) -> Says {
+        match self {
+            Self::SystemRead(inner) => inner.says(),
+            Self::SettingsProgram { cause, .. } => cause.says(),
+            Self::KdeSettings { cause, .. } => cause.says(),
+            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.says(),
+            Self::Io(e) if exhausted(e) => Says::Here,
+            Self::SettingsThread(_) | Self::LookupCapacity => Says::Here,
+            Self::PacLookup { cause, .. } => cause.says(),
+            Self::Script(cause) => cause.says(),
+            Self::Invalid(_)
+            | Self::InvalidConnect(_)
+            | Self::Unsupported(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::NamedSearch
+            | Self::Io(_)
+            | Self::MissingEngine => Says::Source,
+        }
+    }
+    pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
+        #[cfg(feature = "pac")]
+        if let Self::PacLookup { cause, .. } = self {
+            return cause
+                .http()?
+                .tls()
+                .map(|(_, error)| (TlsPeer::PacServer, error));
+        }
+        None
+    }
+}
+
+/// Negotiating a tunnel or authenticating a forwarded request. Foreign
+/// causes stay opaque in Debug and Display.
+#[non_exhaustive]
+pub enum HandshakeError {
+    /// A setting, a target or a credential that cannot be used.
+    Invalid(HandshakeInput),
+    /// The CONNECT authority or a field cannot be written.
+    InvalidConnect(UsageError),
+    InvalidLimit(InvalidLimit),
+    Unsupported(Incompatibility),
+    Io(io::Error),
+    /// The proxy called even the renewed Digest nonce stale. An outstanding
+    /// success can lift this block without clearing the login.
+    DigestRenewalExhausted {
+        remembered: bool,
+    },
+    /// The proxy wants a login and none is configured that it accepts.
+    AuthenticationRequired,
+    /// Could not obtain entropy for proxy authentication.
+    Entropy(straumr_crypto::rng::RngError),
+    /// The caller's Proxy-Authorization header was refused. Never remembered.
+    HeaderRejected,
+    /// The exchange failed without evidence against a configured password.
+    ExchangeRejected,
+    /// The configured password was refused. Connectors block it.
+    ///
+    /// Fresh, it was the proxy that refused, and no route behind this one is tried. A
+    /// fresh refusal that ends a connection is heard once by
+    /// [`ProxyConnector::on_failure`](crate::ProxyConnector::on_failure), so that is
+    /// where to count them: an HTTP client gives one failure to every request that
+    /// waited for the connection. One that a proxy which had been passed over made up
+    /// for is in [`Tunnel::earlier`](crate::Tunnel::earlier), and one that did not decide
+    /// in [`ConnectError::others`](crate::ConnectError::others).
+    AuthenticationRejected {
+        /// This connector decided it, because these credentials were refused before,
+        /// by the proxy or as [`Self::LoginDenied`], and they are not sent again.
+        /// Bytes of an attempt that was under way when that came to be known can
+        /// have gone out all the same. See
+        /// [`ProxyConnector::clear_refusals`](crate::ProxyConnector::clear_refusals).
+        remembered: bool,
+    },
+    /// A `LoginProvider`, or whom it asked, such as a domain controller, refused the
+    /// login. The proxy did not. It is remembered like a refusal by the proxy if the
+    /// provider [uses](crate::LoginProvider::select) the credentials
+    /// of the proxy.
+    LoginDenied {
+        identity: crate::LoginIdentity,
+        cause: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
+    /// that says of a proxy or of TLS is not about this connection.
+    LoginProvider(Box<dyn std::error::Error + Send + Sync>),
+    /// No unused count remains for this Digest nonce.
+    DigestCountExhausted,
+    /// All tracked proxy login slots are occupied.
+    LoginCapacity,
+    /// CONNECT was answered with this status.
+    Refused {
+        status: straumr_http_core::Status,
+    },
+    /// The answer of a SOCKS proxy that did not connect.
+    Socks(SocksReply),
+    /// What the proxy sent broke its protocol or went over a limit.
+    Protocol(ProxyViolation),
+    /// A sans-IO `Handshake`, or a proxy that forwards, was driven in a way its contract
+    /// forbids.
+    Misuse(Misuse),
+    /// An internal invariant of the connector or handshake did not hold. A bug here.
+    Internal(Invariant),
+    /// The proxy closed the connection during the handshake.
+    Closed,
+}
+impl HandshakeError {
+    pub(crate) const REFUSED: Self = Self::AuthenticationRejected { remembered: false };
+    pub(crate) const REMEMBERED: Self = Self::AuthenticationRejected { remembered: true };
+    pub(crate) const PROVIDER_FAILED: &'static str = "the login provider failed";
+    pub(crate) const PROVIDER_DENIED: &'static str = "the login provider refused the login";
+}
+impl fmt::Debug for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one = |f: &mut fmt::Formatter<'_>, name, field: &dyn fmt::Debug| {
+            f.debug_tuple(name).field(field).finish()
+        };
+        match self {
+            Self::Invalid(what) => one(f, "Invalid", what),
+            Self::InvalidConnect(why) => one(f, "InvalidConnect", why),
+            Self::InvalidLimit(why) => one(f, "InvalidLimit", why),
+            Self::Unsupported(what) => one(f, "Unsupported", what),
+            Self::DigestRenewalExhausted { remembered } => f
+                .debug_struct("DigestRenewalExhausted")
+                .field("remembered", remembered)
+                .finish(),
+            Self::Io(e) => one(f, "Io", &SafeDebug(e)),
+            Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
+            Self::Entropy(e) => one(f, "Entropy", e),
+            Self::HeaderRejected => f.write_str("HeaderRejected"),
+            Self::ExchangeRejected => f.write_str("ExchangeRejected"),
+            Self::AuthenticationRejected { remembered } => f
+                .debug_struct("AuthenticationRejected")
+                .field("remembered", remembered)
+                .finish(),
+            Self::LoginDenied { .. } => f.write_str("LoginDenied(..)"),
+            Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
+            Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
+            Self::LoginCapacity => f.write_str("LoginCapacity"),
+            Self::Refused { status } => f.debug_struct("Refused").field("status", status).finish(),
+            Self::Socks(code) => one(f, "Socks", code),
+            Self::Protocol(what) => one(f, "Protocol", what),
+            Self::Misuse(what) => one(f, "Misuse", what),
+            Self::Internal(what) => one(f, "Internal", what),
+            Self::Closed => f.write_str("Closed"),
+        }
+    }
+}
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimit(_) => f.write_str("a limit on the proxy's replies cannot be used"),
+            Self::InvalidConnect(_) => f.write_str("the CONNECT request cannot be written"),
+            Self::Invalid(what) => write!(f, "invalid {what}"),
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::DigestRenewalExhausted { remembered: false } => {
+                f.write_str("Digest nonce renewal exhausted")
+            }
+            Self::DigestRenewalExhausted { remembered: true } => {
+                f.write_str("Digest nonce renewal was already exhausted")
+            }
+            Self::Io(_) => f.write_str("connection to the proxy broke"),
+            Self::LoginProvider(_) => f.write_str(Self::PROVIDER_FAILED),
+            Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
+            Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
+            Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
+            Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
+            Self::HeaderRejected => f.write_str("the proxy refused the authorization header"),
+            Self::ExchangeRejected => f.write_str("the proxy refused the login exchange"),
+            Self::AuthenticationRejected { remembered: false } => {
+                f.write_str("the proxy refused the login")
+            }
+            Self::AuthenticationRejected { remembered: true } => {
+                f.write_str("these credentials were refused before, and are not sent again")
+            }
+            Self::LoginDenied { .. } => f.write_str(Self::PROVIDER_DENIED),
+            Self::Refused { status } => {
+                write!(f, "the proxy refused the tunnel with HTTP {status}")
+            }
+            Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
+            Self::Protocol(what @ ProxyViolation::HttpResponse(PeerError::OverLimit(_))) => {
+                what.fmt(f)
+            }
+            Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
+            Self::Misuse(what) => write!(f, "proxy misuse: {what}"),
+            Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
+            Self::Closed => f.write_str("the proxy closed the connection during setup"),
+        }
+    }
+}
+impl std::error::Error for HandshakeError
 where
     Self: Send + Sync + 'static,
 {
@@ -700,92 +577,170 @@ where
             Self::InvalidConnect(error) => Some(error),
             Self::InvalidLimit(error) => Some(error),
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
-            Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
             Self::LoginProvider(error) | Self::LoginDenied { cause: error, .. } => Some(&**error),
-            Self::PacLookup { cause, .. } => Some(cause.as_ref()),
-            Self::SettingsProgram { cause, .. } => cause.source(),
-            Self::KdeSettings { cause, .. } => cause.source(),
-            Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
-            Self::Script(why) => why.source(),
-            Self::Dial { source, .. } => Some(source),
-            Self::OriginTlsSetup(e) | Self::ProxyTlsSetup(e) => Some(e.as_ref()),
-            Self::Io(e)
-            | Self::BlockingSetup(e)
-            | Self::SettingsThread(e)
-            | Self::NotReady(e)
-            | Self::OriginTls(e)
-            | Self::ProxyTls { source: e, .. } => Some(e),
+            Self::Io(e) => Some(e),
             Self::Invalid(_)
             | Self::Unsupported(_)
-            | Self::InvalidEnvironment(_)
-            | Self::InvalidSystemSettings(_)
-            | Self::Timeout { .. }
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
             | Self::HeaderRejected
             | Self::ExchangeRejected
             | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted
-            | Self::LookupCapacity
             | Self::LoginCapacity
             | Self::Refused { .. }
             | Self::Socks(_)
             | Self::Protocol(_)
             | Self::Misuse(_)
             | Self::Internal(_)
-            | Self::Closed
-            | Self::MissingEngine => None,
+            | Self::Closed => None,
         }
     }
 }
-impl Error {
+impl From<HandshakeError> for io::Error {
+    fn from(e: HandshakeError) -> Self {
+        Self::new(e.io_kind(), e)
+    }
+}
+
+/// What failed on one route, before TLS with the origin.
+#[non_exhaustive]
+pub enum RouteError {
+    /// Looking up or reaching `target` failed, and `source` says whose failure
+    /// that was.
+    ///
+    /// After [`DialError::Local`], such as an option that cannot be set, a local
+    /// policy or a resource that ran out, no route behind this one is tried. After the
+    /// others one can be, if no proxy has answered yet. [`DialError::NoRoute`] says nothing
+    /// about a proxy, which is not marked down for it. A dial that the time cut short is [`Self::Timeout`].
+    #[non_exhaustive]
+    Dial {
+        target: DialTarget,
+        step: DialStep,
+        source: DialFailure,
+    },
+    /// Local socket setup failed after the tunnel was established.
+    BlockingSetup(io::Error),
+    /// A blocking caller needed a socket and the network returned a custom stream.
+    BlockingStream,
+    /// The time ran out in `step`, the last one that began in time.
+    Timeout {
+        step: RouteStep,
+        /// Whose limit it was.
+        limit: TimeLimit,
+        /// The last observed wait when a lookup or socket attempt was interrupted.
+        waiting: Option<straumr_http::socket::DialWait>,
+    },
+    /// The TLS policy for an `https://` proxy could not build a session: its
+    /// roots failed to load, or its factory or the session setup failed. A
+    /// setting that cannot be used, so the dial it was for is not made and
+    /// no route behind this one is tried.
+    ProxyTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
+    /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
+    /// handshake, or while the tunnel was asked for. Only a
+    /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.
+    ProxyTls {
+        source: io::Error,
+        fault: ProxyTlsFault,
+    },
+    Handshake(HandshakeError),
+}
+impl fmt::Debug for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one = |f: &mut fmt::Formatter<'_>, name, field: &dyn fmt::Debug| {
+            f.debug_tuple(name).field(field).finish()
+        };
+        match self {
+            Self::Dial {
+                target,
+                step,
+                source,
+            } => f
+                .debug_struct("Dial")
+                .field("target", target)
+                .field("step", step)
+                .field("source", source)
+                .finish(),
+            Self::BlockingStream => f.write_str("BlockingStream"),
+            Self::BlockingSetup(e) => one(f, "BlockingSetup", &SafeDebug(e)),
+            Self::Timeout { step, limit, .. } => f
+                .debug_struct("Timeout")
+                .field("step", step)
+                .field("limit", limit)
+                .finish(),
+            Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
+            Self::ProxyTls { source, fault } => f
+                .debug_struct("ProxyTls")
+                .field("source", &SafeDebug(source))
+                .field("fault", fault)
+                .finish(),
+            Self::Handshake(error) => one(f, "Handshake", error),
+        }
+    }
+}
+impl fmt::Display for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dial { target, step, .. } => f.write_str(match (target, step) {
+                (DialTarget::Origin, DialStep::Lookup) => "the origin could not be looked up",
+                (DialTarget::Origin, DialStep::Connect) => {
+                    "no connection to the origin could be made"
+                }
+                (DialTarget::Proxy, DialStep::Lookup) => "the proxy could not be looked up",
+                (DialTarget::Proxy, DialStep::Connect) => {
+                    "no connection to the proxy could be made"
+                }
+            }),
+            Self::BlockingStream => {
+                f.write_str("the network gave blocking code a stream without a socket")
+            }
+            Self::BlockingSetup(_) => {
+                f.write_str("could not configure the tunnel for blocking I/O")
+            }
+            Self::Timeout { step, .. } => write!(f, "the time ran out {step}"),
+            Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
+            Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
+            Self::Handshake(_) => f.write_str("proxy handshake failed"),
+        }
+    }
+}
+impl std::error::Error for RouteError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Dial { source, .. } => Some(source.error()),
+            Self::ProxyTlsSetup(e) => Some(e.as_ref()),
+            Self::BlockingSetup(e) | Self::ProxyTls { source: e, .. } => Some(e),
+            Self::Timeout { .. } | Self::BlockingStream => None,
+            Self::Handshake(error) => Some(error),
+        }
+    }
+}
+impl RouteError {
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         match self {
-            Self::Dial { source, .. } => source.io_kind(),
-            Self::Io(e) | Self::BlockingSetup(e) | Self::NotReady(e) => e.kind(),
+            Self::Dial { source, .. } => source.error().io_kind(),
+            Self::BlockingSetup(e) => e.kind(),
+            Self::BlockingStream => io::ErrorKind::Unsupported,
             Self::Timeout { .. } => io::ErrorKind::TimedOut,
-            Self::Closed => io::ErrorKind::UnexpectedEof,
-            Self::Invalid(_)
-            | Self::InvalidConnect(_)
-            | Self::InvalidLimit(_)
-            | Self::InvalidEnvironment(_)
-            | Self::InvalidSystemSettings(_)
-            | Self::ProxyTlsSetup(_)
-            | Self::OriginTlsSetup(_)
-            | Self::Misuse(_) => io::ErrorKind::InvalidInput,
-            Self::Unsupported(_) | Self::MissingEngine => io::ErrorKind::Unsupported,
-            Self::Protocol(_) => io::ErrorKind::InvalidData,
-            Self::AuthenticationRequired
-            | Self::AuthenticationRejected { .. }
-            | Self::HeaderRejected
-            | Self::ExchangeRejected
-            | Self::LoginDenied { .. } => io::ErrorKind::PermissionDenied,
-            Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
-            Self::DigestRenewalExhausted { .. }
-            | Self::DigestCountExhausted
-            | Self::LookupCapacity
-            | Self::LoginCapacity => io::ErrorKind::QuotaExceeded,
-            // The detail is in the wrapped error; io has no kind for these.
-            Self::SettingsProgram { .. }
-            | Self::KdeSettings { .. }
-            | Self::MacOsSettings(_)
-            | Self::WinHttpSettings(_)
-            | Self::SystemRead(_)
-            | Self::SettingsThread(_)
-            | Self::ProxyTls { .. }
-            | Self::OriginTls(_)
-            | Self::LoginProvider(_)
-            | Self::Entropy(_)
-            | Self::Internal(_)
-            | Self::Script(_)
-            | Self::PacLookup { .. } => io::ErrorKind::Other,
+            Self::ProxyTlsSetup(_) => io::ErrorKind::InvalidInput,
+            Self::ProxyTls { .. } => io::ErrorKind::Other,
+            Self::Handshake(error) => error.io_kind(),
         }
     }
 }
-impl From<Error> for io::Error {
-    fn from(e: Error) -> Self {
+impl From<RouteError> for io::Error {
+    fn from(e: RouteError) -> Self {
         Self::new(e.io_kind(), e)
+    }
+}
+
+impl From<HandshakeError> for RouteError {
+    fn from(error: HandshakeError) -> Self {
+        Self::Handshake(error)
     }
 }
 

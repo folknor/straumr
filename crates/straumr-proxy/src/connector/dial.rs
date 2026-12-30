@@ -1,37 +1,38 @@
 //! One route, from dial through proxy TLS and negotiation.
 use super::*;
 impl ProxyConnector {
-    pub(super) async fn direct(
+    pub(super) async fn direct<F: Service>(
         &self,
         attempt: &Arc<Attempt>,
         target: &Target,
         means: &Means,
-    ) -> Result<Reached> {
+    ) -> Result<Reached<F>> {
         let peer = (&*target.host(), target.port());
         let network = self.network.as_ref();
         let stream = attempt.dial(network, DialTarget::Origin, peer, means);
         Ok(Reached::Target(Unclaimed::new(Inner::Plain(stream.await?))))
     }
 
-    pub(super) async fn via_proxy(
+    pub(super) async fn via_proxy<F: Service>(
         &self,
         means: &Means,
         choice: Choice,
         seen: &AttemptProgress,
         own: Weak<dyn Helped>,
-    ) -> Result<Reached> {
+    ) -> Result<Reached<F>> {
         let attempt = Arc::clone(&seen.attempt);
         let proxy = &seen.proxy;
-        attempt.start(ConnectStep::Login)?;
-        let login = match choice.select(self, proxy) {
+        attempt.start(RouteStep::Login)?;
+        let login = match F::select(&choice, self, proxy) {
             Decision::Tunnel(login) => login,
             Decision::Forward(forward) => {
-                forward.prepare(self).await?;
+                attempt.asked(attempt::Asked::Forward);
+                forward.login().prepare(self).await?;
                 let io = self.reach(means, seen).await?;
-                return Ok(Reached::Forward(io, forward.clone()));
+                return Ok(Reached::Forward(io, forward));
             }
         };
-        seen.tunnel.store(true, Relaxed);
+        attempt.asked(attempt::Asked::Tunnel);
         let mut destinations =
             super::destinations::Destinations::prepare(self, means, seen).await?;
         let gate = login.gate();
@@ -42,7 +43,7 @@ impl ProxyConnector {
         let admit = || async {
             let key = key
                 .as_ref()
-                .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+                .ok_or(H::Internal(crate::Invariant::LoginPlan))?;
             self.admit(seen.place, key, Some(Weak::clone(&own))).await
         };
         let mut permit = if matches!(gate, Gate::Immediate(_)) {
@@ -57,18 +58,18 @@ impl ProxyConnector {
             // password fallback must still acquire its turn before writing.
             (None, Some(key)) => match self.shared.logins.nonces(key) {
                 Ok(history) => history,
-                Err(Error::LoginCapacity) => Arc::default(),
-                Err(error) => return Err(error),
+                Err(H::LoginCapacity) => Arc::default(),
+                Err(error) => return Err(error.into()),
             },
         };
         loop {
             // Before the request is made: that can use up a Digest nonce count.
-            attempt.start(ConnectStep::Login)?;
+            attempt.start(RouteStep::Login)?;
             // The connection before gave up its turn, and the proxy can ask this one
             // for the password.
             if destinations.renew(permit.as_ref()) {
                 permit = Some(admit().await?);
-                attempt.start(ConnectStep::Login)?;
+                attempt.start(RouteStep::Login)?;
             }
             let mut handshake = Handshake::selected(
                 proxy,
@@ -88,7 +89,7 @@ impl ProxyConnector {
                 }
             };
             match result {
-                Err(Error::Socks(reply)) => destinations.retry(reply, seen)?,
+                Err(Error::Handshake(H::Socks(reply))) => destinations.retry(reply, seen)?,
                 other => return other.map(Reached::Target),
             }
         }
@@ -103,21 +104,17 @@ impl ProxyConnector {
         // and is final.
         let attempt = Arc::clone(&seen.attempt);
         let session = if proxy.scheme().secure() {
-            attempt.start(ConnectStep::ProxyTls)?;
+            attempt.start(RouteStep::ProxyTls)?;
             let session = self.proxy_tls.client(&host, offer).await;
             Some(session.map_err(|e| Error::ProxyTlsSetup(e.into()))?)
         } else {
             None
         };
-        attempt.start(ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup))?;
+        attempt.start(RouteStep::Dial(DialTarget::Proxy, DialStep::Lookup))?;
         // Not when the attempt began: many can have waited one after the other for a turn
         // with the login, and what one found out counts for the next.
         let wait = seen.down.before(proxy, seen.reader.share);
-        // That of the last connection ends outside of the lock, since it takes another one.
-        let last = seen.wait.lock().replace(wait);
-        drop(last);
-        seen.heard.store(false, Relaxed);
-        seen.reach.advance(Reach::Dialing);
+        attempt.dialling(wait);
         let (network, peer) = (self.network.as_ref(), (&*host, proxy.port()));
         let socket = attempt
             .dial(network, DialTarget::Proxy, peer, means)
@@ -127,15 +124,14 @@ impl ProxyConnector {
             // to everybody. With the others there is nothing to tell a proxy by between
             // its connection and its answer for a target.
             if !matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks5(_)) {
-                seen.reach.advance(Reach::ProxyReady);
+                attempt.advance(Reach::ProxyReady);
                 seen.no_longer_down();
             }
             return Ok(Unclaimed::new(Inner::Plain(socket)));
         };
-        attempt.start(ConnectStep::ProxyTls)?;
+        attempt.start(RouteStep::ProxyTls)?;
         let socket = Heard {
             socket,
-            first_byte: Some(Arc::clone(&seen.reach)),
             handshake: Some(Arc::clone(&seen.attempt)),
         };
         match session.open(socket).await {
@@ -153,10 +149,7 @@ impl ProxyConnector {
                 }
                 Ok(Unclaimed::new(Inner::Tls(Box::new(tls))))
             }
-            Err(source) => Err(Error::ProxyTls {
-                fault: fault(&source),
-                source,
-            }),
+            Err(source) => Err(proxy_tls::failure(source, proxy_tls::Stage::Opening)),
         }
     }
 }

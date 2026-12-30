@@ -1,6 +1,6 @@
 use super::Plan;
 use super::{Answer, Challenges, Next, Nonces, Seen, Session, Stale};
-use crate::{Error, Result};
+use crate::{HandshakeError as Error, HandshakeResult as Result};
 use std::sync::Arc;
 
 /// Credentials on a completed request, excluding caller-provided headers.

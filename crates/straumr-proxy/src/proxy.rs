@@ -1,6 +1,6 @@
 //! Proxy endpoints, scheme vocabularies.
 use crate::{
-    Credentials, Error, Result,
+    Credentials, LookupError as Error, LookupResult as Result,
     auth::{HttpLogin, Login, SocksPassword},
     host::{HostName, parse_host, parse_port, split_port},
     secret::SecretBuf,

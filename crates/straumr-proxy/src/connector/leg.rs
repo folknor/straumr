@@ -2,11 +2,11 @@
 use super::{
     attempt::{Attempt, AttemptProgress},
     tunnel::Inner,
-    verdict::Reach,
 };
 use crate::{
-    ConnectStep, Error, Handshake, Result,
+    Handshake, RouteError as Error, RouteStep,
     drive::{Line, Progress, poll_drive},
+    error::RouteResult as Result,
     logins::Permit,
 };
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -18,13 +18,13 @@ use std::{
 
 /// Drive this leg until the tunnel opens or the proxy asks for a fresh connection.
 /// `admit` gets a permit if the login turns out to need one that is not there.
-pub(super) async fn negotiate<F: Future<Output = Result<Permit>>>(
+pub(super) async fn negotiate<F: Future<Output = crate::HandshakeResult<Permit>>>(
     io: &mut Inner,
     handshake: &mut Handshake,
     seen: &AttemptProgress,
     permit: &mut Option<Permit>,
     admit: impl FnOnce() -> F,
-) -> Result<Progress> {
+) -> Result<Progress<std::convert::Infallible>> {
     let mut started = false;
     let mut admission = std::pin::pin!(async { admit().await });
     std::future::poll_fn(|cx| {
@@ -56,16 +56,15 @@ struct Leg<'a, 'c, F> {
 /// provider can look the same and is about something else. No kind asks for a
 /// second try: what waits here is pending, so an error is the stream's end.
 fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
-    move |error| match straumr_tls::tls::Error::of(&error) {
-        // An end that is only not announced is that of the connection.
-        Some(tls) if over_tls && *tls != straumr_tls::tls::Error::Truncated => Error::ProxyTls {
-            source: error,
-            fault: crate::ProxyTlsFault::Handshake,
-        },
-        _ => Error::Io(error),
+    move |error| {
+        if over_tls {
+            super::proxy_tls::failure(error, super::proxy_tls::Stage::Established)
+        } else {
+            crate::HandshakeError::Io(error).into()
+        }
     }
 }
-impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
+impl<F: Future<Output = crate::HandshakeResult<Permit>>> Line<Error> for Leg<'_, '_, F> {
     fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>> {
         if std::mem::replace(self.started, true) {
             self.attempt.go_on()?;
@@ -79,7 +78,7 @@ impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
             let permit = self
                 .permit
                 .as_mut()
-                .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+                .ok_or(crate::HandshakeError::Internal(crate::Invariant::LoginPlan))?;
             permit.poll_send(write)
         } else {
             write()
@@ -96,19 +95,19 @@ impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
         let read = Pin::new(&mut *self.io).poll_read(self.cx, buf);
         // Before anything is made of it: whoever judges the attempt meanwhile has to know.
         if matches!(read, Poll::Ready(Ok(n)) if n > 0) {
-            self.seen.reach.advance(Reach::Answered);
+            self.seen.answered();
         }
         read.map_err(broken)
     }
     fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>> {
-        self.attempt.start(ConnectStep::Login)?;
+        self.attempt.start(RouteStep::Login)?;
         if handshake.needs_credentials() {
             let permit = match &mut *self.permit {
                 Some(permit) => permit,
                 slot @ None => {
                     let permit = std::task::ready!(self.admission.as_mut().poll(self.cx))?;
                     handshake.share(permit.nonces());
-                    self.attempt.start(ConnectStep::Login)?;
+                    self.attempt.start(RouteStep::Login)?;
                     slot.insert(permit)
                 }
             };
@@ -118,7 +117,6 @@ impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
     }
     fn heard(&mut self, evidence: crate::Observation) -> Result<()> {
         *self.started = false;
-        self.seen.answered();
         // Before anything else can fail or wait: other attempts have to know.
         if let Some(permit) = self.permit {
             if evidence.reply.is_some() {
@@ -135,7 +133,7 @@ impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
         }
         // For the rest of a reply it is the proxy that is waited for again.
         if evidence.awaiting_input {
-            if self.attempt.step() == ConnectStep::Login {
+            if self.attempt.step() == RouteStep::Login {
                 self.attempt.start_message()?;
             } else {
                 // One last poll can finish an outstanding read, but a

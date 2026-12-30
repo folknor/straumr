@@ -162,7 +162,7 @@ and `socks5h://` delegate DNS resolution to the proxy.
 - **Refusal memory**: Refused credentials are remembered and not re-sent until
   cleared. Use `ProxyConnector::clear_refusal(&proxy)` for one blocked login
   or `clear_refusals()` for the entire table.
-  `Error::AuthenticationRejected` identifies a blocked password. A refused caller
+  `HandshakeError::AuthenticationRejected` identifies a blocked password. A refused caller
   header (`HeaderRejected`) or an exchange refused without evidence against
   the password (`ExchangeRejected`) leaves it unblocked. For `LoginDenied`,
   check `identity.is_configured()`.

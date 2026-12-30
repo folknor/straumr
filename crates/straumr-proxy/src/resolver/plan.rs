@@ -318,14 +318,14 @@ impl Inner {
                         origin,
                         at,
                         None,
-                        crate::pac::unreachable_cause(&why, at),
+                        why.diagnostic(at),
                         action,
                     );
                 }
                 #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
                 Pac::Absent(load) => {
                     if !stage.automatic() {
-                        return Err(Error::Internal(crate::Invariant::NamedSearch));
+                        return Err(Error::NamedSearch);
                     }
                     match load.missed {
                         Some((stage, index)) => {

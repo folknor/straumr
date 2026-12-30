@@ -53,15 +53,15 @@ impl Two {
             let later = |ask: Dial, millis: u64, peer: Peer| -> Dialling {
                 let left = ask.cutoff().left();
                 let left = left.spend(Duration::from_millis(millis));
-                Box::pin(async move {
-                    ask.trying(straumr_proxy::Coverage::All)?;
-                    std::future::poll_fn(|_| match ask.cutoff().left() > left {
-                        true => Poll::Pending,
-                        false => Poll::Ready(()),
+                ask.clone()
+                    .trying(straumr_proxy::Coverage::All, async move {
+                        std::future::poll_fn(|_| match ask.cutoff().left() > left {
+                            true => Poll::Pending,
+                            false => Poll::Ready(()),
+                        })
+                        .await;
+                        Ok(NetworkStream::new(peer))
                     })
-                    .await;
-                    Ok(NetworkStream::new(peer))
-                })
             };
             let mute = || Peer {
                 mute: true,
@@ -72,10 +72,11 @@ impl Two {
                 Does::Refuse => open(Peer::new(b"HTTP/1.1 403 No\r\n\r\n")),
                 Does::Mute => open(mute()),
                 Does::MuteLater(millis) => later(ask, millis, mute()),
-                Does::Silent => Box::pin(async move {
-                    ask.trying(straumr_proxy::Coverage::All)?;
-                    std::future::pending().await
-                }),
+                Does::Silent => ask
+                    .clone()
+                    .trying(straumr_proxy::Coverage::All, async move {
+                        std::future::pending().await
+                    }),
                 Does::OpenLater(millis) => later(ask, millis, Peer::new(OPEN)),
                 Does::RefuseLater(millis) => later(ask, millis, Peer::new(REFUSED)),
                 Does::StallLater(millis) => later(
@@ -95,14 +96,13 @@ impl Two {
                     io::ErrorKind::ConnectionRefused.into(),
                 )),
                 Does::Queued => {
-                    ask.waiting_here();
                     queue.lock().unwrap().push(ask);
-                    Box::pin(std::future::pending())
+                    Dialling::local(std::future::pending())
                 }
                 Does::HangLater(millis) => {
                     let hand = Arc::clone(&hand);
                     let waits = later(ask, millis, mute());
-                    Box::pin(async move {
+                    Dialling::local(async move {
                         drop(waits.await);
                         hand.slip(Duration::from_millis(1100));
                         Err(DialError::Expired(straumr_http::socket::DialWait::Local))
@@ -111,7 +111,7 @@ impl Two {
                 Does::OpenSlipping(millis) => {
                     let hand = Arc::clone(&hand);
                     let opens = later(ask, millis, Peer::new(OPEN));
-                    Box::pin(async move {
+                    Dialling::local(async move {
                         let stream = opens.await;
                         hand.slip(Duration::from_millis(20));
                         stream
@@ -119,11 +119,11 @@ impl Two {
                 }
                 Does::Hang => {
                     let hand = Arc::clone(&hand);
-                    Box::pin(async move {
-                        ask.trying(straumr_proxy::Coverage::All)?;
-                        hand.slip(Duration::from_secs(60));
-                        Err(DialError::Expired(straumr_http::socket::DialWait::Local))
-                    })
+                    ask.clone()
+                        .trying(straumr_proxy::Coverage::All, async move {
+                            hand.slip(Duration::from_secs(60));
+                            Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                        })
                 }
             }
         });
@@ -442,7 +442,7 @@ fn a_slow_proxy_is_not_cut_short_for_another() {
     assert!(matches!(
         tunnel.earlier()[0].error,
         Error::Timeout {
-            shared_out: true,
+            limit: straumr_proxy::TimeLimit::ConnectorShare,
             ..
         }
     ));
@@ -473,7 +473,12 @@ fn a_refusal_does_not_stop_a_proxy_that_was_passed_over() {
         let [refused] = tunnel.earlier() else {
             panic!("{:?}", tunnel.earlier());
         };
-        assert!(matches!(refused.error, Error::AuthenticationRequired));
+        assert!(matches!(
+            refused.error,
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            )
+        ));
     }
     // Half of the 990 that are left when it is refused.
     // It can be over in the poll in which the other one opens.
@@ -488,7 +493,12 @@ fn a_refusal_does_not_stop_a_proxy_that_was_passed_over() {
         let (done, asked) = two.connect("o", &[1000, 10, last]);
         assert_eq!(asked, "b a");
         let error = done.unwrap_err();
-        assert!(matches!(error.error(), Error::AuthenticationRequired));
+        assert!(matches!(
+            error.route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            )
+        ));
         let [other] = error.others() else {
             panic!("{error:?}");
         };
@@ -496,7 +506,7 @@ fn a_refusal_does_not_stop_a_proxy_that_was_passed_over() {
         assert!(matches!(
             other.error,
             Error::Timeout {
-                shared_out: true,
+                limit: straumr_proxy::TimeLimit::ConnectorShare,
                 ..
             }
         ));
@@ -516,11 +526,18 @@ fn silence_after_a_refusal_ends_with_the_time_for_it() {
         two.now(a, RefuseLater(2010));
         let (done, asked) = two.connect("o", &[2000, 10, last]);
         let error = done.unwrap_err();
-        assert!(matches!(error.error(), Error::AuthenticationRequired) && asked == "b a");
+        assert!(
+            matches!(
+                error.route_error().unwrap(),
+                straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRequired
+                )
+            ) && asked == "b a"
+        );
         assert!(matches!(
             error.others()[0].error,
             Error::Timeout {
-                shared_out: true,
+                limit: straumr_proxy::TimeLimit::ConnectorShare,
                 ..
             }
         ));
@@ -550,13 +567,18 @@ fn a_wait_here_after_a_refusal_ends_the_search() {
         assert!(block_on(poll_once(&mut connect)).is_none());
         two.clock.slip(Duration::from_millis(1400));
         if dialled_late {
-            two.queued.lock().unwrap()[0]
-                .trying(straumr_proxy::Coverage::All)
-                .unwrap();
+            let dial = two.queued.lock().unwrap()[0]
+                .trying(straumr_proxy::Coverage::All, std::future::pending());
+            assert!(block_on(poll_once(dial)).is_none());
         }
         two.clock.advance(Duration::from_millis(100));
         let error = block_on(poll_once(&mut connect)).unwrap().unwrap_err();
-        assert!(matches!(error.error(), Error::AuthenticationRequired));
+        assert!(matches!(
+            error.route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            )
+        ));
         assert!(is_proxy(error.route().unwrap(), C) && error.others().len() == 1);
         assert_eq!(two.fake.dialled(), ["c.test:80", "a.test:80"]);
     }
@@ -617,7 +639,10 @@ fn what_a_proxy_says_after_its_turn() {
     let (done, asked) = two.connect("o", &[1000, 50]);
     let error = done.unwrap_err();
     assert_eq!(asked, "a b");
-    assert!(matches!(error.error(), Error::AuthenticationRequired));
+    assert!(matches!(
+        error.route_error().unwrap(),
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::AuthenticationRequired)
+    ));
     // The other one had not failed.
     assert!(is_proxy(error.route().unwrap(), HTTP[0]) && error.others().is_empty());
 
@@ -627,7 +652,7 @@ fn what_a_proxy_says_after_its_turn() {
     assert!(matches!(
         why(done),
         Error::Timeout {
-            shared_out: false,
+            limit: straumr_proxy::TimeLimit::Connector,
             ..
         }
     ));
@@ -665,7 +690,7 @@ fn the_order_and_the_time_of_failures() {
     assert_eq!(asked, "a b");
     let error = done.unwrap_err();
     assert!(is_proxy(error.route().unwrap(), HTTP[1]));
-    assert!(matches!(error.error(), Error::Dial { .. }));
+    assert!(matches!(error.route_error().unwrap(), Error::Dial { .. }));
     let [first] = error.others() else {
         panic!("{error:?}");
     };
@@ -674,7 +699,7 @@ fn the_order_and_the_time_of_failures() {
     assert!(matches!(
         first.error,
         Error::Timeout {
-            shared_out: false,
+            limit: straumr_proxy::TimeLimit::Connector,
             ..
         }
     ));
@@ -697,11 +722,7 @@ fn the_order_and_the_time_of_failures() {
     assert!(asked == "a" && error.route().is_none() && error.others().len() == 1);
     assert!(matches!(
         error.error(),
-        Error::Timeout {
-            step: straumr_proxy::ConnectStep::Routes,
-            shared_out: false,
-            ..
-        }
+        straumr_proxy::ConnectFailure::BeforeNextRoute(straumr_proxy::TimeLimit::Connector)
     ));
 }
 
@@ -760,7 +781,10 @@ fn a_refusal_leaves_the_proxies_that_were_passed_over() {
         panic!("{:?}", tunnel.earlier());
     };
     assert!(is(&refused.route, HTTP[1]));
-    assert!(matches!(refused.error, Error::Refused { .. }));
+    assert!(matches!(
+        refused.error,
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+    ));
     // It has answered, and is the first again. Then its own refusal ends the search.
     two.now(Refuse, Open);
     let (refused, asked) = two.connect("o", &[]);
@@ -776,7 +800,13 @@ fn a_refusal_leaves_the_proxies_that_were_passed_over() {
         let (error, asked) = two.connect("o", waits);
         let error = error.unwrap_err();
         assert_eq!(asked, "b a");
-        assert!(matches!(error.error(), Error::Refused { .. }), "{error:?}");
+        assert!(
+            matches!(
+                error.route_error().unwrap(),
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+            ),
+            "{error:?}"
+        );
         assert!(is(error.route().unwrap(), HTTP[1]));
         let [other] = error.others() else {
             panic!("{error:?}");
@@ -793,7 +823,13 @@ fn a_refusal_leaves_the_proxies_that_were_passed_over() {
         let (error, asked) = two.connect("o", &[]);
         assert_eq!(asked, asked_then);
         let error = error.unwrap_err();
-        assert!(matches!(error.error(), Error::Refused { .. }), "{error:?}");
+        assert!(
+            matches!(
+                error.route_error().unwrap(),
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+            ),
+            "{error:?}"
+        );
         let decided = if does == Refuse { HTTP[0] } else { HTTP[1] };
         assert!(is(error.route().unwrap(), decided), "{error:?}");
     }
@@ -808,20 +844,21 @@ fn no_address_is_tried_too_late() {
     let count = Arc::clone(&refused);
     let fake = Fake::new(move |ask| {
         let count = Arc::clone(&count);
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::Partial)?;
-            std::future::poll_fn(|_| match ask.cutoff().expired() {
-                true => Poll::Ready(()),
-                false => Poll::Pending,
-            })
-            .await;
-            assert!(matches!(
-                ask.trying(straumr_proxy::Coverage::All),
+        ask.clone()
+            .trying(straumr_proxy::Coverage::Partial, async move {
+                std::future::poll_fn(|_| match ask.cutoff().expired() {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                })
+                .await;
+                assert!(matches!(
+                    ask.trying(straumr_proxy::Coverage::All, std::future::pending())
+                        .await,
+                    Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                ));
+                count.fetch_add(1, SeqCst);
                 Err(DialError::Expired(straumr_http::socket::DialWait::Local))
-            ));
-            count.fetch_add(1, SeqCst);
-            Err(DialError::Expired(straumr_http::socket::DialWait::Local))
-        })
+            })
     });
     let routes = HTTP.map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
     let c = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())

@@ -1,5 +1,5 @@
 use super::{HttpLogin, Login};
-use crate::{Error, Proxy, Result, Route};
+use crate::{LookupError as Error, LookupResult as Result, Proxy, Route};
 use std::{fmt, sync::Arc};
 
 /// A user name and password as raw bytes. Debug shows neither. Both are overwritten

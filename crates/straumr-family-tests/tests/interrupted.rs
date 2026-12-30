@@ -347,11 +347,11 @@ fn http_head(heard: &[u8]) -> Option<usize> {
 struct Network(Arc<dyn Fn() -> Lite + Send + Sync>);
 impl straumr_proxy::Network for Network {
     fn lookup(&self, _: straumr_proxy::Lookup) -> straumr_proxy::Looking {
-        Box::pin(async { Ok(straumr_proxy::Found::ByName) })
+        straumr_proxy::Looking::local(async { Ok(straumr_proxy::Found::ByName) })
     }
     fn connect(&self, _: straumr_proxy::Dial) -> straumr_proxy::Dialling {
         let stream = (self.0)();
-        Box::pin(async { Ok(straumr_proxy::NetworkStream::new(stream)) })
+        straumr_proxy::Dialling::local(async { Ok(straumr_proxy::NetworkStream::new(stream)) })
     }
 }
 

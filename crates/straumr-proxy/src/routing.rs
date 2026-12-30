@@ -1,5 +1,5 @@
 //! Manual routing and the redacted evidence for failed settings.
-use crate::{Error, Origin, Proxy, ProxyVariable, Route, Target};
+use crate::{LookupError as Error, Origin, Proxy, ProxyVariable, Route, Target};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingCause {

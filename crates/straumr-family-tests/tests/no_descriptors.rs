@@ -10,7 +10,8 @@ use straumr_http::{
     BlockingClient, Client, Config, ConnectStage, ErrorKind, LocalKind, Request, socket,
 };
 use straumr_proxy::{
-    DialStep, DialTarget, Error, HttpConnector, Proxy, ProxyConnector, Resolver, Route, Target,
+    DialStep, DialTarget, HttpConnector, Proxy, ProxyConnector, Resolver, Route,
+    RouteError as Error, Target,
 };
 use straumr_test_support::limits::without_descriptors;
 use straumr_test_support::{Peer, patience};
@@ -50,8 +51,8 @@ fn is_local(error: &Error) -> bool {
         Error::Dial {
             target: DialTarget::Proxy,
             step: DialStep::Connect,
-            source: socket::DialError::Local(_),
-        }
+            source, ..
+        } if matches!(source.error(),socket::DialError::Local(_))
     )
 }
 
@@ -113,7 +114,11 @@ fn exercise() {
         let connector = proxied();
         for _ in 0..2 {
             let error = connector.connect_blocking(&target).err().unwrap();
-            assert!(is_local(error.error()), "{:?}", error.error());
+            assert!(
+                is_local(error.route_error().unwrap()),
+                "{:?}",
+                error.error()
+            );
             assert!(error.others().is_empty());
         }
 

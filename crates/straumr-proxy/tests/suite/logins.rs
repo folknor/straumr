@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use straumr_proxy::{
-    Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
+    LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
     straumr_crypto::{
         hash::{Digest, Sha256},
         rng::{EntropySource, RngError},
@@ -195,8 +195,8 @@ fn a_refused_digest_password_is_not_sent_again() {
     let c = through(&format!("http://u:wrong@{addr}"));
     for i in 0..3 {
         assert!(matches!(
-            c.connect_blocking(&at(25)).unwrap_err().error(),
-            Error::AuthenticationRejected { remembered } if *remembered == (i > 0)
+            c.connect_blocking(&at(25)).unwrap_err().route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::AuthenticationRejected { remembered }) if *remembered == (i > 0)
         ));
     }
     let heads = proxy.heads();
@@ -263,7 +263,7 @@ fn digest_on_forwarded_requests() {
 fn forwarding_reports_a_login_basic_cannot_encode() {
     use std::error::Error as _;
     use straumr_http::{BlockingClient, Config, Request};
-    use straumr_proxy::{HttpConnector, InvalidInput};
+    use straumr_proxy::{HandshakeInput, HttpConnector};
 
     let addr = serve(|mut s| {
         let request = String::from_utf8(head_so_far(&mut s)).unwrap();
@@ -287,8 +287,10 @@ fn forwarding_reports_a_login_basic_cannot_encode() {
         assert!(matches!(
             err.source()
                 .and_then(|source| source.downcast_ref::<straumr_proxy::ConnectError>())
-                .map(straumr_proxy::ConnectError::error),
-            Some(Error::Invalid(InvalidInput::BasicCredentials))
+                .and_then(straumr_proxy::ConnectError::route_error),
+            Some(straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::Invalid(HandshakeInput::BasicCredentials)
+            ))
         ));
     }
 }
@@ -361,7 +363,12 @@ const OPEN: &str = "HTTP/1.1 200 Connection established\r\n\r\n";
 fn halts(c: &ProxyConnector) {
     let e = c.connect_blocking(&at(25)).unwrap_err();
     assert!(
-        matches!(e.error(), Error::Entropy(RngError::Os(5))),
+        matches!(
+            e.route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Entropy(
+                RngError::Os(5)
+            ))
+        ),
         "{e:?}"
     );
 }

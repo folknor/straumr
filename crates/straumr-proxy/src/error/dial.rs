@@ -25,6 +25,13 @@ pub enum DialStep {
 pub enum ConnectStep {
     /// Finding out which routes there are, or going on to the next.
     Routes,
+    Route(RouteStep),
+    OriginTls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RouteStep {
     Dial(DialTarget, DialStep),
     /// Loading the trust for an `https` proxy, or the handshake with it.
     ProxyTls,
@@ -33,13 +40,10 @@ pub enum ConnectStep {
     /// Asking the proxy for the tunnel, logins included as far as it is the proxy
     /// that is waited for.
     Handshake,
-    /// The same as [`Self::ProxyTls`] for an `https` origin.
-    OriginTls,
 }
-impl fmt::Display for ConnectStep {
+impl fmt::Display for RouteStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Routes => "choosing a route",
             Self::Dial(DialTarget::Origin, DialStep::Lookup) => "looking up the origin",
             Self::Dial(DialTarget::Origin, DialStep::Connect) => "connecting to the origin",
             Self::Dial(DialTarget::Proxy, DialStep::Lookup) => "looking up the proxy",
@@ -47,22 +51,11 @@ impl fmt::Display for ConnectStep {
             Self::ProxyTls => "setting up TLS with the proxy",
             Self::Login => "preparing the login",
             Self::Handshake => "asking the proxy for the tunnel",
-            Self::OriginTls => "setting up TLS with the origin",
         })
     }
 }
 
-/// Whose time limit ended an attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum TimeLimit {
-    /// [`ProxyConnector::with_timeout`](crate::ProxyConnector::with_timeout), also
-    /// if both would have ended at once.
-    Connector,
-    /// An earlier deadline of whoever asked for the connection, such as an HTTP
-    /// client.
-    Caller,
-}
+pub use straumr_diagnostics::ProxyLimit as TimeLimit;
 
 /// Why TLS to a proxy failed, by where the failure came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,4 +69,20 @@ pub enum ProxyTlsFault {
     /// Anything else: what the proxy sent, or the handshake machinery on
     /// this side. Never falls through.
     Handshake,
+}
+
+/// A completed dial failure. Expiry belongs to the attempt whose deadline
+/// was passed. An implementation that gives up earlier failed locally.
+#[derive(Debug)]
+pub struct DialFailure(DialError);
+impl DialFailure {
+    pub(crate) fn new(source: DialError) -> Self {
+        Self(match source {
+            expired @ DialError::Expired(_) => DialError::Local(expired.into()),
+            other => other,
+        })
+    }
+    pub fn error(&self) -> &DialError {
+        &self.0
+    }
 }

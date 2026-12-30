@@ -28,14 +28,8 @@ straumr_base::lock_classes! {
     Job: JobLock under [];
     /// Whether an attempt is still told what is waited on.
     Term: TermLock under [];
-    /// What an attempt waits on.
+    /// One attempt, including waits reported by its network.
     Waiting: WaitingLock under [Term];
-    /// How far an attempt has come.
-    Reached: ReachedLock under [];
-    /// How the proxy has refused an address.
-    Refusal: RefusalLock under [];
-    /// The wait for a proxy that is under way.
-    Wait: WaitLock under [];
     /// The settings that were read last.
     Settings: SettingsLock under [];
     /// What there is to tell of the settings.

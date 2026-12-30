@@ -1448,16 +1448,6 @@ The first two are the same rule (failure class times budget, then age) over the 
 Owner: `Flight`, storing `Lifetime::{Once, For(Duration), Always}` with the value, and
 `fresh(now)`. The placeholder then has nowhere to live.
 
-## CON-154 - "How is this failure told to the diagnostics?"
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`error/stage.rs` plus `connector/report.rs` (exhaustive, good), `resolver/news.rs`
-(catch-all, BUG-109), the 30-line match inside `search` in
-`pac/script/load/discovery.rs`, `pac::unreachable_cause`, and the `From` impls for
-`Origin` and `Scheme`. Put the projections for discovery beside `stage.rs`, all without
-wildcards.
-
 ## CON-155 - Who owns the fact that the network has changed?
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -1484,33 +1474,11 @@ watcher would call the same.
   thing, and `Runtime` stores `dates` and `resolver` beside the `tuning.inputs` they
   came from. `probe` is read from the tuning instead.
 
-## CON-161 - Is it too late for this step of a proxy route?
+## CON-163 - Expose the source of TLS opening failures to transport adapters
 
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
+The proxy now classifies opening and established failures together in `connector/proxy_tls.rs`. It still needs the private `Wire` mark during opening. `straumr_tls::StreamFailure::of` classifies an unrecognised I/O error as transport, including a worker or engine failure during opening. Only a proved socket failure or a truncated handshake can justify trying another route.
 
-`Waiting::beyond` is compared with the time left in five places with two rules:
-
-- `is_late`, `admit`, `begun`: late if `left <= beyond`, so with `beyond == 0` also late when nothing is left
-- `here`, `peer`: late only if `beyond != 0 && left <= beyond`
-
-The second rule is deliberate for a dial that has judged its own time, and for "answered" arriving late (the table in `what_begins_too_late_is_no_evidence` fixes it). But it means that whether a late answer changes the evidence depends on whether some other route has failed for good. Name both: `Waiting::may_begin(left)` and `Waiting::still_counts(left)`, each written once.
-
-## CON-162 - Which limit on a proxy connection is first?
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Cutoff::cap` in `straumr-time` decides it, ties included. `ProxyConnector::lookup_budget` decides it again (`own.end() <= outer.end()`), because it needs the uncapped end too. `cap` should return both ends, or accept an already computed `Cutoff`. Two tests in `connector.rs` hold the two in step.
-
-## CON-163 - What broke a TLS stream to the proxy?
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-- `connector/proxy_tls.rs::fault`: certificate, transport or handshake, by the `Wire` mark and `Truncated`
-- `connector/leg.rs::broken`: after the handshake, `ProxyTls { Handshake }` or `Io`
-- `straumr_http::TlsFailure::new`, called from `http_error`: certificate or not, from the source and not from `fault`
-- `straumr_tls::failure_cause`, for the event: `Tls`, `Transport`, `Closed`
-
-`straumr-tls` has already done this work in `StreamFailure::of` and `transport_error`. The `Wire` wrapper exists to prove that an error came from the socket, which the TLS stream itself knows best. If `straumr-tls` returned that origin as a type from a failed `open`, then `Wire`, `fault` and `broken` could go, and `ProxyTlsFault` could be computed once.
+A typed failure returned by TLS opening could distinguish setup from transport before erasure to I/O. Let the HTTP TLS failure constructor consume that same evidence for the proxy, so its diagnostics can also distinguish an unknown setup failure from a transport error. Keep the proxy test for an unmarked connection reset.
 
 ## CON-174 - Is the child gone, and when do we look again?
 

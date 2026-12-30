@@ -1,6 +1,6 @@
 //! Destination schemes, routing slots and the URL exposed to PAC.
 use crate::{
-    Error, Result,
+    LookupError as Error, LookupResult as Result,
     host::{HostName, parse_host},
 };
 use std::{fmt, net::IpAddr};
@@ -137,6 +137,12 @@ impl Target {
     }
     pub(crate) fn ip(&self) -> Option<IpAddr> {
         self.host.ip()
+    }
+    pub(crate) fn at_ip(&self, ip: IpAddr) -> Self {
+        Self {
+            host: ip.into(),
+            ..self.clone()
+        }
     }
     pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
         let port = std::num::NonZeroU16::new(address.port())

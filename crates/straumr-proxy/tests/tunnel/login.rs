@@ -13,7 +13,9 @@ fn logins() {
         talk(&mut with("u:p@").connect_blocking(&at(origin)).unwrap());
         assert!(matches!(
             why(with("").connect_blocking(&at(origin))),
-            Error::AuthenticationRequired
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            )
         ));
         let wrong = with("u:wrong@");
         block_on(wrong.check(&at(origin))).unwrap();
@@ -23,7 +25,9 @@ fn logins() {
         thread::scope(|s| {
             for _ in 0..6 {
                 s.spawn(|| match why(wrong.connect_blocking(&at(origin))) {
-                    Error::AuthenticationRejected { remembered } => {
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::AuthenticationRejected { remembered },
+                    ) => {
                         fresh.fetch_add(usize::from(!remembered), SeqCst);
                     }
                     e => panic!("{e:?}"),
@@ -35,8 +39,10 @@ fn logins() {
         assert_eq!(fresh.load(SeqCst), 1);
         let e = block_on(wrong.check(&at(origin))).unwrap_err();
         assert!(matches!(
-            e.error(),
-            Error::AuthenticationRejected { remembered: true }
+            e.route_error().unwrap(),
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+            )
         ));
         assert!(matches!(e.route(), Some(RouteTaken::Proxy(p)) if p.port() == addr.port()));
         wrong.clone().clear_refusals();
@@ -60,7 +66,9 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
     let connector = through(&[&address]);
     assert!(matches!(
         why(block_on(connector.connect(&target))),
-        Error::AuthenticationRejected { remembered: false }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false }
+        )
     ));
 
     struct Script<'a>(&'a [u8]);
@@ -81,7 +89,7 @@ fn connect_password_verdict_matches_the_blocking_handshake() {
     let mut handshake = straumr_proxy::Handshake::new(&proxy, &target).unwrap();
     assert!(matches!(
         straumr_proxy::drive(&mut Script(reply), &mut handshake),
-        Err(Error::AuthenticationRejected { remembered: false })
+        Err(straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false })
     ));
 }
 
@@ -100,13 +108,16 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
     let c = through_on(&clock, &[&format!("http://u:p@{addr}")])
         .with_timeout(straumr_time::Timeout::After(half));
     let target = Target::new("x", "o.x", 1).unwrap();
-    assert!(matches!(why(c.connect_blocking(&target)), Error::Closed));
+    assert!(matches!(
+        why(c.connect_blocking(&target)),
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Closed)
+    ));
     let mut attempt = Attempt::new(c.connect(&target));
     // For its turn with the password, and for the end of its own time.
     attempt.waits_after(|| clock.waits(Duration::from_secs(2)) && clock.waits(half));
     clock.advance(half);
     let e = why(attempt.end());
-    let login = ConnectStep::Login;
+    let login = RouteStep::Login;
     assert!(
         matches!(e, Error::Timeout { step, .. } if step == login),
         "{e:?}"
@@ -150,7 +161,7 @@ fn a_refusal_counts_whatever_limit_it_meets() {
             let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
             let expected = matches!(
                 e,
-                Error::AuthenticationRejected { remembered: r } if r == remembered
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::AuthenticationRejected { remembered: r }) if r == remembered
             );
             assert!(expected, "{length} {e:?}");
         }
@@ -178,7 +189,10 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
     let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(ntlm));
     for _ in 0..2 {
         let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
-        let fresh = matches!(e, Error::ExchangeRejected);
+        let fresh = matches!(
+            e,
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::ExchangeRejected)
+        );
         assert!(fresh, "{e:?}");
     }
     assert_eq!(count.load(SeqCst), 2);
@@ -237,9 +251,14 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
             let expected = again && kept;
             assert!(
                 if kept {
-                    matches!(e, Error::AuthenticationRejected { remembered } if remembered == expected)
+                    matches!(e, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::AuthenticationRejected { remembered }) if remembered == expected)
                 } else {
-                    matches!(e, Error::ExchangeRejected)
+                    matches!(
+                        e,
+                        straumr_proxy::RouteError::Handshake(
+                            straumr_proxy::HandshakeError::ExchangeRejected
+                        )
+                    )
                 },
                 "{proof:?} {e:?}"
             );
@@ -314,7 +333,9 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
     negotiates.store(false, SeqCst);
     assert!(matches!(
         why(plain.connect_blocking(&target)),
-        Error::AuthenticationRejected { remembered: false }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false }
+        )
     ));
     negotiates.store(true, SeqCst);
     block_on(other.check(&target)).unwrap();
@@ -325,7 +346,9 @@ fn a_login_as_somebody_else_leaves_the_password_alone() {
     for c in [&other, &plain] {
         assert!(matches!(
             why(c.connect_blocking(&target)),
-            Error::AuthenticationRejected { remembered: true }
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+            )
         ));
     }
     let heads = heads.lock().unwrap();
@@ -359,7 +382,7 @@ fn a_challenge_is_kept_when_the_login_ends_behind_it() {
     let target = Target::new("x", "o.x", 1).unwrap();
     assert!(matches!(
         why(c.connect_blocking(&target)),
-        Error::Protocol(_)
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Protocol(_))
     ));
     drop(c.connect_blocking(&target));
     let heads = heads.lock().unwrap();
@@ -439,20 +462,22 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         };
         assert!(matches!(
             why(c.connect_blocking(&target)),
-            Error::Protocol(_)
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Protocol(_))
         ));
         // It is known to want Digest.
         basic.store(true, SeqCst);
         assert!(matches!(
             why(c.connect_blocking(&target)),
-            Error::AuthenticationRequired
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            )
         ));
         basic.store(false, SeqCst);
         for remembered in [false, true] {
             let e = why(c.connect_blocking(&target));
             let expected = matches!(
                 e,
-                Error::DigestRenewalExhausted { remembered: r } if r == remembered
+                straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::DigestRenewalExhausted { remembered: r }) if r == remembered
             );
             assert!(expected, "{own} {e:?}");
         }
@@ -582,19 +607,30 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
                 };
                 let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(provider));
                 let fresh = |e: &Error| match e {
-                    Error::AuthenticationRejected { remembered: false } => own && at == Fails::Done,
-                    Error::ExchangeRejected => !own && at == Fails::Done,
-                    Error::LoginDenied { identity, .. } => {
-                        identity.is_configured() == own && denied && at != Fails::Done
-                    }
-                    Error::LoginProvider(_) => !denied && at != Fails::Done,
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false },
+                    ) => own && at == Fails::Done,
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::ExchangeRejected,
+                    ) => !own && at == Fails::Done,
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::LoginDenied { identity, .. },
+                    ) => identity.is_configured() == own && denied && at != Fails::Done,
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::LoginProvider(_),
+                    ) => !denied && at != Fails::Done,
                     _ => false,
                 };
                 let e = why(c.connect_blocking(&target));
                 assert!(fresh(&e), "{at:?} {denied} {e:?}");
                 let e = why(c.connect_blocking(&target));
                 let kept = own && (denied || at == Fails::Done);
-                let remembered = matches!(e, Error::AuthenticationRejected { remembered: true });
+                let remembered = matches!(
+                    e,
+                    straumr_proxy::RouteError::Handshake(
+                        straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+                    )
+                );
                 assert_eq!(remembered, kept, "{at:?} {denied} {own} {e:?}");
                 assert!(remembered || fresh(&e));
                 assert_eq!(asked.load(SeqCst), if kept { 1 } else { 2 });
@@ -630,7 +666,7 @@ fn the_step_goes_back_to_the_proxy_after_a_login() {
     attempt.waits_after(|| prepared.load(SeqCst) > 0);
     clock.advance(CONNECT_TIME);
     let e = why(attempt.end());
-    let handshake = ConnectStep::Handshake;
+    let handshake = RouteStep::Handshake;
     assert!(
         matches!(e, Error::Timeout { step, .. } if step == handshake),
         "{e:?}"
@@ -670,11 +706,15 @@ fn provider_selection_and_password_admission_use_one_decision() {
         .with_login(Arc::new(Changing(AtomicBool::new(false))));
     assert!(matches!(
         why(changing.connect_blocking(&target)),
-        Error::AuthenticationRejected { remembered: false }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false }
+        )
     ));
     assert!(matches!(
         why(block_on(plain.check(&target))),
-        Error::AuthenticationRejected { remembered: true }
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+        )
     ));
 }
 

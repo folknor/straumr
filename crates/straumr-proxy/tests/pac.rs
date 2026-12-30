@@ -8,7 +8,7 @@ use straumr_proxy::{PacScript, Route, Target, parse_pac_result};
 const EVIL: &str = "http://evil.example/";
 const GOOD: &str = "http://good.example/";
 
-fn ask(script: &PacScript, url: &str) -> straumr_proxy::Result<String> {
+fn ask(script: &PacScript, url: &str) -> straumr_proxy::LookupResult<String> {
     script.find_proxy(&Target::parse(url)?)
 }
 fn script(text: &str) -> PacScript {
@@ -25,7 +25,7 @@ fn split_brain(body: &str) -> PacScript {
 fn still_direct(script: &PacScript, what: &str) {
     assert_eq!(ask(script, GOOD).unwrap(), "DIRECT", "{what}");
 }
-fn shown(text: &str) -> straumr_proxy::Result<String> {
+fn shown(text: &str) -> straumr_proxy::LookupResult<String> {
     let routes = parse_pac_result(text)?;
     Ok(routes
         .iter()

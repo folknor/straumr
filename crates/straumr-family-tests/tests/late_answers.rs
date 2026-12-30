@@ -92,11 +92,11 @@ impl AsyncWrite for Near {
 struct Network(std::net::SocketAddr, Arc<Output>);
 impl straumr_proxy::Network for Network {
     fn lookup(&self, _: straumr_proxy::Lookup) -> straumr_proxy::Looking {
-        Box::pin(async { Ok(straumr_proxy::Found::ByName) })
+        straumr_proxy::Looking::local(async { Ok(straumr_proxy::Found::ByName) })
     }
-    fn connect(&self, _: straumr_proxy::Dial) -> straumr_proxy::Dialling {
+    fn connect(&self, ask: straumr_proxy::Dial) -> straumr_proxy::Dialling {
         let (address, output) = (self.0, Arc::clone(&self.1));
-        Box::pin(async move {
+        ask.trying(straumr_proxy::Coverage::All, async move {
             let socket = TcpStream::connect(address).await;
             let socket = socket.map_err(straumr_http::socket::DialError::Unreachable)?;
             Ok(straumr_proxy::NetworkStream::new(Near(socket, output)))

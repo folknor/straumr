@@ -1,6 +1,6 @@
 //! Parse each Proxy-Authenticate field once for every authentication scheme.
 use super::LoginScheme;
-use crate::{Error, Result};
+use crate::{HandshakeError as Error, HandshakeResult as Result};
 use straumr_base::base64;
 use straumr_http_core::grammar::{is_tchar, is_token, list_elements, trim_ows};
 

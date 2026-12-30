@@ -1,11 +1,10 @@
 //! What there is to tell about the settings that a resolver reads again and again.
 use super::Snapshot;
 use crate::tuning::news::{CAUSES, QUEUED};
-use crate::{Error, FileFailure, NativeSettingsFailure, SettingsProgramFailure, WorkerFailure};
-use crate::{Origin, SystemSettings};
+use crate::{LookupError as Error, SystemSettings};
 use async_lock::Mutex as Gate;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::{collections::VecDeque, io};
 use straumr_diagnostics::{
     Event, ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews,
     ProxySettingsOrigin, report,
@@ -103,7 +102,7 @@ impl News {
         let settings = match result {
             Ok(settings) => settings,
             Err(error) => {
-                let failure = failure(error);
+                let failure = error.settings_summary();
                 if !known.failures.contains(&failure) {
                     if known.failures.len() == CAUSES {
                         enqueue(&mut known.queue, read, Event::ReportsOmitted { count: 1 });
@@ -183,72 +182,11 @@ impl Known {
     }
 }
 
-/// Whose settings could not be read, and why.
-pub(super) fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
-    let (origin, cause) = match error {
-        Error::SystemRead(inner) => return failure(inner),
-        Error::SettingsProgram { program, cause } => (program.origin(), of_program(cause)),
-        Error::KdeSettings { cause, .. } => (Origin::Kde, of_file(cause)),
-        Error::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
-        Error::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
-        Error::InvalidSystemSettings(problem) => {
-            let cause = match problem.cause {
-                crate::SettingCause::Encoding => Failure::Unreadable,
-                crate::SettingCause::Malformed
-                | crate::SettingCause::Invalid(_)
-                | crate::SettingCause::Unsupported(_) => Failure::Other,
-            };
-            (problem.origin, cause)
-        }
-        Error::SettingsThread(e) => (Origin::Application, Failure::WorkerStart(e.kind())),
-        Error::LookupCapacity => (Origin::Application, Failure::ReaderCapacity),
-        _ => (Origin::Application, Failure::Other),
-    };
-    (origin.into(), cause)
-}
-fn of_program(cause: &SettingsProgramFailure) -> Failure {
-    use SettingsProgramFailure as Program;
-    match cause {
-        Program::Spawn(e) => Failure::Spawn(e.kind()),
-        Program::Worker(why) => of_worker(why),
-        Program::ReadOutput(None) => Failure::Stopped,
-        Program::MissingOutput => Failure::Io(io::ErrorKind::BrokenPipe),
-        Program::ReadOutput(Some(e)) | Program::Wait(e) => Failure::Io(e.kind()),
-        Program::Reaped(e) => Failure::Reaped(e.kind()),
-        Program::Deadline => Failure::Deadline,
-        Program::OutputLimit => Failure::TooLong,
-        Program::InvalidUtf8 => Failure::Unreadable,
-        Program::Exit(code) => Failure::Exit(*code),
-    }
-}
-fn of_file(cause: &FileFailure) -> Failure {
-    match cause {
-        FileFailure::Open(e) | FileFailure::Read(e) => Failure::Io(e.kind()),
-        FileFailure::Worker(why) => of_worker(why),
-        FileFailure::Deadline => Failure::Deadline,
-        FileFailure::TooLong => Failure::TooLong,
-        FileFailure::InvalidUtf8 => Failure::Unreadable,
-    }
-}
-fn of_native(cause: &NativeSettingsFailure) -> Failure {
-    match cause {
-        NativeSettingsFailure::Store(status) => Failure::System(*status),
-        NativeSettingsFailure::Unreadable => Failure::Unreadable,
-        NativeSettingsFailure::Deadline => Failure::Deadline,
-        NativeSettingsFailure::Worker(why) => of_worker(why),
-    }
-}
-fn of_worker(why: &WorkerFailure) -> Failure {
-    match why {
-        WorkerFailure::Capacity => Failure::ReaderCapacity,
-        WorkerFailure::Stopped => Failure::Stopped,
-        WorkerFailure::Start(e) => Failure::WorkerStart(e.kind()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Origin, SettingsProgramFailure};
+    use std::io;
 
     #[test]
     fn an_unreadable_source_warns_once_until_it_changes() {
@@ -317,7 +255,9 @@ mod tests {
         let gone = || io::Error::from(io::ErrorKind::NotFound);
         let told = |cause| {
             let program = crate::SettingsHelper::Gsettings;
-            failure(&Error::SettingsProgram { program, cause }).1
+            Error::SettingsProgram { program, cause }
+                .settings_summary()
+                .1
         };
         let reaped = told(SettingsProgramFailure::Reaped(gone()));
         assert_eq!(reaped, Failure::Reaped(io::ErrorKind::NotFound));
@@ -331,7 +271,7 @@ mod tests {
         let turn = news.reporting.try_lock().unwrap();
         let mut last = 0;
         for _ in 0..1000 {
-            let failure = news.read(&Default::default(), Err(&Error::Closed));
+            let failure = news.read(&Default::default(), Err(&Error::MissingEngine));
             news.deliver(failure);
             last = news.read(&Default::default(), Ok(None));
             news.deliver(last);
@@ -361,7 +301,7 @@ mod tests {
         let waiting = || news.known.lock().queue.len();
         let first = news.read(&Default::default(), Ok(None));
         assert_eq!(waiting(), 1);
-        let second = news.read(&Default::default(), Err(&Error::Closed));
+        let second = news.read(&Default::default(), Err(&Error::MissingEngine));
         news.deliver(first);
         assert_eq!(waiting(), 1);
         // The one after it is over sooner, and takes it along.
@@ -371,7 +311,7 @@ mod tests {
         news.deliver(second);
         // Somebody else is at it.
         let reporting = news.reporting.try_lock();
-        let fourth = news.read(&Default::default(), Err(&Error::Closed));
+        let fourth = news.read(&Default::default(), Err(&Error::MissingEngine));
         news.deliver(fourth);
         assert_eq!(waiting(), 1);
         drop(reporting);

@@ -263,6 +263,24 @@ pub enum ProxyPacShortage {
     WorkLimit,
 }
 
+/// Whose deadline ended a wait, and whether just this route's share expired.
+/// Ties belong to the connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProxyLimit {
+    Connector,
+    Caller,
+    ConnectorShare,
+    CallerShare,
+}
+impl ProxyLimit {
+    pub fn share(self) -> Self {
+        match self {
+            Self::Connector | Self::ConnectorShare => Self::ConnectorShare,
+            Self::Caller | Self::CallerShare => Self::CallerShare,
+        }
+    }
+}
+
 /// Why an open could not select a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -278,13 +296,9 @@ pub enum ProxyLookupFailure {
     PacNative,
     EmptyRoutes,
     InvalidTarget,
-    Other,
     Internal,
-    Timeout {
-        caller: bool,
-        shared_out: bool,
-        routes_known: bool,
-    },
+    Timeout(ProxyLimit),
+    BeforeNextRoute(ProxyLimit),
 }
 
 /// Failure reported for one proxy route attempt. Settings and PAC lookups come before
@@ -302,9 +316,25 @@ pub enum ProxyRouteFailure {
     LocalSocket(std::io::ErrorKind),
     Socket(crate::SocketFailure),
     Io(std::io::ErrorKind),
-    Timeout,
+    Timeout(ProxyLimit),
     ProxyTls(TlsCause),
-    Authentication,
+    AuthenticationRequired,
+    PasswordRejected {
+        remembered: bool,
+    },
+    HeaderRejected,
+    ExchangeRejected,
+    LoginDenied,
+    LoginProvider,
+    DigestRenewalExhausted {
+        remembered: bool,
+    },
+    DigestCountExhausted,
+    CannotCarry,
+    BlockingStream,
+    InvalidTarget,
+    InvalidCredentials,
+    UnsupportedLogin,
     HttpRefusal(HttpStatusCode),
     /// The reply code of a SOCKS proxy, whose meaning depends on the version.
     Socks4Refusal(crate::Socks4Reply),
@@ -313,7 +343,6 @@ pub enum ProxyRouteFailure {
     Protocol,
     /// A target, a setting or a credential that cannot be used.
     Invalid,
-    Unsupported,
     LoginCapacity,
     Entropy,
     /// A handshake driven against its contract.
@@ -326,7 +355,7 @@ pub enum ProxyRouteFailure {
 #[non_exhaustive]
 pub enum ProxyOriginTlsFailure {
     /// The time for the connection was over.
-    Timeout,
+    Timeout(ProxyLimit),
     Failed(TlsCause),
 }
 

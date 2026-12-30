@@ -1,7 +1,7 @@
 //! One login turn for each HTTP request on a forwarding connection.
 use super::{Admitted, Forward, Forwarded};
 use crate::{
-    ConnectError, ConnectStep, Error, ProxyConnector, Target, TimeLimit,
+    ConnectError, HandshakeError as Error, ProxyConnector, RouteStep, Target, TimeLimit,
     http::{connector_error, http_error},
     route::Way,
 };
@@ -26,7 +26,10 @@ pub(crate) struct Call {
     pub(crate) refusals: bool,
 }
 impl Call {
-    fn report<T>(&self, result: crate::Result<T>) -> Result<T, ConnectError> {
+    fn report<T>(
+        &self,
+        result: std::result::Result<T, impl Into<crate::RouteError>>,
+    ) -> Result<T, ConnectError> {
         let result = result.map_err(|e| self.way.clone().failed(e));
         self.routes.report(&self.target, result)
     }
@@ -56,9 +59,9 @@ struct Ready {
 enum Turn {
     /// No request target exists for the observer. The connection's original
     /// target may belong to a different request and must never stand in for it.
-    InvalidTarget(Error),
-    Waits(Pin<Box<dyn Future<Output = crate::Result<Admitted>> + Send>>),
-    Over(crate::Result<Box<Admitted>>),
+    InvalidTarget(crate::LookupError),
+    Waits(Pin<Box<dyn Future<Output = crate::error::RouteResult<Admitted>> + Send>>),
+    Over(crate::error::RouteResult<Box<Admitted>>),
 }
 struct Prepared {
     login: Option<Forwarded>,
@@ -87,21 +90,21 @@ impl ForwardProxy for Forwarding {
 /// If there is nothing to wait for it is not too late for it. A turn that had to be waited for
 /// has to come in time.
 async fn in_turn(
-    turn: impl Future<Output = crate::Result<Admitted>>,
+    turn: impl Future<Output = crate::HandshakeResult<Admitted>>,
     end: Cutoff,
     limit: TimeLimit,
-) -> crate::Result<Admitted> {
+) -> crate::error::RouteResult<Admitted> {
     let mut turn = std::pin::pin!(turn);
     if let Some(admitted) = futures_lite::future::poll_once(turn.as_mut()).await {
-        return admitted;
+        return admitted.map_err(Into::into);
     }
-    let late = Error::Timeout {
-        step: ConnectStep::Login,
+    let late = crate::RouteError::Timeout {
+        step: RouteStep::Login,
         limit,
-        shared_out: false,
         waiting: None,
     };
-    end.race(turn, late).await
+    end.race(async { turn.await.map_err(Into::into) }, late)
+        .await
 }
 impl ForwardRequest for Ready {
     /// It has the turn with the password from when this is ready.
@@ -120,10 +123,10 @@ impl ForwardRequest for Ready {
         let Self { turn, limit, call } = *self;
         let admitted = match turn {
             Turn::InvalidTarget(error) => {
-                return Err(connector_error(ConnectError::without_route(error), limit));
+                return Err(connector_error(ConnectError::lookup(error), limit));
             }
             Turn::Over(admitted) => admitted,
-            Turn::Waits(_) => Err(Error::Misuse(crate::Misuse::NotReady)),
+            Turn::Waits(_) => Err(Error::Misuse(crate::Misuse::NotReady).into()),
         };
         // On a new connection it would have been a failure to connect if it had been found
         // before the dial. It is the same for one that is used again.
@@ -229,7 +232,9 @@ mod tests {
             let failure = source.downcast_ref::<ConnectError>().unwrap();
             assert!(matches!(
                 failure.error(),
-                Error::Invalid(crate::InvalidInput::TargetHost)
+                crate::ConnectFailure::Lookup(crate::LookupError::Invalid(
+                    crate::InvalidInput::TargetHost
+                ))
             ));
             assert!(failure.route().is_none());
         }

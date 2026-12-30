@@ -101,7 +101,7 @@ pub(super) fn of_syntax(text: &str) -> Option<ScriptPosition> {
 #[cfg(test)]
 mod tests {
     use super::super::{PacScript, ask_once};
-    use crate::{Error, ScriptFailure};
+    use crate::{LookupError as Error, ScriptFailure};
     use std::time::Duration;
 
     /// Line and column of the exception, `None` without them.

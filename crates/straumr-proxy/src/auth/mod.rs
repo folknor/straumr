@@ -13,7 +13,7 @@ mod sspi;
 mod verdict;
 
 use crate::{
-    InvalidInput, LoginToken, Proxy, ProxyViolation, UnsupportedFeature, secret::SecretBuf,
+    HandshakeInput, Incompatibility, LoginToken, Proxy, ProxyViolation, secret::SecretBuf,
 };
 use std::fmt;
 
@@ -76,8 +76,8 @@ pub enum LoginError {
     /// [`Other`](Self::Other), and is not remembered.
     Denied(Box<dyn std::error::Error + Send + Sync>),
     /// The credentials cannot be used.
-    Invalid(InvalidInput),
-    Unsupported(UnsupportedFeature),
+    Invalid(HandshakeInput),
+    Unsupported(Incompatibility),
     /// What the proxy sent breaks the rules of the scheme.
     Protocol(ProxyViolation),
     Entropy(straumr_crypto::rng::RngError),
@@ -101,13 +101,15 @@ impl fmt::Display for LoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AuthenticationRequired => f.write_str("there is no login for the proxy"),
-            Self::AuthenticationRejected => fmt::Display::fmt(&crate::Error::ExchangeRejected, f),
-            Self::Denied(_) => f.write_str(crate::Error::PROVIDER_DENIED),
+            Self::AuthenticationRejected => {
+                fmt::Display::fmt(&crate::HandshakeError::ExchangeRejected, f)
+            }
+            Self::Denied(_) => f.write_str(crate::HandshakeError::PROVIDER_DENIED),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Entropy(_) => f.write_str("no random numbers for the login"),
-            Self::Other(_) => f.write_str(crate::Error::PROVIDER_FAILED),
+            Self::Other(_) => f.write_str(crate::HandshakeError::PROVIDER_FAILED),
         }
     }
 }
@@ -139,8 +141,13 @@ impl From<crate::ConnectError> for LoginError {
         Self::other(error)
     }
 }
-impl From<crate::Error> for LoginError {
-    fn from(error: crate::Error) -> Self {
+impl From<crate::RouteError> for LoginError {
+    fn from(error: crate::RouteError) -> Self {
+        Self::other(error)
+    }
+}
+impl From<crate::HandshakeError> for LoginError {
+    fn from(error: crate::HandshakeError) -> Self {
         Self::other(error)
     }
 }
@@ -156,8 +163,8 @@ impl News {
         identity: LoginIdentity,
         proof: Proof,
         error: LoginError,
-    ) -> crate::Error {
-        use crate::Error;
+    ) -> crate::HandshakeError {
+        use crate::HandshakeError as Error;
         match error {
             LoginError::AuthenticationRequired => Error::AuthenticationRequired,
             LoginError::AuthenticationRejected => {

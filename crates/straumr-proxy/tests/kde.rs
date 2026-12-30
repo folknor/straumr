@@ -1,7 +1,7 @@
 //! Read the settings through the desktop reader using the resolver's environment.
 #![cfg(all(unix, not(target_os = "macos")))]
 
-use straumr_proxy::{Error, Origin, Proxy, Resolver, Route, Target};
+use straumr_proxy::{LookupError as Error, Origin, Proxy, Resolver, Route, Target};
 
 #[test]
 fn discovery_kde_named_variables() {

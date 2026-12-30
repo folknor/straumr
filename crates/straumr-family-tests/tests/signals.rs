@@ -130,7 +130,7 @@ fn every_blocking_handshake_gets_its_timeout() {
         straumr_proxy::drive(&mut TimedSocket::new(socket).unwrap(), &mut handshake)
     });
     assert!(
-        matches!(result, Err(straumr_proxy::Error::NotReady(_))),
+        matches!(result, Ok(straumr_proxy::Progress::NotReady(_))),
         "{result:?}"
     );
 

@@ -2,7 +2,7 @@
 //! NetworkManager.
 use super::{Origin, PacSource, SystemSettings};
 use crate::RouteSlot;
-use crate::{Bypass, Dialect, Result};
+use crate::{Bypass, Dialect, LookupResult as Result};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -38,7 +38,7 @@ fn read_kde(
         return Ok(None);
     }
     if end.expired() {
-        return Err(crate::Error::KdeSettings {
+        return Err(crate::LookupError::KdeSettings {
             root: None,
             cause: Failure::Deadline,
         });
@@ -63,7 +63,7 @@ fn read_kde(
         };
         merge_kde(dirs.iter().filter_map(|(root, dir)| {
             text(dir)
-                .map_err(|cause| crate::Error::KdeSettings {
+                .map_err(|cause| crate::LookupError::KdeSettings {
                     root: Some(*root),
                     cause,
                 })
@@ -71,7 +71,7 @@ fn read_kde(
         }))
     })
     .unwrap_or_else(|why| {
-        Err(crate::Error::KdeSettings {
+        Err(crate::LookupError::KdeSettings {
             root: None,
             cause: why.into(),
         })
@@ -112,7 +112,7 @@ fn read_with(
                 .map(|(_, _, pid)| (helper, *pid)),
         );
         super::process::classify(helper, done)
-            .map_err(|cause| crate::Error::SettingsProgram { program, cause })
+            .map_err(|cause| crate::LookupError::SettingsProgram { program, cause })
     };
     let gnome = || {
         let args = ["list-recursively", SCHEMA];
@@ -125,7 +125,7 @@ fn read_with(
     };
     let network = || {
         let result = active_proxy(|args| run(crate::SettingsHelper::Nmcli, args));
-        if let Err(crate::Error::SettingsProgram {
+        if let Err(crate::LookupError::SettingsProgram {
             cause: crate::SettingsProgramFailure::Exit(Some(code)),
             ..
         }) = &result

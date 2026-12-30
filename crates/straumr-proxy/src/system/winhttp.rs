@@ -10,7 +10,7 @@ use super::{
 };
 use crate::locks::WinHttpLock;
 use crate::{
-    Error, Result, Route, Scheme, Target,
+    LookupError as Error, LookupResult as Result, Route, Scheme, Target,
     pac::{Pac, WinSource as Source},
     secret::SecretText,
 };

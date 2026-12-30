@@ -71,7 +71,7 @@ on.
 | Whose TLS an error is about | whoever runs that TLS, or declares it as `Transport::tls_peer`. Nobody finds it by searching a chain. |
 | Whether a call on a stream can be repeated | the stream that waited |
 | Whose limit ended an attempt | whoever ended it. No look at a clock afterwards can tell. |
-| Whose failure a dial was | the dial, as a `DialError`. For a connector of straumr-proxy with a `Network` of the caller, that network, which also says what was waited for when the time ran out. As long as it has said nothing, that is this side. |
+| Whose failure a dial was | the dial, as a `DialError`. For a connector of straumr-proxy with a `Network` of the caller, that network, which also says what was waited for when the time ran out. Its return type requires a choice of local work, a resolver wait or a peer wait. |
 | What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
 | Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
 | Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer, and `TlsStream` where it cannot wait for one |
@@ -716,7 +716,7 @@ The identifier of an unsupported extension is not printed either:
   connection.
 - **The origin in the messages of straumr-http.** No error of the network crates has a
   host in its `Display`. `origin()` has it.
-- **A `From` from `straumr_proxy::ConnectError` to `straumr_proxy::Error`.** With it, `?`
+- **A `From` from `straumr_proxy::ConnectError` to `straumr_proxy::ConnectFailure`.** With it, `?`
   would drop the routes tried before. `into_error` does it for whoever means to.
 - **A callback for the server's failures.** It would run the application's code where
   connections are accepted.

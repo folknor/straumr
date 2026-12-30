@@ -200,11 +200,31 @@ impl Cutoff {
     /// This, or `timeout` from now unless this ends before it, and which of them it is.
     #[must_use]
     pub fn cap(&self, timeout: impl Into<Timeout>) -> (Self, CutoffSource) {
+        let (_, end, source) = self.cap_at(timeout.into());
+        (end, source)
+    }
+
+    /// Like [`Self::cap`], retaining the added budget before capping it.
+    /// Both ends use the same reading, even on a clock that advances at every call.
+    #[must_use]
+    pub fn cap_with_budget(&self, timeout: impl Into<Timeout>) -> (Self, Self, CutoffSource) {
+        let (added, end, source) = self.cap_at(timeout.into());
+        (
+            Self {
+                end: added,
+                clock: Arc::clone(&self.clock),
+            },
+            end,
+            source,
+        )
+    }
+
+    fn cap_at(&self, timeout: Timeout) -> (Deadline, Self, CutoffSource) {
         let added = Self::after(Arc::clone(&self.clock), timeout);
         if added.end <= self.end {
-            (added, CutoffSource::Added)
+            (added.end, added, CutoffSource::Added)
         } else {
-            (self.clone(), CutoffSource::Outer)
+            (added.end, self.clone(), CutoffSource::Outer)
         }
     }
 

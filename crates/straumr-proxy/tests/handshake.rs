@@ -5,8 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_proxy::{
-    Error, Exchange, Handshake, Limits, LoginError, LoginProvider, LoginScheme, Progress, Proof,
-    Proxy, Result, Socks4Reply, SocksReply, Step, Target, drive,
+    Exchange, Handshake, HandshakeError as Error, HandshakeResult as Result, Limits, LoginError,
+    LoginProvider, LoginScheme, Progress, Proof, Proxy, Socks4Reply, SocksReply, Step, Target,
+    drive,
 };
 
 /// Hands out canned bytes in pieces of at most `piece`.
@@ -85,7 +86,10 @@ fn caller_authorization_cannot_settle_the_stored_login() {
     }
     let mut handshake = Handshake::new(&stored, &target).unwrap();
     let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
-    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+    assert!(matches!(
+        drive(&mut io, &mut handshake).unwrap(),
+        Progress::Open
+    ));
     assert!(io.sent().contains("Basic dTpw"));
     assert!(handshake.accepted());
 }
@@ -127,7 +131,10 @@ fn nothing_of_the_tunnel_is_read() {
                 let mut io = Script::new([&reply, injected].concat());
                 io.piece = piece;
                 let mut handshake = shake(proxy, "https://o.x/");
-                assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+                assert!(matches!(
+                    drive(&mut io, &mut handshake).unwrap(),
+                    Progress::Open
+                ));
                 assert_eq!(io.rest(), injected, "{proxy} {reply:?}");
                 assert_eq!(handshake.step(), Step::Open);
             }
@@ -149,10 +156,10 @@ fn every_truncation_is_a_closed_connection() {
 fn requests() {
     let sent = |proxy: &str, url: &str| {
         let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
-        assert_eq!(
+        assert!(matches!(
             drive(&mut io, &mut shake(proxy, url)).unwrap(),
             Progress::Open
-        );
+        ));
         io.sent()
     };
     assert_eq!(
@@ -185,10 +192,10 @@ fn requests() {
 
     let bytes = |proxy: &str, url: &str, reply: &[u8]| {
         let mut io = Script::new(reply);
-        assert_eq!(
+        assert!(matches!(
             drive(&mut io, &mut shake(proxy, url)).unwrap(),
             Progress::Open
-        );
+        ));
         io.written
     };
     let v4 = [0, 90, 0, 0, 0, 0, 0, 0];
@@ -234,7 +241,7 @@ fn socks_login_lengths_on_explicit_and_default_routes() {
             .unwrap()
             .with_credentials(Credentials::new(vec![b'u'; user], vec![b'p'; password]));
         if user == 0 || user > 255 || password > 255 {
-            assert!(matches!(proxy, Err(Error::Invalid(_))));
+            assert!(matches!(proxy, Err(straumr_proxy::LookupError::Invalid(_))));
             continue;
         }
         let proxy = proxy.unwrap();
@@ -289,7 +296,7 @@ fn digest_checks_the_literal_user_on_the_first_challenge() {
     assert!(matches!(
         result,
         Err(Error::Invalid(
-            straumr_proxy::InvalidInput::DigestCredentials
+            straumr_proxy::HandshakeInput::DigestCredentials
         ))
     ));
     assert_eq!(io.sent().matches("CONNECT ").count(), 1);
@@ -552,7 +559,10 @@ fn a_login_over_one_connection() {
     let reply = format!("{first}{CHALLENGE}HTTP/1.1 200 OK\r\n\r\ntunnel");
     let (mut handshake, seen) = ntlm("http://u:p@p");
     let mut io = Script::new(reply);
-    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+    assert!(matches!(
+        drive(&mut io, &mut handshake).unwrap(),
+        Progress::Open
+    ));
     assert_eq!(io.rest(), b"tunnel");
     assert_eq!(*seen.0.lock().unwrap(), [None, Some(b"type2".to_vec())]);
     let sent = io.sent();
@@ -573,7 +583,10 @@ fn a_proxy_login_goes_on_where_the_connection_stays() {
         let mut io = Script::new(format!(
             "{fields}\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n{CHALLENGE}HTTP/1.1 299 OK\r\nProxy-Connection: close\r\n\r\ntunnel"
         ));
-        assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+        assert!(matches!(
+            drive(&mut io, &mut handshake).unwrap(),
+            Progress::Open
+        ));
         assert_eq!(io.rest(), b"tunnel");
     }
 }
@@ -595,10 +608,13 @@ fn a_first_challenge_may_close_the_connection() {
     ] {
         let (mut handshake, _) = ntlm("http://p");
         let result = drive(&mut Script::new(head), &mut handshake).unwrap();
-        assert_eq!(result, Progress::Reconnect);
+        assert!(matches!(result, Progress::Reconnect));
         handshake.reconnected().unwrap();
         let mut io = Script::new(format!("{CHALLENGE}HTTP/1.1 200 OK\r\n\r\n"));
-        assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+        assert!(matches!(
+            drive(&mut io, &mut handshake).unwrap(),
+            Progress::Open
+        ));
 
         // The same in the middle of a login breaks it.
         let (mut handshake, _) = ntlm("http://p");
@@ -631,7 +647,7 @@ fn logins_that_fail() {
     // Basic goes out once the proxy offers nothing else.
     let basic = first.replace("NTLM", "Basic realm=x");
     let (result, io) = go("http://u:p@p", format!("{basic}HTTP/1.1 200 OK\r\n\r\n"));
-    assert_eq!(result.unwrap(), Progress::Open);
+    assert!(matches!(result.unwrap(), Progress::Open));
     assert_eq!(io.sent().matches("Basic dTpw").count(), 1);
     let (result, _) = go("http://u:p@p", format!("{basic}{basic}"));
     assert!(matches!(
@@ -785,7 +801,7 @@ fn proxy_limits_validate_at_construction() {
             total_bytes: 0,
             login_requests: 1
         }),
-        Err(Error::Invalid(straumr_proxy::InvalidInput::TotalLimit))
+        Err(Error::Invalid(straumr_proxy::HandshakeInput::TotalLimit))
     ));
     assert!(matches!(
         Limits::new(straumr_proxy::HandshakeBudget {
@@ -793,7 +809,7 @@ fn proxy_limits_validate_at_construction() {
             total_bytes: 32,
             login_requests: 0
         }),
-        Err(Error::Invalid(straumr_proxy::InvalidInput::LoginLimit))
+        Err(Error::Invalid(straumr_proxy::HandshakeInput::LoginLimit))
     ));
     let limits = Limits::new(straumr_proxy::HandshakeBudget {
         head_bytes: 16 << 20,
@@ -865,10 +881,10 @@ fn no_new_leg_after_the_last_byte_of_the_budget() {
         None,
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         drive(&mut Script::new(ok), &mut handshake).unwrap(),
         Progress::Open
-    );
+    ));
 }
 
 #[test]
@@ -1035,7 +1051,7 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
             );
             assert_eq!(handshake.step(), Step::Failed);
         } else {
-            assert_eq!(result.unwrap(), Progress::Open);
+            assert!(matches!(result.unwrap(), Progress::Open));
             assert_eq!(io.rest(), b"tunnel");
         }
     }
@@ -1150,10 +1166,13 @@ fn a_driver_goes_on_where_the_stream_was_not_ready() {
     for _ in 0..5 {
         assert!(matches!(
             drive(&mut io, &mut handshake),
-            Err(Error::NotReady(_))
+            Ok(Progress::NotReady(_))
         ));
     }
-    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+    assert!(matches!(
+        drive(&mut io, &mut handshake).unwrap(),
+        Progress::Open
+    ));
     assert_eq!(
         io.written.windows(8).filter(|w| w == b"CONNECT ").count(),
         1
@@ -1239,7 +1258,10 @@ fn socks5_login_replies_of_either_version_are_read() {
     for version in [1, 5] {
         let mut io = Script::new([5, 2, version, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         let mut login = shake("socks5h://u:p@p", "https://o.x/");
-        assert_eq!(drive(&mut io, &mut login).unwrap(), Progress::Open);
+        assert!(matches!(
+            drive(&mut io, &mut login).unwrap(),
+            Progress::Open
+        ));
         assert!(login.accepted());
 
         let mut io = Script::new([5, 2, version, 1]);
@@ -1254,7 +1276,10 @@ fn socks4a_marker_addresses_include_the_name_after_the_user() {
     for ip in ["0.0.0.1", "0.0.0.255"] {
         let mut login = shake("socks4a://u@p", &format!("http://{ip}/"));
         let mut io = Script::new([0, 90, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(drive(&mut io, &mut login).unwrap(), Progress::Open);
+        assert!(matches!(
+            drive(&mut io, &mut login).unwrap(),
+            Progress::Open
+        ));
         assert_eq!(&io.written[8..], format!("u\0{ip}\0").as_bytes());
     }
 }

@@ -222,7 +222,7 @@ fn guide_http_core() {
     let l = Limits::new();
     let c = Config::new();
     let (resets, controls) = (c.get_reset_budget(), c.get_control_budget());
-    assert_eq!(c.get_request_limits(), l);
+    assert_eq!(c.get_message_limits(), l);
     assert!(!c.get_auto_release() && !c.get_connect_protocol());
     tables(
         "http-core",
@@ -284,7 +284,7 @@ fn guide_http_core() {
             (
                 "| HTTP/2 setting | Default | What determines it |",
                 &[
-                    (method!(Config::request_limits), "`Limits::new()`".into()),
+                    (method!(Config::message_limits), "`Limits::new()`".into()),
                     (
                         method!(Config::try_max_concurrent_streams),
                         c.get_max_concurrent_streams().to_string(),
@@ -383,22 +383,22 @@ fn guide_http_core_dependent_defaults() {
     }
 
     let c = Config::new();
-    let small = c.request_limits(l.try_with_max_header_bytes(200).unwrap());
-    let large = c.request_limits(l.try_with_max_header_bytes(1 << 20).unwrap());
+    let small = c.message_limits(l.try_with_max_header_bytes(200).unwrap());
+    let large = c.message_limits(l.try_with_max_header_bytes(1 << 20).unwrap());
     let list = |c: Config| c.get_max_header_list_size();
     for limits in [
         l,
         l.try_with_max_trailer_bytes(16 << 20).unwrap(),
         Limits::ceilings(),
     ] {
-        let size = list(c.request_limits(limits));
+        let size = list(c.message_limits(limits));
         straumr_server::web::Http2::default()
             .try_max_header_list_size(size)
             .unwrap();
     }
     assert!(list(small) < list(c) && list(c) < list(large));
     assert_eq!(
-        c.request_limits(l.with_max_interim(1)).get_max_interim(),
+        c.message_limits(l.with_max_interim(1)).get_max_interim(),
         16
     );
     for (size, block, continuations) in [(100, 64 << 10, 36), (1 << 20, 1 << 20, 96)] {
@@ -1131,7 +1131,7 @@ async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
     let target = Target::parse("http://example.invalid/").unwrap();
     assert!(matches!(
         resolver.lookup(&target),
-        Err(straumr_proxy::Error::Unsupported(
+        Err(straumr_proxy::LookupError::Unsupported(
             UnsupportedFeature::BlockingClock
         ))
     ));

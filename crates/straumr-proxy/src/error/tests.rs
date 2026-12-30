@@ -1,13 +1,16 @@
 use super::*;
+use crate::{
+    ConnectFailure as F, HandshakeError as H, LookupError as Error, RouteError as R, RouteTaken,
+};
 
 #[test]
 fn reachability_for_route_selection_and_pac_fetches() {
     let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
     let dial = |target| {
-        move |source| Error::Dial {
+        move |source| R::Dial {
             target,
             step: DialStep::Connect,
-            source,
+            source: crate::DialFailure::new(source),
         }
     };
     let (origin_dial, proxy_dial) = (dial(DialTarget::Origin), dial(DialTarget::Proxy));
@@ -23,83 +26,73 @@ fn reachability_for_route_selection_and_pac_fetches() {
         ),
         (proxy_dial(DialError::Local(broken())), false),
         (origin_dial(DialError::Local(broken())), false),
-        (Error::Io(broken()), true),
+        (R::Handshake(H::Io(broken())), true),
         (
-            Error::Timeout {
-                step: ConnectStep::Handshake,
+            R::Timeout {
+                step: RouteStep::Handshake,
                 limit: TimeLimit::Connector,
-                shared_out: false,
                 waiting: None,
             },
             true,
         ),
-        (Error::Closed, true),
+        (R::Handshake(H::Closed), true),
         (
-            Error::ProxyTls {
+            R::ProxyTls {
                 source: broken(),
                 fault: ProxyTlsFault::Transport,
             },
             true,
         ),
         (
-            Error::ProxyTls {
+            R::ProxyTls {
                 source: broken(),
                 fault: ProxyTlsFault::Certificate,
             },
             false,
         ),
         (
-            Error::ProxyTls {
+            R::ProxyTls {
                 source: broken(),
                 fault: ProxyTlsFault::Handshake,
             },
             false,
         ),
         (
-            Error::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
+            R::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
             false,
         ),
-        (Error::OriginTls(broken()), false),
+    ] {
+        assert_eq!(error.unreachable(), unreachable, "{error:?}");
+    }
+    for (error, unreachable) in [
+        (H::LoginProvider(H::Io(broken()).into()), false),
+        (H::AuthenticationRequired, false),
+        (H::HeaderRejected, false),
+        (H::ExchangeRejected, false),
+        (H::AuthenticationRejected { remembered: false }, false),
         (
-            Error::OriginTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
-            false,
-        ),
-        (Error::LoginProvider(Error::Io(broken()).into()), false),
-        (Error::AuthenticationRequired, false),
-        (Error::HeaderRejected, false),
-        (Error::ExchangeRejected, false),
-        (Error::AuthenticationRejected { remembered: false }, false),
-        (
-            Error::LoginDenied {
+            H::LoginDenied {
                 identity: crate::LoginIdentity::INDEPENDENT,
                 cause: broken().into(),
             },
             false,
         ),
-        (Error::NotReady(broken()), false),
         (
-            Error::Refused {
+            H::Refused {
                 status: straumr_http_core::status::BAD_GATEWAY,
             },
             false,
         ),
         (
-            Error::Socks(SocksReply::V5(
+            H::Socks(SocksReply::V5(
                 straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
             )),
             false,
         ),
-        (Error::Protocol(ProxyViolation::ReplyTooLong), false),
-        (Error::InvalidConnect(UsageError::ReservedHeader), false),
-        (
-            Error::InvalidEnvironment(crate::VariableProblem {
-                variable: crate::ProxyVariable::new("HTTP_PROXY"),
-                slot: crate::RouteSlot::Http,
-                cause: crate::SettingCause::Encoding,
-            }),
-            false,
-        ),
+        (H::Protocol(ProxyViolation::ReplyTooLong), false),
+        (H::InvalidConnect(UsageError::ReservedHeader), false),
     ] {
+        let error = R::Handshake(error);
         assert_eq!(error.unreachable(), unreachable, "{error:?}");
     }
 }
@@ -118,25 +111,6 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     let foreign = || io::Error::other(MARKER);
     for error in [
         lookup(PacFailureCause::Discovery(WpadFailure::Hostname(foreign()))),
-        Error::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
-        Error::OriginTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
-        Error::OriginTls(foreign()),
-        Error::ProxyTls {
-            source: foreign(),
-            fault: ProxyTlsFault::Handshake,
-        },
-        Error::Io(foreign()),
-        Error::Dial {
-            target: DialTarget::Proxy,
-            step: DialStep::Connect,
-            source: DialError::Local(foreign()),
-        },
-        Error::LoginProvider(foreign().into()),
-        Error::LoginDenied {
-            identity: crate::LoginIdentity::INDEPENDENT,
-            cause: foreign().into(),
-        },
-        Error::NotReady(foreign()),
         Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
             program: SettingsHelper::Nmcli,
             cause: SettingsProgramFailure::Spawn(foreign()),
@@ -176,13 +150,57 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         let wrapped = io::Error::from(error);
         assert!(!format!("{wrapped:?}").contains(MARKER));
     }
-    let known = Error::OriginTls(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+    for error in [
+        R::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
+        R::ProxyTls {
+            source: foreign(),
+            fault: ProxyTlsFault::Handshake,
+        },
+        R::Dial {
+            target: DialTarget::Proxy,
+            step: DialStep::Connect,
+            source: crate::DialFailure::new(DialError::Local(foreign())),
+        },
+        R::Handshake(H::Io(foreign())),
+        R::Handshake(H::LoginProvider(foreign().into())),
+        R::Handshake(H::LoginDenied {
+            identity: crate::LoginIdentity::INDEPENDENT,
+            cause: foreign().into(),
+        }),
+    ] {
+        assert!(!format!("{error:?} {error:#?} {error}").contains(MARKER));
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(!format!("{:?}", io::Error::from(error)).contains(MARKER));
+    }
+    for failure in [
+        F::OriginTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
+        F::OriginTls {
+            route: RouteTaken::Direct,
+            source: foreign(),
+        },
+    ] {
+        assert!(!format!("{failure:?} {failure:#?} {failure}").contains(MARKER));
+        assert!(std::error::Error::source(&failure).is_some());
+        assert!(
+            !format!(
+                "{:?}",
+                io::Error::from(crate::ConnectError::before(failure))
+            )
+            .contains(MARKER)
+        );
+    }
+    let known = F::OriginTls {
+        route: RouteTaken::Direct,
+        source: io::Error::other(straumr_tls::tls::Error::BadRecordMac),
+    };
     assert_eq!(
         known.tls(),
         Some((TlsPeer::Origin, &straumr_tls::tls::Error::BadRecordMac))
     );
     assert!(format!("{known:?}").contains("BadRecordMac"));
-    let unowned = Error::Io(io::Error::other(straumr_tls::tls::Error::BadRecordMac));
+    let unowned = R::Handshake(H::Io(io::Error::other(
+        straumr_tls::tls::Error::BadRecordMac,
+    )));
     assert_eq!(unowned.tls(), None);
 }
 
@@ -259,8 +277,13 @@ fn a_failure_of_a_worker_reads_well_wherever_it_is() {
 fn a_message_does_not_repeat_its_source() {
     use straumr_http_core::PeerError;
     for error in [
+        H::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
+        H::Entropy(straumr_crypto::rng::RngError::Unavailable),
+    ] {
+        check(&R::Handshake(error));
+    }
+    for error in [
         Error::InvalidConnect(UsageError::ReservedHeader),
-        Error::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
         Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(
             NativeSettingsFailure::Store(5),
         ))),
@@ -268,7 +291,6 @@ fn a_message_does_not_repeat_its_source() {
             root: None,
             cause: FileFailure::Read(io::ErrorKind::TimedOut.into()),
         },
-        Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
         lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12180))),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
             SettingsProgramFailure::Spawn(io::ErrorKind::PermissionDenied.into()),
@@ -292,7 +314,9 @@ fn a_message_does_not_repeat_its_source() {
             WorkerFailure::Start(io::ErrorKind::WouldBlock.into()),
         ))),
     ] {
-        let mut link: &dyn std::error::Error = &error;
+        check(&error);
+    }
+    fn check(mut link: &dyn std::error::Error) {
         while let Some(source) = link.source() {
             let (this, below) = (link.to_string(), source.to_string());
             assert!(!this.contains(&below), "{this} / {below}");
@@ -303,14 +327,20 @@ fn a_message_does_not_repeat_its_source() {
 
 #[test]
 fn a_provider_failure_keeps_its_own_stage_even_with_a_nested_connection_error() {
-    let origin = Error::OriginTls(io::Error::other("private"));
+    let origin = F::OriginTls {
+        route: RouteTaken::Direct,
+        source: io::Error::other("private"),
+    };
     assert_eq!(origin.step(), Some(ConnectStep::OriginTls));
-    let nested = crate::ConnectError::without_route(origin);
-    let provider = Error::LoginProvider(Box::new(nested));
-    assert_eq!(provider.step(), Some(ConnectStep::Login));
+    let nested = crate::ConnectError::before(origin);
+    let provider = R::Handshake(H::LoginProvider(Box::new(nested)));
+    assert_eq!(provider.step(), Some(RouteStep::Login));
     assert!(provider.tls().is_none());
     assert!(!format!("{provider:?} {provider}").contains("private"));
-    assert_eq!(Error::MissingEngine.step(), Some(ConnectStep::Routes));
+    assert_eq!(
+        F::Lookup(Error::MissingEngine).step(),
+        Some(ConnectStep::Routes)
+    );
 }
 
 #[test]
@@ -351,25 +381,75 @@ fn settings_messages_name_the_source_field_and_reason() {
 #[test]
 fn tls_setup_is_invalid_input_for_either_peer() {
     for error in [
-        Error::OriginTlsSetup(
-            straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into(),
-        ),
-        Error::ProxyTlsSetup(
-            straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into(),
-        ),
+        F::OriginTlsSetup(straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into()),
+        F::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into()),
     ] {
-        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            io::Error::from(crate::ConnectError::before(error)).kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
 
 #[test]
-fn a_reader_cannot_attribute_local_login_failures_to_the_settings() {
-    for error in [
-        Error::LoginProvider(io::Error::other("provider").into()),
-        Error::DigestCountExhausted,
-        Error::LoginCapacity,
-        Error::LookupCapacity,
+fn a_reader_cannot_attribute_local_capacity_failures_to_the_settings() {
+    assert_eq!(
+        Error::SystemRead(Arc::new(Error::LookupCapacity)).says(),
+        Says::Here
+    );
+}
+
+#[test]
+fn a_login_failure_names_the_operation_and_ends_the_search() {
+    use straumr_diagnostics::ProxyRouteFailure as Cause;
+    for (failure, cause) in [
+        (H::AuthenticationRequired, Cause::AuthenticationRequired),
+        (
+            H::AuthenticationRejected { remembered: true },
+            Cause::PasswordRejected { remembered: true },
+        ),
+        (H::HeaderRejected, Cause::HeaderRejected),
+        (H::ExchangeRejected, Cause::ExchangeRejected),
+        (
+            H::LoginProvider(io::Error::other("private").into()),
+            Cause::LoginProvider,
+        ),
+        (H::LoginCapacity, Cause::LoginCapacity),
+        (H::DigestCountExhausted, Cause::DigestCountExhausted),
     ] {
-        assert_eq!(Error::SystemRead(Arc::new(error)).says(), Says::Here);
+        let assessment = R::Handshake(failure).assess();
+        assert_eq!(assessment.cause, cause);
+        assert_eq!(assessment.step, Some(RouteStep::Login));
+        assert!(matches!(assessment.retry, Retry::Final));
     }
+}
+
+#[test]
+fn a_target_and_an_invalid_setting_have_different_lookup_causes() {
+    use straumr_diagnostics::ProxyLookupFailure as Cause;
+    for (input, cause) in [
+        (InvalidInput::EmptyRouteList, Cause::EmptyRoutes),
+        (InvalidInput::ProxyHost, Cause::InvalidSettings),
+        (InvalidInput::TargetHost, Cause::InvalidTarget),
+    ] {
+        assert_eq!(Error::Invalid(input).cause(), cause);
+    }
+}
+
+#[test]
+fn a_refusal_keeps_its_code_in_both_reports() {
+    use super::stage::HandshakeFault;
+    use straumr_diagnostics::ProxyRouteFailure as Cause;
+    let status = straumr_http_core::status::BAD_GATEWAY;
+    let (assessment, fault) = H::Refused { status }.assess();
+    assert_eq!(
+        assessment.cause,
+        Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(502))
+    );
+    assert_eq!(fault, HandshakeFault::Refused(status));
+    let code = straumr_diagnostics::Socks5Reply::decode(3).unwrap_err();
+    let reply = SocksReply::V5(code);
+    let (assessment, fault) = H::Socks(reply).assess();
+    assert_eq!(assessment.cause, Cause::Socks5Refusal(code));
+    assert_eq!(fault, HandshakeFault::Socks(reply));
 }

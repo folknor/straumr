@@ -2,7 +2,7 @@ use super::*;
 use std::io::{self, Read, Write};
 use straumr_http::{ErrorKind, TlsPeer};
 use straumr_proxy::{
-    Error, Exchange, LoginError, LoginProvider, LoginScheme, Proxy, ProxyTlsFault,
+    Exchange, LoginError, LoginProvider, LoginScheme, Proxy, ProxyTlsFault, RouteError as Error,
 };
 use straumr_tls::{
     TlsStream,
@@ -169,7 +169,9 @@ struct Elsewhere;
 impl Elsewhere {
     fn failure(proxy: &Proxy) -> Error {
         if proxy.host() == "localhost" {
-            return Error::AuthenticationRejected { remembered: false };
+            return straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false },
+            );
         }
         Error::ProxyTls {
             source: io::Error::other(TlsError::BadRecordMac),
@@ -210,7 +212,10 @@ fn what_a_login_provider_meets_elsewhere_is_not_about_this_proxy() {
             assert_eq!(error.kind(), ours, "{error:?}");
             assert_eq!(error.tls(), None);
             let own = own(&error).unwrap();
-            let Error::LoginProvider(cause) = own else {
+            let straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::LoginProvider(
+                cause,
+            )) = own
+            else {
                 panic!("{own:?}")
             };
             assert!(cause.is::<Error>());

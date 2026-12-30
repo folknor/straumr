@@ -458,14 +458,14 @@ fn forwarded(partial: bool, basic: bool) {
     }
     impl Network for Sink {
         fn lookup(&self, _: Lookup) -> Looking {
-            Box::pin(async { Ok(Found::ByName) })
+            Looking::local(async { Ok(Found::ByName) })
         }
         fn connect(&self, _: Dial) -> Dialling {
             let peer = Self {
                 partial: self.partial,
                 seen: Arc::clone(&self.seen),
             };
-            Box::pin(async { Ok(NetworkStream::new(peer)) })
+            Dialling::local(async { Ok(NetworkStream::new(peer)) })
         }
     }
     impl AsyncRead for Sink {

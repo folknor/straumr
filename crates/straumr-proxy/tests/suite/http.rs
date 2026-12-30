@@ -38,9 +38,12 @@ fn explicit(proxy: &str) -> Resolver {
     .unwrap()
 }
 /// What the connector says ended it.
-fn own(error: &straumr_http::Error) -> Option<&straumr_proxy::Error> {
+fn own(error: &straumr_http::Error) -> Option<&straumr_proxy::RouteError> {
+    connection(error)?.route_error()
+}
+fn connection(error: &straumr_http::Error) -> Option<&ConnectError> {
     let source = std::error::Error::source(error)?;
-    Some(source.downcast_ref::<ConnectError>()?.error())
+    source.downcast_ref::<ConnectError>()
 }
 fn contains(log: &Log, text: &str) -> bool {
     let text = text.as_bytes();
@@ -152,10 +155,10 @@ fn origin_certificates_and_address_overrides() {
         error
     };
     let cause = |error: &straumr_http::Error| {
-        let source = own(error);
+        let source = connection(error).map(ConnectError::error);
         let io = match source {
-            Some(straumr_proxy::Error::OriginTls(io)) => io,
-            Some(straumr_proxy::Error::OriginTlsSetup(setup)) => {
+            Some(straumr_proxy::ConnectFailure::OriginTls { source: io, .. }) => io,
+            Some(straumr_proxy::ConnectFailure::OriginTlsSetup(setup)) => {
                 let straumr_http::TlsSetupError::Roots(roots) = setup.as_ref() else {
                     panic!("{setup:?}")
                 };
@@ -591,7 +594,7 @@ fn a_dial_that_fails_is_named_as_without_a_proxy() {
 /// none.
 #[test]
 fn plain_http_never_runs_out_of_time_in_tls() {
-    use straumr_proxy::{ConnectStep, Error};
+    use straumr_proxy::{ConnectFailure, ConnectStep};
     let c = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit("http://127.0.0.1:9"))
@@ -605,7 +608,11 @@ fn plain_http_never_runs_out_of_time_in_tls() {
         ("https://o.test/", ConnectStep::OriginTls),
     ] {
         let error = c.send(Request::get(url).unwrap()).err().unwrap();
-        let named = matches!(own(&error), Some(Error::Timeout { step, .. }) if *step == expected);
+        let failure = connection(&error).unwrap().error();
+        let named = matches!(
+            failure,
+            ConnectFailure::LookupTimeout(_) | ConnectFailure::OriginSetupTimeout(_)
+        ) && failure.step() == Some(expected);
         assert!(named, "{url} {error:?}");
     }
 }

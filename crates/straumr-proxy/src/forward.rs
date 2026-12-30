@@ -3,11 +3,11 @@
 pub(crate) mod adapter;
 #[cfg(feature = "http-connector")]
 use crate::{
-    Error,
+    HandshakeError as Error,
     auth::{Attempt, Disclosure, Nonces, Prepared, Seen},
     logins::Permit,
 };
-use crate::{Proxy, ProxyConnector, Result};
+use crate::{HandshakeResult as Result, Proxy, ProxyConnector};
 #[cfg(feature = "http-connector")]
 use futures_lite::{AsyncRead, AsyncWrite};
 #[cfg(feature = "http-connector")]
@@ -428,7 +428,7 @@ mod tests {
                         straumr_http::Dispatch::Sent
                     )
                     .result(),
-                Err(Error::Invalid(crate::InvalidInput::BasicCredentials))
+                Err(Error::Invalid(crate::HandshakeInput::BasicCredentials))
             ));
         });
     }
@@ -467,7 +467,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(Error::Invalid(crate::InvalidInput::DigestCredentials))
+                    Err(Error::Invalid(crate::HandshakeInput::DigestCredentials))
                 ));
             }
         }

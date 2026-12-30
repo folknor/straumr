@@ -165,7 +165,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
                 straumr_http::Deadline::Never,
             ))),
         ),
-        ("proxy", Box::new(straumr_proxy::Error::Io(make()))),
+        ("proxy", Box::new(straumr_proxy::HandshakeError::Io(make()))),
         ("ws", Box::new(ws::Error::from(make()))),
         ("server", Box::new(straumr_server::BodyError::Io(shared()))),
         (
@@ -557,10 +557,10 @@ fn an_answer_that_does_not_come() {
                 format!("CONNECT {} HTTP/1.1", &url["http://".len()..]),
             ];
             assert_eq!(lines[lines.len() - 2..], asked);
-            let closed = cause::<straumr_proxy::Error>(&dialled);
+            let closed = cause::<straumr_proxy::HandshakeError>(&dialled);
             assert!(
                 matches!(&dialled, ws::DialError::Connector(_))
-                    && matches!(closed, Some(straumr_proxy::Error::Closed)),
+                    && matches!(closed, Some(straumr_proxy::HandshakeError::Closed)),
                 "{dialled:?}"
             );
         } else {
@@ -609,9 +609,13 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
             .unwrap()
             .downcast_ref::<straumr_proxy::ConnectError>()
             .unwrap();
-        match source.error() {
-            straumr_proxy::Error::AuthenticationRequired => assert_eq!(status, 407),
-            straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
+        match source.route_error().unwrap() {
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired,
+            ) => assert_eq!(status, 407),
+            straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused {
+                status: code,
+            }) => assert_eq!(code.as_u16(), status),
             other => panic!("unexpected proxy cause {other:?}"),
         }
         peer.finish().unwrap();
@@ -648,7 +652,7 @@ fn a_proxy_that_wants_a_login() {
         assert!(
             matches!(
                 cause(&failure),
-                Some(straumr_proxy::Error::AuthenticationRequired)
+                Some(straumr_proxy::HandshakeError::AuthenticationRequired)
             ),
             "{way} {failure:?}"
         );

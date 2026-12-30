@@ -1,5 +1,5 @@
 //! Which way a connection took, and what went wrong on the ways before it.
-use crate::{Error, ProxyAddress, Route};
+use crate::{ConnectStep, LookupError, ProxyAddress, Route, RouteError, TimeLimit};
 use std::{fmt, io, sync::Arc};
 use straumr_http::TlsPeer;
 
@@ -24,7 +24,7 @@ impl From<&Route> for RouteTaken {
 #[non_exhaustive]
 pub struct FailedRoute {
     pub route: RouteTaken,
-    pub error: Error,
+    pub error: RouteError,
 }
 
 /// The route that a connection has, and those that were tried before it.
@@ -41,56 +41,185 @@ impl Way {
         self,
         result: io::Result<crate::BlockingTunnel>,
     ) -> Result<crate::BlockingTunnel, ConnectError> {
-        result.map_err(|error| self.failed(Error::BlockingSetup(error)))
+        result.map_err(|error| self.failed(RouteError::BlockingSetup(error)))
     }
-    pub fn failed(self, error: Error) -> ConnectError {
-        ConnectError::new(error, Some(self.route), self.others)
+    pub fn failed(self, error: impl Into<RouteError>) -> ConnectError {
+        ConnectError::new(
+            ConnectFailure::Route(FailedRoute {
+                route: self.route,
+                error: error.into(),
+            }),
+            self.others,
+        )
+    }
+}
+
+/// The operation that stopped the connector. Only a tried route carries a route identity.
+#[non_exhaustive]
+pub enum ConnectFailure {
+    Lookup(LookupError),
+    LookupTimeout(TimeLimit),
+    BeforeNextRoute(TimeLimit),
+    EmptyPlan,
+    ProxyTlsSetup(Arc<straumr_http::TlsSetupError>),
+    OriginTlsSetup(Arc<straumr_http::TlsSetupError>),
+    OriginSetupTimeout(TimeLimit),
+    Route(FailedRoute),
+    OriginTls {
+        route: RouteTaken,
+        source: io::Error,
+    },
+    OriginTimeout {
+        route: RouteTaken,
+        limit: TimeLimit,
+    },
+}
+impl ConnectFailure {
+    pub fn step(&self) -> Option<ConnectStep> {
+        match self {
+            Self::Route(f) => f.error.step().map(ConnectStep::Route),
+            Self::Lookup(_) | Self::LookupTimeout(_) | Self::BeforeNextRoute(_) => {
+                Some(ConnectStep::Routes)
+            }
+            Self::EmptyPlan => None,
+            Self::ProxyTlsSetup(_) => Some(ConnectStep::Route(crate::RouteStep::ProxyTls)),
+            Self::OriginTlsSetup(_)
+            | Self::OriginSetupTimeout(_)
+            | Self::OriginTimeout { .. }
+            | Self::OriginTls { .. } => Some(ConnectStep::OriginTls),
+        }
+    }
+    pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
+        match self {
+            Self::OriginTls { source, .. } => {
+                Some((TlsPeer::Origin, straumr_tls::tls::Error::of(source)?))
+            }
+            Self::Lookup(e) => e.tls(),
+            Self::Route(f) => f.error.tls(),
+            _ => None,
+        }
+    }
+    pub(crate) fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Lookup(e) => e.io_kind(),
+            Self::Route(f) => f.error.io_kind(),
+            Self::LookupTimeout(_)
+            | Self::BeforeNextRoute(_)
+            | Self::OriginTimeout { .. }
+            | Self::OriginSetupTimeout(_) => io::ErrorKind::TimedOut,
+            Self::ProxyTlsSetup(_) | Self::OriginTlsSetup(_) => io::ErrorKind::InvalidInput,
+            Self::EmptyPlan | Self::OriginTls { .. } => io::ErrorKind::Other,
+        }
+    }
+}
+impl fmt::Debug for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OriginTls { source, route } => f
+                .debug_struct("OriginTls")
+                .field("route", route)
+                .field("source", &straumr_http::SafeDebug(source))
+                .finish(),
+            Self::Route(failed) => failed.fmt(f),
+            Self::Lookup(e) => e.fmt(f),
+            Self::OriginTimeout { route, limit } => f
+                .debug_tuple("OriginTimeout")
+                .field(route)
+                .field(limit)
+                .finish(),
+            Self::OriginSetupTimeout(limit) => {
+                f.debug_tuple("OriginSetupTimeout").field(limit).finish()
+            }
+            Self::LookupTimeout(limit) => f.debug_tuple("LookupTimeout").field(limit).finish(),
+            Self::BeforeNextRoute(limit) => f.debug_tuple("BeforeNextRoute").field(limit).finish(),
+            Self::OriginTlsSetup(e) => f.debug_tuple("OriginTlsSetup").field(e).finish(),
+            Self::ProxyTlsSetup(e) => f.debug_tuple("ProxyTlsSetup").field(e).finish(),
+            Self::EmptyPlan => f.write_str("EmptyPlan"),
+        }
+    }
+}
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lookup(_) => "proxy route lookup failed",
+            Self::LookupTimeout(_) => "the time ran out looking up proxy routes",
+            Self::BeforeNextRoute(_) => "the time ran out before the next route could be tried",
+            Self::EmptyPlan => "proxy connector bug: empty plan",
+            Self::ProxyTlsSetup(_) => "the TLS settings for the proxy cannot be used",
+            Self::OriginTlsSetup(_) => "the TLS settings for the origin cannot be used",
+            Self::OriginSetupTimeout(_) => "the time ran out preparing TLS for the origin",
+            Self::OriginTimeout { .. } => "the time ran out negotiating TLS with the origin",
+            Self::OriginTls { .. } => "TLS to the origin failed",
+            Self::Route(failed) => match failed.route {
+                RouteTaken::Direct => "the direct connection failed",
+                RouteTaken::Proxy(_) => "the connection through the proxy failed",
+            },
+        })
+    }
+}
+impl std::error::Error for ConnectFailure
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Lookup(e) => Some(e),
+            Self::Route(f) => Some(&f.error),
+            Self::OriginTls { source, .. } => Some(source),
+            Self::OriginTlsSetup(e) | Self::ProxyTlsSetup(e) => Some(e.as_ref()),
+            Self::OriginTimeout { .. }
+            | Self::LookupTimeout(_)
+            | Self::BeforeNextRoute(_)
+            | Self::OriginSetupTimeout(_)
+            | Self::EmptyPlan => None,
+        }
     }
 }
 
 /// Why no connection to a target was opened, or why one failed that had just been
 /// opened.
 ///
-/// The `source()` is [`Self::error`], what ended the attempt. `Display` names no
-/// host. Inspect the routes explicitly for proxy addresses.
+/// The source is the cause of [`Self::error`], when it has one. `Display` names
+/// no host. Inspect the routes explicitly for proxy addresses.
 pub struct ConnectError(Box<Inner>);
 
 struct Inner {
-    error: Error,
-    route: Option<RouteTaken>,
+    error: ConnectFailure,
     others: Arc<Vec<FailedRoute>>,
 }
-
 impl ConnectError {
-    pub(crate) fn new(
-        error: Error,
-        route: Option<RouteTaken>,
-        others: Arc<Vec<FailedRoute>>,
-    ) -> Self {
-        Self(Box::new(Inner {
-            error,
-            route,
-            others,
-        }))
+    pub(crate) fn new(error: ConnectFailure, others: Arc<Vec<FailedRoute>>) -> Self {
+        Self(Box::new(Inner { error, others }))
     }
-    /// Before any route was chosen.
-    pub(crate) fn without_route(error: Error) -> Self {
-        Self::new(error, None, Arc::default())
+    pub(crate) fn before(error: ConnectFailure) -> Self {
+        Self::new(error, Arc::default())
     }
-
+    pub(crate) fn lookup(error: LookupError) -> Self {
+        Self::before(ConnectFailure::Lookup(error))
+    }
     /// What ended the attempt.
-    pub fn error(&self) -> &Error {
+    pub fn error(&self) -> &ConnectFailure {
         &self.0.error
     }
-    /// The same without the route and the other ones.
-    pub fn into_error(self) -> Error {
+    /// Keep the deciding failure and its route, discarding the other attempts.
+    pub fn into_error(self) -> ConnectFailure {
         self.0.error
     }
-    /// The route that [`Self::error`] is about. `None` if it is about no single one:
-    /// the lookup of the routes failed, or the time was over before the next could
-    /// be tried.
+    /// The error of the deciding route, if it was an attempt that failed.
+    pub fn route_error(&self) -> Option<&RouteError> {
+        match self.error() {
+            ConnectFailure::Route(f) => Some(&f.error),
+            _ => None,
+        }
+    }
+    /// The selected route, including when TLS with the origin failed over it.
     pub fn route(&self) -> Option<&RouteTaken> {
-        self.0.route.as_ref()
+        match self.error() {
+            ConnectFailure::Route(f) => Some(&f.route),
+            ConnectFailure::OriginTimeout { route, .. }
+            | ConnectFailure::OriginTls { route, .. } => Some(route),
+            _ => None,
+        }
     }
     /// The other routes that failed, in the order in which they were tried. Most often all
     /// came before the one that [`Self::error`] is about. One that comes after it either
@@ -100,7 +229,7 @@ impl ConnectError {
     pub fn others(&self) -> &[FailedRoute] {
         &self.0.others
     }
-    /// As [`Error::tls`] of [`Self::error`].
+    /// As [`ConnectFailure::tls`] of [`Self::error`].
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
         self.0.error.tls()
     }
@@ -109,7 +238,6 @@ impl fmt::Debug for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectError")
             .field("error", &self.0.error)
-            .field("route", &self.0.route)
             .field("other_attempts", &self.0.others.len())
             .finish()
     }
@@ -117,12 +245,7 @@ impl fmt::Debug for ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let others = self.0.others.len();
-        f.write_str(match self.0.route {
-            None if others == 0 => "no route to the target could be tried",
-            None => "no further route to the target could be tried",
-            Some(RouteTaken::Direct) => "the direct connection failed",
-            Some(RouteTaken::Proxy(_)) => "the connection through the proxy failed",
-        })?;
+        self.0.error.fmt(f)?;
         match others {
             0 => Ok(()),
             1 => f.write_str(", and so did another one"),
@@ -135,7 +258,7 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0.error)
+        self.0.error.source()
     }
 }
 /// With the kind that [`ConnectError::error`] has, and all of this as the payload.

@@ -5,7 +5,8 @@ use super::load::{Judged, Loaded, load_source};
 
 use super::Runtime;
 use crate::{
-    Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy,
+    LookupError as Error, LookupResult as Result, PacFailureCause as Cause, ScriptFailure, Target,
+    TlsPolicy,
     pac::{Pac, PortableSource as Source, parse_pac_result},
     system::HelperEnvironment,
     tuning::pac as limits,

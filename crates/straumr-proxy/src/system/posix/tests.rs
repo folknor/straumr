@@ -93,7 +93,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     ] {
         assert!(matches!(
             query(failed),
-            Err(crate::Error::SettingsProgram {
+            Err(crate::LookupError::SettingsProgram {
                 cause: crate::SettingsProgramFailure::Exit(Some(2)),
                 ..
             })
@@ -106,7 +106,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     ));
     assert!(matches!(
         query(vec![(Gsettings, &gnome, signal)]),
-        Err(crate::Error::SettingsProgram {
+        Err(crate::LookupError::SettingsProgram {
             program: Gsettings,
             cause: crate::SettingsProgramFailure::Exit(None)
         })
@@ -224,7 +224,7 @@ fn vanished_profiles_restart_from_the_active_list_once() {
     for lost in [1, 2] {
         let mut calls = 0;
         let missing = || {
-            Err(crate::Error::SettingsProgram {
+            Err(crate::LookupError::SettingsProgram {
                 program: crate::SettingsHelper::Nmcli,
                 cause: crate::SettingsProgramFailure::Exit(Some(10)),
             })
@@ -267,7 +267,7 @@ fn missing_profiles_retry_once_and_other_exits_are_final() {
             if args.last() == Some(&"--active") {
                 return Ok(Some(Zeroizing::new("vpn".to_owned())));
             }
-            Err(crate::Error::SettingsProgram {
+            Err(crate::LookupError::SettingsProgram {
                 program: crate::SettingsHelper::Nmcli,
                 cause: crate::SettingsProgramFailure::Exit(Some(code)),
             })
@@ -314,7 +314,7 @@ fn a_locked_kde_file_ends_the_reading() {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
-    use crate::{Error, FileFailure as Failure, Resolver};
+    use crate::{FileFailure as Failure, LookupError as Error, Resolver};
     use std::time::Duration;
     let scratch = straumr_test_support::Scratch::new("kde-pipe");
     let file = scratch.path().join("kioslaverc");
@@ -381,7 +381,7 @@ fn kde_files_share_one_limit() {
     write(1, &half);
     assert!(matches!(
         read_kde(&roots, &end),
-        Err(crate::Error::KdeSettings {
+        Err(crate::LookupError::KdeSettings {
             root: Some(crate::DesktopRoot::Shared(1)),
             cause: Failure::TooLong
         })
@@ -389,7 +389,7 @@ fn kde_files_share_one_limit() {
     write(1, b"\xff");
     assert!(matches!(
         read_kde(&roots, &end),
-        Err(crate::Error::KdeSettings {
+        Err(crate::LookupError::KdeSettings {
             root: Some(crate::DesktopRoot::Shared(1)),
             cause: Failure::InvalidUtf8
         })
@@ -398,7 +398,7 @@ fn kde_files_share_one_limit() {
     std::fs::create_dir(dirs[1].join("kioslaverc")).unwrap();
     assert!(matches!(
         read_kde(&roots, &end),
-        Err(crate::Error::KdeSettings {
+        Err(crate::LookupError::KdeSettings {
             root: Some(crate::DesktopRoot::Shared(1)),
             cause: Failure::Read(_)
         })
@@ -426,7 +426,7 @@ fn an_unknown_mode_is_not_an_absent_one() {
         );
         assert!(matches!(
             settings.manual(&target),
-            Err(crate::Error::InvalidSystemSettings(of)) if of.origin == origin
+            Err(crate::LookupError::InvalidSystemSettings(of)) if of.origin == origin
         ));
     }
     for absent in ["", "\n\n", "--\n--\n--\n", "none\n\n\n"] {
@@ -876,7 +876,7 @@ fn via(s: &SystemSettings, url: &str) -> String {
     match s.manual(&Target::parse(url).unwrap()).as_deref() {
         Ok([Route::Direct]) => "direct".into(),
         Ok([Route::Proxy(proxy)]) => proxy.to_string(),
-        Err(crate::Error::InvalidSystemSettings(_)) => "refused".into(),
+        Err(crate::LookupError::InvalidSystemSettings(_)) => "refused".into(),
         other => panic!("{other:?}"),
     }
 }
@@ -1108,7 +1108,7 @@ fn a_proxy_for_ftp_alone_waits_for_the_other_sources() {
         Ok(Some(s.into()))
     };
     let none = || Ok(None);
-    let fails = || Err(crate::Error::MissingEngine);
+    let fails = || Err(crate::LookupError::MissingEngine);
     let gnome = empty(Origin::Gnome);
     let usable = crate::ProxySlot::from(crate::Proxy::parse("p").unwrap());
     for slot in [

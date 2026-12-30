@@ -3,7 +3,7 @@ mod connect;
 mod socks;
 
 use crate::{
-    Error, Proxy, Result, Target,
+    HandshakeError as Error, HandshakeResult as Result, Proxy, Target,
     auth::{LoginProvider, LoginVerdict, Nonces},
     secret::SecretBuf,
     tuning::handshake::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
@@ -83,9 +83,9 @@ impl Limits {
             login_requests,
         } = budget;
         let total = NonZeroUsize::new(total_bytes)
-            .ok_or(Error::Invalid(crate::InvalidInput::TotalLimit))?;
+            .ok_or(Error::Invalid(crate::HandshakeInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
-            .ok_or(Error::Invalid(crate::InvalidInput::LoginLimit))?;
+            .ok_or(Error::Invalid(crate::HandshakeInput::LoginLimit))?;
         let response = HttpLimits::for_head(head_bytes)
             .map_err(Error::InvalidLimit)?
             // The total bounds what is read. As a limit on the declared length it

@@ -7,7 +7,7 @@ mod files;
 use crate::support;
 use std::sync::Arc;
 use straumr_http::{BlockingClient, Config, Request};
-use straumr_proxy::{ConnectError, Error, HttpConnector, ProxyConnector, Resolver, Target};
+use straumr_proxy::{ConnectError, HttpConnector, ProxyConnector, Resolver, Target};
 use straumr_test_support::{child, proxy_child};
 use support::*;
 
@@ -66,8 +66,10 @@ fn get(connector: HttpConnector, url: &str) -> straumr_http::Result<String> {
 
 /// Whether the proxy's refusal was known, so that no password went out.
 fn remembered(error: &ConnectError) -> bool {
-    match error.error() {
-        Error::AuthenticationRejected { remembered } => *remembered,
+    match error.route_error().unwrap() {
+        straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::AuthenticationRejected { remembered },
+        ) => *remembered,
         error => panic!("{error:?}"),
     }
 }

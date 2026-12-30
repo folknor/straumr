@@ -36,7 +36,7 @@ pub(in crate::pac::script) fn search(
     runtime: &Runtime,
     tls: &TlsPolicy,
 ) -> Judged {
-    use straumr_diagnostics::{DiscoveryAction, DiscoveryCause as Why, DiscoveryStage as Stage};
+    use straumr_diagnostics::{DiscoveryAction, DiscoveryStage as Stage};
     let mut generation = crate::pac::Generation::default();
     for found in candidates {
         let (candidate, loaded) = match found {
@@ -67,38 +67,7 @@ pub(in crate::pac::script) fn search(
             }
             Loaded::Script(_) => {}
             Loaded::Failed(error) => {
-                let (stage, why) = match error.as_ref() {
-                    Cause::Discovery(input) => (
-                        match input {
-                            crate::WpadFailure::Hostname(_) => Stage::Hostname,
-                            crate::WpadFailure::Domain { .. } => Stage::Domain,
-                            crate::WpadFailure::Lease(_) => Stage::LeaseRead,
-                        },
-                        Why::Input,
-                    ),
-                    other => (
-                        at.map_or(Stage::Automatic, |a| a.0),
-                        match other {
-                            Cause::Fetch(fetch) => match fetch {
-                                PacFetchFailure::Location => Why::Location,
-                                PacFetchFailure::Deadline => Why::Deadline,
-                                PacFetchFailure::File(_) => Why::File,
-                                PacFetchFailure::Status(code) => {
-                                    Why::Status(straumr_diagnostics::HttpStatusCode(code.as_u16()))
-                                }
-                                PacFetchFailure::Redirect { .. } => Why::Redirect,
-                                PacFetchFailure::ContentCoding | PacFetchFailure::TooLong => {
-                                    Why::Content
-                                }
-                                PacFetchFailure::Http(_) => Why::Http,
-                            },
-                            Cause::Native(_) => Why::Native,
-                            Cause::Evaluate(_) => Why::Evaluation,
-                            Cause::Unreachable(_) => Why::Unreachable,
-                            Cause::Discovery(_) => unreachable!(),
-                        },
-                    ),
-                };
+                let (stage, why) = error.diagnostic(at.map_or(Stage::Automatic, |a| a.0));
                 generation.tell(None, stage, at.map(|a| a.1), why, DiscoveryAction::Fail);
             }
         }

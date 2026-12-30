@@ -19,10 +19,28 @@ use straumr_http::{
 };
 use straumr_time::Cutoff;
 
-/// What [`Network::lookup`] returns.
-pub type Looking = Pin<Box<dyn Future<Output = Result<Found, ResolutionError>> + Send>>;
-/// What [`Network::connect`] returns.
-pub type Dialling = Pin<Box<dyn Future<Output = Result<NetworkStream, DialError>> + Send>>;
+// A bare future does not say whose silence would end the attempt.
+macro_rules! operation {
+    ($name:ident, $value:ty, $error:ty) => {
+        pub struct $name(Pin<Box<dyn Future<Output = Result<$value, $error>> + Send>>);
+        impl $name {
+            /// Work on this side, including a queue or an immediate result.
+            pub fn local(
+                work: impl Future<Output = Result<$value, $error>> + Send + 'static,
+            ) -> Self {
+                Self(Box::pin(work))
+            }
+        }
+        impl Future for $name {
+            type Output = Result<$value, $error>;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.0.as_mut().poll(cx)
+            }
+        }
+    };
+}
+operation!(Looking, Found, ResolutionError);
+operation!(Dialling, NetworkStream, DialError);
 
 /// The network as a [`ProxyConnector`](crate::ProxyConnector) sees it: every lookup and
 /// every connection it makes goes through one. The default is [`SystemNetwork`]. Another
@@ -44,11 +62,11 @@ pub type Dialling = Pin<Box<dyn Future<Output = Result<NetworkStream, DialError>
 ///     S: futures_lite::AsyncRead + futures_lite::AsyncWrite + Unpin + Send + 'static,
 /// {
 ///     fn lookup(&self, _: Lookup) -> Looking {
-///         Box::pin(async { Ok(Found::ByName) })
+///         Looking::local(async { Ok(Found::ByName) })
 ///     }
 ///     fn connect(&self, _: Dial) -> Dialling {
 ///         let stream = self.0.lock().unwrap().take().expect("one connection");
-///         Box::pin(async { Ok(NetworkStream::new(stream)) })
+///         Dialling::local(async { Ok(NetworkStream::new(stream)) })
 ///     }
 /// }
 /// ```
@@ -63,11 +81,21 @@ pub type Dialling = Pin<Box<dyn Future<Output = Result<NetworkStream, DialError>
 /// the last one that is [`DialError::Silent`].
 ///
 /// The connector can poll the future once more after the cutoff, to see how what is under
-/// way has ended, and then drops it. Nothing else may begin in that poll: ask [`Lookup::asking`] or
-/// [`Dial::trying`] before each try. What becomes of the route depends on what was waited
-/// for, which only the implementation knows. Until it says otherwise, with these two, it is
-/// something on this side, and then no route behind it is tried. A dial that is to look like
-/// that of a silent proxy has to say `trying`.
+/// way has ended, and then drops it. Wrap each network wait with [`Lookup::asking`] or
+/// [`Dial::trying`]. They check the cutoff before polling the work. For work that
+/// only waits here use [`Looking::local`] or [`Dialling::local`].
+///
+/// ```compile_fail
+/// fn silent() -> straumr_proxy::Dialling {
+///     Box::pin(std::future::pending())
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn silent() -> straumr_proxy::Looking {
+///     Box::pin(std::future::pending())
+/// }
+/// ```
 ///
 /// The task that polls a future of these can change from one poll to the next. If a proxy is
 /// asked with a password that was never seen to work, other connections with it have to wait, and
@@ -85,9 +113,9 @@ pub trait Network: Send + Sync {
 /// The answer to a [`Lookup`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// In order of preference. The port that was asked for replaces those in here. An
+    /// In order of preference. The requested port is used. An
     /// empty list is a name that does not resolve.
-    Addresses(Vec<SocketAddr>),
+    Addresses(Vec<std::net::IpAddr>),
     /// Complete local TCP endpoints in preference order, as supplied by
     /// the HTTP resolver. SOCKS destinations still use the requested port.
     Endpoints(straumr_http::socket::Addresses),
@@ -166,11 +194,6 @@ macro_rules! peer {
         pub fn cutoff(&self) -> &Cutoff {
             &self.peer.end
         }
-        /// From now on this waits for something on this side, such as a place in a queue.
-        /// So it is from the start. After the cutoff that is final for the attempt.
-        pub fn waiting_here(&self) {
-            self.peer.report.pass_on(DialWait::Local, &self.peer.end);
-        }
     };
 }
 
@@ -214,13 +237,27 @@ impl Lookup {
     pub fn purpose(&self) -> LookupPurpose {
         self.purpose
     }
-    /// Call this right before a resolver is asked. From then on it is what is waited for.
-    /// Fails with [`ResolutionError::QueueExpired`] if it is too late for that, which changes nothing
-    /// about what was waited for before.
-    pub fn asking(&self) -> Result<(), ResolutionError> {
-        self.peer
-            .begin(|left| News::Asked { left })
-            .ok_or(ResolutionError::QueueExpired)
+    /// Wait for the resolver. A late first poll never starts the lookup.
+    pub fn asking(
+        &self,
+        work: impl Future<Output = Result<Found, ResolutionError>> + Send + 'static,
+    ) -> Looking {
+        let peer = self.peer.clone();
+        Looking(Box::pin(async move {
+            let mut active = peer
+                .begin(DialWait::Resolver)
+                .ok_or(ResolutionError::QueueExpired)?;
+            let result = work.await;
+            if matches!(
+                result,
+                Err(ResolutionError::QueueExpired | ResolutionError::ResolverExpired)
+            ) {
+                active.expired();
+            } else {
+                active.finished();
+            }
+            result
+        }))
     }
 }
 impl fmt::Debug for Lookup {
@@ -274,25 +311,30 @@ impl Dial {
     }
     /// Only a stream of [`SystemNetwork`] will do, since blocking code gets its socket.
     /// Any other fails with
-    /// [`UnsupportedFeature::BlockingStream`](crate::UnsupportedFeature::BlockingStream).
+    /// [`RouteError::BlockingStream`](crate::RouteError::BlockingStream).
     pub fn stream_kind(&self) -> StreamKind {
         self.means.stream_kind
     }
-    /// Call this right before an address, or the name, is tried. From then on the peer is
-    /// what is waited for. With [partial coverage](Coverage::Partial) there is another one that might
-    /// have answered, so its silence is not held against a proxy.
-    ///
-    /// Fails with [`DialError::Expired`] if it is too late for that, which changes nothing
-    /// about what was waited for before.
-    ///
-    /// Once an address has met a [`DialError::Local`], that is what the dial fails with if
-    /// no other one answers. From then on ask [`Self::cutoff`] in place of this, after
-    /// [`Self::waiting_here`].
-    pub fn trying(&self, coverage: Coverage) -> Result<(), DialError> {
-        let all_tried = coverage == Coverage::All;
-        self.peer
-            .begin(|left| News::Peer { all_tried, left })
-            .ok_or(DialError::Expired(DialWait::Local))
+    /// Wait for the peer. With partial coverage a different address might still
+    /// answer. After a local failure later waits count as local, even on clones.
+    pub fn trying(
+        &self,
+        coverage: Coverage,
+        work: impl Future<Output = Result<NetworkStream, DialError>> + Send + 'static,
+    ) -> Dialling {
+        let peer = self.peer.clone();
+        Dialling(Box::pin(async move {
+            let mut active = peer
+                .begin(DialWait::Peer(coverage))
+                .ok_or(DialError::Expired(DialWait::Local))?;
+            let result = work.await;
+            match result {
+                Err(DialError::Expired(_)) => active.expired(),
+                Err(DialError::Local(_)) => active.failed(),
+                _ => active.finished(),
+            }
+            result
+        }))
     }
 }
 impl fmt::Debug for Dial {
@@ -301,13 +343,84 @@ impl fmt::Debug for Dial {
     }
 }
 impl Peer {
-    fn begin(&self, news: impl FnOnce(straumr_time::Remaining) -> News) -> Option<()> {
+    fn begin(&self, wait: DialWait) -> Option<Active<'_>> {
         let left = self.end.left();
         if left.is_zero() {
             return None;
         }
-        self.report.say(news(left));
-        Some(())
+        let mut active = Active {
+            peer: self,
+            id: None,
+            left,
+        };
+        let mut turn = self.report.turn.lock();
+        if !turn.failed && self.report.live() {
+            let id = Arc::new(());
+            turn.waits.push((Arc::clone(&id), wait));
+            active.id = Some(id);
+            self.report.publish(News { wait, left });
+        }
+        Some(active)
+    }
+}
+
+/// A custom network may race addresses or cancel just one future. Removing
+/// the current wait restores any other live wait. Once a local failure is
+/// known, no later address can turn silence into evidence against the peer.
+#[derive(Default)]
+struct Turn {
+    waits: Vec<(Arc<()>, DialWait)>,
+    failed: bool,
+}
+struct Active<'a> {
+    peer: &'a Peer,
+    left: straumr_time::Remaining,
+    id: Option<Arc<()>>,
+}
+impl Active<'_> {
+    // Cancellation uses the last sample. Never run an application clock in Drop.
+    fn finished(&mut self) {
+        self.left = self.peer.end.left();
+    }
+    // Preserve the interrupted wait for the timeout judgement.
+    fn expired(&mut self) {
+        self.id = None;
+    }
+    fn failed(&mut self) {
+        let report = &self.peer.report;
+        let left = self.peer.end.left();
+        let mut turn = report.turn.lock();
+        if report.live() {
+            turn.failed = true;
+            turn.waits.clear();
+            report.publish(News {
+                wait: DialWait::Local,
+                left,
+            });
+        }
+        self.id = None;
+    }
+}
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let report = &self.peer.report;
+        let left = self.left;
+        let mut turn = report.turn.lock();
+        if turn.failed || !report.live() {
+            return;
+        }
+        let current = turn
+            .waits
+            .last()
+            .is_some_and(|(other, _)| Arc::ptr_eq(other, &id));
+        turn.waits.retain(|(other, _)| !Arc::ptr_eq(other, &id));
+        if current {
+            let wait = turn.waits.last().map_or(DialWait::Local, |(_, wait)| *wait);
+            report.publish(News { wait, left });
+        }
     }
 }
 
@@ -321,18 +434,9 @@ pub(crate) struct Means {
 
 /// What a lookup or a dial has come to wait on, and how much time was `left` then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum News {
-    /// Something on this side.
-    Here { left: straumr_time::Remaining },
-    /// A worker thread is about to ask the resolver. Too late if nothing is left.
-    Resolver { left: straumr_time::Remaining },
-    /// A resolver is asked, in time.
-    Asked { left: straumr_time::Remaining },
-    /// An address is tried, in time.
-    Peer {
-        all_tried: bool,
-        left: straumr_time::Remaining,
-    },
+pub(crate) struct News {
+    pub wait: DialWait,
+    pub left: straumr_time::Remaining,
 }
 
 /// Tells the attempt what is waited on, for as long as the [`Term`] lasts. A worker
@@ -340,7 +444,7 @@ pub(crate) enum News {
 #[derive(Clone)]
 pub(crate) struct Report {
     /// One for the whole term, whatever has a part in it.
-    turn: Arc<TermLock<()>>,
+    turn: Arc<TermLock<Turn>>,
     /// Whether that lasts, and each part within the one before. They change with the turn.
     live: Vec<Arc<AtomicBool>>,
     sink: Sink,
@@ -355,25 +459,28 @@ enum Sink {
 impl Report {
     fn say(&self, news: News) {
         // Held while it is heard, so that nothing is after the end of the term.
-        let _turn = self.turn.lock();
-        if self.live.iter().all(|live| live.load(Relaxed)) {
-            match &self.sink {
-                Sink::Attempt(wait) => wait.record(news),
-                #[cfg(test)]
-                Sink::Log(log) => log.lock().unwrap().push(news),
-            }
+        let turn = self.turn.lock();
+        if !turn.failed && self.live() {
+            self.publish(news);
+        }
+    }
+    fn live(&self) -> bool {
+        self.live.iter().all(|live| live.load(Relaxed))
+    }
+    // Caller holds the term lock.
+    fn publish(&self, news: News) {
+        match &self.sink {
+            Sink::Attempt(wait) => wait.record(news),
+            #[cfg(test)]
+            Sink::Log(log) => log.lock().unwrap().push(news),
         }
     }
     fn pass_on(&self, wait: DialWait, end: &Cutoff) {
         // The clock is asked first. It is the code of others, and must not run under
         // the lock that the end of the term waits for.
-        self.say(match wait {
-            DialWait::Local => News::Here { left: end.left() },
-            DialWait::Resolver => News::Resolver { left: end.left() },
-            DialWait::Peer(coverage) => News::Peer {
-                all_tried: coverage == Coverage::All,
-                left: end.left(),
-            },
+        self.say(News {
+            wait,
+            left: end.left(),
         });
     }
     /// For a part of the same work, which can end before the rest.
@@ -420,7 +527,7 @@ pub struct SystemNetwork;
 impl Network for SystemNetwork {
     fn lookup(&self, ask: Lookup) -> Looking {
         let term = ask.peer.report.part();
-        Box::pin(async move {
+        Looking::local(async move {
             // Another Network can hand us the request after waiting locally.
             // Even the first poll of this future can be past the cutoff.
             if ask.cutoff().expired() {
@@ -434,7 +541,7 @@ impl Network for SystemNetwork {
     }
     fn connect(&self, ask: Dial) -> Dialling {
         let term = ask.peer.report.part();
-        Box::pin(async move {
+        Dialling::local(async move {
             let Some(Addresses(addresses)) = ask.addresses else {
                 // Whoever wanted to go by the name has to.
                 return Err(DialError::Invalid(
@@ -537,13 +644,16 @@ mod tests {
         let whole = Term::with_sink(Sink::Log(log));
         let part = whole.report().part();
         let left_over = Duration::from_secs(1);
-        let resolver = News::Resolver {
+        let resolver = News {
+            wait: DialWait::Resolver,
             left: straumr_time::Remaining::For(left_over),
         };
-        let asked = News::Asked {
+        let asked = News {
+            wait: DialWait::Resolver,
             left: straumr_time::Remaining::For(left_over),
         };
-        let here = News::Here {
+        let here = News {
+            wait: DialWait::Local,
             left: straumr_time::Remaining::For(left_over),
         };
         let (left, ask) = (part.report(), whole.report());
@@ -612,6 +722,53 @@ mod tests {
             Err(ResolutionError::QueueExpired)
         ));
         assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_restores_the_wait_and_local_failure_is_final() {
+        use futures_lite::future::{block_on, poll_once};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let term = Term::with_sink(Sink::Log(Arc::clone(&log)));
+        let dial = Dial::new(
+            DialTarget::Proxy,
+            ("p.test", 80),
+            None,
+            Means {
+                driver: Driver::Blocking,
+                context: DialContext::new(Default::default()),
+                stream_kind: StreamKind::Duplex,
+            },
+            Cutoff::after(Arc::new(straumr_time::SystemClock), Duration::from_secs(60)),
+            term.report(),
+        );
+        let mut first = dial.trying(Coverage::Partial, std::future::pending());
+        assert!(block_on(poll_once(&mut first)).is_none());
+        let second = dial.trying(Coverage::All, std::future::pending());
+        assert!(block_on(poll_once(second)).is_none());
+        drop(first);
+        let failed = dial.trying(Coverage::Partial, async {
+            Err(DialError::Local(io::ErrorKind::Other.into()))
+        });
+        assert!(block_on(failed).is_err());
+        assert!(
+            block_on(poll_once(
+                dial.clone().trying(Coverage::All, std::future::pending())
+            ))
+            .is_none()
+        );
+        let heard: Vec<_> = log.lock().unwrap().iter().map(|news| news.wait).collect();
+        let partial = DialWait::Peer(Coverage::Partial);
+        assert_eq!(
+            heard,
+            [
+                partial,
+                DialWait::Peer(Coverage::All),
+                partial,
+                DialWait::Local,
+                partial,
+                DialWait::Local
+            ]
+        );
     }
 
     #[test]

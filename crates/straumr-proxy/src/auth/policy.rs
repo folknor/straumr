@@ -1,5 +1,5 @@
 use crate::{
-    Error, InvalidInput, Proxy, Result,
+    InvalidInput, LookupError as Error, LookupResult as Result, Proxy,
     host::{HostPattern, Loopback},
 };
 

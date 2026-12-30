@@ -56,11 +56,11 @@ impl<T> Owned<T> {
 
 /// Asked before work that can block a thread by `clock`. One that needs its runtime cannot
 /// wake such a thread.
-pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::Result<()> {
+pub(crate) fn check_blocking(clock: &dyn Clock) -> crate::LookupResult<()> {
     if straumr_time::BlockingClock::supports(clock) {
         Ok(())
     } else {
-        Err(crate::Error::Unsupported(
+        Err(crate::LookupError::Unsupported(
             crate::UnsupportedFeature::BlockingClock,
         ))
     }
@@ -122,7 +122,7 @@ pub(crate) struct Callers(AtomicUsize);
 pub(crate) struct Ticket<'a>(&'a Callers);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
 impl Callers {
-    pub(crate) fn enter(&self) -> crate::Result<Ticket<'_>> {
+    pub(crate) fn enter(&self) -> crate::LookupResult<Ticket<'_>> {
         let charge = |count: &AtomicUsize, limit| {
             count
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -131,11 +131,11 @@ impl Callers {
                 .is_ok()
         };
         if !charge(&self.0, 256) {
-            return Err(crate::Error::LookupCapacity);
+            return Err(crate::LookupError::LookupCapacity);
         }
         if !charge(&TOTAL, 4096) {
             self.0.fetch_sub(1, Ordering::Relaxed);
-            return Err(crate::Error::LookupCapacity);
+            return Err(crate::LookupError::LookupCapacity);
         }
         Ok(Ticket(self))
     }
@@ -154,9 +154,12 @@ pub(crate) enum NotRun {
 }
 
 impl NotRun {
-    pub(crate) fn into_error(self, thread: impl FnOnce(io::Error) -> crate::Error) -> crate::Error {
+    pub(crate) fn into_error(
+        self,
+        thread: impl FnOnce(io::Error) -> crate::LookupError,
+    ) -> crate::LookupError {
         match self {
-            Self::NoPlace => crate::Error::LookupCapacity,
+            Self::NoPlace => crate::LookupError::LookupCapacity,
             Self::Thread(error) => thread(error),
         }
     }
@@ -657,7 +660,7 @@ mod tests {
 
     #[test]
     fn admission_and_thread_refusal_have_distinct_causes() {
-        use crate::Error;
+        use crate::LookupError as Error;
         assert!(matches!(
             NotRun::NoPlace.into_error(Error::SettingsThread),
             Error::LookupCapacity
@@ -1202,7 +1205,10 @@ mod tests {
 fn unpolled_callers_hold_their_ticket_until_drop() {
     let owner = Callers::default();
     let mut held: Vec<_> = (0..256).map(|_| owner.enter().unwrap()).collect();
-    assert!(matches!(owner.enter(), Err(crate::Error::LookupCapacity)));
+    assert!(matches!(
+        owner.enter(),
+        Err(crate::LookupError::LookupCapacity)
+    ));
     drop(held.pop());
     let _last = owner.enter().unwrap();
     assert!(owner.enter().is_err());

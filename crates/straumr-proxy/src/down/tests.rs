@@ -41,8 +41,7 @@ impl Fixture {
         let routes = routes(hosts);
         // Without a target every proxy would forward the request.
         let to_target = target(to.unwrap_or("o"));
-        let tunnels = Tunnels::new(&to_target, &routes, |_, _| to.is_some());
-        let order = self.list.order(&tunnels, reader);
+        let order = order_of(&self.list, &to_target, &routes, reader, |_| to.is_some());
         let names: Vec<_> = hosts.split(' ').collect();
         let names: Vec<_> = order.iter().map(|i| names[*i]).collect();
         names.join(" ")
@@ -401,15 +400,12 @@ fn a_winner_goes_first_for_its_target() {
     // The same host on another port is another target.
     let other = Target::new("x", "o", 26).unwrap();
     let pair = routes("p q");
-    let tunnels = Tunnels::new(&other, &pair, |_, _| true);
-    assert_eq!(f.list.order(&tunnels, reader), [0, 1]);
+    assert_eq!(order_of(&f.list, &other, &pair, reader, |_| true), [0, 1]);
     // Neither one that would forward the request has won or lost anything.
     for through in [[true, false], [false, true]] {
         let to = &target("o");
         let through = &through;
-        let order = f
-            .list
-            .order(&Tunnels::new(to, &pair, |i, _| through[i]), reader);
+        let order = order_of(&f.list, to, &pair, reader, |i| through[i]);
         assert_eq!(order, [0, 1]);
     }
 
@@ -507,4 +503,17 @@ fn settings_classes() {
     let list = BUDGETS.map(|t| t.as_millis().to_string()).join(", ");
     assert!(guide.contains(&format!("Classes start at 0, {list} ms")));
     assert!(guide.contains(&format!("within {} seconds", SHORT_GAP.as_secs())));
+}
+
+fn order_of(
+    list: &DownList,
+    to: &Target,
+    routes: &[Route],
+    reader: Reader,
+    through: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut candidates =
+        Candidate::list(routes, crate::forward::Mode::Tunnel, |i, _, _| through(i));
+    list.order(to, &mut candidates, reader);
+    candidates.iter().map(Candidate::index).collect()
 }

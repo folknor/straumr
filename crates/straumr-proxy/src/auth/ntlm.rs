@@ -81,9 +81,7 @@ impl LoginProvider for Ntlm {
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
             // Direct LoginProvider callers can request an unsupported scheme.
-            _ => Err(Error::Unsupported(
-                crate::UnsupportedFeature::ProviderScheme,
-            )),
+            _ => Err(Error::Unsupported(crate::Incompatibility::ProviderScheme)),
         }
     }
 }
@@ -161,7 +159,8 @@ impl Client {
         clock: std::sync::Arc<dyn WallClock>,
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
-            std::str::from_utf8(b).map_err(|_| Error::Invalid(crate::InvalidInput::NtlmCredentials))
+            std::str::from_utf8(b)
+                .map_err(|_| Error::Invalid(crate::HandshakeInput::NtlmCredentials))
         }
         let user = text(&login.user)?;
         let (domain, user) = crate::auth::windows_account(user);
@@ -275,7 +274,7 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
     // OEM strings would need the client's code page.
     if flags & UNICODE == 0 {
         return Err(Error::Unsupported(
-            crate::UnsupportedFeature::NtlmWithoutUnicode,
+            crate::Incompatibility::NtlmWithoutUnicode,
         ));
     }
     let mut server = [0; 8];
@@ -588,7 +587,7 @@ mod tests {
         assert!(matches!(
             authenticate(&c, &oem, [0; 8], Some(0)),
             Err(Error::Unsupported(
-                crate::UnsupportedFeature::NtlmWithoutUnicode
+                crate::Incompatibility::NtlmWithoutUnicode
             ))
         ));
         let mut long = ch.clone();

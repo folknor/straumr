@@ -1,8 +1,8 @@
 //! Which routes a target takes.
 use crate::input::{EnvironmentSnapshot, Variables, hold_variables};
 use crate::{
-    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route, RouteSlot,
-    SystemSettings, Target,
+    Bypass, Dialect, LookupError as Error, LookupResult as Result, ManualProxies, PacSource, Proxy,
+    ProxySlot, Route, RouteSlot, SystemSettings, Target,
     auth::ConfiguredLogins,
     pac::{Backend, Engine, Pac, ScriptKind, Source},
     secret::SecretText,
@@ -149,18 +149,6 @@ use store::{SettingsRead, SettingsReader};
 mod inspection;
 mod news;
 
-impl Error {
-    /// Safe classification used by the live settings observer. An application
-    /// reader's unrecognized errors are reported as Other.
-    pub fn settings_summary(
-        &self,
-    ) -> (
-        straumr_diagnostics::ProxySettingsOrigin,
-        straumr_diagnostics::ProxySettingsFailure,
-    ) {
-        news::failure(self)
-    }
-}
 pub use inspection::{ConfigIssue, ConfigOption};
 use news::News;
 

@@ -52,7 +52,7 @@ A server in an FTP field without a scheme is read as an HTTP proxy, which has
 to accept `CONNECT` to FTP ports. `ftp://` before it names a gateway that speaks
 FTP and expects a login such as `user@host`. Such a gateway makes no tunnel, so
 it leaves the FTP slot unreadable: FTP targets that select it fail with
-`Error::InvalidSystemSettings` and use neither the fallback nor a direct
+`LookupError::InvalidSystemSettings` and use neither the fallback nor a direct
 connection.
 
 To bypass environment and system discovery completely, construct a fixed
@@ -99,7 +99,7 @@ Native engines decide which locations they can load.
 Inspection and lookup use the same `VariableProblem` or `SystemProblem` for
 a bad proxy slot. These include the cause and the selected variable spelling or
 system field. A list index, when known, starts at zero. Whole-source problems
-use `SettingField::Source`. For a failed read, `Error::settings_summary()` gives
+use `SettingField::Source`. For a failed read, `LookupError::settings_summary()` gives
 the classification reported to the settings observer.
 
 Review findings per setting. An ignored option or skipped exception may be
@@ -140,7 +140,7 @@ What else is told of the settings:
   - `Configured`: with the `origin`, and whether there is a search for a script (`detect`), a named
     `script` or `proxies`. One entry that cannot be read counts as being there.
   - `Unreadable(origin, problem)`, at `Warn`: the source was read and cannot be made sense of as a whole, as with an
-    unknown proxy mode. Every target that goes by the settings fails with `Error::InvalidSystemSettings`, and
+    unknown proxy mode. Every target that goes by the settings fails with `LookupError::InvalidSystemSettings`, and
     none of them goes direct. `ProxySourceProblem` has the kind of fault.
 - `ProxySettingsReadFailed`, at `Warn`: whose settings could not be read, and the kind of failure.
   Each kind comes once until the settings can be read again.
@@ -354,9 +354,9 @@ its place after the caller gives up.
   applies to an HTTP request made inside a settings reader, so nested readers cannot
   wait indefinitely for the places they hold. Joining a read or a script load that is
   under way needs no place, so it does not fail for want of one.
-  Caller exhaustion and settings admission refusal return `Error::LookupCapacity`.
+  Caller exhaustion and settings admission refusal return `LookupError::LookupCapacity`.
 - A settings reader cannot ask its own resolver for a route, since that lookup would wait for the very read.
-  A lookup from the thread of the reader fails at once with `Error::LookupCapacity`. That also goes
+  A lookup from the thread of the reader fails at once with `LookupError::LookupCapacity`. That also goes
   for a task of somebody else that an executor in the reader polls on that thread: it could go on only once the reader has
   returned, and the next lookup finds the result. If the reader waits for another thread that asks,
   nobody can see that, and that lookup fails after the two minutes or at its own deadline.
@@ -366,7 +366,7 @@ its place after the caller gives up.
   no such place. The places bound the work and not the threads: one that is done gives its
   place back and then tells its [events](#events-of-a-lookup), so a logger that is slow or hangs keeps
   a thread for each. A thread that the system refuses fails that lookup alone and is not
-  remembered: with `Error::SettingsThread` for a read of settings, and for a script with
+  remembered: with `LookupError::SettingsThread` for a read of settings, and for a script with
   `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`.
 - Helper programs, KDE settings, WPAD host files, local PAC files and native OS
   settings have separate pools of 64 readers each where supported. A full
@@ -435,7 +435,7 @@ to give the settings itself, with `SettingsSource::reader` or as fixed settings,
 leave `discovery` set to `Discovery::Off`, since a search with WPAD runs `nmcli`.
 
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
-`Error::InvalidSystemSettings` rather than going direct.
+`LookupError::InvalidSystemSettings` rather than going direct.
 
 ### Windows (Internet Options)
 
@@ -469,10 +469,10 @@ Read with `SCDynamicStoreCopyProxies`, which gives the settings that
 `scutil --proxy` prints. Only top-level values and arrays are read. If
 per-interface dictionaries (`__SCOPED__`) are present without any top-level
 proxy, PAC or discovery enable flag, the resolver reports
-`Error::InvalidSystemSettings`. It also reports that error for a nonnumeric
+`LookupError::InvalidSystemSettings`. It also reports that error for a nonnumeric
 enable flag or a nonnumeric `ExcludeSimpleHostnames`. Settings that System
 Configuration cannot be asked for, or not in time, are an
-`Error::MacOsSettings` (wrapped in `Error::SystemRead`), never a direct
+`LookupError::MacOsSettings` (wrapped in `LookupError::SystemRead`), never a direct
 connection.
 
 - Manual slots read `HTTPEnable`/`HTTPProxy`/`HTTPPort`,
@@ -493,7 +493,7 @@ connection.
   takes precedence. `configd` never publishes a text for discovery, so a text
   counts as configured, and discovery is not asked before it. While discovery is
   off, an enabled script whose location or text is missing or blank fails every
-  target with `Error::InvalidSystemSettings`, and so does a blank text while it is
+  target with `LookupError::InvalidSystemSettings`, and so does a blank text while it is
   on.
 
 ### GNOME, MATE, KDE, and NetworkManager
@@ -540,8 +540,8 @@ for every target: settings of two sources are never combined.
     reading further files, so an unreachable home directory behind a lock is
     ignored.
   - All `kioslaverc` files combined are capped at 1 MiB; unreadable, non-UTF-8,
-    oversized, or timed-out files fail with `Error::KdeSettings` (wrapped in
-    `Error::SystemRead`).
+    oversized, or timed-out files fail with `LookupError::KdeSettings` (wrapped in
+    `LookupError::SystemRead`).
   - `ProxyType`: `0` (none), `1` (manual), `2` (PAC URL in
     `Proxy Config Script`), `3` (WPAD), `4` (environment-variable indirection).
   - In manual mode (`1`), `httpProxy`, `httpsProxy`, `ftpProxy`, and
@@ -583,7 +583,7 @@ Windows (WinHTTP) and macOS (CFNetwork) fetch and run system PAC scripts and
 `Resolver::pac_url` natively. On other platforms, enable the `pac` feature,
 which embeds the Boa JavaScript engine. **The dependency on Boa is probably
 temporary.** Without `pac` on those platforms, a configured PAC script fails
-with `Error::MissingEngine`, and WPAD discovery counts as having found nothing,
+with `LookupError::MissingEngine`, and WPAD discovery counts as having found nothing,
 which `straumr-diagnostics` reports as `ProxyDiscovery` with cause `MissingEngine`.
 The event identifies the search stage, candidate position if available, and the
 fallback action. Cached results share one report. An empty search is debug-level,
@@ -604,7 +604,7 @@ configuration or inside the HTTP client, JavaScript engine or operating system.
 A script given as text (`Resolver::pac_script`, `PacSource::inline`) is run by
 CFNetwork on macOS, also with the `pac` feature on. On every other platform,
 Windows included, it requires `pac`. Without it the lookup fails with
-`Error::MissingEngine`.
+`LookupError::MissingEngine`.
 
 ### Security and resource limits in Boa
 
@@ -700,7 +700,7 @@ say `DIRECT` if not. So while DNS is slow or broken, traffic can go past the pro
 
 ### What a failure says
 
-A lookup that fails over a script is an `Error::PacLookup`. Its `discovery` says how the
+A lookup that fails over a script is an `LookupError::PacLookup`. Its `discovery` says how the
 script was selected, for a script that the portable search found or stopped at also as
 which one: `PacDiscovery::Wpad(Some(WpadCandidate::Guess { index: 1 }))` is the second
 nearest domain. Its `cause` has the stage and the evidence:
@@ -718,7 +718,7 @@ nearest domain. Its `cause` has the stage and the evidence:
   defined, only at the expression or the function around them. What the script threw, and what it gives to `alert()`, is dropped, since
   it can quote the URL. A thrown object that is no `Error` has no place.
 
-`Error::tls()` gives a failure of TLS with the server of the script as that of
+`LookupError::tls()` gives a failure of TLS with the server of the script as that of
 `TlsPeer::PacServer`. None of these says where a script is or how this host is called: the
 error of the request has no `origin()`. All lookups that share a failed load, or meet it while
 it is remembered, get the same cause.
@@ -861,7 +861,7 @@ discovery in the machine's settings or set `SystemRules::discovery` to
 `ProxyConnector::connect`, `connect_tokio`, and `connect_blocking` open a
 tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
 If local socket setup fails while making an established tunnel blocking,
-`connect_blocking` reports `Error::BlockingSetup` with the original I/O error
+`connect_blocking` reports `RouteError::BlockingSetup` with the original I/O error
 on both direct and proxied routes.
 
 `ProxyConnector::with_limits` takes `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })`.
@@ -953,6 +953,21 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
 `ProxyConnector` without such a client uses the system's resolver, the shared
 lookup permits and the default delay.
 
+### Implementing a network
+
+Return a wait with each operation. Use `Looking::local(work)` or
+`Dialling::local(work)` for an immediate result or a local queue. Within that
+work, await `lookup.asking(query)` while waiting for a resolver and
+`dial.trying(coverage, connection)` while waiting for the peer. These wrappers
+check the cutoff when first polled. Dropping a wait restores the previous
+active wait. Use `Coverage::Partial` while addresses remain untried and
+`Coverage::All` when every address has been tried.
+
+Return `Found::Addresses` for IP addresses that take the requested port.
+`Found::Endpoints` supplies complete socket addresses for a local dial.
+A SOCKS request still uses the destination port the caller asked for.
+Use `Found::ByName` only when the dial can use the name itself.
+
 ### Pooled connections
 
 Each runtime has its own path keys. The same path used on two runtimes takes two
@@ -1040,7 +1055,7 @@ parts, and nothing begins beside a silent route.
     reply, or proxy TLS handshake/certificate failure (or any TLS failure after
     the proxy sent a byte).
   - Any local failure: local socket setup error (`DialError::Local`), TLS
-    session setup failure (`Error::ProxyTlsSetup`, `Error::OriginTlsSetup`,
+    session setup failure (`RouteError::ProxyTlsSetup`, `ConnectFailure::OriginTlsSetup`,
     before dialing), or a timeout while waiting on local work (a login slot, a
     `LoginProvider`, or certificate verification).
 - **When a proxy is marked down**:
@@ -1112,9 +1127,9 @@ across routes and how `ConnectError` reports the other routes that failed.
 Under an HTTP client, a failure of this side is `ErrorKind::Local` and not `ErrorKind::Proxy`, since
 neither the proxy nor its settings are at fault:
 
-- `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`Error::LoginProvider`).
+- `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`HandshakeError::LoginProvider`).
 - `LocalKind::ProxyCapacity`: there was no place for another login or lookup, or the count of a Digest
-  nonce is used up (`Error::LoginCapacity`, `Error::LookupCapacity`, `Error::DigestCountExhausted`).
+  nonce is used up (`HandshakeError::LoginCapacity`, `LookupError::LookupCapacity`, `HandshakeError::DigestCountExhausted`).
 
 The source of either is the `ConnectError`.
 
@@ -1152,12 +1167,12 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 - The connector caches the chosen Digest nonce with the login and uses it
   preemptively on later tunnels and forwarded requests, incrementing `nc`.
 - When `nc` reaches `ffffffff`, further requests with that nonce fail with
-  `Error::DigestCountExhausted` until `clear_refusals()`.
+  `HandshakeError::DigestCountExhausted` until `clear_refusals()`.
 - A nonce can be renewed once (on `stale=true`, or after a previously proven
   nonce is challenged) before a request must succeed, across requests and
   connections. If the renewed nonce is also called stale, the login is marked
   exhausted until an in-flight Digest request succeeds or the entry is cleared.
-  `Error::DigestRenewalExhausted { remembered }` distinguishes the reply that
+  `HandshakeError::DigestRenewalExhausted { remembered }` distinguishes the reply that
   exhausted the renewal from a later attempt blocked locally. HTTP reports
   `ErrorKind::ProxyDigestRenewalExhausted` for both.
 - While the connector remembers the Digest challenge, later requests never
@@ -1203,9 +1218,9 @@ there is no fallback. Each call to `Exchange::initial` or `Exchange::respond`
 returns a `LoginOutput` with the token and its proof state. A final token in
 a success goes to `Exchange::finish`, which can still reject the exchange.
 
-`LoginError::Denied` becomes `Error::LoginDenied { identity, cause }`. The connector
+`LoginError::Denied` becomes `HandshakeError::LoginDenied { identity, cause }`. The connector
 blocks the configured password exactly when `identity.is_configured()` is true. `LoginError::Other`
-becomes `Error::LoginProvider` and is not remembered. Negotiate and NTLM prove
+becomes `HandshakeError::LoginProvider` and is not remembered. Negotiate and NTLM prove
 the user to the proxy; only TLS proves the proxy.
 
 ### SOCKS
@@ -1236,10 +1251,10 @@ connector lives, so [share one](#one-connector-for-the-program).
 - `clear_refusals()` resets the entire table, including active gates, backoff
   and Digest history. Both operations affect all clones. Attempts holding an
   old entry keep it and cannot change its replacement.
-- `Error::HeaderRejected` means the caller's header was refused.
-  `Error::ExchangeRejected` means the proxy rejected an exchange without
+- `HandshakeError::HeaderRejected` means the caller's header was refused.
+  `HandshakeError::ExchangeRejected` means the proxy rejected an exchange without
   evidence against the configured password. Neither blocks a password.
-- `Error::AuthenticationRejected { remembered }` means the configured password is
+- `HandshakeError::AuthenticationRejected { remembered }` means the configured password is
   blocked. The refusal is fresh (`false`) or recalled (`true`). Count fresh refusals
   in `ProxyConnector::on_failure`, which hears what a connection failed with. If a proxy
   that had been [passed over](#failover-between-routes) makes up for a refusal, the
@@ -1258,7 +1273,7 @@ connector lives, so [share one](#one-connector-for-the-program).
   are evicted to make room, keeping Digest-preferring proxies longer; refused
   logins, logins in backoff, active logins, and logins with an exhausted Digest
   renewal are never evicted. If all 1,024 slots are pinned, new logins fail
-  with `Error::LoginCapacity`.
+  with `HandshakeError::LoginCapacity`.
 - Custom `Proxy-Authorization` headers and SOCKS 4/4a usernames are not tracked
   in the refusal table.
 

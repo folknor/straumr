@@ -27,8 +27,8 @@ pub enum SspiOperation {
 }
 
 /// Why [`Sspi`] could not log in. It is the source of a
-/// [`LoginDenied`](crate::Error::LoginDenied) if Windows says that the logon was
-/// denied, and otherwise of a [`LoginProvider`](crate::Error::LoginProvider) error.
+/// [`LoginDenied`](crate::HandshakeError::LoginDenied) if Windows says that the logon was
+/// denied, and otherwise of a [`LoginProvider`](crate::HandshakeError::LoginProvider) error.
 /// Neither is something that the proxy said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -114,7 +114,7 @@ impl Client {
     fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
         let text = |bytes| {
             std::str::from_utf8(bytes)
-                .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))
+                .map_err(|_| Error::Invalid(crate::HandshakeInput::WindowsCredentials))
         };
         // No character takes more units than bytes, so the buffer never grows, which
         // would leave a copy behind.
@@ -130,7 +130,8 @@ impl Client {
             })
             .transpose()?;
         let length = |len| {
-            u32::try_from(len).map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))
+            u32::try_from(len)
+                .map_err(|_| Error::Invalid(crate::HandshakeInput::WindowsCredentials))
         };
         let identity = parts
             .as_mut()
@@ -214,7 +215,7 @@ impl Client {
             .map(|t| {
                 Ok::<_, Error>(SecBuffer {
                     cbBuffer: u32::try_from(t.len())
-                        .map_err(|_| Error::Invalid(crate::InvalidInput::SspiTokenLength))?,
+                        .map_err(|_| Error::Protocol(crate::ProxyViolation::SspiTokenLength))?,
                     BufferType: SECBUFFER_TOKEN,
                     pvBuffer: t.as_ptr().cast_mut().cast(),
                 })
@@ -340,8 +341,8 @@ mod tests {
                     Error::from(failure),
                 );
                 let cause = match &error {
-                    crate::Error::LoginDenied { cause, .. } if denied => cause,
-                    crate::Error::LoginProvider(cause) if !denied => cause,
+                    crate::HandshakeError::LoginDenied { cause, .. } if denied => cause,
+                    crate::HandshakeError::LoginProvider(cause) if !denied => cause,
                     _ => panic!("{error:?}"),
                 };
                 assert_eq!(cause.downcast_ref::<SspiFailure>(), Some(&failure));

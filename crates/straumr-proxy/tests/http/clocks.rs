@@ -94,13 +94,12 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
     .unwrap();
     let error = c.send(Request::get("http://o.x/").unwrap()).err().unwrap();
     assert_eq!(error.kind(), straumr_http::ErrorKind::ConnectTimeout);
-    use straumr_proxy::{ConnectStep, TimeLimit};
+    use straumr_proxy::{RouteStep, TimeLimit};
     assert!(matches!(
         own(&error),
-        Some(straumr_proxy::Error::Timeout {
-            step: ConnectStep::Handshake,
+        Some(straumr_proxy::RouteError::Timeout {
+            step: RouteStep::Handshake,
             limit: TimeLimit::Caller,
-            shared_out: false,
             waiting: None,
         })
     ));

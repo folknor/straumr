@@ -1,6 +1,6 @@
 use super::*;
 use std::{io::Write, time::Duration};
-use straumr_proxy::{Error, Origin, PacFailure, Route, SystemRules, Target};
+use straumr_proxy::{LookupError as Error, Origin, PacFailure, Route, SystemRules, Target};
 
 fn script_server(reply: String) -> (straumr_test_support::Server, String) {
     let addr = serve(move |mut s| {

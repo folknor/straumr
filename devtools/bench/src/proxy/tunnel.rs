@@ -101,10 +101,10 @@ impl tokio::io::AsyncWrite for Memory {
 }
 impl Network for Memory {
     fn lookup(&self, _: Lookup) -> Looking {
-        Box::pin(async { Ok(Found::ByName) })
+        Looking::local(async { Ok(Found::ByName) })
     }
     fn connect(&self, _: Dial) -> Dialling {
-        Box::pin(async { Ok(NetworkStream::new(Self)) })
+        Dialling::local(async { Ok(NetworkStream::new(Self)) })
     }
 }
 

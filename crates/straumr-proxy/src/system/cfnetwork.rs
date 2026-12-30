@@ -6,7 +6,8 @@ use super::{
     native_pac::{self, Outcome},
 };
 use crate::{
-    Error, NativePacFailure, NativeSettingsFailure, Result, Route, Target,
+    LookupError as Error, LookupResult as Result, NativePacFailure, NativeSettingsFailure, Route,
+    Target,
     pac::{Pac, Source},
     secret::SecretText,
     work::aside::{Unanswered, aside},

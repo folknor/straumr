@@ -1,6 +1,6 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
 use crate::{
-    Error, Proxy, Result, Target,
+    HandshakeError as Error, HandshakeResult as Result, Proxy, Target,
     auth::{LoginVerdict, News},
     handshake::Phase,
     secret::SecretBuf,
@@ -41,10 +41,14 @@ impl Socks4 {
                 out.push(&[0, 0, 0, 1]);
                 Some(name.clone())
             }
-            (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
+            (None, _) => {
+                return Err(Error::Invalid(
+                    crate::HandshakeInput::UnresolvedSocks4Target,
+                ));
+            }
             _ => {
                 return Err(Error::Unsupported(
-                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                    crate::Incompatibility::Ipv6ThroughSocks4,
                 ));
             }
         };
@@ -92,10 +96,41 @@ impl Socks4 {
     }
 }
 
+const ANONYMOUS: u8 = 0;
+const PASSWORD: u8 = 2;
+const NO_METHOD: u8 = 0xff;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum AddressType {
+    V4 = 1,
+    Name = 3,
+    V6 = 4,
+}
+impl AddressType {
+    fn parse(byte: u8) -> Result<Self> {
+        match byte {
+            1 => Ok(Self::V4),
+            3 => Ok(Self::Name),
+            4 => Ok(Self::V6),
+            _ => Err(Error::Protocol(crate::ProxyViolation::Socks(
+                crate::SocksViolation::AddressType,
+            ))),
+        }
+    }
+    fn reply_len(self, length: Option<&u8>) -> usize {
+        match self {
+            Self::V4 => 10,
+            Self::V6 => 22,
+            Self::Name => length.map_or(5, |&n| 7 + usize::from(n)),
+        }
+    }
+}
 pub(super) struct Socks5 {
     state: State,
     request: SecretBuf,
     buf: Vec<u8>,
+    address: Option<AddressType>,
     pub news: News,
 }
 enum State {
@@ -111,12 +146,14 @@ impl Socks5 {
         login: Option<crate::auth::SocksPassword>,
     ) -> Result<(Self, Phase)> {
         if proxy.scheme().resolves_locally() && target.ip().is_none() {
-            return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
+            return Err(Error::Invalid(
+                crate::HandshakeInput::UnresolvedSocks5Target,
+            ));
         }
         let methods = if login.is_some() {
-            &[5, 2, 0, 2][..]
+            &[5, 2, ANONYMOUS, PASSWORD][..]
         } else {
-            &[5, 1, 0]
+            &[5, 1, ANONYMOUS]
         };
         let mut out = SecretBuf::default();
         out.push(methods);
@@ -124,6 +161,7 @@ impl Socks5 {
             state: State::Method(login),
             request: Self::request(target)?,
             buf: Vec::new(),
+            address: None,
             news: News::none(),
         };
         Ok((this, Phase::send(out)))
@@ -138,19 +176,19 @@ impl Socks5 {
         out.push(&[5, 1, 0]);
         match (target.ip(), target.host.identity()) {
             (Some(IpAddr::V4(v4)), _) => {
-                out.push(&[1]);
+                out.push(&[AddressType::V4 as u8]);
                 out.push(&v4.octets());
             }
             (Some(IpAddr::V6(v6)), _) => {
-                out.push(&[4]);
+                out.push(&[AddressType::V6 as u8]);
                 out.push(&v6.octets());
             }
             (None, _) => {
                 let name = target.host();
                 out.push(&[
-                    3,
+                    AddressType::Name as u8,
                     u8::try_from(name.len())
-                        .map_err(|_| Error::Invalid(crate::InvalidInput::TargetHost))?,
+                        .map_err(|_| Error::Invalid(crate::HandshakeInput::TargetHost))?,
                 ]);
                 out.push(name.as_bytes());
             }
@@ -163,15 +201,11 @@ impl Socks5 {
     pub fn needed(&self) -> usize {
         let total = match self.state {
             State::Method(_) | State::Login => 2,
-            State::Reply => match *self.buf.as_slice() {
-                [_, _, _, 1, ..] => 10,
-                [_, _, _, 4, ..] => 22,
-                [_, _, _, 3] => 5,
-                [_, _, _, 3, n, ..] => 7 + usize::from(n),
-                _ => 4,
-            },
+            State::Reply => self
+                .address
+                .map_or(4, |kind| kind.reply_len(self.buf.get(4))),
         };
-        total - self.buf.len()
+        total.saturating_sub(self.buf.len())
     }
 
     pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
@@ -198,13 +232,13 @@ impl Socks5 {
         };
         let phase = match &self.state {
             State::Method(credentials) => match (code, credentials) {
-                (0, _) => self.connect(),
-                (2, Some(c)) => {
+                (ANONYMOUS, _) => self.connect(),
+                (PASSWORD, Some(c)) => {
                     let login = c.encode();
                     self.state = State::Login;
                     Phase::send(login)
                 }
-                (0xff, _) => return Err(Error::AuthenticationRequired),
+                (NO_METHOD, _) => return Err(Error::AuthenticationRequired),
                 _ => {
                     return Err(Error::Protocol(crate::ProxyViolation::Socks(
                         crate::SocksViolation::UnofferedLogin,
@@ -231,12 +265,11 @@ impl Socks5 {
                         crate::SocksViolation::Reserved,
                     )));
                 }
-                if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
-                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                        crate::SocksViolation::AddressType,
-                    )));
+                if self.address.is_none()
+                    && let Some(&kind) = self.buf.get(3)
+                {
+                    self.address = Some(AddressType::parse(kind)?);
                 }
-
                 if self.needed() > 0 {
                     return Ok(Phase::Read);
                 }

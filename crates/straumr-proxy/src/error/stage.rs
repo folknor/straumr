@@ -1,113 +1,229 @@
-//! The operation represented by an error. Provider causes stay opaque.
-//! A timeout, invalid input or invariant can be reported by either layer.
+//! One judgement of a route, before considering the evidence of a reply.
 use super::*;
+use straumr_diagnostics::ProxyRouteFailure as Cause;
 
-pub(crate) enum Failure<'a> {
-    Lookup(Lookup<'a>),
-    Route(RouteFault<'a>),
-    Origin(Option<&'a io::Error>),
-    Invalid(InvalidInput),
-    Internal,
-    Timeout(ConnectStep, TimeLimit, bool),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry {
+    Final,
+    Unreachable,
+    NoRoute,
+    CannotCarry,
+    Timeout,
 }
-pub(crate) enum Lookup<'a> {
-    Capacity,
-    Environment,
-    System,
-    Read,
-    Missing,
-    Script,
-    Pac(&'a PacFailureCause),
+pub(crate) struct Assessment {
+    pub step: Option<RouteStep>,
+    pub cause: Cause,
+    pub retry: Retry,
 }
-#[derive(Clone, Copy)]
-pub(crate) enum RouteFault<'a> {
-    Dial(DialTarget, DialStep, &'a DialError),
-    BlockingSetup(&'a io::Error),
-    Stream(&'a io::Error),
-    ProxyTls(Option<&'a io::Error>),
-    Login,
-    Refused(straumr_http_core::Status),
-    Socks(SocksReply),
-    Closed,
-    Protocol,
-    Invalid,
-    Unsupported,
-    Capacity,
-    Entropy,
-    Misuse,
-}
-impl Error {
-    pub(crate) fn failure(&self) -> Failure<'_> {
-        use Failure::{Lookup as Before, Route};
-        use RouteFault as R;
-        match self {
-            Self::Invalid(why) => Failure::Invalid(*why),
-            Self::Internal(_) => Failure::Internal,
-            Self::Timeout {
-                step,
-                limit,
-                shared_out,
-                ..
-            } => Failure::Timeout(*step, *limit, *shared_out),
-            Self::LookupCapacity => Before(Lookup::Capacity),
-            Self::InvalidEnvironment(_) => Before(Lookup::Environment),
-            Self::InvalidSystemSettings(_) => Before(Lookup::System),
-            Self::SystemRead(_)
-            | Self::SettingsThread(_)
-            | Self::SettingsProgram { .. }
-            | Self::KdeSettings { .. }
-            | Self::MacOsSettings(_)
-            | Self::WinHttpSettings(_) => Before(Lookup::Read),
-            Self::MissingEngine => Before(Lookup::Missing),
-            Self::PacLookup { cause, .. } => Before(Lookup::Pac(cause)),
-            Self::Script(_) => Before(Lookup::Script),
-            Self::OriginTls(e) => Failure::Origin(Some(e)),
-            Self::OriginTlsSetup(_) => Failure::Origin(None),
+
+impl RouteError {
+    pub fn step(&self) -> Option<RouteStep> {
+        self.assess().step
+    }
+    pub(crate) fn assess(&self) -> Assessment {
+        use Retry::{Final, Unreachable};
+        use RouteStep as Step;
+        let (step, cause, retry) = match self {
             Self::Dial {
                 target,
                 step,
                 source,
-            } => Route(R::Dial(*target, *step, source)),
-            Self::BlockingSetup(e) => Route(R::BlockingSetup(e)),
-            Self::Io(e) | Self::NotReady(e) => Route(R::Stream(e)),
-            Self::ProxyTls { source, .. } => Route(R::ProxyTls(Some(source))),
-            Self::ProxyTlsSetup(_) => Route(R::ProxyTls(None)),
-            Self::AuthenticationRequired
-            | Self::AuthenticationRejected { .. }
-            | Self::HeaderRejected
-            | Self::ExchangeRejected
-            | Self::LoginDenied { .. }
-            | Self::LoginProvider(_)
-            | Self::DigestRenewalExhausted { .. }
-            | Self::DigestCountExhausted => Route(R::Login),
-            Self::Refused { status } => Route(R::Refused(*status)),
-            Self::Socks(reply) => Route(R::Socks(*reply)),
-            Self::Closed => Route(R::Closed),
-            Self::Protocol(_) => Route(R::Protocol),
-            Self::InvalidConnect(_) | Self::InvalidLimit(_) => Route(R::Invalid),
-            Self::Unsupported(_) => Route(R::Unsupported),
-            Self::LoginCapacity => Route(R::Capacity),
-            Self::Entropy(_) => Route(R::Entropy),
-            Self::Misuse(_) => Route(R::Misuse),
+            } => {
+                let source = source.error();
+                let (cause, retry) = match source {
+                    DialError::Invalid(_) => (Cause::Invalid, Final),
+                    DialError::Retired => (Cause::Io(source.io_kind()), Unreachable),
+                    DialError::Local(e) => (
+                        source
+                            .socket_failure()
+                            .map_or_else(|| Cause::LocalSocket(e.kind()), Cause::Socket),
+                        Final,
+                    ),
+                    DialError::NoRoute(e) => (Cause::NoRoute(e.kind()), Retry::NoRoute),
+                    DialError::Unreachable(e) | DialError::Silent(e) => (
+                        match target {
+                            DialTarget::Origin => Cause::OriginUnreachable(e.kind()),
+                            DialTarget::Proxy => Cause::ProxyUnreachable(e.kind()),
+                        },
+                        Unreachable,
+                    ),
+                    // Future dial failures require positive evidence before retry.
+                    _ => (Cause::LocalSocket(source.io_kind()), Final),
+                };
+                (Some(Step::Dial(*target, *step)), cause, retry)
+            }
+            Self::BlockingStream => (None, Cause::BlockingStream, Final),
+            Self::BlockingSetup(e) => (None, Cause::LocalSocket(e.kind()), Final),
+            Self::Timeout { step, limit, .. } => {
+                (Some(*step), Cause::Timeout(*limit), Retry::Timeout)
+            }
+            Self::ProxyTlsSetup(_) => (Some(Step::ProxyTls), Cause::Invalid, Final),
+            Self::ProxyTls { source, fault } => (
+                Some(Step::ProxyTls),
+                Cause::ProxyTls(match straumr_tls::failure_cause(source) {
+                    straumr_diagnostics::TlsCause::Transport(_)
+                        if *fault != ProxyTlsFault::Transport =>
+                    {
+                        straumr_diagnostics::TlsCause::Unknown
+                    }
+                    cause => cause,
+                }),
+                if *fault == ProxyTlsFault::Transport {
+                    Unreachable
+                } else {
+                    Final
+                },
+            ),
+            Self::Handshake(error) => return error.assess().0,
+        };
+        Assessment { step, cause, retry }
+    }
+    pub(crate) fn unreachable(&self) -> bool {
+        matches!(
+            self.assess().retry,
+            Retry::Unreachable | Retry::NoRoute | Retry::Timeout
+        )
+    }
+    pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
+        if let Self::ProxyTls { source, .. } = self {
+            return Some((TlsPeer::Proxy, straumr_tls::tls::Error::of(source)?));
+        }
+        None
+    }
+}
+/// What a driver can tell its caller. A provider that failed and a proxy
+/// that refused a login have different owners even when both end the search.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeFault {
+    Invalid,
+    Unsupported,
+    Misuse,
+    Internal,
+    Provider,
+    Entropy,
+    Capacity,
+    Renewal,
+    Required,
+    Rejected,
+    Refused(straumr_http_core::Status),
+    Socks(SocksReply),
+    Closed,
+    Io(io::ErrorKind),
+    Protocol,
+    UnsupportedLogin,
+}
+
+impl HandshakeError {
+    pub(crate) fn io_kind(&self) -> io::ErrorKind {
+        use HandshakeFault::*;
+        match self.assess().1 {
+            Invalid | Misuse => io::ErrorKind::InvalidInput,
+            Unsupported | UnsupportedLogin => io::ErrorKind::Unsupported,
+            Io(kind) => kind,
+            Closed => io::ErrorKind::UnexpectedEof,
+            Protocol => io::ErrorKind::InvalidData,
+            Required | Rejected => io::ErrorKind::PermissionDenied,
+            Refused(_) | Socks(_) => io::ErrorKind::ConnectionRefused,
+            Capacity | Renewal => io::ErrorKind::QuotaExceeded,
+            Provider | Entropy | Internal => io::ErrorKind::Other,
         }
     }
-    /// Which operation this failure identifies. Input errors and internal
-    /// invariants shared by several operations do not identify a step.
-    pub fn step(&self) -> Option<ConnectStep> {
-        use RouteFault as R;
-        Some(match self.failure() {
-            Failure::Lookup(_) => ConnectStep::Routes,
-            Failure::Origin(_) => ConnectStep::OriginTls,
-            Failure::Timeout(step, ..) => step,
-            Failure::Route(R::Dial(target, step, _)) => ConnectStep::Dial(target, step),
-            Failure::Route(R::ProxyTls(_)) => ConnectStep::ProxyTls,
-            Failure::Route(R::Login | R::Capacity | R::Entropy) => ConnectStep::Login,
-            Failure::Route(
-                R::Stream(_) | R::Refused(_) | R::Socks(_) | R::Closed | R::Protocol,
-            ) => ConnectStep::Handshake,
-            Failure::Route(R::BlockingSetup(_) | R::Invalid | R::Unsupported | R::Misuse)
-            | Failure::Internal
-            | Failure::Invalid(_) => return None,
-        })
+    pub(crate) fn assess(&self) -> (Assessment, HandshakeFault) {
+        use HandshakeFault as Fault;
+        use Retry::{Final, Unreachable};
+        let login = Some(RouteStep::Login);
+        let exchange = Some(RouteStep::Handshake);
+        let (step, cause, retry, fault) = match self {
+            Self::Io(e) => {
+                let transport = straumr_tls::transport_error(e).unwrap_or(e);
+                let kind = straumr_time::ended_by(transport)
+                    .unwrap_or(transport)
+                    .kind();
+                (exchange, Cause::Io(kind), Unreachable, Fault::Io(e.kind()))
+            }
+            Self::Closed => (exchange, Cause::Closed, Unreachable, Fault::Closed),
+            Self::Protocol(_) => (exchange, Cause::Protocol, Final, Fault::Protocol),
+            Self::Refused { status } => (
+                exchange,
+                Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(status.as_u16())),
+                Final,
+                Fault::Refused(*status),
+            ),
+            Self::Socks(reply) => (
+                exchange,
+                match reply {
+                    SocksReply::V4(code) => Cause::Socks4Refusal(*code),
+                    SocksReply::V5(code) => Cause::Socks5Refusal(*code),
+                },
+                Final,
+                Fault::Socks(*reply),
+            ),
+            Self::AuthenticationRequired => {
+                (login, Cause::AuthenticationRequired, Final, Fault::Required)
+            }
+            Self::AuthenticationRejected { remembered } => (
+                login,
+                Cause::PasswordRejected {
+                    remembered: *remembered,
+                },
+                Final,
+                Fault::Rejected,
+            ),
+            Self::HeaderRejected => (login, Cause::HeaderRejected, Final, Fault::Rejected),
+            Self::ExchangeRejected => (login, Cause::ExchangeRejected, Final, Fault::Rejected),
+            Self::LoginDenied { .. } => (login, Cause::LoginDenied, Final, Fault::Rejected),
+            Self::LoginProvider(_) => (login, Cause::LoginProvider, Final, Fault::Provider),
+            Self::DigestRenewalExhausted { remembered } => (
+                login,
+                Cause::DigestRenewalExhausted {
+                    remembered: *remembered,
+                },
+                Final,
+                Fault::Renewal,
+            ),
+            Self::DigestCountExhausted => {
+                (login, Cause::DigestCountExhausted, Final, Fault::Capacity)
+            }
+            Self::LoginCapacity => (login, Cause::LoginCapacity, Final, Fault::Capacity),
+            Self::Entropy(_) => (login, Cause::Entropy, Final, Fault::Entropy),
+            Self::Misuse(_) => (None, Cause::Misuse, Final, Fault::Misuse),
+            Self::Internal(_) => (None, Cause::Internal, Final, Fault::Internal),
+            Self::Unsupported(feature) => match feature {
+                Incompatibility::Ipv6ThroughSocks4 => (
+                    None,
+                    Cause::CannotCarry,
+                    Retry::CannotCarry,
+                    Fault::Unsupported,
+                ),
+                Incompatibility::NtlmWithoutUnicode => (
+                    login,
+                    Cause::UnsupportedLogin,
+                    Final,
+                    Fault::UnsupportedLogin,
+                ),
+                Incompatibility::ProviderScheme => {
+                    (login, Cause::LoginProvider, Final, Fault::Provider)
+                }
+            },
+            Self::Invalid(input) => (None, input.cause(), Final, Fault::Invalid),
+            Self::InvalidConnect(_) | Self::InvalidLimit(_) => {
+                (None, Cause::Invalid, Final, Fault::Invalid)
+            }
+        };
+        (Assessment { step, cause, retry }, fault)
+    }
+}
+impl HandshakeInput {
+    fn cause(self) -> Cause {
+        use HandshakeInput::*;
+        match self {
+            TargetHost | RequestUri | UnresolvedSocks4Target | UnresolvedSocks5Target => {
+                Cause::InvalidTarget
+            }
+            BasicCredentials | DigestCredentials | NtlmCredentials | WindowsCredentials => {
+                Cause::InvalidCredentials
+            }
+            TotalLimit | LoginLimit => Cause::Invalid,
+        }
     }
 }

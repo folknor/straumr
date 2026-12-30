@@ -16,8 +16,8 @@ use straumr_http::{
     Connector, Cutoff, Driver, ErrorKind, OriginHost, Protocol, Transport, TransportRoute,
 };
 use straumr_proxy::{
-    ConnectError, ConnectStep, Dial, Dialling, Error, Found, HttpConnector, Looking, Lookup,
-    Network, NetworkStream, Proxy, ProxyConnector, Resolver, Route, Target, Tunnel,
+    ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
+    Proxy, ProxyConnector, Resolver, Route, RouteError as Error, RouteStep, Target, Tunnel,
 };
 use straumr_test_support::HandClock;
 
@@ -101,22 +101,22 @@ impl AsyncWrite for Line {
 struct Way(Arc<Proxied>);
 impl Network for Way {
     fn lookup(&self, _: Lookup) -> Looking {
-        Box::pin(async { Ok(Found::ByName) })
+        Looking::local(async { Ok(Found::ByName) })
     }
     fn connect(&self, ask: Dial) -> Dialling {
         let of = Arc::clone(&self.0);
         of.dials.fetch_add(1, SeqCst);
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::All)?;
-            std::future::poll_fn(|cx| of.there.poll(cx)).await;
-            (of.meanwhile)();
-            let reply = of.reply;
-            Ok(NetworkStream::new(Line {
-                of,
-                heard: Vec::new(),
-                reply,
-            }))
-        })
+        ask.clone()
+            .trying(straumr_proxy::Coverage::All, async move {
+                std::future::poll_fn(|cx| of.there.poll(cx)).await;
+                (of.meanwhile)();
+                let reply = of.reply;
+                Ok(NetworkStream::new(Line {
+                    of,
+                    heard: Vec::new(),
+                    reply,
+                }))
+            })
     }
 }
 impl Proxied {
@@ -188,7 +188,10 @@ fn connecting(connector: &ProxyConnector) -> Task<'_, Connected> {
 fn why(done: Option<Connected>) -> Error {
     match done.expect("it waits") {
         Ok(_) => panic!("it connected"),
-        Err(error) => error.into_error(),
+        Err(error) => match error.into_error() {
+            straumr_proxy::ConnectFailure::Route(f) => f.error,
+            other => panic!("{other:?}"),
+        },
     }
 }
 
@@ -223,7 +226,9 @@ fn whoever_waits_for_a_login_finishes_the_attempt_before() {
                 continue;
             }
             let remembers = |error| match error {
-                Error::AuthenticationRejected { remembered } => remembered,
+                straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRejected { remembered },
+                ) => remembered,
                 error => panic!("{error:?}"),
             };
             assert!(remembers(why(done)));
@@ -253,7 +258,7 @@ fn a_parked_attempt_ends_with_its_own_time() {
     assert!(waiting.run().expect("it waits").is_ok());
     assert_eq!(proxied.asked(), (2, 2));
     let late = why(parked.run());
-    assert!(matches!(late, Error::Timeout { step, .. } if step == ConnectStep::Handshake));
+    assert!(matches!(late, Error::Timeout { step, .. } if step == RouteStep::Handshake));
 }
 
 /// An attempt that others have finished is still too late for a caller that comes back after
@@ -387,9 +392,11 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     proxied.there.open();
     let told = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&told);
-    let routes = proxied
-        .connector()
-        .on_failure(move |_, error| log.lock().unwrap().push(format!("{:?}", error.error())));
+    let routes = proxied.connector().on_failure(move |_, error| {
+        log.lock()
+            .unwrap()
+            .push(format!("{:?}", error.route_error().unwrap()));
+    });
     let connector = HttpConnector::new(routes.clone()).forward_http();
     let connections = [(); 4].map(|()| forwarding(&connector, &proxied.clock).run());
     assert_eq!(proxied.asked(), (4, 0));
@@ -425,8 +432,8 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     proxied.clock.advance(CONNECT_TIME - SECOND);
     let late = get(waiting.run().expect("it waits")).err().unwrap();
     assert_eq!(late.kind(), ErrorKind::ConnectTimeout);
-    let timeout = "Timeout { step: Login, limit: Connector, shared_out: false }";
-    assert!(matches!(why(tunnel.run()), Error::Timeout { step, .. } if step == ConnectStep::Login));
+    let timeout = "Timeout { step: Login, limit: Connector }";
+    assert!(matches!(why(tunnel.run()), Error::Timeout { step, .. } if step == RouteStep::Login));
     let third = third.run().expect("it waits").err().unwrap();
     assert_eq!(third.kind(), ErrorKind::ConnectTimeout);
     let told = told.lock().unwrap();

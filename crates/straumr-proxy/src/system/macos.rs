@@ -58,13 +58,13 @@ impl Settings {
     /// settings, and the same one when it could not ask for them. Only the
     /// `status` that it leaves behind tells the two apart. Taken for no settings,
     /// a failure would send every target past the proxy.
-    pub(super) fn unless_failed(self, status: i32) -> crate::Result<Self> {
+    pub(super) fn unless_failed(self, status: i32) -> crate::LookupResult<Self> {
         /// `kSCStatusOK`: empty settings are stored.
         const OK: i32 = 0;
         /// `kSCStatusNoKey`: none are.
         const NO_KEY: i32 = 1004;
         if self.0.is_empty() && !matches!(status, OK | NO_KEY) {
-            return Err(crate::Error::MacOsSettings(
+            return Err(crate::LookupError::MacOsSettings(
                 crate::NativeSettingsFailure::Store(status.into()),
             ));
         }
@@ -424,7 +424,7 @@ pub(super) mod tests {
             if let Err(error) = read {
                 assert!(matches!(
                     error,
-                    crate::Error::MacOsSettings(crate::NativeSettingsFailure::Store(code))
+                    crate::LookupError::MacOsSettings(crate::NativeSettingsFailure::Store(code))
                         if code == i64::from(status)
                 ));
             }
@@ -467,7 +467,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 broken,
-                Err(crate::Error::PacLookup {
+                Err(crate::LookupError::PacLookup {
                     discovery: crate::PacDiscovery::Inline,
                     ..
                 })

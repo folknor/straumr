@@ -3,7 +3,7 @@
 //! A session is one nonce from the proxy. It is kept with the login so that
 //! later requests and tunnels answer without a 407 first, counting up `nc`.
 use super::Challenges;
-use crate::{Credentials, Error, Result, secret::SecretBuf};
+use crate::{Credentials, HandshakeError as Error, HandshakeResult as Result, secret::SecretBuf};
 use std::{
     fmt,
     sync::{
@@ -294,7 +294,7 @@ impl Session {
         }
         // `pick` let through only challenge values a header can carry, and
         // everything else here is hex or escaped, so only the URI can fail.
-        let bad_uri = Error::Invalid(crate::InvalidInput::RequestUri);
+        let bad_uri = Error::Invalid(crate::HandshakeInput::RequestUri);
         if !uri.is_ascii() {
             return Err(bad_uri);
         }
@@ -308,7 +308,7 @@ impl Session {
         }
         std::str::from_utf8(&login.user)
             .map(Some)
-            .map_err(|_| Error::Invalid(crate::InvalidInput::DigestCredentials))
+            .map_err(|_| Error::Invalid(crate::HandshakeInput::DigestCredentials))
     }
 
     /// The scheme and the name of the user, in one of its three forms.

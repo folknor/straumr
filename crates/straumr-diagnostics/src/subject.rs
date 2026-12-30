@@ -191,7 +191,7 @@ impl Event {
                 Some(Client(route.connection)),
                 match cause {
                     ProxyOriginTlsFailure::Failed(cause) => cause.diagnostic(),
-                    ProxyOriginTlsFailure::Timeout => (Debug, None),
+                    ProxyOriginTlsFailure::Timeout(_) => (Debug, None),
                 },
             ),
             Self::ProxyLookupFailed { connection, cause } => {
@@ -435,15 +435,26 @@ impl ProxyRouteFailure {
             | Self::ProxyUnreachable(_)
             | Self::NoRoute(_)
             | Self::Io(_)
-            | Self::Timeout
-            | Self::Authentication
+            | Self::Timeout(_)
+            | Self::AuthenticationRequired
+            | Self::PasswordRejected { .. }
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
+            | Self::LoginDenied
+            | Self::LoginProvider
+            | Self::DigestRenewalExhausted { .. }
+            | Self::DigestCountExhausted
+            | Self::CannotCarry
+            | Self::BlockingStream
+            | Self::InvalidTarget
+            | Self::InvalidCredentials
+            | Self::UnsupportedLogin
             | Self::HttpRefusal(_)
             | Self::Socks4Refusal(_)
             | Self::Socks5Refusal(_)
             | Self::Closed
             | Self::Protocol
             | Self::Invalid
-            | Self::Unsupported
             | Self::Misuse => (Level::Debug, None),
         }
     }

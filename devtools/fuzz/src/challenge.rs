@@ -20,8 +20,8 @@ use straumr_crypto::{
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_proxy::{
-    Error, Exchange, Handshake, HttpViolation, InvalidInput, Limits, LoginError, LoginProvider,
-    LoginScheme, Proof, Proxy, ProxyViolation, Step,
+    Exchange, Handshake, HandshakeError as Error, HandshakeInput, HttpViolation, Limits,
+    LoginError, LoginProvider, LoginScheme, Proof, Proxy, ProxyViolation, Step,
 };
 
 const AUTHORITY: &str = "t.example:443";
@@ -199,7 +199,7 @@ fn ended(error: Error) -> End {
         Error::AuthenticationRequired => End::Required,
         Error::AuthenticationRejected { remembered: false } => End::Rejected,
         Error::DigestRenewalExhausted { remembered: false } => End::Exhausted,
-        Error::Invalid(InvalidInput::BasicCredentials) => End::Unsendable,
+        Error::Invalid(HandshakeInput::BasicCredentials) => End::Unsendable,
         Error::Protocol(ProxyViolation::Http(HttpViolation::LoginToken)) => End::BadToken,
         other => panic!("{other:?}"),
     }

@@ -126,7 +126,7 @@ pub(super) fn active_proxy(
     loop {
         match lookup() {
             Err(
-                error @ crate::Error::SettingsProgram {
+                error @ crate::LookupError::SettingsProgram {
                     program: crate::SettingsHelper::Nmcli,
                     cause: crate::SettingsProgramFailure::Exit(Some(code)),
                 },

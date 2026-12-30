@@ -1,7 +1,8 @@
 //! CONNECT login over the HTTP/1 client. The driver lends us a stream and
 //! must get it back at exactly the first byte of the tunnel.
 use crate::{
-    Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
+    HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, Limits, Proxy,
+    ProxyViolation, Target,
     auth::{
         Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Seen, Selected,
     },
@@ -74,7 +75,7 @@ impl Connect {
             target.host,
             target.port()
         ))
-        .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?;
+        .ok_or(Error::Invalid(crate::HandshakeInput::TargetHost))?;
         let crate::auth::Prepared {
             login,
             authorization,

@@ -24,9 +24,9 @@ use std::{
 };
 use straumr_http::{BlockingClient, Config, ConnectStage, ErrorKind, Request};
 use straumr_proxy::{
-    Dial, DialError, DialStep, DialTarget, Dialling, Error, Found, HttpConnector, Looking, Lookup,
-    Network, NetworkStream, Proxy, ProxyConnector, Resolver, Route, RouteTaken, SystemNetwork,
-    Target, UnsupportedFeature,
+    Dial, DialError, DialStep, DialTarget, Dialling, Found, HttpConnector, Looking, Lookup,
+    Network, NetworkStream, Proxy, ProxyConnector, Resolver, Route, RouteError as Error,
+    RouteTaken, SystemNetwork, Target,
 };
 use straumr_test_support::HandClock;
 
@@ -132,7 +132,7 @@ struct Fake {
 }
 impl Fake {
     fn new(connect: impl Fn(Dial) -> Dialling + Send + Sync + 'static) -> Arc<Self> {
-        Self::with(|_| Box::pin(async { Ok(Found::ByName) }), connect)
+        Self::with(|_| Looking::local(async { Ok(Found::ByName) }), connect)
     }
     fn with(
         lookup: impl Fn(Lookup) -> Looking + Send + Sync + 'static,
@@ -170,10 +170,10 @@ impl Network for Fake {
     }
 }
 fn open(peer: Peer) -> Dialling {
-    Box::pin(async { Ok(NetworkStream::new(peer)) })
+    Dialling::local(async { Ok(NetworkStream::new(peer)) })
 }
 fn fails(error: DialError) -> Dialling {
-    Box::pin(async { Err(error) })
+    Dialling::local(async { Err(error) })
 }
 fn through(proxies: &[&str], network: &Arc<Fake>) -> ProxyConnector {
     let routes = proxies.iter().map(|p| match *p {
@@ -189,7 +189,10 @@ fn origin() -> Target {
 fn why<T>(result: Result<T, straumr_proxy::ConnectError>) -> Error {
     match result {
         Ok(_) => panic!("it connected"),
-        Err(e) => e.into_error(),
+        Err(e) => match e.into_error() {
+            straumr_proxy::ConnectFailure::Route(f) => f.error,
+            other => panic!("{other:?}"),
+        },
     }
 }
 fn client(connector: HttpConnector) -> BlockingClient {
@@ -206,7 +209,7 @@ fn get(url: &str) -> Request {
 fn own(error: &dyn std::error::Error) -> &Error {
     let source = std::error::Error::source(error).unwrap();
     let source = source.downcast_ref::<straumr_proxy::ConnectError>();
-    source.unwrap().error()
+    source.unwrap().route_error().unwrap()
 }
 
 /// A failure keeps its step on the way through the client.
@@ -215,7 +218,7 @@ fn failures_of_the_network_have_their_stage() {
     let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
     let lookup = Fake::with(
         move |_| {
-            Box::pin(async move {
+            Looking::local(async move {
                 Err(straumr_http::socket::LookupError::Unreachable(
                     io::ErrorKind::ConnectionRefused.into(),
                 )
@@ -225,7 +228,7 @@ fn failures_of_the_network_have_their_stage() {
         |_| panic!("nothing was found"),
     );
     let nothing = Fake::with(
-        |_| Box::pin(async { Ok(Found::Addresses(Vec::new())) }),
+        |_| Looking::local(async { Ok(Found::Addresses(Vec::new())) }),
         |_| panic!("nothing was found"),
     );
     let connect = Fake::new(move |_| fails(refused()));
@@ -288,52 +291,34 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         .await;
     }
     type Wait = fn(Dial) -> Dialling;
-    let looking: fn(Lookup) -> Looking = |ask| {
-        Box::pin(async move {
-            ask.asking()?;
-            never().await
-        })
-    };
+    let looking: fn(Lookup) -> Looking = |ask| ask.asking(never());
     let queued: fn(Lookup) -> Looking = |ask| {
-        Box::pin(async move {
-            ask.asking()?;
-            ask.waiting_here();
+        Looking::local(async move {
+            ask.asking(async { Ok(Found::ByName) }).await?;
             never().await
         })
     };
-    let silent: Wait = |ask| {
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::All)?;
-            never().await
-        })
-    };
-    let unreported: Wait = |_| Box::pin(never());
-    let partial: Wait = |ask| {
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::Partial)?;
-            never().await
-        })
-    };
+    use straumr_proxy::Coverage;
+    let silent: Wait = |ask| ask.trying(Coverage::All, never());
+    let local: Wait = |_| Dialling::local(never());
+    let partial: Wait = |ask| ask.trying(Coverage::Partial, never());
     let began_late: Wait = |ask| {
-        Box::pin(async move {
+        Dialling::local(async move {
             late(&ask).await;
-            ask.trying(straumr_proxy::Coverage::All)?;
-            never().await
+            ask.trying(Coverage::All, never()).await
         })
     };
     let queued_before: Wait = |ask| {
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::All)?;
-            ask.waiting_here();
-            ask.trying(straumr_proxy::Coverage::Partial)?;
-            never().await
+        Dialling::local(async move {
+            ask.trying(Coverage::All, open(Peer::new(OPEN))).await?;
+            ask.trying(Coverage::Partial, never()).await
         })
     };
     let queued_after: Wait = |ask| {
-        Box::pin(async move {
-            let clone = ask.clone();
-            clone.trying(straumr_proxy::Coverage::All)?;
-            ask.waiting_here();
+        Dialling::local(async move {
+            ask.clone()
+                .trying(Coverage::All, open(Peer::new(OPEN)))
+                .await?;
             never().await
         })
     };
@@ -341,7 +326,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         ("looking", Some(looking), silent, true, true),
         ("queued", Some(queued), silent, false, false),
         ("silent", None, silent, true, true),
-        ("unreported", None, unreported, false, false),
+        ("local", None, local, false, false),
         ("partial", None, partial, true, false),
         ("began late", None, began_late, false, false),
         ("queued before", None, queued_before, true, false),
@@ -350,7 +335,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         let fake = Fake::with(
             move |ask| match lookup {
                 Some(lookup) if ask.host() == "a.test" => lookup(ask),
-                _ => Box::pin(async { Ok(Found::ByName) }),
+                _ => Looking::local(async { Ok(Found::ByName) }),
             },
             move |ask| match ask.host() {
                 "a.test" => connect(ask),
@@ -391,7 +376,10 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
             }
             Err(e) => {
                 assert!(!next, "{case}: {e:?}");
-                assert!(matches!(e.error(), Error::Timeout { .. }), "{case}");
+                assert!(
+                    matches!(e.route_error().unwrap(), Error::Timeout { .. }),
+                    "{case}"
+                );
             }
         }
         // Whoever comes first now.
@@ -426,11 +414,11 @@ fn silence_until_the_clients_deadline_counts() {
                 return open(Peer::new(REFUSED));
             }
             let asked = asked.clone();
-            Box::pin(async move {
-                ask.trying(straumr_proxy::Coverage::All)?;
-                asked.send(()).unwrap();
-                std::future::pending().await
-            })
+            ask.clone()
+                .trying(straumr_proxy::Coverage::All, async move {
+                    asked.send(()).unwrap();
+                    std::future::pending().await
+                })
         });
         let routes = through(&["http://a.test", "http://b.test"], &fake);
         let c = BlockingClient::try_new(Config {
@@ -460,8 +448,10 @@ fn silence_until_the_clients_deadline_counts() {
 #[test]
 fn time_that_is_left_has_not_run_out() {
     let fake = Fake::new(|ask| {
-        ask.trying(straumr_proxy::Coverage::All).unwrap();
-        fails(DialError::Expired(straumr_http::socket::DialWait::Local))
+        ask.trying(
+            straumr_proxy::Coverage::All,
+            fails(DialError::Expired(straumr_http::socket::DialWait::Local)),
+        )
     });
     let c = through(&["http://a.test", "http://b.test"], &fake);
     assert!(matches!(
@@ -469,8 +459,7 @@ fn time_that_is_left_has_not_run_out() {
         Error::Dial {
             target: DialTarget::Proxy,
             step: DialStep::Connect,
-            source: DialError::Local(_)
-        }
+            source,..} if matches!(source.error(),DialError::Local(_))
     ));
     assert_eq!(fake.dialled(), ["a.test:80"]);
 }
@@ -498,7 +487,9 @@ fn troubles_of_a_stream_are_those_of_a_socket() {
     let (polls, tunnel) = with(&[Interrupted, Interrupted]);
     assert!(tunnel.is_ok() && polls == 3, "{polls}");
     let error = why(with(&[TimedOut]).1);
-    assert!(matches!(&error, Error::Io(e) if e.kind() == ConnectionAborted));
+    assert!(
+        matches!(&error, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Io(e)) if e.kind() == ConnectionAborted)
+    );
 }
 
 /// Blocking code gets a socket or nothing. The proxy is not asked for a tunnel that
@@ -514,7 +505,7 @@ fn blocking_code_needs_a_socket() {
         for _ in 0..2 {
             assert!(matches!(
                 why(c.connect_blocking(&origin())),
-                Error::Unsupported(UnsupportedFeature::BlockingStream)
+                Error::BlockingStream
             ));
             assert_eq!(fake.dialled(), [first]);
             assert!(heard.lock().unwrap().is_empty());
@@ -546,13 +537,17 @@ fn another_network_begins_with_no_memory() {
     let learn = |c: &ProxyConnector| {
         assert!(matches!(
             why(block_on(c.connect(&origin()))),
-            Error::AuthenticationRejected { remembered: false }
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false }
+            )
         ));
         assert_eq!(fake.dialled(), ["a.test:80", "b.test:80"]);
         assert!(block_on(c.clone().check(&origin())).is_ok());
         assert!(matches!(
             why(block_on(c.clone().connect(&origin()))),
-            Error::AuthenticationRejected { remembered: true }
+            straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+            )
         ));
         assert_eq!(fake.dialled(), ["a.test:80"]);
     };
@@ -598,7 +593,7 @@ fn nothing_held_back_is_sent_too_late() {
     let asked = Arc::clone(&flushes);
     let fake = Fake::new(move |_| {
         let stream = Slow(Arc::clone(&asked));
-        Box::pin(async { Ok(NetworkStream::new(stream)) })
+        Dialling::local(async { Ok(NetworkStream::new(stream)) })
     });
     let clock = HandClock::new();
     let second = Duration::from_secs(1);
@@ -691,7 +686,7 @@ fn a_request_can_be_passed_on_to_the_system() {
             SystemNetwork.lookup(ask)
         }
         fn connect(&self, ask: Dial) -> Dialling {
-            Box::pin(async move {
+            Dialling::local(async move {
                 assert!(ask.stream_kind() == straumr_proxy::StreamKind::BlockingSocket);
                 futures_lite::future::yield_now().await;
                 SystemNetwork.connect(ask.clone()).await
@@ -715,8 +710,6 @@ fn a_request_can_be_passed_on_to_the_system() {
     assert!(matches!(
         why(block_on(c.connect(&origin()))),
         Error::Dial {
-            source: DialError::Invalid(straumr_http::socket::InvalidAddress::Missing),
-            ..
-        }
+            source,..} if matches!(source.error(),DialError::Invalid(straumr_http::socket::InvalidAddress::Missing))
     ));
 }

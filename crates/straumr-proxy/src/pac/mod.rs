@@ -2,7 +2,7 @@
 //! one that is given as text. Everything else needs the `pac` feature.
 use crate::proxy::Vocabulary;
 use crate::{
-    Error, PacFailureCause, Proxy, Result, Route, Scheme, Target,
+    LookupError as Error, LookupResult as Result, PacFailureCause, Proxy, Route, Scheme, Target,
     system::HelperEnvironment,
     work::{Allowance, Runner},
 };
@@ -77,30 +77,13 @@ impl Generation {
     }
 }
 
-pub(crate) fn unreachable_cause(
-    why: &crate::PacUnreachable,
-    stage: DiscoveryStage,
-) -> DiscoveryCause {
-    match why {
-        #[cfg(feature = "pac")]
-        crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
-        // ERROR_WINHTTP_AUTODETECTION_FAILED identifies an empty search.
-        // A download failure can also mean a named server answered with 404.
-        crate::PacUnreachable::WinHttp(12180) if stage == DiscoveryStage::Automatic => {
-            DiscoveryCause::Empty
-        }
-        crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
-        crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
-    }
-}
-
 #[test]
 fn native_notices_follow_the_snapshot_and_stage() {
     let why = crate::PacUnreachable::WinHttp(12180);
     let automatic = DiscoveryStage::Automatic;
     let named = DiscoveryStage::Named;
-    assert_eq!(unreachable_cause(&why, automatic), DiscoveryCause::Empty);
-    assert_eq!(unreachable_cause(&why, named), DiscoveryCause::WinHttp);
+    assert_eq!(why.diagnostic(automatic), DiscoveryCause::Empty);
+    assert_eq!(why.diagnostic(named), DiscoveryCause::WinHttp);
     let first = Generation::default();
     let script = Generation::default();
     let (_, events) = straumr_diagnostics::gather(|| {
@@ -109,7 +92,7 @@ fn native_notices_follow_the_snapshot_and_stage() {
                 None,
                 stage,
                 None,
-                unreachable_cause(&why, stage),
+                why.diagnostic(stage),
                 DiscoveryAction::UseManualSettings,
             );
         }

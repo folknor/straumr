@@ -24,19 +24,17 @@ impl Destinations {
                 .await?
                 .split();
             addresses = rest;
-            attempt.start(ConnectStep::Login)?;
+            attempt.start(RouteStep::Login)?;
             let address = if matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks4(_))
                 && Family::of(first.ip()) != Family::V4
             {
                 addresses
                     .find(|address| Family::of(address.ip()) == Family::V4)
-                    .ok_or(Error::Unsupported(
-                        crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                    ))?
+                    .ok_or(H::Unsupported(crate::Incompatibility::Ipv6ThroughSocks4))?
             } else {
                 first
             };
-            target.at_address(address)?
+            target.at_ip(address.ip())
         } else {
             target.clone()
         };
@@ -55,7 +53,7 @@ impl Destinations {
     pub fn retry(&mut self, reply: SocksReply, seen: &AttemptProgress) -> Result<()> {
         // SOCKS 4 has one refusal for everything.
         let SocksReply::V5(code) = reply else {
-            return Err(Error::Socks(reply));
+            return Err(H::Socks(reply).into());
         };
         match code {
             Socks5Reply::NETWORK_UNREACHABLE
@@ -66,20 +64,20 @@ impl Destinations {
             Socks5Reply::ADDRESS_TYPE_UNSUPPORTED if self.rejected_family.is_none() => {
                 self.rejected_family = self.current.ip().map(Family::of);
             }
-            _ => return Err(Error::Socks(reply)),
+            _ => return Err(H::Socks(reply).into()),
         }
-        *seen.refusal.lock() = Some(reply);
+        seen.attempt.refused(reply);
         if self.tried == self.limit {
-            return Err(Error::Socks(reply));
+            return Err(H::Socks(reply).into());
         }
         let Some(next) = self
             .addresses
             .find(|a| Some(Family::of(a.ip())) != self.rejected_family)
         else {
-            return Err(Error::Socks(reply));
+            return Err(H::Socks(reply).into());
         };
         self.tried += 1;
-        self.current = seen.target.at_address(next)?;
+        self.current = seen.target.at_ip(next.ip());
 
         Ok(())
     }

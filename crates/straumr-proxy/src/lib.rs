@@ -54,11 +54,13 @@ pub use crate::connector::network::{
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
-    ConnectStep, DialStep, DialTarget, Error, FileFailure, HostFile, HttpViolation, InvalidInput,
-    Invariant, Misuse, NativeErrorDomain, NativePacFailure, NativeSettingsFailure, NtlmViolation,
-    PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault, ProxyViolation,
-    Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
-    TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,
+    ConnectStep, DialFailure, DialStep, DialTarget, FileFailure, HandshakeError, HandshakeInput,
+    HandshakeResult, HostFile, HttpViolation, Incompatibility, InvalidInput, Invariant,
+    LookupError, LookupResult, Misuse, NativeErrorDomain, NativePacFailure, NativeSettingsFailure,
+    NtlmViolation, PacDiscovery, PacFailureCause, PacFetchFailure, PacUnreachable, ProxyTlsFault,
+    ProxyViolation, RouteError, RouteStep, ScriptFailure, ScriptPosition, SettingsHelper,
+    SettingsProgramFailure, SocksViolation, TimeLimit, UnsupportedFeature, WorkerFailure,
+    WpadCandidate, WpadFailure,
 };
 pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Observation, Reply, Step};
 #[cfg(feature = "http-connector")]
@@ -74,7 +76,7 @@ pub use crate::resolver::{
     ConfigError, ConfigIssue, ConfigOption, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable,
     Resolver, ResolverBuilder, SettingsSource,
 };
-pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
+pub use crate::route::{ConnectError, ConnectFailure, FailedRoute, RouteTaken};
 pub use crate::secret::{LoginToken, SecretText};
 pub use crate::system::{
     DesktopIssue, DesktopRoot, Discovery, Origin, SystemRules, SystemSettings,
@@ -83,11 +85,11 @@ pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;
 pub use straumr_crypto;
-/// What an [`Error::Socks`] says, by the version of the protocol.
+/// What an [`HandshakeError::Socks`] says, by the version of the protocol.
 pub use straumr_diagnostics::{Socks4Reply, Socks5Reply, SocksReply};
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;
-/// Whose failure an [`Error::Dial`] is.
+/// Whose failure an [`RouteError::Dial`] is.
 pub use straumr_http::socket::DialError;
 /// What a time limit or a clock given to this crate is made of.
 pub use straumr_time::{

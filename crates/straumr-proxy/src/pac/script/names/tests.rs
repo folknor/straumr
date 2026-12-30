@@ -1,6 +1,6 @@
 use super::super::{Capacity, Event, PacScript, arm, gather};
 use super::*;
-use crate::{Error, PacScriptTuning, Result, ScriptFailure, Target};
+use crate::{LookupError as Error, LookupResult as Result, PacScriptTuning, ScriptFailure, Target};
 use futures_lite::future::block_on;
 use std::sync::{Mutex, atomic::AtomicBool, atomic::AtomicUsize, atomic::Ordering::SeqCst, mpsc};
 #[cfg(test)]

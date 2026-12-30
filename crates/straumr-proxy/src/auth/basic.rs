@@ -1,4 +1,4 @@
-use crate::{Error, Proxy, Result, secret::SecretBuf};
+use crate::{HandshakeError as Error, HandshakeResult as Result, Proxy, secret::SecretBuf};
 
 impl Proxy {
     /// The `Proxy-Authorization: Basic` value of these credentials, for a
@@ -20,7 +20,7 @@ impl crate::Credentials {
                 .chain(self.password.iter())
                 .any(u8::is_ascii_control)
         {
-            return Err(Error::Invalid(crate::InvalidInput::BasicCredentials));
+            return Err(Error::Invalid(crate::HandshakeInput::BasicCredentials));
         }
         let mut pair = straumr_crypto::Zeroizing::new(Vec::with_capacity(
             self.user.len() + 1 + self.password.len(),
@@ -34,6 +34,6 @@ impl crate::Credentials {
         value.push_base64(&pair);
         value
             .into_header()
-            .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))
+            .map_err(|_| Error::Invalid(crate::HandshakeInput::BasicCredentials))
     }
 }

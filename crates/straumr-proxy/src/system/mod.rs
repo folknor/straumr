@@ -1,6 +1,6 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
-use crate::{Bypass, ManualProxies, Result, Route, RouteSlot, Scheme, Target};
+use crate::{Bypass, LookupResult as Result, ManualProxies, Route, RouteSlot, Scheme, Target};
 #[cfg(any(unix, test))]
 use crate::{Proxy, ProxySlot, proxy::Vocabulary};
 use straumr_time::Cutoff;
@@ -209,11 +209,11 @@ impl SystemSettings {
     fn read_now(end: &Cutoff) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
-            native_read(end, crate::Error::WinHttpSettings, winhttp::read)
+            native_read(end, crate::LookupError::WinHttpSettings, winhttp::read)
         }
         #[cfg(target_os = "macos")]
         {
-            native_read(end, crate::Error::MacOsSettings, || {
+            native_read(end, crate::LookupError::MacOsSettings, || {
                 cfnetwork::settings().map(|values| macos::settings(&values))
             })
         }
@@ -243,7 +243,7 @@ impl SystemSettings {
             return Ok(vec![Route::Direct]);
         }
         self.rules()
-            .map_err(crate::Error::InvalidSystemSettings)?
+            .map_err(crate::LookupError::InvalidSystemSettings)?
             .after_environment(target)
     }
 }
@@ -274,7 +274,7 @@ impl SystemRules {
         self.proxies
             .routes(&self.bypass, crate::bypass::Context::AlreadyApplied, target)
             .map_err(|(slot, failure)| {
-                crate::Error::InvalidSystemSettings(crate::SystemProblem::slot(
+                crate::LookupError::InvalidSystemSettings(crate::SystemProblem::slot(
                     self.origin,
                     slot,
                     failure,
@@ -377,7 +377,7 @@ mod tests {
 #[cfg(any(target_os = "macos", windows, test))]
 fn native_read(
     end: &Cutoff,
-    error: fn(crate::NativeSettingsFailure) -> crate::Error,
+    error: fn(crate::NativeSettingsFailure) -> crate::LookupError,
     query: impl FnOnce() -> Result<Option<SystemSettings>> + Send + 'static,
 ) -> Result<Option<SystemSettings>> {
     use crate::{
@@ -396,7 +396,7 @@ fn native_read(
 
 #[test]
 fn windows_read_checks_its_budget_before_calling_the_system() {
-    use crate::{Error::WinHttpSettings, NativeSettingsFailure::Deadline};
+    use crate::{LookupError::WinHttpSettings, NativeSettingsFailure::Deadline};
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), std::time::Duration::ZERO);
     assert!(matches!(

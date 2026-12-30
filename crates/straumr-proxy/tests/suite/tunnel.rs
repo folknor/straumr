@@ -21,8 +21,8 @@ use std::{
     time::Duration,
 };
 use straumr_proxy::{
-    ConnectError, ConnectStep, DialError, DialStep, DialTarget, Error, Proxy, ProxyConnector,
-    ProxyTlsFault, Resolver, Route, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
+    ConnectError, DialError, DialStep, DialTarget, Proxy, ProxyConnector, ProxyTlsFault, Resolver,
+    Route, RouteError as Error, RouteStep, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
     straumr_tls::tls::Trust,
 };
 use straumr_test_support::{ClosedPort, HandClock, Peer, eventually};
@@ -144,7 +144,10 @@ fn at(addr: SocketAddr) -> Target {
 fn why<T>(result: Result<T, ConnectError>) -> Error {
     match result {
         Ok(_) => panic!("it worked"),
-        Err(e) => e.into_error(),
+        Err(e) => match e.into_error() {
+            straumr_proxy::ConnectFailure::Route(f) => f.error,
+            other => panic!("{other:?}"),
+        },
     }
 }
 fn talk(s: &mut (impl Read + Write)) {
@@ -332,8 +335,7 @@ fn failover() {
         Error::Dial {
             target: DialTarget::Proxy,
             step: DialStep::Connect,
-            source: DialError::Unreachable(_),
-        }
+            source,..} if matches!(source.error(),DialError::Unreachable(_))
     ));
     // Any answer ends the search, even where a direct route is next.
     for reply in [
@@ -580,12 +582,11 @@ fn a_failure_names_its_route_and_those_before_it() {
     let e = c.connect_blocking(&target).unwrap_err();
     assert_eq!(e.route(), Some(&RouteTaken::Direct));
     assert!(matches!(
-        e.error(),
+        e.route_error().unwrap(),
         Error::Dial {
             target: DialTarget::Origin,
             step: DialStep::Connect,
-            source: DialError::Unreachable(_),
-        }
+            source,..} if matches!(source.error(),DialError::Unreachable(_))
     ));
     let [other] = e.others() else { panic!("{e:?}") };
     let address = Proxy::parse(&first).unwrap().address().clone();
@@ -606,6 +607,7 @@ fn a_failure_names_its_route_and_those_before_it() {
     assert!(!format!("{e:?}").contains("hunter2"));
     let own = std::error::Error::source(&e).unwrap();
     assert!(own.is::<Error>());
+    assert!(own.source().unwrap().is::<DialError>());
     let io = std::io::Error::from(e);
     assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused);
     assert!(io.get_ref().unwrap().is::<ConnectError>());
@@ -613,7 +615,10 @@ fn a_failure_names_its_route_and_those_before_it() {
     // A refusal is final, and tells of the one before.
     let c = through(&[&first, &format!("http://{refusing}"), "direct"]);
     let e = c.connect_blocking(&target).unwrap_err();
-    assert!(matches!(e.error(), Error::Refused { .. }));
+    assert!(matches!(
+        e.route_error().unwrap(),
+        straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Refused { .. })
+    ));
     assert!(matches!(e.route(), Some(RouteTaken::Proxy(p)) if p.port() == refusing.port()));
     assert_eq!(e.others().len(), 1);
 

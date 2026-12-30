@@ -163,7 +163,9 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
         assert!(error.redirected() && !error.unprocessed());
         assert!(matches!(
             own(&error),
-            Some(straumr_proxy::Error::AuthenticationRequired)
+            Some(straumr_proxy::RouteError::Handshake(
+                straumr_proxy::HandshakeError::AuthenticationRequired
+            ))
         ));
     }
 }
@@ -309,7 +311,9 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
     assert!(matches!(
         own(&error),
-        Some(straumr_proxy::Error::Entropy(RngError::Os(5)))
+        Some(straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::Entropy(RngError::Os(5))
+        ))
     ));
     assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
     assert!(error.unprocessed());
@@ -382,10 +386,17 @@ fn forward_407_is_terminal_and_remembered() {
         assert_eq!(challenged.connect_stage(), None);
         let cause = own(&challenged);
         assert!(match login {
-            "" => matches!(cause, Some(straumr_proxy::Error::AuthenticationRequired)),
+            "" => matches!(
+                cause,
+                Some(straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRequired
+                ))
+            ),
             _ => matches!(
                 cause,
-                Some(straumr_proxy::Error::AuthenticationRejected { remembered: false })
+                Some(straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRejected { remembered: false }
+                ))
             ),
         });
         if !login.is_empty() {
@@ -393,7 +404,9 @@ fn forward_407_is_terminal_and_remembered() {
             assert_eq!(again.kind(), error);
             assert!(matches!(
                 own(&again),
-                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+                Some(straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+                ))
             ));
             assert_eq!(log.lock().unwrap().len(), 1);
             route.clear_refusals();
@@ -430,9 +443,11 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
     );
     assert!(matches!(
         own(&error),
-        Some(straumr_proxy::Error::Refused {
-            status: straumr_http_core::status::FORBIDDEN
-        })
+        Some(straumr_proxy::RouteError::Handshake(
+            straumr_proxy::HandshakeError::Refused {
+                status: straumr_http_core::status::FORBIDDEN
+            }
+        ))
     ));
 }
 
@@ -453,8 +468,13 @@ fn a_forwarded_407_can_be_the_response() {
         let proxy = proxy.address();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let told = Arc::clone(&seen);
-        let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")))
-            .on_failure(move |_, e| told.lock().unwrap().push(format!("{:?}", e.error())));
+        let routes = ProxyConnector::new(explicit(&format!("http://{login}{proxy}"))).on_failure(
+            move |_, e| {
+                told.lock()
+                    .unwrap()
+                    .push(format!("{:?}", e.route_error().unwrap()));
+            },
+        );
         let connector = HttpConnector::new(routes).forward_http();
         let c = BlockingClient::try_new(Config {
             connector: Arc::new(connector.refusals_as_responses()),
@@ -472,7 +492,9 @@ fn a_forwarded_407_can_be_the_response() {
             let error = again.err().unwrap();
             let remembered = matches!(
                 own(&error),
-                Some(straumr_proxy::Error::AuthenticationRejected { remembered: true })
+                Some(straumr_proxy::RouteError::Handshake(
+                    straumr_proxy::HandshakeError::AuthenticationRejected { remembered: true }
+                ))
             );
             assert!(remembered, "{error:?}");
             assert_eq!(count(&heads), 1);

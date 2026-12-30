@@ -105,9 +105,10 @@ impl RouteLogin {
 
 /// The complete route choice. A forwarding connection can carry
 /// neither a provider nor a SOCKS login.
-pub(crate) enum Decision {
+#[derive(Clone)]
+pub(crate) enum Decision<F = Forward> {
     Tunnel(RouteLogin),
-    Forward(Forward),
+    Forward(F),
 }
 impl Decision {
     pub fn select(mode: Mode, proxy: &Proxy, provider: Option<Arc<dyn LoginProvider>>) -> Self {

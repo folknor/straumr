@@ -16,7 +16,7 @@ fn a_local_socks_lookup_goes_through_the_network() {
                 );
                 assert_eq!(ask.host(), if origin { "o.test" } else { "s.test" });
                 let found = if origin { found.clone() } else { Found::ByName };
-                Box::pin(async { Ok(found) })
+                Looking::local(async { Ok(found) })
             },
             move |ask| {
                 assert!(ask.addresses().is_none());
@@ -35,13 +35,12 @@ fn a_local_socks_lookup_goes_through_the_network() {
         Error::Dial {
             target: DialTarget::Origin,
             step: DialStep::Lookup,
-            source: DialError::Local(_)
-        }
+            source,..} if matches!(source.error(),DialError::Local(_))
     ));
     assert!(fake.dialled().is_empty());
 
     // The greeting alone, as this peer hears no more.
-    let wrong_port = Found::Addresses(vec!["192.0.2.7:9".parse().unwrap()]);
+    let wrong_port = Found::Endpoints(vec!["192.0.2.7:9".parse().unwrap()].try_into().unwrap());
     let (fake, heard) = make(wrong_port);
     let c = through(&["socks5://s.test"], &fake);
     let target = origin();
@@ -51,7 +50,7 @@ fn a_local_socks_lookup_goes_through_the_network() {
     drop(connect);
 
     // All of the exchange.
-    let found = Found::Addresses(vec!["192.0.2.7:9".parse().unwrap()]);
+    let found = Found::Endpoints(vec!["192.0.2.7:9".parse().unwrap()].try_into().unwrap());
     let heard = Heard::default();
     let log = Arc::clone(&heard);
     let fake = Fake::with(
@@ -61,7 +60,7 @@ fn a_local_socks_lookup_goes_through_the_network() {
             } else {
                 Found::ByName
             };
-            Box::pin(async { Ok(found) })
+            Looking::local(async { Ok(found) })
         },
         move |_| open_socks(&log),
     );
@@ -112,7 +111,7 @@ fn socks_that_says(heard: &Heard, code: u8) -> Dialling {
         }
     }
     let stream = Socks(Arc::clone(heard), 0, code);
-    Box::pin(async { Ok(NetworkStream::new(stream)) })
+    Dialling::local(async { Ok(NetworkStream::new(stream)) })
 }
 
 /// A proxy is asked for the second address of an origin on a new connection. Somebody else
@@ -123,12 +122,12 @@ fn an_answer_is_news_on_every_connection() {
     let (count, open_now) = (AtomicUsize::new(0), Arc::clone(&there));
     let fake = Fake::with(
         |ask| {
-            let addresses = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
+            let addresses = ["192.0.2.7", "192.0.2.8"].map(|a| a.parse().unwrap());
             let found = match ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                 true => Found::Addresses(addresses.to_vec()),
                 false => Found::ByName,
             };
-            Box::pin(async { Ok(found) })
+            Looking::local(async { Ok(found) })
         },
         move |ask| {
             if ask.host() == "b.test" {
@@ -140,15 +139,15 @@ fn an_answer_is_news_on_every_connection() {
                 0 => socks_that_says(&heard, 4),
                 1 => {
                     let there = Arc::clone(&open_now);
-                    Box::pin(async move {
-                        ask.trying(straumr_proxy::Coverage::All)?;
-                        std::future::poll_fn(|_| match there.load(SeqCst) {
-                            true => Poll::Ready(()),
-                            false => Poll::Pending,
+                    ask.clone()
+                        .trying(straumr_proxy::Coverage::All, async move {
+                            std::future::poll_fn(|_| match there.load(SeqCst) {
+                                true => Poll::Ready(()),
+                                false => Poll::Pending,
+                            })
+                            .await;
+                            open_socks(&heard).await
                         })
-                        .await;
-                        open_socks(&heard).await
-                    })
                 }
                 2 => fails(DialError::Unreachable(
                     io::ErrorKind::ConnectionRefused.into(),
@@ -193,12 +192,12 @@ fn the_latest_refusal_of_a_socks_proxy_counts() {
         let addresses = codes.len() + usize::from(then.is_some());
         let fake = Fake::with(
             move |ask| {
-                let list = (1..=addresses).map(|n| format!("192.0.2.{n}:9").parse().unwrap());
+                let list = (1..=addresses).map(|n| format!("192.0.2.{n}").parse().unwrap());
                 let found = match ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
                     true => Found::Addresses(list.collect()),
                     false => Found::ByName,
                 };
-                Box::pin(async { Ok(found) })
+                Looking::local(async { Ok(found) })
             },
             move |_| match codes.get(count.fetch_add(1, SeqCst)) {
                 Some(code) => socks_that_says(&Heard::default(), *code),
@@ -208,7 +207,7 @@ fn the_latest_refusal_of_a_socks_proxy_counts() {
         let c = through(&["socks5://a.test", "direct"], &fake);
         let error = why(block_on(c.connect(&origin())));
         assert!(
-            matches!(&error, Error::Socks(reply) if reply.code() == expected),
+            matches!(&error, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(reply)) if reply.code() == expected),
             "{error:?}"
         );
         let tried = addresses - usize::from(expected == 1);
@@ -225,30 +224,30 @@ fn a_socks_refusal_survives_another_route_opening() {
     let fake = Fake::with(
         |ask| {
             let found = if ask.purpose() == straumr_proxy::LookupPurpose::SocksDestination {
-                let list = ["192.0.2.7:9", "192.0.2.8:9"].map(|a| a.parse().unwrap());
+                let list = ["192.0.2.7", "192.0.2.8"].map(|a| a.parse().unwrap());
                 Found::Addresses(list.to_vec())
             } else {
                 Found::ByName
             };
-            Box::pin(async { Ok(found) })
+            Looking::local(async { Ok(found) })
         },
         move |ask| {
             let socks = ask.host() == "a.test";
             let retry = socks && count.fetch_add(1, SeqCst) > 0;
-            Box::pin(async move {
-                ask.trying(straumr_proxy::Coverage::All)?;
-                if retry {
-                    return std::future::pending().await;
-                }
-                let delay = Duration::from_millis(if socks { 1001 } else { 2 });
-                let mut alarm = ask.cutoff().cap(delay).0.alarm();
-                std::future::poll_fn(|cx| alarm.poll(cx)).await;
-                if socks {
-                    socks_that_says(&Heard::default(), 4).await
-                } else {
-                    open(Peer::new(OPEN)).await
-                }
-            })
+            ask.clone()
+                .trying(straumr_proxy::Coverage::All, async move {
+                    if retry {
+                        return std::future::pending().await;
+                    }
+                    let delay = Duration::from_millis(if socks { 1001 } else { 2 });
+                    let mut alarm = ask.cutoff().cap(delay).0.alarm();
+                    std::future::poll_fn(|cx| alarm.poll(cx)).await;
+                    if socks {
+                        socks_that_says(&Heard::default(), 4).await
+                    } else {
+                        open(Peer::new(OPEN)).await
+                    }
+                })
         },
     );
     let routes = ["socks5://a.test", "http://b.test"];
@@ -270,5 +269,7 @@ fn a_socks_refusal_survives_another_route_opening() {
     let [first] = tunnel.earlier() else {
         panic!("{:?}", tunnel.earlier());
     };
-    assert!(matches!(&first.error, Error::Socks(reply) if reply.code() == 4));
+    assert!(
+        matches!(&first.error, straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Socks(reply)) if reply.code() == 4)
+    );
 }

@@ -2,7 +2,7 @@
 //! themselves, so that it is tested on every host.
 use super::macos::Settings;
 use crate::{
-    NativeErrorDomain, NativePacFailure, Result, Route,
+    LookupResult as Result, NativeErrorDomain, NativePacFailure, Route,
     pac::{Pac, Source},
 };
 
@@ -20,7 +20,7 @@ pub(super) fn discovered(settings: &Settings) -> Result<crate::ScriptLocation> {
     if let Some(settings) = super::macos::settings(settings) {
         let rules = settings
             .rules()
-            .map_err(crate::Error::InvalidSystemSettings)?;
+            .map_err(crate::LookupError::InvalidSystemSettings)?;
         match &rules.discovery {
             crate::Discovery::Found(url) => return Ok(url.clone()),
             crate::Discovery::Unreadable => return Err(invalid()),
@@ -101,7 +101,7 @@ mod tests {
         tests::{of, text},
     };
     use super::*;
-    use crate::{Error, PacFailureCause, ScriptFailure};
+    use crate::{LookupError as Error, PacFailureCause, ScriptFailure};
 
     fn named() -> Source {
         Source::Location("http://w/p".into())

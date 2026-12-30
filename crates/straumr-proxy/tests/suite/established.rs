@@ -21,8 +21,8 @@ use straumr_diagnostics::{
 };
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
-    ConnectStep, Dial, Dialling, Error, Found, HttpConnector, Looking, Lookup, Network,
-    NetworkStream, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy,
+    Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream, Proxy,
+    ProxyConnector, Resolver, Route, RouteError as Error, RouteStep, Target, TlsPolicy,
     straumr_tls::{
         TlsStream,
         tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, ServerConfig},
@@ -283,7 +283,7 @@ struct Net {
 }
 impl Network for Net {
     fn lookup(&self, _: Lookup) -> Looking {
-        Box::pin(async { Ok(Found::ByName) })
+        Looking::local(async { Ok(Found::ByName) })
     }
     fn connect(&self, ask: Dial) -> Dialling {
         let stream = Waiting {
@@ -291,10 +291,10 @@ impl Network for Net {
             ends: self.ends.clone(),
             flight: 0,
         };
-        Box::pin(async move {
-            ask.trying(straumr_proxy::Coverage::All)?;
-            Ok(NetworkStream::new(stream))
-        })
+        ask.clone()
+            .trying(straumr_proxy::Coverage::All, async move {
+                Ok(NetworkStream::new(stream))
+            })
     }
 }
 
@@ -332,12 +332,13 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
         };
         let target = Target::new("x", "o.test", 1).unwrap();
         let opened = observe(observer, || block_on(connector.connect(&target)));
-        let error = opened.err().unwrap().into_error();
+        let error = opened.err().unwrap();
+        let error = error.route_error().unwrap();
         assert!(
             matches!(
                 error,
                 Error::Timeout {
-                    step: ConnectStep::ProxyTls,
+                    step: RouteStep::ProxyTls,
                     ..
                 }
             ),
@@ -348,7 +349,7 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
         let [(route, _)] = with_proxy(&told)[..] else {
             panic!("{told:?}")
         };
-        let cause = ProxyRouteFailure::Timeout;
+        let cause = ProxyRouteFailure::Timeout(straumr_proxy::TimeLimit::Connector);
         assert_eq!(told[1..], [Event::ProxyRouteFailed { route, cause }]);
     }
 }

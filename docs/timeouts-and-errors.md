@@ -619,7 +619,9 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
     your own `Connection`.
     Code that does not depend on `straumr-tls` can ask the payload with
     `straumr_base::SaidByPeer::marks`.
-  - `straumr-proxy`: `ConnectError::error()` gives the terminal error. `route()` gives
+  - `straumr-proxy`: `ConnectError::error()` gives the terminal `ConnectFailure`.
+    A failed lookup carries a `LookupError`. A failed route carries a `RouteError`,
+    which can in turn hold a `HandshakeError`. `route()` gives
     a reference to the affected `RouteTaken` when there is one. A route lookup failure
     or a deadline reached before the next attempt gives `None`. `others()` lists
     the other failed routes in the order tried. Some may have started after the reported route.
@@ -825,13 +827,16 @@ How each crate separates its own time limits from a broken connection:
   never for an OS timeout on a dead socket, nor for a timeout that a stream of
   yours returns, whichever connection it came from. On HTTP/2 a client that sends no
   request in time gets a `GOAWAY` instead.
-- **`straumr-proxy`:** `Error::Timeout { step, limit, shared_out }` reports a
-  time limit. An earlier caller deadline gives `TimeLimit::Caller`. The connector's
-  own deadline gives `TimeLimit::Connector`, including a tie. With `shared_out` only
-  a route's share ran out. The attempt may have continued alongside another route.
-  Connection failures have separate errors such as `Error::Closed`, `Error::Io` and
-  `Error::Dial`. When driving a blocking handshake yourself,
-  `Error::NotReady` means you can call `drive` again with the same stream and handshake.
+- **`straumr-proxy`** reports an attempt timeout as
+  `RouteError::Timeout { step, limit, waiting }`. A dial records what it was waiting
+  for. An earlier caller deadline gives `TimeLimit::Caller`. The connector's own
+  deadline gives `TimeLimit::Connector`, including a tie. `CallerShare` and
+  `ConnectorShare` identify a route's share of the corresponding budget.
+  An attempt can continue alongside another route after its share runs out.
+  `ConnectFailure::LookupTimeout` and `ConnectFailure::BeforeNextRoute` distinguish
+  a lookup timeout from running out of time between attempts.
+  When driving a blocking handshake yourself, `Ok(Progress::NotReady(error))`
+  means you can call `drive` again with the same stream and handshake.
   It covers `WouldBlock`, a read that returned `TimedOut`, and a read, write or flush that the
   stream has put off (`straumr_time::is_deferred`), as a `TimedSocket` does after a full turn of
   interruptions. After the last of these, call `drive` on a later turn and not at once. A write or

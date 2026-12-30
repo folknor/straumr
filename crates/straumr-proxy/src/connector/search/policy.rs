@@ -1,24 +1,24 @@
 //! Resolver precedence and budgets. Only the scheduler owns futures and alarms.
-use super::{Arc, ConnectError, Error, FailedRoute, Plan, Position, Share, Start};
+use super::{Arc, Candidate, ConnectError, Error, FailedRoute, Plan, Share, Start};
 
-pub(super) struct Allocation {
+pub(super) struct Allocation<'a> {
     pub plan: Plan,
-    pub index: Position,
+    pub candidate: Candidate<'a>,
     pub order: Start,
     pub share: Option<Share>,
 }
-pub(super) struct Policy {
-    waiting: Vec<Position>,
+pub(super) struct Policy<'a> {
+    waiting: Vec<Candidate<'a>>,
     count: usize,
     begun: usize,
     tried: Vec<(Start, FailedRoute)>,
     pub decided: Option<Start>,
 }
-impl Policy {
-    pub fn new(order: Vec<usize>) -> Self {
+impl<'a> Policy<'a> {
+    pub fn new(order: Vec<Candidate<'a>>) -> Self {
         Self {
             count: order.len(),
-            waiting: order.into_iter().map(Position).collect(),
+            waiting: order,
             begun: 0,
             tried: Vec::new(),
             decided: None,
@@ -33,7 +33,7 @@ impl Policy {
     pub fn stop_at(&self, limit: &Plan, now: straumr_time::Reading) -> Plan {
         limit.share(now, self.count)
     }
-    pub fn next(&mut self) -> Option<(Start, Position)> {
+    pub fn next(&mut self) -> Option<(Start, Candidate<'a>)> {
         if !self.pending() {
             return None;
         }
@@ -41,7 +41,7 @@ impl Policy {
         self.begun += 1;
         Some((order, self.waiting.remove(0)))
     }
-    pub fn allocate(&mut self, limit: &Plan, now: straumr_time::Reading) -> Option<Allocation> {
+    pub fn allocate(&mut self, limit: &Plan, now: straumr_time::Reading) -> Option<Allocation<'a>> {
         let plan = match self.decided {
             Some(_) => self.stop_at(limit, now),
             None => limit.whole(),
@@ -52,27 +52,27 @@ impl Policy {
         }
         let left = self.waiting.len();
         let share = (left > 1 && self.decided.is_none()).then(|| Share::at(end, now, left));
-        let (order, index) = self.next()?;
+        let (order, candidate) = self.next()?;
         Some(Allocation {
             plan,
-            index,
+            candidate,
             order,
             share,
         })
     }
-    pub fn unstarted(&mut self, index: Position) {
+    pub fn unstarted(&mut self, candidate: Candidate<'a>) {
         if self.decided.is_some() {
             self.waiting.clear();
         } else {
-            self.waiting.insert(0, index);
+            self.waiting.insert(0, candidate);
         }
     }
-    pub fn decide(&mut self, index: Position, order: Start, error: &Error) {
+    pub fn decide(&mut self, index: usize, order: Start, error: &Error) {
         // A timeout on the shortened deadline cannot displace a verdict.
         if self.decided.is_none() || !matches!(error, Error::Timeout { .. }) {
             self.decided = Some(order);
         }
-        self.waiting.retain(|other| *other < index);
+        self.waiting.retain(|other| other.index() < index);
     }
     pub fn won(&mut self, order: Start) {
         self.decided = Some(order);
@@ -91,8 +91,7 @@ impl Policy {
             .unwrap_or(last);
         let (_, failed) = self.tried.remove(index);
         Some(ConnectError::new(
-            failed.error,
-            Some(failed.route),
+            crate::ConnectFailure::Route(failed),
             Arc::new(self.failures()),
         ))
     }

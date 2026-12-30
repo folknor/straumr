@@ -1,5 +1,8 @@
 //! Blocking and polling drivers for the sans-IO handshake.
-use crate::{Error, Handshake, Result, Step, tuning::handshake::HANDSHAKE_READ_SIZE};
+use crate::{
+    Handshake, HandshakeError as Error, HandshakeResult as Result, Step,
+    tuning::handshake::HANDSHAKE_READ_SIZE,
+};
 use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
@@ -8,11 +11,23 @@ use std::{
 /// Where a driver stopped. Only [`Open`](Self::Open) is a tunnel. Closed on
 /// purpose, as [`Step`] is: whoever drives has to deal with every one.
 #[must_use = "there is no tunnel yet unless this is `Open`"]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Progress<W = io::Error> {
+    /// The same stream and handshake can be driven again.
+    NotReady(W),
     Open,
     /// Go on with [`Handshake::reconnected`] and a fresh connection to the proxy.
     Reconnect,
+}
+
+impl<W> std::fmt::Debug for Progress<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotReady(_) => "NotReady(..)",
+            Self::Open => "Open",
+            Self::Reconnect => "Reconnect",
+        })
+    }
 }
 
 /// What an I/O error interrupted.
@@ -24,67 +39,62 @@ pub(crate) enum During {
 }
 
 /// What a driver does its I/O and its waiting with.
-pub(crate) trait Line {
+pub(crate) trait Line<E: From<Error>> {
     /// `credentials`: these bytes are made of those of the proxy.
-    fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>>;
-    fn flush(&mut self) -> Poll<Result<()>>;
-    fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>>;
+    fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<std::result::Result<usize, E>>;
+    fn flush(&mut self) -> Poll<std::result::Result<(), E>>;
+    fn read(&mut self, buf: &mut [u8]) -> Poll<std::result::Result<usize, E>>;
     /// Asked before each step of a login.
-    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>>;
+    fn before_login(&mut self, handshake: &mut Handshake) -> Poll<std::result::Result<(), E>>;
     /// After what the proxy said was heard, and after each step of a login.
-    fn heard(&mut self, evidence: crate::Observation) -> Result<()>;
+    fn heard(&mut self, evidence: crate::Observation) -> std::result::Result<(), E>;
 }
 
-fn interrupted<T>(result: &Result<T>) -> bool {
-    matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted)
-}
-
-/// Any error but [`Error::NotReady`] ends the handshake.
-pub(crate) fn poll_drive(
+pub(crate) fn poll_drive<E: From<Error>>(
     handshake: &mut Handshake,
-    line: &mut impl Line,
-) -> Poll<Result<Progress>> {
+    line: &mut impl Line<E>,
+) -> Poll<std::result::Result<Progress<std::convert::Infallible>, E>> {
     let result = ready!(advance(handshake, line));
-    if result
-        .as_ref()
-        .is_err_and(|e| !matches!(e, Error::NotReady(_)))
-    {
+    if result.is_err() {
         handshake.fail();
     }
     Poll::Ready(result)
 }
 
-fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progress>> {
+fn advance<E: From<Error>>(
+    handshake: &mut Handshake,
+    line: &mut impl Line<E>,
+) -> Poll<std::result::Result<Progress<std::convert::Infallible>, E>> {
     let mut buf = [0; HANDSHAKE_READ_SIZE];
     loop {
         handshake.before_write()?;
         match handshake.step() {
-            Step::Failed => return Poll::Ready(Err(Error::Misuse(crate::Misuse::OutOfOrder))),
+            Step::Failed => {
+                return Poll::Ready(Err(Error::Misuse(crate::Misuse::OutOfOrder).into()));
+            }
             Step::Open => return Poll::Ready(Ok(Progress::Open)),
             Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
             Step::Send(bytes) => match ready!(line.write(bytes, handshake.sends_credentials())) {
                 Ok(0) => {
-                    return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into())));
+                    return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into()).into()));
                 }
                 Ok(n) => handshake.sent(n)?,
-                result if interrupted(&result) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             },
             Step::Flush => match ready!(line.flush()) {
                 Ok(()) => handshake.flushed()?,
-                result if interrupted(&result) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             },
             Step::Receive(max) => {
                 let max = max.min(buf.len());
                 match ready!(line.read(&mut buf[..max])) {
-                    Ok(0) => return Poll::Ready(Err(handshake.eof())),
+                    Ok(0) => return Poll::Ready(Err(handshake.eof().into())),
                     Ok(n) => {
                         let result = handshake.received(&buf[..n]);
                         let heard = line.heard(handshake.observation());
-                        result.and(heard)?;
+                        result?;
+                        heard?;
                     }
-                    result if interrupted(&result) => {}
                     Err(e) => return Poll::Ready(Err(e)),
                 }
             }
@@ -92,41 +102,48 @@ fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progr
                 ready!(line.before_login(handshake))?;
                 let result = handshake.log_in();
                 let heard = line.heard(handshake.observation());
-                result.and(heard)?;
+                result?;
+                heard?;
             }
         }
     }
 }
 
-struct Plain<S>(S);
+struct Plain<S>(S, Option<io::Error>);
 impl<S> Plain<S> {
-    /// The outer kind counts. TLS names a timeout that has ended it by another
-    /// kind, with the timeout below.
-    fn failed(error: io::Error, during: During) -> Error {
-        if straumr_time::is_deferred(&error) {
-            return Error::NotReady(error);
-        }
-        match (error.kind(), during) {
-            (io::ErrorKind::WouldBlock, _) => Error::NotReady(error),
-            (kind, During::Read) if straumr_time::terminal_timeout(kind).is_some() => {
-                Error::NotReady(error)
+    fn call<T>(
+        &mut self,
+        during: During,
+        mut op: impl FnMut(&mut S) -> io::Result<T>,
+    ) -> Poll<Result<T>> {
+        loop {
+            let error = match op(&mut self.0) {
+                Ok(value) => return Poll::Ready(Ok(value)),
+                Err(error) => error,
+            };
+            if straumr_time::is_deferred(&error)
+                || error.kind() == io::ErrorKind::WouldBlock
+                || (during == During::Read
+                    && straumr_time::terminal_timeout(error.kind()).is_some())
+            {
+                self.1 = Some(error);
+                return Poll::Pending;
             }
-            _ => Error::Io(error),
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Poll::Ready(Err(Error::Io(error)));
+            }
         }
     }
 }
-impl<S: Read + Write> Line for Plain<&mut S> {
+impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn write(&mut self, bytes: &[u8], _: bool) -> Poll<Result<usize>> {
-        let written = self.0.write(bytes);
-        Poll::Ready(written.map_err(|e| Self::failed(e, During::Write)))
+        self.call(During::Write, |io| io.write(bytes))
     }
     fn flush(&mut self) -> Poll<Result<()>> {
-        let flushed = self.0.flush();
-        Poll::Ready(flushed.map_err(|e| Self::failed(e, During::Write)))
+        self.call(During::Write, Write::flush)
     }
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>> {
-        let read = self.0.read(buf);
-        Poll::Ready(read.map_err(|e| Self::failed(e, During::Read)))
+        self.call(During::Read, |io| io.read(buf))
     }
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
@@ -140,11 +157,11 @@ impl<S: Read + Write> Line for Plain<&mut S> {
 /// tunnel and nothing of it has been read.
 ///
 /// Time limits are the stream's. If that for a read runs out, or a non-blocking
-/// stream is not ready, that is [`Error::NotReady`], and the next call goes on where
+/// stream is not ready, that is [`Progress::NotReady`], and the next call goes on where
 /// this one stopped. A write or flush signals a timeout with `WouldBlock` alone, as a
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
 /// waits to write while it is read from. If the stream defers any of these operations
-/// ([`straumr_time::is_deferred`]), `drive` also returns [`Error::NotReady`]. Resume
+/// ([`straumr_time::is_deferred`]), `drive` also returns [`Progress::NotReady`]. Resume
 /// on a later turn. Every other error except an interruption ends the handshake.
 ///
 /// A call that is interrupted is made again at once, so the stream has to keep the time
@@ -152,9 +169,13 @@ impl<S: Read + Write> Line for Plain<&mut S> {
 /// them off for ever. Hand over a [`TimedSocket`](crate::TimedSocket) in its place, which
 /// is the tunnel afterwards.
 pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
-    match poll_drive(handshake, &mut Plain(io)) {
-        Poll::Ready(result) => result,
-        Poll::Pending => unreachable!("blocking IO always returns Ready"),
+    let mut plain = Plain(io, None);
+    match poll_drive(handshake, &mut plain) {
+        Poll::Ready(result) => result.map(|done| match done {
+            Progress::Open => Progress::Open,
+            Progress::Reconnect => Progress::Reconnect,
+        }),
+        Poll::Pending => Ok(Progress::NotReady(plain.1.expect("a deferred operation"))),
     }
 }
 
@@ -210,11 +231,14 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     for attempt in [1, 3, 5] {
         assert!(matches!(
             drive(&mut stream, &mut handshake),
-            Err(Error::NotReady(e)) if straumr_time::is_deferred(&e)
+            Ok(Progress::NotReady(e)) if straumr_time::is_deferred(&e)
         ));
         assert_eq!(stream.attempt, attempt);
     }
-    assert_eq!(drive(&mut stream, &mut handshake).unwrap(), Progress::Open);
+    assert!(matches!(
+        drive(&mut stream, &mut handshake).unwrap(),
+        Progress::Open
+    ));
 }
 
 #[test]
@@ -224,9 +248,10 @@ fn other_errors_and_write_timeouts_still_end_the_handshake() {
         io::Error::other(straumr_time::deferred()),
         io::ErrorKind::TimedOut.into(),
     ] {
+        let mut error = Some(error);
         assert!(matches!(
-            Plain::<()>::failed(error, During::Write),
-            Error::Io(_)
+            Plain((), None).call::<()>(During::Write, |_| Err(error.take().unwrap())),
+            Poll::Ready(Err(Error::Io(_)))
         ));
     }
 }

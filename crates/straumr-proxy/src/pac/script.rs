@@ -15,7 +15,7 @@ mod place;
 #[cfg(any(test, not(target_os = "macos")))]
 use crate::work::{Allowance, Runner};
 use crate::{
-    Error, Result, Target,
+    LookupError as Error, LookupResult as Result, Target,
     bypass::Prefix,
     glob::{Meter, glob_within},
     work::{Turn, told_after},
