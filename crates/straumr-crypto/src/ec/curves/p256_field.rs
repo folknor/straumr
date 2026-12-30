@@ -8,12 +8,12 @@
 //! constant is `n' = −p⁻¹ mod 2⁶⁴ = 1`, so each of the four reduction steps
 //! takes its multiplier straight from the lowest live limb, and `m·p =
 //! m·2²⁵⁶ − m·2²²⁴ + m·2¹⁹² + m·2⁹⁶ − m` adds into the accumulator through two
-//! shifted terms (limb `i` is cleared exactly, limb `i+1` gains `m·2³²`, limb
-//! `i+3` gains `m·(2⁶⁴ − 2³² + 1)`), never a general 64×64 multiply. This
+//! nonzero terms (limb `i` is cleared exactly, limb `i+1` gains `m·2³²`, limb
+//! `i+3` gains `m·(2⁶⁴ − 2³² + 1)`). This
 //! replaced the FIPS 186 / Solinas fold of the plain-residue backend. The fold costs
 //! nine signed 32-bit word recombinations plus a `+8p` offset and a second
 //! fold, about 14 ns on its own, where the Montgomery pass is four fixed
-//! shift-and-add steps.
+//! steps.
 //!
 //! Only the SEC1 boundaries convert: [`to_mont`] on decode / [`from_mont`]
 //! on encode (each one multiplication), so the point formulas run entirely
@@ -186,7 +186,7 @@ fn sqr_wide(a: &[u64; 4]) -> [u64; 8] {
 /// exactly - `t[i] + m·(2⁶⁴ − 1) = m·2⁶⁴` - and the carried `m` folds into
 /// the next limb's `m·(2³² − 1)` to make `m·2³²`; limb `i+2` only takes the
 /// carry (`p`'s third limb is zero) and limb `i+3` takes `m·(2⁶⁴ − 2³² + 1)`,
-/// formed by shifts. The carry out of limb `i+3` is not propagated to the
+/// formed as one widening product. The carry out of limb `i+3` is not propagated to the
 /// top: it belongs to limb `i+4`, which is exactly the limb the next step
 /// updates last, so it rides along as that step's extra addend (the `u128`
 /// sum stays below `2¹²⁸ − 2⁹⁶ + 3·2⁶⁴`, so it cannot overflow); only the
@@ -214,7 +214,7 @@ fn mont_reduce_raw(t: &[u64; 8]) -> ([u64; 4], u64) {
         acc[i + 1] = r as u64;
         let r = (acc[i + 2] as u128) + (r >> 64);
         acc[i + 2] = r as u64;
-        let m3 = ((m as u128) << 64) + (m as u128) - ((m as u128) << 32);
+        let m3 = u128::from(m) * u128::from(P_LIMBS[3]);
         let r = (acc[i + 3] as u128) + m3 + (r >> 64) + carry;
         acc[i + 3] = r as u64;
         carry = r >> 64;

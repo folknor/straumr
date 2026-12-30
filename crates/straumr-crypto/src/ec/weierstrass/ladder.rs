@@ -24,7 +24,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// base point is public in every caller - a peer's public key, the
     /// generator - so the table is too), and all but the last window run in
     /// Jacobian coordinates: `dbl-2001-b` doublings (3M + 5S) and
-    /// `madd-2007-bl` mixed additions (7M + 4S), against 8M + 3S and
+    /// `madd-1998-cmo` mixed additions (8M + 3S), against 8M + 3S and
     /// 12M + 2m_b for the complete projective formulas. Those Jacobian
     /// formulas are incomplete, but the odd recoding keeps every one of
     /// these steps away from their exceptional inputs (see
@@ -105,7 +105,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     ///
     /// The windows are added most significant first, which keeps every
     /// window but the last away from the exceptional inputs of the
-    /// Jacobian `madd-2007-bl` (7M + 4S, see [`Self::jac_madd`]), used
+    /// Jacobian `madd-1998-cmo` (8M + 3S, see [`Self::jac_madd`]), used
     /// instead of the complete projective mixed addition (11M + 2m_b);
     /// window 0 goes through the complete formula ([`Self::finish_ladder`]).
     pub(crate) fn mul_generator(&self, scalar: Multiplier<'_, C, L>) -> Point<C, L> {
@@ -152,7 +152,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// run of doublings; width 5 for `Q` and width
     /// `C::WIDTH + 1` for `G` with the comb table) over Jacobian
     /// coordinates - `dbl-2001-b` doublings (3M + 5S, `a = −3`) and
-    /// `madd-2007-bl` mixed additions (7M + 4S) with the exceptional cases
+    /// `madd-1998-cmo` mixed additions (8M + 3S) with the exceptional cases
     /// handled explicitly. Both operand tables are affine: the odd
     /// multiples of `G` come straight from the comb table's first window,
     /// and the odd multiples of `Q` are batch-normalised with one inversion
@@ -283,7 +283,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         }
     }
 
-    /// Mixed Jacobian + affine addition `madd-2007-bl` (7M + 4S) with the
+    /// Mixed Jacobian + affine addition `madd-1998-cmo` (8M + 3S) with the
     /// exceptional cases handled explicitly: an identity accumulator
     /// returns the affine point; `H = 0` (same x) is a doubling when the
     /// y's agree and the identity when they are opposite. **Variable-time**
@@ -311,8 +311,8 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         self.madd_tail(p, &h, &r)
     }
 
-    /// Branch-free mixed Jacobian + affine addition `madd-2007-bl`
-    /// (7M + 4S): `p + (x2, y2)`, constant time in all operands.
+    /// Branch-free mixed Jacobian + affine addition `madd-1998-cmo`
+    /// (8M + 3S): `p + (x2, y2)`, constant time in all operands.
     ///
     /// # Preconditions
     /// `p` is not the identity and `p ≠ ±(x2, y2)`; otherwise the result is
@@ -358,23 +358,18 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         (self.sub(&u2, &p.x), self.sub(&s2, &p.y))
     }
 
-    /// The common tail of `madd-2007-bl` once `H = U2 − X1` and
+    /// The common tail of `madd-1998-cmo` once `H = U2 − X1` and
     /// `r = S2 − Y1` are known (branch-free).
     #[inline(always)]
     fn madd_tail(&self, p: &Jacobian<C, L>, h: &Field<C, L>, r: &Field<C, L>) -> Jacobian<C, L> {
-        let r = self.add(r, r);
-        let i = C::mul_small(&self.sqr(h), 4);
-        let j = self.mul(h, &i);
-        let v = self.mul(&p.x, &i);
-        // X3 = r² − J − 2V
-        let x3 = self.sub(&self.sub(&self.sqr(&r), &j), &self.add(&v, &v));
-        // Y3 = r·(V − X3) − 2·Y1·J
-        let y1j = self.mul(&p.y, &j);
-        let y3 = self.sub(&self.mul(&r, &self.sub(&v, &x3)), &self.add(&y1j, &y1j));
-        // Z3 = 2·Z1·H (= (Z1 + H)² − Z1Z1 − HH, but a product costs the
-        // same as a square here and saves two subtractions).
-        let zh = self.mul(&p.z, h);
-        let z3 = self.add(&zh, &zh);
+        // Use Z3 = Z1·H directly. Scaling it by two would require
+        // corresponding factors of four on X3 and eight on Y3.
+        let hh = self.sqr(h);
+        let j = self.mul(h, &hh);
+        let v = self.mul(&p.x, &hh);
+        let x3 = self.sub(&self.sub(&self.sqr(r), &j), &self.add(&v, &v));
+        let y3 = self.sub(&self.mul(r, &self.sub(&v, &x3)), &self.mul(&p.y, &j));
+        let z3 = self.mul(&p.z, h);
         Jacobian {
             x: x3,
             y: y3,
@@ -383,7 +378,7 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     }
 }
 /// A point in Jacobian coordinates `(X : Y : Z)` - affine `(X/Z², Y/Z³)`,
-/// identity `Z = 0`. Its doubling (3M + 5S) and mixed addition (7M + 4S)
+/// identity `Z = 0`. Its doubling (3M + 5S) and mixed addition (8M + 3S)
 /// are cheaper than the complete projective formulas. The variable-time
 /// verification ladder branches on the exceptional cases of the addition.
 /// The constant-time ladders never meet them (see [`Engine::jac_madd`]).
