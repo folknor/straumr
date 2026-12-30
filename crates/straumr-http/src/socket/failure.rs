@@ -1,4 +1,5 @@
 //! Shared dial failure attribution and wait observations.
+use super::LookupError;
 use std::{fmt, io, sync::Arc};
 use straumr_diagnostics::{SocketFailure, SocketOperation as Op};
 use straumr_time::tcp::{exhausted, no_family};
@@ -80,15 +81,11 @@ pub enum DialError {
     /// peer. Linux reports an exhausted range of local ports in the same way,
     /// and nothing tells the two apart.
     NoRoute(io::Error),
-    /// The name did not resolve, or the peer or the path to it failed. On Unix the
-    /// standard library reports a resolver that could not answer for now as any
-    /// other failed lookup, so that is here too, and so is a shortage on this host
-    /// that the C library left no trace of.
+    /// A negative name answer, or a failure reaching an address.
     Unreachable(io::Error),
-    /// The system gave up waiting for an answer, from an address or from the
-    /// resolver, or a resolver of the caller's ran out of its own time. Whether there is anybody is not known, where a refusal says
-    /// that nobody listens. A host on the same network that is not there is
-    /// `Unreachable`, because the system says so.
+    /// The resolver could not say whether the name has an address.
+    UnknownName(io::Error),
+    /// The system gave up waiting for an address that was tried.
     Silent(io::Error),
     /// What the caller was waiting for when its deadline passed.
     Expired(DialWait),
@@ -149,75 +146,20 @@ impl From<ResolutionError> for DialError {
     }
 }
 
-/// A resolver knows nothing of the deadline or address race.
-pub enum LookupError {
-    Local(io::Error),
-    NoRoute(io::Error),
-    Unreachable(io::Error),
-    Silent(io::Error),
-}
-impl LookupError {
-    pub(super) fn local(operation: Op) -> impl FnOnce(io::Error) -> Self {
-        move |cause| {
-            Self::Local(
-                Step {
-                    operation,
-                    cause,
-                    cleanup: None,
-                }
-                .wrap(),
-            )
-        }
-    }
-    fn io(&self) -> &io::Error {
-        match self {
-            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) | Self::Silent(e) => e,
-        }
-    }
-}
-impl fmt::Display for LookupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Local(_) => "local lookup failure",
-            Self::NoRoute(_) => "no route to the resolver",
-            Self::Unreachable(_) => "name did not resolve",
-            Self::Silent(_) => "resolver timed out",
-        })
-    }
-}
-impl fmt::Debug for LookupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self} ({:?})", self.io().kind())
-    }
-}
-impl std::error::Error for LookupError
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.io())
-    }
-}
 impl From<LookupError> for DialError {
     fn from(error: LookupError) -> Self {
         match error {
             LookupError::Local(e) => Self::Local(e),
-            LookupError::NoRoute(e) => Self::NoRoute(e),
-            LookupError::Unreachable(e) => Self::Unreachable(e),
-            LookupError::Silent(e) => Self::Silent(e),
+            LookupError::Missing(e) => Self::Unreachable(e),
+            LookupError::Unknown(e) => Self::UnknownName(e),
+            LookupError::TooMany => Self::Invalid(InvalidAddress::TooMany),
         }
     }
 }
-impl From<io::Error> for LookupError {
-    fn from(e: io::Error) -> Self {
+impl DialError {
+    /// Classify a socket operation. Name service has its own codes.
+    pub(super) fn of_system(e: io::Error) -> Self {
         match e.kind() {
-            #[cfg(unix)]
-            _ if e.get_ref().is_some_and(
-                <dyn std::error::Error + Send + Sync>::is::<super::ResolverShortage>,
-            ) =>
-            {
-                Self::Local(e)
-            }
             _ if exhausted(&e) => Self::Local(e),
             _ if no_family(&e) => Self::NoRoute(e),
             io::ErrorKind::TimedOut => Self::Silent(e),
@@ -251,16 +193,11 @@ impl DialError {
                 .map_or(Failure::Local(Some(error.kind())), Failure::Socket),
             Self::NoRoute(error) => Failure::NoRoute(error.kind()),
             Self::Unreachable(error) => Failure::Unreachable(error.kind()),
-            Self::Silent(error) => Failure::Silent(error.kind()),
+            Self::UnknownName(error) | Self::Silent(error) => Failure::Silent(error.kind()),
             Self::Retired => Failure::Transport(None),
             Self::Invalid(_) => Failure::Request,
             Self::Expired(_) => Failure::Timeout,
         }
-    }
-
-    /// Classify what the system reported for a socket or a lookup.
-    pub(super) fn of_system(e: io::Error) -> Self {
-        LookupError::from(e).into()
     }
 
     /// How much this says when no address worked. A local failure leaves its
@@ -276,7 +213,7 @@ impl DialError {
             Self::Retired => 2,
             Self::Invalid(_) => 4,
             Self::Expired(_) => 3,
-            Self::Local(_) => 4,
+            Self::UnknownName(_) | Self::Local(_) => 4,
         }
     }
 
@@ -307,9 +244,9 @@ impl DialError {
         #[cfg(unix)]
         if let Some(pair) = error
             .get_ref()
-            .and_then(|e| e.downcast_ref::<super::ResolverShortage>())
+            .and_then(|e| e.downcast_ref::<super::ResolverFailure>())
         {
-            return pair.shortage.raw_os_error();
+            return pair.system.as_ref()?.raw_os_error();
         }
         error.raw_os_error()
     }
@@ -317,7 +254,11 @@ impl DialError {
     /// What the system or the resolver said, which is the `source()` too.
     pub fn io(&self) -> Option<&io::Error> {
         match self {
-            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) | Self::Silent(e) => Some(e),
+            Self::Local(e)
+            | Self::NoRoute(e)
+            | Self::Unreachable(e)
+            | Self::UnknownName(e)
+            | Self::Silent(e) => Some(e),
             Self::Invalid(_) | Self::Retired | Self::Expired(_) => None,
         }
     }
@@ -330,6 +271,7 @@ impl fmt::Debug for DialError {
             Self::Local(e) => ("Local", e),
             Self::NoRoute(e) => ("NoRoute", e),
             Self::Unreachable(e) => ("Unreachable", e),
+            Self::UnknownName(e) => ("UnknownName", e),
             Self::Silent(e) => ("Silent", e),
             Self::Invalid(reason) => return reason.fmt(f),
             Self::Retired => return f.write_str("Retired"),
@@ -350,7 +292,8 @@ impl fmt::Display for DialError {
             Self::Local(_) => "a socket or a name lookup of this host failed",
             Self::NoRoute(_) => "no address can be used from this host",
             Self::Unreachable(_) => "the name did not resolve, or nobody could be reached",
-            Self::Silent(_) => "the system or the resolver gave up waiting for an answer",
+            Self::UnknownName(_) => "the resolver could not answer",
+            Self::Silent(_) => "the system gave up waiting for an address",
             Self::Invalid(_) => "invalid dial endpoints",
             Self::Retired => "an older address attempt was retired",
             Self::Expired(_) => "the deadline ended the lookup or dial",

@@ -1630,7 +1630,6 @@ dependencies = [
  "async-net",
  "bytes",
  "crc32fast",
- "errno",
  "futures-lite",
  "futures-util",
  "http",
@@ -1680,10 +1679,8 @@ dependencies = [
  "base64",
  "boa_engine",
  "bytes",
- "errno",
  "futures-lite",
  "http",
- "libc",
  "percent-encoding",
  "proptest",
  "straumr-base",
@@ -1788,7 +1785,9 @@ dependencies = [
 name = "straumr-time"
 version = "0.0.2"
 dependencies = [
+ "errno",
  "futures-lite",
+ "libc",
  "rustix",
  "socket2",
  "straumr-base",

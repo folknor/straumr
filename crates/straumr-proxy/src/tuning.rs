@@ -181,7 +181,7 @@ pub(crate) mod pac {
     pub(crate) const CACHED_NAMES: usize = 256;
     // Per entry, including names still being resolved and negative answers.
     pub(crate) const DNS_NAME_BYTES: usize = 1024;
-    pub(crate) const DNS_ADDRESSES: usize = 64;
+    pub(crate) use straumr_time::dns::MAX_ADDRESSES as DNS_ADDRESSES;
     /// How long a name is not asked for again after the resolver could not say anything
     /// about it, if answers are kept for as long.
     pub(crate) const UNKNOWN_NAME_PAUSE: Duration = Duration::from_secs(5);

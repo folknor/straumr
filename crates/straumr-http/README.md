@@ -252,7 +252,13 @@ a `DecodeError`, while `Reason::Text` gives the first invalid UTF-8 offset.
 the encoding and length fields. `BodyCoding::Untouched` explains why the
 client passed encoded bytes through.
 
-A resolver reports `socket::LookupError`. Connectors, routers and forward
+A resolver reports `socket::LookupError`. Return `Missing` or an empty list only
+for a name known to have no address. Use `Unknown` for an inconclusive lookup
+(including a resolver timeout), `Local` for a failure on this host, and
+`TooMany` for an oversized answer. Dials and PAC accept at most 64 addresses
+before deduplication. An inconclusive lookup gives `DialKind::UnknownName`.
+
+Connectors, routers and forward
 hooks return `ConnectResult`. Only the client adds request evidence.
 `error.connector()` exposes the connector's reason, including the TLS setup
 error or the owner of a timeout. Only `ConnectLimit::Connector` can end a

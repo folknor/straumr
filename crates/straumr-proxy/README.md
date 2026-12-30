@@ -188,7 +188,9 @@ proxies and origins does not apply to it.
 
 When a system PAC script is unreachable, resolution falls back to manual proxies
 and then direct by default; set `PacFailure::Error` to forbid fallback. Script
-evaluation errors and TLS failures always error.
+evaluation errors, TLS failures and inconclusive lookups of the script server
+always fail discovery. A proxy name lookup that gets no answer can leave
+another route in the list to try, but never marks that proxy down.
 
 ## Errors, failover, and custom I/O
 

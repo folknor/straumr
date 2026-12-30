@@ -50,7 +50,7 @@ pub enum PacUnreachable {
     /// The request for it got no connection, or that ended without a word.
     #[cfg(feature = "pac")]
     Http(Arc<straumr_http::Error>),
-    /// WinHTTP could not find or download the script. This includes HTTP 404.
+    /// WinHTTP reported a connection failure reaching the script.
     WinHttp(u32),
     /// A host resolution or connection error from CFNetwork.
     CfNetwork {

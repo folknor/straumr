@@ -412,10 +412,12 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#[allow(unsafe_code)]` or `#[expect(unsafe_code, ...)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
-  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-sftp`.
+  `straumr-http`, `straumr-ws`, `straumr-sftp`.
 - **`straumr-diagnostics` (`#![deny(unsafe_code)]`):** registration of a Linux
   process descriptor with Tokio (`src/process/watch.rs`) and Windows
   `PeekNamedPipe` on child stderr (`src/process/windows_pipe.rs`).
+- **`straumr-time` (`#![deny(unsafe_code)]`)** uses Unix `getaddrinfo` and
+  `freeaddrinfo` for system lookups with the `dns` feature (`src/dns.rs`).
 - **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
   which the other crates use from safe code.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
@@ -431,7 +433,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP
   (`src/system/winhttp.rs`), Windows SSPI (`src/auth/sspi.rs`), macOS
   CFNetwork and System Configuration (`src/system/cfnetwork.rs`), and for PAC scripts
-  `getaddrinfo` on Unix (`src/pac/script/names/system.rs`) and `gethostname` on the BSDs
+  `gethostname` on the BSDs
   (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
   connection parking (`src/web/park/kqueue.rs`) and Windows `NtOpenFile` to open

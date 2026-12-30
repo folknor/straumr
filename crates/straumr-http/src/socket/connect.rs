@@ -351,6 +351,7 @@ mod tests {
             DialError::Local(_) => "local",
             DialError::NoRoute(_) => "no route",
             DialError::Unreachable(_) => "unreachable",
+            DialError::UnknownName(_) => "unknown",
             DialError::Silent(_) => "silent",
             DialError::Retired | DialError::Invalid(_) | DialError::Expired(_) => "expired",
         };
@@ -417,6 +418,7 @@ mod tests {
             DialError::Local(io()),
             DialError::NoRoute(io()),
             DialError::Unreachable(io()),
+            DialError::UnknownName(io()),
             DialError::Silent(io()),
         ] {
             assert!(!error.to_string().contains(&io().to_string()), "{error}");

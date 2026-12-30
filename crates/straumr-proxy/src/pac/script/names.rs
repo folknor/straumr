@@ -91,7 +91,7 @@ impl Names {
             Completion::Finished((at, Ok(list))) => (at, list),
             Completion::Finished((at, Err(Unresolved::Missing))) => (at, Vec::new()),
             // The script had better not be loaded again before there is a new lookup.
-            Completion::Finished((at, Err(Unresolved::ForNow))) => {
+            Completion::Finished((at, Err(Unresolved::Unknown))) => {
                 self.entries.insert(host.into(), Entry::Failed(at));
                 return Err(Lack::Answer(Shortage::NameUnavailable));
             }

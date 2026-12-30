@@ -300,7 +300,7 @@ fn a_message_does_not_repeat_its_source() {
             root: None,
             cause: FileFailure::Read(io::ErrorKind::TimedOut.into()),
         },
-        lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12180))),
+        lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12029))),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
             SettingsProgramFailure::Spawn(io::ErrorKind::PermissionDenied.into()),
         ))),

@@ -28,6 +28,55 @@ fn system(url: &str, failure: PacFailure) -> Resolver {
         .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(1)))
         .build()
 }
+/// An inconclusive answer cannot pass a script or poison its shared cache.
+/// The next caller must be able to reach the recovered server immediately.
+#[test]
+fn resolver_failure_does_not_bypass_a_system_script() {
+    use std::sync::atomic::AtomicUsize;
+    use straumr_http::socket::LookupError;
+    struct Recovering(AtomicUsize, std::net::SocketAddr);
+    impl straumr_http::Resolver for Recovering {
+        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+            assert_eq!(host, "pac.example");
+            let answer = match self.0.fetch_add(1, SeqCst) {
+                0 => Err(LookupError::Unknown(std::io::ErrorKind::Other.into())),
+                1 => Err(LookupError::Unknown(std::io::ErrorKind::TimedOut.into())),
+                2 => Err(LookupError::TooMany),
+                _ => Ok(vec![self.1]),
+            };
+            Box::pin(async move { answer })
+        }
+    }
+    let (server, _) = script_server(ok(
+        "function FindProxyForURL() { return 'PROXY recovered:80'; }",
+    ));
+    let mut rules = SystemRules::new(Origin::Application);
+    rules.pac = Some(straumr_proxy::PacSource::url("http://pac.example/script"));
+    let mut tuning = straumr_proxy::PacTuning::default();
+    tuning.script.inputs = straumr_proxy::PacInputs::default()
+        .fetch_resolver(Arc::new(Recovering(AtomicUsize::new(0), server.address())));
+    let resolver = Resolver::builder()
+        .environment([("", ""); 0])
+        .settings(rules)
+        .pac_tuning(tuning)
+        .pac_failure(PacFailure::NextSource)
+        .build();
+    let target = Target::parse("https://outside.example/").unwrap();
+    use straumr_http::{DialKind, socket::InvalidAddress};
+    for (kind, timeout) in [
+        (DialKind::UnknownName, false),
+        (DialKind::UnknownName, true),
+        (DialKind::Invalid(InvalidAddress::TooMany), false),
+    ] {
+        let error = resolver.clone().lookup(&target).unwrap_err();
+        let http = fetched(&error);
+        assert_eq!(http.dial(), Some(kind));
+        assert_eq!(http.ran_out(), timeout);
+    }
+    let routes = resolver.lookup(&target).unwrap();
+    assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "recovered"));
+}
+
 #[test]
 fn a_script_picks_the_proxy() {
     let (https, _, policy) = https_origin();

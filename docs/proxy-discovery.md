@@ -655,7 +655,9 @@ An exception or unusable answer from a call to `FindProxyForURL` fails that
 lookup. The next lookup can ask the loaded script again. A timed-out worker
 has a separate [quarantine](#security-and-resource-limits-in-boa).
 
-The next lookup retries immediately if a load failed because the host lacked
+The next lookup retries immediately if the script server lookup was inconclusive,
+returned too many addresses, or this host had no route to the server.
+It also retries if a load failed because the host lacked
 a reader, worker, thread, descriptor or memory, the TLS policy could not be
 used, or the load timed out after earlier work spent part of its allowance.
 The same applies to a host function shortage during loading
@@ -765,17 +767,15 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
   proxies and then direct; `PacFailure::Error` forbids fallback. For
   `Resolver::pac_url`, unreachable is always an error. Script errors, unusable
   answers, timeouts, and TLS failures never fall back.
-  For a named system PAC URL, Boa and CFNetwork treat HTTP 404 as an error.
-  WinHTTP can report the same response as download failure 12167, with no
-  HTTP status. Windows then treats the script as unreachable, so a mistyped
-  path can lead to a direct connection. Choose `PacFailure::Error` to prevent
-  that fallback.
-- **macOS error classification**: CFNetwork permits fallback only for specific
-  reachability error codes (`NSURLErrorDomain` / `kCFErrorDomainCFNetwork`
-  codes `-1003`, `-1004`, `-1005`, `-1006`, `-1009`, and CFNetwork host lookup
-  codes `1` and `2`). Other codes return `NativePacFailure::CfNetwork`, and
-  so does every code for a script given as text, which has no server to reach: no
-  failure of such a script permits fallback.
+  An inconclusive name lookup or a lack of routes on this host stops the search.
+  A negative answer for the server name permits fallback.
+- **Windows** only permits fallback on a connection failure. WinHTTP name
+  resolution, auto-detection and download errors can hide a DNS outage.
+  They stop discovery, including download error 12167 for an HTTP 404.
+- **macOS** permits fallback for host not found, failure to connect or a lost
+  connection (URL and CFNetwork codes `-1003`, `-1004`, `-1005`, and CFNetwork
+  code `1`). Resolver errors (`2` or `-1006`) and offline status (`-1009`)
+  stop discovery. A script given as text has no server and never permits fallback.
 - **Redirects to unreachable hosts**: Boa follows up to 3 redirects. When a reachable
   PAC server redirects to an unreachable destination, that is a
   `PacFetchFailure::Http` whose error says `redirected()`, and never permits fallback.
@@ -831,13 +831,8 @@ The portable search moves past a candidate only when it is known to have no
 script or its name does not resolve, and finishes with no script found when no candidates remain:
 
 - **Skipped (search continues)**:
-  - The name does not resolve, nothing listens there, there is no route, or the
-    connection closes before any response byte. That goes also for a lookup
-    that the system's resolver ends because no name server answered (`EAI_AGAIN`). If that ended the search, a machine without DNS could reach nothing,
-    not even by address. So a failure of DNS that passes can hide a candidate, and what the
-    search came to then is kept for `PacTuning::failure_ttl`, or a script from a later candidate
-    for `script_ttl`. A resolver that is still trying when the time of the lookup is over ends the search
-    with an error, as below. A TLS connection that breaks without a goodbye
+  - The name has no address, nothing listens there, or the connection closes
+    before any response byte. A TLS connection that breaks without a goodbye
     (`close_notify`) after its handshake is an error and is not skipped.
   - For a **guessed** `wpad.<domain>` host only: HTTP status `404`, `410`, or
     `421`; or a document that fails to load as JavaScript, does not contain
@@ -845,6 +840,8 @@ script or its name does not resolve, and finishes with no script found when no c
     `Content-Type: application/x-ns-proxy-autoconfig`.
 - **Error (stops immediately; no later candidate, configured PAC, manual proxy,
   or direct route is used)**:
+  - The resolver cannot answer (including `EAI_AGAIN` and `EAI_FAIL`), this host
+    cannot ask or has no route, or the answer exceeds 64 addresses.
   - A candidate that times out or drops packets (for example, an office `wpad`
     name resolved from home).
   - Any other HTTP status (such as `400` or `403` from a wildcard DNS server).
@@ -944,11 +941,14 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
   looks it up.
 - No resolver is asked about an address, `localhost` or a name below it.
 - A resolver's error decides about failover as that of the system does.
-  `DialError::Local` ends the search for the routes after this one and marks no proxy as down. Return it
-  also for a name that nobody may connect to. A lookup by the system that fails is one of these if this
-  host was seen to be out of descriptors or memory during it. On Unix the resolver itself often says of such a
-  lookup only that there is no such name.
-- PAC scripts, and the fetch of one, use the system's resolver.
+  Only `LookupError::Missing` or an empty answer counts against the proxy.
+  `LookupError::Unknown` gives `DialError::UnknownName`. It can leave another
+  route from the same list to try, without marking the proxy down.
+  `LookupError::Local` and `TooMany` end the search. Use `Local` for a name
+  that nobody may connect to. On Unix a descriptor or memory shortage can
+  look like a missing name, so evidence of a shortage takes precedence.
+- By default PAC helpers and script fetches ask the same system resolver.
+  `PacInputs::dns` and `PacInputs::fetch_resolver` override them separately.
 - A `Network` of your own gets these settings with each request, and the number of the connection for
   its diagnostics (`Lookup::context`, `Dial::context`), and has to go by them itself, unless it
   passes the request on to `SystemNetwork`.
@@ -1043,7 +1043,7 @@ same time: the second route through it takes the place of the first. Without a l
 parts, and nothing begins beside a silent route.
 
 - **Failover tries the next route** only when the proxy never sent a byte:
-  unreachable dial, silent dial, no route, connection closed or I/O error
+  inconclusive lookup, unreachable dial, silent dial, no route, connection closed or I/O error
   before the first byte, a proxy-TLS transport error before the proxy sent a
   byte, or a network timeout before the proxy answered.
 - **A SOCKS 4 proxy is passed over for an IPv6 target.** The protocol has no form for such an address, so
@@ -1073,7 +1073,8 @@ parts, and nothing begins beside a silent route.
     (`TimeLimit::Caller`), such as an HTTP connect timeout. What counts is the time
     that it was waited for until the connection opened or failed, and for the last of
     its addresses if it has several. Time that went on a lookup of the routes or on the
-    turn with a login is not the proxy's. A resolver or a `Network` of your own that gives up
+    turn with a login, or waiting for DNS, never counts against a proxy.
+    A `Network` of your own that gives up on a peer
     by itself, with `DialError::Silent`, marks the proxy down at once.
   - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
     has not answered since. Two routes under a connect timeout of 2 seconds have a second

@@ -228,7 +228,7 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
             let address = host.parse::<std::net::IpAddr>();
             Box::pin(async move {
                 let ip = address.map_err(|_| {
-                    socket::LookupError::from(io::Error::from(io::ErrorKind::NotFound))
+                    socket::LookupError::Missing(io::Error::from(io::ErrorKind::NotFound))
                 })?;
                 Ok(vec![(ip, port).into()])
             })

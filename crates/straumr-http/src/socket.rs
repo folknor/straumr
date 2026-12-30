@@ -5,10 +5,11 @@ mod connect;
 mod dns;
 mod failure;
 mod race;
-#[cfg(unix)]
-pub use dns::ResolverShortage;
 pub use dns::{Addresses, DnsPool, Resolve, Resolver, known_addresses, known_host};
 use race::{AddressAttempt, Attempt, Window, race};
+pub use straumr_time::dns::LookupError;
+#[cfg(unix)]
+pub use straumr_time::dns::ResolverFailure;
 mod options;
 #[cfg(feature = "blocking")]
 mod reactor;
@@ -18,7 +19,7 @@ mod unix;
 #[cfg(all(unix, feature = "connector"))]
 pub(crate) use connect::{connect_unix, unix_address};
 pub use failure::{
-    Coverage, DialError, DialWait, DialWaitObserver, InvalidAddress, LookupError, ResolutionError,
+    Coverage, DialError, DialWait, DialWaitObserver, InvalidAddress, ResolutionError,
 };
 pub use options::{DialContext, DialOptions};
 #[cfg(feature = "blocking")]

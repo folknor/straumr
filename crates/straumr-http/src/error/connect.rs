@@ -45,6 +45,7 @@ pub enum DialKind {
     Invalid(InvalidAddress),
     NoRoute,
     Unreachable,
+    UnknownName,
     Silent,
     Retired,
 }
@@ -99,6 +100,7 @@ impl ConnectReason {
             DialError::Local(_) => DialKind::Local,
             DialError::NoRoute(_) => DialKind::NoRoute,
             DialError::Unreachable(_) => DialKind::Unreachable,
+            DialError::UnknownName(_) => DialKind::UnknownName,
             DialError::Silent(_) => DialKind::Silent,
             DialError::Retired => DialKind::Retired,
             DialError::Invalid(e) => DialKind::Invalid(*e),

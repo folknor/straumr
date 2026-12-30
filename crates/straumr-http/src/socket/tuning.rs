@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_LOOKUPS: usize = 16;
 /// Per running service queue and per shared load, independent of worker capacity.
 pub(crate) const WAITERS: usize = 1024;
 /// Addresses retained per resolution.
-pub(super) const ANSWERS: usize = 256;
+pub(super) use straumr_time::dns::MAX_ADDRESSES as ANSWERS;
 /// Concurrent attempts per dial.
 pub(super) const LIVE: usize = 8;
 /// New attempts per poll, including immediate failures.

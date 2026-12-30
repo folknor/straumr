@@ -177,7 +177,7 @@ impl WaitSink {
         use straumr_http::socket::DialWait;
         match news.wait {
             DialWait::Local => self.0.here(news.left),
-            DialWait::Resolver => self.0.begun(news.left),
+            DialWait::Resolver => self.0.begun(Phase::Resolver, news.left),
             DialWait::Peer(coverage) => self.0.peer(coverage, news.left),
         }
     }
@@ -194,7 +194,7 @@ fn interrupted(mut error: Error, phase: Phase) -> Error {
     {
         *waiting = Some(match (phase, step) {
             (Phase::Local, _) => DialWait::Local,
-            (_, DialStep::Lookup) => DialWait::Resolver,
+            (Phase::Resolver, _) | (_, DialStep::Lookup) => DialWait::Resolver,
             (Phase::Network, DialStep::Connect) => DialWait::Peer(Coverage::All),
             (Phase::PartialDial, DialStep::Connect) => DialWait::Peer(Coverage::Partial),
         });
@@ -301,13 +301,13 @@ impl Attempt {
     pub fn network(&self) {
         // The clock can call application code. Check again after it returns.
         if self.progress.lock().waiting.phase == Some(Phase::Local) {
-            self.begun(self.plan.end.left());
+            self.begun(Phase::Network, self.plan.end.left());
         }
     }
-    fn begun(&self, left: Remaining) {
+    fn begun(&self, phase: Phase, left: Remaining) {
         let wait = &mut self.progress.lock().waiting;
         if wait.phase == Some(Phase::Local) {
-            wait.phase = wait.may_begin(left).then_some(Phase::Network);
+            wait.phase = wait.may_begin(left).then_some(phase);
             wait.given = left;
         }
     }
@@ -813,7 +813,7 @@ mod tests {
             }
         ));
         attempt.start(RouteStep::Login).unwrap();
-        attempt.begun(Remaining::For(Duration::ZERO));
+        attempt.begun(Phase::Network, Remaining::For(Duration::ZERO));
         attempt.peer(Coverage::All, Remaining::Unlimited);
         assert!(attempt.start_message().is_err());
         assert_eq!(attempt.step(), RouteStep::Login);

@@ -79,11 +79,10 @@ impl Generation {
 
 #[test]
 fn native_notices_follow_the_snapshot_and_stage() {
-    let why = crate::PacUnreachable::WinHttp(12180);
+    let why = crate::PacUnreachable::WinHttp(12029);
     let automatic = DiscoveryStage::Automatic;
     let named = DiscoveryStage::Named;
-    assert_eq!(why.diagnostic(automatic), DiscoveryCause::Empty);
-    assert_eq!(why.diagnostic(named), DiscoveryCause::WinHttp);
+    assert_eq!(why.diagnostic(), DiscoveryCause::WinHttp);
     let first = Generation::default();
     let script = Generation::default();
     let (_, events) = straumr_diagnostics::gather(|| {
@@ -92,13 +91,13 @@ fn native_notices_follow_the_snapshot_and_stage() {
                 None,
                 stage,
                 None,
-                why.diagnostic(stage),
+                why.diagnostic(),
                 DiscoveryAction::UseManualSettings,
             );
         }
     });
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].level(), straumr_diagnostics::Level::Debug);
+    assert_eq!(events[0].level(), straumr_diagnostics::Level::Warn);
     assert_eq!(events[1].level(), straumr_diagnostics::Level::Warn);
 }
 

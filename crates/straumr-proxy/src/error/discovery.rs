@@ -1,8 +1,10 @@
 //! Settings, discovery and lookup report the cause at the layer that failed.
 use super::*;
 use crate::Origin;
+#[cfg(feature = "pac")]
+use straumr_diagnostics::DiscoveryStage;
 use straumr_diagnostics::{
-    DiscoveryCause, DiscoveryStage, ProxyLookupFailure as Lookup, ProxySettingsFailure as Failure,
+    DiscoveryCause, ProxyLookupFailure as Lookup, ProxySettingsFailure as Failure,
     ProxySettingsOrigin,
 };
 
@@ -130,15 +132,10 @@ fn of_worker(why: &WorkerFailure) -> Failure {
 }
 
 impl PacUnreachable {
-    pub(crate) fn diagnostic(&self, stage: DiscoveryStage) -> DiscoveryCause {
+    pub(crate) fn diagnostic(&self) -> DiscoveryCause {
         match self {
             #[cfg(feature = "pac")]
             crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
-            // ERROR_WINHTTP_AUTODETECTION_FAILED identifies an empty search.
-            // A download failure can also mean a named server answered with 404.
-            crate::PacUnreachable::WinHttp(12180) if stage == DiscoveryStage::Automatic => {
-                DiscoveryCause::Empty
-            }
             crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
             crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
         }
@@ -174,7 +171,7 @@ impl PacFailureCause {
             },
             Self::Native(_) => Why::Native,
             Self::Evaluate(_) => Why::Evaluation,
-            Self::Unreachable(why) => why.diagnostic(at),
+            Self::Unreachable(why) => why.diagnostic(),
         };
         (at, why)
     }

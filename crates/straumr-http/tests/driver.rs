@@ -541,7 +541,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             assert_eq!((host, port), ("example.invalid", 80));
             let missing = io::Error::new(io::ErrorKind::NotFound, "test resolver");
-            Box::pin(async { Err(socket::LookupError::from(missing)) })
+            Box::pin(async { Err(socket::LookupError::Missing(missing)) })
         }
     }
 
@@ -588,7 +588,7 @@ fn a_resolver_says_whose_failure_it_was() {
     #[derive(PartialEq, Debug)]
     enum Failure {
         Unreachable,
-        Silent,
+        Unknown,
         Local,
     }
     for (answer, kind, whose) in [
@@ -598,13 +598,13 @@ fn a_resolver_says_whose_failure_it_was() {
             Failure::Unreachable,
         ),
         (
-            || Err(socket::LookupError::Silent(io::ErrorKind::TimedOut.into())),
+            || Err(socket::LookupError::Unknown(io::ErrorKind::TimedOut.into())),
             ErrorKind::Connect,
-            Failure::Silent,
+            Failure::Unknown,
         ),
         (
             || {
-                Err(socket::LookupError::from(io::Error::from(
+                Err(socket::LookupError::Local(io::Error::from(
                     io::ErrorKind::PermissionDenied,
                 )))
             },
@@ -628,7 +628,7 @@ fn a_resolver_says_whose_failure_it_was() {
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
         let observed = match dialled(&error) {
             DialError::Unreachable(_) => Failure::Unreachable,
-            DialError::Silent(_) => Failure::Silent,
+            DialError::UnknownName(_) => Failure::Unknown,
             DialError::Local(_) => Failure::Local,
             other => panic!("{other:?}"),
         };

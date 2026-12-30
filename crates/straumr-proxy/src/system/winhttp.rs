@@ -187,6 +187,19 @@ pub(crate) struct Session {
 unsafe impl Send for Session {}
 // SAFETY: as above.
 unsafe impl Sync for Session {}
+fn failed(source: &Source, code: u32) -> Result<Pac> {
+    match code {
+        // A generic download, discovery or DNS failure can hide a
+        // resolver outage. Only a connection failure permits fallback.
+        ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable(
+            crate::PacUnreachable::WinHttp(code),
+            Default::default(),
+        )),
+        // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
+        code => Err(source.native_failure(crate::NativePacFailure::WinHttp(code))),
+    }
+}
+
 fn start_error(source: &Source) -> Error {
     // SAFETY: called immediately after a failed WinHTTP call on this thread.
     let code = unsafe { GetLastError() };
@@ -252,25 +265,11 @@ impl Session {
             options.dwAutoDetectFlags = 0;
             options.lpszAutoConfigUrl = url.as_ptr();
         }
-        let failed = |code| match code {
-            // Not found, not downloaded, or no network to do either on.
-            // 12167 covers a server that answers with 404 as well.
-            ERROR_WINHTTP_AUTODETECTION_FAILED
-            | ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT
-            | ERROR_WINHTTP_NAME_NOT_RESOLVED
-            | ERROR_WINHTTP_CANNOT_CONNECT
-            | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable(
-                crate::PacUnreachable::WinHttp(code),
-                Default::default(),
-            )),
-            // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
-            code => Err(source.native_failure(crate::NativePacFailure::WinHttp(code))),
-        };
         let mut resolver = ptr::null_mut();
         // SAFETY: the session is open and `resolver` is valid for writes.
         let code = unsafe { WinHttpCreateProxyResolver(self.handle.0, &mut resolver) };
         if code != 0 || resolver.is_null() {
-            return failed(code);
+            return Err(source.native_failure(crate::NativePacFailure::WinHttp(code)));
         }
         let resolver = Handle(resolver);
         let flags =
@@ -304,7 +303,7 @@ impl Session {
                 return Err(source.native_failure(crate::NativePacFailure::WinHttpCallbackLost));
             }
             Ok(0) => {}
-            Ok(code) => return failed(code),
+            Ok(code) => return failed(source, code),
         }
 
         let mut result = WINHTTP_PROXY_RESULT {
@@ -314,7 +313,7 @@ impl Session {
         // SAFETY: the lookup on this resolver is complete.
         let code = unsafe { WinHttpGetProxyResult(resolver.0, &mut result) };
         if code != 0 {
-            return failed(code);
+            return Err(source.native_failure(crate::NativePacFailure::WinHttp(code)));
         }
         let entries = (0..result.cEntries as usize)
             // SAFETY: the array holds that many entries until it is freed.
@@ -346,6 +345,25 @@ unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> crate::pac::Entry {
 mod tests {
     use super::*;
     use crate::{NativePacFailure, PacFailureCause};
+
+    #[test]
+    fn only_connection_failures_permit_fallback() {
+        for code in [
+            ERROR_WINHTTP_AUTODETECTION_FAILED,
+            ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
+            ERROR_WINHTTP_NAME_NOT_RESOLVED,
+            ERROR_WINHTTP_TIMEOUT,
+        ] {
+            assert!(
+                matches!(failed(&Source::Detect, code), Err(Error::PacLookup { cause, .. }) if matches!(*cause, PacFailureCause::Native(NativePacFailure::WinHttp(c)) if c == code))
+            );
+        }
+        for code in [ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR] {
+            assert!(
+                matches!(failed(&Source::Detect, code), Ok(Pac::Unreachable(crate::PacUnreachable::WinHttp(c), _)) if c == code)
+            );
+        }
+    }
 
     #[test]
     fn an_abandoned_wait_releases_its_sender() {

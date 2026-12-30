@@ -40,6 +40,20 @@ impl PacFailureCause {
             }
             Self::Fetch(Fetch::Deadline) => Says::Time,
             #[cfg(feature = "pac")]
+            Self::Fetch(Fetch::Http(error))
+                if matches!(
+                    error.dial(),
+                    Some(
+                        straumr_http::DialKind::UnknownName
+                            | straumr_http::DialKind::NoRoute
+                            | straumr_http::DialKind::Invalid(_)
+                    )
+                ) =>
+            {
+                // A new lookup may work immediately. Never cache this against the script.
+                Says::Here
+            }
+            #[cfg(feature = "pac")]
             Self::Fetch(Fetch::Http(error)) if error.ran_out() => Says::Time,
             // A TLS policy that cannot be used, or a host that lacks something. The server
             // of the script has no part in either.

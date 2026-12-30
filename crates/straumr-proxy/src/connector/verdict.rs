@@ -38,6 +38,8 @@ pub(super) enum Phase {
     /// Addresses of the peer, of which some were never tried. The next route
     /// can be tried, but one of the others might have answered.
     PartialDial,
+    /// Name service can use a route's share without ever trying the peer.
+    Resolver,
     Network,
 }
 
@@ -84,7 +86,7 @@ impl Standing {
         match error.assess().retry {
             Retry::CannotCarry => self.reach == Reach::NotStarted,
             Retry::Timeout => self.phase != Phase::Local,
-            Retry::Unreachable | Retry::NoRoute => true,
+            Retry::Unreachable | Retry::Inconclusive => true,
             Retry::Final => false,
         }
     }
@@ -100,7 +102,7 @@ impl Standing {
     /// is not held to be silent, however long that took: it can be its way to refuse this target.
     pub fn evidence(&self, error: &Error) -> Evidence {
         let timeout = match error.assess().retry {
-            Retry::Final | Retry::CannotCarry | Retry::NoRoute => return Evidence::Nothing,
+            Retry::Final | Retry::CannotCarry | Retry::Inconclusive => return Evidence::Nothing,
             Retry::Timeout => true,
             Retry::Unreachable => false,
         };
@@ -238,7 +240,12 @@ mod tests {
     #[test]
     fn a_refusal_outlasts_the_silence_after_it() {
         for reach in REACHES {
-            for phase in [Phase::Local, Phase::PartialDial, Phase::Network] {
+            for phase in [
+                Phase::Local,
+                Phase::Resolver,
+                Phase::PartialDial,
+                Phase::Network,
+            ] {
                 let standing = Standing {
                     refusal: Some(crate::SocksReply::V5(
                         straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
@@ -271,6 +278,7 @@ mod tests {
         for (dialled, next, evidence) in [
             (DialError::Local as fn(_) -> _, false, Evidence::Nothing),
             (DialError::NoRoute, true, Evidence::Nothing),
+            (DialError::UnknownName, true, Evidence::Nothing),
             (DialError::Unreachable, true, Evidence::Failed),
             (DialError::Silent, true, Evidence::Failed),
         ] {

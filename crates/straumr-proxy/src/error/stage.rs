@@ -6,7 +6,8 @@ use straumr_diagnostics::ProxyRouteFailure as Cause;
 pub(crate) enum Retry {
     Final,
     Unreachable,
-    NoRoute,
+    /// May try the next route, with no evidence against the peer.
+    Inconclusive,
     CannotCarry,
     Timeout,
 }
@@ -39,7 +40,8 @@ impl RouteError {
                             .map_or_else(|| Cause::LocalSocket(e.kind()), Cause::Socket),
                         Final,
                     ),
-                    DialError::NoRoute(e) => (Cause::NoRoute(e.kind()), Retry::NoRoute),
+                    DialError::UnknownName(e) => (Cause::Io(e.kind()), Retry::Inconclusive),
+                    DialError::NoRoute(e) => (Cause::NoRoute(e.kind()), Retry::Inconclusive),
                     DialError::Unreachable(e) | DialError::Silent(e) => (
                         match target {
                             DialTarget::Origin => Cause::OriginUnreachable(e.kind()),
@@ -81,7 +83,7 @@ impl RouteError {
     pub(crate) fn unreachable(&self) -> bool {
         matches!(
             self.assess().retry,
-            Retry::Unreachable | Retry::NoRoute | Retry::Timeout
+            Retry::Unreachable | Retry::Inconclusive | Retry::Timeout
         )
     }
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {

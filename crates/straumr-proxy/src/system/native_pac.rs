@@ -79,17 +79,10 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
 
 fn unreachable(domain: NativeErrorDomain, code: isize) -> bool {
     match (domain, code) {
-        // The name lookup failed: kCFHostErrorHostNotFound and
-        // kCFHostErrorUnknown, which stands for the resolver's own error.
-        (NativeErrorDomain::CfNetwork, 1 | 2) => true,
-        // Cannot find the host, cannot connect, connection lost, DNS lookup
-        // failed, not connected to the internet. CFNetwork has these under
-        // its own domain too. A timeout (-1001) is not among them, as with
-        // every other engine.
-        (
-            NativeErrorDomain::Url | NativeErrorDomain::CfNetwork,
-            -1003 | -1004 | -1005 | -1006 | -1009,
-        ) => true,
+        // Host not found, connection refused or connection lost. A resolver
+        // error (2 or -1006) and offline (-1009) say nothing about the server.
+        (NativeErrorDomain::CfNetwork, 1) => true,
+        (NativeErrorDomain::Url | NativeErrorDomain::CfNetwork, -1005..=-1003) => true,
         _ => false,
     }
 }
@@ -149,12 +142,13 @@ mod tests {
             (URL, -1003, true),
             (URL, -1004, true),
             (URL, -1005, true),
-            (URL, -1006, true),
-            (URL, -1009, true),
+            (URL, -1006, false),
+            (URL, -1009, false),
             (OWN, -1003, true),
-            (OWN, -1009, true),
+            (OWN, -1009, false),
             (OWN, 1, true),
-            (OWN, 2, true),
+            (OWN, 2, false),
+            (OWN, -1006, false),
             (URL, 1, false),
             (URL, 2, false),
             (OWN, 308, false),

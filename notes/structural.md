@@ -1620,9 +1620,9 @@ upward edge from `socket/connect.rs` to `InvalidRequest` all come from it.
 - `AsyncIoUnixStream` is here and its Tokio twin is `straumr_time::UnixStream`. Two halves of one type in two crates, one of them a crate about time.
 - `offload.rs` (blocking calls with bounded places) and `straumr-proxy/src/work/aside.rs` solve the same problem twice.
 
-**Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the one resolver (CON-107), offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-time::{tcp, sockets, unix}` are candidates to move there too, since the server also wants them without the word "time".
+**Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the shared resolver from `straumr_time::dns`, offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-time::{tcp, sockets, unix}` are candidates to move there too, since the server also wants them without the word "time".
 
-This is the largest item, and it makes CON-107, CON-108 and CON-113 easy, because each gets an obvious home.
+This is the largest item, and it gives CON-108 and CON-113 an obvious home.
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 

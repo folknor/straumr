@@ -1,7 +1,6 @@
 # straumr-time
 
-Timeout and deadline rules shared by the straumr networking stack, with no
-`unsafe` code.
+Timeout and deadline rules shared by the straumr networking stack.
 
 - Use `Timeout::Off` to disable a limit. `Timeout::After(span)` sets a finite
   budget. For a timer that must be positive use `Timeout<NonZeroDuration>`.
@@ -106,6 +105,9 @@ With no features enabled, `straumr-time` depends on `straumr-base` and
 - `stream` adds stream coordination, timeout errors and loss observation.
 - `tokio` adds `TokioClock`. It requires a running runtime with timers enabled.
   `try_current` checks this at construction. Keep the runtime alive through all sleeps.
+- `dns` enables `tcp` and the blocking system resolver used by HTTP and PAC.
+  Its Unix adapter calls `getaddrinfo` in the crate's only unsafe module to
+  preserve the distinction between a negative answer and a resolver failure.
 - `tcp` -- enables the internal TCP keepalive and socket error helpers shared by
   diallers and listeners.
 - `socket` -- enables `stream` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on

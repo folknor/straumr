@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(feature = "dns")]
+pub mod dns;
 
 use std::num::NonZeroU32;
 use std::time::Duration;

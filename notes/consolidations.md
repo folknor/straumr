@@ -894,38 +894,6 @@ applications all use.
 type and number parser. Client and server each decide what a range means. A `ContentRange` and a
 `ByteRange` in `straumr-http-core` would own it, next to `EntityTag`, which both sides share.
 
-## CON-107 - What does a failed lookup by the system's resolver mean?
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-| Site | What it does |
-|---|---|
-| `socket/dns.rs::ask_system`, `short_of`, then `DialError::lookup` / `of_system` | std resolver plus an `errno` trick. Everything not recognised is `Unreachable` |
-| `straumr-proxy/src/pac/script/names/system.rs` | calls `getaddrinfo` itself on Unix, same `errno` trick, and separates `Missing`, `ForNow`, `Local` by `EAI_*` code. On other systems it reads `WSAHOST_NOT_FOUND`/`WSANO_DATA` |
-
-The comments explaining the `errno` evidence are near copies of each other. The answers differ:
-
-- **Temporary failure** (`EAI_AGAIN`, `EAI_FAIL`): the proxy says `ForNow`, the dialler says `Unreachable`. The documentation of `DialError::Unreachable` admits this for Unix, where std drops the code. On Windows std keeps the code, and `of_system` ignores it all the same.
-- **Too many addresses**: 256 for the dialler (`ANSWERS`), 64 for PAC (`DNS_ADDRESSES`).
-
-This matters because `Unreachable` is acted on. In `straumr-proxy/src/connector/verdict.rs` it becomes `Evidence::Failed` against a proxy whose name was looked up. In `pac/script/document.rs::judge` it makes the script's server `FetchFailure::Unreachable`, which that function's comment says lets everyone who shares the cached result go past the script. So a short DNS outage can read as "there is no way to the script". That chain is from reading; I did not reproduce it.
-
-Owner: one resolver module in the connect crate of STR-162, returning `Missing | Unknown | Local | TooMany`, used by both. `DialError` needs a variant, or a typed cause, for "nobody could say". `straumr-http` forbids unsafe code, so the `getaddrinfo` call has to sit in a crate that allows it.
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`pac/script/names/system.rs` calls `getaddrinfo` itself and distinguishes missing, for
-now, and local. `crates/straumr-http/src/socket/dns.rs` (`ask_system`, `short_of`) and
-`socket/failure.rs` (`DialError::lookup`) ask through the standard library with the same
-`errno` technique and the same reasoning in comments. They disagree: a name server that
-did not answer (`EAI_AGAIN`) is "nobody knows" to a script and `Unreachable` to a dial,
-and `Unreachable` is what lets a lookup go past a PAC script and marks a proxy as down.
-Each also has its own pool of 16 threads and its own limit on addresses.
-
-Owner: `straumr_http::socket::dns`, with the finer result, used by both. The PAC
-engine would drop its `libc` and `errno` dependencies, and dials would gain the
-distinction.
-
 ## CON-109 - After a failed write, which failure is told?
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*

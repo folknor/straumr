@@ -66,105 +66,55 @@ impl DnsPool {
                 });
             })
             .await
-            .map_err(LookupError::local(
+            .map_err(local_lookup(
                 straumr_diagnostics::SocketOperation::LookupAdmission,
             ))?;
         let host = host.to_owned();
-        Self::ask(place, observer.clone(), move || ask_system(&host, port)).await
+        Self::ask(place, observer.clone(), move || {
+            straumr_time::dns::lookup(&host, port)
+        })
+        .await
     }
 
     async fn ask(
         place: crate::offload::Place,
         observer: DialWaitObserver,
-        lookup: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+        lookup: impl FnOnce() -> Result<Vec<SocketAddr>, LookupError> + Send + 'static,
     ) -> Result<Vec<SocketAddr>, LookupError> {
         use std::sync::Arc;
         let waiting = Arc::new(());
         let waiter = Arc::downgrade(&waiting);
         let ask = move || {
             if waiter.strong_count() == 0 {
-                return Err(io::ErrorKind::Interrupted.into());
+                return Err(LookupError::Local(io::ErrorKind::Interrupted.into()));
             }
             observer.on(DialWait::Resolver);
             // The callback may have blocked through cancellation. Upgrading
             // commits to the OS call, which keeps its place until it returns.
-            let _started = waiter.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+            let _started = waiter
+                .upgrade()
+                .ok_or_else(|| LookupError::Local(io::ErrorKind::Interrupted.into()))?;
             lookup()
         };
         let result = crate::offload::run(place, ask, |_| ()).await;
         drop(waiting);
-        result
-            .map_err(LookupError::local(
-                straumr_diagnostics::SocketOperation::LookupWorker,
-            ))?
-            .map_err(LookupError::from)
+        result.map_err(local_lookup(
+            straumr_diagnostics::SocketOperation::LookupWorker,
+        ))?
     }
 }
-/// What the system says of a name, or what it was short of.
-///
-/// On Unix the standard library drops the code of a lookup that failed. The code would
-/// not do either: glibc says of a process that may open nothing more that the name does not
-/// exist, since it could not read its settings or ask anybody. What was refused is still in
-/// `errno` then, as it is after a failed allocation. POSIX gives that a meaning only for
-/// `EAI_SYSTEM`, so this is evidence and no promise. It is enough: a shortage that is taken
-/// for a missing name marks a proxy as down and sends the request another way, while a missing
-/// name that is taken for a shortage costs one request that no other route is tried.
-fn ask_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    use std::net::ToSocketAddrs;
-    // Whoever ran on this thread before can have left anything there.
-    #[cfg(unix)]
-    errno::set_errno(errno::Errno(0));
-    let found = (host, port).to_socket_addrs();
-    #[cfg(unix)]
-    let found = found.map_err(|said| short_of(said, io::Error::last_os_error()));
-    found.map(|answers| answers.take(ANSWERS + 1).collect())
-}
-
-/// Evidence of local resource exhaustion alongside a resolver failure.
-/// The OS code is a hint left by the resolver, not a guaranteed diagnosis.
-#[cfg(unix)]
-pub struct ResolverShortage {
-    pub resolver: io::Error,
-    pub shortage: io::Error,
-}
-#[cfg(unix)]
-impl std::fmt::Debug for ResolverShortage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolverShortage")
-            .field("resolver", &self.resolver.kind())
-            .field("code", &self.shortage.raw_os_error())
-            .finish()
-    }
-}
-#[cfg(unix)]
-impl std::fmt::Display for ResolverShortage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("resolver failed with evidence of a local resource shortage")
-    }
-}
-#[cfg(unix)]
-impl std::error::Error for ResolverShortage
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.resolver)
-    }
-}
-
-/// The shortage, unless the error is one of the system already.
-#[cfg(unix)]
-fn short_of(said: io::Error, left: io::Error) -> io::Error {
-    if said.raw_os_error().is_none() && straumr_time::tcp::exhausted(&left) {
-        io::Error::new(
-            left.kind(),
-            ResolverShortage {
-                resolver: said,
-                shortage: left,
-            },
+fn local_lookup(
+    operation: straumr_diagnostics::SocketOperation,
+) -> impl FnOnce(io::Error) -> LookupError {
+    move |cause| {
+        LookupError::Local(
+            failure::Step {
+                operation,
+                cause,
+                cleanup: None,
+            }
+            .wrap(),
         )
-    } else {
-        said
     }
 }
 
@@ -193,7 +143,7 @@ impl TryFrom<Vec<SocketAddr>> for Addresses {
         let mut unique = std::collections::BTreeSet::new();
         list.retain(|addr| unique.insert(*addr));
         if list.is_empty() {
-            Err(LookupError::Unreachable(io::ErrorKind::NotFound.into()).into())
+            Err(LookupError::Missing(io::ErrorKind::NotFound.into()).into())
         } else {
             Ok(Self(list))
         }
@@ -220,7 +170,9 @@ pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, LookupErr
 /// Which error it is decides whether a proxy connector goes on to its next route, and
 /// whether a proxy whose name was asked for counts as down. [`Local`](LookupError::Local) does
 /// neither. It is for a failure on this side, such as a queue that is full, and for a name
-/// that nobody may connect to. `Silent` is for a question that got no answer.
+/// that nobody may connect to. `Unknown` means the resolver could not
+/// answer, including when its own timeout elapsed. Only `Missing` or an empty list
+/// asserts that the name has no address.
 ///
 /// Both constructing and polling the returned future run on the caller's
 /// executor. Neither may block. Offload synchronous name service calls.
@@ -381,7 +333,7 @@ mod tests {
         ))
         .unwrap_err();
         assert!(
-            matches!(error, ResolutionError::Lookup(LookupError::Unreachable(e)) if e.kind()==io::ErrorKind::NotFound)
+            matches!(error, ResolutionError::Lookup(LookupError::Missing(e)) if e.kind()==io::ErrorKind::NotFound)
         );
     }
 
@@ -467,32 +419,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_shortage_takes_the_place_of_what_the_resolver_said() {
-        use rustix::io::Errno;
-        let os = |code: Errno| io::Error::from_raw_os_error(code.raw_os_error());
-        let said = || io::Error::other("no such name");
-        for code in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
-            let error = short_of(said(), os(code));
-            let dial = DialError::from(LookupError::from(error));
-            assert_eq!(dial.raw_os_error(), Some(code.raw_os_error()));
-            let DialError::Local(local) = dial else {
-                panic!("expected local failure")
-            };
-            let pair = local.downcast::<ResolverShortage>().unwrap();
-            assert_eq!(pair.resolver.to_string(), "no such name");
-            assert_eq!(pair.shortage.raw_os_error(), Some(code.raw_os_error()));
-            // The error of the system itself is better evidence.
-            let error = short_of(os(Errno::TIMEDOUT), os(code));
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        }
-        // A lookup leaves these behind too, whatever comes of it.
-        for code in [Errno::NETUNREACH, Errno::NOENT, Errno::AGAIN] {
-            assert!(short_of(said(), os(code)).raw_os_error().is_none());
-        }
-        // Left by somebody else, and the resolver is not even asked for such a name.
-        errno::set_errno(errno::Errno(Errno::MFILE.raw_os_error()));
-        let error = ask_system("a\0b", 80).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    fn a_resolver_shortage_preserves_both_codes() {
+        let code = rustix::io::Errno::MFILE.raw_os_error();
+        let failure = ResolverFailure {
+            code: -1,
+            system: Some(io::Error::from_raw_os_error(code)),
+        };
+        let dial = DialError::from(LookupError::Local(io::Error::other(failure)));
+        assert_eq!(dial.raw_os_error(), Some(code));
+        let DialError::Local(local) = dial else {
+            panic!("expected local failure")
+        };
+        let pair = local.downcast::<ResolverFailure>().unwrap();
+        assert_eq!(pair.code, -1);
+        assert_eq!(pair.system.unwrap().raw_os_error(), Some(code));
     }
 
     #[test]

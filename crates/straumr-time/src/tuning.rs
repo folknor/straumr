@@ -1,5 +1,7 @@
 //! Wait budgets and platform bounds. Unit rounding stays in the OS adapters.
 use std::time::Duration;
+#[cfg(feature = "dns")]
+pub const MAX_ADDRESSES: usize = 64;
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
 #[cfg(feature = "stream")]

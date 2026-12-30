@@ -89,11 +89,7 @@ fn judge(error: impl Into<ResponseFailure>) -> FetchFailure {
     // A server that answered said where to go on.
     let unreachable = !error.ran_out()
         && !error.redirected()
-        && (silent
-            || matches!(
-                error.dial(),
-                Some(straumr_http::DialKind::Unreachable | straumr_http::DialKind::NoRoute)
-            ));
+        && (silent || matches!(error.dial(), Some(straumr_http::DialKind::Unreachable)));
     let error = error.without_origin();
     if unreachable {
         FetchFailure::Unreachable(error)
@@ -271,11 +267,10 @@ mod tests {
                 dial(DialError::Unreachable(ConnectionRefused.into())),
                 "unreachable",
             ),
-            (
-                dial(DialError::NoRoute(AddrNotAvailable.into())),
-                "unreachable",
-            ),
-            // By the system, in a lookup with more time than that has patience.
+            (dial(DialError::NoRoute(AddrNotAvailable.into())), FAILED),
+            (dial(DialError::UnknownName(Other.into())), FAILED),
+            (dial(DialError::UnknownName(TimedOut.into())), FAILED),
+            // The system stopped waiting for a peer.
             (dial(DialError::Silent(TimedOut.into())), "late"),
             // Also a local port that was taken, which says nothing about the
             // server.

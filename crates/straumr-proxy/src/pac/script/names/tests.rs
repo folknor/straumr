@@ -657,7 +657,7 @@ impl Told {
         self.clock.advance(Duration::from_secs(seconds));
     }
 }
-const FOR_NOW: Found = Err(Unresolved::ForNow);
+const FOR_NOW: Found = Err(Unresolved::Unknown);
 
 /// It is asked for again after a pause, and the script loaded once more if it was loaded
 /// without knowing. In between nobody asks, and each load and call says what it lacked.
@@ -683,7 +683,7 @@ fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
         "{LOADED} var find = FindProxyForURL;
         FindProxyForURL = function () {{ return find() + isResolvable('office'); }};"
     );
-    let uncertain = system::of_error(&std::io::Error::other("unknown"));
+    let uncertain = Unresolved::Unknown;
     let resolver = Told::new(&[("office", Err(uncertain))]);
     let script =
         PacScript::load_inline(&both, Timeout::After(SCRIPT_TIME), resolver.runtime.clone())

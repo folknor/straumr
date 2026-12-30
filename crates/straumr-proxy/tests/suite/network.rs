@@ -219,7 +219,7 @@ fn failures_of_the_network_have_their_stage() {
     let lookup = Fake::with(
         move |_| {
             Looking::local(async move {
-                Err(straumr_http::socket::LookupError::Unreachable(
+                Err(straumr_http::socket::LookupError::Unknown(
                     io::ErrorKind::ConnectionRefused.into(),
                 )
                 .into())
@@ -323,7 +323,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
         })
     };
     for (case, lookup, connect, next, down) in [
-        ("looking", Some(looking), silent, true, true),
+        ("looking", Some(looking), silent, true, false),
         ("queued", Some(queued), silent, false, false),
         ("silent", None, silent, true, true),
         ("local", None, local, false, false),
@@ -640,21 +640,21 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
             first,
         ),
         (
-            || Err(LookupError::NoRoute(io::ErrorKind::NetworkDown.into())),
+            || Err(LookupError::Unknown(io::ErrorKind::NetworkDown.into())),
             both,
             both,
         ),
         // The proxy is down, and so the other one comes first, and fails on this side.
         (|| Ok(Vec::new()), both, turned),
         (
-            || Err(LookupError::Unreachable(io::ErrorKind::NotFound.into())),
+            || Err(LookupError::Missing(io::ErrorKind::NotFound.into())),
             both,
             turned,
         ),
         (
-            || Err(LookupError::Silent(io::ErrorKind::TimedOut.into())),
+            || Err(LookupError::Unknown(io::ErrorKind::TimedOut.into())),
             both,
-            turned,
+            both,
         ),
     ] {
         let routes = ["http://a.test", "http://b.test"].map(|p| Proxy::parse(p).unwrap());

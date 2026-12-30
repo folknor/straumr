@@ -709,7 +709,9 @@ impl Error {
     }
     /// Also includes a timeout reported by the operating system or resolver.
     pub fn ran_out(&self) -> bool {
-        self.is_timeout() || self.dial() == Some(DialKind::Silent)
+        self.is_timeout()
+            || self.dial() == Some(DialKind::Silent)
+            || matches!(self.connector(), Some(ConnectReason::Dial(d)) if d.kind() == DialKind::UnknownName && d.io_kind() == io::ErrorKind::TimedOut)
     }
     /// Where the request was when it ran out of time, unless the error knows.
     #[cfg(feature = "high-level-client")]

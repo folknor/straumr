@@ -318,7 +318,7 @@ impl Inner {
                         origin,
                         at,
                         None,
-                        why.diagnostic(at),
+                        why.diagnostic(),
                         action,
                     );
                 }

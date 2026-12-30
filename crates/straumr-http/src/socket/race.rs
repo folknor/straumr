@@ -402,6 +402,7 @@ mod tests {
                 DialError::Invalid(_) => "invalid",
                 DialError::Local(_) => "local",
                 DialError::Unreachable(_) => "refused",
+                DialError::UnknownName(_) => "unknown",
                 DialError::Silent(_) => "silent",
                 DialError::NoRoute(_) => "no route",
             };
@@ -537,6 +538,12 @@ mod tests {
             Addresses::try_from(vec![addr(1); ANSWERS + 1]),
             Err(ResolutionError::Invalid(InvalidAddress::TooMany))
         ));
+        // Even forty distinct endpoints exceed the bound if each appears twice.
+        let doubled = (1..=40).flat_map(|p| [addr(p); 2]).collect::<Vec<_>>();
+        assert!(matches!(
+            Addresses::try_from(doubled),
+            Err(ResolutionError::Invalid(InvalidAddress::TooMany))
+        ));
         for stalled in [true, false] {
             let live = Arc::new(AtomicUsize::new(0));
             struct Held(Arc<AtomicUsize>);
@@ -563,7 +570,10 @@ mod tests {
                     pending().await
                 })
             };
-            let list = (1..=40).flat_map(|p| [addr(p); 2]).collect::<Vec<_>>();
+            // Fill the answer with duplicates before the late winner.
+            let duplicates = u16::try_from(ANSWERS - 40).unwrap();
+            let list = (1..=duplicates).chain(1..=40).map(addr).collect::<Vec<_>>();
+            assert_eq!(list.len(), ANSWERS);
             let end = long();
             let observer = DialWaitObserver::default();
             let mut future = Box::pin(race(
