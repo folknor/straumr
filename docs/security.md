@@ -39,8 +39,8 @@ drivers.
   unless configured with a [verification opt-out](tls-trust.md). Servers
   do not request a client certificate by default, even with `ServerPolicy::private()`.
   Use `ServerConfigBuilder::client_auth` with `ClientAuth::new(roots, ClientAuthMode::Required)?`
-  to require one. With `false`, the server verifies a certificate if supplied
-  and accepts clients that send none.
+  to require one. With `ClientAuthMode::Optional`, the server verifies a certificate if
+  supplied and accepts clients that send none.
 
 See [HANDSHAKE.md](../crates/straumr-tls/HANDSHAKE.md) for the exact
 negotiation rules, key exchange behavior, private profiles, and record-layer

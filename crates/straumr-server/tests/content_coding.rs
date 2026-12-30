@@ -150,7 +150,6 @@ fn the_coding_is_the_last_thing_to_be_judged() {
     }
 }
 
-/// For the handler. What it gets is judged as it is then, and held to the same limit.
 #[test]
 fn content_moves_with_its_declaration_and_replacement_is_atomic() {
     let mut req = Request::build(Method::POST, "/")
@@ -185,6 +184,7 @@ fn content_moves_with_its_declaration_and_replacement_is_atomic() {
     assert!(!req.content().is_coded());
 }
 
+/// For the handler. What it gets is judged as it is then, and held to the same limit.
 #[test]
 fn a_layer_can_decode() {
     for (left, size, code) in [

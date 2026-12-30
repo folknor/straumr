@@ -143,7 +143,7 @@ fn main() -> io::Result<()> {
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
   `drain_timeout`; `abort()` stops immediately). `request.info().listener`
   identifies which listener accepted the connection.
-- **Reply bodies** — Return `Response::text(FinalStatus::OK, "hello")` for text or
+- **Reply bodies:** Return `Response::text(FinalStatus::OK, "hello")` for text or
   `Reply::reader(FinalStatus::OK, Some(size), file)` for a file. A stream with
   headers starts with `Head::new(status).header(name, value)`. For HEAD or
   304, `Reply::promised(status, size)` gives the length without a source.
