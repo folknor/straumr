@@ -23,51 +23,9 @@ pub enum Dialect {
     KdeReversed,
 }
 
-#[derive(Clone, Copy)]
-struct Syntax {
-    separator: char,
-    reversed: bool,
-    apex: bool,
-    subdomains: bool,
-    local_port: bool,
-    name_globs_only: bool,
-}
 impl Dialect {
-    fn syntax(self) -> Syntax {
-        match self {
-            Self::NoProxy => Syntax {
-                separator: ',',
-                reversed: false,
-                apex: true,
-                subdomains: true,
-                local_port: true,
-                name_globs_only: true,
-            },
-            Self::WinInet | Self::MacOs => Syntax {
-                separator: if self == Self::WinInet { ';' } else { ',' },
-                reversed: false,
-                apex: false,
-                subdomains: false,
-                local_port: false,
-                name_globs_only: false,
-            },
-            Self::GSettings => Syntax {
-                separator: ',',
-                reversed: false,
-                apex: true,
-                subdomains: false,
-                local_port: false,
-                name_globs_only: false,
-            },
-            Self::Kde | Self::KdeReversed => Syntax {
-                separator: ',',
-                reversed: self == Self::KdeReversed,
-                apex: true,
-                subdomains: true,
-                local_port: false,
-                name_globs_only: false,
-            },
-        }
+    fn separator(self) -> char {
+        if self == Self::WinInet { ';' } else { ',' }
     }
 }
 
@@ -160,12 +118,39 @@ impl std::fmt::Debug for Bypass {
 }
 
 impl Bypass {
+    /// Decode independently between separators. A damaged wildcard or directive
+    /// must never be interpreted through a Unicode replacement character.
+    pub(crate) fn bytes(bytes: &[u8], dialect: Dialect) -> Self {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self::parse(text, dialect);
+        }
+        // Even a non-ASCII space next to a bad byte still separates entries.
+        let mut offset = 0;
+        let separators = bytes.utf8_chunks().flat_map(|chunk| {
+            let base = offset;
+            offset += chunk.valid().len() + chunk.invalid().len();
+            chunk.valid().char_indices().filter_map(move |(at, c)| {
+                (c == dialect.separator() || c.is_whitespace()).then_some((base + at, c.len_utf8()))
+            })
+        });
+        let mut start = 0;
+        let entries = separators.chain([(bytes.len(), 0)]).map(|(end, len)| {
+            let entry = std::str::from_utf8(&bytes[start..end]).ok();
+            start = end + len;
+            entry
+        });
+        Self::native(entries, dialect)
+    }
     pub fn parse(text: &str, dialect: Dialect) -> Self {
-        let comma = dialect.syntax().separator;
         Self::from_entries(
-            text.split(|c: char| c == comma || c.is_whitespace()),
+            text.split(|c: char| c == dialect.separator() || c.is_whitespace()),
             dialect,
         )
+    }
+    pub(crate) fn damaged(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|entry| entry.reason == BypassProblem::Unreadable)
     }
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>, dialect: Dialect) -> Self {
         Self::native(entries.into_iter().map(Some), dialect)
@@ -174,9 +159,8 @@ impl Bypass {
         entries: impl IntoIterator<Item = Option<&'a str>>,
         dialect: Dialect,
     ) -> Self {
-        let syntax = dialect.syntax();
         let mut list = Self {
-            reversed: syntax.reversed,
+            reversed: dialect == Dialect::KdeReversed,
             ..Self::default()
         };
         for (index, entry) in entries
@@ -195,7 +179,7 @@ impl Bypass {
             if entry.eq_ignore_ascii_case("<-loopback>") {
                 list.remove_loopback = true;
             } else {
-                match parse(entry, syntax) {
+                match parse(entry, dialect) {
                     Ok(rule) => list.rules.push(rule),
                     Err(reason) => list.skipped.push(SkippedBypass {
                         index,
@@ -272,7 +256,7 @@ impl Bypass {
 }
 
 /// `[scheme://]place`. An entry for one protocol says nothing of the others.
-fn parse(entry: &str, syntax: Syntax) -> Result<Entry, BypassProblem> {
+fn parse(entry: &str, syntax: Dialect) -> Result<Entry, BypassProblem> {
     let (scheme, place) = match entry.split_once("://") {
         Some((scheme, place)) => (
             Some(TargetScheme::parse(scheme).map_err(|_| BypassProblem::Scheme)?),
@@ -287,7 +271,7 @@ fn parse(entry: &str, syntax: Syntax) -> Result<Entry, BypassProblem> {
     })?;
     Ok(Entry { scheme, rule, port })
 }
-fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
+fn parse_place(entry: &str, syntax: Dialect) -> Option<(Rule, Option<u16>)> {
     let entry = entry.to_ascii_lowercase();
     if let Some((address, rest)) = entry.split_once('/') {
         let (bits, port) = split_port(rest)?;
@@ -298,7 +282,7 @@ fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
     let host = written.strip_suffix('.').unwrap_or(written);
     match written {
         "*" | "*." => return Some((Rule::Everything, port)),
-        "<local>" if port.is_none() || syntax.local_port => {
+        "<local>" if port.is_none() || syntax == Dialect::NoProxy => {
             return Some((Rule::Local, port));
         }
         _ => {}
@@ -322,7 +306,7 @@ fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
         // To Windows this is a wildcard before a dot like any other.
         // The CFNetwork that Apple published wants a label there too,
         // and a test in `system::cfnetwork` asks the present one.
-        let apex = syntax.apex;
+        let apex = !matches!(syntax, Dialect::WinInet | Dialect::MacOs);
         return Some((Rule::Host(HostPattern::below(name, apex)?), port));
     }
     if host.contains(['*', '?']) {
@@ -331,7 +315,7 @@ fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'*' | b'?'));
         let rule = if numeric && host.bytes().any(|b| b.is_ascii_digit()) {
             Rule::AddressGlob(host.into())
-        } else if syntax.name_globs_only {
+        } else if syntax == Dialect::NoProxy {
             Rule::NameGlob(HostPattern::glob(host)?)
         } else {
             // Desktop lists keep their own matching against the written host.
@@ -340,7 +324,10 @@ fn parse_place(entry: &str, syntax: Syntax) -> Option<(Rule, Option<u16>)> {
         };
         return Some((rule, port));
     }
-    let pattern = if syntax.subdomains {
+    let pattern = if matches!(
+        syntax,
+        Dialect::NoProxy | Dialect::Kde | Dialect::KdeReversed
+    ) {
         HostPattern::below(written, true)
     } else {
         HostPattern::exact(written)

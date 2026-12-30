@@ -7,7 +7,7 @@ use std::{
 };
 use straumr_proxy::{
     Bypass, ConfigIssue::*, Dialect, Error, InvalidInput, Origin, PacFailure, PacSource, Proxy,
-    ProxyConfig, ProxyConnector, ProxySlot, Resolver, SettingsSource, SystemSettings, Target,
+    ProxyConfig, ProxyConnector, ProxySlot, Resolver, SettingsSource, SystemRules, Target,
 };
 
 #[test]
@@ -19,11 +19,11 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
         .settings(SettingsSource::Disabled)
         .settings(SettingsSource::reader(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
-            let mut s = SystemSettings::new(Origin::Application);
+            let mut s = SystemRules::new(Origin::Application);
             s.proxies.ftp = ProxySlot::Invalid(straumr_proxy::SlotFailure::Malformed);
             s.bypass = Bypass::parse("secret/99", Dialect::NoProxy);
-            s.pac = Some(PacSource::Location("htp:/secret".into()));
-            Ok(Some(s))
+            s.pac = Some(PacSource::url("htp:/secret"));
+            Ok(Some(s.into()))
         }))
         .login(Proxy::parse("u:secret@private.example").unwrap())
         .unwrap()
@@ -141,8 +141,8 @@ fn pac_admission_and_direct_tuning() {
         .build()
         .checked()
         .unwrap();
-    let mut file = SystemSettings::new(Origin::Application);
-    file.pac = Some(PacSource::Location("file:///tmp/script.pac".into()));
+    let mut file = SystemRules::new(Origin::Application);
+    file.pac = Some(PacSource::url("file:///tmp/script.pac"));
     let file = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(file)
@@ -204,8 +204,8 @@ fn unconditional_and_conditional_settings() {
             count: 1
         }]
     );
-    let mut fixed = SystemSettings::new(Origin::Application);
-    fixed.pac = Some(PacSource::Location("https://secret/".into()));
+    let mut fixed = SystemRules::new(Origin::Application);
+    fixed.pac = Some(PacSource::url("https://secret/"));
     let r = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(fixed)
@@ -281,13 +281,13 @@ fn a_helper_environment_matters_only_where_helpers_run() {
             .contains(&Ignored(straumr_proxy::ConfigOption::HelperEnvironment))
     };
     assert_eq!(ignored(builder().build()), !helpers);
-    let mut search = SystemSettings::new(Origin::Application);
-    search.auto_detect = true;
+    let mut search = SystemRules::new(Origin::Application);
+    search.discovery = straumr_proxy::Discovery::Search;
     let engine = helpers && cfg!(feature = "pac");
     assert_eq!(ignored(builder().settings(search).build()), !engine);
     let reader = SettingsSource::reader(|_| Ok(None));
     assert_eq!(ignored(builder().settings(reader).build()), !engine);
-    let manual = SystemSettings::new(Origin::Application);
+    let manual = SystemRules::new(Origin::Application);
     assert!(ignored(builder().settings(manual).build()));
     assert!(ignored(
         builder().settings(SettingsSource::Disabled).build()
@@ -309,8 +309,8 @@ fn a_helper_environment_matters_only_where_helpers_run() {
 #[test]
 fn trust_for_scripts_matters_only_where_they_are_fetched() {
     let native = cfg!(any(windows, target_os = "macos"));
-    let given = |change: &dyn Fn(&mut SystemSettings)| {
-        let mut s = SystemSettings::new(Origin::Application);
+    let given = |change: &dyn Fn(&mut SystemRules)| {
+        let mut s = SystemRules::new(Origin::Application);
         change(&mut s);
         let environment = [] as [(&str, &str); 0];
         let builder = Resolver::builder().environment(environment);
@@ -318,7 +318,7 @@ fn trust_for_scripts_matters_only_where_they_are_fetched() {
     };
     let named = |url: &str| {
         let url = url.to_owned();
-        given(&move |s| s.pac = Some(PacSource::Location(url.clone())))
+        given(&move |s| s.pac = Some(PacSource::url(&url)))
     };
     let reader = SettingsSource::reader(|_| Ok(None));
     let live = Resolver::builder().environment([] as [(&str, &str); 0]);
@@ -336,7 +336,11 @@ fn trust_for_scripts_matters_only_where_they_are_fetched() {
         ("direct", Resolver::direct(), false),
         ("named", named("https://w.test/p"), true),
         ("named file", named("file:///w/p"), false),
-        ("search", given(&|s| s.auto_detect = true), true),
+        (
+            "search",
+            given(&|s| s.discovery = straumr_proxy::Discovery::Search),
+            true,
+        ),
         ("manual", given(&|_| ()), false),
         ("live", live.settings(reader).build(), true),
     ] {
@@ -372,8 +376,8 @@ fn portable_tuning_depends_on_platform_and_source() {
     let mut tuning = straumr_proxy::PacTuning::default();
     tuning.script.dns_timeout = Duration::ZERO;
     tuning.script_ttl = Duration::ZERO;
-    let mut s = SystemSettings::new(Origin::Application);
-    s.pac = Some(PacSource::Text("secret".into()));
+    let mut s = SystemRules::new(Origin::Application);
+    s.pac = Some(PacSource::inline("secret"));
     let r = Resolver::builder()
         .environment([] as [(&str, &str); 0])
         .settings(s)

@@ -1,6 +1,6 @@
 //! Windows Internet Options, as text.
 use super::{Origin, PacSource, SystemSettings};
-use crate::{Bypass, Dialect, Proxy, ProxySlot, Scheme, SecretText, proxy::Vocabulary};
+use crate::{Bypass, Proxy, ProxySlot, RouteSlot, Scheme, SecretText, proxy::Vocabulary};
 
 /// Reject unpaired surrogates. A replacement character could change a
 /// destination or a password. Wipe even the prefix on a decoding failure.
@@ -64,28 +64,30 @@ fn entries(list: &str) -> impl Iterator<Item = (&'static str, &str)> {
 /// server of `ftp=` for an HTTP proxy too, unless `ftp://` before it says that
 /// it is a gateway that speaks FTP. Such a gateway cannot be used.
 pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
-    let mut s = SystemSettings::new(Origin::Windows);
-    s.auto_detect = options.auto_detect;
+    let mut s = crate::SystemRules::new(Origin::Windows);
+    s.discovery = if options.auto_detect {
+        crate::Discovery::Search
+    } else {
+        crate::Discovery::Off
+    };
     s.pac = options.pac_url.as_deref().and_then(PacSource::location);
     s.bypass = Bypass::parse(
         options.bypass.as_deref().unwrap_or_default(),
-        Dialect::WinInet,
+        s.origin.dialect(),
     );
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
         // WinINet uses bare servers for protocols with no specific entry.
         // They share the fallback list with SOCKS but speak HTTP by default.
-        let slot = match key {
-            "" | "socks" => &mut s.proxies.fallback,
-            "http" => &mut s.proxies.http,
-            "https" => &mut s.proxies.https,
-            "ftp" => &mut s.proxies.ftp,
+        let key = match key {
+            "" => None,
+            "socks" => Some(RouteSlot::Fallback),
+            "http" => Some(RouteSlot::Http),
+            "https" => Some(RouteSlot::Https),
+            "ftp" => Some(RouteSlot::Ftp),
             _ => continue,
         };
-        let default = Scheme::from_vocabulary(
-            if key.is_empty() { "http" } else { key },
-            Vocabulary::WinInet,
-        )
-        .expect("a recognized Internet Options slot");
+        let default = key.map_or(Scheme::Http, |slot| s.origin.default_scheme(slot));
+        let slot = s.proxies.get_mut(key.unwrap_or(RouteSlot::Fallback));
         if server.is_empty() {
             continue;
         }
@@ -100,7 +102,7 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
                 ProxySlot::Set(list) => list.as_slice().len(),
                 ProxySlot::Invalid(_) => break,
             };
-            match Proxy::parse_endpoint(entry, default, Vocabulary::WinInet, None) {
+            match Proxy::parse_endpoint(entry, default, Vocabulary::System(s.origin), None) {
                 Ok(proxy) => slot.push(proxy),
                 Err(e) => {
                     *slot = ProxySlot::Invalid(crate::SlotFailure::Endpoint {
@@ -111,7 +113,7 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
             }
         }
     }
-    s
+    s.into()
 }
 
 #[cfg(test)]
@@ -283,7 +285,13 @@ mod tests {
         let s = read("http://user:pa=ss@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(
-            s.proxies.fallback.expect_proxy().http_password().cloned(),
+            s.rules()
+                .unwrap()
+                .proxies
+                .fallback
+                .expect_proxy()
+                .http_password()
+                .cloned(),
             Some(crate::Credentials::new("user", "pa=ss"))
         );
         let s = read("https=user:pa=ss@proxy.corp:8080", "");
@@ -292,7 +300,13 @@ mod tests {
         let s = read("us=er:pw@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(
-            s.proxies.fallback.expect_proxy().http_password().cloned(),
+            s.rules()
+                .unwrap()
+                .proxies
+                .fallback
+                .expect_proxy()
+                .http_password()
+                .cloned(),
             Some(crate::Credentials::new("us=er", "pw"))
         );
         let s = read("proxy:80=x", "");
@@ -314,7 +328,12 @@ mod tests {
         let s = read("http=a:80;https=b:443;ftp=c:21;socks=d:1080", "");
         assert_eq!(via(&s, "wss://a.x/"), "http://b:443");
         assert_eq!(
-            s.proxies.fallback.expect_proxy().to_string(),
+            s.rules()
+                .unwrap()
+                .proxies
+                .fallback
+                .expect_proxy()
+                .to_string(),
             "socks4://d:1080"
         );
         assert_eq!(
@@ -322,16 +341,18 @@ mod tests {
             "https://b:443"
         );
         assert_eq!(via(&read("http=a:80", ""), "https://a.x/"), "direct");
-        assert!(!settings(&InternetOptions::default()).covers_more_than_ftp());
+        assert!(
+            !settings(&InternetOptions::default())
+                .rules()
+                .unwrap()
+                .covers_more_than_ftp()
+        );
         let s = settings(&InternetOptions {
             auto_detect: true,
             pac_url: Some("  http://pac.corp/p.pac ".into()),
             ..Default::default()
         });
-        assert!(s.uses_pac() && s.auto_detect);
-        assert_eq!(
-            s.pac,
-            Some(PacSource::Location("http://pac.corp/p.pac".into()))
-        );
+        assert!(s.rules().unwrap().uses_pac() && s.rules().unwrap().auto_detect());
+        assert_eq!(s.rules().unwrap().pac, Some(PacSource::InvalidLocation));
     }
 }

@@ -2,11 +2,9 @@
 //! NetworkManager.
 use super::{Origin, PacSource, SystemSettings};
 use crate::RouteSlot;
-use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
+use crate::{Bypass, Dialect, Result};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-use straumr_diagnostics::ProxyHelperQuery;
 #[cfg(all(unix, not(target_os = "macos")))]
 use straumr_diagnostics::{Event, report};
 
@@ -21,7 +19,7 @@ use network_manager::*;
 use crate::input::DesktopEnvironment;
 #[cfg(test)]
 use crate::input::kde_variables;
-use crate::input::{KdeEnvironment, names_kde};
+use crate::input::{Desktop, KdeEnvironment};
 #[cfg(all(unix, not(target_os = "macos")))]
 static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::files::READERS);
 
@@ -103,11 +101,8 @@ fn read_with(
     ) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
     let last = std::cell::Cell::new(None);
-    let run = |program, args: &[&str]| {
-        let query = match program {
-            crate::SettingsHelper::Gsettings => ProxyHelperQuery::GnomeSettings,
-            crate::SettingsHelper::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
-        };
+    let run = |program: crate::SettingsHelper, args: &[&str]| {
+        let query = program.query();
         let helper = straumr_diagnostics::HelperInvocation::new(query);
         let done = execute(helper, program, args, end);
         last.set(
@@ -145,7 +140,7 @@ fn read_with(
         }
         result
     };
-    choose(&env.desktop, &gnome, &kioslaverc, &network)
+    choose(env.desktop, &gnome, &kioslaverc, &network)
 }
 
 type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
@@ -158,23 +153,21 @@ type Reader<'a> = &'a dyn Fn() -> Result<Option<SystemSettings>>;
 /// Otherwise it would keep the proxies and scripts of the sources after it from
 /// every other target.
 fn choose(
-    desktop: &str,
+    desktop: Desktop,
     gnome: Reader<'_>,
     kde: Reader<'_>,
     network: Reader<'_>,
 ) -> Result<Option<SystemSettings>> {
-    let readers: &[Reader<'_>] = if names_kde(desktop) {
-        &[kde, network]
-    } else if desktop.is_empty() {
-        &[gnome, kde, network]
-    } else {
-        &[gnome, network]
+    let readers: &[Reader<'_>] = match desktop {
+        Desktop::Kde => &[kde, network],
+        Desktop::Unnamed => &[gnome, kde, network],
+        Desktop::GSettings => &[gnome, network],
     };
     let (mut ftp, mut first) = (None, None);
     for read in readers {
         match read()? {
             Some(s) if s.covers_more_than_ftp() => return Ok(Some(s)),
-            Some(s) if !s.proxies.is_empty() => ftp = ftp.or(Some(s)),
+            Some(s) if s.rules().is_ok_and(|r| !r.proxies.is_empty()) => ftp = ftp.or(Some(s)),
             s => first = first.or(s),
         }
     }

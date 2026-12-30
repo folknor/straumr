@@ -22,8 +22,8 @@ mod pac;
 mod proxy;
 mod routing;
 pub use routing::{
-    ManualProxies, ProxyList, ProxySlot, RouteSlot, SettingCause, SettingField, SlotFailure,
-    SystemProblem, VariableProblem,
+    ConfigField, ManualProxies, ProxyList, ProxySlot, RouteSlot, SettingCause, SettingField,
+    SlotFailure, SystemProblem, VariableProblem,
 };
 mod resolver;
 mod route;
@@ -63,7 +63,10 @@ pub use crate::error::{
 pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Observation, Reply, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
-pub use crate::pac::{PacAnswer, PacRejection, decode_pac_result, parse_pac_result};
+pub use crate::pac::{
+    PacAnswer, PacRejection, PacSource, ScriptLocation, ScriptText, decode_pac_result,
+    parse_pac_result,
+};
 #[cfg(feature = "pac")]
 pub use crate::pac::{PacInputs, PacNameFailure, PacScript};
 pub use crate::proxy::{Proxy, ProxyAddress, Route, Scheme};
@@ -73,7 +76,9 @@ pub use crate::resolver::{
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::secret::{LoginToken, SecretText};
-pub use crate::system::{DesktopIssue, DesktopRoot, Origin, PacSource, SystemSettings};
+pub use crate::system::{
+    DesktopIssue, DesktopRoot, Discovery, Origin, SystemRules, SystemSettings,
+};
 pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;

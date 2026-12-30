@@ -14,6 +14,11 @@ pub enum WorkerFailure {
     Start(io::Error),
 }
 impl WorkerFailure {
+    pub(super) fn says(&self) -> Says {
+        match self {
+            Self::Start(_) | Self::Capacity | Self::Stopped => Says::Here,
+        }
+    }
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Start(error) => Some(error),
@@ -69,7 +74,7 @@ impl FileFailure {
 
     pub(crate) fn says(&self) -> Says {
         match self {
-            Self::Worker(_) => Says::Here,
+            Self::Worker(why) => why.says(),
             Self::Open(e) | Self::Read(e) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Open(_) | Self::Read(_) | Self::TooLong | Self::InvalidUtf8 => Says::Source,

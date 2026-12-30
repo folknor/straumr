@@ -44,6 +44,12 @@ pub(super) fn escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
 }
 /// Decode exactly one quoted GVariant string, preserving the remaining input.
 pub(super) fn quoted(input: &mut &str) -> Option<Zeroizing<String>> {
+    item(input).flatten()
+}
+
+/// A broken escape loses this item. Without a closing quote there is no
+/// trustworthy boundary for the remaining entries.
+fn item(input: &mut &str) -> Option<Option<Zeroizing<String>>> {
     let mut chars = input.trim_start().chars();
     let quote @ ('\'' | '"') = chars.next()? else {
         return None;
@@ -60,21 +66,24 @@ pub(super) fn quoted(input: &mut &str) -> Option<Zeroizing<String>> {
             _ => {}
         }
     }
+    *input = end.as_str().trim_start();
     let mut text = Zeroizing::new(String::with_capacity(
         chars.as_str().len() - end.as_str().len(),
     ));
     loop {
         match chars.next()? {
-            '\\' => text.push(escape(&mut chars)?),
+            '\\' => match escape(&mut chars) {
+                Some(c) => text.push(c),
+                None => return Some(None),
+            },
             c if c == quote => break,
             c => text.push(c),
         }
     }
-    *input = chars.as_str().trim_start();
-    Some(text)
+    Some(Some(text))
 }
 
-pub(super) fn strings(value: &str) -> Option<Vec<Zeroizing<String>>> {
+pub(super) fn strings(value: &str) -> Option<Vec<Option<Zeroizing<String>>>> {
     let mut rest = value
         .strip_prefix("@as ")
         .unwrap_or(value)
@@ -83,7 +92,7 @@ pub(super) fn strings(value: &str) -> Option<Vec<Zeroizing<String>>> {
         .trim_start();
     let mut out = Vec::new();
     while rest != "]" {
-        out.push(quoted(&mut rest)?);
+        out.push(item(&mut rest)?);
         if rest == "]" {
             break;
         }
@@ -107,13 +116,17 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
     if values.is_empty() {
         return None;
     }
-    let mut s = SystemSettings::new(Origin::Gnome);
+    let mut s = crate::SystemRules::new(Origin::Gnome);
     match text(SCHEMA, "mode").unwrap_or_default().as_str() {
         "none" => {}
         "auto" => {
             let url = text(SCHEMA, "autoconfig-url");
             s.pac = url.map_or(Some(PacSource::Unreadable), |url| PacSource::location(&url));
-            s.auto_detect = s.pac.is_none();
+            s.discovery = if s.pac.is_none() {
+                crate::Discovery::Search
+            } else {
+                crate::Discovery::Off
+            };
         }
         "manual" => {
             for (key, slot) in [
@@ -142,7 +155,7 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 }
                 let enabled = !host.trim().is_empty() && port != "0";
                 let endpoint = enabled.then_some((host.as_str(), port));
-                s.set_at(slot, endpoint, Vocabulary::GSettings);
+                s.set_at(slot, endpoint);
             }
             let http = format!("{SCHEMA}.http");
             let auth = raw(&http, "use-authentication").unwrap_or("false");
@@ -184,14 +197,16 @@ pub(super) fn gsettings(values: &Values) -> Option<SystemSettings> {
                 s.proxies.fallback.clone_from(&s.proxies.http);
             }
             s.bypass = match strings(raw(SCHEMA, "ignore-hosts").unwrap_or("[]")) {
-                Some(ignored) => Bypass::from_entries(
-                    ignored.iter().map(|value| value.as_str()),
-                    Dialect::GSettings,
+                Some(ignored) => Bypass::native(
+                    ignored
+                        .iter()
+                        .map(|value| value.as_ref().map(|v| v.as_str())),
+                    s.origin.dialect(),
                 ),
-                None => Bypass::native([None], Dialect::GSettings),
+                None => Bypass::native([None], s.origin.dialect()),
             };
         }
         _ => return Some(SystemSettings::unreadable(Origin::Gnome)),
     }
-    Some(s)
+    Some(s.into())
 }

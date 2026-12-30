@@ -6,7 +6,7 @@ use super::load::{Judged, Loaded, load_source};
 use super::Runtime;
 use crate::{
     Error, PacFailureCause as Cause, Result, ScriptFailure, Target, TlsPolicy,
-    pac::{Pac, Source, parse_pac_result},
+    pac::{Pac, PortableSource as Source, parse_pac_result},
     system::HelperEnvironment,
     tuning::pac as limits,
     work::{Allowance, Flight, Retention, Runner},
@@ -127,11 +127,6 @@ impl Cache {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
-        if matches!(source, Source::Text(text) if !crate::pac::inline_fits(text)) {
-            return Err(source.failure(crate::PacFailureCause::Evaluate(
-                crate::ScriptFailure::TooLong,
-            )));
-        }
         let entry = self.entry(source)?;
         // Time that was spent before the load says nothing about the script,
         // so it is no failure to keep, nor a network without one.

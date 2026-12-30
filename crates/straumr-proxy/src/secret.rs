@@ -10,6 +10,17 @@ use straumr_crypto::Zeroizing;
 #[derive(Clone, Default)]
 pub struct SecretText(Zeroizing<String>);
 
+impl PartialEq for SecretText {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for SecretText {}
+impl std::hash::Hash for SecretText {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
 impl From<String> for SecretText {
     fn from(text: String) -> Self {
         Self(Zeroizing::new(text))

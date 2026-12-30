@@ -174,11 +174,18 @@ pub enum PacRejection {
 #[derive(Debug)]
 pub struct PacAnswer {
     routes: Vec<Route>,
-    pub skipped: usize,
-    pub first_rejected: Option<(usize, PacRejection)>,
+    skipped: usize,
+    first_rejected: Option<(usize, PacRejection)>,
     pub truncated: bool,
 }
 impl PacAnswer {
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+    pub fn first_rejected(&self) -> Option<(usize, PacRejection)> {
+        self.first_rejected
+    }
+
     pub fn routes(&self) -> &[Route] {
         &self.routes
     }
@@ -276,14 +283,14 @@ fn skipped_answers_preserve_order_and_stop_at_capacity() {
     assert!(endpoint(Scheme::Http, "a", Some(0)).is_err());
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScriptKind {
     Text,
     Location,
     Detect,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
     Missing,
     Portable,
@@ -292,82 +299,77 @@ pub(crate) enum Backend {
 }
 impl ScriptKind {
     pub fn backend(self) -> Backend {
-        self.select(
-            cfg!(target_os = "macos"),
-            cfg!(windows),
-            cfg!(feature = "pac"),
-        )
+        ENGINES.backend(self)
     }
+}
 
-    pub(crate) fn select(self, apple: bool, windows: bool, portable: bool) -> Backend {
+mod input;
+pub use input::{PacSource, ScriptLocation, ScriptText};
+
+/// Only text can enter the portable cache on Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PortableSource {
+    Text(ScriptText),
+    #[cfg(any(test, not(windows)))]
+    Location(ScriptLocation),
+    #[cfg(any(test, not(windows)))]
+    Detect,
+}
+#[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
+impl PortableSource {
+    fn discovery(&self) -> crate::PacDiscovery {
         match self {
-            _ if apple => Backend::CfNetwork,
-            Self::Location | Self::Detect if windows => Backend::WinHttp,
-            _ if portable => Backend::Portable,
-            _ => Backend::Missing,
+            Self::Text(_) => crate::PacDiscovery::Inline,
+            #[cfg(any(test, not(windows)))]
+            Self::Location(_) => crate::PacDiscovery::Named,
+            #[cfg(any(test, not(windows)))]
+            Self::Detect => crate::PacDiscovery::Wpad(None),
+        }
+    }
+    fn failure(&self, cause: PacFailureCause) -> Error {
+        self.discovery().failure(cause)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum WinSource {
+    Location(ScriptLocation),
+    Detect,
+}
+impl std::fmt::Debug for WinSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Location(url) => f.debug_tuple("Location").field(url).finish(),
+            Self::Detect => f.write_str("Detect"),
         }
     }
 }
-
-/// Whether a URL parser reads the text as it stands. It drops blanks and controls at the ends,
-/// and tabs and line breaks anywhere, while WinHTTP and CFNetwork receive the original string.
-fn clean_location(raw: &str) -> bool {
-    !raw.contains(|c: char| c.is_whitespace() || c.is_control())
-}
-
-/// The URL of a script, by one rule for every platform and any set of features. A login in it is
-/// refused everywhere, though WinHTTP and CFNetwork are not known to refuse one: the portable
-/// engine sends none, and a setting must not come to mean something else with a feature that
-/// another crate turns on.
-pub(crate) fn location(raw: &str, backend: Backend) -> Option<url::Url> {
-    if !clean_location(raw) {
-        return None;
-    }
-    let url = url::Url::parse(raw).ok()?;
-    let native = matches!(backend, Backend::WinHttp | Backend::CfNetwork);
-    match url.scheme() {
-        "file" if native || url.to_file_path().is_ok() => Some(url),
-        "http" | "https" if url.has_host() => {
-            if !url.username().is_empty() || url.password().is_some() {
-                return None;
-            }
-            #[cfg(feature = "http-connector")]
-            if !native {
-                straumr_http::OriginHost::from_url(url.clone()).ok()?;
-            }
-            Some(url)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn inline_fits(text: &str) -> bool {
-    #[cfg(feature = "pac")]
-    {
-        text.len() <= crate::tuning::pac::SCRIPT_BYTES
-    }
-    #[cfg(not(feature = "pac"))]
-    {
-        let _ = text;
-        true
+#[cfg(windows)]
+impl WinSource {
+    pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
+        let discovery = match self {
+            Self::Location(_) => crate::PacDiscovery::Named,
+            Self::Detect => crate::PacDiscovery::Wpad(None),
+        };
+        discovery.failure(PacFailureCause::Native(why))
     }
 }
 
 /// A place to get a script from.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
-    #[cfg(target_os = "macos")]
-    Apple(String),
+    #[cfg(any(test, target_os = "macos"))]
+    Apple(ScriptLocation),
     Detect,
-    Location(String),
-    Text(String),
+    Location(ScriptLocation),
+    Text(ScriptText),
 }
 
 /// As [`PacSource`](crate::PacSource) has it: a location can hold a login.
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(test, target_os = "macos"))]
             Self::Apple(_) => "Apple(..)",
             Self::Detect => "Detect",
             Self::Location(_) => "Location(..)",
@@ -381,7 +383,7 @@ impl Source {
         match self {
             Self::Text(_) => ScriptKind::Text,
             Self::Location(_) => ScriptKind::Location,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(test, target_os = "macos"))]
             Self::Apple(_) => ScriptKind::Detect,
             Self::Detect => ScriptKind::Detect,
         }
@@ -395,7 +397,7 @@ impl Source {
         match self {
             Self::Location(_) => crate::PacDiscovery::Named,
             Self::Text(_) => crate::PacDiscovery::Inline,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(test, target_os = "macos"))]
             Self::Apple(_) => crate::PacDiscovery::Wpad(None),
             Self::Detect => crate::PacDiscovery::Wpad(None),
         }
@@ -429,6 +431,115 @@ impl Source {
             Error::Script(why) => self.failure(crate::PacFailureCause::Evaluate(why)),
             other => other,
         }
+    }
+}
+
+/// A row supplies both the type of the engine and the constructor for
+/// its input. Binding a script and inspecting a live source use the same row.
+pub(crate) struct Engines {
+    text: Binding<ScriptText>,
+    location: Binding<ScriptLocation>,
+    detect: Binding<()>,
+}
+const ENGINES: Engines = Engines::new(
+    cfg!(target_os = "macos"),
+    cfg!(windows),
+    cfg!(feature = "pac"),
+);
+impl Engines {
+    pub(crate) const fn new(apple: bool, windows: bool, pac: bool) -> Self {
+        if apple {
+            return Self {
+                text: Binding::CfNetwork,
+                location: Binding::CfNetwork,
+                detect: Binding::CfNetwork,
+            };
+        }
+        let text = if pac {
+            Binding::Portable(PortableSource::Text)
+        } else {
+            Binding::Missing
+        };
+        if windows {
+            return Self {
+                text,
+                location: Binding::WinHttp(WinSource::Location),
+                detect: Binding::WinHttp(|()| WinSource::Detect),
+            };
+        }
+        #[cfg(any(test, not(windows)))]
+        if pac {
+            return Self {
+                text,
+                location: Binding::Portable(PortableSource::Location),
+                detect: Binding::Portable(|()| PortableSource::Detect),
+            };
+        }
+        Self {
+            text,
+            location: Binding::Missing,
+            detect: Binding::Missing,
+        }
+    }
+    pub(crate) fn backend(&self, kind: ScriptKind) -> Backend {
+        match kind {
+            ScriptKind::Text => self.text.backend(),
+            ScriptKind::Location => self.location.backend(),
+            ScriptKind::Detect => self.detect.backend(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Bound<W, P> {
+    Missing,
+    WinHttp(W),
+    CfNetwork,
+    Portable(P),
+}
+type Binding<T> = Bound<fn(T) -> WinSource, fn(T) -> PortableSource>;
+type Dispatch = Bound<WinSource, PortableSource>;
+impl<W, P> Bound<W, P> {
+    fn backend(&self) -> Backend {
+        match self {
+            Self::Missing => Backend::Missing,
+            Self::WinHttp(_) => Backend::WinHttp,
+            Self::CfNetwork => Backend::CfNetwork,
+            Self::Portable(_) => Backend::Portable,
+        }
+    }
+}
+impl<T> Binding<T> {
+    fn bind(&self, input: T) -> Dispatch {
+        match self {
+            Self::Missing => Dispatch::Missing,
+            Self::WinHttp(make) => Dispatch::WinHttp(make(input)),
+            Self::CfNetwork => Dispatch::CfNetwork,
+            Self::Portable(make) => Dispatch::Portable(make(input)),
+        }
+    }
+}
+#[derive(Debug)]
+pub(crate) struct Program {
+    source: Source,
+    dispatch: Dispatch,
+}
+impl Program {
+    pub(crate) fn bind(source: Source) -> Self {
+        let dispatch = match &source {
+            Source::Text(text) => ENGINES.text.bind(text.clone()),
+            Source::Location(url) => ENGINES.location.bind(url.clone()),
+            #[cfg(any(test, target_os = "macos"))]
+            Source::Apple(_) => Dispatch::CfNetwork,
+            Source::Detect => ENGINES.detect.bind(()),
+        };
+        Self { source, dispatch }
+    }
+    pub(crate) fn backend(&self) -> Backend {
+        self.dispatch.backend()
+    }
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
     }
 }
 
@@ -476,79 +587,70 @@ impl Engine {
 
     pub async fn evaluate(
         self: &Arc<Self>,
-        source: &Source,
+        program: &Program,
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
-        let backend = source.kind().backend();
-        if backend == Backend::Missing {
-            return Err(Error::MissingEngine);
-        }
-        if matches!(backend, Backend::CfNetwork | Backend::WinHttp)
-            && let Source::Location(url) = source
-            && location(url, backend).is_none()
-        {
-            return Err(source.failure(PacFailureCause::Native(
-                crate::NativePacFailure::ScriptLocation,
-            )));
-        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let source = &program.source;
         // Time that was spent before says nothing about a script, so nobody is
         // asked for one, and this is not a network without one either.
         #[cfg(any(windows, target_os = "macos"))]
-        if backend != Backend::Portable && time.is_spent() {
+        if program.backend() != Backend::Portable && time.is_spent() {
             return Err(source.failure(crate::PacFailureCause::Evaluate(
                 crate::ScriptFailure::BudgetSpent,
             )));
         }
         // Native auto-detection returns one result for the whole search.
         // Only the script engine sees the individual WPAD candidates.
-        #[cfg(windows)]
-        if backend == Backend::WinHttp {
-            let asked = source.clone();
-            let (this, target) = (Arc::clone(self), target.clone());
-            let ask = move |_: &mut (), budget: &straumr_time::Cutoff| {
-                let session = match this.session.get() {
-                    Some(session) => session,
-                    None => {
-                        // Only success is kept. Of several first callers one
-                        // session wins, and the others are closed here.
-                        let opened = crate::system::winhttp::Session::new(this.timeout, &asked)?;
-                        this.session.get_or_init(|| opened)
-                    }
+        match &program.dispatch {
+            #[cfg(windows)]
+            Dispatch::WinHttp(asked) => {
+                let asked = asked.clone();
+                let (this, target) = (Arc::clone(self), target.clone());
+                let ask = move |_: &mut (), budget: &straumr_time::Cutoff| {
+                    let session = match this.session.get() {
+                        Some(session) => session,
+                        None => {
+                            // Only success is kept. Of several first callers one
+                            // session wins, and the others are closed here.
+                            let opened =
+                                crate::system::winhttp::Session::new(this.timeout, &asked)?;
+                            this.session.get_or_init(|| opened)
+                        }
+                    };
+                    session.evaluate(&asked, &target, this.auto_logon, budget)
                 };
-                session.evaluate(&asked, &target, this.auto_logon, budget)
-            };
-            return time
-                .admit(runner, runner.claim())
-                .await
-                .map_err(|_| Error::LookupCapacity)?
-                .run(time, ask)
-                .await
-                .unwrap_or_else(|error| Err(source.no_thread(error)))
-                .map_err(|error| source.native_error(error));
-        }
-        // Every script, and with the `pac` feature too: that some other crate
-        // turned it on must not change who runs a script and what it sees.
-        #[cfg(target_os = "macos")]
-        {
-            let (asked, target) = (source.clone(), target.clone());
-            time.admit(runner, runner.claim())
-                .await
-                .map_err(|_| Error::LookupCapacity)?
-                .run(time, move |_, budget| {
-                    crate::system::cfnetwork::evaluate(&asked, &target, budget)
-                })
-                .await
-                .unwrap_or_else(|error| Err(source.no_thread(error)))
-                .map_err(|error| source.native_error(error))
-        }
-        #[cfg(all(feature = "pac", not(target_os = "macos")))]
-        return self.scripts.evaluate(source, target, runner, time).await;
-        #[cfg(not(any(feature = "pac", target_os = "macos")))]
-        {
-            let _ = (source, target, runner, time);
-            Err(Error::MissingEngine)
+                time.admit(runner, runner.claim())
+                    .await
+                    .map_err(|_| Error::LookupCapacity)?
+                    .run(time, ask)
+                    .await
+                    .unwrap_or_else(|error| Err(source.no_thread(error)))
+                    .map_err(|error| source.native_error(error))
+            }
+            // Every script, and with the `pac` feature too: that some other crate
+            // turned it on must not change who runs a script and what it sees.
+            #[cfg(target_os = "macos")]
+            Dispatch::CfNetwork => {
+                let (asked, target) = (source.clone(), target.clone());
+                time.admit(runner, runner.claim())
+                    .await
+                    .map_err(|_| Error::LookupCapacity)?
+                    .run(time, move |_, budget| {
+                        crate::system::cfnetwork::evaluate(&asked, &target, budget)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(source.no_thread(error)))
+                    .map_err(|error| source.native_error(error))
+            }
+            #[cfg(all(feature = "pac", not(target_os = "macos")))]
+            Dispatch::Portable(asked) => self.scripts.evaluate(asked, target, runner, time).await,
+            _ => {
+                let _ = (target, runner, time);
+                Err(Error::MissingEngine)
+            }
         }
     }
 }
@@ -559,14 +661,14 @@ mod tests {
     #[test]
     fn configured_locations_use_the_original_spelling_on_every_backend() {
         for backend in [Backend::WinHttp, Backend::CfNetwork, Backend::Portable] {
-            assert!(location("https://w.test/p%20x", backend).is_some());
+            assert!(ScriptLocation::parse("https://w.test/p%20x", backend).is_some());
             for raw in [
                 "http://u:p@w.test/x",
                 "http://w.test/p\nac",
                 " http://w.test/p",
                 "http://w.test/p\0",
             ] {
-                assert!(location(raw, backend).is_none(), "{raw:?}");
+                assert!(ScriptLocation::parse(raw, backend).is_none(), "{raw:?}");
             }
         }
     }

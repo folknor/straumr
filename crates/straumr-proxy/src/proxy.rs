@@ -26,16 +26,7 @@ pub enum Scheme {
 pub(crate) enum Vocabulary {
     ProxyUrl,
     Pac,
-    #[cfg_attr(not(any(windows, test)), expect(dead_code))]
-    WinInet,
-    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
-    CfNetwork,
-    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
-    MacOs,
-    #[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), expect(dead_code))]
-    GSettings,
-    #[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), expect(dead_code))]
-    Kde,
+    System(crate::Origin),
 }
 
 /// What the wire protocol permits, independently of the vocabulary
@@ -124,11 +115,12 @@ impl Scheme {
         match (vocabulary, word.to_ascii_lowercase().as_str()) {
             (Pac, "proxy" | "http") => Some(Self::Http),
             (Pac, "https") => Some(Self::Https),
-            (Pac, "socks" | "socks4") | (WinInet, "socks") => Some(Self::Socks4),
-            (Pac, "socks5") | (CfNetwork | MacOs | GSettings | Kde, "socks") => Some(Self::Socks5h),
-            // Destination keys. HTTPS here does not select TLS to the proxy.
-            (CfNetwork | WinInet | MacOs | GSettings | Kde, "http" | "https") => Some(Self::Http),
-            (WinInet, "ftp") => Some(Self::Http),
+            (Pac, "socks" | "socks4") => Some(Self::Socks4),
+            (Pac, "socks5") => Some(Self::Socks5h),
+            (System(origin), "socks") => Some(origin.default_scheme(crate::RouteSlot::Fallback)),
+            (System(origin), "http" | "https") => {
+                Some(origin.default_scheme(crate::RouteSlot::Http))
+            }
             _ => None,
         }
     }
@@ -509,11 +501,10 @@ mod tests {
         for (vocabulary, https, socks) in [
             (ProxyUrl, Https, Socks4),
             (Pac, Https, Socks4),
-            (WinInet, Http, Socks4),
-            (CfNetwork, Http, Socks5h),
-            (MacOs, Http, Socks5h),
-            (GSettings, Http, Socks5h),
-            (Kde, Http, Socks5h),
+            (System(crate::Origin::Windows), Http, Socks4),
+            (System(crate::Origin::MacOs), Http, Socks5h),
+            (System(crate::Origin::Gnome), Http, Socks5h),
+            (System(crate::Origin::Kde), Http, Socks5h),
         ] {
             for (word, scheme) in [("HTTP", Http), ("HTTPS", https), ("SoCkS", socks)] {
                 assert_eq!(Scheme::from_vocabulary(word, vocabulary), Some(scheme));

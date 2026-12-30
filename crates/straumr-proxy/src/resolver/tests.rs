@@ -59,10 +59,13 @@ fn discovery_environment_precedence() {
 
 #[test]
 fn discovery_loopback_override_reaches_system_routes() {
-    let mut settings = SystemSettings::new(Origin::Application);
+    let mut settings = crate::SystemRules::new(Origin::Application);
     settings.proxies.http = ProxySlot::from(Proxy::parse("p").unwrap());
     let target = Target::new("http", "localhost", 80).unwrap();
-    assert_eq!(show(settings.manual(&target)), "direct");
+    assert_eq!(
+        show(SystemSettings::from(settings.clone()).manual(&target)),
+        "direct"
+    );
     assert!(Bypass::default().matches(&target));
     let explicit = Resolver::explicit(&ProxyConfig {
         http: "p".into(),
@@ -71,7 +74,10 @@ fn discovery_loopback_override_reaches_system_routes() {
     .unwrap();
     assert_eq!(show(explicit.lookup(&target)), "http://p:80");
     settings.bypass = Bypass::parse("<-loopback>;localhost:81", Dialect::WinInet);
-    assert_eq!(show(settings.manual(&target)), "direct");
+    assert_eq!(
+        show(SystemSettings::from(settings.clone()).manual(&target)),
+        "direct"
+    );
     let protected = Resolver::builder()
         .environment([("NO_PROXY", "")])
         .settings(settings.clone())
@@ -268,15 +274,12 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
     ] {
         let nested = Error::SystemRead(error.into());
         for budget in [Budget::Shortened, Budget::Whole] {
-            assert_eq!(cache_settings_error(&nested, budget), Retention::Retry);
+            assert_eq!(nested.says().retention(budget), Retention::Retry);
         }
     }
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
-    assert_eq!(
-        cache_settings_error(&late, Budget::Shortened),
-        Retention::Retry
-    );
-    assert_eq!(cache_settings_error(&late, Budget::Whole), Retention::Keep);
+    assert_eq!(late.says().retention(Budget::Shortened), Retention::Retry);
+    assert_eq!(late.says().retention(Budget::Whole), Retention::Keep);
     let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
     for here in [
         Error::KdeSettings {
@@ -284,8 +287,11 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
             cause: crate::FileFailure::Worker(start()),
         },
         Error::MacOsSettings(crate::NativeSettingsFailure::Worker(start())),
+        crate::PacDiscovery::Named.failure(crate::PacFailureCause::Native(
+            crate::NativePacFailure::Worker(start()),
+        )),
     ] {
-        assert_eq!(cache_settings_error(&here, Budget::Whole), Retention::Retry);
+        assert_eq!(here.says().retention(Budget::Whole), Retention::Retry);
     }
 }
 
@@ -490,11 +496,11 @@ fn an_abandoned_read_does_not_go_on_to_the_script() {
         .settings(SettingsSource::reader(move |_| {
             entered_tx.send(()).unwrap();
             hold.lock().unwrap().recv().unwrap();
-            let mut s = SystemSettings::new(Origin::Application);
+            let mut s = crate::SystemRules::new(Origin::Application);
             s.pac = Some(PacSource::Text(
                 "var n = 0; function FindProxyForURL(u, h) { return 'PROXY p:' + ++n; }".into(),
             ));
-            Ok(Some(s))
+            Ok(Some(s.into()))
         }))
         .build();
     let target = Target::parse("http://far.example/").unwrap();
@@ -533,8 +539,8 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
     let build = |change: &dyn Fn(ResolverBuilder) -> ResolverBuilder| {
         change(Resolver::builder().environment([("NO_PROXY", "near.x")])).build()
     };
-    let given = |change: &dyn Fn(&mut SystemSettings)| {
-        let mut s = SystemSettings::new(Origin::Application);
+    let given = |change: &dyn Fn(&mut crate::SystemRules)| {
+        let mut s = crate::SystemRules::new(Origin::Application);
         s.proxies.http = ProxySlot::from(Proxy::parse("p").unwrap());
         change(&mut s);
         build(&|b| b.settings(s.clone()))
@@ -576,10 +582,15 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
             true,
             true,
         ),
-        ("discovery", given(&|s| s.auto_detect = true), true, true),
+        (
+            "discovery",
+            given(&|s| s.discovery = crate::Discovery::Search),
+            true,
+            true,
+        ),
         (
             "named",
-            given(&|s| s.pac = Some(PacSource::Location("http://w/p".into()))),
+            given(&|s| s.pac = Some(PacSource::url("http://w/p"))),
             true,
             true,
         ),
@@ -639,7 +650,7 @@ fn explicit_config() {
         ..Default::default()
     };
     let error = Resolver::explicit(&bad).unwrap_err();
-    assert_eq!(error.field, RouteSlot::Http);
+    assert_eq!(error.field, crate::ConfigField::Http);
     let source = std::error::Error::source(&error).unwrap().to_string();
     assert!(!error.to_string().contains(&source));
     assert!(!error.to_string().contains("nope"));
@@ -653,8 +664,8 @@ fn unreadable_environment_slot_identifies_the_selected_variable() {
         ("HTTP_PROXY".into(), "ignored".into()),
         ("http_proxy".into(), "bad:port".into()),
     ];
-    let selected = |slot: ProxySlot| {
-        let ProxySlot::Invalid(crate::SlotFailure::Variable(p)) = slot else {
+    let selected = |slot: ProxySlot<crate::VariableProblem>| {
+        let ProxySlot::Invalid(p) = slot else {
             panic!()
         };
         p.variable
@@ -685,7 +696,7 @@ fn unreadable_environment_slot_identifies_the_selected_variable() {
 
 #[test]
 fn unreadable_system_slot_identifies_the_settings_source() {
-    let mut settings = SystemSettings::new(Origin::Application);
+    let mut settings = crate::SystemRules::new(Origin::Application);
     settings.proxies.http = ProxySlot::Invalid(crate::SlotFailure::Malformed);
     settings.proxies.fallback = ProxySlot::from(Proxy::parse("fallback:81").unwrap());
     let system = Resolver::builder()
@@ -725,7 +736,7 @@ fn proxy_login_keys_ignore_a_single_dns_root_label() {
 
 #[test]
 fn system_settings_come_after_the_environment() {
-    let mut s = SystemSettings::new(Origin::Application);
+    let mut s = crate::SystemRules::new(Origin::Application);
     s.proxies.https = ProxySlot::from(Proxy::parse("http://sys:1").unwrap());
     let build = |vars: &[(&str, &str)]| {
         Resolver::builder()
@@ -776,8 +787,8 @@ fn a_failed_discovery_has_no_successor() {
             (false, true, "http://manual:1"),
             (false, false, "direct"),
         ] {
-            let mut s = SystemSettings::new(Origin::Application);
-            s.auto_detect = true;
+            let mut s = crate::SystemRules::new(Origin::Application);
+            s.discovery = crate::Discovery::Search;
             s.pac = named.then(|| PacSource::Text(TEXT.into()));
             if manual {
                 s.proxies.https = ProxySlot::from(Proxy::parse("manual:1").unwrap());
@@ -813,10 +824,10 @@ fn a_failed_discovery_has_no_successor() {
 #[cfg(all(unix, not(target_os = "macos"), not(feature = "pac")))]
 #[test]
 fn a_script_without_an_engine() {
-    let mut s = SystemSettings::new(Origin::Application);
-    s.auto_detect = true;
+    let mut s = crate::SystemRules::new(Origin::Application);
+    s.discovery = crate::Discovery::Search;
     let target = Target::parse("https://a.x/").unwrap();
-    let ask = |s: &SystemSettings| {
+    let ask = |s: &crate::SystemRules| {
         Resolver::builder()
             .environment([("", ""); 0])
             .settings(s.clone())
@@ -824,7 +835,7 @@ fn a_script_without_an_engine() {
             .lookup(&target)
     };
     assert_eq!(show(ask(&s)), "direct");
-    s.pac = Some(PacSource::Location("http://pac.x/p".into()));
+    s.pac = Some(PacSource::url("http://pac.x/p"));
     assert!(matches!(ask(&s), Err(Error::MissingEngine)));
 }
 
@@ -848,20 +859,25 @@ fn script_backends_and_the_options_they_use() {
         (true, false, true, [CfNetwork; 3]),
     ] {
         for (kind, want) in [Text, Location, Detect].into_iter().zip(expected) {
-            let backend = kind.select(apple, windows, pac);
+            let backend = crate::pac::Engines::new(apple, windows, pac).backend(kind);
             assert!(backend == want);
             for web in [false, true] {
                 for system in [false, true] {
-                    let mut plan = Scripts::default();
-                    plan.add_backend(kind, web, system, backend);
-                    assert_eq!(plan.runs, want != Missing);
-                    assert_eq!(plan.missing, want == Missing);
-                    assert_eq!(plan.portable, want == Portable);
-                    assert_eq!(plan.web, want == Portable && web);
-                    assert_eq!(plan.helpers, want == Portable && kind == Detect);
-                    assert_eq!(plan.auto_logon, want == WinHttp);
+                    let usage = plan::Usage {
+                        kind,
+                        backend,
+                        web,
+                        system,
+                    };
+                    assert_eq!(usage.backend != Missing, want != Missing);
+                    assert_eq!(usage.fetches(), want == Portable && web);
                     assert_eq!(
-                        plan.fallback,
+                        usage.backend == Portable && usage.kind == Detect,
+                        want == Portable && kind == Detect
+                    );
+                    assert_eq!(usage.backend == WinHttp, want == WinHttp);
+                    assert_eq!(
+                        usage.fallback(),
                         system
                             && kind == Location
                             && (matches!(want, CfNetwork | WinHttp) || want == Portable && web)
@@ -869,5 +885,73 @@ fn script_backends_and_the_options_they_use() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn refusals_are_shared_by_lookup_and_inspection() {
+    let target = Target::parse("http://far.test/a").unwrap();
+    let settings = SystemSettings::Unreadable {
+        origin: Origin::Application,
+        cause: crate::SettingCause::Encoding,
+    };
+    for live in [false, true] {
+        let source = if live {
+            SettingsSource::reader({
+                let settings = settings.clone();
+                move |_| Ok(Some(settings.clone()))
+            })
+        } else {
+            settings.clone().into()
+        };
+        let resolver = Resolver::builder()
+            .environment([("NO_PROXY", "near.test")])
+            .settings(source)
+            .build();
+        let (issues, read) = resolver.validate_with_settings();
+        read.unwrap();
+        let snapshot = || resolver.settings().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&snapshot(), &snapshot()));
+        let Err(Error::InvalidSystemSettings(problem)) = resolver.lookup(&target) else {
+            panic!("source was not refused")
+        };
+        assert_eq!(issues, [ConfigIssue::Unreadable(problem)]);
+        assert_eq!(problem.cause, crate::SettingCause::Encoding);
+        assert_eq!(
+            resolver
+                .lookup(&Target::parse("http://near.test").unwrap())
+                .unwrap(),
+            [Route::Direct]
+        );
+    }
+}
+
+#[test]
+fn malformed_scripts_never_fall_through_to_manual_routes() {
+    for raw in [
+        " https://w.test/p",
+        "https://w.test/p ",
+        "https://w.test/p%zz",
+        "http://a:b@w.test/p",
+        "http:///w.test/p",
+    ] {
+        let mut rules = crate::SystemRules::new(Origin::Application);
+        rules.proxies.http = Proxy::parse("manual.test").unwrap().into();
+        rules.pac = Some(PacSource::url(raw));
+        let resolver = Resolver::builder()
+            .environment([("", ""); 0])
+            .settings(rules)
+            .build();
+        assert!(
+            resolver
+                .validate()
+                .contains(&ConfigIssue::InvalidPacLocation),
+            "{raw:?}"
+        );
+        let target = Target::parse("http://far.test/path").unwrap();
+        assert!(resolver.lookup(&target).is_err());
+        assert!(resolver.0.engine.is_none());
+        #[cfg(feature = "http-connector")]
+        assert!(!resolver.path_dependent(&url::Url::parse("http://far.test/path").unwrap()));
     }
 }

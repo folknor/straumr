@@ -1,8 +1,8 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
-use crate::{Bypass, ManualProxies, Result, Route, Target};
+use crate::{Bypass, ManualProxies, Result, Route, RouteSlot, Scheme, Target};
 #[cfg(any(unix, test))]
-use crate::{Proxy, ProxySlot, RouteSlot, Scheme, proxy::Vocabulary};
+use crate::{Proxy, ProxySlot, proxy::Vocabulary};
 use straumr_time::Cutoff;
 
 #[cfg(target_os = "macos")]
@@ -49,6 +49,29 @@ pub enum Origin {
     Application,
 }
 
+impl Origin {
+    pub(crate) fn default_scheme(self, slot: RouteSlot) -> Scheme {
+        match slot {
+            // Destination keys, including FTP gateways without an explicit scheme.
+            RouteSlot::Http | RouteSlot::Https | RouteSlot::Ftp => Scheme::Http,
+            RouteSlot::Fallback => match self {
+                Self::Windows | Self::Application => Scheme::Socks4,
+                Self::Gnome | Self::Kde | Self::NetworkManager | Self::MacOs => Scheme::Socks5h,
+            },
+        }
+    }
+    fn dialect(self) -> crate::Dialect {
+        use crate::Dialect;
+        match self {
+            Self::Windows => Dialect::WinInet,
+            Self::MacOs => Dialect::MacOs,
+            Self::Gnome => Dialect::GSettings,
+            Self::Kde => Dialect::Kde,
+            Self::Application | Self::NetworkManager => Dialect::NoProxy,
+        }
+    }
+}
+
 impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
     fn from(origin: Origin) -> Self {
         match origin {
@@ -62,64 +85,55 @@ impl From<Origin> for straumr_diagnostics::ProxySettingsOrigin {
     }
 }
 
-/// A PAC script named by the settings, tried after automatic discovery.
-#[derive(Clone, PartialEq, Eq)]
-pub enum PacSource {
-    Location(String),
-    Text(String),
-    /// A script was required but its location or its text could not be read.
+#[cfg(any(unix, windows, test))]
+use crate::PacSource;
+
+/// Automatic discovery, including the answer captured by System Configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Discovery {
+    #[default]
+    Off,
+    Search,
+    #[cfg(any(target_os = "macos", test))]
+    #[non_exhaustive]
+    Found(crate::ScriptLocation),
+    #[cfg(any(target_os = "macos", test))]
+    #[non_exhaustive]
     Unreadable,
 }
 
-impl PacSource {
-    /// Blank optional locations are absent. A required location uses
-    /// `Unreadable` when this returns `None`.
-    pub(crate) fn location(url: &str) -> Option<Self> {
-        Self::location_url(url).map(Self::Location)
-    }
-
-    pub(crate) fn location_url(url: &str) -> Option<String> {
-        let url = url.trim();
-        (!url.is_empty()).then(|| url.into())
+/// A failed source cannot contain usable overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemSettings {
+    Configured(Box<SystemRules>),
+    Unreadable {
+        origin: Origin,
+        cause: crate::SettingCause,
+    },
+}
+impl From<SystemRules> for SystemSettings {
+    fn from(rules: SystemRules) -> Self {
+        Self::Configured(Box::new(rules))
     }
 }
-
-impl std::fmt::Debug for PacSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Location(_) => "Location(..)",
-            Self::Text(_) => "Text(..)",
-            Self::Unreadable => "Unreadable",
-        })
-    }
-}
-
-/// Proxy settings as a system stores them. With no field set they say to
-/// connect directly.
+/// Discovery runs first. The bypass applies only to manual proxies.
 #[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SystemSettings {
+pub struct SystemRules {
     pub origin: Origin,
-    /// Look for a PAC script with WPAD.
-    pub auto_detect: bool,
-    pub source_problem: Option<crate::SettingCause>,
-    /// A discovery decision tied to this store generation. An application
-    /// enabling discovery on its own has no such snapshot.
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) apple_discovery: Option<std::result::Result<String, ()>>,
-    pub pac: Option<PacSource>,
+    pub discovery: Discovery,
+    pub pac: Option<crate::PacSource>,
     pub proxies: ManualProxies,
-    /// Applies to the proxies above, never to the answer of a PAC script.
     pub bypass: Bypass,
 }
-/// Without the script or its location, which can hold a token.
-impl std::fmt::Debug for SystemSettings {
+impl std::fmt::Debug for SystemRules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SystemSettings")
+        f.debug_struct("SystemRules")
             .field("origin", &self.origin)
-            .field("pac", &self.uses_pac())
+            .field("discovery", &self.discovery)
+            .field("pac", &self.pac)
+            .field("bypass", &self.bypass)
             .field("proxies", &self.proxies)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 /// Where the KDE file came from, without disclosing a path. Shared
@@ -133,32 +147,35 @@ pub enum DesktopRoot {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopIssue {
-    UnknownDesktop,
     InvalidDesktopEncoding,
     Relative(DesktopRoot),
     MissingUserRoot,
 }
 
 impl SystemSettings {
-    pub fn new(origin: Origin) -> Self {
-        Self {
-            origin,
-            auto_detect: false,
-            source_problem: None,
-            #[cfg(any(target_os = "macos", test))]
-            apple_discovery: None,
-            pac: None,
-            proxies: ManualProxies::default(),
-            bypass: Bypass::default(),
+    pub fn origin(&self) -> Origin {
+        match self {
+            Self::Configured(r) => r.origin,
+            Self::Unreadable { origin, .. } => *origin,
         }
     }
-    /// Something is chosen here and what it is cannot be read, so every
-    /// target that these settings decide for is refused.
+    pub fn rules(&self) -> std::result::Result<&SystemRules, crate::SystemProblem> {
+        match self {
+            Self::Configured(r) => Ok(r),
+            Self::Unreadable { origin, cause } => Err(crate::SystemProblem {
+                origin: *origin,
+                cause: *cause,
+                field: crate::SettingField::Source,
+                index: None,
+            }),
+        }
+    }
     #[cfg(any(unix, test))]
     fn unreadable(origin: Origin) -> Self {
-        let mut s = Self::new(origin);
-        s.source_problem = Some(crate::SettingCause::Malformed);
-        s
+        Self::Unreadable {
+            origin,
+            cause: crate::SettingCause::Malformed,
+        }
     }
     /// Read this machine's settings. None when there are none, and an error
     /// when there may be some that cannot be read. A helper program that is
@@ -209,38 +226,50 @@ impl SystemSettings {
             Ok(None)
         }
     }
-    pub fn uses_pac(&self) -> bool {
-        self.auto_detect || self.pac.is_some()
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    fn covers_more_than_ftp(&self) -> bool {
+        match self {
+            Self::Unreadable { .. } => true,
+            Self::Configured(rules) => rules.covers_more_than_ftp(),
+        }
     }
-    /// Whether anything is set for targets other than FTP.
-    #[cfg(any(all(unix, not(target_os = "macos")), test))]
-    pub(crate) fn covers_more_than_ftp(&self) -> bool {
-        self.source_problem.is_some()
-            || self.uses_pac()
-            || RouteSlot::ALL
-                .iter()
-                .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
-    }
-    /// Manual discovery with an empty NO_PROXY. Only NO_PROXY may lift
-    /// implicit loopback protection, even if the system list requests it.
+    /// Only NO_PROXY can lift implicit loopback protection.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
         if Bypass::default().matches(target) {
             return Ok(vec![Route::Direct]);
         }
-        self.after_environment(target)
+        self.rules()
+            .map_err(crate::Error::InvalidSystemSettings)?
+            .after_environment(target)
+    }
+}
+impl SystemRules {
+    pub fn new(origin: Origin) -> Self {
+        Self {
+            origin,
+            discovery: Discovery::Off,
+            pac: None,
+            proxies: Default::default(),
+            bypass: Default::default(),
+        }
+    }
+    pub fn auto_detect(&self) -> bool {
+        self.discovery != Discovery::Off
+    }
+    pub fn uses_pac(&self) -> bool {
+        self.auto_detect() || self.pac.is_some()
+    }
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    fn covers_more_than_ftp(&self) -> bool {
+        self.uses_pac()
+            || RouteSlot::ALL
+                .iter()
+                .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
     }
     pub(crate) fn after_environment(&self, target: &Target) -> Result<Vec<Route>> {
-        let context = crate::bypass::Context::AlreadyApplied;
-        if let Some(cause) = self.source_problem {
-            return Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
-                origin: self.origin,
-                field: crate::SettingField::Source,
-                cause,
-                index: None,
-            }));
-        }
         self.proxies
-            .routes(&self.bypass, context, target, |slot, failure| {
+            .routes(&self.bypass, crate::bypass::Context::AlreadyApplied, target)
+            .map_err(|(slot, failure)| {
                 crate::Error::InvalidSystemSettings(crate::SystemProblem::slot(
                     self.origin,
                     slot,
@@ -248,7 +277,6 @@ impl SystemSettings {
                 ))
             })
     }
-
     #[cfg(any(unix, test))]
     fn store(&mut self, slot: RouteSlot, proxy: Result<Proxy>) {
         self.proxies.set(
@@ -268,41 +296,34 @@ impl SystemSettings {
     /// A desktop with separate fields supplies a port even when it is
     /// empty or zero. A disabled slot supplies no endpoint at all.
     #[cfg(any(unix, test))]
-    fn set_at(&mut self, slot: RouteSlot, endpoint: Option<(&str, &str)>, vocabulary: Vocabulary) {
+    fn set_at(&mut self, slot: RouteSlot, endpoint: Option<(&str, &str)>) {
         if let Some((host, port)) = endpoint {
-            self.set_endpoint(slot, host, Some(port.trim()), vocabulary);
+            self.set_endpoint(slot, host, Some(port.trim()));
         }
     }
 
     #[cfg(any(unix, test))]
-    fn set_endpoint(
-        &mut self,
-        slot: RouteSlot,
-        value: &str,
-        separate_port: Option<&str>,
-        vocabulary: Vocabulary,
-    ) {
-        let scheme = match slot {
-            // What stands in a field for FTP without a scheme is taken for an
-            // HTTP proxy, as browsers did. `ftp://` before it names a gateway
-            // that speaks FTP. That is no proxy scheme here, so the slot
-            // becomes unreadable.
-            RouteSlot::Http | RouteSlot::Ftp => "http",
-            RouteSlot::Https => "https",
-            RouteSlot::Fallback => "socks",
-        };
-        let default = Scheme::from_vocabulary(scheme, vocabulary)
-            .expect("system vocabulary covers manual proxy schemes");
+    fn set_endpoint(&mut self, slot: RouteSlot, value: &str, separate_port: Option<&str>) {
+        let default = self.origin.default_scheme(slot);
         self.store(
             slot,
-            Proxy::parse_endpoint(value, default, vocabulary, separate_port),
+            Proxy::parse_endpoint(
+                value,
+                default,
+                Vocabulary::System(self.origin),
+                separate_port,
+            ),
         );
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+    // A script URL may contain a token. Never release a partial buffer.
+    let mut wide = Vec::with_capacity(text.len() + 1);
+    wide.extend(text.encode_utf16());
+    wide.push(0);
+    wide
 }
 
 #[cfg(test)]
@@ -310,32 +331,40 @@ mod tests {
     use super::*;
     #[test]
     fn a_proxy_that_cannot_be_read_never_becomes_direct() {
-        let mut s = SystemSettings::new(Origin::Application);
-        s.set_endpoint(
-            RouteSlot::Https,
-            "nonsense://p:1",
-            None,
-            Vocabulary::GSettings,
-        );
+        let mut s = SystemRules::new(Origin::Gnome);
+        s.set_endpoint(RouteSlot::Https, "nonsense://p:1", None);
         let target = |u| Target::parse(u).unwrap();
-        assert!(s.manual(&target("https://a.x/")).is_err());
+        assert!(
+            SystemSettings::from(s.clone())
+                .manual(&target("https://a.x/"))
+                .is_err()
+        );
         assert_eq!(
-            s.manual(&target("https://localhost/")).unwrap(),
+            SystemSettings::from(s.clone())
+                .manual(&target("https://localhost/"))
+                .unwrap(),
             [Route::Direct]
         );
-        assert_eq!(s.manual(&target("http://a.x/")).unwrap(), [Route::Direct]);
-        s.set_at(
-            RouteSlot::Fallback,
-            Some(("2001:db8::1", "0")),
-            Vocabulary::GSettings,
+        assert_eq!(
+            SystemSettings::from(s.clone())
+                .manual(&target("http://a.x/"))
+                .unwrap(),
+            [Route::Direct]
         );
+        s.set_at(RouteSlot::Fallback, Some(("2001:db8::1", "0")));
         assert_eq!(
             s.proxies.fallback.expect_proxy().to_string(),
             "socks5h://[2001:db8::1]:1080"
         );
-        assert!(s.manual(&target("wss://a.x/")).is_err());
+        assert!(
+            SystemSettings::from(s.clone())
+                .manual(&target("wss://a.x/"))
+                .is_err()
+        );
         assert!(matches!(
-            &s.manual(&target("http://a.x/")).unwrap()[0],
+            &SystemSettings::from(s.clone())
+                .manual(&target("http://a.x/"))
+                .unwrap()[0],
             Route::Proxy(_)
         ));
     }

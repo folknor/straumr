@@ -15,11 +15,19 @@ pub(super) const WELL_KNOWN: &str = "http://wpad/wpad.dat";
 /// location that comes with discovery on is always a discovered one. An
 /// application can ask for discovery on a machine that has it off: then a
 /// configured script is not an answer.
-pub(super) fn discovered(settings: &Settings) -> Result<String> {
-    let choice = super::macos::settings(settings).and_then(|s| s.apple_discovery);
-    choice
-        .unwrap_or_else(|| Ok(WELL_KNOWN.into()))
-        .map_err(|()| Source::Detect.native_failure(NativePacFailure::ScriptLocation))
+pub(super) fn discovered(settings: &Settings) -> Result<crate::ScriptLocation> {
+    let invalid = || Source::Detect.native_failure(NativePacFailure::ScriptLocation);
+    if let Some(settings) = super::macos::settings(settings) {
+        let rules = settings
+            .rules()
+            .map_err(crate::Error::InvalidSystemSettings)?;
+        match &rules.discovery {
+            crate::Discovery::Found(url) => return Ok(url.clone()),
+            crate::Discovery::Unreadable => return Err(invalid()),
+            crate::Discovery::Search | crate::Discovery::Off => {}
+        }
+    }
+    crate::ScriptLocation::discovered(WELL_KNOWN).ok_or_else(invalid)
 }
 
 /// How one evaluation ended.
@@ -122,14 +130,14 @@ mod tests {
             (true, true, Some(text(" ")), WELL_KNOWN),
             (false, true, Some(Value::Other), WELL_KNOWN),
         ] {
-            assert_eq!(ask(discovery, enabled, location).unwrap(), expected);
+            assert_eq!(&*ask(discovery, enabled, location).unwrap(), expected);
         }
         assert!(matches!(
             ask(true, true, Some(Value::Other)),
             Err(Error::PacLookup { cause, .. })
                 if matches!(*cause, PacFailureCause::Native(NativePacFailure::ScriptLocation))
         ));
-        assert_eq!(discovered(&Settings::default()).unwrap(), WELL_KNOWN);
+        assert_eq!(&*discovered(&Settings::default()).unwrap(), WELL_KNOWN);
     }
 
     /// What a script that ran and failed can look like is never unreachable.
@@ -165,7 +173,7 @@ mod tests {
             for (source, expected) in [
                 (named(), expected),
                 (Source::Detect, expected),
-                (Source::Text(String::new()), false),
+                (Source::Text("".into()), false),
             ] {
                 let failed = Outcome::Failed {
                     domain: domain.into(),

@@ -8,7 +8,7 @@ use super::{
 use crate::locks::WinHttpLock;
 use crate::{
     Error, Result, Route, Scheme, Target,
-    pac::{Pac, Source},
+    pac::{Pac, WinSource as Source},
     secret::SecretText,
 };
 use std::{collections::HashMap, ffi::c_void, ptr, time::Duration};
@@ -228,13 +228,8 @@ impl Session {
         budget: &straumr_time::Cutoff,
     ) -> Result<Pac> {
         let url = match source {
-            // WinHTTP takes a terminated string. A prefix can name a
-            // different script, even when it is itself a valid URL.
-            Source::Location(url) if url.contains('\0') => {
-                return Err(source.native_failure(crate::NativePacFailure::ScriptLocation));
-            }
-            Source::Location(url) => Some(wide(url)),
-            _ => None,
+            Source::Location(url) => Some(straumr_crypto::Zeroizing::new(wide(url))),
+            Source::Detect => None,
         };
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
             dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,

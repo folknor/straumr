@@ -356,10 +356,10 @@ impl PacFailureCause {
             #[cfg(feature = "pac")]
             Self::Fetch(Fetch::Http(_) | Fetch::Redirect { .. }) => Says::Source,
             Self::Evaluate(why) => why.says(),
+            Self::Native(why) => why.says(),
             Self::Fetch(
                 Fetch::Location | Fetch::Status(_) | Fetch::ContentCoding | Fetch::TooLong,
             )
-            | Self::Native(_)
             | Self::Unreachable(_) => Says::Source,
         }
     }

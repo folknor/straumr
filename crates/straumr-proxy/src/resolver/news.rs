@@ -1,11 +1,10 @@
 //! What there is to tell about the settings that a resolver reads again and again.
+use super::Snapshot;
 use crate::tuning::news::{CAUSES, QUEUED};
-use crate::{
-    Error, FileFailure, NativeSettingsFailure, SettingsHelper, SettingsProgramFailure,
-    WorkerFailure,
-};
+use crate::{Error, FileFailure, NativeSettingsFailure, SettingsProgramFailure, WorkerFailure};
 use crate::{Origin, SystemSettings};
 use async_lock::Mutex as Gate;
+use std::sync::Arc;
 use std::{collections::VecDeque, io};
 use straumr_diagnostics::{
     Event, ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews,
@@ -34,7 +33,7 @@ struct Known {
     queue: VecDeque<(u64, Event)>,
 }
 /// There can be none.
-type Read = Option<SystemSettings>;
+type Read = Option<Arc<SystemSettings>>;
 
 // A summary cannot be published until the last read it counts has finished.
 fn enqueue(queue: &mut VecDeque<(u64, Event)>, read: u64, event: Event) {
@@ -54,13 +53,13 @@ fn enqueue(queue: &mut VecDeque<(u64, Event)>, read: u64, event: Event) {
     }
 }
 
-fn summary(settings: Option<&SystemSettings>) -> straumr_diagnostics::ProxySettingsState {
+fn summary(settings: Option<&Snapshot>) -> straumr_diagnostics::ProxySettingsState {
     use straumr_diagnostics::{ProxySettingsState as State, ProxySourceProblem as Problem};
     let Some(s) = settings else {
         return State::Absent;
     };
-    let origin = s.origin.into();
-    if let Some(cause) = s.source_problem {
+    let origin = s.settings.origin().into();
+    if let SystemSettings::Unreadable { cause, .. } = &*s.settings {
         let problem = match cause {
             crate::SettingCause::Encoding => Problem::Encoding,
             crate::SettingCause::Malformed => Problem::Malformed,
@@ -69,9 +68,9 @@ fn summary(settings: Option<&SystemSettings>) -> straumr_diagnostics::ProxySetti
         };
         return State::Unreadable(origin, problem);
     }
-    let detect = s.auto_detect;
-    let script = s.pac.is_some();
-    let proxies = !s.proxies.is_empty();
+    let detect = s.stages.iter().any(super::Stage::automatic);
+    let script = s.stages.iter().any(|stage| !stage.automatic());
+    let proxies = s.settings.rules().is_ok_and(|r| !r.proxies.is_empty());
     if detect || script || proxies {
         State::Configured {
             origin,
@@ -91,7 +90,7 @@ impl News {
     pub(super) fn read(
         &self,
         events: &straumr_diagnostics::PendingEvents,
-        result: Result<Option<&SystemSettings>, &Error>,
+        result: Result<Option<&Snapshot>, &Error>,
     ) -> u64 {
         let mut known = self.known.lock();
         let known = &mut *known;
@@ -120,7 +119,7 @@ impl News {
         };
         let failed = !std::mem::take(&mut known.failures).is_empty();
         let before = known.settings.as_ref();
-        let same = before.is_some_and(|before| before.as_ref() == settings);
+        let same = before.is_some_and(|before| before.as_ref() == settings.map(|s| &s.settings));
         let news = match before {
             None => ProxySettingsNews::First,
             Some(_) if !same => ProxySettingsNews::Changed,
@@ -135,10 +134,10 @@ impl News {
         if same {
             return read;
         }
-        if let Some(new) = settings
+        if let Some(new) = settings.and_then(|s| s.settings.rules().ok())
             && !new.bypass.skipped().is_empty()
         {
-            let old = before.and_then(Option::as_ref);
+            let old = before.and_then(Option::as_ref).and_then(|s| s.rules().ok());
             if !old.is_some_and(|old| old.origin == new.origin && old.bypass.skips_as(&new.bypass))
             {
                 let list = ProxyBypassList::System(new.origin.into());
@@ -147,7 +146,7 @@ impl News {
                 }
             }
         }
-        known.settings = Some(settings.cloned());
+        known.settings = Some(settings.map(|s| Arc::clone(&s.settings)));
         read
     }
 
@@ -188,13 +187,7 @@ impl Known {
 pub(super) fn failure(error: &Error) -> (ProxySettingsOrigin, Failure) {
     let (origin, cause) = match error {
         Error::SystemRead(inner) => return failure(inner),
-        Error::SettingsProgram { program, cause } => {
-            let origin = match program {
-                SettingsHelper::Gsettings => Origin::Gnome,
-                SettingsHelper::Nmcli => Origin::NetworkManager,
-            };
-            (origin, of_program(cause))
-        }
+        Error::SettingsProgram { program, cause } => (program.origin(), of_program(cause)),
         Error::KdeSettings { cause, .. } => (Origin::Kde, of_file(cause)),
         Error::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
         Error::WinHttpSettings(cause) => (Origin::Windows, of_native(cause)),
@@ -261,11 +254,20 @@ mod tests {
     fn an_unreadable_source_warns_once_until_it_changes() {
         use straumr_diagnostics::{Level, ProxySettingsState as State, ProxySourceProblem};
         let news = News::default();
-        let mut s = SystemSettings::new(Origin::Application);
-        let origin = s.origin.into();
+        let s = Snapshot::new(
+            crate::SystemRules::new(Origin::Application).into(),
+            Default::default(),
+        );
+        let origin = s.settings.origin().into();
         assert_eq!(summary(None), State::Absent);
         assert_eq!(summary(Some(&s)), State::Direct(origin));
-        s.source_problem = Some(crate::SettingCause::Malformed);
+        let s = Snapshot::new(
+            SystemSettings::Unreadable {
+                origin: Origin::Application,
+                cause: crate::SettingCause::Malformed,
+            },
+            Default::default(),
+        );
         for _ in 0..2 {
             news.read(&Default::default(), Ok(Some(&s)));
         }
@@ -314,7 +316,7 @@ mod tests {
     fn a_program_that_somebody_else_reaped_is_told_as_that() {
         let gone = || io::Error::from(io::ErrorKind::NotFound);
         let told = |cause| {
-            let program = SettingsHelper::Gsettings;
+            let program = crate::SettingsHelper::Gsettings;
             failure(&Error::SettingsProgram { program, cause }).1
         };
         let reaped = told(SettingsProgramFailure::Reaped(gone()));

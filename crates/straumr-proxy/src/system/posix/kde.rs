@@ -27,7 +27,8 @@ pub(super) fn merge_kde<E>(
         let mut inside = false;
         let mut lock_section = false;
         let mut lock_file = false;
-        for line in file.lines().map(str::trim) {
+        for raw in file.lines() {
+            let line = raw.trim();
             if line == "[$i]" {
                 lock_file = true;
             } else if let Some(rest) = line.strip_prefix("[Proxy Settings]") {
@@ -38,7 +39,7 @@ pub(super) fn merge_kde<E>(
             } else if line.starts_with('[') {
                 inside = false;
             } else if inside && !line.is_empty() && !line.starts_with(['#', ';']) {
-                let Some((key, value)) = line.split_once('=') else {
+                let Some((key, value)) = raw.split_once('=') else {
                     // No key can repair or override an unidentifiable entry.
                     values.insert(String::new(), (Zeroizing::default(), true));
                     continue;
@@ -47,7 +48,12 @@ pub(super) fn merge_kde<E>(
                 let (key, options) = key.split_once('[').unwrap_or((key, ""));
                 let key = key.trim().to_ascii_lowercase();
                 if values.get(&key).is_none_or(|(_, locked)| !locked) {
-                    let value = Zeroizing::new(value.trim().to_string());
+                    let value = if key == "proxy config script" {
+                        value
+                    } else {
+                        value.trim()
+                    };
+                    let value = Zeroizing::new(value.to_string());
                     values.insert(key, (value, locks(options)));
                 }
             }
@@ -61,7 +67,7 @@ pub(super) fn merge_kde<E>(
 
 pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSettings> {
     let get = |key: &str| values.get(key).map_or("", |(value, _)| value.as_str());
-    let mut s = SystemSettings::new(Origin::Kde);
+    let mut s = crate::SystemRules::new(Origin::Kde);
     if values.contains_key("") {
         return Some(SystemSettings::unreadable(Origin::Kde));
     }
@@ -92,7 +98,7 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
                 }
                 if indirect {
                     match lookup(value) {
-                        Some(url) => s.set_endpoint(key, url, None, Vocabulary::Kde),
+                        Some(url) => s.set_endpoint(key, url, None),
                         None => s.proxies.set(
                             key,
                             crate::ProxySlot::Invalid(crate::SlotFailure::Malformed),
@@ -101,7 +107,7 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
                 } else {
                     // `http://host 3128`, with the port after a space.
                     let endpoint = value.split_once(char::is_whitespace).unwrap_or((value, ""));
-                    s.set_at(key, Some(endpoint), Vocabulary::Kde);
+                    s.set_at(key, Some(endpoint));
                 }
             }
             let exceptions = get("noproxyfor");
@@ -116,17 +122,14 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
                 if !exceptions.is_empty()
                     && let Some(bytes) = env.get(exceptions)
                 {
-                    s.bypass = match std::str::from_utf8(bytes) {
-                        Ok(list) => Bypass::parse(list, Dialect::Kde),
-                        Err(_) => Bypass::native([None], Dialect::Kde),
-                    };
+                    s.bypass = Bypass::bytes(bytes, s.origin.dialect());
                 }
             } else {
                 // KConfig takes for true whatever does not say false. The wrong
                 // way round, the list would send its hosts past the proxy.
                 let reversed = get("reversedexception").to_ascii_lowercase();
                 let dialect = match reversed.as_str() {
-                    "" | "false" | "no" | "off" | "0" => Dialect::Kde,
+                    "" | "false" | "no" | "off" | "0" => s.origin.dialect(),
                     _ => Dialect::KdeReversed,
                 };
                 s.bypass = Bypass::parse(exceptions, dialect);
@@ -136,8 +139,8 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
             let url = get("proxy config script");
             s.pac = Some(PacSource::location(url).unwrap_or(PacSource::Unreadable));
         }
-        "3" => s.auto_detect = true,
+        "3" => s.discovery = crate::Discovery::Search,
         _ => return Some(SystemSettings::unreadable(Origin::Kde)),
     }
-    Some(s)
+    Some(s.into())
 }

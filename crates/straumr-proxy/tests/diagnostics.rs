@@ -357,10 +357,10 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
         events()
     };
     let gnome = |proxy: &str, list: &str| {
-        let mut s = SystemSettings::new(Origin::Gnome);
+        let mut s = straumr_proxy::SystemRules::new(Origin::Gnome);
         s.proxies.https = ProxySlot::from(Proxy::parse(proxy).unwrap());
         s.bypass = Bypass::parse(list, Dialect::GSettings);
-        Ok(Some(s))
+        Ok(Some(s.into()))
     };
     let read = |news, some: bool| Event::ProxySettingsRead {
         news,
@@ -422,13 +422,13 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
 
 /// Where a list is used, and not where it is parsed.
 fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
-    use straumr_proxy::{Bypass, Dialect, Origin, ProxyConfig, SystemSettings};
+    use straumr_proxy::{Bypass, Dialect, Origin, ProxyConfig};
     let skipped = |list, reversed| Event::ProxyBypassEntrySkipped {
         list,
         reversed,
         index: 1,
     };
-    let mut settings = SystemSettings::new(Origin::Kde);
+    let mut settings = straumr_proxy::SystemRules::new(Origin::Kde);
     settings.bypass = Bypass::parse("a.x,[bad", Dialect::KdeReversed);
     assert_eq!(events(), []);
     let system = Resolver::builder()

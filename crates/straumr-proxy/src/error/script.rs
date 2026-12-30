@@ -398,6 +398,17 @@ pub enum NativePacFailure {
     Worker(WorkerFailure),
 }
 impl NativePacFailure {
+    pub(super) fn says(&self) -> Says {
+        match self {
+            Self::Worker(why) => why.says(),
+            Self::WinHttpWait | Self::CfNetworkWait => Says::Time,
+            Self::WinHttpStart(_) | Self::WinHttpCallbackLost => Says::Here,
+            Self::ScriptLocation
+            | Self::WinHttp(_)
+            | Self::CfNetwork { .. }
+            | Self::NoCfNetworkAnswer => Says::Source,
+        }
+    }
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Worker(why) => why.source(),

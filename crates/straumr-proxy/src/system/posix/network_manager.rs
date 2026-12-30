@@ -45,22 +45,26 @@ pub(super) fn network_manager(output: &str) -> Option<SystemSettings> {
         Method::Unknown => return Some(SystemSettings::unreadable(Origin::NetworkManager)),
     }
     let unescape = |value: &str| {
-        let text = crate::system::nmcli::unescape(value.trim());
-        (!text.is_empty() && text != "--").then_some(text)
+        let text = crate::system::nmcli::unescape(value);
+        (!text.trim().is_empty() && &*text != "--").then_some(text)
     };
-    let mut s = SystemSettings::new(Origin::NetworkManager);
+    let mut s = crate::SystemRules::new(Origin::NetworkManager);
     // NetworkManager can report both. Its URL takes precedence.
     // Only two explicitly empty fields request discovery. Let the
     // engine decide whether a configured script defines the entry point.
     s.pac = match lines.next().and_then(unescape) {
-        Some(url) => Some(PacSource::location(&url).unwrap_or(PacSource::Unreadable)),
+        Some(url) => Some(PacSource::url(&url)),
         None => match lines.next() {
-            Some(script) => unescape(script).map(PacSource::Text),
+            Some(script) => unescape(script.trim()).map(|s| PacSource::inline(&s)),
             None => Some(PacSource::Unreadable),
         },
     };
-    s.auto_detect = s.pac.is_none();
-    Some(s)
+    s.discovery = if s.pac.is_none() {
+        crate::Discovery::Search
+    } else {
+        crate::Discovery::Off
+    };
+    Some(s.into())
 }
 
 // A vanished UUID makes nmcli exit unsuccessfully even when it printed
@@ -117,7 +121,7 @@ pub(super) fn active_proxy(
         }
         Ok(None)
     };
-    let query = ProxyHelperQuery::NetworkManagerSettings;
+    let query = crate::SettingsHelper::Nmcli.query();
     let mut attempts = 1;
     loop {
         match lookup() {

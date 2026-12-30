@@ -1,6 +1,6 @@
 use super::*;
 use std::{io::Write, time::Duration};
-use straumr_proxy::{Error, Origin, PacFailure, Route, SystemSettings, Target};
+use straumr_proxy::{Error, Origin, PacFailure, Route, SystemRules, Target};
 
 fn script_server(reply: String) -> (straumr_test_support::Server, String) {
     let addr = serve(move |mut s| {
@@ -17,8 +17,8 @@ fn ok(body: &str) -> String {
     )
 }
 fn system(url: &str, failure: PacFailure) -> Resolver {
-    let mut s = SystemSettings::new(Origin::Application);
-    s.pac = Some(straumr_proxy::PacSource::Location(url.into()));
+    let mut s = SystemRules::new(Origin::Application);
+    s.pac = Some(straumr_proxy::PacSource::url(url));
     s.proxies.https =
         straumr_proxy::ProxySlot::from(straumr_proxy::Proxy::parse("manual:1").unwrap());
     Resolver::builder()
@@ -214,8 +214,8 @@ fn a_pinned_environment_reaches_the_lease() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let target = Target::parse("https://a.x/").unwrap();
     let resolver = |leased: &str| {
-        let mut s = SystemSettings::new(Origin::Application);
-        s.auto_detect = true;
+        let mut s = SystemRules::new(Origin::Application);
+        s.discovery = straumr_proxy::Discovery::Search;
         Resolver::builder()
             .environment([("PATH", "/nowhere")])
             .settings(s)

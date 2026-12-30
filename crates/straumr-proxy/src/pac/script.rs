@@ -289,15 +289,14 @@ impl PacScript {
     }
 
     fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
-        if !crate::pac::inline_fits(text) {
-            return Err(Error::Script(crate::ScriptFailure::TooLong));
-        }
+        let text = crate::ScriptText::checked(text, crate::pac::Backend::Portable)
+            .ok_or(Error::Script(crate::ScriptFailure::TooLong))?;
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
         Ok(Self {
             clock: Arc::clone(&runtime.clock),
             callers: Default::default(),
             timeout,
-            shared: Shared::load(text, &budget, runtime)?,
+            shared: Shared::load(&text, &budget, runtime)?,
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no

@@ -55,26 +55,40 @@ impl straumr_http::Connector for DocumentConnector {
     }
 }
 
+enum ResponseFailure {
+    Silent(straumr_http::Error),
+    Other(straumr_http::Error),
+}
+impl From<straumr_http::Error> for ResponseFailure {
+    fn from(error: straumr_http::Error) -> Self {
+        if error.connection_ended_without_input() {
+            Self::Silent(error)
+        } else {
+            Self::Other(error)
+        }
+    }
+}
+
 /// Only what is known to be no way to a script is `Unreachable`, since that
 /// lets everyone who shares the cached result go past the script. The time is
 /// not looked at again: a late wakeup could turn a server that refused into one
 /// that was slow.
 ///
-/// A server that ended the connection without a word is no way to a script. `hung_up` is what the
+/// A server that ended the connection without a word is no way to a script. Silence is what the
 /// client knows of that, which no kind of error tells: half a head is an answer, and so is what a
 /// server says before it is asked.
 ///
 /// The error goes to the application, which is not told of any host.
-fn judge(error: straumr_http::Error, hung_up: bool) -> FetchFailure {
+fn judge(error: impl Into<ResponseFailure>) -> FetchFailure {
     use straumr_http::ErrorKind;
-    let ended = matches!(
-        error.kind(),
-        ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::ConnectionClosed
-    );
+    let failure = error.into();
+    let silent = matches!(&failure, ResponseFailure::Silent(error)
+        if matches!(error.kind(), ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::ConnectionClosed));
+    let (ResponseFailure::Silent(error) | ResponseFailure::Other(error)) = failure;
     // A server that answered said where to go on.
     let unreachable = !ran_out(&error)
         && !error.redirected()
-        && (ended && hung_up
+        && (silent
             || matches!(
                 dial(&error),
                 Some(
@@ -92,10 +106,13 @@ fn judge(error: straumr_http::Error, hung_up: bool) -> FetchFailure {
 
 /// Nothing interrupts the read of a file whose server is gone, or of a pipe that
 /// nobody writes to, so it runs on a thread that may be left behind.
-fn read_file(path: std::path::PathBuf, budget: &Cutoff) -> Result<Vec<u8>, FileFailure> {
+fn read_file(
+    path: Arc<crate::pac::input::FilePath>,
+    budget: &Cutoff,
+) -> Result<Vec<u8>, FileFailure> {
     let end = budget.clone();
     let mut bytes = aside(budget, &FILE_READS, move |_slot| {
-        let file = std::fs::File::open(path).map_err(FileFailure::Open)?;
+        let file = std::fs::File::open(&path.0).map_err(FileFailure::Open)?;
         Ok::<_, FileFailure>(read_within(file, limits::SCRIPT_BYTES, &end)?)
     })??;
     Ok(std::mem::take(&mut *bytes))
@@ -107,7 +124,7 @@ fn read_file(path: std::path::PathBuf, budget: &Cutoff) -> Result<Vec<u8>, FileF
 /// broken decides if traffic may go past it, and that is judged here from what the connections
 /// did. A script that it has got itself it can give as text.
 pub(super) fn fetch(
-    location: &str,
+    location: &crate::ScriptLocation,
     budget: &Cutoff,
     tls: &TlsPolicy,
     runtime: &Runtime,
@@ -120,12 +137,8 @@ pub(super) fn fetch(
     if budget.expired() {
         return Err(Failed(PacFetchFailure::Deadline));
     }
-    let url = crate::pac::location(location, crate::pac::Backend::Portable)
-        .ok_or(Failed(PacFetchFailure::Location))?;
-    if url.scheme() == "file" {
-        let path = url
-            .to_file_path()
-            .map_err(|()| Failed(PacFetchFailure::Location))?;
+    if !location.web() {
+        let path = location.file().ok_or(Failed(PacFetchFailure::Location))?;
         let bytes = read_file(path, budget).map_err(|why| Failed(PacFetchFailure::File(why)))?;
         return Ok(Document {
             bytes,
@@ -167,12 +180,9 @@ pub(super) fn fetch(
         max_connections_per_host: usual.max_connections_per_host,
         wire_limit: usual.wire_limit,
     })
-    .map_err(|error| judge(error, false))?;
+    .map_err(judge)?;
     let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
-    let response = client.send_within(request, budget).map_err(|error| {
-        let hung_up = error.connection_ended_without_input();
-        judge(error, hung_up)
-    })?;
+    let response = client.send_within(request, budget).map_err(judge)?;
     // It says where to go on, and the client does not go there.
     let status = response.status;
     if let Some(refusal) = response.redirect_refused {
@@ -242,12 +252,20 @@ mod tests {
             ErrorKind::Truncated,
             ErrorKind::Transport,
         ] {
-            assert_eq!(verdict(judge(Http::new(kind), true)), "unreachable");
-            assert_eq!(verdict(judge(Http::new(kind), false)), FAILED);
+            assert_eq!(
+                verdict(judge(ResponseFailure::Silent(Http::new(kind)))),
+                "unreachable"
+            );
+            assert_eq!(verdict(judge(Http::new(kind))), FAILED);
         }
-        assert_eq!(verdict(judge(Http::new(ErrorKind::Protocol), true)), FAILED);
+        assert_eq!(
+            verdict(judge(ResponseFailure::Silent(Http::new(
+                ErrorKind::Protocol
+            )))),
+            FAILED
+        );
         let late = Http::new(ErrorKind::TotalTimeout);
-        assert_eq!(verdict(judge(late, true)), "late");
+        assert_eq!(verdict(judge(ResponseFailure::Silent(late))), "late");
 
         let dial = |source| Http::from_dial(straumr_http::ConnectStage::Dial, source);
         for (error, expected) in [
@@ -267,7 +285,7 @@ mod tests {
             (Http::new(ErrorKind::TotalTimeout), "late"),
         ] {
             let shown = format!("{error:?}");
-            assert_eq!(verdict(judge(error, false)), expected, "{shown}");
+            assert_eq!(verdict(judge(error)), expected, "{shown}");
         }
     }
 }

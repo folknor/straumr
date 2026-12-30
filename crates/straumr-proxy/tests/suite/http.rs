@@ -336,7 +336,7 @@ fn paths_with_the_same_answer_of_a_script_share_a_tunnel() {
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
 #[test]
 fn a_script_of_the_system_is_asked_for_each_path() {
-    use straumr_proxy::{Origin, PacSource, SystemSettings};
+    use straumr_proxy::{Origin, PacSource, SystemRules};
     let (origin, _) = http_origin();
     let origin = origin.address();
     let ((one, one_log), (other, other_log)) = (proxy(Rules::default()), proxy(Rules::default()));
@@ -347,9 +347,9 @@ fn a_script_of_the_system_is_asked_for_each_path() {
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "<-loopback>")])
         .settings(straumr_proxy::SettingsSource::reader(move |_| {
-            let mut s = SystemSettings::new(Origin::Application);
-            s.pac = Some(PacSource::Text(script.clone()));
-            Ok(Some(s))
+            let mut s = SystemRules::new(Origin::Application);
+            s.pac = Some(PacSource::inline(&script));
+            Ok(Some(s.into()))
         }))
         .build();
     let c = client(ProxyConnector::new(resolver));

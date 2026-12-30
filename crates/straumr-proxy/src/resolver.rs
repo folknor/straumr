@@ -80,22 +80,14 @@ pub struct ProxyConfig {
 #[derive(Debug)]
 pub struct ConfigError {
     /// The field name, one of `http`, `https` or `all`.
-    pub field: RouteSlot,
+    pub field: crate::ConfigField,
     /// What is wrong with it, without its text.
     pub source: Error,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ProxyConfig.{} names no usable proxy",
-            if self.field == RouteSlot::Fallback {
-                "all"
-            } else {
-                self.field.field()
-            }
-        )
+        write!(f, "ProxyConfig.{} names no usable proxy", self.field.name())
     }
 }
 
@@ -134,186 +126,26 @@ pub enum PacFailure {
     Error,
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum TableOrigin {
-    Explicit,
-    #[default]
-    Environment,
-}
-#[derive(Default)]
 struct Table {
-    origin: TableOrigin,
-    proxies: ManualProxies,
+    context: crate::bypass::Context,
+    proxies: ManualProxies<crate::VariableProblem>,
     bypass: Bypass,
 }
-
-/// A configured script is checked when its settings arrive. Report its fault
-/// only when discovery and bypass have actually selected this stage.
-#[derive(Clone, Debug)]
-enum Named {
-    Location(Option<Source>),
-    Text(Option<Source>),
-}
-impl Named {
-    fn location(raw: &str) -> Self {
-        Self::Location(
-            crate::pac::location(raw, ScriptKind::Location.backend())
-                .map(|_| Source::Location(raw.into())),
-        )
-    }
-    fn text(raw: &str) -> Self {
-        Self::Text(
-            (ScriptKind::Text.backend() != Backend::Portable || crate::pac::inline_fits(raw))
-                .then(|| Source::Text(raw.into())),
-        )
-    }
-    fn checked(&self) -> Result<&Source> {
-        match self {
-            Self::Text(Some(s)) | Self::Location(Some(s)) => Ok(s),
-            Self::Text(None) => Err(crate::PacDiscovery::Inline.failure(
-                crate::PacFailureCause::Evaluate(crate::ScriptFailure::TooLong),
-            )),
-            Self::Location(None) => match ScriptKind::Location.backend() {
-                Backend::Missing => Err(Error::MissingEngine),
-                Backend::Portable => Err(crate::PacDiscovery::Named.failure(
-                    crate::PacFailureCause::Fetch(crate::PacFetchFailure::Location),
-                )),
-                Backend::CfNetwork | Backend::WinHttp => Err(crate::PacDiscovery::Named.failure(
-                    crate::PacFailureCause::Native(crate::NativePacFailure::ScriptLocation),
-                )),
-            },
-        }
-    }
-}
-#[derive(Clone)]
-struct Snapshot {
-    generation: crate::pac::Generation,
-    named_generation: crate::pac::Generation,
-    settings: SystemSettings,
-    named: Option<std::result::Result<Named, crate::Origin>>,
-}
-impl Snapshot {
-    fn new(settings: SystemSettings) -> Self {
-        let named = settings.pac.as_ref().map(|source| match source {
-            PacSource::Location(url) => Ok(Named::location(url)),
-            PacSource::Text(text) => Ok(Named::text(text)),
-            PacSource::Unreadable => Err(settings.origin),
-        });
+impl Table {
+    fn new(context: crate::bypass::Context) -> Self {
         Self {
-            settings,
-            named,
-            generation: Default::default(),
-            named_generation: Default::default(),
+            context,
+            proxies: Default::default(),
+            bypass: Default::default(),
         }
     }
 }
-enum Kind {
-    Fixed(std::result::Result<Vec<Route>, crate::InvalidInput>),
-    Table(Box<Table>),
-    /// Given by the application, so a failure is never papered over.
-    Pac(Named),
-    System(Box<System>),
-}
+mod plan;
+use plan::{Plan, Settings, Snapshot, Stage, System};
 mod store;
 #[cfg(test)]
 use crate::work::{Budget, Retention};
-#[cfg(test)]
-use store::cache_settings_error;
 use store::{SettingsRead, SettingsReader};
-struct System {
-    /// `NO_PROXY` holds for the system's proxies too.
-    bypass: Bypass,
-    source: Settings,
-}
-
-enum Settings {
-    Fixed(Box<Snapshot>),
-    Live {
-        reader: Arc<SettingsReader>,
-        read: crate::locks::SettingsLock<Arc<SettingsRead>>,
-        news: Arc<News>,
-    },
-}
-impl System {
-    fn given(&self) -> Option<&SystemSettings> {
-        match &self.source {
-            Settings::Fixed(s) => Some(&s.settings),
-            Settings::Live { .. } => None,
-        }
-    }
-}
-
-// The union of the scripts a selection can reach. Live settings may name
-// different kinds at each refresh and must never be sampled for pooling.
-#[derive(Default)]
-struct Scripts {
-    runs: bool,
-    missing: bool,
-    portable: bool,
-    web: bool,
-    helpers: bool,
-    auto_logon: bool,
-    fallback: bool,
-}
-impl Scripts {
-    fn add(&mut self, kind: ScriptKind, web: bool, system: bool) {
-        self.add_backend(kind, web, system, kind.backend());
-    }
-    fn add_backend(&mut self, kind: ScriptKind, web: bool, system: bool, backend: Backend) {
-        self.missing |= backend == Backend::Missing;
-        self.runs |= backend != Backend::Missing;
-        self.portable |= backend == Backend::Portable;
-        self.web |= backend == Backend::Portable && web;
-        self.helpers |= backend == Backend::Portable && kind == ScriptKind::Detect;
-        self.auto_logon |= backend == Backend::WinHttp;
-        self.fallback |= system
-            && kind == ScriptKind::Location
-            && match backend {
-                Backend::Missing => false,
-                Backend::Portable => web,
-                Backend::WinHttp | Backend::CfNetwork => true,
-            };
-    }
-    fn location(&mut self, url: &str, system: bool) {
-        let web = crate::pac::location(url, ScriptKind::Location.backend())
-            .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
-        self.add(ScriptKind::Location, web, system);
-    }
-    fn settings(settings: &SystemSettings) -> Self {
-        let mut plan = Self::default();
-        if settings.auto_detect {
-            plan.add(ScriptKind::Detect, true, true);
-        }
-        match &settings.pac {
-            Some(PacSource::Location(url)) => plan.location(url, true),
-            Some(PacSource::Text(_)) => plan.add(ScriptKind::Text, false, true),
-            Some(PacSource::Unreadable) | None => {}
-        }
-        plan
-    }
-    fn for_kind(kind: &Kind) -> Self {
-        let mut plan = Self::default();
-        match kind {
-            Kind::Fixed(_) | Kind::Table(_) => {}
-            Kind::Pac(Named::Location(location)) => {
-                let web=location.as_ref().is_some_and(|s| matches!(s,Source::Location(url) if crate::pac::location(url,ScriptKind::Location.backend()).is_some_and(|u|matches!(u.scheme(),"http"|"https"))));
-                plan.add(ScriptKind::Location, web, false);
-            }
-            Kind::Pac(Named::Text(_)) => plan.add(ScriptKind::Text, false, false),
-            Kind::System(system) => {
-                if let Some(settings) = system.given() {
-                    return Self::settings(settings);
-                }
-                for kind in [ScriptKind::Location, ScriptKind::Detect, ScriptKind::Text] {
-                    plan.add(kind, kind != ScriptKind::Text, true);
-                }
-                // No specific script has been requested yet.
-                plan.missing = false;
-            }
-        }
-        plan
-    }
-}
 mod inspection;
 mod news;
 
@@ -355,8 +187,7 @@ struct Selection {
     /// of their own.
     clock: Arc<dyn straumr_time::Clock>,
     options: Options,
-    kind: Kind,
-    scripts: Scripts,
+    plan: Plan,
     callers: crate::work::Callers,
     apart: Runner,
 }
@@ -380,7 +211,7 @@ impl Resolver {
     pub fn builder() -> ResolverBuilder {
         ResolverBuilder {
             environment: None,
-            source: SettingsSource::Desktop,
+            source: None,
             options: Options::default(),
         }
     }
@@ -391,8 +222,8 @@ impl Resolver {
         self.0.options.clock.as_ref()
     }
 
-    fn plain(kind: Kind) -> Self {
-        Options::default().build(kind)
+    fn plain(plan: Plan) -> Self {
+        Options::default().build(plan)
     }
     /// Forget portable scripts, their DNS results, failed loads and negative
     /// discovery answers across clones, including entries with infinite TTL.
@@ -411,7 +242,7 @@ impl Resolver {
     /// The same routes for every target. An empty plan fails closed at lookup
     /// and is reported by [`Self::validate`] before any connection is needed.
     pub fn routes(routes: Vec<Route>) -> Self {
-        Self::plain(Kind::Fixed(
+        Self::plain(Plan::Fixed(
             (!routes.is_empty())
                 .then_some(routes)
                 .ok_or(crate::InvalidInput::EmptyRouteList),
@@ -419,21 +250,18 @@ impl Resolver {
     }
     /// Reports the first malformed proxy field in http, https, all order.
     pub fn explicit(config: &ProxyConfig) -> std::result::Result<Self, ConfigError> {
-        let mut table = Table {
-            origin: TableOrigin::Explicit,
-            ..Table::default()
-        };
+        let mut table = Table::new(crate::bypass::Context::Explicit);
         for &key in RouteSlot::ALL {
-            let Some((_, value)) = key.explicit(config) else {
+            let Some((field, value)) = key.explicit(config) else {
                 continue;
             };
             let proxy =
-                parse_proxy_setting(value).map_err(|source| ConfigError { field: key, source })?;
+                parse_proxy_setting(value).map_err(|source| ConfigError { field, source })?;
             table.proxies.set(key, proxy);
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
         table.bypass.report_skipped(ProxyBypassList::Config);
-        Ok(Self::plain(Kind::Table(Box::new(table))))
+        Ok(Self::plain(Plan::Table(Box::new(table))))
     }
     /// Ask the PAC script at an `http`, `https` or `file` URL. One with a login, or with white
     /// space or control characters in or around it, is no location of a script on any platform.
@@ -488,7 +316,7 @@ impl Resolver {
     #[cfg(feature = "pac")]
     fn fetching_by(&self, policy: crate::TlsPolicy, pac_tls: bool) -> Self {
         let selection = Arc::clone(&self.0.selection);
-        let engine = if selection.scripts.web {
+        let engine = if selection.plan.web() {
             let clock = Arc::clone(&selection.clock);
             Some(Arc::new(selection.options.engine(clock, policy)))
         } else {
@@ -540,68 +368,58 @@ impl Resolver {
     #[cfg(feature = "http-connector")]
     pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {
         Target::would_show_path(url)
-            && self.0.scripts.runs
-            && Target::of_origin(url).is_ok_and(|target| self.0.may_ask_script(&target))
+            && self.0.plan.runs()
+            && Target::of_origin(url).is_ok_and(|target| self.0.plan.for_target(&target).is_some())
     }
 
     /// Whether a proxy with TLS is configured here. One that the system's settings or a
     /// script name is not known before a lookup.
     pub(crate) fn names_https_proxy(&self) -> bool {
         let secure = |proxy: &Proxy| proxy.scheme().secure();
-        let manual = |proxies: &ManualProxies| {
-            RouteSlot::ALL.iter().map(|&key| proxies.get(key)).any(
-                |slot| matches!(slot, ProxySlot::Set(list) if list.as_slice().iter().any(secure)),
-            )
-        };
-        match &self.0.kind {
-            Kind::Fixed(routes) => routes
+        match &self.0.plan {
+            Plan::Fixed(routes) => routes
                 .iter()
                 .flatten()
-                .any(|route| matches!(route, Route::Proxy(proxy) if secure(proxy))),
-            Kind::Table(table) => manual(&table.proxies),
-            Kind::System(system) => {
-                let given = system.given();
-                given.is_some_and(|settings| manual(&settings.proxies))
-            }
-            Kind::Pac(_) => false,
+                .any(|route| matches!(route, Route::Proxy(p) if secure(p))),
+            Plan::Table(table) => table.proxies.names_https(),
+            Plan::System(system) => system
+                .given()
+                .and_then(|s| s.settings.rules().ok())
+                .is_some_and(|s| s.proxies.names_https()),
+            Plan::Pac(_) => false,
         }
     }
-
     async fn select(&self, target: &Target, runner: &Runner) -> Result<Vec<Route>> {
-        let inner = &*self.0;
-        let mut time = self.allowance();
-        let routes = match &inner.kind {
-            Kind::Fixed(routes) => routes.clone().map_err(Error::Invalid)?,
-            Kind::Table(table) => table.proxies.routes(
-                &table.bypass,
-                if table.origin == TableOrigin::Explicit {
-                    crate::bypass::Context::Explicit
-                } else {
-                    crate::bypass::Context::Standalone
-                },
-                target,
-                |_, failure| match failure {
-                    crate::SlotFailure::Variable(problem) => Error::InvalidEnvironment(problem),
-                    _ => Error::Internal(crate::Invariant::TableOrigin),
-                },
-            )?,
-            Kind::Pac(named) => inner
-                .named(named, target, runner, &mut time)
-                .await?
-                .map_err(|(source, why, _)| {
-                    source.failure(crate::PacFailureCause::Unreachable(why))
-                })?,
-            Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
-            Kind::System(_) => match self.settings_with(runner, &mut time).await? {
-                Some(s) => {
-                    let failure = inner.options.failure.unwrap_or_default();
-                    inner.system(s, target, failure, runner, &mut time).await?
-                }
-                None => vec![Route::Direct],
-            },
+        let Some(plan) = self.0.plan.for_target(target) else {
+            return Ok(vec![Route::Direct]);
         };
-        debug_assert!(!routes.is_empty());
-        Ok(routes)
+        let mut time = self.allowance();
+        match plan {
+            Plan::Fixed(routes) => routes.clone().map_err(Error::Invalid),
+            Plan::Table(table) => table
+                .proxies
+                .routes(&table.bypass, table.context, target)
+                .map_err(|(_, p)| Error::InvalidEnvironment(p)),
+            Plan::Pac(stage) => {
+                self.0
+                    .execute(std::slice::from_ref(stage), None, target, runner, &mut time)
+                    .await
+            }
+            Plan::System(_) => match self.settings_with(runner, &mut time).await? {
+                None => Ok(vec![Route::Direct]),
+                Some(snapshot) => {
+                    self.0
+                        .execute(
+                            &snapshot.stages,
+                            Some(&snapshot.settings),
+                            target,
+                            runner,
+                            &mut time,
+                        )
+                        .await
+                }
+            },
+        }
     }
     /// Proxy variables with invalid values, in HTTP, HTTPS, and ALL order.
     /// Reports only the selected variable for each slot, according to
@@ -611,11 +429,11 @@ impl Resolver {
     }
     fn variable_problems(&self) -> impl Iterator<Item = crate::VariableProblem> + '_ {
         RouteSlot::ALL.iter().filter_map(|&slot| {
-            let Kind::Table(table) = &self.0.kind else {
+            let Plan::Table(table) = &self.0.plan else {
                 return None;
             };
             match table.proxies.get(slot) {
-                ProxySlot::Invalid(crate::SlotFailure::Variable(problem)) => Some(*problem),
+                ProxySlot::Invalid(problem) => Some(*problem),
                 _ => None,
             }
         })
@@ -627,8 +445,8 @@ impl Resolver {
         if self.skipped_bypass_entries().is_empty() {
             return None;
         }
-        match &self.0.kind {
-            Kind::Table(table) if table.origin == TableOrigin::Explicit => {
+        match &self.0.plan {
+            Plan::Table(table) if matches!(table.context, crate::bypass::Context::Explicit) => {
                 Some(ProxyBypassList::Config)
             }
             _ => Some(ProxyBypassList::Environment),
@@ -638,174 +456,24 @@ impl Resolver {
     /// Entries ignored while parsing the explicit or environment bypass list.
     /// The entries may contain private host names.
     pub fn skipped_bypass_entries(&self) -> &[crate::SkippedBypass] {
-        match &self.0.kind {
-            Kind::Table(table) => table.bypass.skipped(),
-            Kind::System(system) => system.bypass.skipped(),
-            Kind::Fixed(_) | Kind::Pac(_) => &[],
+        match &self.0.plan {
+            Plan::Table(table) => table.bypass.skipped(),
+            Plan::System(system) => system.bypass.skipped(),
+            Plan::Fixed(_) | Plan::Pac(_) => &[],
         }
     }
 
     /// The system settings in use, read again once they are old enough.
-    pub fn settings(&self) -> Result<Option<SystemSettings>> {
+    pub fn settings(&self) -> Result<Option<Arc<SystemSettings>>> {
         let _caller = self.0.callers.enter()?;
         block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
-            .map(|s| s.map(|s| s.settings))
+            .map(|s| s.map(|s| Arc::clone(&s.settings)))
     }
 }
-impl Inner {
-    /// False if no engine is ever asked to run a script for this target.
-    fn may_ask_script(&self, target: &Target) -> bool {
-        match &self.kind {
-            Kind::Fixed(_) | Kind::Table(_) => false,
-            Kind::Pac(_) => true,
-            Kind::System(system) => !system.bypass.matches(target),
-        }
-    }
-    /// The only way to a script, so that every lookup that asks one checks what
-    /// connections are pooled by.
-    async fn ask(
-        &self,
-        source: &Source,
-        target: &Target,
-        runner: &Runner,
-        time: &mut Allowance,
-    ) -> Result<Pac> {
-        debug_assert!(
-            source.kind().backend() == Backend::Missing
-                || (self.scripts.runs && self.may_ask_script(target)),
-            "{target:?}"
-        );
-        self.engine
-            .as_ref()
-            .ok_or(Error::MissingEngine)?
-            .evaluate(source, target, runner, time)
-            .await
-    }
-    /// The routes of a script that somebody named, or why there is no way to it.
-    async fn named(
-        &self,
-        named: &Named,
-        target: &Target,
-        runner: &Runner,
-        time: &mut Allowance,
-    ) -> Result<
-        std::result::Result<
-            Vec<Route>,
-            (
-                crate::PacDiscovery,
-                crate::PacUnreachable,
-                crate::pac::Generation,
-            ),
-        >,
-    > {
-        let source = named.checked()?;
-        match self.ask(source, target, runner, time).await? {
-            Pac::Routes(routes) => Ok(Ok(routes)),
-            Pac::Unreachable(why, generation) => Ok(Err((source.discovery(), why, generation))),
-            #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-            Pac::Absent(_) => Err(Error::Internal(crate::Invariant::NamedSearch)),
-        }
-    }
-    /// Preserve why the network supplied no routes until the fallback is known.
-    async fn detected(
-        &self,
-        settings: &SystemSettings,
-        target: &Target,
-        runner: &Runner,
-        time: &mut Allowance,
-    ) -> Result<Pac> {
-        #[cfg(target_os = "macos")]
-        let source = match &settings.apple_discovery {
-            None => Source::Detect,
-            Some(Ok(url)) => Source::Apple(url.clone()),
-            Some(Err(())) => {
-                return Err(Source::Detect.native_failure(crate::NativePacFailure::ScriptLocation));
-            }
-        };
-        #[cfg(not(target_os = "macos"))]
-        let source = {
-            let _ = settings;
-            Source::Detect
-        };
-        self.ask(&source, target, runner, time).await
-    }
-    async fn system(
-        &self,
-        Snapshot {
-            settings: s,
-            named,
-            generation,
-            named_generation,
-        }: Snapshot,
-        target: &Target,
-        failure: PacFailure,
-        runner: &Runner,
-        time: &mut Allowance,
-    ) -> Result<Vec<Route>> {
-        use straumr_diagnostics::{
-            DiscoveryAction as Action, DiscoveryCause as Why, DiscoveryStage as Stage,
-        };
-        let origin = Some(s.origin.into());
-        if s.auto_detect {
-            let action = if named.is_some() {
-                Action::TryNamed
-            } else {
-                Action::UseManualSettings
-            };
-            match self.detected(&s, target, runner, time).await {
-                Ok(Pac::Routes(routes)) => return Ok(routes),
-                Err(Error::MissingEngine) => {
-                    generation.tell(origin, Stage::Automatic, None, Why::MissingEngine, action);
-                }
-                Ok(Pac::Unreachable(why, load)) => generation.for_failure(&why, &load).tell(
-                    origin,
-                    Stage::Automatic,
-                    None,
-                    crate::pac::unreachable_cause(&why, Stage::Automatic),
-                    action,
-                ),
-                #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-                Ok(Pac::Absent(load)) => match load.missed {
-                    Some((stage, index)) => {
-                        load.tell(origin, stage, Some(index), Why::Unreachable, action);
-                    }
-                    None => load.tell(origin, Stage::Automatic, None, Why::Empty, action),
-                },
-                Err(e) => return Err(e),
-            }
-        }
-        if let Some(named) = named {
-            let named = named.map_err(|origin| {
-                Error::InvalidSystemSettings(crate::SystemProblem::new(
-                    origin,
-                    crate::SettingField::Pac,
-                ))
-            })?;
-            match self.named(&named, target, runner, time).await? {
-                Ok(routes) => return Ok(routes),
-                Err((source, why, _)) if failure == PacFailure::Error => {
-                    return Err(source.failure(crate::PacFailureCause::Unreachable(why)));
-                }
-                Err((_, why, load)) => named_generation.for_failure(&why, &load).tell(
-                    origin,
-                    Stage::Named,
-                    None,
-                    crate::pac::unreachable_cause(&why, Stage::Named),
-                    Action::UseManualSettings,
-                ),
-            }
-        }
-        // The environment bypass was already applied, including its
-        // loopback policy. Only explicit system exceptions remain.
-        s.after_environment(target)
-    }
-}
-
 #[derive(Default)]
 struct Options {
     desktop_issues: Vec<crate::DesktopIssue>,
-    custom_environment: bool,
-    requested_source: Option<SourceKind>,
+    ignored: Vec<ConfigOption>,
     refresh: Option<Duration>,
     failure_ttl: Option<Duration>,
     failure: Option<PacFailure>,
@@ -828,16 +496,13 @@ impl Options {
         self.failure_ttl
             .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)
     }
-    fn build(mut self, kind: Kind) -> Resolver {
-        let scripts = Scripts::for_kind(&kind);
-        let desktop = self.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop
-            && matches!(&kind, Kind::System(system) if system.given().is_none());
-        if !(desktop || scripts.helpers) {
+    fn build(mut self, plan: Plan) -> Resolver {
+        if !plan.helpers() {
             self.helpers.discard();
         }
         let system = || straumr_http::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
-        let engine = scripts.runs.then(|| {
+        let engine = plan.runs().then(|| {
             Arc::new(self.engine(
                 #[cfg(feature = "pac")]
                 Arc::clone(&clock),
@@ -850,8 +515,7 @@ impl Options {
             #[cfg(feature = "pac")]
             pac_tls: false,
             selection: Arc::new(Selection {
-                scripts,
-                kind,
+                plan,
                 callers: Default::default(),
                 apart: Runner::apart(),
                 clock,
@@ -887,15 +551,22 @@ enum SourceKind {
 }
 
 /// Where to look when no proxy variable is set. The default is Desktop.
+#[derive(Default)]
 pub enum SettingsSource {
+    #[default]
     Desktop,
     Disabled,
-    Fixed(Box<SystemSettings>),
+    Fixed(SystemSettings),
     Reader(Arc<SettingsReader>),
 }
 impl From<SystemSettings> for SettingsSource {
     fn from(settings: SystemSettings) -> Self {
-        Self::Fixed(Box::new(settings))
+        Self::Fixed(settings)
+    }
+}
+impl From<crate::SystemRules> for SettingsSource {
+    fn from(rules: crate::SystemRules) -> Self {
+        Self::Fixed(rules.into())
     }
 }
 impl SettingsSource {
@@ -926,7 +597,7 @@ impl SettingsSource {
 #[must_use]
 pub struct ResolverBuilder {
     environment: Option<Variables>,
-    source: SettingsSource,
+    source: Option<SettingsSource>,
     options: Options,
 }
 /// Effective times for settings and script discovery.
@@ -966,7 +637,6 @@ impl ResolverBuilder {
         vars: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
         let vars = vars.into_iter().map(|(k, v)| (k.into(), v.into()));
-        self.options.custom_environment = true;
         self.environment = Some(hold_variables(vars));
         self
     }
@@ -1004,8 +674,7 @@ impl ResolverBuilder {
     /// Replace the previous source. Accepts fixed [`SystemSettings`] directly.
     /// Any proxy variable still takes precedence, including a malformed one.
     pub fn settings(mut self, source: impl Into<SettingsSource>) -> Self {
-        self.source = source.into();
-        self.options.requested_source = Some(self.source.kind());
+        self.source = Some(source.into());
         self
     }
 
@@ -1071,19 +740,26 @@ impl ResolverBuilder {
     /// Use only this script, with the selected clock, login defaults and budgets.
     /// Environment bypass and system fallback do not apply.
     pub fn pac_url(self, url: &str) -> Resolver {
-        self.options.build(Kind::Pac(Named::location(url)))
+        self.script(PacSource::url(url))
     }
 
     /// Use only this inline script with the selected runtime options.
     pub fn pac_script(self, text: &str) -> Resolver {
-        self.options.build(Kind::Pac(Named::text(text)))
+        self.script(PacSource::inline(text))
+    }
+    fn script(mut self, source: PacSource) -> Resolver {
+        if self.source.is_some() {
+            self.options.ignored.push(ConfigOption::Settings);
+        }
+        if self.environment.is_some() {
+            self.options.ignored.push(ConfigOption::Environment);
+        }
+        self.options.build(Plan::Pac(Stage::named(source, None)))
     }
 
     /// Nothing is read from the system until the first lookup.
     pub fn build(self) -> Resolver {
-        let options = self.options;
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let mut options = options;
+        let mut options = self.options;
         let session = EnvironmentSnapshot::process();
         #[cfg(all(unix, not(target_os = "macos")))]
         if !options.helpers.is_pinned() {
@@ -1094,42 +770,57 @@ impl ResolverBuilder {
         });
         let table = environment(&vars);
         table.bypass.report_skipped(ProxyBypassList::Environment);
-        let kind = if !table.proxies.is_empty() || matches!(self.source, SettingsSource::Disabled) {
-            Kind::Table(Box::new(table))
+        let shadowed = !table.proxies.is_empty();
+        if shadowed
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| !matches!(s, SettingsSource::Disabled))
+        {
+            options.ignored.push(ConfigOption::Settings);
+        }
+        let source = if shadowed {
+            SettingsSource::Disabled
         } else {
-            let live = |reader| Settings::Live {
-                reader,
-                read: crate::locks::SettingsLock::default(),
-                news: Arc::default(),
-            };
-            let source = match self.source {
-                SettingsSource::Disabled => unreachable!("handled with the environment"),
-                SettingsSource::Fixed(s) => {
-                    let list = ProxyBypassList::System(s.origin.into());
-                    s.bypass.report_skipped(list);
-                    Settings::Fixed(Box::new(Snapshot::new(*s)))
-                }
-                SettingsSource::Reader(reader) => live(reader),
-                SettingsSource::Desktop => {
-                    #[cfg(all(unix, not(target_os = "macos")))]
-                    {
-                        let desktop = crate::input::DesktopEnvironment::from_snapshot(vars);
-                        options.desktop_issues = desktop.issues.clone();
-                        let helpers = options.helpers.clone();
-                        live(Arc::new(move |end| {
-                            crate::system::read_posix(end, &desktop, &helpers)
-                        }))
-                    }
-                    #[cfg(not(all(unix, not(target_os = "macos"))))]
-                    live(Arc::new(SystemSettings::read))
-                }
-            };
-            Kind::System(Box::new(System {
-                bypass: table.bypass,
-                source,
-            }))
+            self.source.unwrap_or_default()
         };
-        options.build(kind)
+        let selected = source.kind();
+        let live = |reader| Settings::Live {
+            selected,
+            reader,
+            read: Default::default(),
+            news: Arc::default(),
+        };
+        let source = match source {
+            SettingsSource::Disabled => return options.build(Plan::Table(Box::new(table))),
+            SettingsSource::Fixed(s) => {
+                if let Ok(rules) = s.rules() {
+                    rules
+                        .bypass
+                        .report_skipped(ProxyBypassList::System(rules.origin.into()));
+                }
+                Settings::Fixed(Snapshot::new(s, options.failure.unwrap_or_default()))
+            }
+            SettingsSource::Reader(reader) => live(reader),
+            SettingsSource::Desktop => {
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    let desktop = crate::input::DesktopEnvironment::from_snapshot(vars);
+                    options.desktop_issues = desktop.issues.clone();
+                    let helpers = options.helpers.clone();
+                    live(Arc::new(move |end| {
+                        crate::system::read_posix(end, &desktop, &helpers)
+                    }))
+                }
+                #[cfg(not(all(unix, not(target_os = "macos"))))]
+                live(Arc::new(SystemSettings::read))
+            }
+        };
+        let plan = Plan::System(Box::new(System {
+            bypass: table.bypass,
+            source,
+        }));
+        options.build(plan)
     }
 }
 

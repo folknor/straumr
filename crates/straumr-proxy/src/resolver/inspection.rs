@@ -48,8 +48,7 @@ pub enum ConfigIssue {
 impl fmt::Debug for Options {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Options");
-        d.field("requested_source", &self.requested_source)
-            .field("custom_clock", &self.clock.is_some())
+        d.field("custom_clock", &self.clock.is_some())
             .field("lookup_timeout", &self.lookup_timeout())
             .field("refresh", &self.refresh())
             .field("settings_failure_ttl", &self.failure_ttl())
@@ -68,7 +67,7 @@ impl fmt::Debug for ResolverBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolverBuilder")
             .field("custom_environment", &self.environment.is_some())
-            .field("source", &self.source.kind())
+            .field("source", &self.source.as_ref().map(SettingsSource::kind))
             .field("requested", &self.options)
             .finish()
     }
@@ -78,17 +77,17 @@ impl fmt::Debug for Resolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Resolver");
         let options = &self.0.options;
-        match &self.0.kind {
-            Kind::Fixed(routes) => {
+        match &self.0.plan {
+            Plan::Fixed(routes) => {
                 d.field("fixed_routes", &routes.as_ref().map_or(0, Vec::len));
             }
-            Kind::Pac(source) => {
+            Plan::Pac(source) => {
                 d.field("pac", source);
             }
-            Kind::Table(t) => {
+            Plan::Table(t) => {
                 d.field(
                     "source",
-                    &if t.origin == TableOrigin::Explicit {
+                    &if matches!(t.context, crate::bypass::Context::Explicit) {
                         "explicit"
                     } else {
                         "environment"
@@ -98,18 +97,16 @@ impl fmt::Debug for Resolver {
                 .field("invalid_variables", &self.variable_problems().count());
                 slots(&mut d, &t.proxies);
             }
-            Kind::System(s) => {
-                d.field(
-                    "source",
-                    &options.requested_source.unwrap_or(SourceKind::Desktop),
-                )
-                .field("bypass", &s.bypass);
-                if let Some(given) = s.given() {
-                    d.field("origin", &given.origin)
-                        .field("auto_detect", &given.auto_detect)
-                        .field("pac", &given.pac)
-                        .field("system_bypass", &given.bypass);
-                    slots(&mut d, &given.proxies);
+            Plan::System(s) => {
+                d.field("source", &self.0.plan.live().unwrap_or(SourceKind::Fixed))
+                    .field("bypass", &s.bypass);
+                if let Some(snapshot) = s.given() {
+                    d.field("origin", &snapshot.settings.origin())
+                        .field("stages", &snapshot.stages);
+                    if let Ok(rules) = snapshot.settings.rules() {
+                        d.field("system_bypass", &rules.bypass);
+                        slots(&mut d, &rules.proxies);
+                    }
                 }
             }
         }
@@ -121,11 +118,11 @@ impl fmt::Debug for Resolver {
     }
 }
 
-fn fields(proxies: &ManualProxies) -> impl Iterator<Item = (RouteSlot, &ProxySlot)> {
+fn fields<F>(proxies: &ManualProxies<F>) -> impl Iterator<Item = (RouteSlot, &ProxySlot<F>)> {
     RouteSlot::ALL.iter().map(|&key| (key, proxies.get(key)))
 }
 
-fn slots(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies) {
+fn slots<F>(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies<F>) {
     for (name, slot) in fields(proxies) {
         match slot {
             ProxySlot::Unset => d.field(name.field(), &0),
@@ -135,27 +132,15 @@ fn slots(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies) {
     }
 }
 
-fn location(url: &str, issues: &mut Vec<ConfigIssue>) {
-    if crate::pac::location(url, ScriptKind::Location.backend()).is_none() {
-        issues.push(ConfigIssue::InvalidPacLocation);
-    }
-}
-fn inline(text: &str, issues: &mut Vec<ConfigIssue>) {
-    if ScriptKind::Text.backend() == Backend::Portable && !crate::pac::inline_fits(text) {
-        issues.push(ConfigIssue::InlineScriptTooLong);
-    }
-}
-
-fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
+fn settings(snapshot: &Snapshot, issues: &mut Vec<ConfigIssue>) {
+    let s = match snapshot.settings.rules() {
+        Ok(s) => s,
+        Err(p) => {
+            issues.push(ConfigIssue::Unreadable(p));
+            return;
+        }
+    };
     let origin = s.origin;
-    if let Some(cause) = s.source_problem {
-        issues.push(ConfigIssue::Unreadable(crate::SystemProblem {
-            origin,
-            field: crate::SettingField::Source,
-            cause,
-            index: None,
-        }));
-    }
     for (field, slot) in fields(&s.proxies) {
         if let ProxySlot::Invalid(problem) = slot {
             issues.push(ConfigIssue::Unreadable(crate::SystemProblem::slot(
@@ -167,20 +152,8 @@ fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
     if count != 0 {
         issues.push(ConfigIssue::SkippedSystemBypass { origin, count });
     }
-    if let Some(PacSource::Location(url)) = &s.pac {
-        location(url, issues);
-    }
-    if matches!(s.pac, Some(PacSource::Unreadable)) {
-        issues.push(ConfigIssue::Unreadable(crate::SystemProblem::new(
-            origin,
-            crate::SettingField::Pac,
-        )));
-    }
-    if let Some(PacSource::Text(text)) = &s.pac {
-        inline(text, issues);
-    }
-    if Scripts::settings(s).missing {
-        issues.push(ConfigIssue::MissingPacEngine);
+    for stage in &snapshot.stages {
+        stage.inspect(issues);
     }
 }
 
@@ -213,54 +186,25 @@ impl Resolver {
         if o.logins.duplicates != 0 {
             issues.push(ShadowedLogins(o.logins.duplicates));
         }
-        let mut live = false;
-        let scripts = &self.0.scripts;
-        match &self.0.kind {
-            Kind::Fixed(routes) => {
-                if routes.is_err() {
-                    issues.push(EmptyRoutes);
+        issues.extend(o.ignored.iter().copied().map(Ignored));
+        let plan = &self.0.plan;
+        match plan {
+            Plan::Fixed(Err(_)) => issues.push(EmptyRoutes),
+            Plan::Pac(stage) => stage.inspect(&mut issues),
+            Plan::System(system) => {
+                if let Some(snapshot) = system.given() {
+                    settings(snapshot, &mut issues);
                 }
             }
-            Kind::Pac(source) => {
-                if o.requested_source.is_some() {
-                    issues.push(Ignored(ConfigOption::Settings));
-                }
-                if o.custom_environment {
-                    issues.push(Ignored(ConfigOption::Environment));
-                }
-                match source {
-                    Named::Location(None) => issues.push(InvalidPacLocation),
-                    Named::Text(None) => issues.push(InlineScriptTooLong),
-                    Named::Location(Some(_)) | Named::Text(Some(_)) => {}
-                }
-                if scripts.missing {
-                    issues.push(MissingPacEngine);
-                }
-            }
-            Kind::Table(_) => {
-                if let Some(source) = o.requested_source
-                    && source != SourceKind::Disabled
-                {
-                    issues.push(Ignored(ConfigOption::Settings));
-                }
-            }
-            Kind::System(system) => {
-                if let Some(s) = system.given() {
-                    settings(s, &mut issues);
-                } else {
-                    live = true;
-                }
-            }
+            Plan::Fixed(Ok(_)) | Plan::Table(_) => {}
         }
-        let lookup = live || scripts.runs;
-        // The desktop is read through them, and a lease for a search of our own.
+        let live = plan.live().is_some();
+        let lookup = live || plan.runs();
         issues.extend(o.desktop_issues.iter().copied().map(Desktop));
-        let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
-        if cfg!(not(any(unix, windows))) && live && desktop {
+        if cfg!(not(any(unix, windows))) && plan.live() == Some(SourceKind::Desktop) {
             issues.push(UnsupportedDesktop);
         }
-        let helpers =
-            cfg!(all(unix, not(target_os = "macos"))) && (live && desktop || scripts.helpers);
+        let helpers = plan.helpers();
         if helpers && o.helpers.unavailable() {
             issues.push(MissingHelperPath);
         }
@@ -278,12 +222,12 @@ impl Resolver {
             ),
             (
                 o.failure.is_some(),
-                scripts.fallback,
+                plan.uses().any(|u| u.fallback()),
                 ConfigOption::PacFailure,
             ),
             (
                 o.auto_logon.is_some(),
-                scripts.auto_logon,
+                plan.uses().any(|u| u.backend == Backend::WinHttp),
                 ConfigOption::PacAutoLogon,
             ),
             (
@@ -300,12 +244,12 @@ impl Resolver {
             issues.push(ZeroTimeout(ConfigOption::LookupTimeout));
         }
         #[cfg(feature = "pac")]
-        if self.0.pac_tls && !scripts.web {
+        if self.0.pac_tls && !plan.web() {
             issues.push(Ignored(ConfigOption::PacTls));
         }
         #[cfg(feature = "pac")]
         if let Some(tuning) = &o.pac_tuning {
-            if !scripts.portable {
+            if !plan.uses().any(|u| u.backend == Backend::Portable) {
                 issues.push(Ignored(ConfigOption::PacTuning));
             } else if tuning.script.dns_timeout.is_zero() {
                 issues.push(ZeroTimeout(ConfigOption::DnsTimeout));
@@ -320,8 +264,12 @@ impl Resolver {
     /// The second result preserves the error from this read, alongside all static issues.
     pub fn validate_with_settings(&self) -> (Vec<ConfigIssue>, Result<()>) {
         let mut issues = self.validate();
-        if matches!(&self.0.kind,Kind::System(s) if s.given().is_none()) {
-            match self.settings() {
+        if self.0.plan.live().is_some() {
+            let _caller = match self.0.callers.enter() {
+                Ok(c) => c,
+                Err(e) => return (issues, Err(e)),
+            };
+            match block_on(self.settings_with(&Runner::Caller, &mut self.allowance())) {
                 Ok(Some(s)) => settings(&s, &mut issues),
                 Ok(None) => {}
                 Err(error) => return (issues, Err(error)),

@@ -8,7 +8,7 @@
 use std::sync::{Arc, LazyLock};
 use straumr_proxy::{
     Credentials, Handshake, Limits, LoginPolicy, LoginProvider, Ntlm, Origin, Proxy, ProxyConfig,
-    ProxySlot, Resolver, Route, Scheme, SettingsSource, Step, SystemSettings, Target,
+    ProxySlot, Resolver, Route, Scheme, SettingsSource, Step, SystemRules, Target,
     straumr_crypto::{
         hash::{
             Digest, Hmac, HmacKey,
@@ -301,6 +301,23 @@ fn discoveries() -> Vec<Discovery> {
     };
     vec![
         (
+            "script sources",
+            Box::new(|| {
+                let mut rules = SystemRules::new(Origin::Application);
+                rules.pac = Some(straumr_proxy::PacSource::url(
+                    "https://pac.test/script?token=correct-horse-battery-staple-9731",
+                ));
+                let resolver = Resolver::builder()
+                    .environment([("", ""); 0])
+                    .settings(rules)
+                    .build();
+                let _ = resolver.settings().unwrap();
+                drop(resolver);
+                drop(Resolver::pac_url(url("http")));
+                drop(Resolver::pac_script(PASSWORD));
+            }),
+        ),
+        (
             "variables",
             Box::new(move || {
                 let vars = [
@@ -351,7 +368,7 @@ fn discoveries() -> Vec<Discovery> {
         (
             "settings and a default login",
             Box::new(move || {
-                let mut settings = SystemSettings::new(Origin::Application);
+                let mut settings = SystemRules::new(Origin::Application);
                 let proxy = Proxy::parse("http://127.0.0.1:3128").unwrap();
                 settings.proxies.http = ProxySlot::from(proxy);
                 let resolver = Resolver::builder()

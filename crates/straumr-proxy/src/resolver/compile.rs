@@ -1,8 +1,8 @@
 //! Compilation of manual proxy inputs.
 use super::*;
-pub(super) fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
+pub(super) fn parse_proxy_setting(value: &str) -> Result<ProxySlot<crate::VariableProblem>> {
     if value.trim().is_empty() {
-        Ok(ProxySlot::default())
+        Ok(ProxySlot::Unset)
     } else {
         Proxy::parse(value).map(ProxySlot::from)
     }
@@ -10,7 +10,7 @@ pub(super) fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
 
 pub(super) fn environment(vars: &EnvironmentSnapshot) -> Table {
     let get = |name: &str| vars.proxy(name);
-    let mut table = Table::default();
+    let mut table = Table::new(crate::bypass::Context::Standalone);
     for &slot in RouteSlot::ALL {
         let Some(variable) = slot.variable() else {
             continue;
@@ -23,16 +23,17 @@ pub(super) fn environment(vars: &EnvironmentSnapshot) -> Table {
                     let name = key.to_str().expect("matched ASCII key");
                     let variable =
                         ProxyVariable::matched(slot, name).expect("matched environment variable");
-                    ProxySlot::Invalid(crate::SlotFailure::Variable(crate::VariableProblem {
+                    ProxySlot::Invalid(crate::VariableProblem {
                         variable,
                         slot,
                         cause,
-                    }))
+                    })
                 });
             table.proxies.set(slot, proxy);
         }
     }
-    let list = get("NO_PROXY").map(|(_, v)| String::from_utf8_lossy(v));
-    table.bypass = Bypass::parse(&list.unwrap_or_default(), Dialect::NoProxy);
+    if let Some((_, bytes)) = get("NO_PROXY") {
+        table.bypass = Bypass::bytes(bytes, Dialect::NoProxy);
+    }
     table
 }

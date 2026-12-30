@@ -6,9 +6,8 @@ use super::{
     native_pac::{self, Outcome},
 };
 use crate::{
-    Error, NativePacFailure, NativeSettingsFailure, Result, Route, Scheme, Target,
+    Error, NativePacFailure, NativeSettingsFailure, Result, Route, Target,
     pac::{Pac, Source},
-    proxy::Vocabulary,
     secret::SecretText,
     work::aside::{Unanswered, aside},
 };
@@ -188,17 +187,16 @@ unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
             if is(kCFProxyTypeNone) {
                 return Ok(Route::Direct);
             }
-            let word = if is(kCFProxyTypeHTTP) {
-                "http"
+            let slot = if is(kCFProxyTypeHTTP) {
+                crate::RouteSlot::Http
             } else if is(kCFProxyTypeHTTPS) {
-                "https"
+                crate::RouteSlot::Https
             } else if is(kCFProxyTypeSOCKS) {
-                "socks"
+                crate::RouteSlot::Fallback
             } else {
                 return Err(PacRejection::Unsupported);
             };
-            let scheme = Scheme::from_vocabulary(word, Vocabulary::CfNetwork)
-                .ok_or(PacRejection::Unsupported)?;
+            let scheme = crate::Origin::MacOs.default_scheme(slot);
             let mut port = 0i32;
             let number = CFDictionaryGetValue(entry, kCFProxyPortNumberKey);
             if !number.is_null()
@@ -632,7 +630,10 @@ mod tests {
         let server = serving("200 OK", SHOWS);
         let sources = [
             ("text", text_script(SHOWS)),
-            ("location", Source::Location(location(&server))),
+            (
+                "location",
+                Source::Location(location(&server).as_str().into()),
+            ),
         ];
         let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:x}")).collect() };
         let budget = || Cutoff::after(std::sync::Arc::new(SystemClock), BUDGET);
@@ -815,7 +816,7 @@ mod tests {
         let mut controls = Vec::new();
         let mut differences = Vec::new();
         for (scheme, port) in [("http", PORT), ("https", PORT + 1)] {
-            let proxy = Route::Proxy(Proxy::new(Scheme::Http, "proxy.test", port).unwrap());
+            let proxy = Route::Proxy(Proxy::new(crate::Scheme::Http, "proxy.test", port).unwrap());
             for exception in [
                 "*.example.com",
                 ".example.com",
@@ -868,6 +869,6 @@ mod tests {
     #[test]
     fn discovery_names_a_script() {
         let script = native_pac::discovered(&settings().unwrap()).unwrap();
-        assert!(url(&script).is_some(), "{script}");
+        assert!(url(&script).is_some());
     }
 }

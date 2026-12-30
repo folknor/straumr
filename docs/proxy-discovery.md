@@ -68,10 +68,24 @@ tried again at once), change PAC fallback
 ### Checking startup settings
 
 Each call to `ResolverBuilder::settings` replaces the previous source. Pass a
-`SystemSettings` value directly, or choose `SettingsSource::Desktop` (the default),
+`SystemRules` or `SystemSettings` value directly, or choose `SettingsSource::Desktop` (the default),
 `SettingsSource::Disabled` or `SettingsSource::reader(read)`. A reader receives
 the cutoff for the whole read and must honour it. Environment proxy variables
 still take precedence. Fixed settings skip the read cache and can still select PAC.
+
+Start with `SystemRules::new(Origin::Application)`. Set `discovery` to
+`Discovery::Search` for automatic discovery and `pac` to `Some(PacSource::url(url))`
+or `Some(PacSource::inline(text))` for a named script. An invalid script keeps
+its place in the lookup order and fails when selected. The manual proxy slots
+and their bypass list come last. A reader can return `Ok(Some(rules.into()))`
+or `Ok(Some(SystemSettings::Unreadable { origin, cause }))` when a selected
+source is unreadable. `Resolver::settings()` returns a shared `Arc<SystemSettings>`
+when a snapshot exists. Inspect it with `settings.rules()`.
+
+Each successful read compiles one shared plan. An environment bypass is checked
+before reading settings or asking a script. Inspection, diagnostics and lookup
+use the same stages. Connection pooling accounts for every script a future read
+could select.
 
 Call `ProxyConnector::validate()` for a list of `ConfigIssue` values. It checks
 the resolver snapshot and connector timeout without running a reader. Use
@@ -188,7 +202,8 @@ neither is used.
 
 A non-UTF-8 or unparseable proxy endpoint marks that slot unreadable and fails
 every target that selects it, even when `ALL_PROXY` is valid. In `NO_PROXY`,
-invalid UTF-8 is replaced with U+FFFD before the individual entries are parsed.
+each entry is decoded separately. A damaged entry counts as unreadable,
+even when it contains a wildcard. Other complete entries still apply.
 
 `NO_PROXY` is a comma- or whitespace-separated list of bypass rules:
 
@@ -221,8 +236,15 @@ can be inspected via `Resolver::skipped_bypass_entries()`. When entries were
 skipped, `Resolver::skipped_bypass_source()` identifies `NO_PROXY` or
 `ProxyConfig.no_proxy`.
 
+The same rule applies to individual desktop exceptions, including KDE variables,
+GNOME strings with invalid escapes and macOS array items. When the boundaries
+of a GNOME list are lost, the entire list counts as one unreadable entry.
+An exception recovered from a damaged system list cannot override an unreadable
+proxy slot. Failures decoding a whole settings source still fail the read,
+including an unpaired UTF-16 surrogate in Windows Internet Options.
+
 `Resolver::explicit` returns a `ConfigError` for a malformed proxy endpoint.
-Its `field` is the first failing `RouteSlot` in order (`Http`, `Https`, `Fallback` for `all`).
+Its `field` is the first failing `ConfigField` in order (`Http`, `Https`, `All`).
 Its `source` preserves the parse error.
 
 `ProxyConfig::http`, `https` and `all` are of the type `SecretText`, made with `into()` from a
@@ -410,7 +432,7 @@ reaps every child itself, as with `waitpid(-1)`, whenever it is faster. Without 
 whether what the helper printed is all of it, so reading the settings fails with
 `SettingsProgramFailure::Reaped`, and never leads to a direct connection. Such an application has
 to give the settings itself, with `SettingsSource::reader` or as fixed settings, and to
-leave `auto_detect` off in them, since a search with WPAD runs `nmcli`.
+leave `discovery` set to `Discovery::Off`, since a search with WPAD runs `nmcli`.
 
 An unknown proxy mode in GNOME, MATE, KDE, or NetworkManager fails every target with
 `Error::InvalidSystemSettings` rather than going direct.
@@ -482,7 +504,7 @@ case-insensitive) picks which desktop to consult before NetworkManager:
 - `KDE` anywhere in the list checks KDE, then NetworkManager.
 - Any other non-empty value checks GNOME's settings, then NetworkManager. MATE
   has no proxy settings of its own: its network settings change GNOME's, and
-  `SystemSettings::origin` is `Origin::Gnome` there too.
+  `SystemSettings::origin()` returns `Origin::Gnome` there too.
 - If `XDG_CURRENT_DESKTOP` is unset or empty, GNOME's settings, KDE, and
   NetworkManager are checked in that order.
 
@@ -567,14 +589,19 @@ The event identifies the search stage, candidate position if available, and the
 fallback action. Cached results share one report. An empty search is debug-level,
 and a missing engine or an unreachable script produces a warning.
 
-What is a location of a script does not depend on the platform or on the features. A URL with a user
-or a password is none, and neither is text with white space or control characters, also around the
-URL. `Resolver::validate` reports it as `ConfigIssue::InvalidPacLocation`, and lookups fail instead of
+Write a web location with `http://` or `https://`, a host, and valid percent
+escapes. Discovery accepts only web locations. A configured script may also use
+a `file:` URL. A URL with user information, whitespace or control characters
+anywhere, including around it, is invalid. `Resolver::validate` reports it as `ConfigIssue::InvalidPacLocation`, and lookups fail instead of
 going on without the script. The portable engine never sends such a login, and Windows and macOS get
 the text as it was written, where a URL parser would drop some of these characters. Write a space
 as `%20`.
 
-A script given as text (`Resolver::pac_script`, `PacSource::Text`) is run by
+The resolver and its script cache share the original spelling and inline text.
+The last owner wipes their storage. This does not cover copies made before
+configuration or inside the HTTP client, JavaScript engine or operating system.
+
+A script given as text (`Resolver::pac_script`, `PacSource::inline`) is run by
 CFNetwork on macOS, also with the `pac` feature on. On every other platform,
 Windows included, it requires `pac`. Without it the lookup fails with
 `Error::MissingEngine`.
@@ -826,8 +853,8 @@ script or its name does not resolve, and finishes with no script found when no c
 
 On networks with blackholed `wpad` hosts or wildcard DNS that returns `400`,
 `403`, or an HTTPS redirect with a mismatched certificate, turn off automatic
-discovery in the machine's settings or set `SystemSettings::auto_detect` to
-`false`.
+discovery in the machine's settings or set `SystemRules::discovery` to
+`Discovery::Off`.
 
 ## Tunnels, HTTP forwarding, and failover
 
@@ -954,7 +981,7 @@ It is so if the resolver:
   loopback. The settings can name a script the next time they are read, so this
   holds even while they name none. Settings given with
   `ResolverBuilder::settings` do not change, and count only if they have a
-  script or `auto_detect`.
+  usable script or automatic discovery with an available engine.
 
 That holds also on macOS, where CFNetwork does not show the path to the
 script: each path is looked up, and all of them have the same answer.

@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn policies_are_checked_for_what_is_known_without_a_lookup() {
-        use crate::{Origin, Proxy, ProxyConfig, ProxySlot, Resolver, Route, SystemSettings};
+        use crate::{Origin, Proxy, ProxyConfig, ProxySlot, Resolver, Route, SystemRules};
         let unusable = || {
             TlsPolicy::custom(|_, _| panic!("there is no target yet"))
                 .with_client_policy(Default::default())
@@ -559,7 +559,7 @@ mod tests {
             Resolver::explicit(&config).unwrap()
         };
         let given = |url: &str| {
-            let mut settings = SystemSettings::new(Origin::Application);
+            let mut settings = SystemRules::new(Origin::Application);
             settings.proxies.fallback = ProxySlot::from(proxy(url));
             let environment = [("", ""); 0];
             let resolver = Resolver::builder().environment(environment);

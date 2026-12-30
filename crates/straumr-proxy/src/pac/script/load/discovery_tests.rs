@@ -192,7 +192,7 @@ fn an_answer_is_judged_by_who_named_the_address() {
         }
         // A script that somebody named is judged as a leased one.
         let (budget, runtime) = within(SCRIPT_TIME);
-        let loaded = load_from(&Source::Location(url), &budget, &runtime);
+        let loaded = load_from(&Source::Location(url.as_str().into()), &budget, &runtime);
         assert_eq!(verdict(&loaded), *leased, "{path}");
     }
 }

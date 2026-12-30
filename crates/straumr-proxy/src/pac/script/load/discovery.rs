@@ -4,15 +4,17 @@ use super::super::{
     document::{FetchFailure, decode, fetch},
 };
 use super::{Cause, Judged, Loaded, Runtime, ScriptFailure, load_text};
-use crate::{
-    PacFetchFailure, PacUnreachable, TlsPolicy,
-    pac::wpad::{self, Candidate},
-};
+use crate::{PacFetchFailure, PacUnreachable, TlsPolicy, pac::wpad};
 use std::sync::Arc;
 use straumr_time::Cutoff;
 /// Somebody said that the script is there: the settings, the application or
 /// the lease of this network.
-pub(super) fn load_named(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
+pub(super) fn load_named(
+    url: &crate::ScriptLocation,
+    budget: &Cutoff,
+    runtime: &Runtime,
+    tls: &TlsPolicy,
+) -> Loaded {
     match fetch(url, budget, tls, runtime) {
         Ok(document) => match decode(document.bytes) {
             Ok(text) => load_text(&text, budget, runtime),
@@ -41,12 +43,14 @@ pub(in crate::pac::script) fn search(
             Err(why) => (None, Loaded::failed(Cause::Discovery(why))),
             Ok(candidate) => {
                 let at = candidate.at();
-                let loaded = match candidate {
-                    Candidate::Lease(place) if !wpad::fetchable(place.url()) => {
-                        Loaded::failed(Cause::Fetch(PacFetchFailure::Location))
-                    }
-                    Candidate::Lease(place) => load_named(place.url(), budget, runtime, tls),
-                    Candidate::Guess(place) => load_guessed(place.url(), budget, runtime, tls),
+                let loaded = match candidate.url() {
+                    None => Loaded::failed(Cause::Fetch(PacFetchFailure::Location)),
+                    Some(url) => match at {
+                        crate::WpadCandidate::Lease { .. } => load_named(url, budget, runtime, tls),
+                        crate::WpadCandidate::Guess { .. } => {
+                            load_guessed(url, budget, runtime, tls)
+                        }
+                    },
                 };
                 (Some(at), loaded)
             }
@@ -115,7 +119,12 @@ pub(in crate::pac::script) fn search(
 /// nothing to do with one. `Absent` if it says so, or gives something
 /// else, also at the end of a redirect: a host that takes every name sends
 /// everybody to its front page.
-fn load_guessed(url: &str, budget: &Cutoff, runtime: &Runtime, tls: &TlsPolicy) -> Loaded {
+fn load_guessed(
+    url: &crate::ScriptLocation,
+    budget: &Cutoff,
+    runtime: &Runtime,
+    tls: &TlsPolicy,
+) -> Loaded {
     use straumr_http::StatusCode;
     let document = match fetch(url, budget, tls, runtime) {
         Ok(document) => document,

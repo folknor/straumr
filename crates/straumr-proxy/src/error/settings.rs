@@ -8,6 +8,20 @@ pub enum SettingsHelper {
     Nmcli,
 }
 impl SettingsHelper {
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    pub(crate) fn query(self) -> straumr_diagnostics::ProxyHelperQuery {
+        use straumr_diagnostics::ProxyHelperQuery;
+        match self {
+            Self::Gsettings => ProxyHelperQuery::GnomeSettings,
+            Self::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
+        }
+    }
+    pub(crate) fn origin(self) -> crate::Origin {
+        match self {
+            Self::Gsettings => crate::Origin::Gnome,
+            Self::Nmcli => crate::Origin::NetworkManager,
+        }
+    }
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::Gsettings => "gsettings",
@@ -64,7 +78,8 @@ impl SettingsProgramFailure {
     pub(crate) fn says(&self) -> Says {
         match self {
             // The thread that read the output is gone, which says nothing of the program.
-            Self::Worker(_) | Self::ReadOutput(None) => Says::Here,
+            Self::Worker(why)=>why.says(),
+            Self::ReadOutput(None) => Says::Here,
             Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
@@ -142,7 +157,7 @@ impl NativeSettingsFailure {
 
     pub(crate) fn says(&self) -> Says {
         match self {
-            Self::Worker(_) => Says::Here,
+            Self::Worker(why) => why.says(),
             Self::Deadline => Says::Time,
             Self::Store(_) | Self::Unreadable => Says::Source,
         }

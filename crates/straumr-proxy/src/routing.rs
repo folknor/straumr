@@ -1,5 +1,5 @@
 //! Manual routing and the redacted evidence for failed settings.
-use crate::{Error, Origin, Proxy, ProxyVariable, Result, Route, Target};
+use crate::{Error, Origin, Proxy, ProxyVariable, Route, Target};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingCause {
@@ -31,7 +31,6 @@ pub enum SlotFailure {
         cause: SettingCause,
         index: Option<usize>,
     },
-    Variable(VariableProblem),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingField {
@@ -66,7 +65,6 @@ impl SystemProblem {
                 problem.cause = cause;
                 problem.index = index;
             }
-            SlotFailure::Variable(v) => problem.cause = v.cause,
         }
         problem
     }
@@ -74,9 +72,15 @@ impl SystemProblem {
 // FTP can be selected by desktop settings. Giving it an environment
 // variable would suppress desktop discovery for every other destination.
 macro_rules! slots {
-    ($($slot:ident => $field:ident, $variable:expr, $($explicit:ident)?;)+) => {
+    ($($slot:ident => $field:ident, $variable:expr, $($name:ident $explicit:ident)?;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RouteSlot { $($slot,)+ }
+        /// An endpoint field of ProxyConfig.
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        pub enum ConfigField { $($($name,)?) + }
+        impl ConfigField {
+            pub fn name(self)->&'static str {match self {$($(Self::$name=>stringify!($explicit),)?)+}}
+        }
         impl RouteSlot {
             pub const ALL: &'static [Self] = &[$(Self::$slot,)+];
             pub const fn variable(self) -> Option<&'static str> {
@@ -85,36 +89,39 @@ macro_rules! slots {
             pub fn field(self) -> &'static str {
                 match self { $(Self::$slot => stringify!($field),)+ }
             }
-            pub fn explicit(self, config: &crate::ProxyConfig) -> Option<(&'static str, &str)> {
-                match self { $(Self::$slot => slots!(@input config $($explicit)?),)+ }
+            pub(crate) fn explicit(self, config: &crate::ProxyConfig) -> Option<(ConfigField, &str)> {
+                match self { $(Self::$slot => slots!(@input config $($name $explicit)?),)+ }
             }
         }
-        impl crate::ManualProxies {
-            pub(crate) fn get(&self, key: RouteSlot) -> &crate::ProxySlot {
+        impl<F> crate::ManualProxies<F> {
+            pub(crate) fn get(&self, key: RouteSlot) -> &crate::ProxySlot<F> {
                 match key { $(RouteSlot::$slot => &self.$field,)+ }
             }
-            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::ProxySlot) {
-                match key { $(RouteSlot::$slot => self.$field = value,)+ }
+            pub(crate) fn get_mut(&mut self, key: RouteSlot) -> &mut crate::ProxySlot<F> {
+                match key { $(RouteSlot::$slot => &mut self.$field,)+ }
+            }
+            pub(crate) fn set(&mut self, key: RouteSlot, value: crate::ProxySlot<F>) {
+                *self.get_mut(key) = value;
             }
         }
     };
-    (@input $config:ident $field:ident) => {Some((stringify!($field), &$config.$field))};
+    (@input $config:ident $name:ident $field:ident) => {Some((ConfigField::$name, &$config.$field))};
     (@input $config:ident) => {None};
 }
 slots! {
-    Http => http, Some("HTTP_PROXY"), http;
-    Https => https, Some("HTTPS_PROXY"), https;
+    Http => http, Some("HTTP_PROXY"), Http http;
+    Https => https, Some("HTTPS_PROXY"), Https https;
     Ftp => ftp, None, ;
-    Fallback => fallback, Some("ALL_PROXY"), all;
+    Fallback => fallback, Some("ALL_PROXY"), All all;
 }
 
 /// A configured but unreadable proxy must prevent fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ProxySlot {
+pub enum ProxySlot<F = SlotFailure> {
     #[default]
     Unset,
     Set(ProxyList),
-    Invalid(SlotFailure),
+    Invalid(F),
 }
 
 /// A nonempty list in failover order.
@@ -125,12 +132,12 @@ impl ProxyList {
         &self.0
     }
 }
-impl From<Proxy> for ProxySlot {
+impl<F> From<Proxy> for ProxySlot<F> {
     fn from(proxy: Proxy) -> Self {
         Self::Set(ProxyList(vec![proxy]))
     }
 }
-impl ProxySlot {
+impl<F> ProxySlot<F> {
     pub fn is_unset(&self) -> bool {
         matches!(self, Self::Unset)
     }
@@ -148,7 +155,7 @@ impl ProxySlot {
         {
             return proxy;
         }
-        panic!("expected one proxy, got {self:?}")
+        panic!("expected one proxy")
     }
 }
 
@@ -158,23 +165,36 @@ impl ProxySlot {
 /// each slot has its own copy when the settings are read. A change to one slot
 /// then changes no other. A destination whose own slot is unset uses whatever
 /// `fallback` holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ManualProxies {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualProxies<F = SlotFailure> {
     /// HTTP and WebSocket destinations.
-    pub http: ProxySlot,
+    pub http: ProxySlot<F>,
     /// HTTPS and secure WebSocket destinations.
-    pub https: ProxySlot,
+    pub https: ProxySlot<F>,
     /// `ftp` destinations, which `ftps` is not. These are proxies that make a
     /// tunnel, as in the other slots. A gateway that speaks FTP itself makes
     /// none, and one in the system's settings leaves this slot unreadable.
-    pub ftp: ProxySlot,
+    pub ftp: ProxySlot<F>,
     /// All other destinations and any unset scheme above.
-    pub fallback: ProxySlot,
+    pub fallback: ProxySlot<F>,
 }
 
-impl ManualProxies {
+impl<F> Default for ManualProxies<F> {
+    fn default() -> Self {
+        Self {
+            http: ProxySlot::Unset,
+            https: ProxySlot::Unset,
+            ftp: ProxySlot::Unset,
+            fallback: ProxySlot::Unset,
+        }
+    }
+}
+impl<F: Copy> ManualProxies<F> {
+    pub(crate) fn names_https(&self) -> bool {
+        RouteSlot::ALL.iter().any(|&key|matches!(self.get(key), ProxySlot::Set(list) if list.as_slice().iter().any(|p|p.scheme().secure())))
+    }
     pub(crate) fn is_empty(&self) -> bool {
-        self == &Self::default()
+        RouteSlot::ALL.iter().all(|&slot| self.get(slot).is_unset())
     }
 
     pub(crate) fn routes(
@@ -182,19 +202,26 @@ impl ManualProxies {
         bypass: &crate::Bypass,
         context: crate::bypass::Context,
         target: &Target,
-        unreadable: impl FnOnce(RouteSlot, SlotFailure) -> Error,
-    ) -> Result<Vec<Route>> {
-        if bypass.in_context(target, context) {
-            return Ok(vec![Route::Direct]);
-        }
+    ) -> std::result::Result<Vec<Route>, (RouteSlot, F)> {
         let mut slot = target.scheme().slot();
         if self.get(slot).is_unset() {
             slot = RouteSlot::Fallback;
         }
+        // Recovering a neighbouring exception from a damaged system list
+        // cannot turn a refused endpoint into a direct connection.
+        if matches!(context, crate::bypass::Context::AlreadyApplied)
+            && let ProxySlot::Invalid(failure) = self.get(slot)
+            && bypass.damaged()
+        {
+            return Err((slot, *failure));
+        }
+        if bypass.in_context(target, context) {
+            return Ok(vec![Route::Direct]);
+        }
         match self.get(slot) {
             ProxySlot::Unset => Ok(vec![Route::Direct]),
             ProxySlot::Set(list) => Ok(list.as_slice().iter().cloned().map(Route::Proxy).collect()),
-            ProxySlot::Invalid(failure) => Err(unreadable(slot, *failure)),
+            ProxySlot::Invalid(failure) => Err((slot, *failure)),
         }
     }
 }
@@ -216,19 +243,16 @@ mod tests {
         };
         let resolve = |table: &ManualProxies, scheme: &str, host: &str| {
             let target = Target::new(scheme, host, 81).unwrap();
-            table.routes(
-                &bypass,
-                crate::bypass::Context::Standalone,
-                &target,
-                |slot, failure| {
+            table
+                .routes(&bypass, crate::bypass::Context::Standalone, &target)
+                .map_err(|(slot, failure)| {
                     assert_eq!(slot, target.scheme().slot());
                     Error::InvalidSystemSettings(SystemProblem::slot(
                         crate::Origin::Application,
                         slot,
                         failure,
                     ))
-                },
-            )
+                })
         };
         for (scheme, expected) in [
             ("http", None),

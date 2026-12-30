@@ -64,42 +64,33 @@ fn scheme(text: &str) -> Option<&str> {
     let (scheme, _) = text.split_once(':')?;
     crate::target::valid_scheme(scheme).then_some(scheme)
 }
-/// Whether a leased location is one a script can be fetched from. A lease does
-/// not get to name a file of this machine. The URL parser would make up for
-/// slashes that are missing or too many, also with a tab between them, and a
-/// typo is no location.
-pub(super) fn fetchable(location: &str) -> bool {
-    let web = scheme(location)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-    let place = location
-        .split_once(':')
-        .and_then(|(_, rest)| rest.strip_prefix("//"));
-    let clean = super::clean_location(location);
-    web && clean
-        && place.is_some_and(|p| !p.starts_with(['/', '\\']))
-        && url::Url::parse(location).is_ok()
-}
 /// DHCP option 252 in `nmcli -t -f DHCP4,DHCP6 device show`. Administrators
 /// lease a blank or a word to keep Windows from asking on, so only a value
 /// with a scheme names a script. That one may still be unusable.
-fn leased(output: &str) -> Vec<String> {
+fn leased(output: &str) -> Vec<crate::SecretText> {
     output
         .lines()
         .filter_map(|line| {
             let (key, rest) = line.split_once(':')?;
             let (name, value) = rest.split_once('=')?;
             let value = crate::system::nmcli::unescape(value);
-            let value = value.trim().trim_matches('"').trim();
+            let field = value.trim();
+            let value = field
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(field);
             let known = ["wpad", "wpad_url", "private_252", "option_252"];
-            (key.contains(".OPTION[") && known.contains(&name.trim()) && scheme(value).is_some())
-                .then(|| value.to_owned())
+            (key.contains(".OPTION[")
+                && known.contains(&name.trim())
+                && scheme(value.trim()).is_some())
+            .then(|| crate::SecretText::from(value))
         })
         .collect()
 }
 fn leases(
     end: &straumr_time::Cutoff,
     helpers: &HelperEnvironment,
-) -> Result<Vec<String>, WpadFailure> {
+) -> Result<Vec<crate::SecretText>, WpadFailure> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
     let helper = straumr_diagnostics::HelperInvocation::new(ProxyHelperQuery::NetworkManagerLease);
     let output = execute(helper, helpers, SettingsHelper::Nmcli, &args, end);
@@ -306,48 +297,35 @@ fn read_name(
         })
     })
 }
-fn guesses(name: Option<&str>) -> Vec<String> {
+fn guesses(name: Option<&str>) -> Vec<crate::SecretText> {
     domains(name.unwrap_or_default())
         .into_iter()
-        .map(|d| format!("http://wpad.{d}/wpad.dat"))
+        .map(|d| format!("http://wpad.{d}/wpad.dat").into())
         .collect()
 }
 
 /// An address that may have the script. It stays in here: what is told of it is who
 /// named it, and as which one.
-pub(super) enum Candidate {
-    Lease(Location),
-    Guess(Location),
-}
-pub(super) struct Location {
-    index: usize,
-    url: String,
-}
-impl Location {
-    pub(super) fn url(&self) -> &str {
-        &self.url
-    }
+pub(super) struct Candidate {
+    at: WpadCandidate,
+    url: Option<crate::ScriptLocation>,
 }
 impl Candidate {
-    fn lease(index: usize, url: String) -> Self {
-        Self::Lease(Location { index, url })
-    }
-    // Only the domain generator supplies guesses. Tests substitute loopback.
-    fn guess(index: usize, url: String) -> Self {
-        Self::Guess(Location { index, url })
+    fn new(at: WpadCandidate, raw: &str) -> Self {
+        Self {
+            at,
+            url: crate::ScriptLocation::discovered(raw),
+        }
     }
     #[cfg(test)]
     pub(super) fn fixture(at: WpadCandidate, url: String) -> Self {
-        match at {
-            WpadCandidate::Lease { index } => Self::lease(index, url),
-            WpadCandidate::Guess { index } => Self::guess(index, url),
-        }
+        Self::new(at, &crate::SecretText::from(url))
     }
     pub(super) fn at(&self) -> WpadCandidate {
-        match self {
-            Self::Lease(l) => WpadCandidate::Lease { index: l.index },
-            Self::Guess(l) => WpadCandidate::Guess { index: l.index },
-        }
+        self.at
+    }
+    pub(super) fn url(&self) -> Option<&crate::ScriptLocation> {
+        self.url.as_ref()
     }
 }
 pub(super) type Found = Result<Candidate, WpadFailure>;
@@ -374,12 +352,12 @@ pub(super) fn discover(
     in_order(|| leases(end, helpers), domain)
 }
 fn in_order(
-    leases: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
-    guesses: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
+    leases: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
+    guesses: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
 ) -> impl Iterator<Item = Found> {
     fn each(
-        read: impl FnOnce() -> Result<Vec<String>, WpadFailure>,
-        make: fn(usize, String) -> Candidate,
+        read: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
+        make: fn(usize) -> WpadCandidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {
             let (list, failure) = match list {
@@ -388,11 +366,12 @@ fn in_order(
             };
             list.into_iter()
                 .enumerate()
-                .map(move |(index, url)| Ok(make(index, url)))
+                .map(move |(index, url)| Ok(Candidate::new(make(index), &url)))
                 .chain(failure)
         })
     }
-    each(leases, Candidate::lease).chain(each(guesses, Candidate::guess))
+    each(leases, |index| WpadCandidate::Lease { index })
+        .chain(each(guesses, |index| WpadCandidate::Guess { index }))
 }
 
 #[cfg(test)]
@@ -413,20 +392,19 @@ mod tests {
         let mut next = || {
             let candidate = found.next().unwrap().unwrap();
             let at = candidate.at();
-            let (Candidate::Lease(l) | Candidate::Guess(l)) = candidate;
-            (at, l.url)
+            (at, candidate.url().map(|s| s.to_string()))
         };
         let leased = |index| WpadCandidate::Lease { index };
-        assert_eq!(next(), (leased(0), lease.into()));
+        assert_eq!(next(), (leased(0), Some(lease.into())));
         // One that cannot be used has its place all the same.
-        assert_eq!(next(), (leased(1), "file:///etc/passwd".into()));
+        assert_eq!(next(), (leased(1), None));
         assert!(!read.get());
         for (index, domain) in ["office.corp.example.com", "corp.example.com"]
             .into_iter()
             .enumerate()
         {
             let url = format!("http://wpad.{domain}/wpad.dat");
-            assert_eq!(next(), (WpadCandidate::Guess { index }, url));
+            assert_eq!(next(), (WpadCandidate::Guess { index }, Some(url)));
         }
         let failing: Vec<_> = in_order(
             || Err(WpadFailure::Lease(SettingsProgramFailure::Deadline)),
@@ -684,7 +662,10 @@ mod tests {
     #[test]
     fn a_leased_value_with_a_scheme_is_a_location() {
         assert_eq!(
-            super::leased(r"DHCP4.OPTION[1]:wpad = http\://p/a\\b"),
+            super::leased(r"DHCP4.OPTION[1]:wpad = http\://p/a\\b")
+                .iter()
+                .map(|s| &**s)
+                .collect::<Vec<_>>(),
             [r"http://p/a\b"]
         );
         let output = "DHCP4.OPTION[1]:domain_name = http://not/this\n\
@@ -696,7 +677,10 @@ mod tests {
             DHCP6.OPTION[1]:private_252 = https\\://p.corp/p.pac\n\
             IP4.ADDRESS[1]:10.0.0.5/24\n";
         assert_eq!(
-            super::leased(output),
+            super::leased(output)
+                .iter()
+                .map(|s| &**s)
+                .collect::<Vec<_>>(),
             [
                 "http://wpad.corp/wpad.dat",
                 "file:///etc/passwd",
@@ -721,7 +705,11 @@ mod tests {
             ("http://", false),
             ("p.corp:8080", false),
         ] {
-            assert_eq!(fetchable(location), expected, "{location}");
+            assert_eq!(
+                crate::ScriptLocation::discovered(location).is_some(),
+                expected,
+                "{location}"
+            );
         }
     }
 }

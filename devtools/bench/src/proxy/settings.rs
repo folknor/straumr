@@ -180,20 +180,23 @@ fn starts(path: &str) -> Result<[u64; 5], Failure> {
 
 /// What every reading has to say.
 fn is_expected(answer: &str, profiles: u64, target: &Target, read: &SystemSettings) -> bool {
+    let Ok(rules) = read.rules() else {
+        return false;
+    };
     let winner = match answer {
         "first" => 1,
         "last" => profiles,
         _ => {
             let routes = read.manual(target);
             let proxied = routes.is_ok_and(|routes| matches!(routes[..], [Route::Proxy(_)]));
-            return read.origin == Origin::Gnome
-                && !read.uses_pac()
+            return rules.origin == Origin::Gnome
+                && !rules.uses_pac()
                 && proxied == (answer == "gnome");
         }
     };
-    read.origin == Origin::NetworkManager
-        && !read.auto_detect
-        && matches!(&read.pac, Some(PacSource::Location(url)) if *url == script_url(winner))
+    rules.origin == Origin::NetworkManager
+        && !rules.auto_detect()
+        && matches!(&rules.pac, Some(PacSource::Location(url)) if **url == script_url(winner))
 }
 
 pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {

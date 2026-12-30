@@ -1,7 +1,7 @@
 //! The proxy settings of macOS System Configuration, whose dictionary
 //! `cfnetwork` copies and turns into plain values.
 use super::{Origin, PacSource, SystemSettings};
-use crate::{Bypass, Dialect, proxy::Vocabulary};
+use crate::Bypass;
 use crate::{RouteSlot, secret::SecretText};
 use std::collections::BTreeMap;
 
@@ -72,6 +72,11 @@ impl Settings {
     }
 }
 
+fn detected(url: &str) -> crate::Discovery {
+    crate::ScriptLocation::discovered(url)
+        .map_or(crate::Discovery::Unreadable, crate::Discovery::Found)
+}
+
 pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     if values.0.is_empty() {
         return None;
@@ -93,7 +98,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
     {
         return Some(SystemSettings::unreadable(Origin::MacOs));
     }
-    let mut s = SystemSettings::new(Origin::MacOs);
+    let mut s = crate::SystemRules::new(Origin::MacOs);
     for (name, key) in [
         ("HTTP", RouteSlot::Http),
         ("HTTPS", RouteSlot::Https),
@@ -106,7 +111,7 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
         let written = |field: &str| values.written(&format!("{name}{field}"));
         match (written("Proxy"), written("Port")) {
             (Some(host), Some(port)) => {
-                s.set_at(key, Some((&host, &port)), Vocabulary::MacOs);
+                s.set_at(key, Some((&host, &port)));
             }
             _ => s.proxies.set(
                 key,
@@ -114,21 +119,22 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
             ),
         }
     }
-    s.auto_detect = values.on("ProxyAutoDiscoveryEnable");
+    s.discovery = if values.on("ProxyAutoDiscoveryEnable") {
+        crate::Discovery::Search
+    } else {
+        crate::Discovery::Off
+    };
     if values.on("ProxyAutoConfigEnable") {
-        let script = |text: Option<&str>, source: fn(String) -> PacSource| {
-            text.filter(|text| !text.trim().is_empty())
-                .map_or(PacSource::Unreadable, |text| source(text.into()))
-        };
         // System Configuration drops the text of a script that has a location.
         s.pac = match values.text("ProxyAutoConfigURLString") {
             // configd publishes a detected URL under the configured key.
             // Bind it to this read, including any decode failure.
-            Some(url) if s.auto_detect => {
-                s.apple_discovery = Some(url.ok_or(()).map(|url| {
-                    PacSource::location_url(url)
-                        .unwrap_or_else(|| super::native_pac::WELL_KNOWN.into())
-                }));
+            Some(url) if s.auto_detect() => {
+                s.discovery = match url {
+                    Some(url) if url.trim().is_empty() => crate::Discovery::Search,
+                    Some(url) => detected(url),
+                    None => crate::Discovery::Unreadable,
+                };
                 None
             }
             Some(url) => Some(
@@ -139,15 +145,18 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
                 // Discovery finds locations only, so somebody configured this
                 // text, and discovery must not answer in its place.
                 Some(text) => {
-                    s.auto_detect = false;
-                    Some(script(text, PacSource::Text))
+                    s.discovery = crate::Discovery::Off;
+                    Some(
+                        text.filter(|t| !t.trim().is_empty())
+                            .map_or(PacSource::Unreadable, PacSource::inline),
+                    )
                 }
-                None => (!s.auto_detect).then_some(PacSource::Unreadable),
+                None => (!s.auto_detect()).then_some(PacSource::Unreadable),
             },
         };
     }
-    if s.auto_detect && s.apple_discovery.is_none() {
-        s.apple_discovery = Some(Ok(super::native_pac::WELL_KNOWN.into()));
+    if s.discovery == crate::Discovery::Search {
+        s.discovery = detected(super::native_pac::WELL_KNOWN);
     }
     let exceptions = match values.0.get("ExceptionsList") {
         Some(Value::List(list)) => list.as_slice(),
@@ -160,9 +169,9 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
                 .on("ExcludeSimpleHostnames")
                 .then_some(Some("<local>")),
         ),
-        Dialect::MacOs,
+        s.origin.dialect(),
     );
-    Some(s)
+    Some(s.into())
 }
 
 #[cfg(test)]
@@ -189,11 +198,23 @@ pub(super) mod tests {
             let base = [("HTTPEnable", Number(1)), ("HTTPProxy", text("proxy.corp"))];
             settings(&of(base.into_iter().chain(port.map(|v| ("HTTPPort", v))))).unwrap()
         };
-        assert_eq!(read(None).proxies.http.expect_proxy().port(), 80);
+        assert_eq!(
+            read(None)
+                .rules()
+                .unwrap()
+                .proxies
+                .http
+                .expect_proxy()
+                .port(),
+            80
+        );
         for port in [Value::Other, Value::List(Vec::new())] {
             let s = read(Some(port));
-            assert!(matches!(s.proxies.http, crate::ProxySlot::Invalid(_)));
-            assert!(s.proxies.https.is_unset());
+            assert!(matches!(
+                s.rules().unwrap().proxies.http,
+                crate::ProxySlot::Invalid(_)
+            ));
+            assert!(s.rules().unwrap().proxies.https.is_unset());
         }
     }
 
@@ -201,12 +222,14 @@ pub(super) mod tests {
     fn native_positions_count_unreadable_entries_and_skip_blanks() {
         for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
             let s = settings(&of([(key, Value::Other)])).unwrap();
-            assert_eq!(s.source_problem, Some(crate::SettingCause::Malformed));
+            assert_eq!(s.rules().unwrap_err().cause, crate::SettingCause::Malformed);
         }
         let list = Value::List(vec![Some("".into()), None, Some("bad:port".into())]);
         let s = settings(&of([("ExceptionsList", list)])).unwrap();
         assert_eq!(
-            s.bypass
+            s.rules()
+                .unwrap()
+                .bypass
                 .skipped()
                 .iter()
                 .map(|e| e.index)
@@ -214,7 +237,7 @@ pub(super) mod tests {
             [0, 1]
         );
         let s = settings(&of([("ExceptionsList", Value::Other)])).unwrap();
-        assert_eq!(s.bypass.skipped().len(), 1);
+        assert_eq!(s.rules().unwrap().bypass.skipped().len(), 1);
     }
 
     #[test]
@@ -229,8 +252,11 @@ pub(super) mod tests {
         };
         let first = read("http://a.test/p");
         assert_ne!(first, read("http://b.test/p"));
-        assert!(first.auto_detect && first.pac.is_none());
-        assert_eq!(first.apple_discovery, Some(Ok("http://a.test/p".into())));
+        assert!(first.rules().unwrap().auto_detect() && first.rules().unwrap().pac.is_none());
+        assert_eq!(
+            first.rules().unwrap().discovery,
+            detected("http://a.test/p")
+        );
     }
 
     #[test]
@@ -259,18 +285,18 @@ pub(super) mod tests {
         ]))
         .unwrap();
         assert_eq!(
-            s.proxies.http.expect_proxy().to_string(),
+            s.rules().unwrap().proxies.http.expect_proxy().to_string(),
             "http://proxy.corp:3128"
         );
         assert_eq!(
-            s.proxies.https.expect_proxy().to_string(),
+            s.rules().unwrap().proxies.https.expect_proxy().to_string(),
             "http://proxy.corp:3129"
         );
-        assert!(s.proxies.fallback.is_unset());
+        assert!(s.rules().unwrap().proxies.fallback.is_unset());
         // `FTPPassive` is not about proxies.
-        assert!(s.proxies.ftp.is_unset());
+        assert!(s.rules().unwrap().proxies.ftp.is_unset());
         assert_eq!(
-            s.pac,
+            s.rules().unwrap().pac,
             Some(PacSource::Location("http://pac.corp/proxy.pac".into()))
         );
         for (url, direct) in [
@@ -284,7 +310,7 @@ pub(super) mod tests {
         }
         assert!(settings(&Settings::default()).is_none());
         let off = settings(&of([("HTTPEnable", Number(0))])).unwrap();
-        assert!(!off.covers_more_than_ftp());
+        assert!(!off.rules().unwrap().covers_more_than_ftp());
         let ftp = |on, host| {
             settings(&of([
                 ("FTPEnable", Number(on)),
@@ -380,11 +406,11 @@ pub(super) mod tests {
                     .filter_map(|(key, value)| Some((key, value?)));
                 let s = settings(&of(values)).unwrap();
                 if on == 1 {
-                    assert_eq!(s.pac, pac, "{case}");
-                    assert_eq!(s.auto_detect, asked_first, "{case}");
+                    assert_eq!(s.rules().unwrap().pac, pac, "{case}");
+                    assert_eq!(s.rules().unwrap().auto_detect(), asked_first, "{case}");
                 } else {
-                    assert_eq!(s.pac, None, "{case}");
-                    assert_eq!(s.auto_detect, discovery == 1, "{case}");
+                    assert_eq!(s.rules().unwrap().pac, None, "{case}");
+                    assert_eq!(s.rules().unwrap().auto_detect(), discovery == 1, "{case}");
                 }
             }
         }

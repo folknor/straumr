@@ -100,7 +100,11 @@ fn a_foreign_error_is_dropped_without_the_lock() {
     fill(&Source::Detect, failure());
     assert!(dropped.try_recv().is_err());
     clock.advance(crate::PacTuning::default().failure_ttl);
-    let other = |i: usize| Source::Location(format!("http://{i}.test/"));
+    let other = |i: usize| {
+        Source::Location(crate::ScriptLocation::from(
+            format!("http://{i}.test/").as_str(),
+        ))
+    };
     drop(cache.entry(&other(0)).unwrap());
     assert_eq!(dropped.try_recv(), Ok(true));
     // For want of room.
@@ -121,16 +125,28 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
         let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
         block_on(cache.evaluate(source, &target, &Runner::Caller, &mut time))
     };
+    // Malformed locations are refused before admission. Prime the cache
+    // with a failed load for each checked key, without touching the network.
+    let url = |i| format!("http://pac.test/{i}");
     for i in 0..2 * limits::CACHED_SCRIPTS {
-        let location = Source::Location(format!("invalid URL {i}"));
-        assert!(matches!(
-            ask(&location),
-            Err(Error::PacLookup { cause, .. })
-                if matches!(*cause, Cause::Fetch(Fetch::Location))
-        ));
+        let key = Source::Location(url(i).as_str().into());
+        let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
+        let entry = cache.entry(&key).unwrap();
+        block_on(
+            entry.join(&Runner::Caller, &mut time, move |_: &Cutoff| Judged {
+                generation: Default::default(),
+                retention: Retention::Keep,
+                discovery: crate::PacDiscovery::Named,
+                loaded: Loaded::failed(Cause::Fetch(Fetch::Location)),
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(ask(&key),Err(Error::PacLookup{cause,..}) if matches!(*cause,Cause::Fetch(Fetch::Location)))
+        );
     }
     assert_eq!(cache.entries.lock().len(), limits::CACHED_SCRIPTS);
-    let text = Source::Text(format!("invalid URL {}", 2 * limits::CACHED_SCRIPTS - 1));
+    let text = Source::Text(url(2 * limits::CACHED_SCRIPTS - 1).as_str().into());
     assert!(matches!(
         ask(&text),
         Err(Error::PacLookup { cause, .. })
@@ -148,9 +164,11 @@ fn abandoned_loads_do_not_fill_the_cache() {
     let none = Runner::with_places(0);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let text = |i| {
-        Source::Text(format!(
-            "function FindProxyForURL(u, h) {{ return 'DIRECT'; }} // {i}"
-        ))
+        Source::Text(
+            format!("function FindProxyForURL(u, h) {{ return 'DIRECT'; }} // {i}")
+                .as_str()
+                .into(),
+        )
     };
     block_on(async {
         for i in 0..=limits::CACHED_SCRIPTS {
@@ -234,7 +252,7 @@ fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
 fn file_size_is_checked_before_latin1_decoding() {
     let scratch = straumr_test_support::Scratch::new("pac-latin1");
     let path = scratch.path().join("proxy.pac");
-    let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
+    let source = Source::Location(url::Url::from_file_path(&path).unwrap().as_str().into());
     let timeout = SCRIPT_TIME;
     let runtime = Runtime::default();
     let target = Target::parse("http://a.x/").unwrap();
@@ -293,7 +311,7 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
             .unwrap()
             .success()
     );
-    let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
+    let source = Source::Location(url::Url::from_file_path(&path).unwrap().as_str().into());
     let time = Duration::from_secs(2);
     let loaded = straumr_test_support::expire_fifo(&path, time, |clock| {
         let runtime = Runtime::configured(clock.handle(), Default::default());
@@ -338,7 +356,9 @@ fn a_fetch_held_up_past_its_end_is_out_of_time() {
         };
         let budget = Cutoff::after(Arc::clone(&runtime.clock), Duration::from_secs(5));
         load_from(
-            &Source::Location(format!("http://{address}/{path}")),
+            &Source::Location(crate::ScriptLocation::from(
+                format!("http://{address}/{path}").as_str(),
+            )),
             &budget,
             &runtime,
         )
@@ -444,7 +464,9 @@ fn a_failure_in_a_hurry_is_not_kept() {
     let clock = HandClock::new();
     let cache = cache(clock.handle());
     let target = Target::parse("https://example.test/").unwrap();
-    let source = Source::Location(format!("http://{}/script", server.address()));
+    let source = Source::Location(crate::ScriptLocation::from(
+        format!("http://{}/script", server.address()).as_str(),
+    ));
     for (budget, kept) in [(Budget::Shortened, false), (Budget::Whole, true)] {
         let entry = cache.entry(&source).unwrap();
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
@@ -552,7 +574,9 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
             wait.recv().unwrap();
             advance.advance(SCRIPT_TIME);
         });
-        let source = Source::Location(format!("http://{}/silent", server.address()));
+        let source = Source::Location(crate::ScriptLocation::from(
+            format!("http://{}/silent", server.address()).as_str(),
+        ));
         let spent = |time: &mut Allowance| {
             // As the read of the settings does it.
             let other = Arc::new(Flight::default());

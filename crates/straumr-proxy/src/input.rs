@@ -89,7 +89,7 @@ mod desktop {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[derive(Default)]
     pub(crate) struct DesktopEnvironment {
-        pub(crate) desktop: String,
+        pub(crate) desktop: Desktop,
         pub(crate) variables: KdeEnvironment,
         /// Where KDE keeps its files, the least important directory first.
         pub(crate) config_dirs: Vec<(crate::DesktopRoot, std::path::PathBuf)>,
@@ -115,13 +115,13 @@ mod desktop {
             let desktop = match get("XDG_CURRENT_DESKTOP").map(|s| s.to_str()) {
                 Some(None) => {
                     issues.push(Issue::InvalidDesktopEncoding);
-                    String::new()
+                    Desktop::Unnamed
                 }
-                Some(Some(name)) => name.to_owned(),
-                None => String::new(),
+                Some(Some(name)) => Desktop::from(name),
+                None => Desktop::Unnamed,
             };
             let mut config_dirs = Vec::new();
-            if desktop.is_empty() || names_kde(&desktop) {
+            let variables = if matches!(desktop, Desktop::Unnamed | Desktop::Kde) {
                 if let Some(shared) = get("XDG_CONFIG_DIRS").filter(|dirs| !dirs.is_empty()) {
                     for (i, path) in std::env::split_paths(shared).enumerate() {
                         if path.is_absolute() {
@@ -151,13 +151,6 @@ mod desktop {
                 } else {
                     issues.push(Issue::MissingUserRoot);
                 }
-            } else if !desktop
-                .split(':')
-                .any(|name| name.eq_ignore_ascii_case("GNOME") || name.eq_ignore_ascii_case("MATE"))
-            {
-                issues.push(Issue::UnknownDesktop);
-            }
-            let variables = if desktop.is_empty() || names_kde(&desktop) {
                 kde_variables(vars)
             } else {
                 KdeEnvironment::new()
@@ -171,10 +164,23 @@ mod desktop {
         }
     }
 
-    pub(crate) fn names_kde(desktop: &str) -> bool {
-        desktop
-            .split(':')
-            .any(|name| name.eq_ignore_ascii_case("KDE"))
+    #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Desktop {
+        #[default]
+        Unnamed,
+        Kde,
+        GSettings,
+    }
+    impl From<&str> for Desktop {
+        fn from(raw: &str) -> Self {
+            if raw.is_empty() {
+                Self::Unnamed
+            } else if raw.split(':').any(|name| name.eq_ignore_ascii_case("KDE")) {
+                Self::Kde
+            } else {
+                Self::GSettings
+            }
+        }
     }
 }
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
