@@ -1560,59 +1560,35 @@ Two crates decided that a peer should hear that the end was meant. The crate tha
 
 ## CON-115 - Is a failure of the system's wait permanent?
 
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
+A failed system poll leaves each driver with a different way to keep working.
+In straumr-server the listener in blocking/listener.rs retries EINTR immediately.
+Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
+delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
+to sampling after an error other than EINTR. The watcher in web/park.rs keeps
+retrying so it can still serve deadlines. In straumr-time, sockets::poll_failure
+wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
 
-- `retryable_wait` (`blocking/listener.rs`): only `OutOfMemory` and `WouldBlock` are retried. Anything
-  else is `PollWaitFatal`, and the server ends.
-- `Beside::rest` (`blocking/rest.rs`): any error but `EINTR` breaks this way of waiting, and the
-  handler falls back to sampling.
-- `web/park.rs::watch`: every error is retried for ever, with the comment that even a permanent
-  failure must leave the worker serving deadlines.
-
-The consequences may rightly differ. The classification should not: the same errno from the same call
-ends a server in one place and is a retry in another. `straumr_time::sockets` has `poll_failure`,
-private, with a fourth opinion on `WouldBlock`. Owner: a `PollFailure::{Interrupted, Shortage,
-Permanent}` in `straumr_time::sockets`, next to `wait`, sharing `tcp::exhausted`. The accept loop
-could then also survive the permanent case by sampling its non-blocking listeners, as the handler
-wait does for its client, instead of ending the server.
+Check which errors can indicate temporary resource pressure on each platform
+and whether one classification can serve those callers. Keep the recovery
+decision local to each caller. In particular, a listener that has lost its
+wake channel can no longer rely on a blocking poll to be stopped.
 
 ## CON-116 - Which ends of a connection are nobody's failure, and who is told?
 
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
+The drivers still divide the policy for reporting an interrupted connection.
+In straumr-server, compare blocking/listener.rs Slot::failure and
+failure.rs Failed::handshake_interrupted with the select in web/runtime.rs
+and Unfinished::failure. ServerPhase::waits in straumr-diagnostics supplies
+part of this policy to Running::drop and web/blocking.rs Ending::drop.
+Only Running also consults HTTP/2 disposition. Check whether an excused
+HTTP/2 connection could be reported by the blocking guard if its last turn
+changes. No contradictory report has been demonstrated.
 
-- `Failed::handshake_interrupted`, asked by `Slot::failure` for the handshake phase only.
-- `ServerPhase::waits`, in `straumr-diagnostics`, asked by `Running::drop` and `Unfinished::failure`
-  in `web/runtime.rs` and by `Ending::drop` in `web/blocking.rs`.
-- `Ended::Cut` in the Tokio connection task, for a stop or an eviction during the accept hook, and
-  again after it by `stop.stopping() || place.evicted()`.
-- `Starter::start`: a failed setup is silent if `slot.closing() == Place::Shut`.
-- `failure::goodbye`, `Purpose::ExcusedCleanup` and `Closes::is_stopping` in `goodbye::close`.
-- `excused` and `parting` in `web/h2.rs`.
-
-I found no contradiction, but each driver assembles the rule from different parts, and the
-conformance table is what holds them together. Note where one of the parts lives: `ServerPhase::waits`
-is server policy ("abandons no application work") on a vocabulary type of the diagnostics crate.
-Owner: one function in `failure.rs`, `verdict(phase, failed, called_back) -> Told | Excused`, that all
-owners of a connection's end call.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-**Sites:** `runtime::Unfinished::failure`, `runtime::Running::drop`, the `match result` at the end
-of the task in `runtime::Server::run`, the end of `runtime::serve_connection`,
-`runtime::Socket::settle`, `blocking::Ending::drop`, `Slot::failure` (with
-`handshake_interrupted`) and `failure::settle`.
-
-All of them answer: was this the server's own doing (a stop, an eviction, a cut-off while it only
-waited), or something to report? The two `Drop` guards show the drift: that of Tokio looks at
-`Ending::Active`, so an HTTP/2 connection that has excused itself is silent; that of the blocking
-server has no such thing, because `blocking::Line` never overrides `Link::disposition`, whose
-default does nothing. I found no way for this to show there today, since a last run ends the
-connection first. But nothing would tell if that changed. A handshake that the server interrupts is
-judged by a `select!` on one side and by looking at the error on the other.
-
-**Owner:** a `Verdict` beside `goodbye.rs`: from the phase, the reason, whether the server called
-the connection back and whether it was excused, to `Silent` or `Report(Failed)`. Both guards and
-both servers ask it.
+Keep this separate from resolving a transfer. Halt::CalledBack now tells
+the exchange when to send a goodbye. Reporting also depends on the work
+abandoned, the state of shutdown, and whether a failure was already reported.
+Consider one reporting decision shared by the guards and owners, preserving
+the distinctions in goodbye::close and web/h2.rs.
 
 ## CON-117 - When does the time for a head begin, and which budget is it?
 

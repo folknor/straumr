@@ -120,7 +120,7 @@ struct Inner {
     /// Nobody can read it any more.
     unwanted: bool,
     /// Why there is less of it than came in, if the reader has yet to hear that.
-    lost: Option<BodyError>,
+    lost: Option<crate::failure::Loss>,
     taken: usize,
     dropped: usize,
     /// If the connection has yet to hear of that.
@@ -329,7 +329,7 @@ impl Mail {
     /// The body has come in whole and stays, unless more is left of it than there
     /// is `room` for. Then only a read of the rest finds that it is `lost`: whoever
     /// does not ask for it has no failed upload.
-    pub fn leave(&self, room: super::Retention, lost: &BodyError) {
+    pub fn leave(&self, room: super::Retention, lost: &crate::failure::Loss) {
         let mut inner = self.inner.lock();
         inner.over = true;
         let at = std::mem::take(&mut inner.at);
@@ -532,7 +532,7 @@ impl Mail {
         }
         if let Some(lost) = inner.lost.take() {
             drop(inner);
-            self.state.lose(lost);
+            self.state.lose(&lost);
             return Poll::Ready(Err(self.state.gone()));
         }
         let n = out.len().min(inner.data.len() - inner.at);

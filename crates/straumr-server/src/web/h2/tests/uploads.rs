@@ -280,7 +280,7 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     let Some(BodyError::Io(lost)) = mail.state.failure() else {
         panic!("{:?}", mail.state.failure());
     };
-    for error in [&failed.error, &**lost] {
+    for error in [&failed.into_error(), &**lost] {
         let error = tls::Error::of(error);
         assert!(matches!(error, Some(tls::Error::BadRecordMac)), "{error:?}");
     }
@@ -336,7 +336,9 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
     assert!(!Retention::reset(KEPT_UPLOADS + 1).holds(1));
     assert!(Retention::reset(KEPT_UPLOADS - 1).holds(1));
     let clock = system();
-    let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
+    let lost = crate::time::Halt::Lost(crate::failure::Kept::new(
+        io::ErrorKind::ConnectionReset.into(),
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     // What there is room for, what is read before, and whether the rest is lost.
     for (room, before, gone) in [
@@ -472,7 +474,9 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
         if started {
             assert!(stream.mail.begin_reply());
         }
-        let lost = BodyError::Io(Arc::new(io::ErrorKind::ConnectionReset.into()));
+        let lost = crate::time::Halt::Lost(crate::failure::Kept::new(
+            io::ErrorKind::ConnectionReset.into(),
+        ));
         stream.abandon(&lost, OnDisconnect::EndReply, Retention::ConnectionLost);
         assert_eq!(handler.woke.load(Ordering::Relaxed), 1);
         assert_eq!(stream.work.is_none(), started);

@@ -49,7 +49,7 @@ use crate::{
     failure::shown,
     locks::OutboxLock,
     threads::Job,
-    time::{Deadline, cancelled, expired},
+    time::{Budget, Deadline, Halt, Transfer},
 };
 use std::{
     collections::VecDeque,
@@ -136,7 +136,7 @@ enum Offer {
 pub(crate) enum Rest {
     Queued,
     Sent,
-    Failed(io::Error),
+    Failed(Halt),
 }
 
 impl Outbox {
@@ -192,7 +192,7 @@ impl Outbox {
 
     /// The session is about to be called, on this thread. Not if its output
     /// has failed, which may have happened on another one just now.
-    pub fn begin(&self) -> io::Result<()> {
+    pub fn begin(&self) -> Transfer<()> {
         let mut state = self.lock();
         state.usable()?;
         state.caller = Some(thread::current().id());
@@ -202,16 +202,11 @@ impl Outbox {
 
     /// The connection is over because of `error`, whatever becomes of the
     /// stream that found it. Returns the failure that counts, the first.
-    pub fn fail(&self, error: io::Error) -> io::Error {
+    pub fn fail(&self, error: Halt) -> Halt {
         let now = self.now();
         self.fail_locked(self.lock(), error, now)
     }
-    fn fail_locked(
-        &self,
-        mut state: RankedGuard<'_, State>,
-        error: io::Error,
-        now: Instant,
-    ) -> io::Error {
+    fn fail_locked(&self, mut state: RankedGuard<'_, State>, error: Halt, now: Instant) -> Halt {
         let (first, counts, lost) = self.record(&mut state, error, now);
         drop(state);
         let_go(lost);
@@ -223,19 +218,14 @@ impl Outbox {
     /// Whether this is the first failure, as of `now`, the failure that counts, and `error`
     /// if that is another. Call [`end`](Self::end) after the first, and drop the other two,
     /// without the lock: an error can be the application's.
-    fn record(
-        &self,
-        state: &mut State,
-        error: io::Error,
-        now: Instant,
-    ) -> (bool, io::Error, Option<io::Error>) {
+    fn record(&self, state: &mut State, error: Halt, now: Instant) -> (bool, Halt, Option<Halt>) {
         if let Err(earlier) = state.usable() {
             return (false, earlier, Some(error));
         }
         // A budget cut short by the time of the connection looks like one that
         // ran out by itself. A cancellation says why, and nothing that came since does.
         let (error, lost) = match self.cutoff(now) {
-            Err(reason) if cancelled(&error).is_none() => (reason.into(), Some(error)),
+            Err(reason) if !matches!(error, Halt::Over(_)) => (reason.into(), Some(error)),
             _ => (error, None),
         };
         let failure = Failure(Arc::new(error));
@@ -280,7 +270,7 @@ impl Outbox {
     }
 
     /// Whether sending has failed for good.
-    pub fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> Transfer<()> {
         self.lock().usable()
     }
 
@@ -302,10 +292,14 @@ impl Outbox {
         self.lock().deferred
     }
 
-    /// Whether `error`, with which the session ends, only passes on that
-    /// sending has failed. It may have failed on something else before, or
-    /// have heard of something else from its stream: TLS keeps to what was
-    /// wrong with the peer's record when the alert for it cannot be sent.
+    /// Give a session the identity of the failure its own outbox recorded.
+    pub fn reported(&self, error: Halt) -> io::Error {
+        match self.lock().failed.clone() {
+            Some(failure) => failure.told(),
+            None => error.into_error(),
+        }
+    }
+    /// Whether the session passed its own output failure back.
     pub fn is_behind(&self, error: &io::Error) -> bool {
         // The error is the application's code, which is not to run under the
         // lock.
@@ -317,7 +311,7 @@ impl Outbox {
     /// it could have any amount queued for it. The first read of a call may in
     /// any case: a protocol that judges the silence of its peer has to look
     /// for input first.
-    pub fn hear(&self) -> io::Result<bool> {
+    pub fn hear(&self) -> Transfer<bool> {
         let mut state = self.lock();
         state.usable()?;
         if state.pumping && state.admitted {
@@ -339,7 +333,7 @@ impl Outbox {
     ///
     /// The queue keeps the time it was given, and this wait has its own, which
     /// is what the timeout is now: the peer may take nothing for as long.
-    pub fn room(&self) -> io::Result<usize> {
+    pub fn room(&self) -> Transfer<usize> {
         let mut vain = Vain::new(PACE);
         let mut stall = Stall::default();
         // It goes on for as long as the socket takes any.
@@ -375,7 +369,7 @@ impl Outbox {
                         vain.moved();
                     }
                     let window = state.end.left(now);
-                    crate::time::left(end, now)
+                    crate::time::left(end, now, Budget::Write)
                         .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE)))
                 }
                 Err(error) => Err(error),
@@ -402,7 +396,7 @@ impl Outbox {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => {
                     let now = self.now();
-                    return Err(self.fail_locked(self.lock(), error, now));
+                    return Err(self.fail_locked(self.lock(), error.into(), now));
                 }
             };
             // real-time: as above.
@@ -413,7 +407,7 @@ impl Outbox {
     /// Send `data` or queue it, and never wait, in a call of the session. The
     /// count is short only if the socket fails. Outside of a call this waits
     /// for the queue, until `end` at most, and leaves the write to the caller.
-    pub fn push(self: &Arc<Self>, data: &[u8], end: Deadline) -> io::Result<Option<usize>> {
+    pub fn push(self: &Arc<Self>, data: &[u8], end: Deadline) -> Transfer<Option<usize>> {
         let mut now = self.now();
         // Before the state, which is let go of first.
         let mut sleeper: Option<Sleeper<Arc<Self>>> = None;
@@ -428,7 +422,7 @@ impl Outbox {
             }
             // However the wait ended, and before anything is written.
             let outer = self.cutoff(now)?;
-            let left = match crate::time::left(end, now) {
+            let left = match crate::time::left(end, now, Budget::Write) {
                 Ok(left) => left.min(outer),
                 Err(error) => return Err(self.fail_locked(state, error, now)),
             };
@@ -457,7 +451,7 @@ impl Outbox {
             let wrote = state
                 .usable()
                 .and_then(|()| Ok(self.cutoff(now)?))
-                .and_then(|_| self.socket.try_write(&data[sent..]));
+                .and_then(|_| self.socket.try_write(&data[sent..]).map_err(Halt::Lost));
             match wrote {
                 Ok(Some(n)) => sent += n,
                 Ok(None) => break,
@@ -498,7 +492,7 @@ impl Outbox {
     }
 
     /// Shut the write side behind whatever is queued.
-    pub fn finish(&self) -> io::Result<()> {
+    pub fn finish(&self) -> Transfer<()> {
         let mut state = self.lock();
         state.usable()?;
         state.fin = true;
@@ -538,7 +532,7 @@ impl Outbox {
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
     /// more than that. If it has no room although all of the peer's time was up
     /// by `now`, before it was asked, that is an error.
-    fn offer(&self, state: &mut State, keep: usize, now: Instant) -> io::Result<Offer> {
+    fn offer(&self, state: &mut State, keep: usize, now: Instant) -> Transfer<Offer> {
         self.cutoff(now)?;
         let (front, _) = state.queue.as_slices();
         let front = &front[..front.len().min(state.queue.len() - keep)];
@@ -551,7 +545,7 @@ impl Outbox {
             return Ok(Offer::Undated);
         }
         if state.end.passed(now) {
-            return Err(expired());
+            return Err(Halt::Budget(Budget::Write));
         }
         Ok(Offer::Full)
     }
@@ -606,7 +600,7 @@ impl State {
     fn called_here(&self) -> bool {
         self.caller == Some(thread::current().id())
     }
-    fn usable(&self) -> io::Result<()> {
+    fn usable(&self) -> Transfer<()> {
         if let Some(failure) = &self.failed {
             return Err(failure.error());
         }
@@ -620,7 +614,7 @@ impl State {
 /// Why the output of a session was not sent. It is the payload of the error
 /// that everybody gets, and is known again behind whatever wraps that.
 #[derive(Clone)]
-pub(crate) struct Failure(pub(crate) Arc<io::Error>);
+pub(crate) struct Failure(pub(crate) Arc<Halt>);
 
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -637,28 +631,37 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&*self.0)
+        match &*self.0 {
+            Halt::Lost(e) => Some(e),
+            Halt::Over(reason) => Some(reason),
+            Halt::CalledBack | Halt::Budget(_) => None,
+        }
     }
 }
 
 impl Failure {
-    /// Applications look for a [`Cancelled`], so that is the payload itself.
-    fn error(&self) -> io::Error {
-        match cancelled(&self.0) {
-            Some(reason) => reason.into(),
-            None => io::Error::new(self.0.kind(), self.clone()),
+    fn error(&self) -> Halt {
+        match &*self.0 {
+            Halt::Over(r) => Halt::Over(*r),
+            Halt::CalledBack => Halt::CalledBack,
+            Halt::Budget(b) => Halt::Budget(*b),
+            Halt::Lost(e) => Halt::Lost(io::Error::new(e.kind(), self.clone())),
         }
     }
-
-    /// Whether this is what `error` is or gives as its cause. An equal
-    /// cancellation counts as well.
+    /// Keep the identity of this failure across a session callback.
+    pub fn told(&self) -> io::Error {
+        let kind = match &*self.0 {
+            Halt::Over(_) => ErrorKind::ConnectionAborted,
+            other => other.kind(),
+        };
+        io::Error::new(kind, self.clone())
+    }
+    /// Only the very same failure counts, even for equal cancellations.
     fn is_behind(&self, error: &io::Error) -> bool {
-        let reason = cancelled(&self.0);
         let matches = |error: &(dyn Error + 'static)| {
             error
                 .downcast_ref::<Self>()
                 .is_some_and(|failure| Arc::ptr_eq(&failure.0, &self.0))
-                || reason.is_some() && error.downcast_ref() == reason.as_ref()
         };
         let mut next: Option<&(dyn Error + 'static)> = Some(error);
         // The session's error is at depth zero. Its stream error is

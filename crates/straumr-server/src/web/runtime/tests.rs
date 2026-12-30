@@ -27,19 +27,24 @@ async fn an_interruption_retries_inside_the_original_wait() {
     for expire in [false, true] {
         let mut attempts = 0;
         let until = hand::now() + Duration::from_secs(1);
-        let result = timed(&hand::clock(), Deadline::NEVER, Deadline::at(until), |_| {
-            attempts += 1;
-            if attempts == 1 {
-                if expire {
-                    hand::set(until);
+        let result = timed(
+            &hand::clock(),
+            Deadline::NEVER,
+            Wait(Deadline::at(until), Budget::Head),
+            |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    if expire {
+                        hand::set(until);
+                    }
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
                 }
-                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
-            }
-            Poll::Ready(Ok(17))
-        })
+                Poll::Ready(Ok(17))
+            },
+        )
         .await;
         if expire {
-            assert!(crate::time::is_expired(&result.unwrap_err()));
+            assert!(matches!(result, Err(Halt::Budget(Budget::Head))));
             assert_eq!(attempts, 1);
         } else {
             assert_eq!(result.unwrap(), 17);
@@ -782,10 +787,13 @@ async fn an_interruption_is_no_error_to_http2() {
     let mut buf = [0; 2];
     let calls = async {
         let wrote = poll_fn(|cx| line.poll_write(cx, b"ab")).await;
-        assert_eq!(wrote.unwrap(), 2);
-        poll_fn(|cx| line.poll_flush(cx)).await.unwrap();
+        assert!(matches!(wrote, Ok(crate::time::Step::Done(2))));
+        assert!(matches!(
+            poll_fn(|cx| line.poll_flush(cx)).await,
+            Ok(crate::time::Step::Done(()))
+        ));
         let read = poll_fn(|cx| line.poll_read(cx, &mut buf)).await;
-        assert_eq!(read.unwrap(), 1);
+        assert!(matches!(read, Ok(crate::time::Step::Done(1))));
     };
     // Whoever is interrupted is polled again without anybody else's doing.
     straumr_test_support::woken_within(straumr_test_support::patience(), calls)
@@ -863,7 +871,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
         }
         {
             let mut shrink = || shrunk.store(true, Ordering::Relaxed);
-            let read = socket.idle_read(&mut buf, Deadline::NEVER, &mut shrink);
+            let read = socket.idle_read(&mut buf, Wait(Deadline::NEVER, Budget::Idle), &mut shrink);
             let mut read = std::pin::pin!(read);
             let done = poll_once(read.as_mut()).await;
             assert_eq!(done.is_some(), early);

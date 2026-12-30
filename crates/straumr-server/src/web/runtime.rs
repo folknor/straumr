@@ -38,10 +38,11 @@ use super::{
     ahead::Ahead,
     drive::{self, Cut, Wire},
     h2,
-    quiet::{self, Patience, Wait},
+    quiet::{self, Patience, Wait as QuietWait},
     reply::TokioTakeover,
 };
 pub use crate::events::ServeFailure;
+use crate::time::{Budget, Halt, Transfer, Wait};
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security,
     ServerStats, Stopped,
@@ -49,9 +50,9 @@ use crate::{
         Admitted, Arrival, Change, Door, Drain, Driver, Hall, Origin, Seat, Step, Term, Why,
     },
     events::Counts,
-    failure::{CutShort, Failed, departed},
+    failure::{Failed, departed},
     goodbye::{self, Closes, Goodbye, Place},
-    time::{Deadline, expired, left},
+    time::{Deadline, left},
 };
 use futures_lite::{FutureExt as _, future::poll_once};
 use std::{
@@ -250,41 +251,22 @@ impl Ending {
         }
     }
 }
-/// What came of a wait for input: what the stream has given, or, outside of
-/// that, that a time is up.
-type Input = io::Result<io::Result<usize>>;
 impl<S: AsyncRead + AsyncWrite + Unpin, O> Socket<'_, S, O> {
     /// Wait for input, unless this is for a head and the server ends that.
-    async fn input(&mut self, b: &mut [u8], d: Deadline) -> Input {
+    async fn input(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
         let (clock, head) = (self.cfg.transport.clocks.clock(), self.head);
-        // The server never shuts this socket, so an error of the stream's is no
-        // doing of its own, nor of a clock that is looked at after it.
-        let mut failed = None;
-        let read = tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = &mut self.stop, if head => return Ok(Err(CutShort.into())),
-            _ = self.place.wake.notified(), if head => return Ok(Err(CutShort.into())),
-            read = timed(clock, self.total, d, |cx| {
-                match std::task::ready!(self.inlet.poll_read(cx, &mut self.stream, b)) {
-                    Err(error) if head && error.kind() != io::ErrorKind::Interrupted => {
-                        failed = Some(error);
-                        Poll::Ready(Ok(0))
-                    }
-                    read => Poll::Ready(read),
-                }
-            }) => read,
+            _ = &mut self.stop, if head => Err(Halt::CalledBack),
+            _ = self.place.wake.notified(), if head => Err(Halt::CalledBack),
+            read = timed(clock, self.total, d, |cx| self.inlet.poll_read(cx, &mut self.stream, b)) => read,
         };
-        match failed {
-            Some(error) => Ok(Err(error)),
-            None => read.map(Ok),
+        match result {
+            Err(Halt::Budget(_) | Halt::Over(_)) if head && self.place.woken(&self.stop) => {
+                Err(Halt::CalledBack)
+            }
+            other => other,
         }
-    }
-    /// A time that is up counts only if the server still waited.
-    fn settle(&self, input: Input) -> io::Result<usize> {
-        input.unwrap_or_else(|late| {
-            let called_back = self.head && self.place.woken(&self.stop);
-            Err(if called_back { CutShort.into() } else { late })
-        })
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
@@ -310,29 +292,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
     fn is_stopping(&self) -> bool {
         self.stop.stopping()
     }
-    fn over(&self, error: &io::Error) -> Option<Cancelled> {
-        crate::time::cancelled(error)
+    fn over(&self, error: &Halt) -> Option<Cancelled> {
+        match error {
+            Halt::Over(r) => Some(*r),
+            _ => None,
+        }
     }
-    async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
+    async fn finish(&mut self, time: Duration) -> Transfer<Instant> {
         let clock = self.cfg.transport.clocks.clock();
         let start = straumr_time::now(clock.as_ref());
         // Nobody wants it, and it is out of the peer's way.
         self.inlet.ahead.clear();
         let stream = &mut self.stream;
-        timed(clock, self.total, Deadline::after(start, time), |cx| {
-            Pin::new(&mut *stream).poll_shutdown(cx)
-        })
+        timed(
+            clock,
+            self.total,
+            Wait(Deadline::after(start, time), Budget::Write),
+            |cx| Pin::new(&mut *stream).poll_shutdown(cx),
+        )
         .await?;
         Ok(start)
     }
     async fn finish_now(&mut self, _: Duration) {
         drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
     }
-    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
         let stream = &mut self.stream;
-        timed(self.cfg.transport.clocks.clock(), self.total, end, |cx| {
-            self.inlet.poll_read(cx, stream, buf)
-        })
+        timed(
+            self.cfg.transport.clocks.clock(),
+            self.total,
+            Wait(end, Budget::Linger),
+            |cx| self.inlet.poll_read(cx, stream, buf),
+        )
         .await
     }
 }
@@ -376,21 +367,27 @@ fn connected(total: Deadline, now: Instant) -> Result<(), Cancelled> {
 async fn timed<T>(
     clock: &Arc<dyn Clock>,
     total: Deadline,
-    d: Deadline,
+    Wait(d, budget): Wait,
     mut task: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
-) -> io::Result<T> {
+) -> Transfer<T> {
     // One poll of the connection can run the handler and any number
     // of immediately ready operations before the outer timer runs again.
     let now = straumr_time::now(clock.as_ref());
     connected(total, now)?;
-    left(d, now)?;
+    left(d, now, budget)?;
     // Retry inside the original wait.
     let work = poll_fn(|cx| straumr_time::poll_again(task(cx), cx));
     let result = within(clock, d, work).await;
+    // A supplied stream cannot be shut by this server. Keep its head failure.
+    if matches!(budget, Budget::Head | Budget::Idle)
+        && let Some(Err(e)) = result
+    {
+        return Err(Halt::Lost(e));
+    }
     let now = straumr_time::now(clock.as_ref());
     connected(total, now)?;
-    let result = result.ok_or_else(expired)??;
-    left(d, now)?;
+    let result = result.ok_or(Halt::Budget(budget))??;
+    left(d, now, budget)?;
     Ok(result)
 }
 /// The time a transport may take to become a stream of requests. Only one
@@ -430,10 +427,16 @@ impl Handshake {
         opening: impl Future<Output = Result<T, Failed>>,
     ) -> Result<T, Failed> {
         let end = Deadline::after(straumr_time::now(self.clock.as_ref()), self.budget);
-        let in_time = || left(end, straumr_time::now(self.clock.as_ref())).map_err(Failed::wire);
+        let in_time = || {
+            left(
+                end,
+                straumr_time::now(self.clock.as_ref()),
+                Budget::Handshake,
+            )
+        };
         in_time()?;
         let opened = within(&self.clock, end, opening).await;
-        let opened = opened.ok_or_else(|| Failed::wire(expired()))??;
+        let opened = opened.ok_or(Halt::Budget(Budget::Handshake))??;
         in_time()?;
         Ok(opened)
     }
@@ -535,7 +538,7 @@ impl Inlet {
         let polled = std::task::ready!(Pin::new(stream).poll_read(cx, &mut read));
         // Only request input can turn a stream error into a 408. Writes,
         // shutdown and HTTP/2 output never select that response.
-        polled.map_err(crate::time::of_stream)?;
+        polled?;
         let n = read.filled().len();
         self.eof |= n == 0 && len > 0;
         Poll::Ready(Ok(n))
@@ -582,17 +585,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn cut(&self) -> Cut {
         Cut::Task(Arc::clone(&self.ends))
     }
-    async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        let input = self.input(b, d).await;
-        self.settle(input)
+    async fn read(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
+        self.input(b, d).await
     }
     async fn idle_read(
         &mut self,
         b: &mut [u8],
-        d: Deadline,
+        d: Wait,
         shrink: &mut (dyn FnMut() + Send),
-    ) -> io::Result<usize> {
-        let input = {
+    ) -> Transfer<usize> {
+        {
             let mut input = std::pin::pin!(self.input(b, d));
             match poll_once(input.as_mut()).await {
                 Some(input) => input,
@@ -601,24 +603,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
                     input.await
                 }
             }
-        };
-        self.settle(input)
+        }
     }
-    async fn read_arrived(&mut self, b: &mut [u8]) -> Option<io::Result<usize>> {
+    async fn read_arrived(&mut self, b: &mut [u8]) -> Option<Transfer<usize>> {
         let read = poll_fn(|cx| self.inlet.poll_read(cx, &mut self.stream, b));
         let read = futures_lite::future::poll_once(read).await?;
         // As behind every other read.
         let now = self.cfg.transport.clocks.now();
-        Some(connected(self.total, now).map_err(Into::into).and(read))
+        if let Err(reason) = connected(self.total, now) {
+            return Some(Err(Halt::Over(reason)));
+        }
+        match crate::time::step(read) {
+            Ok(crate::time::Step::Interrupted) => None,
+            Ok(crate::time::Step::Done(n)) => Some(Ok(n)),
+            Err(e) => Some(Err(e)),
+        }
     }
-    async fn write(&mut self, mut b: &[u8], d: Deadline) -> io::Result<()> {
+    async fn write(&mut self, mut b: &[u8], d: Deadline) -> Transfer<()> {
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;
         // A sequence of ready partial writes can span the whole budget
         // without once returning Pending to the timer.
         while !b.is_empty() {
             let part = crate::blocking::endpoint::first(b);
-            let n = timed(clock, self.total, d, |cx| {
+            let n = timed(clock, self.total, Wait(d, Budget::Write), |cx| {
                 Pin::new(&mut *stream).poll_write(cx, part)
             })
             .await?;
@@ -627,7 +635,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             }
             b = &b[n..];
         }
-        timed(clock, self.total, d, |cx| {
+        timed(clock, self.total, Wait(d, Budget::Write), |cx| {
             Pin::new(&mut *stream).poll_flush(cx)
         })
         .await
@@ -737,8 +745,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
                 return Poll::Ready(Err(gone));
             }
             let again = match quiet.wait() {
-                Wait::Again => true,
-                Wait::Until(end) => {
+                QuietWait::Again => true,
+                QuietWait::Until(end) => {
                     let alarm = alarm.get_or_insert_with(|| alarm_of(clock));
                     alarm.set(end);
                     // The source is polled before it, and may use up the budget of the task every
@@ -819,9 +827,9 @@ fn poll_until(alarm: &mut Alarm, cx: &mut Context<'_>, end: Deadline) -> Poll<()
 fn unbudgeted<T>(
     cx: &mut Context<'_>,
     poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
-) -> Poll<io::Result<T>> {
+) -> h2::Operation<T> {
     let polled = std::pin::pin!(tokio::task::unconstrained(poll_fn(poll))).poll(cx);
-    straumr_time::poll_again(polled, cx)
+    straumr_time::poll_again(polled, cx).map(crate::time::step)
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
     fn alive(&self) -> Result<(), Cancelled> {
@@ -843,16 +851,16 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
     fn wire(&mut self) -> &mut Self::Wire {
         &mut self.socket
     }
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
         let Socket { inlet, stream, .. } = &mut self.socket;
         unbudgeted(cx, |cx| inlet.poll_read(cx, stream, buf))
     }
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> h2::Operation<usize> {
         let data = crate::blocking::endpoint::first(data);
         let stream = &mut self.socket.stream;
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_write(cx, data))
     }
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> h2::Operation<()> {
         let stream = &mut self.socket.stream;
         unbudgeted(cx, |cx| Pin::new(&mut *stream).poll_flush(cx))
     }
@@ -1186,8 +1194,8 @@ impl Server {
     /// The accept hook runs inside admission and may perform a TLS handshake.
     /// It must finish within `handshake_timeout`, and once `head_grace` is over
     /// its future can be dropped to make room for another peer. An error it returns is
-    /// reported as [`Application`](crate::FailureCause::Application), unless its
-    /// payload is a [`Cancelled`] or it is directly that of a TLS stream of
+    /// reported as [`Application`](crate::FailureCause::Application), unless it
+    /// comes directly from a TLS stream of
     /// straumr-tls. That is taken for the stream it makes of this socket, so
     /// wrap the error of any other. Return a Unix socket as a `runtime::UnixStream`.
     pub async fn tcp_with<S, H, F>(
@@ -1430,7 +1438,7 @@ impl Server {
                                 info: up.info,
                             };
                             let done = session(up).await;
-                            done.map_err(|e| Failed::callback(e).during(Phase::Upgrade))?;
+                            done.map_err(|e| Failed::application(e).during(Phase::Upgrade))?;
                         } else if place.evicted() {
                             return Ok(Ended::Cut);
                         }
@@ -1574,7 +1582,7 @@ fn hooked(error: io::Error) -> Failed {
     {
         return Failed::wire(error);
     }
-    Failed::callback(error)
+    Failed::application(error)
 }
 /// An accepted stream, after any handshake.
 struct Ready<S> {

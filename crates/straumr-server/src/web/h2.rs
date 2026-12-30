@@ -36,6 +36,7 @@ use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
     drive::{Cut, Wire},
 };
+use crate::time::{Budget, Halt, Transfer};
 use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
     BodyError, BodyFraming, Cancelled, Http2Error, InvalidLimit, PeerError, Phase,
@@ -310,6 +311,8 @@ impl Disposition {
     }
 }
 
+use crate::time::Step;
+pub(super) type Operation<T> = Poll<Transfer<Step<T>>>;
 /// The connection as something to poll, while it has its socket.
 pub(super) trait Link: Stay {
     type Wire: Wire;
@@ -319,10 +322,10 @@ pub(super) trait Link: Stay {
     /// A turn begins. Whatever was not ready is tried again in it, or is not wanted any more.
     fn begin(&mut self) {}
     /// Zero is the end of the peer's input.
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Operation<usize>;
     /// Called again with the same bytes, and maybe more behind them.
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>>;
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Operation<usize>;
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Operation<()>;
     /// The connection has to make room. Neither this nor [`evicted`](Self::evicted) is asked
     /// again after either has said so.
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()>;
@@ -444,7 +447,7 @@ enum Found {
     /// Something is in `input`, or the read is to be made again.
     Moved,
     End,
-    Failed(io::Error),
+    Failed(Halt),
 }
 enum Turn<T> {
     Again,
@@ -543,13 +546,13 @@ impl Stream<'_> {
     }
     /// The body goes as well. Whoever still reads it hears why, so this comes
     /// before the work on the request is dropped.
-    fn lose(&self, lost: &BodyError) {
-        self.mail.state.lose(lost.clone());
+    fn lose(&self, lost: &crate::failure::Loss) {
+        self.mail.state.lose(lost);
     }
     /// The client has left it, or all of them, or the connection is over. If the
     /// work goes on, it can still read an upload that has come in whole, unless
     /// more than `room` is left of that.
-    fn abandon(&mut self, lost: &BodyError, policy: OnDisconnect, room: Retention) {
+    fn abandon(&mut self, lost: &crate::failure::Loss, policy: OnDisconnect, room: Retention) {
         self.mail.state.end(lost);
         let phase = self.mail.disconnect();
         let ends = policy.watches(if phase == Phase::Response {
@@ -853,17 +856,16 @@ impl<'a> Conn<'a> {
             // It can end the connection, which the next turn tells.
             Found::End => self.end_of_input(),
             Found::Failed(error) => {
-                let failed = if self.idle.is_none() {
-                    departed(error)
-                } else {
-                    Failed::wire(error)
+                let failed = match error {
+                    Halt::Lost(e) if self.idle.is_none() => departed(e),
+                    halt => halt.into(),
                 };
                 return Turn::Over(self.cut_off(link, failed));
             }
         }
         match wrote {
             Ok(wrote) => moved |= wrote,
-            Err(error) => return Turn::Over(self.cut_off(link, Failed::wire(error))),
+            Err(error) => return Turn::Over(self.cut_off(link, Failed::from(error))),
         }
         // Whoever wants the place does not wait for room.
         let out = self.evicted || (self.engine.output().is_empty() && self.flushed);
@@ -906,15 +908,15 @@ impl<'a> Conn<'a> {
             return Found::Nothing;
         }
         match link.poll_read(cx, self.input.room()) {
-            Poll::Ready(Ok(0)) => {
+            Poll::Ready(Ok(Step::Done(0))) => {
                 self.input.release();
                 Found::End
             }
-            Poll::Ready(Ok(n)) => {
+            Poll::Ready(Ok(Step::Done(n))) => {
                 self.input.came(n);
                 Found::Moved
             }
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Found::Moved,
+            Poll::Ready(Ok(Step::Interrupted)) => Found::Moved,
             Poll::Ready(Err(error)) => Found::Failed(error),
             Poll::Pending => {
                 self.input.release();
@@ -1517,15 +1519,15 @@ impl<'a> Conn<'a> {
         }
     }
 
-    fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> io::Result<bool> {
+    fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Transfer<bool> {
         let mut any = false;
         for _ in 0..ROUNDS {
             if self.engine.output().is_empty() {
                 break;
             }
             match link.poll_write(cx, self.engine.output()) {
-                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-                Poll::Ready(Ok(n)) => {
+                Poll::Ready(Ok(Step::Done(0))) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(Step::Done(n))) => {
                     self.buffered_reply |= self.engine.consumed() < self.owed;
                     self.engine.consume_output(n);
                     self.stall.moved(n);
@@ -1533,7 +1535,7 @@ impl<'a> Conn<'a> {
                     any = true;
                 }
                 // Nobody else wakes us for another try.
-                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                Poll::Ready(Ok(Step::Interrupted)) => {
                     any = true;
                 }
                 Poll::Ready(Err(error)) => return Err(error),
@@ -1545,11 +1547,11 @@ impl<'a> Conn<'a> {
             && let Poll::Ready(done) = link.poll_flush(cx)
         {
             match done {
-                Ok(()) => {
+                Ok(Step::Done(())) => {
                     self.flushed = true;
                     self.buffered_reply = false;
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Step::Interrupted) => {}
                 Err(error) => return Err(error),
             }
             any = true;
@@ -1606,8 +1608,8 @@ impl<'a> Conn<'a> {
             until = until.min(farewell);
         }
         if until.passed(now) {
-            let slow = crate::time::expired();
-            return Turn::Over(self.cut_off(link, Failed::wire(slow)));
+            let slow = Halt::Budget(if silent { Budget::Idle } else { Budget::Write });
+            return Turn::Over(self.cut_off(link, Failed::from(slow)));
         }
         end = end.min(until);
         if self.last.is_some() {
@@ -1794,7 +1796,7 @@ impl<'a> Conn<'a> {
         let failed = if self.eof {
             super::drive::gone()
         } else {
-            Failed::wire(crate::time::expired())
+            Failed::from(Halt::Budget(Budget::Write))
         };
         let failed = failed.shared(|lost| {
             if let Some(stream) = self.streams.get_mut(&number) {
@@ -1917,7 +1919,7 @@ impl<'a> Conn<'a> {
     }
     /// The time for all of it is `over`, also for work that has lost its stream before.
     fn clear(&mut self, over: Cancelled) {
-        let lost = BodyError::Io(Arc::new(over.into()));
+        let lost = Halt::Over(over);
         for stream in self.streams.values() {
             stream.lose(&lost);
         }

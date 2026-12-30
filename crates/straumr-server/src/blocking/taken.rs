@@ -6,7 +6,7 @@
 //! same call goes on later. An exchange of HTTP has it the other way round: there a record that is
 //! not sent in time is the end of the connection.
 use super::endpoint::{Endpoint, READABLE, SAMPLE};
-use crate::time::{Deadline, expired, for_application};
+use crate::time::{Deadline, Transfer, expired, for_application};
 use crate::tuning::PAUSE;
 use rustix::event::PollFlags;
 use std::{
@@ -47,8 +47,8 @@ impl Taken<'_> {
     pub fn read<T>(
         &self,
         timeout: Duration,
-        mut look: impl FnMut() -> io::Result<Deadline>,
-        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+        mut look: impl FnMut() -> Transfer<Deadline>,
+        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
         let until = self.until(Way::Read, timeout);
         if self.waits.suspended() {
@@ -82,8 +82,8 @@ impl Taken<'_> {
     pub fn write<T>(
         &self,
         timeout: Duration,
-        mut look: impl FnMut() -> io::Result<Deadline>,
-        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+        mut look: impl FnMut() -> Transfer<Deadline>,
+        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
         if self.waits.suspended() {
             self.begin(&mut look)?;
@@ -104,7 +104,7 @@ impl Taken<'_> {
     pub fn write_some<S>(
         &self,
         timeout: Duration,
-        look: impl FnMut() -> io::Result<Deadline>,
+        look: impl FnMut() -> Transfer<Deadline>,
         stream: &mut S,
         write: impl Fn(&mut S) -> io::Result<Option<usize>>,
         offer: impl Fn(&mut S) -> io::Result<bool>,
@@ -128,7 +128,7 @@ impl Taken<'_> {
     /// The time an attempt begins at, and when the connection ends, which is later.
     fn begin(
         &self,
-        look: &mut impl FnMut() -> io::Result<Deadline>,
+        look: &mut impl FnMut() -> Transfer<Deadline>,
     ) -> io::Result<(Instant, Deadline)> {
         loop {
             let outer = look().map_err(for_application)?;
@@ -147,8 +147,8 @@ impl Taken<'_> {
         &self,
         until: &Until,
         bar: Deadline,
-        mut look: impl FnMut() -> io::Result<Deadline>,
-        mut attempt: impl FnMut() -> io::Result<Attempt<T>>,
+        mut look: impl FnMut() -> Transfer<Deadline>,
+        mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<Option<T>> {
         let mut vain = Vain::new(PAUSE);
         loop {
@@ -192,7 +192,7 @@ impl Taken<'_> {
             let ready = match self.socket.wait(flags, step) {
                 Ok(ready) => ready,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(for_application(e)),
+                Err(e) => return Err(straumr_time::over(e)),
             };
             // real-time: as above.
             vain.waited(ready, start.elapsed());
@@ -255,7 +255,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         (Arc::new(socket), peer)
     }
-    fn over() -> io::Error {
+    fn over() -> crate::time::Halt {
         Cancelled::ConnectionDeadline.into()
     }
     fn is_over(error: &io::Error) -> bool {
@@ -285,7 +285,7 @@ mod tests {
             clock.slip(HOUR);
             Ok(end)
         };
-        let attempt = || -> io::Result<Attempt<()>> { panic!("it was begun") };
+        let attempt = || -> Transfer<Attempt<()>> { panic!("it was begun") };
         let calls = || {
             assert!(is_over(&call.read(HOUR, look, attempt).unwrap_err()));
             assert!(is_over(&call.write(HOUR, look, attempt).unwrap_err()));
@@ -313,6 +313,7 @@ mod tests {
                         straumr_time::sockets::at_once(|| {
                             Err::<Attempt<()>, _>(ErrorKind::Interrupted.into())
                         })
+                        .map_err(crate::time::Halt::Lost)
                     },
                 )
                 .unwrap_err();

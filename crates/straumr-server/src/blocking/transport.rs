@@ -1,5 +1,6 @@
 //! Deadline-bounded transport shared by callback, stub and web interpreters.
 use super::{endpoint::Endpoint, *};
+use crate::time::{Attempt, Budget, Halt, Transfer, Wait, attempt};
 use crate::{
     TransportConfig,
     goodbye::{self, Closes, Goodbye, Place},
@@ -111,15 +112,6 @@ impl Conn {
     fn heeds_stop(&self) -> bool {
         self.life.slot.is_none() && self.head.get() && self.stop.can_stop()
     }
-    /// The time was up, unless a stop has ended the wait. This is not for an error of the
-    /// stream's: nobody but the caller can have shut that.
-    fn late(&self, error: io::Error) -> io::Error {
-        if self.heeds_stop() && self.stop.stopping() {
-            return crate::failure::CutShort.into();
-        }
-        error
-    }
-
     pub(crate) fn now(&self) -> Instant {
         self.config.clocks.now()
     }
@@ -185,21 +177,21 @@ impl Conn {
         Ok((end.left(now), end))
     }
 
-    pub(crate) fn left(&self, deadline: Deadline) -> io::Result<Duration> {
+    pub(crate) fn left(&self, deadline: Wait) -> Transfer<Duration> {
         self.until(deadline).map(|(left, _)| left)
     }
 
     /// The same, and when it ends.
-    pub(crate) fn until(&self, deadline: Deadline) -> io::Result<(Duration, Deadline)> {
+    pub(crate) fn until(&self, deadline: Wait) -> Transfer<(Duration, Deadline)> {
         let (now, end) = self.budget()?;
-        let end = deadline.min(end);
-        Ok((left(end, now)?, end))
+        let end = deadline.0.min(end);
+        Ok((left(end, now, deadline.1)?, end))
     }
 
     /// Let `delay` pass, which a stop of the server cuts short. Fails once `deadline` has
     /// passed before.
     #[cfg(feature = "stub")]
-    pub(crate) fn pause(&self, delay: Duration, deadline: Deadline) -> io::Result<()> {
+    pub(crate) fn pause(&self, delay: Duration, deadline: Deadline) -> Transfer<()> {
         let Some(slot) = self.slot().filter(|_| !delay.is_zero()) else {
             return Ok(());
         };
@@ -207,7 +199,7 @@ impl Conn {
         let mut sleeper = slot.stop().sleeper(self.clock());
         loop {
             sleeper.begin();
-            let (_, end) = self.until(deadline)?;
+            let (_, end) = self.until(Wait(deadline, Budget::Write))?;
             if slot.stopping() || until.passed(self.now()) {
                 return Ok(());
             }
@@ -222,56 +214,53 @@ impl Conn {
     /// which may have caused it. `op` waits for `step` at a time at most.
     fn attempt<T>(
         &self,
-        deadline: Deadline,
+        deadline: Wait,
         step: Duration,
-        stop: Option<&dyn Fn() -> Option<io::Error>>,
+        stop: Option<&dyn Fn() -> bool>,
         mut op: impl FnMut(Duration, Deadline) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let end = Cell::new(deadline);
+    ) -> Transfer<T> {
+        let end = Cell::new(deadline.0);
+        let check = || {
+            self.until(deadline).map_err(|halt| {
+                if self.heeds_stop() && self.stop.stopping() {
+                    Halt::CalledBack
+                } else {
+                    halt
+                }
+            })
+        };
         crate::time::retry_in_steps(
             || step,
-            || match stop.and_then(|stop| stop()) {
-                Some(error) => Err(error),
-                None => {
-                    let (left, until) = self.until(deadline).map_err(|e| self.late(e))?;
-                    end.set(until);
-                    Ok(left)
+            || {
+                if stop.is_some_and(|stop| stop()) {
+                    return Err(Halt::CalledBack);
                 }
+
+                let (left, until) = check()?;
+                end.set(until);
+                Ok(left)
             },
-            |left| match op(left, end.get()) {
-                Ok(done) => self.left(deadline).map(|_| done).map_err(|e| self.late(e)),
-                Err(error) => Err(self.blame(error)),
+            |left| match attempt(op(left, end.get())) {
+                Ok(Attempt::Done(t)) => check().map(|_| Attempt::Done(t)),
+                Ok(again) => Ok(again),
+                Err(halt) => Err(self.resolve(halt)),
             },
         )
     }
 
-    /// A failure of the stream, or the end of the connection behind it. Not if
-    /// the server had ended the wait already. It is never a budget of this
-    /// connection, see [`of_stream`](crate::time::of_stream), so every error of a
-    /// stream comes through here, and none of [`left`](Self::left) does.
-    /// Whatever can be tried again stays as it is, and so does a failure of a
-    /// head that no end of the connection can have caused. Later there may be
-    /// nobody who wants to know of that, as in a goodbye.
-    pub(crate) fn blame(&self, error: io::Error) -> io::Error {
-        use io::ErrorKind::{Interrupted, WouldBlock};
-        let error = crate::time::of_stream(error);
-        if self.current() == Phase::Head && crate::failure::stands(&error) {
-            return error;
+    /// Shutdown may have caused a socket failure. Preserve independent evidence.
+    pub(crate) fn resolve(&self, halt: Halt) -> Halt {
+        if !matches!(halt, Halt::Lost(_))
+            || self.current() == Phase::Head && crate::failure::stands(&halt)
+        {
+            return halt;
         }
-        match self.remaining() {
-            Err(reason)
-                if !matches!(error.kind(), WouldBlock | Interrupted)
-                    && !crate::failure::cut_short(&error) =>
-            {
-                reason.into()
-            }
-            _ => error,
-        }
+        self.remaining().err().map_or(halt, Halt::Over)
     }
 
     /// Whether the read of a head has given this, or the server has ended it,
     /// see [`settle`](crate::failure::settle). Nothing else is changed.
-    pub(crate) fn settle<T>(&self, read: io::Result<T>) -> io::Result<T> {
+    pub(crate) fn settle<T>(&self, read: Transfer<T>) -> Transfer<T> {
         let called_back = || self.slot().is_some_and(Slot::called_back);
         crate::failure::settle(read, called_back)
     }
@@ -280,29 +269,29 @@ impl Conn {
     pub(crate) fn read(
         &self,
         stream: &mut impl Stream,
-        deadline: Deadline,
+        deadline: Wait,
         buf: &mut [u8],
-    ) -> io::Result<usize> {
+    ) -> Transfer<usize> {
         let heeds = self.heeds_stop() || self.slot().is_some_and(Slot::reading_head);
-        let woken = || self.woken().then(|| crate::failure::CutShort.into());
-        let stop: Option<&dyn Fn() -> Option<io::Error>> = if heeds { Some(&woken) } else { None };
+        let woken = || self.woken();
+        let stop: Option<&dyn Fn() -> bool> = if heeds { Some(&woken) } else { None };
         // Whoever ends one with a slot shuts its socket, and where that ends no wait, the wait is
         // made in steps. Without a slot whoever could stop it may be gone before the read is over.
         let watched = || heeds && self.slot().is_none() && self.stop.can_stop();
         self.read_unless(stream, deadline, stop, watched, buf)
     }
 
-    /// A read that also ends when `stop` has an error for it, looked at once
+    /// A read that also ends when `stop` returns true, looked at once
     /// per read slice for as long as it is `watched`. The slice bounds the wait alone: bytes a read has
     /// taken from the socket are delivered however long it took.
     fn read_unless(
         &self,
         stream: &mut impl Stream,
-        deadline: Deadline,
-        stop: Option<&dyn Fn() -> Option<io::Error>>,
+        deadline: Wait,
+        stop: Option<&dyn Fn() -> bool>,
         watched: impl Fn() -> bool,
         buf: &mut [u8],
-    ) -> io::Result<usize> {
+    ) -> Transfer<usize> {
         let step = self.read_slice();
         self.attempt(deadline, step, stop, |left, end| {
             stream.end_at(self.clock(), end);
@@ -337,23 +326,33 @@ impl Conn {
         stream: &mut impl Stream,
         deadline: Deadline,
         parts: &[&[u8]],
-    ) -> io::Result<()> {
+    ) -> Transfer<()> {
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
-                let n = self.attempt(deadline, MAX_WAIT, None, |left, end| {
-                    stream.end_at(self.clock(), end);
-                    self.write_once(stream, data, left)
-                })?;
+                let n = self.attempt(
+                    Wait(deadline, Budget::Write),
+                    MAX_WAIT,
+                    None,
+                    |left, end| {
+                        stream.end_at(self.clock(), end);
+                        self.write_once(stream, data, left)
+                    },
+                )?;
                 if n == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 data = &data[n..];
             }
         }
-        self.attempt(deadline, MAX_WAIT, None, |left, end| {
-            stream.end_at(self.clock(), end);
-            stream.flush_within(left)
-        })
+        self.attempt(
+            Wait(deadline, Budget::Write),
+            MAX_WAIT,
+            None,
+            |left, end| {
+                stream.end_at(self.clock(), end);
+                stream.flush_within(left)
+            },
+        )
     }
 
     /// One write, which on a clock that cannot wake it comes back now and then. What was not
@@ -430,10 +429,10 @@ impl<S: Stream> Closes for Closing<'_, S> {
         }
     }
     /// Goes by its own time, since a stream of the application's can say anything.
-    fn over(&self, _: &io::Error) -> Option<Cancelled> {
+    fn over(&self, _: &Halt) -> Option<Cancelled> {
         self.0.remaining().err()
     }
-    async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
+    async fn finish(&mut self, time: Duration) -> Transfer<Instant> {
         let Self(conn, stream) = self;
         // One sample for all of it, or no time would be left of a very short one.
         let (now, outer) = conn.budget()?;
@@ -441,17 +440,17 @@ impl<S: Stream> Closes for Closing<'_, S> {
         stream.end_at(conn.clock(), end);
         stream
             .finish_writing(end.left(now))
-            .map_err(|error| conn.blame(error))?;
-        conn.left(end)?;
+            .map_err(|error| conn.resolve(Halt::Lost(error)))?;
+        conn.left(Wait(end, Budget::Write))?;
         Ok(now)
     }
     /// The TLS stream of a connection that has lost its place waits for no room.
     async fn finish_now(&mut self, time: Duration) {
         let _gone = self.finish(time).await;
     }
-    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize> {
+    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
         let Self(conn, stream) = self;
-        conn.read(*stream, end, buf)
+        conn.read(*stream, Wait(end, Budget::Linger), buf)
     }
 }
 
@@ -518,7 +517,7 @@ impl Stream for Queued<'_> {
     }
     fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
         let end = Deadline::after(self.1.now(), left).min(self.2.replace(Deadline::NEVER));
-        if let Some(n) = self.1.push(data, end)? {
+        if let Some(n) = self.1.push(data, end).map_err(|e| self.1.reported(e))? {
             return Ok(n);
         }
         let mut socket = self.0;
@@ -530,10 +529,10 @@ impl Stream for Queued<'_> {
         }
     }
     fn flush_within(&mut self, _: Duration) -> io::Result<()> {
-        self.1.check()
+        self.1.check().map_err(|e| self.1.reported(e))
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
-        self.1.finish()
+        self.1.finish().map_err(|e| self.1.reported(e))
     }
 }
 
@@ -564,7 +563,7 @@ impl Transport {
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
             conn.phase(Phase::Handshake);
             let end = Deadline::after(conn.now(), _handshake);
-            conn.left(end).map_err(Failed::wire)?;
+            conn.left(Wait(end, Budget::Handshake))?;
             let tcp = slot.tcp().ok_or(io::ErrorKind::Unsupported);
             let stream = crate::tls::stream::Channel::accept(
                 acceptor.connection(_http2),
@@ -573,7 +572,7 @@ impl Transport {
                 end.min(conn.life.total),
                 Arc::clone(conn.clock()),
             );
-            let stream = stream.map_err(Failed::wire);
+            let stream = stream.map_err(Failed::from);
             // Name the connection's own budget if that is what ran out, but not
             // if the server had ended the handshake before.
             if !stream.as_ref().is_err_and(Failed::cut_short) {
@@ -581,7 +580,7 @@ impl Transport {
             }
             let stream = stream?;
             // The last flight can be done just too late.
-            conn.left(end).map_err(Failed::wire)?;
+            conn.left(Wait(end, Budget::Handshake))?;
             let info = Arc::clone(stream.info());
             conn.whose.secured(&info);
             return Ok(Self::Tls(Box::new(std::cell::RefCell::new(stream)), info));
@@ -632,7 +631,7 @@ impl Conn {
     /// Whether to come back without a word of the socket's: there may be more than this has read,
     /// also in TLS, or TLS owes the peer something that had no room.
     // Peeking would hide FIN behind unconsumed data indefinitely.
-    pub(super) fn probe(&self, stream: &Transport) -> io::Result<bool> {
+    pub(super) fn probe(&self, stream: &Transport) -> Transfer<bool> {
         let mut buf = [0; crate::tuning::DISCARD_BLOCK];
         let end = self.write_deadline();
         let mut reads = crate::tuning::PROBE_READS;
@@ -648,10 +647,10 @@ impl Conn {
                 Ok(None) if reads == 0 => return Ok(true),
                 Ok(None) => match stream.offer() {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => return result,
+                    result => return result.map_err(Halt::Lost),
                 },
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(Halt::Lost(e)),
             }
         }
         Ok(true)
@@ -673,7 +672,7 @@ pub(crate) struct Socket<S> {
 #[cfg(feature = "web")]
 impl<S> Socket<S> {
     /// Read what is there already, if there is any.
-    pub(crate) fn held(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<Option<usize>> {
+    pub(crate) fn held(&mut self, buf: &mut [u8], d: Wait) -> Transfer<Option<usize>> {
         if self.ahead.rest().is_empty() || buf.is_empty() {
             return Ok(None);
         }
@@ -726,9 +725,9 @@ impl Socket<Transport> {
     pub fn try_read(
         &mut self,
         buf: &mut [u8],
-        end: Deadline,
+        end: Wait,
         write: Duration,
-    ) -> io::Result<Option<usize>> {
+    ) -> Transfer<Attempt<usize>> {
         match self.held(buf, end)? {
             None => {
                 let (left, end) = self.io.until(end)?;
@@ -736,7 +735,7 @@ impl Socket<Transport> {
                     crate::tuning::PROBE_READS
                 })
             }
-            held => Ok(held),
+            Some(n) => Ok(Attempt::Done(n)),
         }
     }
     /// The same past what a look has found before, in as many `reads` of the
@@ -746,69 +745,74 @@ impl Socket<Transport> {
         buf: &mut [u8],
         (left, end): (Duration, Deadline),
         reads: &mut usize,
-    ) -> io::Result<Option<usize>> {
+    ) -> Transfer<Attempt<usize>> {
         (&mut &self.stream).end_at(self.io.clock(), end);
         let read = self.stream.try_read(buf, left, reads);
         // Before anything else is made of it, as `note` asks.
         let read = read.transpose().inspect(|read| self.io.note(read));
-        let read = read.transpose().map_err(|error| self.io.blame(error))?;
+        let read = match read {
+            None => Attempt::Blocked,
+            Some(read) => attempt(read).map_err(|e| self.io.resolve(e))?,
+        };
         self.remaining()?;
         Ok(read)
     }
     /// Send what TLS owes the peer, as far as there is room. Whether to come back
     /// once there is more.
     pub fn offer(&self) -> io::Result<bool> {
-        self.at_once(Transport::offer)
+        self.stream.offer()
     }
-    /// Read what is there, in any number of reads of the socket. Whether TLS has
-    /// output then that needs room.
-    pub fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
-        if let Some(n) = self.held(buf, Deadline::NEVER)? {
-            return Ok((Some(n), false));
+    /// Read without waiting, including any input held by the driver.
+    pub fn read_at_once(
+        &mut self,
+        buf: &mut [u8],
+    ) -> Transfer<crate::time::Step<(Option<usize>, bool)>> {
+        if !self.ahead.rest().is_empty() && !buf.is_empty() {
+            self.remaining()?;
+            return Ok(crate::time::Step::Done((Some(self.ahead.take(buf)), false)));
         }
-        self.arrived_at_once(buf)
+        crate::time::step(self.arrived_at_once(buf))
     }
     /// The same past what a look has found before.
     pub fn arrived_at_once(&self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
-        self.at_once(|stream| match stream {
+        match &self.stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => {
                 Ok((socket.try_read(buf)?, false))
             }
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().read_at_once(buf),
-        })
+        }
     }
     /// Write what there is room for. `None` if there is none.
     pub fn write_at_once(&self, data: &[u8]) -> io::Result<Option<usize>> {
-        self.at_once(|stream| match stream {
+        match &self.stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => socket.try_write(data),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().write_at_once(data),
-        })
+        }
     }
     pub fn flush_at_once(&self) -> io::Result<Option<()>> {
-        self.at_once(|stream| match stream {
+        match &self.stream {
             Transport::Plain(_) | Transport::Queued(..) => Ok(Some(())),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().flush_at_once(),
-        })
+        }
     }
     /// End the output behind all that is owed. `None` if that takes more room, and then another
     /// call goes on.
     pub fn finish_at_once(&self) -> io::Result<Option<()>> {
-        self.at_once(|stream| match stream {
+        match &self.stream {
             Transport::Plain(socket) => {
                 crate::goodbye::WriteEnd::send(|| socket.shutdown(Shutdown::Write)).map(Some)
             }
-            Transport::Queued(_, outbox, _) => outbox.finish().map(Some),
+            Transport::Queued(_, outbox, _) => {
+                outbox.finish().map(Some).map_err(|e| outbox.reported(e))
+            }
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().finish_at_once(),
-        })
+        }
     }
-    fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> io::Result<T> {
-        op(&self.stream).map_err(|error| self.io.blame(error))
-    }
-    pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
+    pub fn read(&mut self, buf: &mut [u8], d: Wait) -> Transfer<usize> {
         if let Some(n) = self.held(buf, d)? {
             return Ok(n);
         }
@@ -818,16 +822,16 @@ impl Socket<Transport> {
     pub fn read_unless(
         &mut self,
         buf: &mut [u8],
-        d: Deadline,
-        stop: &dyn Fn() -> Option<io::Error>,
-    ) -> io::Result<usize> {
+        d: Wait,
+        stop: &dyn Fn() -> bool,
+    ) -> Transfer<usize> {
         if let Some(n) = self.held(buf, d)? {
             return Ok(n);
         }
         self.io
             .read_unless(&mut &self.stream, d, Some(stop), || true, buf)
     }
-    pub fn write(&self, data: &[u8], d: Deadline) -> io::Result<()> {
+    pub fn write(&self, data: &[u8], d: Deadline) -> Transfer<()> {
         self.io.output(&mut &self.stream, d, &[data])
     }
     pub fn close(&self, goodbye: Goodbye) -> Result<(), Failed> {

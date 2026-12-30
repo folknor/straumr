@@ -7,8 +7,7 @@ use crate::{
         listener::Slot,
         taken::{Attempt, Taken, input},
     },
-    failure::CutShort,
-    time::{Deadline, MAX_WAIT, expired, left, retry_in_steps},
+    time::{Budget, Deadline, Halt, MAX_WAIT, Transfer, attempt, left, retry_in_steps},
 };
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
@@ -30,6 +29,10 @@ use straumr_tls::{Awaited, SignerInput, SignerWait, TlsStream, tls::Connection};
 /// TLS stream goes on from. So output has a deadline of its own, and nothing
 /// that merely wants to look up ends it.
 struct Wire {
+    /// The TLS constructor consumes its transport on failure. Only this handshake
+    /// shares the reason with the caller. Never infer it from a TLS error payload.
+    opening: Option<Arc<std::sync::OnceLock<Halt<()>>>>,
+
     clock: Arc<dyn Clock>,
     socket: Arc<TcpStream>,
     /// The connection's registration.
@@ -51,32 +54,22 @@ struct Wire {
     outbox: Option<Arc<crate::web::outbox::Outbox>>,
 }
 
-/// A wait on this socket ran out. A system timeout has a different cause
-/// even if the handshake deadline has passed by the time TLS returns it.
-#[derive(Debug)]
-pub(crate) struct WireTimeout;
-
-impl std::fmt::Display for WireTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the wait for the TLS socket expired")
-    }
-}
-
-impl std::error::Error for WireTimeout where Self: Send + Sync + 'static {}
-
-fn wire_timeout(error: &io::Error) -> bool {
-    matches!(error.get_ref(), Some(cause) if cause.is::<WireTimeout>())
-}
-
-fn handshake_error(error: io::Error) -> io::Error {
-    if wire_timeout(&error) {
-        expired()
-    } else {
-        error
-    }
-}
-
 impl Wire {
+    /// Read and Write require an error here. Signal the TLS machine separately
+    /// from the decision returned to the server.
+    fn signal(&self, halt: Halt, kind: ErrorKind) -> io::Error {
+        if let Halt::Lost(error) = halt {
+            return error;
+        }
+        if let Some(opening) = &self.opening {
+            let _first = opening.set(halt.map(drop));
+        }
+        kind.into()
+    }
+    fn bridge(&self, halt: Halt) -> io::Error {
+        let kind = halt.kind();
+        self.signal(halt, kind)
+    }
     /// Whether a stop or an eviction wants this thread back. It shuts the
     /// read side of a head reader and of nobody else.
     fn called_back(&self) -> bool {
@@ -94,7 +87,7 @@ impl Wire {
     fn shut(&self) -> io::Result<()> {
         #[cfg(feature = "web")]
         if let Some(outbox) = &self.outbox {
-            return outbox.finish();
+            return outbox.finish().map_err(|e| outbox.reported(e));
         }
         crate::goodbye::WriteEnd::send(|| self.socket.shutdown(std::net::Shutdown::Write))
     }
@@ -106,7 +99,7 @@ impl Wire {
     }
 
     /// What a stop leaves the connection. Nothing goes on after that.
-    fn remaining(&self) -> io::Result<Duration> {
+    fn remaining(&self) -> Transfer<Duration> {
         match &self.slot {
             Some(slot) => Ok(slot.remaining()?),
             None => Ok(Duration::MAX),
@@ -115,12 +108,16 @@ impl Wire {
 
     /// What may end a handshake that waits for a signer, or the time it still has.
     fn may_wait(&self) -> io::Result<Duration> {
-        let drain = self.remaining()?;
+        let drain = self.remaining().map_err(|e| self.bridge(e))?;
         if self.called_back() {
-            return Err(CutShort.into());
+            return Err(self.bridge(Halt::CalledBack));
         }
-        let left = left(self.read_end, straumr_time::now(self.clock.as_ref()));
-        let left = left.map_err(|_| io::Error::new(ErrorKind::WouldBlock, WireTimeout))?;
+        let left = left(
+            self.read_end,
+            straumr_time::now(self.clock.as_ref()),
+            Budget::Handshake,
+        );
+        let left = left.map_err(|e| self.signal(e, ErrorKind::WouldBlock))?;
         Ok(left.min(drain))
     }
 
@@ -194,12 +191,12 @@ impl Wire {
         }
     }
 
-    /// Do `op` until `end`, which gives `over`. Before each wait, of `step` at
+    /// Do `op` until `end`, the limit for this direction. Before each wait, of `step` at
     /// most, ask whether to `stop`: what needs no wait is done in any case.
     fn attempt<T>(
         &self,
         flags: PollFlags,
-        (end, over): (Deadline, ErrorKind),
+        (end, direction): (Deadline, Budget),
         slice: Option<Instant>,
         step: Duration,
         stop: impl Fn(&Self) -> bool,
@@ -207,40 +204,54 @@ impl Wire {
     ) -> io::Result<T> {
         let budget = || {
             let drain = self.remaining()?;
-            let left = left(end, straumr_time::now(self.clock.as_ref()))
-                .map_err(|_| io::Error::new(over, WireTimeout))?;
-            Ok(left.min(drain))
+            let limit = if self.opening.is_some() {
+                Budget::Handshake
+            } else {
+                direction
+            };
+            Ok(left(end, straumr_time::now(self.clock.as_ref()), limit)?.min(drain))
         };
         let steps = || match slice {
             // real-time: so is the slice.
             Some(end) => step.min(end.saturating_duration_since(Instant::now())),
             None => step,
         };
-        retry_in_steps(steps, budget, |left| match op() {
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                if stop(self) {
-                    return Err(CutShort.into());
-                }
-                let mut step = left.min(step);
-                if let Some(end) = slice {
-                    // real-time: so is the slice.
-                    let left = end.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Ok(None);
-                    }
-                    step = step.min(left);
-                }
-                if endpoint::wait(&*self.socket, flags, step)? {
-                    budget()?;
-                    op().map(Some)
-                } else {
-                    Err(error)
-                }
+        let result = retry_in_steps(steps, budget, |left| {
+            let first = op();
+            if !matches!(&first,Err(e) if e.kind()==ErrorKind::WouldBlock) {
+                return attempt(first.map(Some));
             }
-            result => result.map(Some),
-        })?
-        // Nothing was wrong, so the stream goes on from there.
-        .ok_or_else(|| io::Error::new(ErrorKind::WouldBlock, WireTimeout))
+            if stop(self) {
+                return Err(Halt::CalledBack);
+            }
+            let wait = steps().min(left);
+            if wait.is_zero() {
+                return attempt(Ok(None));
+            }
+            if endpoint::wait(&*self.socket, flags, wait)? {
+                budget()?;
+                attempt(op().map(Some))
+            } else {
+                attempt(first.map(Some))
+            }
+        });
+        match result {
+            Ok(Some(t)) => Ok(t),
+            Ok(None) => Err(ErrorKind::WouldBlock.into()),
+            #[cfg(feature = "web")]
+            Err(e @ Halt::Budget(Budget::Write)) if let Some(outbox) = &self.outbox => {
+                Err(outbox.reported(outbox.fail(e)))
+            }
+            Err(e @ Halt::Budget(_)) => {
+                let kind = if direction == Budget::TlsRead {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::TimedOut
+                };
+                Err(self.signal(e, kind))
+            }
+            Err(e) => Err(self.bridge(e)),
+        }
     }
 }
 
@@ -255,7 +266,7 @@ impl Read for Wire {
             None if self.restless => at_once(|| (&*self.socket).read(buf))?,
             None => self.attempt(
                 endpoint::READABLE,
-                (self.read_end, ErrorKind::WouldBlock),
+                (self.read_end, Budget::TlsRead),
                 self.slice,
                 crate::clock::look(&*self.clock),
                 Self::called_back,
@@ -268,11 +279,11 @@ impl Read for Wire {
         if n == 0 {
             #[cfg(feature = "web")]
             if let Some(outbox) = &self.outbox {
-                outbox.check()?;
+                outbox.check().map_err(|e| outbox.reported(e))?;
             }
-            self.remaining()?;
+            self.remaining().map_err(|e| self.bridge(e))?;
             if self.called_back() {
-                return Err(CutShort.into());
+                return Err(self.bridge(Halt::CalledBack));
             }
         }
         Ok(n)
@@ -282,41 +293,36 @@ impl Read for Wire {
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.restless {
-            self.remaining()?;
+            self.remaining().map_err(|e| self.bridge(e))?;
             return at_once(|| self.send(buf));
         }
         // Whole, whether or not there is room. What fails here ends the stream.
         #[cfg(feature = "web")]
         if let Some(outbox) = &self.outbox {
-            self.remaining()?;
-            if let Some(n) = outbox.push(buf, self.write_end)? {
+            self.remaining().map_err(|e| self.bridge(e))?;
+            if let Some(n) = outbox
+                .push(buf, self.write_end)
+                .map_err(|e| outbox.reported(e))?
+            {
                 return Ok(n);
             }
         }
         // Half a record is of no use to the peer, and ends the stream.
         // `TimedOut` is not the driver's own error for a budget: after this
         // one there is no stream left to answer on.
-        let result = self.attempt(
+        self.attempt(
             PollFlags::OUT,
-            (self.write_end, ErrorKind::TimedOut),
+            (self.write_end, Budget::Write),
             None,
             self.step(),
             Self::given_up,
             || self.send(buf),
-        );
-        // The TLS stream keeps this to itself if it has taken the plaintext,
-        // and may never be called again.
-        #[cfg(feature = "web")]
-        let result = match (&self.outbox, result) {
-            (Some(outbox), Err(error)) if wire_timeout(&error) => Err(outbox.fail(error)),
-            (_, result) => result,
-        };
-        result
+        )
     }
     fn flush(&mut self) -> io::Result<()> {
         #[cfg(feature = "web")]
         if let Some(outbox) = &self.outbox {
-            return outbox.check();
+            return outbox.check().map_err(|e| outbox.reported(e));
         }
         Ok(())
     }
@@ -367,7 +373,7 @@ impl Stream {
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         Ok(Self {
-            channel: Channel::accept(conn, socket, None, end, clock)?,
+            channel: Channel::accept(conn, socket, None, end, clock).map_err(Halt::into_error)?,
             waits: TransportWaits::default(),
             timeouts: crate::tuning::StreamTimeouts::standalone(),
         })
@@ -419,12 +425,12 @@ impl Stream {
     }
 }
 
-fn no_end() -> io::Result<Deadline> {
+fn no_end() -> Transfer<Deadline> {
     Ok(Deadline::NEVER)
 }
 
 /// What cannot go on is for want of room.
-fn room<T>(done: io::Result<Option<T>>) -> io::Result<Attempt<T>> {
+fn room<T>(done: io::Result<Option<T>>) -> Transfer<Attempt<T>> {
     Ok(done?.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done))
 }
 
@@ -435,9 +441,11 @@ impl Channel {
         slot: Option<Arc<Slot>>,
         end: Deadline,
         clock: Arc<dyn Clock>,
-    ) -> io::Result<Self> {
+    ) -> Transfer<Self> {
         let signer_clock = Arc::clone(&clock);
+        let opening = Arc::new(std::sync::OnceLock::new());
         let wire = Wire {
+            opening: Some(Arc::clone(&opening)),
             clock,
             socket: std::sync::Arc::<_>::clone(&socket),
             slot,
@@ -454,9 +462,17 @@ impl Channel {
             TlsStream::new_awaiting_on(wire, conn, signer_clock.as_ref(), |wire, signer, buf| {
                 wire.await_signer(signer, buf)
             });
-        let tls = tls.map_err(handshake_error)?;
+        let mut tls = tls.map_err(|e| match opening.get() {
+            Some(halt) => halt.clone().map(|()| e),
+            None => Halt::Lost(e),
+        })?;
+        tls.get_mut().opening = None;
         // The last flight can be done just too late.
-        left(end, straumr_time::now(tls.get_ref().clock.as_ref()))?;
+        left(
+            end,
+            straumr_time::now(tls.get_ref().clock.as_ref()),
+            Budget::Handshake,
+        )?;
         let info = Info::new(tls.connection())?;
         Ok(Self {
             tls,

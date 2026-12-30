@@ -581,13 +581,16 @@ at all. A refused stream never becomes a request, and is told by its connection.
 system gives no thread is told by the pool that wanted it, once for each time that this begins, and
 apart from the requests that it costs an answer.
 
-A 408 is only for a budget of the driver itself that is marked as such. Any other `TimedOut`
-can be that of a dead connection. Errors with the mark reach the application, which may pass
-one on through a stream of its own, so the driver takes the mark off what a stream
-returns (`time::of_stream`): its own budgets run out beside the calls of the stream and never
-in one. The blocking drivers do so for every call. On Tokio only reads go through it, those of
-a request's body included, since only a request that has not come in can be answered with a
-408. Writes, flushes, the shutdown and the output of HTTP/2 do not. The reply to a failed upload belongs to that upload: each
+A driver can answer a slow request with 408 only when its own wait runs out.
+It carries the budget that expired in `Halt::Budget`. The head reader checks which
+wait ended and whether a request has begun. The upload reader knows which limit
+ended the body. The server calling back a wait, the connection ending and the
+stream failing each have their own variant. Sharing a failure preserves that
+distinction. An application can return an error from another connection through
+its stream, even a `TimedOut` from the server itself. That error tells the driver
+only that the transfer failed.
+
+The reply to a failed upload belongs to that upload. Each
 layer settles the status by the upload of the request it passed on, and the server once more
 by the original one. A reply that already answers another failed upload does not count as the
 answer to this one.

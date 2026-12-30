@@ -171,6 +171,7 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
     let security = Security::Tls(crate::tls::Acceptor::new(identity).unwrap());
     let endpoint = Endpoint::Tcp(Arc::clone(&socket), security);
     let wire = Wire {
+        opening: None,
         clock: system(),
         socket,
         slot: Some(Arc::new(Slot::register(endpoint, reading_head))),
@@ -203,16 +204,35 @@ fn only_the_wires_own_wait_expires_the_handshake() {
     let end = Deadline::at(Instant::now());
     wire.read_end = end;
     wire.write_end = end;
-    for error in [
-        wire.read(&mut [0]).unwrap_err(),
-        wire.write(b"x").unwrap_err(),
-    ] {
-        assert!(crate::time::is_expired(&handshake_error(error)));
+    for read in [true, false] {
+        let opening = Arc::new(std::sync::OnceLock::new());
+        wire.opening = Some(Arc::clone(&opening));
+        let error = if read {
+            wire.read(&mut [0])
+        } else {
+            wire.write(b"x")
+        }
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            if read {
+                ErrorKind::WouldBlock
+            } else {
+                ErrorKind::TimedOut
+            }
+        );
+        assert!(matches!(
+            opening.get(),
+            Some(Halt::Budget(Budget::Handshake))
+        ));
     }
+    wire.opening = Some(Arc::new(std::sync::OnceLock::new()));
     let other = io::Error::new(ErrorKind::TimedOut, "transport timeout");
-    let reported = handshake_error(other);
-    assert!(!crate::time::is_expired(&reported));
-    assert_eq!(reported.to_string(), "transport timeout");
+    assert_eq!(
+        wire.bridge(Halt::Lost(other)).to_string(),
+        "transport timeout"
+    );
+    assert!(wire.opening.as_ref().unwrap().get().is_none());
 }
 
 /// Its reset has come before the shutdown. What could not be written is no such end.
@@ -268,7 +288,7 @@ fn a_read_goes_on_after_its_time_but_a_record_does_not() {
         }
     };
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!(!crate::exchange::phase_timeout(&error));
+    assert!(crate::exchange::Exchange::after_read(crate::failure::Failed::wire(error)).is_err());
 }
 
 /// The slice of a read ends by the system's time, and the read itself by that of a clock
@@ -510,13 +530,22 @@ fn a_connection_cut_off_did_not_lose_its_peer() {
             let slot = wire.slot.as_ref().unwrap();
             slot.set_drain(drain);
             slot.meet(fate);
-            // Although there is room for it.
-            let errors = [
-                wire.write(b"late").unwrap_err(),
-                wire.read(&mut [0; 4]).unwrap_err(),
-            ];
-            for error in errors {
-                assert!(error.get_ref().unwrap().is::<crate::Cancelled>());
+            let expected = match fate {
+                Fate::Forced => crate::Cancelled::Forced,
+                _ => crate::Cancelled::DrainExpired,
+            };
+            // Both directions stop before touching the socket, even with room.
+            for read in [false, true] {
+                let reason = Arc::new(std::sync::OnceLock::new());
+                wire.opening = Some(Arc::clone(&reason));
+                let error = if read {
+                    wire.read(&mut [0; 4])
+                } else {
+                    wire.write(b"late")
+                }
+                .unwrap_err();
+                assert_eq!(error.kind(), expected.kind());
+                assert!(matches!(reason.get(), Some(Halt::Over(actual)) if *actual == expected));
             }
         }
     }
@@ -555,10 +584,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
         }
     };
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    let failure = error.get_ref().unwrap().downcast_ref();
-    let crate::web::outbox::Failure(cause) = failure.unwrap();
-    assert!(wire_timeout(cause), "found by the outbox: {cause:?}");
-    assert_eq!(outbox.check().unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(matches!(outbox.check(), Err(Halt::Budget(Budget::Write))));
     drop(watcher);
 }
 
@@ -585,7 +611,7 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
         (1, DRAIN),
     );
     wire.outbox = Some(Arc::clone(&outbox));
-    drop(outbox.fail(expired()));
+    drop(outbox.fail(Halt::Budget(Budget::Write)));
     for probe in [None, Some(1)] {
         wire.probe = probe;
         let error = wire.read(&mut [0; 4]).unwrap_err();

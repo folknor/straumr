@@ -12,14 +12,20 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
         );
         let state = Arc::new(state);
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
-        let (mut upload, mut body) = Upload::new(&Config::default(), true, Arc::clone(&state));
+        let (mut upload, mut body) = Upload::new(&Config::default(), Arc::clone(&state));
         let mut wire = Memory(&[], Vec::new(), None);
         let mut conn = ServerConn::new();
         let failed = if phase == Phase::Continue {
             // No head has been parsed, so the parser refuses 100 Continue.
             block_on(upload.interim(&mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
         } else {
-            let full = block_on(receive(&mut wire, &mut conn, Deadline::NEVER, 0)).unwrap_err();
+            let full = block_on(receive(
+                &mut wire,
+                &mut conn,
+                Wait(Deadline::NEVER, Budget::Body(crate::UploadLimit::Total)),
+                0,
+            ))
+            .unwrap_err();
             upload.astray(full.at(phase))
         };
         drop(upload);

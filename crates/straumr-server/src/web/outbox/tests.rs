@@ -3,7 +3,7 @@ use super::{
     *,
 };
 use crate::clock::system;
-use crate::{blocking::endpoint::Security, time::is_expired};
+use crate::{blocking::endpoint::Security, time::expired};
 use std::{io::Read, sync::mpsc};
 use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, patience};
 
@@ -109,9 +109,8 @@ impl Rig {
     }
 }
 /// Whether the time of the queue ran out, however the error got here.
-fn late(error: &io::Error) -> bool {
-    let failure = error.get_ref().and_then(|e| e.downcast_ref::<Failure>());
-    error.kind() == ErrorKind::TimedOut && failure.is_some_and(|failure| is_expired(&failure.0))
+fn late(error: &Halt) -> bool {
+    matches!(error, Halt::Budget(Budget::Write))
 }
 
 /// Without the session doing anything, which may be waiting for something
@@ -365,7 +364,8 @@ fn a_write_behind_the_queue_goes_by_the_end_of_the_driver() {
     let error = stream
         .write_within(b"x", Duration::from_secs(3600))
         .unwrap_err();
-    assert!(late(&error));
+    assert!(rig.outbox.is_behind(&error));
+    assert!(late(&rig.outbox.check().unwrap_err()));
     rig.finish();
 }
 
@@ -390,7 +390,7 @@ fn a_write_outside_of_a_call_that_runs_out_ends_the_connection() {
             // queue must not be forgotten with it later.
             assert_eq!(error.kind(), ErrorKind::BrokenPipe);
             assert!(rig.outbox.check().is_ok());
-            drop(rig.outbox.fail(expired()));
+            drop(rig.outbox.fail(Halt::Budget(Budget::Write)));
         } else {
             assert!(late(&error));
         }
@@ -420,7 +420,7 @@ fn a_pump_that_comes_late_finds_the_failure() {
     rig.outbox.rest();
     let job: Job = Box::new(move || tx.send(()).unwrap());
     assert!(rig.outbox.wait(job).is_none());
-    drop(rig.outbox.fail(expired()));
+    drop(rig.outbox.fail(Halt::Budget(Budget::Write)));
     let pump = Pump {
         outbox: Arc::downgrade(&rig.outbox),
         paused: true,
@@ -520,12 +520,12 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
             (usize::MAX, patience()),
         );
         for error in [outbox.fail(found), outbox.check().unwrap_err()] {
-            assert_eq!(cancelled(&error), Some(reason));
+            assert!(matches!(error,Halt::Over(r) if r==reason));
         }
     }
 
     for error in [
-        rig.outbox.fail(expired()),
+        rig.outbox.fail(Halt::Budget(Budget::Write)),
         rig.outbox.fail(ErrorKind::BrokenPipe.into()),
         rig.outbox.check().unwrap_err(),
     ] {
@@ -564,7 +564,7 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
     let (dropped, drops) = mpsc::channel();
     // After another failure, and instead of the end of the connection's time.
     for outbox in [&rig.outbox, &over] {
-        drop(outbox.fail(io::Error::other(Own(dropped.clone()))));
+        drop(outbox.fail(Halt::Lost(io::Error::other(Own(dropped.clone())))));
         drops.try_recv().unwrap();
     }
     rig.finish();
@@ -595,12 +595,14 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
     };
     let rig = Rig::new(usize::MAX, patience());
     assert!(!rig.outbox.is_behind(&expired()), "nothing has failed");
-    let error = rig.outbox.fail(expired());
+    let error = rig
+        .outbox
+        .reported(rig.outbox.fail(Halt::Budget(Budget::Write)));
     assert!(rig.outbox.is_behind(&error));
     assert!(rig.outbox.is_behind(&wrapped(error)));
-    let again = rig.outbox.check().unwrap_err();
+    let again = rig.outbox.reported(rig.outbox.check().unwrap_err());
     assert!(rig.outbox.is_behind(&io::Error::other(Arc::new(again))));
-    let again = rig.outbox.check().unwrap_err();
+    let again = rig.outbox.reported(rig.outbox.check().unwrap_err());
     let kept = io::Error::new(ErrorKind::ConnectionAborted, again);
     assert!(rig.outbox.is_behind(&kept));
     for own in [
@@ -615,9 +617,16 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
 
     let cut = Rig::new(usize::MAX, patience());
     drop(cut.outbox.fail(Cancelled::DrainExpired.into()));
-    let error = cut.outbox.check().unwrap_err();
+    let error = cut.outbox.reported(cut.outbox.check().unwrap_err());
     assert!(cut.outbox.is_behind(&wrapped(error)));
     assert!(!cut.outbox.is_behind(&Cancelled::Forced.into()));
+    assert!(!cut.outbox.is_behind(&Cancelled::DrainExpired.into()));
+    let other = Rig::new(usize::MAX, patience());
+    let foreign = other
+        .outbox
+        .reported(other.outbox.fail(Cancelled::DrainExpired.into()));
+    assert!(!cut.outbox.is_behind(&wrapped(foreign)));
+    other.finish();
     for rig in [rig, cut] {
         rig.finish();
     }
@@ -648,13 +657,15 @@ fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
         let Rest::Failed(error) = rig.settled() else {
             panic!("it goes on");
         };
-        let reason = error.get_ref().unwrap().downcast_ref::<Cancelled>();
+        let Halt::Over(reason) = error else {
+            panic!("missing cancellation")
+        };
         let expected = if force {
             Cancelled::Forced
         } else {
             Cancelled::DrainExpired
         };
-        assert_eq!(reason, Some(&expected));
+        assert_eq!(reason, expected);
         rig.finish();
     }
 }
@@ -725,7 +736,7 @@ fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
         };
         pump.arm(&rig.outbox);
         let error = rig.outbox.check().unwrap_err();
-        assert_eq!(cancelled(&error), Some(reason));
+        assert!(matches!(error,Halt::Over(r) if r==reason));
         assert_eq!(rx.try_recv(), Ok(()));
     }
 }
@@ -850,7 +861,9 @@ fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
 #[test]
 fn web_driver_the_sixty_fourth_cause_still_names_the_stream() {
     let rig = Rig::new(usize::MAX, patience());
-    let mut error = rig.outbox.fail(ErrorKind::BrokenPipe.into());
+    let mut error = rig
+        .outbox
+        .reported(rig.outbox.fail(ErrorKind::BrokenPipe.into()));
     for _ in 0..64 {
         error = io::Error::other(error);
     }

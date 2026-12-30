@@ -1,4 +1,5 @@
 //! Upload budgets, parser progress and recovery after a read.
+use crate::time::{Budget, Halt, Transfer};
 use crate::{
     BodyError, BodyFraming, BodyLimit, FailureCause, ServerConn, ServerEvent, UploadLimit,
     failure::Failed,
@@ -184,9 +185,9 @@ impl UploadPump {
 /// answer some failures of its caller-supplied stream.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadOrigin {
-    Callback(UploadLimit),
+    Callback,
     #[cfg(feature = "web")]
-    Waited(UploadLimit),
+    Waited,
     #[cfg(feature = "web")]
     Gather,
 }
@@ -195,12 +196,25 @@ pub(crate) enum ReadFailure {
     Wire(Failed),
     Fault(Failed),
 }
+/// A parser asks only with space. A short read of zero is therefore EOF.
+pub(crate) enum Input {
+    Eof,
+    Bytes(std::num::NonZeroUsize),
+}
+impl Input {
+    pub fn checked(offered: usize, read: Transfer<usize>) -> Transfer<Self> {
+        let n = straumr_base::Transfer::Read
+            .check(offered, read?)
+            .map_err(io::Error::from)?;
+        Ok(std::num::NonZeroUsize::new(n).map_or(Self::Eof, Self::Bytes))
+    }
+}
 impl UploadPump {
-    pub fn feed(conn: &mut ServerConn, read: io::Result<usize>) -> Result<(), Failed> {
-        match read.map_err(Failed::wire)? {
-            0 => conn.feed_eof(),
-            n => conn
-                .commit(n)
+    pub fn feed(conn: &mut ServerConn, read: Transfer<Input>) -> Result<(), Failed> {
+        match read? {
+            Input::Eof => conn.feed_eof(),
+            Input::Bytes(n) => conn
+                .commit(n.get())
                 .map_err(|error| Failed::internal(error.into()))?,
         }
         Ok(())
@@ -213,20 +227,23 @@ impl UploadPump {
         ) {
             return ReadFailure::Fault(failed);
         }
-        let phase = super::phase_timeout(&failed.error);
-        match origin {
-            ReadOrigin::Callback(limit) => {
-                let kind = crate::time::said(&failed.error).kind();
-                if phase || !(crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut) {
-                    return ReadFailure::Body(BodyError::read(failed.into_error(), limit));
+        match &failed.error {
+            Halt::Budget(Budget::Body(limit)) => match origin {
+                #[cfg(feature = "web")]
+                ReadOrigin::Gather => {}
+                ReadOrigin::Callback => return ReadFailure::Body(BodyError::Timeout(*limit)),
+                #[cfg(feature = "web")]
+                ReadOrigin::Waited => return ReadFailure::Body(BodyError::Timeout(*limit)),
+            },
+            Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
+                let kind = crate::time::said(error).kind();
+                if !(crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut) {
+                    return ReadFailure::Body(BodyError::Io(std::sync::Arc::new(
+                        failed.into_error(),
+                    )));
                 }
             }
-            #[cfg(feature = "web")]
-            ReadOrigin::Waited(limit) if phase => {
-                return ReadFailure::Body(BodyError::Timeout(limit));
-            }
-            #[cfg(feature = "web")]
-            ReadOrigin::Waited(_) | ReadOrigin::Gather => {}
+            Halt::Lost(_) | Halt::Over(_) | Halt::CalledBack | Halt::Budget(_) => {}
         }
         ReadFailure::Wire(failed)
     }
@@ -235,15 +252,12 @@ impl UploadPump {
 #[cfg(all(test, feature = "web"))]
 #[test]
 fn gathering_cannot_charge_a_phase_timeout() {
-    let expired = || Failed::wire(crate::time::expired());
+    let expired = || Failed::from(Halt::Budget(Budget::Body(UploadLimit::Total)));
     assert!(matches!(
         UploadPump::failed(ReadOrigin::Gather, expired()),
         ReadFailure::Wire(_)
     ));
-    for origin in [
-        ReadOrigin::Callback(UploadLimit::Total),
-        ReadOrigin::Waited(UploadLimit::Total),
-    ] {
+    for origin in [ReadOrigin::Callback, ReadOrigin::Waited] {
         assert!(matches!(
             UploadPump::failed(origin, expired()),
             ReadFailure::Body(BodyError::Timeout(UploadLimit::Total))

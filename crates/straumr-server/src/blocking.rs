@@ -75,6 +75,7 @@
 //! a body callback without running it.
 
 use crate::time::Deadline;
+use crate::time::{Budget, Wait as Window};
 
 /// The blocking handler returned a streaming response.
 #[derive(Clone, Copy, Debug)]
@@ -356,7 +357,7 @@ impl Driver {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
-        deadline: Deadline,
+        deadline: Window,
         cap: usize,
     ) -> Result<(), Failed> {
         let buf = conn.read_buf();
@@ -369,7 +370,7 @@ impl Driver {
         let read = self.io.read(stream, deadline, &mut buf[..n]);
         UploadPump::feed(
             conn,
-            straumr_base::Transfer::Read.count(n, self.io.settle(read)),
+            crate::exchange::Input::checked(n, self.io.settle(read)),
         )
     }
 
@@ -380,11 +381,8 @@ impl Driver {
         deadline: Deadline,
         mut budget: BodyBudget,
     ) -> Result<Collected, Failed> {
-        let mut pump = UploadPump::new(
-            deadline,
-            Duration::MAX,
-            self.config.transport.write_timeout,
-        );
+        let mut pump =
+            UploadPump::new(deadline, Duration::MAX, self.config.transport.write_timeout);
         let mut body = Vec::new();
         loop {
             self.io.remaining()?;
@@ -403,9 +401,11 @@ impl Driver {
                 }
                 Ok(UploadStep::End) => return Ok(Ok(body)),
                 Ok(UploadStep::Need(UploadNeed::Read(d, limit))) => {
-                    if let Err(e) = self.receive(stream, conn, d, usize::MAX) {
+                    if let Err(e) =
+                        self.receive(stream, conn, Window(d, Budget::Body(limit)), usize::MAX)
+                    {
                         self.io.remaining()?;
-                        return cut_off(e, limit).map(Err);
+                        return cut_off(e).map(Err);
                     }
                 }
                 Ok(UploadStep::Need(UploadNeed::Continue(d))) => {
@@ -413,7 +413,7 @@ impl Driver {
                     // A partial interim response forbids any final response.
                     let interim = pump.interim(conn)?;
                     let sent = self.io.output(stream, d, &[&interim]);
-                    sent.map_err(Failed::wire)?;
+                    sent.map_err(Failed::from)?;
                     self.io.phase(Phase::Body);
                 }
             }
@@ -455,7 +455,7 @@ impl Driver {
             out.extend_from_slice(std::mem::take(&mut body));
         }
         let sent = self.io.output(stream, deadline, &[&out, body]);
-        sent.map_err(Failed::wire)
+        sent.map_err(Failed::from)
     }
 
     /// Whether the connection goes on waiting for a head. The time is asked for
@@ -663,9 +663,9 @@ impl Driver {
 
 /// What the application hears of an upload whose `receive` failed, or the failure if
 /// that ends the connection.
-fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
+fn cut_off(failed: Failed) -> Result<BodyError, Failed> {
     use crate::exchange::{ReadFailure, ReadOrigin};
-    match UploadPump::failed(ReadOrigin::Callback(limit), failed) {
+    match UploadPump::failed(ReadOrigin::Callback, failed) {
         ReadFailure::Body(error) => Ok(error),
         ReadFailure::Wire(failed) | ReadFailure::Fault(failed) => Err(failed),
     }
@@ -673,12 +673,14 @@ fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
 
 #[test]
 fn only_what_the_connection_said_is_a_failure_of_the_upload() {
-    let cut = |failed| cut_off(failed, UploadLimit::Total);
+    let cut = cut_off;
     let own = cut(Failed::internal(io::Error::other("no space"))).unwrap_err();
     assert_eq!(own.cause, crate::FailureCause::Internal);
     let gone = cut(Failed::wire(io::ErrorKind::ConnectionReset.into())).unwrap_err();
     assert_eq!(gone.cause, crate::FailureCause::Transport);
-    let late = cut(Failed::wire(crate::time::expired()));
+    let late = cut(Failed::from(crate::time::Halt::Budget(Budget::Body(
+        UploadLimit::Total,
+    ))));
     assert!(matches!(late, Ok(BodyError::Timeout(UploadLimit::Total))));
     let other = cut(Failed::wire(io::Error::other("the stream's own")));
     assert!(matches!(other, Ok(BodyError::Io(_))));

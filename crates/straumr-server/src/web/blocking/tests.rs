@@ -468,7 +468,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
                 std::future::poll_fn(|_| inner.wait::<()>(Ask::called())).await;
             }
             ending.done = true;
-            owned.failure(Failed::callback(io::Error::other("the session's own")));
+            owned.failure(Failed::application(io::Error::other("the session's own")));
         });
         let exec = Exec {
             future,
@@ -518,7 +518,9 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         let output = Arc::clone(&outbox);
         let open = move || {
             // More than the system keeps for a peer.
-            output.push(&vec![1; 16 << 20], Deadline::NEVER)?;
+            output
+                .push(&vec![1; 16 << 20], Deadline::NEVER)
+                .map_err(|e| output.reported(e))?;
             Err(io::Error::other("the session's own"))
         };
         let cell = ParkCell::default();
@@ -566,7 +568,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         if off_thread.is_some() {
             assert_eq!(cut.kind(), io::ErrorKind::BrokenPipe);
         } else {
-            assert_eq!(crate::time::cancelled(&cut), Some(Cancelled::Forced));
+            assert!(matches!(cut, Halt::Over(Cancelled::Forced)));
         }
     }
 }

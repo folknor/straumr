@@ -98,6 +98,63 @@ fn a_half_close_differs_from_a_lost_socket() {
     assert!(!is_gone(ErrorKind::TimedOut));
 }
 
+/// An application can return the very error it received from another server.
+#[test]
+fn only_this_head_wait_can_authorize_a_timeout_reply() {
+    use crate::exchange::{Exchange, HeadFailure};
+    for budget in [Budget::Idle, Budget::Head] {
+        let timeout = || Failed::from(Halt::Budget(budget));
+        assert!(matches!(
+            Exchange::after_read(timeout()),
+            Ok(Some(HeadFailure::Timeout))
+        ));
+        let replay = Failed::wire(timeout().into_error());
+        assert_eq!(replay.cause, FailureCause::Timeout);
+        assert!(Exchange::after_read(replay).is_err());
+    }
+    for halt in [
+        Halt::Over(Cancelled::ConnectionDeadline),
+        Halt::Over(Cancelled::Forced),
+        Halt::CalledBack,
+        Halt::Budget(Budget::Body(UploadLimit::Progress)),
+        Halt::Budget(Budget::Write),
+        Halt::Budget(Budget::Linger),
+    ] {
+        let replay = Failed::wire(halt.into_error());
+        assert!(!matches!(replay.cause, FailureCause::Cancelled(_)));
+        assert!(Exchange::after_read(replay).is_err());
+    }
+    assert!(matches!(
+        Exchange::after_read(Failed::from(Halt::CalledBack)),
+        Ok(None)
+    ));
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn sharing_keeps_the_decision_private() {
+    use crate::exchange::Exchange;
+    for halt in [
+        Halt::Budget(Budget::Head),
+        Halt::CalledBack,
+        Halt::Over(Cancelled::Forced),
+    ] {
+        let record = Failed::from(halt).record();
+        let other = Failed::wire(record.told());
+        assert!(Exchange::after_read(other).is_err());
+        let restored = record.restore();
+        match restored.error {
+            Halt::Over(Cancelled::Forced) => {
+                assert_eq!(restored.cause, FailureCause::Cancelled(Cancelled::Forced));
+            }
+            Halt::Budget(Budget::Head) | Halt::CalledBack => {
+                assert!(Exchange::after_read(restored).is_ok());
+            }
+            _ => panic!("sharing changed the outcome"),
+        }
+    }
+}
+
 /// Both have the kind of a connection that the client has cut off.
 #[test]
 fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
@@ -115,17 +172,17 @@ fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
         let over = || straumr_time::over(kind.into());
         assert_eq!(over().kind(), ConnectionAborted);
         assert_eq!(
-            goodbye(Err(over())).unwrap_err().cause,
+            goodbye(Err(over().into())).unwrap_err().cause,
             FailureCause::Timeout
         );
     }
     for error in [
-        CutShort.into(),
+        Halt::CalledBack,
         Cancelled::Forced.into(),
         Cancelled::DrainExpired.into(),
         Cancelled::ConnectionDeadline.into(),
-        crate::time::expired(),
-        io::Error::from(PermissionDenied),
+        Halt::Budget(Budget::Write),
+        Halt::from(PermissionDenied),
     ] {
         assert!(goodbye(Err(error)).is_err());
     }
@@ -143,7 +200,7 @@ fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
         let cancel = ResetCause::Peer(straumr_http_core::h2::ErrorCode::CANCEL);
         let failed = departed(io::Error::other(cancel));
         assert_eq!(failed.departure(), Some(ConnectionReset));
-        assert!(failed.error.get_ref().unwrap().is::<ResetCause>());
+        assert!(failed.into_error().get_ref().unwrap().is::<ResetCause>());
     }
 }
 
@@ -152,7 +209,7 @@ fn shutdown_only_hides_interrupted_handshakes() {
     let reset = Failed::wire(io::ErrorKind::ConnectionReset.into());
     assert!(reset.handshake_interrupted(true));
     assert!(!reset.handshake_interrupted(false));
-    assert!(Failed::wire(CutShort.into()).handshake_interrupted(false));
+    assert!(Failed::from(Halt::CalledBack).handshake_interrupted(false));
     for reason in [Cancelled::DrainExpired, Cancelled::Forced] {
         assert!(Failed::from(reason).handshake_interrupted(true));
         assert!(Failed::wire(reason.into()).handshake_interrupted(true));
@@ -165,7 +222,7 @@ fn shutdown_only_hides_interrupted_handshakes() {
 /// By what the operation said and not by its kind, which others have too.
 #[test]
 fn only_the_servers_own_cut_is_no_failure() {
-    assert!(Failed::wire(CutShort.into()).cut_short());
+    assert!(Failed::from(Halt::CalledBack).cut_short());
     for error in [
         io::Error::from(io::ErrorKind::ConnectionAborted),
         io::ErrorKind::ConnectionReset.into(),
@@ -185,8 +242,12 @@ fn only_what_the_server_cannot_have_caused_outlives_its_call() {
         .map(rustix::io::Errno::raw_os_error);
     #[cfg(windows)]
     let [reset, dead] = [10054, 10060];
-    let cut =
-        |error: io::Error, called| cut_short(&settle(Err::<(), _>(error), || called).unwrap_err());
+    let cut = |error: io::Error, called| {
+        matches!(
+            settle(Err::<(), _>(error.into()), || called),
+            Err(Halt::CalledBack)
+        )
+    };
     for own in [
         || crate::time::expired(),
         || Cancelled::Forced.into(),
@@ -206,7 +267,7 @@ fn only_what_the_server_cannot_have_caused_outlives_its_call() {
     }
     // Input that came with it is not served any more, nor is its end one.
     for n in [0, 1] {
-        assert!(cut_short(&settle(Ok(n), || true).unwrap_err()));
+        assert!(matches!(settle(Ok(n), || true), Err(Halt::CalledBack)));
         assert_eq!(settle(Ok(n), || false).unwrap(), n);
     }
 }
@@ -243,10 +304,6 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
             assert_eq!(usage(&error), usage(&make()));
             assert_eq!(reset(&error), reset(&make()));
             assert!(reset(&error).is_none_or(|cause: ResetCause| cause == cancel));
-            assert_eq!(
-                crate::time::is_expired(&error),
-                crate::time::is_expired(&make())
-            );
             assert_eq!(FailureCause::wire(&error), FailureCause::wire(&make()));
             assert_eq!(
                 format!("{:?}", shown(&error)),
@@ -323,11 +380,9 @@ fn what_is_copied_is_the_payload_on_both_sides() {
         position: JsonPosition { line: 1, column: 2 },
     });
     check(Cancelled::Forced);
-    check(CutShort);
     check(crate::HandoffRefused::Missing);
     check(crate::InvalidSetting::NoListener);
     check(crate::blocking::BufferedFinalRequired);
-    check(crate::time::Expired);
     check(Http2Error::ResetsSpent);
     check(Silent);
     check(crate::web::NoWorker::Full);
@@ -362,7 +417,7 @@ fn a_shared_error_says_what_happened() {
         let [_, again] = both_sides(told);
         again
     };
-    let cut = Failed::wire(shared(CutShort.into()));
+    let cut = Failed::from(Halt::CalledBack).record().restore();
     assert!(cut.cut_short() && cut.departure().is_none());
 
     let over = |error| shared(straumr_time::over(error));
@@ -371,8 +426,7 @@ fn a_shared_error_says_what_happened() {
     assert!(late.departure().is_none());
     // What is behind the end of a stream is not what ended this wait.
     let expired = over(crate::time::expired());
-    assert!(!crate::time::is_expired(&expired));
-    assert!(!crate::exchange::phase_timeout(&expired));
+    assert!(crate::exchange::Exchange::after_read(Failed::wire(expired)).is_err());
     let deadline = Failed::wire(over(Cancelled::ConnectionDeadline.into()));
     assert_eq!(deadline.cause, FailureCause::Timeout);
 
@@ -439,14 +493,10 @@ fn a_shared_error_of_the_transport_says_what_happened() {
     let forced = || io::Error::from(Cancelled::Forced);
     assert!(straumr_tls::transport_error(&through(forced())).is_some());
     for side in both_sides(through(forced())) {
-        assert_eq!(crate::time::cancelled(&side), Some(Cancelled::Forced));
-        assert_eq!(
-            FailureCause::wire(&side),
-            FailureCause::Cancelled(Cancelled::Forced)
-        );
+        assert_eq!(FailureCause::wire(&side), FailureCause::Transport);
     }
-    for side in both_sides(through(CutShort.into())) {
-        assert!(cut_short(&side));
+    for side in both_sides(through(Halt::CalledBack.into_error())) {
+        assert!(!Failed::wire(side).cut_short());
     }
     let over = || straumr_time::over(io::ErrorKind::TimedOut.into());
     for side in both_sides(over()) {
@@ -462,11 +512,11 @@ fn a_shared_error_of_the_transport_says_what_happened() {
 #[test]
 fn the_payload_of_a_shared_error_does_not_speak_for_another() {
     let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
-    assert!(goodbye(Err(told)).is_ok());
+    assert!(goodbye(Err(told.into())).is_ok());
     let [told, _] = both_sides(io::Error::new(io::ErrorKind::BrokenPipe, Foreign));
     let other = io::Error::new(io::ErrorKind::InvalidData, told.into_inner().unwrap());
     assert_eq!(unshared(&other).kind(), io::ErrorKind::InvalidData);
-    assert!(goodbye(Err(other)).is_err());
+    assert!(goodbye(Err(other.into())).is_err());
 }
 
 #[cfg(feature = "web")]
@@ -522,11 +572,11 @@ fn completion_cancellation_keeps_its_origin() {
 #[cfg(feature = "web")]
 #[test]
 fn source_silence_survives_sharing_and_differs_from_an_application_timeout() {
-    let failed = Failed::from(Silent).kept(|error| {
+    let failed = Failed::from(Silent).shared(|error| {
         assert!(error.told().get_ref().unwrap().is::<Silent>());
     });
     assert_eq!(failed.cause, FailureCause::Application);
-    assert!(failed.error.get_ref().unwrap().is::<Silent>());
+    assert!(failed.into_error().get_ref().unwrap().is::<Silent>());
     assert!(io::Error::from(io::ErrorKind::TimedOut).get_ref().is_none());
 }
 

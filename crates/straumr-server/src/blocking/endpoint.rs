@@ -662,11 +662,15 @@ fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
 fn wake_setup<T>(
     now: impl Fn() -> std::time::Instant,
     connect: impl FnOnce(Duration) -> io::Result<T>,
-    wait: impl FnOnce(Duration) -> io::Result<()>,
-) -> io::Result<T> {
-    let end = crate::time::Deadline::after(now(), crate::tuning::WAKE_SETUP);
-    let writer = connect(crate::time::left(end, now())?)?;
-    wait(crate::time::left(end, now())?)?;
+    wait: impl FnOnce(Duration) -> io::Result<bool>,
+) -> crate::time::Transfer<T> {
+    use crate::time::{Budget, Deadline, Halt, left};
+    let end = Deadline::after(now(), crate::tuning::WAKE_SETUP);
+    let remaining = || left(end, now(), Budget::WakeSetup);
+    let writer = connect(remaining()?)?;
+    if !wait(remaining()?)? {
+        return Err(Halt::Budget(Budget::WakeSetup));
+    }
     Ok(writer)
 }
 
@@ -687,12 +691,10 @@ fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
         |left| {
             let mut fds = [PollFd::new(&listener, PollFlags::IN)];
             // real-time: both ends are in here.
-            if rustix::event::poll(&mut fds, Some(&timespec(left)))? == 0 {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(())
+            Ok(rustix::event::poll(&mut fds, Some(&timespec(left)))? != 0)
         },
-    )?;
+    )
+    .map_err(crate::time::Halt::into_error)?;
     let (reader, peer) = listener.accept()?;
     if peer != writer.local_addr()? {
         return Err(io::Error::new(
@@ -728,7 +730,7 @@ mod tests {
             },
             |left| {
                 assert_eq!(left, budget / 2);
-                Ok(())
+                Ok(true)
             },
         )
         .unwrap();
@@ -740,7 +742,10 @@ mod tests {
             },
             |_| panic!("budget already spent"),
         );
-        assert!(crate::time::is_expired(&result.unwrap_err()));
+        assert!(matches!(
+            result,
+            Err(crate::time::Halt::Budget(crate::time::Budget::WakeSetup))
+        ));
     }
 
     fn pair() -> (TcpStream, Socket) {
@@ -756,10 +761,12 @@ mod tests {
         let (mut peer, mut socket) = pair();
         let mut buf = [0; 8];
         let end = crate::time::Deadline::after(Instant::now(), short);
-        let left = || crate::time::left(end, Instant::now());
-        let error =
-            crate::time::retry(left, |left| socket.read_within(&mut buf, left, left)).unwrap_err();
-        assert!(crate::time::is_expired(&error) && end.passed(Instant::now()));
+        let left = || crate::time::left(end, Instant::now(), crate::time::Budget::Write);
+        let error = crate::time::retry(left, |left| {
+            crate::time::attempt(socket.read_within(&mut buf, left, left))
+        })
+        .unwrap_err();
+        assert!(matches!(error, crate::time::Halt::Budget(_)) && end.passed(Instant::now()));
         peer.write_all(b"in").unwrap();
         let n = socket
             .read_within(&mut buf, Duration::MAX, Duration::MAX)
@@ -781,7 +788,10 @@ mod tests {
             got
         });
         let left = || Ok(Duration::MAX);
-        sent += crate::time::retry(left, |left| socket.write_within(&block, left)).unwrap();
+        sent += crate::time::retry(left, |left| {
+            crate::time::attempt(socket.write_within(&block, left))
+        })
+        .unwrap();
         socket.finish_writing(Duration::MAX).unwrap();
         let got = reader.join().unwrap();
         assert!(got.len() == sent && got.iter().all(|b| *b == 7));
@@ -869,9 +879,9 @@ mod tests {
         let limit = straumr_test_support::patience();
         let within = move || {
             let end = crate::time::Deadline::after(Instant::now(), limit);
-            move || crate::time::left(end, Instant::now())
+            move || crate::time::left(end, Instant::now(), crate::time::Budget::Write)
         };
-        let read = |left| (&socket).read_within(&mut [0], left, left);
+        let read = |left| crate::time::attempt((&socket).read_within(&mut [0], left, left));
         assert_eq!(crate::time::retry(within(), read).unwrap(), 0);
         let writer = socket.clone();
         let (full, blocked) = std::sync::mpsc::channel();
@@ -888,7 +898,7 @@ mod tests {
             full.send(()).unwrap();
             let left = within();
             loop {
-                let write = |left| (&writer).write_within(&block, left);
+                let write = |left| crate::time::attempt((&writer).write_within(&block, left));
                 if let Err(error) = crate::time::retry(&left, write) {
                     return error;
                 }
@@ -902,7 +912,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(socket.wake(true).unwrap());
         let error = waiting.join().unwrap();
-        assert!(!crate::time::is_expired(&error), "{error:?}");
+        assert!(!matches!(error, crate::time::Halt::Budget(_)), "{error:?}");
         assert!((&socket).write_within(b"x", Duration::ZERO).is_err());
         // Whoever comes second finds it done.
         assert!(socket.wake(true).unwrap());
@@ -931,9 +941,10 @@ mod tests {
             let waiting = std::thread::spawn(move || {
                 begin.send(()).unwrap();
                 let end = crate::time::Deadline::after(Instant::now(), Duration::from_secs(10));
-                let left = || crate::time::left(end, Instant::now());
+                let left = || crate::time::left(end, Instant::now(), crate::time::Budget::Write);
                 loop {
-                    let write = |left| socket.write_within(&[0; 1 << 16], left);
+                    let write =
+                        |left| crate::time::attempt(socket.write_within(&[0; 1 << 16], left));
                     if let Err(error) = crate::time::retry(left, write) {
                         return error;
                     }
@@ -958,7 +969,7 @@ mod tests {
         let waiting = std::thread::spawn(move || {
             crate::time::retry(
                 || Ok(Duration::MAX),
-                |left| socket.read_within(&mut [0; 8], left, left),
+                |left| crate::time::attempt(socket.read_within(&mut [0; 8], left, left)),
             )
         });
         // real-time: as in the tests above.

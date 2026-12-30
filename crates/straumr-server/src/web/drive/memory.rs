@@ -64,21 +64,21 @@ impl<W: io::Write + Send> Wire for Memory<'_, W> {
     fn takes(&self, upgrade: Upgrade) -> Result<Infallible, Upgrade> {
         Err(upgrade)
     }
-    async fn read(&mut self, b: &mut [u8], _: Deadline) -> io::Result<usize> {
-        io::Read::read(&mut self.0, b)
+    async fn read(&mut self, b: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
+        io::Read::read(&mut self.0, b).map_err(Halt::Lost)
     }
     async fn idle_read(
         &mut self,
         b: &mut [u8],
-        deadline: Deadline,
+        deadline: Wait,
         _shrink: &mut (dyn FnMut() + Send),
-    ) -> io::Result<usize> {
+    ) -> Transfer<usize> {
         // In-memory input is immediately available or already at EOF, so
         // there is never an idle wait to free the buffers for.
         self.read(b, deadline).await
     }
-    async fn write(&mut self, b: &[u8], _: Deadline) -> io::Result<()> {
-        self.append(b)
+    async fn write(&mut self, b: &[u8], _: Deadline) -> Transfer<()> {
+        self.append(b).map_err(Halt::Lost)
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
         Ok(())
@@ -107,14 +107,14 @@ impl<W: io::Write + Send> h2::Link for Memory<'_, W> {
     fn wire(&mut self) -> &mut Self {
         self
     }
-    fn poll_read(&mut self, _: &mut task::Context<'_>, b: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(io::Read::read(&mut self.0, b))
+    fn poll_read(&mut self, _: &mut task::Context<'_>, b: &mut [u8]) -> h2::Operation<usize> {
+        Poll::Ready(crate::time::step(io::Read::read(&mut self.0, b)))
     }
-    fn poll_write(&mut self, _: &mut task::Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.append(b).map(|()| b.len()))
+    fn poll_write(&mut self, _: &mut task::Context<'_>, b: &[u8]) -> h2::Operation<usize> {
+        Poll::Ready(crate::time::step(self.append(b).map(|()| b.len())))
     }
-    fn poll_flush(&mut self, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(&mut self, _: &mut task::Context<'_>) -> h2::Operation<()> {
+        Poll::Ready(Ok(crate::time::Step::Done(())))
     }
     fn poll_evicted(&mut self, _: &mut task::Context<'_>) -> Poll<()> {
         Poll::Pending

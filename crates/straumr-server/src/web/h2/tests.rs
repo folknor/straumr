@@ -280,9 +280,9 @@ fn a_window_that_comes_just_in_time_counts() {
 /// The socket has no room, or every call on it is interrupted.
 struct Stuck<L>(L, bool);
 impl<L: Link> Stuck<L> {
-    fn call<T>(&self) -> Poll<io::Result<T>> {
+    fn call<T>(&self) -> Operation<T> {
         if self.1 {
-            Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
+            Poll::Ready(Ok(Step::Interrupted))
         } else {
             Poll::Pending
         }
@@ -308,13 +308,13 @@ impl<L: Link> Link for Stuck<L> {
     fn wire(&mut self) -> &mut Self::Wire {
         self.0.wire()
     }
-    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Operation<usize> {
         self.call()
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Operation<usize> {
         self.call()
     }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Operation<()> {
         self.call()
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -353,14 +353,14 @@ impl<L: Link> Link for Quiet<L> {
     fn wire(&mut self) -> &mut Self::Wire {
         self.0.wire()
     }
-    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Operation<usize> {
         Poll::Pending
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Operation<usize> {
         self.1.extend_from_slice(data);
-        Poll::Ready(Ok(data.len()))
+        Poll::Ready(Ok(Step::Done(data.len())))
     }
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Operation<()> {
         self.0.poll_flush(cx)
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -416,13 +416,13 @@ impl Script {
     fn give(&mut self, input: impl Into<Vec<u8>>) {
         self.reads.push_back(Ok(input.into()));
     }
-    fn room<T>(&mut self, all: T) -> Poll<io::Result<T>> {
+    fn room<T>(&mut self, all: T) -> Operation<T> {
         match self.room {
             Room::None => {
                 self.stuck += 1;
                 Poll::Pending
             }
-            Room::All => Poll::Ready(Ok(all)),
+            Room::All => Poll::Ready(Ok(Step::Done(all))),
             Room::Broken => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
@@ -438,10 +438,10 @@ impl Wire for Script {
     fn cut(&self) -> Cut {
         Cut::Dropped
     }
-    async fn read(&mut self, _: &mut [u8], _: Deadline) -> io::Result<usize> {
+    async fn read(&mut self, _: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
         Ok(0)
     }
-    async fn write(&mut self, _: &[u8], _: Deadline) -> io::Result<()> {
+    async fn write(&mut self, _: &[u8], _: Deadline) -> Transfer<()> {
         Ok(())
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
@@ -485,23 +485,23 @@ impl Link for Script {
     fn wire(&mut self) -> &mut Self {
         self
     }
-    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Operation<usize> {
         let Some(read) = self.reads.pop_front() else {
             return Poll::Pending;
         };
-        Poll::Ready(read.map(|input| {
+        Poll::Ready(crate::time::step(read.map(|input| {
             buf[..input.len()].copy_from_slice(&input);
             input.len()
-        }))
+        })))
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Operation<usize> {
         let wrote = self.room(data.len());
         if let Poll::Ready(Ok(_)) = wrote {
             self.wrote.extend_from_slice(data);
         }
         wrote
     }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Operation<()> {
         self.room(())
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
@@ -559,13 +559,13 @@ impl<L: Link> Link for Buffered<L> {
     fn wire(&mut self) -> &mut Self::Wire {
         self.0.wire()
     }
-    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Operation<usize> {
         Poll::Pending
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Ok(data.len()))
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Operation<usize> {
+        Poll::Ready(Ok(Step::Done(data.len())))
     }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Operation<()> {
         Poll::Pending
     }
     fn poll_evicted(&mut self, cx: &mut Context<'_>) -> Poll<()> {

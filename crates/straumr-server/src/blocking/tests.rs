@@ -194,10 +194,9 @@ fn a_transport_timeout_is_not_the_drivers() {
                 .drive(&mut Dead(input, late), &|_, _| -> Answer {
                     Decision::ReadBody(|_, _| panic!("nobody waits for this"))
                 })
-                .unwrap_err()
-                .into_error();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(!crate::exchange::phase_timeout(&error));
+                .unwrap_err();
+            assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
+            assert!(matches!(error.error, crate::time::Halt::Lost(_)));
         }
     }
 }
@@ -286,12 +285,21 @@ fn a_budget_that_is_off_stays_off() {
         let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
             panic!("the next head")
         };
-        assert_eq!(end, first);
+        assert_eq!(end.0, first);
+        assert_eq!(
+            end.1,
+            if idle.is_some() {
+                Budget::Idle
+            } else {
+                Budget::Head
+            }
+        );
         assert_eq!(conn.feed(b"G"), 1);
         let Ok(Head::Read(end)) = exchange.poll(&mut conn) else {
             panic!("the next head")
         };
-        assert_eq!(end, Deadline::after(clock(), ms(10)));
+        assert_eq!(end.0, Deadline::after(clock(), ms(10)));
+        assert_eq!(end.1, Budget::Head);
     }
 }
 
@@ -363,7 +371,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
                 match exchange.poll(&mut conn) {
                     Ok(Head::Again) => {}
                     Ok(Head::Read(deadline)) => {
-                        return (deadline, exchange.idle_since(&conn));
+                        return (deadline.0, exchange.idle_since(&conn));
                     }
                     _ => panic!("the next head"),
                 }
@@ -587,7 +595,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
     let mut wire = &mut transport::Socket::new(stream, &cfg, Whose::default());
-    let request_budget = Deadline::after(clock(), ms(100));
+    let request_budget = Window(Deadline::after(clock(), ms(100)), Budget::Head);
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -755,7 +763,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         let slot = register(&EventSink::default());
         let driver = Driver::attached(config.clone(), clock(), &slot);
         let ended = driver.drive(&mut Called(slot, Some(fate), dead), &reject);
-        assert!(ended.unwrap_err().error.raw_os_error().is_some());
+        assert!(ended.unwrap_err().into_error().raw_os_error().is_some());
 
         // What the client has sent is judged for itself, and no time is.
         for (failure, told) in [
@@ -895,7 +903,6 @@ fn expiry_during_decoding_only_overrides_success() {
                 &mut conn,
                 Deadline::after(start, Duration::from_secs(3600)),
                 BodyBudget::collection(BodyLimit(10)),
-                false,
             )
             .unwrap();
         if malformed {

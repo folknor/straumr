@@ -32,7 +32,7 @@ fn a_reset_only_accounts_for_its_own_upload_error() {
         if failed_first {
             let _first = state.fail(BodyError::TooLarge);
         }
-        state.lose(BodyError::Io(Arc::new(
+        state.lose(&crate::time::Halt::Lost(crate::failure::Kept::new(
             io::ErrorKind::ConnectionReset.into(),
         )));
         assert!(state.lost());

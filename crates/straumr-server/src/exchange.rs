@@ -1,6 +1,7 @@
 //! Per-request decisions shared by the server drivers.
+use crate::time::{Budget, Halt};
 #[cfg(feature = "web")]
-use crate::{BodyError, BodyFraming, UploadLimit, failure::Kept};
+use crate::{BodyError, BodyFraming, UploadLimit, failure::Loss};
 use crate::{BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response, ServerConn};
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
@@ -21,13 +22,6 @@ use straumr_base::{
 };
 use straumr_http_core::{CloseReason, Persistence};
 use straumr_time::Clock;
-
-/// A connection cancellation must escape the exchange, and so must a
-/// connection that timed out by itself. Only a budget of the driver's is
-/// eligible for a 408 response.
-pub(crate) fn phase_timeout(error: &io::Error) -> bool {
-    crate::time::is_expired(error)
-}
 
 /// Why the driver refused a connection handoff and answered with a 500.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,7 +210,7 @@ pub(crate) struct Exchange {
 }
 
 pub(crate) enum Head<'a> {
-    Read(Deadline),
+    Read(crate::time::Wait),
     Call(RequestHead<'a>),
     Again,
     Close,
@@ -285,12 +279,10 @@ impl Exchange {
     /// A cut-short read still owes the peer a goodbye. Only a phase timeout
     /// may turn into an HTTP answer.
     pub fn after_read(error: Failed) -> Result<Option<HeadFailure>, Failed> {
-        if error.cut_short() {
-            Ok(None)
-        } else if phase_timeout(&error.error) {
-            Ok(Some(HeadFailure::Timeout))
-        } else {
-            Err(error)
+        match error.error {
+            Halt::CalledBack => Ok(None),
+            Halt::Budget(Budget::Head | Budget::Idle) => Ok(Some(HeadFailure::Timeout)),
+            Halt::Budget(_) | Halt::Lost(_) | Halt::Over(_) => Err(error),
         }
     }
 
@@ -335,7 +327,9 @@ impl Exchange {
         }
         Ok(match event {
             Ok(ServerEvent::Request(head)) => Head::Call(head),
-            Ok(ServerEvent::NeedInput) => Head::Read(self.deadline),
+            Ok(ServerEvent::NeedInput) => {
+                Head::Read(crate::time::Wait::head(self.deadline, self.idle))
+            }
             Ok(ServerEvent::RequestEnd) => Head::Again,
             Ok(ServerEvent::Closed) => Head::Close,
             Err(e) => Head::Failed(HeadFailure::Parse(e)),
@@ -434,7 +428,7 @@ pub(crate) struct UploadState {
     /// The peer can go on sending it while the answer is under way.
     duplex: bool,
     /// The first loss of the connection or stream, whatever the upload was at.
-    loss: OnceLock<Kept>,
+    loss: OnceLock<Loss>,
     /// The workers that write for a reader of the reply. One that is done is gone.
     workers: crate::locks::WritersLock<Vec<Weak<Fate>>>,
     /// It has been told that there was no room for the request.
@@ -443,7 +437,7 @@ pub(crate) struct UploadState {
 /// What a worker is told once its reader has gone: why, or None if whoever had
 /// that did not want the rest.
 #[cfg(feature = "web")]
-type Fate = OnceLock<Option<Kept>>;
+type Fate = OnceLock<Option<Loss>>;
 /// The worker's side of a [`Reading`]. Let go of it before the outcome of the work
 /// is told: an error is only shared with those that still have one.
 #[cfg(feature = "web")]
@@ -616,7 +610,10 @@ impl UploadState {
             return None;
         };
         let short = matches!(error, BodyError::Peer(PeerError::UnexpectedEof));
-        let left = self.loss.get().is_some_and(Kept::is_input_end);
+        let left = matches!(
+            self.loss.get(),
+            Some(Halt::Over(crate::Cancelled::InputEnded))
+        );
         if short && left {
             return None;
         }
@@ -627,12 +624,8 @@ impl UploadState {
     }
     /// The exchange has lost its client, also if no upload fails with that. Tell
     /// this before a reader of the reply is dropped.
-    pub fn end(&self, loss: &BodyError) {
-        let kept = || match loss {
-            BodyError::Io(error) => Kept::shared(Arc::clone(error)),
-            other => Kept::new(other.clone().into()),
-        };
-        self.loss.get_or_init(kept);
+    pub fn end(&self, loss: &Loss) {
+        self.loss.get_or_init(|| loss.clone());
     }
     /// This side breaks the reply off, over an error that it reports. Tell this
     /// before a reader of the reply is dropped. The workers of this exchange get the
@@ -647,7 +640,7 @@ impl UploadState {
         if fates.is_empty() || self.loss.get().is_some() {
             return failed;
         }
-        failed.kept(|kept| {
+        failed.shared(|kept| {
             for fate in &fates {
                 let _first = fate.set(Some(kept.clone()));
             }
@@ -677,9 +670,9 @@ impl UploadState {
         wake_all(waker);
     }
     /// The same for a failure that nobody is left to be told of over there.
-    pub fn lose(&self, failure: BodyError) {
-        self.end(&failure);
-        let _told = self.record(UploadFailure::Connection(failure));
+    pub fn lose(&self, failure: &Loss) {
+        self.end(failure);
+        let _told = self.record(UploadFailure::Connection(failure.body()));
     }
     /// This server does not know any more what the parser has seen, by a fault of its
     /// own. That is for the reader of the body. Whoever ends the exchange over it
@@ -690,8 +683,8 @@ impl UploadState {
     }
     /// The connection failed with `error` while the body was wanted: the
     /// driver returns this, and who still reads the body is told as well.
-    pub fn lose_wire(&self, phase: crate::Phase, error: io::Error) -> Failed {
-        let failed = Failed::wire(error).shared(|lost| self.lose(lost.clone()));
+    pub fn lose_wire(&self, phase: crate::Phase, error: Failed) -> Failed {
+        let failed = error.shared(|lost| self.lose(lost));
         failed.during(phase)
     }
     pub fn lost(&self) -> bool {
@@ -877,7 +870,7 @@ mod tests {
                 &crate::clock::system(),
             );
             drop(state.fail(BodyError::Peer(PeerError::UnexpectedEof)));
-            state.lose(BodyError::Io(Arc::new(reason.into())));
+            state.lose(&Halt::Over(reason));
             assert_eq!(state.untold().is_none(), reason == Cancelled::InputEnded);
             assert!(state.untold().is_none());
         }
@@ -925,7 +918,7 @@ mod tests {
                 &crate::clock::system(),
             ))
         };
-        let lost = || BodyError::Io(Arc::new(Cancelled::DrainExpired.into()));
+        let lost = || Halt::Over(Cancelled::DrainExpired);
         let own = || Failed::application(io::Error::other(Own));
         let bare = |writing: &Writing| {
             let error = writing.error();
@@ -943,7 +936,7 @@ mod tests {
         let (dropped, first) = Reading::new(Some(Arc::clone(&one)));
         let (held, second) = Reading::new(Some(Arc::clone(&one)));
         drop(dropped);
-        one.lose(lost());
+        one.lose(&lost());
         drop(held);
         assert!(bare(&first));
         let reason = |writing: &Writing| crate::time::cancelled(&writing.error());
@@ -959,19 +952,31 @@ mod tests {
         let (done, writing) = Reading::new(Some(Arc::clone(&two)));
         drop(writing);
         let failed = two.break_off(own());
-        assert!(failed.error.get_ref().unwrap().is::<Own>());
+        assert!(failed.into_error().get_ref().unwrap().is::<Own>());
         drop(done);
         // A reply that is refused has nothing to do with the one after it.
         let (refused, first) = Reading::new(Some(Arc::clone(&two)));
         let failed = two.break_off(own());
-        assert!(failed.error.get_ref().unwrap().is::<Kept>());
+        assert!(
+            failed
+                .into_error()
+                .get_ref()
+                .unwrap()
+                .is::<crate::failure::Kept>()
+        );
         let (between, third) = Reading::new(Some(Arc::clone(&two)));
         drop(between);
         assert!(bare(&third));
         let (next, second) = Reading::new(Some(Arc::clone(&two)));
-        two.lose(lost());
+        two.lose(&lost());
         drop((refused, next));
-        assert!(first.error().get_ref().unwrap().is::<Kept>());
+        assert!(
+            first
+                .error()
+                .get_ref()
+                .unwrap()
+                .is::<crate::failure::Kept>()
+        );
         assert_eq!(reason(&second), Some(Cancelled::DrainExpired));
     }
 
@@ -985,7 +990,9 @@ mod tests {
                 &crate::clock::system(),
             );
             state.delivered(if whole { 2 } else { 1 }).unwrap();
-            state.lose(BodyError::Invariant);
+            state.lose(&Halt::Lost(crate::failure::Kept::new(
+                BodyError::Invariant.into(),
+            )));
             assert!(state.lost());
             assert_eq!(state.failure().is_none(), whole);
         }

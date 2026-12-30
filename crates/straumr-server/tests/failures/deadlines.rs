@@ -268,8 +268,9 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
         let expected = if hook {
             (Phase::Handshake, FailureCause::Application)
         } else {
-            let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
-            (Phase::Connection, over)
+            // A callback can hand back another connection's cancellation.
+            // This connection's deadline has not expired.
+            (Phase::Upgrade, FailureCause::Application)
         };
         assert_eq!(failed.len(), 1);
         assert_eq!((failed[0].0, failed[0].1), expected);

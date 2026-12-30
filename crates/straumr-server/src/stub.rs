@@ -223,7 +223,7 @@ impl Reply {
         report: impl FnOnce(Failed),
     ) -> Result<ControlFlow<()>, Failed> {
         let deadline = driver.io.write_deadline();
-        let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::wire);
+        let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::from);
         pause(self.head_delay)?;
         let response = self.response;
         let candidate = if self.hand_off == conn.would_hand_off(response.status()) {
@@ -244,7 +244,7 @@ impl Reply {
             crate::exchange::head_out(conn, candidate, date.as_ref(), &mut out, report)?;
         let output = |stream: &mut &Endpoint, data: &[u8]| {
             let sent = driver.io.output(stream, deadline, &[data]);
-            sent.map_err(Failed::wire)
+            sent.map_err(Failed::from)
         };
         let engine = |error| Failed::application(io::Error::other(error));
         output(stream, &out)?;
@@ -386,14 +386,19 @@ fn reset_failure_preserves_reply_failure() {
             let result = finish_reset(
                 reply,
                 reset.then_some(()).ok_or_else(|| io::Error::other("reset")),
-                |failure| secondary = Some(failure.error.to_string()),
+                |failure| {
+                    let crate::time::Halt::Lost(e) = &failure.error else {
+                        panic!("expected the reset error")
+                    };
+                    secondary = Some(e.to_string());
+                },
             );
             assert_eq!(secondary.as_deref(), (!sent && !reset).then_some("reset"));
             if sent && reset {
                 assert_eq!(result.unwrap(), ControlFlow::Break(()));
             } else {
                 assert_eq!(
-                    result.unwrap_err().error.to_string(),
+                    result.unwrap_err().into_error().to_string(),
                     if sent { "reset" } else { "reply" }
                 );
             }
@@ -419,7 +424,7 @@ impl Final<&Endpoint> for PendingReply {
                         .io
                         .pause(delay, deadline)
                         .map(|()| ControlFlow::Break(()))
-                        .map_err(Failed::wire),
+                        .map_err(Failed::from),
                 )
             }
             Script::Send(reply) => (

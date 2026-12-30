@@ -1,4 +1,5 @@
 //! How a connection is closed, on every driver.
+use crate::time::{Halt, Transfer};
 use crate::{Cancelled, Phase, TransportConfig, events::Whose, failure::Failed, time::Deadline};
 use std::{
     io,
@@ -101,14 +102,14 @@ pub(crate) trait Closes {
     fn is_stopping(&self) -> bool;
     /// Half-close the socket behind all output, in that `time` and that of the connection. Gives
     /// the start of it.
-    async fn finish(&mut self, time: Duration) -> io::Result<Instant>;
+    async fn finish(&mut self, time: Duration) -> Transfer<Instant>;
     /// The same as far as there is room for it now.
     async fn finish_now(&mut self, time: Duration);
     /// Whether it is the end of the connection itself that is behind the `error` of a
     /// [`skip`](Self::skip).
-    fn over(&self, error: &io::Error) -> Option<Cancelled>;
+    fn over(&self, error: &Halt) -> Option<Cancelled>;
     /// Read input that nobody wants.
-    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> io::Result<usize>;
+    async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize>;
 }
 
 /// Close a connection that is done. What goes wrong with that during a
@@ -135,7 +136,7 @@ pub(crate) async fn close(
         // No other peer gets the place of a connection with a reply under way. If the server
         // has shut the socket, the reply is not whole.
         let ended = wire.finish(time).await;
-        ended.map_err(|error| Failed::wire(error).during(Phase::Response))?;
+        ended.map_err(|error| Failed::from(error).during(Phase::Response))?;
         wire.now()
     } else {
         match place {
@@ -180,7 +181,7 @@ pub(crate) async fn close(
                     return Ok(());
                 }
                 if let Some(over) = over {
-                    return Err(Failed::wire(over.into()));
+                    return Err(Failed::from(over));
                 }
                 // Anything else is told, and has not failed the connection.
                 wire.whose().failure(Phase::Linger, failed);
@@ -209,8 +210,8 @@ mod tests {
     struct Script {
         place: Place,
         /// What an end of the output says, and what a read of the rest does.
-        finish: fn() -> io::Result<()>,
-        skip: fn() -> io::Result<usize>,
+        finish: fn() -> Transfer<()>,
+        skip: fn() -> Transfer<usize>,
         /// When the server stops: never, or before this many calls are done.
         stop: Option<usize>,
         now: Instant,
@@ -253,11 +254,14 @@ mod tests {
             let done = done.count() + usize::from(self.asked.get());
             self.stop.is_some_and(|stop| done >= stop)
         }
-        fn over(&self, error: &io::Error) -> Option<Cancelled> {
+        fn over(&self, error: &Halt) -> Option<Cancelled> {
             self.asked.set(true);
-            crate::time::cancelled(error)
+            match error {
+                Halt::Over(r) => Some(*r),
+                _ => None,
+            }
         }
-        async fn finish(&mut self, time: Duration) -> io::Result<Instant> {
+        async fn finish(&mut self, time: Duration) -> Transfer<Instant> {
             let start = self.now;
             self.time = time;
             self.call("finish");
@@ -266,7 +270,7 @@ mod tests {
         async fn finish_now(&mut self, _: Duration) {
             self.call("finish now");
         }
-        async fn skip(&mut self, _: &mut [u8], end: Deadline) -> io::Result<usize> {
+        async fn skip(&mut self, _: &mut [u8], end: Deadline) -> Transfer<usize> {
             self.ends.push(end);
             self.call("skip");
             (self.skip)()
@@ -326,7 +330,7 @@ mod tests {
             wire.finish = || {
                 let mut calls =
                     [io::ErrorKind::Interrupted, io::ErrorKind::NotConnected].into_iter();
-                WriteEnd::send(|| Err(calls.next().unwrap().into()))
+                WriteEnd::send(|| Err(calls.next().unwrap().into())).map_err(Halt::Lost)
             };
             let (result, told) = run(
                 &mut wire,

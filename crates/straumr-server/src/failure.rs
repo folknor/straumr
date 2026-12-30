@@ -2,6 +2,7 @@
 //! answer travels beside the error to whoever reports it: neither the kind of
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
+use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, PeerError};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
@@ -299,15 +300,6 @@ impl BodyError {
             Self::Invariant => FailureCause::Invariant,
         }
     }
-
-    /// What a read of the client says that had until `limit`.
-    pub(crate) fn read(error: io::Error, limit: UploadLimit) -> Self {
-        if crate::exchange::phase_timeout(&error) {
-            Self::Timeout(limit)
-        } else {
-            Self::Io(Arc::new(error))
-        }
-    }
 }
 impl fmt::Debug for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -426,9 +418,9 @@ impl fmt::Display for Cancelled {
     }
 }
 impl Error for Cancelled where Self: Send + Sync + 'static {}
-impl From<Cancelled> for io::Error {
-    fn from(reason: Cancelled) -> Self {
-        let kind = match reason {
+impl Cancelled {
+    pub(crate) fn kind(self) -> io::ErrorKind {
+        match self {
             Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
             Cancelled::PeerDisconnected(kind) | Cancelled::ProbeFailed(kind) => kind,
             #[cfg(feature = "web")]
@@ -437,8 +429,12 @@ impl From<Cancelled> for io::Error {
             Cancelled::MailboxClosed => io::ErrorKind::BrokenPipe,
             Cancelled::Abandoned | Cancelled::InputEnded => io::ErrorKind::ConnectionAborted,
             Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
-        };
-        Self::new(kind, reason)
+        }
+    }
+}
+impl From<Cancelled> for io::Error {
+    fn from(reason: Cancelled) -> Self {
+        Self::new(reason.kind(), reason)
     }
 }
 
@@ -562,9 +558,6 @@ impl FailureCause {
 
     /// What an operation on the client's connection said.
     pub(crate) fn wire(error: &io::Error) -> Self {
-        if let Some(reason) = crate::time::cancelled(error) {
-            return Self::Cancelled(reason);
-        }
         // The client may cancel a request, with whatever code.
         #[cfg(feature = "web")]
         if let Some(ResetCause::Peer(code)) = error.get_ref().and_then(|e| e.downcast_ref()) {
@@ -584,7 +577,7 @@ impl FailureCause {
         }
         // The system's own timeouts as well, and those that have ended a stream,
         // which go by another kind. Whether a read permits a 408 is
-        // for exchange::phase_timeout to say, since the socket may be dead.
+        // decided by the typed budget, since the socket may be dead.
         let said = crate::time::said(error);
         if said.kind() == io::ErrorKind::TimedOut || straumr_time::ended_by(said).is_some() {
             Self::Timeout
@@ -743,7 +736,7 @@ pub(crate) struct Report {
     /// If that is not what the connection is doing by the time of the report.
     pub phase: Option<Phase>,
     pub cause: FailureCause,
-    pub error: io::Error,
+    pub error: Halt,
 }
 impl crate::exchange::HeadFailure {
     pub fn failed(&self) -> Failed {
@@ -752,7 +745,7 @@ impl crate::exchange::HeadFailure {
                 FailureCause::from(*e),
                 io::Error::new(io::ErrorKind::InvalidData, *e),
             ),
-            Self::Timeout => Failed::new(FailureCause::Timeout, crate::time::expired()),
+            Self::Timeout => Failed::from(Halt::Budget(Budget::Head)),
         }
     }
 }
@@ -765,7 +758,21 @@ impl std::ops::Deref for Failed {
 }
 
 #[cfg(feature = "web")]
-pub(crate) struct Recorded(Option<Phase>, FailureCause, Kept);
+pub(crate) type Loss = Halt<Kept>;
+#[cfg(feature = "web")]
+impl Loss {
+    pub fn told(&self) -> io::Error {
+        self.clone().map(|k| k.told()).into_error()
+    }
+    pub fn body(&self) -> BodyError {
+        BodyError::Io(match self {
+            Self::Lost(k) => k.share(),
+            _ => Arc::new(self.told()),
+        })
+    }
+}
+#[cfg(feature = "web")]
+pub(crate) struct Recorded(Option<Phase>, FailureCause, Loss);
 #[cfg(feature = "web")]
 impl Recorded {
     pub fn told(&self) -> io::Error {
@@ -775,20 +782,23 @@ impl Recorded {
         Failed(Report {
             phase: self.0,
             cause: self.1,
-            error: self.2.into_error(),
+            error: self.2.map(Kept::into_error),
         })
     }
 }
 
 impl Failed {
     pub fn into_error(self) -> io::Error {
-        self.0.error
+        self.0.error.into_error()
     }
     #[cfg(feature = "web")]
     pub fn record(self) -> Recorded {
-        Recorded(self.phase, self.cause, Kept::new(self.0.error))
+        Recorded(self.phase, self.cause, self.0.error.map(Kept::new))
     }
     fn new(cause: FailureCause, error: io::Error) -> Self {
+        Self::halt(cause, Halt::Lost(error))
+    }
+    fn halt(cause: FailureCause, error: Halt) -> Self {
         Self(Report {
             phase: (cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline))
                 .then_some(Phase::Connection),
@@ -814,16 +824,6 @@ impl Failed {
     pub fn internal(error: io::Error) -> Self {
         Self::new(FailureCause::Internal, error)
     }
-    /// From code that has the connection itself, and may have heard from it
-    /// that the server has ended it.
-    #[cfg(feature = "web")]
-    pub fn callback(error: io::Error) -> Self {
-        let reason = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>());
-        match reason.copied() {
-            Some(reason) => Self::new(FailureCause::Cancelled(reason), error),
-            None => Self::new(FailureCause::Application, error),
-        }
-    }
     pub fn at(self, phase: Phase) -> Self {
         if self.phase == Some(Phase::Connection) {
             return self;
@@ -841,12 +841,7 @@ impl Failed {
     /// Also `tell` whoever still reads a body that this has ended. Both sides
     /// get the same error.
     #[cfg(feature = "web")]
-    pub fn shared(self, tell: impl FnOnce(&BodyError)) -> Self {
-        self.kept(|kept| tell(&BodyError::Io(kept.share())))
-    }
-    /// The same for anybody else.
-    #[cfg(feature = "web")]
-    pub fn kept(self, tell: impl FnOnce(&Kept)) -> Self {
+    pub fn shared(self, tell: impl FnOnce(&Loss)) -> Self {
         let record = self.record();
         tell(&record.2);
         record.restore()
@@ -855,23 +850,23 @@ impl Failed {
     /// place to another peer. What failed before that is no such thing, even
     /// if the connection has to go by the time somebody asks.
     pub fn cut_short(&self) -> bool {
-        cut_short(&self.error)
+        matches!(self.error, Halt::CalledBack)
     }
     /// How the client has left, if that is all this says. Neither a time that was up nor
     /// this server's own end of the wait is that, although a stream may say of
     /// both that the connection was aborted.
     pub fn departure(&self) -> Option<io::ErrorKind> {
         match self.cause {
-            FailureCause::Cancelled(Cancelled::PeerDisconnected(kind)) => Some(kind),
-            FailureCause::Cancelled(Cancelled::InputEnded) => {
-                Some(io::ErrorKind::ConnectionAborted)
-            }
+            FailureCause::Cancelled(
+                reason @ (Cancelled::PeerDisconnected(_) | Cancelled::InputEnded),
+            ) => Some(reason.kind()),
             #[cfg(feature = "web")]
-            FailureCause::Cancelled(Cancelled::PeerReset(_)) => {
-                Some(io::ErrorKind::ConnectionReset)
-            }
+            FailureCause::Cancelled(reason @ Cancelled::PeerReset(_)) => Some(reason.kind()),
             FailureCause::Transport if !self.cut_short() => {
-                match crate::time::said(&self.error).kind() {
+                let Halt::Lost(error) = &self.error else {
+                    return None;
+                };
+                match crate::time::said(error).kind() {
                     // TLS without a close_notify. Whoever leaves need not send one.
                     io::ErrorKind::UnexpectedEof => Some(io::ErrorKind::ConnectionAborted),
                     kind => is_gone(kind).then_some(kind),
@@ -895,13 +890,26 @@ impl Failed {
         ConnectionError {
             phase: self.phase.unwrap_or(current),
             cause: self.cause,
-            error: self.0.error,
+            error: self.into_error(),
         }
+    }
+}
+impl From<Halt> for Failed {
+    fn from(halt: Halt) -> Self {
+        let cause = match &halt {
+            #[cfg(feature = "web")]
+            Halt::Budget(Budget::Source) => FailureCause::Application,
+            Halt::Budget(_) => FailureCause::Timeout,
+            Halt::CalledBack => FailureCause::Transport,
+            Halt::Over(r) => FailureCause::Cancelled(*r),
+            Halt::Lost(error) => FailureCause::wire(error),
+        };
+        Self::halt(cause, halt)
     }
 }
 impl From<Cancelled> for Failed {
     fn from(reason: Cancelled) -> Self {
-        Self::new(FailureCause::Cancelled(reason), reason.into())
+        Self::halt(FailureCause::Cancelled(reason), Halt::Over(reason))
     }
 }
 /// Whoever gave the driver a connection has set it up so.
@@ -942,8 +950,8 @@ pub(crate) fn departed(error: io::Error) -> Failed {
 /// depends on who was first by a moment. All there is to go by is the kind of the
 /// error, also from a stream of the application's. Other than that a goodbye can fail
 /// as anything else can.
-pub(crate) fn goodbye(result: io::Result<()>) -> Result<(), Failed> {
-    match result.map_err(Failed::wire) {
+pub(crate) fn goodbye(result: Transfer<()>) -> Result<(), Failed> {
+    match result.map_err(Failed::from) {
         Err(failed) if failed.departure().is_some() => Ok(()),
         result => result,
     }
@@ -953,7 +961,10 @@ pub(crate) fn goodbye(result: io::Result<()>) -> Result<(), Failed> {
 /// system says something else than that the socket has ended. Once this server
 /// has shut a socket, the system can call it reset if the peer goes on sending,
 /// and nobody can tell that from a reset by the peer.
-pub(crate) fn stands(error: &io::Error) -> bool {
+pub(crate) fn stands(error: &Halt) -> bool {
+    let Halt::Lost(error) = error else {
+        return false;
+    };
     #[cfg(feature = "tls")]
     if straumr_tls::tls::Error::of(error).is_some() {
         return true;
@@ -965,31 +976,12 @@ pub(crate) fn stands(error: &io::Error) -> bool {
 /// Ask last, after every look at a clock: if the server has called the
 /// connection back by then, that is what ended the read, whatever it says, be
 /// it that a time is up. Only an error that [`stands`] is told all the same.
-pub(crate) fn settle<T>(read: io::Result<T>, called_back: impl FnOnce() -> bool) -> io::Result<T> {
+pub(crate) fn settle<T>(read: Transfer<T>, called_back: impl FnOnce() -> bool) -> Transfer<T> {
     if read.as_ref().is_err_and(stands) || !called_back() {
         return read;
     }
-    Err(CutShort.into())
+    Err(Halt::CalledBack)
 }
-/// See [`Failed::cut_short`].
-pub(crate) fn cut_short(error: &io::Error) -> bool {
-    matches!(crate::time::said(error).get_ref(), Some(payload) if payload.is::<CutShort>())
-}
-/// This server gave up waiting for the peer, see [`Failed::cut_short`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CutShort;
-impl fmt::Display for CutShort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the server ended the connection")
-    }
-}
-impl Error for CutShort where Self: Send + Sync + 'static {}
-impl From<CutShort> for io::Error {
-    fn from(cut: CutShort) -> Self {
-        Self::new(io::ErrorKind::ConnectionAborted, cut)
-    }
-}
-
 /// A driver invariant failed before the next operation could start.
 #[cfg(feature = "web")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1044,8 +1036,7 @@ impl Error for Silent where Self: Send + Sync + 'static {}
 #[cfg(feature = "web")]
 impl From<Silent> for Failed {
     fn from(_: Silent) -> Self {
-        let error = io::Error::new(io::ErrorKind::TimedOut, Silent);
-        Failed::application(error)
+        Failed::from(Halt::Budget(Budget::Source))
     }
 }
 
@@ -1058,15 +1049,6 @@ pub(crate) struct Kept(Arc<io::Error>);
 impl Kept {
     pub fn new(error: io::Error) -> Self {
         Self(Arc::new(error))
-    }
-    pub fn shared(error: Arc<io::Error>) -> Self {
-        Self(error)
-    }
-    /// Whether the end of the client's input was taken for its departure. A reset or
-    /// a write that has failed is something else that happened.
-    pub fn is_input_end(&self) -> bool {
-        let gone = Cancelled::InputEnded;
-        crate::time::cancelled(&self.0) == Some(gone)
     }
     pub fn share(&self) -> Arc<io::Error> {
         Arc::clone(&self.0)
@@ -1084,6 +1066,9 @@ impl Kept {
             && let Some(code) = error.raw_os_error()
         {
             return io::Error::from_raw_os_error(code);
+        }
+        if kind == error.kind() && error.get_ref().is_none() {
+            return kind.into();
         }
         if let Some(payload) = error.get_ref().and_then(|payload| copied(payload)) {
             return io::Error::new(kind, payload);
@@ -1193,11 +1178,9 @@ ours! {
         BodyError,
         ContentError,
         Cancelled,
-        CutShort,
         crate::HandoffRefused,
         crate::InvalidSetting,
         crate::blocking::BufferedFinalRequired,
-        crate::time::Expired,
         #[cfg(feature = "web")]
         Http2Error,
         #[cfg(feature = "web")]
@@ -1239,10 +1222,7 @@ ours! {
         #[cfg(feature = "tls")]
         crate::tls::IdentityError,
         #[cfg(feature = "tls")]
-        crate::tls::ReplaceError,
-        // Only the handshake and the outbox look for it, before anybody else has the error.
-        #[cfg(feature = "tls")]
-        crate::tls::stream::WireTimeout;
+        crate::tls::ReplaceError;
     below:
         crate::UsageError,
         #[cfg(feature = "web")]
@@ -1277,7 +1257,10 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     }
     #[cfg(feature = "web")]
     if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
-        return Some(Known::Around("Failure", source));
+        return match &**source {
+            Halt::Lost(e) => Some(Known::Around("Failure", e)),
+            _ => None,
+        };
     }
     let known = plain(error).or_else(|| straumr_http_core::known(error));
     // TLS already visits time.

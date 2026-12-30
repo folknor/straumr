@@ -126,11 +126,17 @@ impl<'a> Context<'a> {
         let result = self.driver.io.probe(stream);
         // A shutdown waking the probe is local cancellation, not peer EOF.
         self.live()?;
-        result.map_err(|error| self.probe_error(error))
+        result.map_err(|halt| match halt {
+            crate::time::Halt::Lost(error) => self.probe_error(error),
+            crate::time::Halt::Over(reason) => self.cancel(reason),
+            other => self.probe_failed(other.into()),
+        })
     }
 
     fn probe_error(&self, error: io::Error) -> Cancelled {
-        let failed = crate::failure::departed(error);
+        self.probe_failed(crate::failure::departed(error))
+    }
+    fn probe_failed(&self, failed: Failed) -> Cancelled {
         let reason = match failed.cause {
             crate::FailureCause::Cancelled(reason) => reason,
             _ => Cancelled::ProbeFailed(failed.error.kind()),
@@ -265,7 +271,7 @@ fn probe_failure_survives_callback_cancellation() {
             .finish(if ignored { Ok(()) } else { Err(reason) })
             .unwrap_err();
         assert_eq!(failed.cause, crate::FailureCause::Transport);
-        assert_eq!(failed.error.to_string(), "probe");
+        assert_eq!(failed.into_error().to_string(), "probe");
     }
     let ctx = Context::new(&driver, None, true);
     assert_eq!(

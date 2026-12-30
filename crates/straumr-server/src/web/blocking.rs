@@ -75,6 +75,8 @@ use super::{
     reply::{Opening, Takeover},
 };
 pub use crate::events::ServeFailure;
+use crate::time::Attempt as Probe;
+use crate::time::{Budget, Halt, Step, Transfer, Wait};
 use crate::tuning::web::VAIN_WAITS;
 use crate::{
     BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
@@ -86,7 +88,7 @@ use crate::{
         transport::{Conn, Life, Socket, Transport},
     },
     exchange::{UploadNeed, UploadPump, UploadState, UploadStep, Waiting},
-    failure::{CutShort, Failed, departed},
+    failure::{Failed, departed},
     goodbye::Goodbye,
     threads::Threads,
     time::Deadline,
@@ -109,7 +111,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_time::{BoundedIo, Clock, TransportWaits, recalled};
+use straumr_time::{BoundedIo, Clock, TransportWaits};
 
 mod asks;
 use asks::{Ask, ParkCell};
@@ -415,7 +417,16 @@ impl Worker {
         };
         match handoff {
             Handoff::Takeover(session) => {
-                session(up(stream)).map_err(|error| upgraded(Failed::callback(error)))
+                let life = stream.link.io.life().clone();
+                session(up(stream)).map_err(|error| {
+                    // Only this connection can say it was cancelled. The handler
+                    // may return an error it got from a different stream.
+                    let failure = match life.budget() {
+                        Err(reason) => Failed::from(reason),
+                        Ok(_) => Failed::application(error),
+                    };
+                    upgraded(failure)
+                })
             }
             Handoff::Session(open) => {
                 let clock = self.config.transport.clocks.clock();
@@ -525,7 +536,7 @@ async fn parked(
                 let ask = Ask::Sent(times, Arc::clone(outbox));
                 cell.park(ask).await;
             }
-            Rest::Failed(error) => return Err(Failed::wire(error)),
+            Rest::Failed(error) => return Err(error.into()),
         }
     };
     // The session's own error comes first, unless it only passes on that its
@@ -533,14 +544,14 @@ async fn parked(
     // find out just then.
     let own = |ended: io::Result<()>| match ended {
         Err(error) if outbox.is_behind(&error) => Ok(()),
-        ended => ended.map_err(Failed::callback),
+        ended => ended.map_err(Failed::application),
     };
     // What a session that is done with has sent goes out as well.
     let last = async |ended: Result<(), Failed>| {
         let sent = sent().await;
         ended.and(sent)
     };
-    outbox.begin().map_err(Failed::wire)?;
+    outbox.begin()?;
     let mut session = match open() {
         Ok(session) => session,
         Err(error) => return last(own(Err(error))).await,
@@ -580,12 +591,12 @@ async fn parked(
             };
             cell.park(ask).await;
             // What ended it comes before what has run out since.
-            outbox.check().map_err(Failed::wire)?;
+            outbox.check()?;
             let event = due(&mut told).unwrap_or(Event::Readable);
             in_time()?;
             event
         };
-        outbox.begin().map_err(Failed::wire)?;
+        outbox.begin()?;
         let ended = match session.on(event) {
             Ok(Next::Wait) => continue,
             Ok(Next::Close) => Ok(()),
@@ -888,7 +899,7 @@ fn arrived(
     buf: &mut [u8],
     (left, end): (Duration, Deadline),
     reads: &mut usize,
-) -> io::Result<Option<usize>> {
+) -> Transfer<Probe<usize>> {
     link.arrived(buf, (left.min(link.write_timeout()), end), reads)
 }
 /// Look whether the peer is still there, which `owes` so much of a request body,
@@ -979,28 +990,30 @@ impl Wire for Direct<'_> {
     fn cut(&self) -> Cut {
         Cut::Life(self.link.io.life().clone())
     }
-    async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
+    async fn read(&mut self, b: &mut [u8], d: Wait) -> Transfer<usize> {
         let read = self.link.read(b, d);
         self.link.io.settle(read)
     }
     async fn idle_read(
         &mut self,
         b: &mut [u8],
-        d: Deadline,
+        d: Wait,
         shrink: &mut (dyn FnMut() + Send),
-    ) -> io::Result<usize> {
+    ) -> Transfer<usize> {
         loop {
             if self.slot().called_back() {
-                return Err(CutShort.into());
+                return Err(Halt::CalledBack);
             }
             let link = &mut self.link;
             let read = link.try_read(b, d, link.write_timeout());
             let now = link.now();
             // An error comes before the time: a connection that is over is
             // not to be answered.
-            let read = read.and_then(|n| crate::time::left(d, now).map(|_| n));
-            if let Some(n) = link.io.settle(read)? {
-                return Ok(n);
+            let read = read.and_then(|n| crate::time::left(d.0, now, d.1).map(|_| n));
+            match link.io.settle(read)? {
+                Probe::Done(n) => return Ok(n),
+                Probe::Interrupted => continue,
+                Probe::Blocked => {}
             }
             // There is nothing left to let go of the next time.
             shrink();
@@ -1008,17 +1021,17 @@ impl Wire for Direct<'_> {
             let ask = Ask::Input {
                 times: Times {
                     wake: None,
-                    end: d.min(link.total()).instant(),
+                    end: d.0.min(link.total()).instant(),
                     look: None,
                 },
                 session: None,
                 told: false,
-                room: link.io.settle(link.offer())?,
+                room: link.io.settle(link.offer().map_err(Halt::Lost))?,
             };
             self.cell.park(ask).await;
         }
     }
-    async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
+    async fn write(&mut self, b: &[u8], d: Deadline) -> Transfer<()> {
         self.link.write(b, d)
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -1084,7 +1097,7 @@ impl Wire for Direct<'_> {
         // What a look has found says so already.
         let reply = reply.map_err(|failed| match failed.phase {
             Some(_) => failed,
-            None => state.lose_wire(Phase::Handler, failed.into_error()),
+            None => state.lose_wire(Phase::Handler, failed),
         });
         // Only now is it what ends the exchange, and `work` has yet to go, as has a reply that
         // does not count.
@@ -1197,6 +1210,18 @@ impl h2::Stay for Line<'_> {
         Poll::Pending
     }
 }
+impl Line<'_> {
+    fn output<T>(&mut self, result: io::Result<Option<T>>) -> h2::Operation<T> {
+        let Step::Done(done) =
+            crate::time::step(result).map_err(|e| self.wire.link.io.resolve(e))?
+        else {
+            return Poll::Ready(Ok(Step::Interrupted));
+        };
+        self.room |= done.is_none();
+        self.moved |= done.is_some();
+        done.map_or(Poll::Pending, |t| Poll::Ready(Ok(Step::Done(t))))
+    }
+}
 impl<'d> h2::Link for Line<'d> {
     type Wire = Direct<'d>;
     type Left = Ashore<'d>;
@@ -1206,8 +1231,15 @@ impl<'d> h2::Link for Line<'d> {
     fn begin(&mut self) {
         (self.input, self.room) = (false, false);
     }
-    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        let (read, owes) = self.wire.link.read_at_once(buf)?;
+    fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
+        let Step::Done((read, owes)) = self
+            .wire
+            .link
+            .read_at_once(buf)
+            .map_err(|e| self.wire.link.io.resolve(e))?
+        else {
+            return Poll::Ready(Ok(Step::Interrupted));
+        };
         if read == Some(0) {
             // The server may have cut it off itself, since this turn began.
             self.wire.link.remaining()?;
@@ -1215,19 +1247,13 @@ impl<'d> h2::Link for Line<'d> {
         self.room |= owes;
         self.input |= read.is_none();
         self.moved |= read.is_some();
-        read.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
+        read.map_or(Poll::Pending, |n| Poll::Ready(Ok(Step::Done(n))))
     }
-    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        let wrote = self.wire.link.write_at_once(data)?;
-        self.room |= wrote.is_none();
-        self.moved |= wrote.is_some();
-        wrote.map_or(Poll::Pending, |n| Poll::Ready(Ok(n)))
+    fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> h2::Operation<usize> {
+        self.output(self.wire.link.write_at_once(data))
     }
-    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let done = self.wire.link.flush_at_once()?;
-        self.room |= done.is_none();
-        self.moved |= done.is_some();
-        done.map_or(Poll::Pending, |()| Poll::Ready(Ok(())))
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> h2::Operation<()> {
+        self.output(self.wire.link.flush_at_once())
     }
     fn poll_evicted(&mut self, _: &mut Context<'_>) -> Poll<()> {
         if h2::Link::evicted(self) {
@@ -1325,7 +1351,7 @@ impl Upload {
         self.state.fail(failure)
     }
     /// The connection failed. The body says so too, to whoever still has it.
-    fn lost(&mut self, phase: Phase, error: io::Error) {
+    fn lost(&mut self, phase: Phase, error: Failed) {
         self.broken = Some(self.state.lose_wire(phase, error));
     }
     /// It cannot be told any more what the parser has seen. The connection ends
@@ -1386,7 +1412,7 @@ impl Upload {
             self.left.map(|left| left.saturating_sub(buffered))
         };
         let found = look(&mut self.link, owes);
-        found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.into_error()))
+        found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed))
     }
     /// Get the parser what is there for it. That does not wait, so it may be
     /// on anybody's thread, and it costs the peer none of its time.
@@ -1403,11 +1429,17 @@ impl Upload {
         };
         let buf = self.conn.read_buf();
         if !buf.is_empty() {
+            let offered = buf.len();
             let write = self.link.write_timeout();
-            let read = self.link.try_read(buf, end, write).transpose();
-            match read.filter(|read| !interrupted(read)) {
-                None => return Arrived::Nothing(Some(ReadWait { start, end, limit })),
-                Some(read) => self.received(read, limit),
+            match self
+                .link
+                .try_read(buf, Wait(end, Budget::Body(limit)), write)
+            {
+                Ok(Probe::Interrupted | Probe::Blocked) => {
+                    return Arrived::Nothing(Some(ReadWait { start, end, limit }));
+                }
+                Ok(Probe::Done(n)) => self.received(offered, Ok(n)),
+                Err(e) => self.received(offered, Err(e)),
             }
         } else {
             self.full();
@@ -1434,7 +1466,7 @@ impl Upload {
                         Err(failed) => return self.astray(failed.at(Phase::Continue)),
                     };
                     if let Err(e) = self.link.write(&out, d) {
-                        self.lost(Phase::Continue, e);
+                        self.lost(Phase::Continue, e.into());
                     } else {
                         continue;
                     }
@@ -1453,40 +1485,29 @@ impl Upload {
         if buf.is_empty() {
             return self.full();
         }
-        let result = {
-            let given_up = std::cell::Cell::new(false);
-            let gone = || {
-                self.state.closed().then(|| {
-                    given_up.set(true);
-                    ErrorKind::UnexpectedEof.into()
-                })
-            };
-            let result = self.link.read_unless(buf, end, &gone);
-            if given_up.get() {
-                // The handler is done. The connection is not, unlike after an
-                // error of the socket's own at the same moment.
-                return;
-            }
-            result
-        };
+        let result = self
+            .link
+            .read_unless(buf, Wait(end, Budget::Body(limit)), &|| self.state.closed());
+        // The handler withdrew its demand. The connection can still send a reply.
+        if matches!(result, Err(Halt::CalledBack)) {
+            return;
+        }
+        let offered = buf.len();
         self.pump.waited(start, self.link.now());
-        self.received(result, limit);
+        self.received(offered, result);
     }
-    fn received(&mut self, result: io::Result<usize>, limit: crate::UploadLimit) {
+    fn received(&mut self, offered: usize, result: Transfer<usize>) {
         use crate::exchange::{ReadFailure, ReadOrigin};
-        let Err(failed) = UploadPump::feed(&mut self.conn, result) else {
+        let input = crate::exchange::Input::checked(offered, result);
+        let Err(failed) = UploadPump::feed(&mut self.conn, input) else {
             return;
         };
-        match UploadPump::failed(ReadOrigin::Waited(limit), failed) {
+        match UploadPump::failed(ReadOrigin::Waited, failed) {
             ReadFailure::Fault(failed) => self.astray(failed.at(Phase::Body)),
             ReadFailure::Body(error) => drop(self.fail(error)),
-            ReadFailure::Wire(failed) => self.lost(Phase::Body, failed.into_error()),
+            ReadFailure::Wire(failed) => self.lost(Phase::Body, failed),
         }
     }
-}
-
-fn interrupted<T>(read: &io::Result<T>) -> bool {
-    matches!(read, Err(error) if error.kind() == ErrorKind::Interrupted)
 }
 
 // unranked: it is held for a read, which asks the application's clock.
@@ -1776,7 +1797,9 @@ impl Stream {
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
         match &self.outbox {
-            Some(outbox) => self.output(outbox, |stream, left| stream.finish_writing(left)),
+            Some(outbox) => self.output(outbox, |stream, left| {
+                crate::time::attempt(stream.finish_writing(left))
+            }),
             None => self.put_out(|| self.link.finish_at_once()),
         }
     }
@@ -1802,20 +1825,20 @@ impl Stream {
     fn output<T>(
         &self,
         outbox: &Outbox,
-        mut op: impl FnMut(&mut &Transport, Duration) -> io::Result<T>,
+        mut op: impl FnMut(&mut &Transport, Duration) -> Transfer<crate::time::Attempt<T>>,
     ) -> io::Result<T> {
         let end = Deadline::after(self.link.now(), self.timeouts.write);
         let io = &self.link.io;
         let until = std::cell::Cell::new(end);
         let left = || {
-            let (left, end) = io.until(end)?;
+            let (left, end) = io.until(Wait(end, Budget::Write))?;
             until.set(end);
             Ok(left)
         };
         crate::time::retry(left, |left| {
             let mut stream = &self.link.stream;
             stream.end_at(io.clock(), until.get());
-            op(&mut stream, left).map_err(|error| io.blame(error))
+            op(&mut stream, left).map_err(|error| io.resolve(error))
         })
         .map_err(|error| over(outbox, error))
     }
@@ -1825,12 +1848,11 @@ impl Stream {
 /// makes nothing of the error. The outbox keeps it, to know it again in what the session says.
 /// What the system says is for the session to
 /// judge: a peer that takes no more may still send.
-fn over(outbox: &Outbox, mut error: io::Error) -> io::Error {
-    // What came first counts, and that may have been something else.
-    if crate::time::is_expired(&error) || crate::time::cancelled(&error).is_some() {
-        error = outbox.fail(error);
+fn over(outbox: &Outbox, error: Halt) -> io::Error {
+    match error {
+        Halt::Lost(e) => straumr_time::over(e),
+        other => straumr_time::over(outbox.reported(outbox.fail(other))),
     }
-    crate::time::for_application(error)
 }
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1842,17 +1864,18 @@ impl Read for Stream {
             if !outbox.hear().map_err(|error| over(outbox, error))? {
                 return Err(ErrorKind::WouldBlock.into());
             }
-            let result = self
-                .link
-                .try_read(buf, Deadline::NEVER, self.timeouts.write);
+            let result = self.link.try_read(
+                buf,
+                Wait(Deadline::NEVER, Budget::Write),
+                self.timeouts.write,
+            );
             // This server's own end of the socket is not the peer's.
-            let result = match result {
-                Ok(Some(0)) => outbox.check().map(|()| Some(0)),
-                result => result,
+            return match result.map_err(|error| over(outbox, error))? {
+                Probe::Done(0) => outbox.check().map_err(|e| over(outbox, e)).map(|()| 0),
+                Probe::Done(n) => Ok(n),
+                Probe::Interrupted => Err(ErrorKind::Interrupted.into()),
+                Probe::Blocked => Err(ErrorKind::WouldBlock.into()),
             };
-            return result
-                .map_err(|error| over(outbox, error))?
-                .ok_or(ErrorKind::WouldBlock.into());
         }
         if buf.is_empty() {
             return Ok(0);
@@ -1869,11 +1892,14 @@ impl Read for Stream {
                 if stopping {
                     // Before any input, or a peer that never stops sending would keep it back.
                     told = true;
-                    return Err(recalled());
+                    return Err(Halt::CalledBack);
                 }
                 Ok(outer)
             },
-            || match link.arrived_at_once(buf)? {
+            || match link
+                .arrived_at_once(buf)
+                .map_err(|e| link.io.resolve(e.into()))?
+            {
                 (None, owes) => Ok(Attempt::Later(input(owes))),
                 (Some(0), _) => {
                     // The server may have cut it off itself.
@@ -1903,7 +1929,7 @@ impl Write for Stream {
                 } else {
                     &data[..data.len().min(outbox.room()?)]
                 };
-                self.link.io.write_once(stream, data, left)
+                crate::time::attempt(self.link.io.write_once(stream, data, left))
             });
         }
         self.call().write_some(
@@ -1916,7 +1942,9 @@ impl Write for Stream {
     }
     fn flush(&mut self) -> io::Result<()> {
         match &self.outbox {
-            Some(outbox) => self.output(outbox, |stream, left| stream.flush_within(left)),
+            Some(outbox) => self.output(outbox, |stream, left| {
+                crate::time::attempt(stream.flush_within(left))
+            }),
             None => self.put_out(|| self.link.flush_at_once()),
         }
     }
