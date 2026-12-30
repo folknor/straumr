@@ -9,7 +9,7 @@
 use super::common::ServerSetup;
 use super::completion::{Established, PeerFinished};
 use super::engine::Input;
-use super::engine::{Cx, Engine, Progress, Received, Retry, Side, Step, Unsigned, send};
+use super::engine::{Cx, Engine, Progress, Received, Side, Step, Unsigned, send};
 use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, JudgedClient};
 use super::record13::ConnectionCore;
 use super::records::RecordBuffers;
@@ -170,7 +170,7 @@ pub(crate) struct Server13<R> {
 pub(crate) enum ServerState {
     /// The hello can have been read already, to find its version. It is the message that comes
     /// first.
-    ClientHello(AlpnList, Option<Box<DecodedHello>>),
+    ClientHello(AlpnList, super::opening::First<DecodedHello>),
     /// After our HelloRetryRequest.
     SecondHello(Box<Asked>),
     /// The flight is out through our Certificate, and the caller owes us the signature of our
@@ -196,6 +196,7 @@ pub(crate) struct Asked {
 
 /// What a flight goes on with behind our Certificate.
 struct Signing {
+    exchange: super::completion::Exchange,
     transcript: Transcript,
     /// ClientHello random, for key-log labelling.
     random: crate::tls::codec::ClientRandom,
@@ -222,6 +223,7 @@ pub(crate) struct UnsignedFlight {
 
 /// Our Finished is out. What checking the client's needs, and what comes into use with that.
 pub(crate) struct Flown {
+    exchange: super::completion::Exchange,
     transcript: Transcript,
     handshake: Box<TrafficSecret>,
     read: Box<TrafficSecret>,
@@ -322,25 +324,31 @@ impl<R: CryptoRng> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
     /// from the same `Arc`. It selects from the protocols of `alpn`.
-    pub(crate) fn awaiting(config: Arc<ServerConfig>, alpn: AlpnList, rng: R) -> Self {
-        Self::reading(config, alpn, rng, RecordBuffers::default(), None)
+    #[cfg(test)]
+    pub(crate) fn fixture(config: Arc<ServerConfig>, alpn: AlpnList, rng: R) -> Self {
+        Self::reading(
+            config,
+            alpn,
+            rng,
+            RecordBuffers::default(),
+            super::opening::First::Fixture,
+        )
+        .before_hello(Role::Server, crate::tls::Versions::Tls13)
     }
 
     /// One that has no protocols to select from.
     #[cfg(test)]
     pub fn new(config: impl Into<Arc<ServerConfig>>, rng: R) -> Self {
-        Self::awaiting(config.into(), AlpnList::of(&[]), rng)
+        Self::fixture(config.into(), AlpnList::of(&[]), rng)
     }
 
-    /// [`awaiting`](Self::awaiting), for a ClientHello that was read before its version was
-    /// known.
     pub(crate) fn opened(
         config: Arc<ServerConfig>,
         alpn: AlpnList,
         rng: R,
         opened: super::Opened,
     ) -> Self {
-        let hello = Some(Box::new(opened.offer));
+        let hello = super::opening::First::Decoded(Box::new(opened.offer));
         Self::reading(config, alpn, rng, opened.io, hello)
     }
 
@@ -349,7 +357,7 @@ impl<R: CryptoRng> ServerConnection<R> {
         alpn: AlpnList,
         rng: R,
         io: RecordBuffers,
-        hello: Option<Box<DecodedHello>>,
+        hello: super::opening::First<DecodedHello>,
     ) -> Self {
         let side = Server13 {
             config: ServerSetup::Handshake(config),
@@ -360,7 +368,7 @@ impl<R: CryptoRng> ServerConnection<R> {
             signed_under: None,
         };
         let state = ServerState::ClientHello(alpn, hello);
-        Engine::at(side, ConnectionCore::new_server(io), state)
+        Engine::at(side, ConnectionCore::new(Role::Server, io), state)
     }
 
     /// Test hook: the server handshake traffic secret, for KAT comparison.
@@ -373,29 +381,44 @@ impl<R: CryptoRng> ServerConnection<R> {
 impl<R: CryptoRng> Side for Server13<R> {
     type Records = ConnectionCore;
     type State = ServerState;
-    type Handoff = core::convert::Infallible;
     #[cfg(feature = "ureq")]
     const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState) -> Input<'a> {
         use ServerState::*;
         match state {
-            ClientHello(..) | SecondHello(..) => Input::ClientHello,
+            ClientHello(..) | SecondHello(..) => Input::Message(crate::tls::Due::ClientHello),
             Signature(f) => Input::ServerSignature(&f.unsigned),
             ClientCertificate(_, r) => Input::Certificate(r.limit()),
-            ClientCertificateVerify(..) => Input::CertificateVerify,
-            ClientFinished(..) => Input::Finished,
+            ClientCertificateVerify(..) => Input::Message(crate::tls::Due::CertificateVerify),
+            ClientFinished(..) => Input::Message(crate::tls::Due::Finished),
         }
     }
-    fn on_message(cx: &mut Cx<'_, Self>, state: ServerState, message: Received<'_>) -> Step<Self> {
-        cx.side.input(&state).accept(message)?;
+    fn on_message(
+        cx: &mut Cx<'_, Self>,
+        state: ServerState,
+        message: Received<'_>,
+        _: super::engine::Branch,
+    ) -> Step<Self> {
         match state {
-            ServerState::ClientHello(alpn, read) => on_client_hello(cx, alpn, read, None, message),
+            ServerState::ClientHello(alpn, read) => on_client_hello(
+                cx,
+                alpn,
+                || read.get(message, DecodedHello::decode),
+                None,
+                message,
+            ),
             ServerState::SecondHello(asked) => {
                 let alpn = asked.alpn.clone();
-                on_client_hello(cx, alpn, None, Some(asked), message)
+                on_client_hello(
+                    cx,
+                    alpn,
+                    || DecodedHello::decode(message.body()),
+                    Some(asked),
+                    message,
+                )
             }
-            ServerState::Signature(_) => Err(Fault::BeforeServerFinished(message.name()).into()),
+            ServerState::Signature(_) => Err(InternalFault::HandshakeState.into()),
             ServerState::ClientCertificate(mut flown, requested) => {
                 let format = ProtocolVersion::TLSv1_3;
                 let answer = requested.receive(format, &mut flown.transcript, message)?;
@@ -416,27 +439,19 @@ impl<R: CryptoRng> Side for Server13<R> {
             }
             ServerState::ClientFinished(flown, client) => {
                 let Flown {
+                    exchange,
                     mut transcript,
                     handshake,
                     read,
                     exporter,
                 } = *flown;
                 let client = PeerFinished::tls13(client, &handshake, &mut transcript, message)?;
-                let established = Established::server13(cx.records, read, exporter, client)?;
+                let established =
+                    Established::server13(exchange, cx.records, read, exporter, client)?;
                 cx.side.config.finish(|config| &config.common)?;
                 Ok(Progress::Complete(established))
             }
         }
-    }
-
-    /// RFC 8446 §4.6: only `KeyUpdate` is accepted from the client. Anything else, including
-    /// post-handshake `Certificate` / `CertificateVerify`, is unexpected.
-    fn on_post_handshake(
-        _records: &mut ConnectionCore,
-        message: Received<'_>,
-    ) -> Result<(), Error> {
-        // The record layer already handled KeyUpdate in both roles.
-        Err(Fault::AfterFinished(message.name()).into())
     }
 
     fn on_signature(cx: &mut Cx<'_, Self>, state: ServerState, signature: &[u8]) -> Step<Self> {
@@ -446,8 +461,6 @@ impl<R: CryptoRng> Side for Server13<R> {
         let Unsigned { scheme, content } = &flight.unsigned;
         let identity = &cx.side.config.active()?.identity;
         identity.check_own_signature(*scheme, content, signature)?;
-        // One that had begun was refused at its first byte.
-        debug_assert!(cx.records.io.hs_pending.is_empty());
         flight.signing.finish(cx, *scheme, signature)
     }
 }
@@ -457,16 +470,13 @@ impl<R: CryptoRng> Side for Server13<R> {
 fn on_client_hello<R: CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     protocols: AlpnList,
-    read: Option<Box<DecodedHello>>,
+    read: impl FnOnce() -> Result<DecodedHello, Error>,
     asked: Option<Box<Asked>>,
     message: Received<'_>,
 ) -> Step<Server13<R>> {
     cx.records
         .require_handshake_boundary(Message::ClientHello)?;
-    let offer = match read {
-        Some(offer) => *offer,
-        None => DecodedHello::decode(message.body())?,
-    };
+    let offer = read()?;
     let config = Arc::clone(cx.side.config.active()?);
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
@@ -557,6 +567,7 @@ fn on_client_hello<R: CryptoRng>(
 
     // The group: the best of ours that the client supports, shared or not
     // (RFC 8446 §4.1.1). After a retry it is the one we asked for.
+    let retried = asked.is_some();
     let (choice, mut transcript) = match asked {
         Some(asked) => (
             Choice::Share(exchange.after_retry(asked.group)?),
@@ -585,7 +596,7 @@ fn on_client_hello<R: CryptoRng>(
             return ask_again(cx, transcript, first, suite, group, protocols);
         }
     };
-    let signing = start_flight(cx, ch, transcript, suite, share, &wants)?;
+    let signing = start_flight(cx, ch, transcript, suite, share, &wants, retried)?;
 
     // The signature input is the transcript hash
     // through Certificate.
@@ -637,7 +648,7 @@ fn ask_again<R: CryptoRng>(
     if !session_id.is_empty() {
         cx.records.emit_ccs()?;
     }
-    cx.observed.retry = Some(Retry::Sent);
+    cx.observed.retried = true;
     cx.observed.suite = Some(suite.id);
     let asked = Asked {
         transcript,
@@ -666,6 +677,7 @@ fn start_flight<R: CryptoRng>(
     suite: Suite13,
     share: ClientShare<'_>,
     wants: &Wanted,
+    retried: bool,
 ) -> Result<Signing, Error> {
     // Server random and ephemeral key share.
     let mut random = ServerRandom([0; 32]);
@@ -731,6 +743,11 @@ fn start_flight<R: CryptoRng>(
     }
     send(cx.records, &mut transcript, &config.certificate(wants))?;
     Ok(Signing {
+        exchange: super::completion::Exchange {
+            suite: suite.id,
+            group,
+            retried,
+        },
         transcript,
         random: ch.random,
         keys,
@@ -793,6 +810,7 @@ impl Signing {
         signature: &[u8],
     ) -> Step<Server13<R>> {
         let Self {
+            exchange,
             mut transcript,
             random,
             keys,
@@ -819,6 +837,7 @@ impl Signing {
             cx.side.server_secret = Some(keys.server.clone());
         }
         let flown = Box::new(Flown {
+            exchange,
             transcript,
             handshake,
             read,

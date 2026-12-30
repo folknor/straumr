@@ -170,8 +170,6 @@ pub enum InternalFault {
     RecordEpoch,
     /// The opening buffer lost previously received bytes.
     OpeningBuffer,
-    /// The handshake completed without a cipher suite.
-    MissingSuite,
     /// Our ClientHello has no key_share to replace on retry.
     MissingKeyShare,
     /// The client has no ephemeral key for the selected group.
@@ -197,8 +195,6 @@ pub enum InternalFault {
     ExtensionsLength,
     /// Our server name exceeds the SNI extension length.
     ServerNameLength,
-    /// The handshake completed without a key exchange group.
-    MissingGroup,
     /// The engine has no traffic secrets for KeyUpdate.
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
@@ -224,7 +220,7 @@ pub enum TlsLimit {
     /// A ClientHello says that it is longer than 64 KiB, its handshake header included. Maps to
     /// `decode_error`.
     ClientHello,
-    /// A client that offers TLS 1.2 and 1.3 would have to keep more than 64 KiB of what the
+    /// A client that offers TLS 1.2 and 1.3 has received more than 64 KiB of what the
     /// server sent, record headers included, before it can tell which of them is spoken. Maps to
     /// `decode_error`.
     VersionSelection,
@@ -312,8 +308,8 @@ impl core::fmt::Display for TlsLimit {
             ),
             Self::VersionSelection => write!(
                 f,
-                "the client would have to keep more than {} bytes before it can tell the TLS version",
-                l::MAX_HS_PEEK.max()
+                "the client received more than {} bytes without learning the TLS version",
+                l::MAX_VERSION_SELECTION.max()
             ),
             Self::Extensions => write!(
                 f,
@@ -421,7 +417,6 @@ impl core::fmt::Display for InternalFault {
             Self::HandshakeState => "the handshake engine entered an invalid state",
             Self::RecordEpoch => "the record layer used the wrong key epoch",
             Self::OpeningBuffer => "the opening buffer lost previously received bytes",
-            Self::MissingSuite => "the handshake completed without a cipher suite",
             Self::MissingKeyShare => "our ClientHello has no key_share to replace on retry",
             Self::MissingEphemeral => "the client has no ephemeral key for the selected group",
             Self::MissingSigner => "the client has no signer for its selected signature scheme",
@@ -434,7 +429,6 @@ impl core::fmt::Display for InternalFault {
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
-            Self::MissingGroup => "the handshake completed without a key exchange group",
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",

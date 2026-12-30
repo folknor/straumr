@@ -394,8 +394,7 @@ fn the_default_client_answers_a_retry_for_every_group_it_did_not_share() {
 
 /// RFC 8446 §4.1.4: a HelloRetryRequest commits the server to TLS 1.3;
 /// a TLS 1.2 ServerHello after it is a version change the client MUST
-/// reject. A version-spanning client (`offer_tls12`) used to hand such a
-/// ServerHello to the TLS 1.2 engine as a legitimate downgrade.
+/// reject even when the first hello offered both versions.
 #[test]
 fn rejects_tls12_server_hello_after_hello_retry_request() {
     use crate::tls::codec::{ServerHello, write_record};
@@ -431,7 +430,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     client.read_tls(&out);
     let err = client.process_new_packets().unwrap_err();
     assert_eq!(err, ProtocolFault::VersionAfterRetry.into());
-    assert!(client.take_handoff().is_none());
+    assert!(!client.is_handshake_complete());
 }
 
 /// End-to-end HelloRetryRequest: a client that supports P-384 but shares only

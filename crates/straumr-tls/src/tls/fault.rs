@@ -278,7 +278,7 @@ described! {
         ChangeCipherSpecContent = "a ChangeCipherSpec does not have the one byte that it has to have",
         ChangeCipherSpecTurn = "a ChangeCipherSpec came at a time when none may come",
         ChangeCipherSpecTwice = "a second ChangeCipherSpec came",
-        AlertInterrupted = "a ChangeCipherSpec came within an alert",
+        AlertInterrupted = "a record of another type came within an alert",
         ProtectedChangeCipherSpec = "a protected record has a ChangeCipherSpec",
         ;
         /// Nothing may follow this message in its record, since what comes next is under

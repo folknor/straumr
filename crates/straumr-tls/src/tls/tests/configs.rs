@@ -890,7 +890,7 @@ fn the_offer_is_blamed_only_before_the_servers_hello() {
         Connection::server(&server.build().unwrap())
     };
     let public = ClientPolicy::public;
-    // One version each, and both, where a selector stands in for the engine.
+    // One version each, and both.
     for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
         let config = trusting(public().versions(versions), &p384);
         let config = config.build().unwrap();

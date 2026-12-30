@@ -87,8 +87,7 @@ fn tls13_client_builder() -> super::super::ClientConfigBuilder {
 }
 
 /// Server configuration whose version range spans TLS 1.2 and 1.3 (the
-/// shape of the public profile): `Connection::server` builds the deferred
-/// `ServerSelector` engine. P-256 ECDSA self-signed leaf for `tls.example`.
+/// shape of the public profile). P-256 ECDSA self-signed leaf for `tls.example`.
 fn auto_server_cfg() -> ServerConfig {
     let mut rng = crate::test_util::drbg(b"tls-auto-test", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -170,7 +169,7 @@ fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey
 }
 
 /// A version-spanning (auto) client configuration: default min 1.2 / max 1.3,
-/// verification off, SNI `tls.example`. Builds a client version selector.
+/// verification off, SNI `tls.example`.
 fn auto_client_cfg() -> ClientConfig {
     ClientConfig::builder(
         ClientPolicy::public(),

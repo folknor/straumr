@@ -241,6 +241,31 @@ fn test_a_hello_between_two_records_is_kept_once() {
     }
 }
 
+/// The mixed client used to keep an extra copy of every wire byte
+/// for a possible TLS 1.2 answer. Only reassembly should grow.
+#[test]
+fn test_a_partial_server_hello_is_kept_once() {
+    const PART: usize = 16 * 1024;
+    let mut wire = vec![22, 3, 3, 0x40, 0, 2, 0, 0xff, 0xfc];
+    wire.resize(5 + PART, 0);
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
+        let policy = ClientPolicy::public().versions(versions);
+        let config =
+            ClientConfig::builder(policy, Trust::dangerously_accept_invalid_certificates())
+                .server_name("opening.example")
+                .build()
+                .unwrap();
+        let (held, _) = measure(|| {
+            let mut client = Connection::client(&config).unwrap();
+            drop(client.pop());
+            let new = live_bytes();
+            client.feed(&wire).unwrap();
+            live_bytes() - new
+        });
+        assert!((PART..PART + 1024).contains(&held), "{versions:?}: {held}");
+    }
+}
+
 /// The other end of a stream, with what is under way to the stream.
 struct Far {
     peer: Connection,

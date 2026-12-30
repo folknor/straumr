@@ -29,7 +29,7 @@ fn alpn_negotiates_h2() {
     )
     .unwrap();
     let protocols = AlpnList::of(&[b"h2", b"http/1.1"]);
-    let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
+    let mut server = ServerConnection::fixture(server_config.into(), protocols, srng);
 
     drive_pair(&mut client, &mut server);
     assert_eq!(client.alpn_protocol(), Some(&b"h2"[..]));
@@ -54,7 +54,7 @@ fn alpn_no_overlap_rejected() {
     )
     .unwrap();
     let protocols = AlpnList::of(&[b"h3"]);
-    let mut server = ServerConnection::awaiting(server_config.into(), protocols, srng);
+    let mut server = ServerConnection::fixture(server_config.into(), protocols, srng);
 
     assert_eq!(
         pair::run(&mut client, &mut server)

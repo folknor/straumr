@@ -23,7 +23,7 @@ struct Live {
 }
 
 pub(super) struct Session {
-    /// The engine, or the version selector standing in for one. Taken away for good once
+    /// The opening or the engine it selected. Taken away for good once
     /// the connection has failed, was aborted or was given up.
     state: Option<Live>,
     /// Only the completion flag can be set while the engine is live.

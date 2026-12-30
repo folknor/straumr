@@ -50,8 +50,8 @@ pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_mes
 pub(crate) use primitives::{CipherSuite, GroupCode, legacy_suite_name};
 pub use primitives::{ExtensionType, SignatureScheme};
 pub(crate) use record::{
-    Framing, ParsedRecord, RecordHeader, RecordVersion, encode_header, fragments, read_record,
-    read_record_with, write_record,
+    Framing, ParsedRecord, RecordHeader, encode_header, fragments, read_record, read_record_with,
+    write_record,
 };
 
 use super::{ContentType, Error, FormRule, Place};

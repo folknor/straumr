@@ -240,9 +240,9 @@ fn data_after_close_notify_is_ignored() {
     // refuses after close_notify (RFC 8446 §6.1), so the illegal record
     // is forced out through the raw test hook.
     server.send_close_notify().unwrap();
-    server.emit_unfragmented_application_data_for_test(b"after close");
+    server.forge_after_close(ContentType::ApplicationData, b"after close");
     assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
-    server.emit_key_update_for_test().unwrap();
+    server.forge_after_close(ContentType::Handshake, &[24, 0, 0, 1, 1]);
     let flight = server.write_tls();
     client.read_tls(&flight);
     client.process_new_packets().unwrap();
@@ -515,4 +515,23 @@ fn tls12_alerts_count_each_warning_in_a_record() {
         client.process_new_packets(),
         Err(Error::Limit(crate::tls::TlsLimit::QuietMessages))
     );
+}
+
+#[test]
+fn tls12_protected_messages_cannot_be_interrupted() {
+    use crate::tls::RecordRule::{AlertInterrupted, HandshakeInterrupted};
+    use ContentType::{Alert, ApplicationData, Handshake};
+    for (first, next, fault) in [
+        (Alert, Handshake, AlertInterrupted),
+        (Alert, ApplicationData, AlertInterrupted),
+        (Handshake, Alert, HandshakeInterrupted),
+        (Handshake, ApplicationData, HandshakeInterrupted),
+    ] {
+        let (mut client, mut server) = drive_ems_handshake();
+        server.test_emit_encrypted(first, &[1]).unwrap();
+        server.test_emit_encrypted(next, &[1, 90]).unwrap();
+        client.read_tls(&server.write_tls());
+        assert_eq!(client.process_new_packets(), Err(fault.into()));
+        assert!(client.take_received_plaintext().is_empty());
+    }
 }

@@ -5,13 +5,13 @@
 //! It never touches a socket, and knows nothing of the handshake but when that moves it on.
 
 use super::completion::PeerFinished;
-use super::engine::{Inbound, Incoming, KeyUpdates, RecordLayer, refuse_begun};
+use super::engine::{Inbound, Incoming, KeyUpdates, RecordLayer};
 use super::records::RecordBuffers;
-use crate::tls::AlertOutcome;
+use super::records::{Output, Writer};
 use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, KeyUpdate, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
-    RECORD_HEADER_LEN, RecordHeader, fragments, read_record, write_record,
+    RECORD_HEADER_LEN, RecordHeader, fragments, read_record,
 };
 use crate::tls::crypto::{AEAD_TAG_LEN, RecordCrypter, TrafficSecret};
 use crate::tls::limits::{
@@ -37,10 +37,6 @@ use crate::tls::Role;
 /// the RFC 8449 limit we enforce on inbound records. The engines move it forward with the
 /// `ConnectionCore` transitions as the handshake selects keys and limits.
 enum ReadEpoch {
-    /// A server before the first ClientHello: plaintext, and a
-    /// `change_cipher_spec` "before the first ClientHello message" is an
-    /// unexpected record (RFC 8446 §5).
-    AwaitingHello,
     /// Plaintext after a hello was sent or received. `skip` is armed by a
     /// server whose client offered early data, which is always declined: its
     /// records are discarded within the budget (RFC 8446 §4.2.10). After a
@@ -82,7 +78,7 @@ impl ReadEpoch {
                 *inbound_limit
             }
             Self::Application { inbound_limit, .. } => *inbound_limit,
-            Self::AwaitingHello | Self::Plaintext { .. } => {
+            Self::Plaintext { .. } => {
                 return Err(Error::Internal(InternalFault::RecordEpoch));
             }
         };
@@ -94,7 +90,7 @@ impl ReadEpoch {
 
     fn crypter(&self) -> Option<&RecordCrypter> {
         match self {
-            ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. } => None,
+            ReadEpoch::Plaintext { .. } => None,
             ReadEpoch::Handshake { crypter, .. } | ReadEpoch::Application { crypter, .. } => {
                 Some(crypter)
             }
@@ -103,7 +99,7 @@ impl ReadEpoch {
 
     fn crypter_mut(&mut self) -> Option<&mut RecordCrypter> {
         match self {
-            ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. } => None,
+            ReadEpoch::Plaintext { .. } => None,
             ReadEpoch::Handshake { crypter, .. } | ReadEpoch::Application { crypter, .. } => {
                 Some(crypter)
             }
@@ -131,7 +127,7 @@ impl ReadEpoch {
     /// nothing, and do not count in `seq`.
     fn takes_plain_alert(&self, role: Role) -> bool {
         match (self, role) {
-            (ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. }, _) => true,
+            (ReadEpoch::Plaintext { .. }, _) => true,
             (ReadEpoch::Handshake { crypter, .. }, Role::Server) => crypter.seq() == 0,
             (ReadEpoch::Handshake { .. }, Role::Client) | (ReadEpoch::Application { .. }, _) => {
                 false
@@ -148,7 +144,7 @@ impl ReadEpoch {
             // The hello of a client that gets no retry leads to the next epoch at once.
             Self::Plaintext { skip } => (skip, TlsLimit::EarlyDataSkipAfterRetry),
             Self::Handshake { skip, .. } => (skip, TlsLimit::EarlyDataSkip),
-            Self::AwaitingHello | Self::Application { .. } => return Ok(false),
+            Self::Application { .. } => return Ok(false),
         };
         let Some(budget) = *skip else {
             return Ok(false);
@@ -297,7 +293,6 @@ pub(crate) struct ConnectionCore {
     /// application epoch.
     traffic: Option<UpdateState>,
     sent_ccs: bool,
-    sent_close_notify: bool,
     /// The peer's `close_notify` was processed: nothing it sends afterwards
     /// is read (RFC 8446 §6.1). Lets callers tell a graceful shutdown from
     /// an abrupt transport close (truncation), which the engine's closed
@@ -307,55 +302,19 @@ pub(crate) struct ConnectionCore {
     /// plaintext fragment we may send them. `None` means "unbounded" (default
     /// TLS 1.3 cap of 2¹⁴).
     peer_record_size_limit: Option<crate::tls::limits::PeerLimit>,
-    /// By which rule an alert is judged. Each one is, since a hello before it in the same read
-    /// can have settled the version.
-    alerts: InboundAlertPolicy,
 }
 
 impl ConnectionCore {
-    /// A client core: its ClientHello is the first thing it sends, so it
-    /// reads plaintext with the middlebox window open.
-    ///
-    /// As long as a server can still choose TLS 1.2, which a client that `offers_tls12` leaves
-    /// to it, an alert that would end that ends this.
-    pub(crate) fn new_client(offers_tls12: bool) -> Self {
-        let mut core = Self::with_read(Role::Client, ReadEpoch::Plaintext { skip: None });
-        if offers_tls12 {
-            core.alerts = InboundAlertPolicy::Unversioned;
-        }
-        core
-    }
-
-    /// A server core, waiting for the first ClientHello.
-    pub(crate) fn new_server(io: RecordBuffers) -> Self {
+    pub(super) fn new(role: Role, io: RecordBuffers) -> Self {
         Self {
             io,
-            ..Self::with_read(Role::Server, ReadEpoch::AwaitingHello)
-        }
-    }
-
-    /// A ServerHello or a HelloRetryRequest has committed the server to TLS 1.3.
-    pub(super) fn settle_version(&mut self) {
-        self.alerts = InboundAlertPolicy::Tls13;
-    }
-
-    /// Replay is possible precisely while both alert policies apply.
-    pub(crate) fn committed_to_tls13(&self) -> bool {
-        self.alerts == InboundAlertPolicy::Tls13
-    }
-
-    fn with_read(role: Role, read: ReadEpoch) -> Self {
-        ConnectionCore {
-            io: RecordBuffers::default(),
             role,
-            read,
+            read: ReadEpoch::Plaintext { skip: None },
             write: WriteEpoch::Plaintext,
             traffic: None,
             sent_ccs: false,
-            sent_close_notify: false,
             received_close_notify: false,
             peer_record_size_limit: None,
-            alerts: InboundAlertPolicy::Tls13,
         }
     }
 
@@ -389,10 +348,7 @@ impl ConnectionCore {
     /// middlebox window is open. A second hello (after HelloRetryRequest) also
     /// ends the skipping of early data that the first one armed.
     pub(crate) fn hello_received(&mut self) {
-        if matches!(
-            self.read,
-            ReadEpoch::AwaitingHello | ReadEpoch::Plaintext { .. }
-        ) {
+        if matches!(self.read, ReadEpoch::Plaintext { .. }) {
             self.read = ReadEpoch::Plaintext { skip: None };
         }
     }
@@ -518,7 +474,7 @@ impl ConnectionCore {
     /// Whether data of the peer has a reader: the handshake is complete, or can
     /// still be.
     fn delivers(&self) -> bool {
-        !self.sent_close_notify || (self.traffic.is_some() && self.write.installed().is_ok())
+        !self.sent_close_notify() || (self.traffic.is_some() && self.write.installed().is_ok())
     }
 
     /// Whether the "skip rejected early data" window is still open (test and
@@ -607,10 +563,22 @@ impl ConnectionCore {
     /// even when the handshake write key is installed.
     pub(crate) fn emit_ccs(&mut self) -> Result<(), Error> {
         if !self.sent_ccs && self.check_write_error().is_ok() {
-            self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
+            self.io
+                .output
+                .plain_fragment(ContentType::ChangeCipherSpec, &[1])?;
             self.sent_ccs = true;
         }
         self.check_write_error()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forge_after_close(&mut self, kind: ContentType, data: &[u8]) {
+        assert!(self.sent_close_notify());
+        self.write
+            .crypter()
+            .unwrap()
+            .encrypt_into(kind, data, self.io.output.buffer())
+            .unwrap();
     }
 
     /// Test hook: emits `data` as a single protected `application_data`
@@ -749,7 +717,7 @@ impl ConnectionCore {
         // permits only one round of request). A half-closed sender has no
         // next application record: accept the peer's new read epoch
         // without reopening the write side.
-        if ku == KeyUpdate::Requested && !self.sent_close_notify {
+        if ku == KeyUpdate::Requested && !self.io.sent_close_notify() {
             traffic.reply_pending = true;
         }
         Ok(())
@@ -781,10 +749,10 @@ impl ConnectionCore {
         body: &[u8],
         phase: crate::tls::codec::ReceivePhase,
     ) -> Result<Incoming, Error> {
-        let action = self
-            .io
-            .budget
-            .alert(self.alerts, Alert::decode(body)?, phase)?;
+        let action =
+            self.io
+                .budget
+                .alert(InboundAlertPolicy::Tls13, Alert::decode(body)?, phase)?;
         match action {
             AlertAction::Continue => {}
             AlertAction::Close => self.received_close_notify = true,
@@ -815,42 +783,17 @@ impl ConnectionCore {
     /// Frames exactly one record carrying all of `payload`; the caller has
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
-        match self.write.crypter() {
-            Some(crypter) => match self
+        let result = match self.write.crypter() {
+            Some(crypter) => self
                 .io
                 .output
-                .append(|out| crypter.encrypt_into(ct, payload, out))
-            {
-                Ok(()) => {}
-                Err(e) => {
-                    // The only failures here are the per-key sequence cap
-                    // (the engines pre-empt it with an automatic `KeyUpdate`,
-                    // but not once the last one is spent) and an
-                    // `InternalFault` (a caller bypassed `emit_record`'s
-                    // fragmentation, or the cipher did not seal). The
-                    // record is NOT on the wire, so silently returning
-                    // would leave `send_application_data` /
-                    // `send_close_notify` as no-ops that still report
-                    // success. Latch the error so the engines can surface
-                    // it.
-                    self.io.output.fail(e);
-                }
-            },
-            None => self.emit_plaintext_record(ct, payload),
-        }
-    }
-
-    /// Frames one unprotected record. `write_record` only refuses a
-    /// fragment past the largest legal record, which a payload bounded by
-    /// [`Self::outbound_fragment_cap`] never is; should it ever happen the
-    /// failure latches like a protection failure rather than vanishing.
-    fn emit_plaintext_record(&mut self, ct: ContentType, payload: &[u8]) {
-        if let Err(e) = self
-            .io
-            .output
-            .append(|out| write_record(out, ct, ProtocolVersion::TLSv1_2, payload))
-        {
-            self.io.output.fail(e);
+                .append(|out| crypter.encrypt_into(ct, payload, out)),
+            None => self.io.output.plain_fragment(ct, payload),
+        };
+        // A gap in a flight makes all later records unusable, including
+        // those that would be sent under a fresh key.
+        if let Err(error) = result {
+            self.io.output.fail(error);
         }
     }
 
@@ -988,9 +931,7 @@ impl ConnectionCore {
         // only partly received, the next record must continue it. Without
         // this an application-data or alert record slipped between the
         // fragments was delivered as if the message boundary were intact.
-        if !self.io.hs_pending.is_empty() && inner_ct != ContentType::Handshake {
-            return Err(RecordRule::HandshakeInterrupted.into());
-        }
+        self.io.hs_pending.allow_record(inner_ct)?;
         match inner_ct {
             ContentType::Handshake => {
                 if content.is_empty() {
@@ -1034,6 +975,27 @@ impl ConnectionCore {
     }
 }
 
+impl Writer for ConnectionCore {
+    fn output(&self) -> &Output {
+        &self.io.output
+    }
+    fn output_mut(&mut self) -> &mut Output {
+        &mut self.io.output
+    }
+    fn write_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        self.emit_record(ContentType::Alert, &alert.encode());
+        self.check_write_error()
+    }
+    fn closed(&mut self) {
+        if !self.delivers() {
+            self.io.app_in = Default::default();
+        }
+        if let Some(traffic) = self.traffic.as_mut() {
+            traffic.reply_pending = false;
+        }
+    }
+}
+
 impl RecordLayer for ConnectionCore {
     fn io(&self) -> &RecordBuffers {
         &self.io
@@ -1041,6 +1003,24 @@ impl RecordLayer for ConnectionCore {
 
     fn io_mut(&mut self) -> &mut RecordBuffers {
         &mut self.io
+    }
+
+    fn accounts_for_update(&self, name: HandshakeMessage) -> bool {
+        name == HandshakeMessage::KeyUpdate
+    }
+
+    fn post_handshake(&mut self, message: super::engine::Received<'_>) -> Result<(), Error> {
+        // KeyUpdate accounts for its own quiet budget, exempting only
+        // the first reply to an outstanding request of ours.
+        if self.accounts_for_update(message.name()) {
+            return self.receive_key_update(message.body());
+        }
+        match (self.role, message.name()) {
+            (Role::Client, HandshakeMessage::NewSessionTicket) => {
+                crate::tls::codec::validate_new_session_ticket(message.body())
+            }
+            (_, other) => Err(crate::tls::ProtocolFault::AfterFinished(other).into()),
+        }
     }
 
     fn reads_application(&self) -> bool {
@@ -1058,20 +1038,6 @@ impl RecordLayer for ConnectionCore {
     fn emit_handshake(&mut self, message: &[u8]) -> Result<(), Error> {
         self.emit_record(ContentType::Handshake, message);
         self.check_write_error()
-    }
-
-    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome {
-        if self.sent_close_notify {
-            return AlertOutcome::Suppressed;
-        }
-        let result = {
-            self.emit_record(ContentType::Alert, &Alert::fatal(description).encode());
-            self.check_write_error()
-        };
-        match result {
-            Ok(()) => AlertOutcome::Queued,
-            Err(_) => AlertOutcome::Failed,
-        }
     }
 
     fn alert_for(error: &Error) -> AlertDescription {
@@ -1095,10 +1061,7 @@ impl RecordLayer for ConnectionCore {
     /// both the record budget and the output queue for the whole write,
     /// including all required key updates, before emitting its first byte.
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.sent_close_notify {
-            return Err(Error::InappropriateState);
-        }
-        self.check_write_error()?;
+        self.application_writable()?;
         let chunks = fragments(data, self.outbound_fragment_cap());
         let seq = self.write_seq().ok_or(InternalFault::RecordEpoch)?;
         let traffic = UpdateState::required(&mut self.traffic)?;
@@ -1132,9 +1095,7 @@ impl RecordLayer for ConnectionCore {
     /// earlier request is still unanswered. The engine checks handshake completion.
     /// Our own `close_notify` still forbids a write.
     fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.sent_close_notify {
-            return Err(Error::InappropriateState);
-        }
+        self.io.output.writable()?;
         let asked = UpdateState::required(&mut self.traffic)?.asked;
         self.emit_key_update(if asked {
             KeyUpdate::NotRequested
@@ -1154,35 +1115,6 @@ impl RecordLayer for ConnectionCore {
         self.check_write_error()
     }
 
-    /// Queues a `close_notify` (graceful shutdown, warning level). Any
-    /// `KeyUpdate` reply still owed is dropped with the write side.
-    fn send_close_notify(&mut self) -> Result<(), Error> {
-        self.check_write_error()?;
-        if !self.sent_close_notify {
-            let body = Alert::warning(AlertDescription::CloseNotify).encode();
-            self.emit_record(ContentType::Alert, &body);
-            self.check_write_error()?;
-            self.sent_close_notify = true;
-            if !self.delivers() {
-                // It would only be in the way of the peer's answer.
-                self.io.app_in = Default::default();
-            }
-            if let Some(traffic) = self.traffic.as_mut() {
-                traffic.reply_pending = false;
-            }
-        }
-        Ok(())
-    }
-
-    /// True once [`Self::send_close_notify`] has queued our `close_notify`.
-    /// RFC 8446 §6.1: "the sender MUST NOT send any more data" afterwards -
-    /// application data, a `KeyUpdate` and the rest of a handshake flight are
-    /// all refused once this is set. Only the write side is closed; reading continues until the peer's own
-    /// `close_notify` (half-close).
-    fn sent_close_notify(&self) -> bool {
-        self.sent_close_notify
-    }
-
     /// TLS 1.3 closes each direction independently (RFC 8446 §6.1).
     fn reply_required(&self) -> bool {
         false
@@ -1200,20 +1132,8 @@ impl RecordLayer for ConnectionCore {
     /// ChangeCipherSpec records.
     fn next_message(&mut self, at: Inbound) -> Result<Option<Incoming>, Error> {
         loop {
-            // A complete buffered handshake message takes priority.
-            if let Some(msg) = self.io.hs_pending.pop(at.certificate)? {
-                if self.reads_application()
-                    && msg.first().copied().map(HandshakeMessage::of)
-                        == Some(HandshakeMessage::KeyUpdate)
-                {
-                    self.receive_key_update(super::engine::Received::read(&msg)?.body())?;
-                    return Ok(Some(Incoming::KeyUpdated));
-                }
-                self.io.budget.control()?;
-                return Ok(Some(Incoming::Handshake(msg)));
-            }
-            if at.phase == crate::tls::codec::ReceivePhase::SigningServer {
-                refuse_begun(&self.io.hs_pending)?;
+            if let Some(incoming) = self.take_message(at)? {
+                return Ok(Some(incoming));
             }
 
             let Some(ParsedRecord {
@@ -1241,22 +1161,9 @@ impl RecordLayer for ConnectionCore {
             let frag_end = frag_start + fragment.len();
             self.io.in_off += len;
 
-            // RFC 8446 §5.1: "Handshake messages MUST NOT be interleaved
-            // with other record types. That is, if a handshake message is
-            // split over two or more records, there MUST NOT be any other
-            // records between them." The `pop` above drains every
-            // complete message first, so anything left in `hs_pending` is
-            // an unfinished one; a plaintext record of another type here
-            // (an alert, a middlebox CCS) is a protocol violation.
-            // Protected records are checked on their inner type in
-            // `dispatch_inner`.
-            if !self.io.hs_pending.is_empty()
-                && !matches!(
-                    content_type,
-                    ContentType::Handshake | ContentType::ApplicationData
-                )
-            {
-                return Err(RecordRule::HandshakeInterrupted.into());
+            // For protected records dispatch_inner checks the authenticated type.
+            if content_type != ContentType::ApplicationData {
+                self.io.hs_pending.allow_record(content_type)?;
             }
 
             // The fragment is processed (and, if protected, decrypted) in

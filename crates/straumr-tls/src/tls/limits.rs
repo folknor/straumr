@@ -347,11 +347,12 @@ pub(crate) const fn certificate_message(max: usize) -> Bound<usize> {
 /// ClientHello including its four-byte handshake header, in every engine.
 pub(crate) const MAX_CLIENT_HELLO: Bound<usize> = Bound::new(64 * 1024, TlsLimit::ClientHello);
 
-/// A deferred client bounds the bytes it retains until the ServerHello is complete, record
+/// A client offering both versions counts wire bytes while awaiting ServerHello, record
 /// headers and passed-over alerts included.
 /// Offer the bytes to the engine first: a large read may already decide the
 /// version and include the rest of the server flight.
-pub(crate) const MAX_HS_PEEK: Bound<usize> = Bound::new(64 * 1024, TlsLimit::VersionSelection);
+pub(crate) const MAX_VERSION_SELECTION: Bound<usize> =
+    Bound::new(64 * 1024, TlsLimit::VersionSelection);
 
 /// Upper bound on the body of a HelloRetryRequest `cookie` extension, the length of the
 /// cookie included, that we are willing to echo in the retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
@@ -464,7 +465,7 @@ const _: () = assert!((MAX_EMPTY_RECORDS.max() as u16) < MAX_QUIET_MESSAGES.max(
 // A ClientHello has the tighter limit, and a client that waits for its version gives up on a
 // ServerHello that is longer than what it keeps.
 const _: () = assert!(MAX_CLIENT_HELLO.max() <= MAX_HANDSHAKE_MESSAGE.max());
-const _: () = assert!(MAX_HS_PEEK.max() <= MAX_HANDSHAKE_MESSAGE.max());
+const _: () = assert!(MAX_VERSION_SELECTION.max() <= MAX_HANDSHAKE_MESSAGE.max());
 // The limit on the certificates of a peer together can refuse nothing that came in a Certificate
 // message, whatever is configured, and by default that on each of them cannot either: they are
 // parts of it. A chain that was not received in a handshake, or that a platform has put together,

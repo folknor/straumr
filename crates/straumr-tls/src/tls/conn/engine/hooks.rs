@@ -10,6 +10,42 @@ use crate::tls::crypto::TrafficSecret;
 use crate::tls::{CertChain, ContentType};
 
 impl<S: Side> Engine<S> {
+    /// Direct engine fixtures have already chosen the role and version.
+    /// Run their wire input through the same opening reader as Connection.
+    pub(in crate::tls::conn) fn before_hello(
+        mut self,
+        role: crate::tls::Role,
+        versions: crate::tls::Versions,
+    ) -> Self {
+        self.fixture = Some((role, versions, Default::default()));
+        self
+    }
+    pub(super) fn read_fixture(&mut self) -> Result<bool, Error> {
+        if let Some((role, versions, mut reader)) = self.fixture.take() {
+            if !self.state().is_some_and(|s| {
+                matches!(
+                    self.side.input(s),
+                    Input::Message(Due::ClientHello | Due::ServerHello)
+                )
+            }) {
+                return Ok(true);
+            }
+            match reader.collect(self.records.io_mut(), role, versions) {
+                Ok(false) => {
+                    self.fixture = Some((role, versions, reader));
+                    return Ok(false);
+                }
+                Ok(true) => reader.transfer(self.records.io_mut()),
+                Err(e @ Error::AlertReceived(_)) => {
+                    self.end();
+                    return Err(e);
+                }
+                Err(e) => return Err(self.fail(e)),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn assume_hello(&mut self, suite: SupportedCipherSuite, group: NamedGroup) {
         self.observed.suite = Some(suite);
         self.observed.group = Some(group);
@@ -37,6 +73,12 @@ impl<S: Side> Engine<S> {
     /// Feeds one complete handshake message straight into the handshake, past the record layer:
     /// for what no well-behaved peer's records can reach. Nobody is alerted.
     pub(crate) fn handle_handshake_for_test(&mut self, message: &[u8]) -> Result<(), Error> {
+        self.fixture = None;
+        if self.records.reads_application() {
+            return self.records.post_handshake(Received::read(message)?);
+        }
+        self.inbound()
+            .admit_beginning(Some(Received::read(message)?.name()))?;
         self.on_handshake(message)
     }
 
@@ -62,18 +104,11 @@ impl<S: Side> Engine<S> {
     }
 
     pub(crate) fn hello_retry_request_sent(&self) -> bool {
-        matches!(self.observed.retry, Some(Retry::Sent))
-    }
-
-    pub(crate) fn retry_request(&self) -> Option<RetryRequest> {
-        match self.observed.retry {
-            Some(Retry::Received(request)) => Some(request),
-            _ => None,
-        }
+        self.observed.retried
     }
 
     pub(crate) fn hello_retry_request_seen(&self) -> bool {
-        self.retry_request().is_some()
+        self.observed.retried
     }
 
     pub(crate) fn record_size_limit_negotiated(&self) -> bool {
@@ -112,6 +147,10 @@ impl<S: Side> Engine<S> {
 }
 
 impl<S: Side<Records = ConnectionCore>> Engine<S> {
+    pub(crate) fn forge_after_close(&mut self, kind: ContentType, data: &[u8]) {
+        self.records.forge_after_close(kind, data);
+    }
+
     pub(crate) fn emit_unfragmented_application_data_for_test(&mut self, data: &[u8]) {
         self.records
             .emit_unfragmented_application_data_for_test(data);

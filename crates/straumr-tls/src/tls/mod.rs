@@ -60,7 +60,7 @@ pub use identity::{
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
-pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
+pub use peek::{ClientHelloInfo, ClientHelloPeeker, RejectedHello, peek_client_hello};
 pub use pki::{
     Admission, CertChain, CertificatePolicy, CertificateReason, CrlInputIndex, CrlLimits,
     CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm, OcspRefusal, PathLimit,

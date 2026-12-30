@@ -151,8 +151,10 @@ A `TlsStream` instead frees each buffer with its last byte, so while no data is 
 way it holds none. For virtual hosting,
 `tls::peek_client_hello` reads SNI and ALPN from a buffered flight. For
 incremental routing, pass each new chunk once to `tls::ClientHelloPeeker::feed`.
-Keep the bytes for replay into the selected server connection, including any
-bytes after the reported end of the hello.
+Once it returns routing information, call `peeker.accept(&config)`. The
+connection inherits the decoded hello and the rest of its record. Feed it
+only the unconsumed suffix of the last chunk. On rejection, send any records
+in `RejectedHello::outgoing` before dropping the transport.
 
 With `tokio` or `futures-io`, `TlsStream::new_async` and
 `TlsStream::new_futures` run blocking verifiers off the executor. A handshake that is

@@ -61,6 +61,9 @@ impl VerifiedServer {
 }
 
 impl PeerEvidence for VerifiedServer {
+    fn signature(&self) -> Option<SignatureScheme> {
+        Some(self.scheme())
+    }
     const ROLE: Role = Role::Server;
 
     fn into_shown(self) -> Shown {
@@ -199,6 +202,9 @@ impl ClientIdentity {
 }
 
 impl PeerEvidence for ClientIdentity {
+    fn signature(&self) -> Option<SignatureScheme> {
+        self.scheme()
+    }
     const ROLE: Role = Role::Client;
 
     fn into_shown(self) -> Shown {

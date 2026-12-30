@@ -111,6 +111,13 @@ client offering both versions lists the TLS 1.3 suites first. An observer
 can tell the two orders apart; configure a list for an offer that is the
 same everywhere.
 
+The opening reads the first peer hello for every version policy. A client
+sends its offer once. Its configured versions and the server's answer decide
+which handshake continues. A retry commits the connection to TLS 1.3.
+The selected engine receives the decoded hello, the exact transcript bytes,
+the receive counters and any bytes behind the hello. Neither side replays
+records. Closing during the opening leaves only queued output to drain.
+
 `Connection::negotiated_version` returns the version once a hello fixes the
 suite or a HelloRetryRequest establishes TLS 1.3. Until then it returns
 `None` even with only one version configured.
@@ -200,6 +207,10 @@ no key to use by then, and a TLS 1.3 server understands that until it opens
 the first record under the client's handshake key. The reason in such an alert is not authenticated: anybody on the path can end
 the handshake with one of his choice. A client that has sent early data may send its alert
 under the key for that, which no server here has. It is skipped with the early data.
+
+During the opening, each alert occupies one record. No other record can
+interrupt a fragmented hello. Once TLS 1.2 is selected, alerts can share a
+record or span records, but cannot interrupt a handshake message.
 
 The versions differ about which alerts end a connection. In TLS 1.2 every fatal one does, and the
 description decides about a warning. In TLS 1.3 the description alone decides. While both are possible neither rule is assumed, and only a `user_canceled` at the
@@ -399,6 +410,10 @@ or the negotiated `record_size_limit` allows is a broken rule, an `Error::Protoc
   whichever versions it speaks, and no history of the records. The input needed for one-shot inspection
   can approach 407 KiB. Incremental inspection accepts fresh chunks and
   reports the consumed prefix through the record completing the hello.
+  `ClientHelloPeeker::accept` continues from that point.
+* A client offering both versions allows 64 KiB of wire input while the
+  version remains undecided, including record headers and ignored alerts.
+  The chunk completing the reply does not count against this limit.
 * The other handshake messages have a limit by the length that their header gives, so one that is too
   long is refused before it is kept: 128 KiB for any other message, and 128 KiB for the Certificate
   of a peer where one is due. The latter alone can be set, to 512 KiB at most, with
@@ -428,8 +443,8 @@ examples and the code responsible for each rule.
 | [Hybrid key shares](https://www.rfc-editor.org/rfc/rfc10024.html#section-4), order, validation and retry | `crypto/kex/tls13.rs`, `crypto/kex/ecdhe.rs` | `a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role`, `openssl_secp384r1_mlkem1024`, `openssl_secp384r1_mlkem1024_malformed_shares`, `hybrid_share_lengths_are_illegal_parameters`, `a_retry_never_repeats_a_p384_key` |
 | What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |
-| Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `connection/select.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
-| A server that chooses the version keeps the checks of the opening records, hands the count of alerts and the bytes of the handshake to the engine, and replays no records | `conn/opening.rs`, `connection/select.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records` |
+| Versions follow the range, the suites and the groups, and no peer lowers them | `config.rs`, `connection/mod.rs`, `conn/opening.rs` | `suites_decide_the_versions_of_both_roles`, `auto_client_aborts_on_downgrade_sentinel` |
+| Both roles carry opening record checks, alert counts and handshake bytes into the chosen engine | `conn/opening.rs`, `conn/records.rs`, `peek.rs` | `what_is_no_hello_gets_one_alert`, `what_is_behind_the_hello_is_judged_last`, `the_major_version_of_an_early_record_is_judged_by_the_version_chosen`, `alerts_ahead_of_the_hello_count_for_the_engine`, `test_an_endless_hello_is_kept_without_its_records`, `routed_hello_continues_at_the_end_of_its_record`, `a_client_carries_early_record_checks_into_tls12`, `the_certificate_can_begin_in_the_record_completing_server_hello` |
 | A client that offered both versions passes over an alert only where both would, until the server has chosen | `codec/alert.rs`, `conn/client.rs`, `conn/engine.rs` | `a_client_judges_alerts_by_both_versions_until_one_is_chosen` |
 | [Where a server's extensions may appear](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2), and that they answer the last ClientHello | `codec/extension.rs`, `conn/client.rs`, `conn/peer.rs` | `every_extension_of_a_server_certificate_is_judged`, `requests_and_tickets_refuse_only_misplaced_extensions`, `client_rejects_unsolicited_extensions` |
 | [Key updates](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3): who is silent answers once, one request at a time, and the limit of a sender | `conn/record13.rs` | `a_silent_endpoint_answers_once_and_again_before_its_data`, `a_request_waits_for_the_one_before_it`, `there_is_a_last_key_update` |

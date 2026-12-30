@@ -1,6 +1,5 @@
 //! The one interface [`Connection`](super::Connection) drives every engine
-//! through: that of `conn/`, for each version and role, and the two
-//! version selectors that stand in for one until the peer's hello decides.
+//! through, from the opening to the selected handshake in `conn/`.
 //!
 //! The facade keeps what is not the engine's: whether there still is one
 //! (`session`), and the signing broker.
@@ -8,10 +7,11 @@
 use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertOutcome;
 use crate::tls::SupportedCipherSuite;
+use crate::tls::conn::Writer;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::super::conn::{Engine, Established, Observations, RecordLayer, Retry, Side};
+use super::super::conn::{Engine, Established, Observations, RecordLayer, Side};
 use super::super::error::{AlertDescription, Error};
 use super::super::version::ProtocolVersion;
 
@@ -33,11 +33,7 @@ impl core::ops::Deref for EngineReport<'_> {
 }
 #[derive(Default, Clone, Copy)]
 pub(super) struct Snapshot {
-    pub(super) handshake: Option<super::HandshakeInfo>,
-    pub(super) cipher_suite: Option<SupportedCipherSuite>,
-    pub(super) group: Option<crate::tls::NamedGroup>,
-    pub(super) peer_signature_scheme: Option<SignatureScheme>,
-    pub(super) retry: Option<Retry>,
+    negotiation: Negotiation,
     pub(super) peer_key_updates: u64,
     pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
@@ -45,13 +41,71 @@ pub(super) struct Snapshot {
     pub(super) record_size_limit: bool,
 }
 
-impl EngineReport<'_> {
-    /// Each suite belongs to a single version. A retry commits both peers
-    /// to TLS 1.3 even before the final ServerHello fixes the suite.
-    pub(super) fn version(&self) -> Option<ProtocolVersion> {
-        self.cipher_suite
+/// The final result replaces the provisional fields. A connection
+/// that has failed retains the same value it reported while live.
+#[derive(Clone, Copy)]
+enum Negotiation {
+    Pending {
+        suite: Option<SupportedCipherSuite>,
+        group: Option<crate::tls::NamedGroup>,
+        signature: Option<SignatureScheme>,
+        retried: bool,
+    },
+    Complete(super::HandshakeInfo),
+}
+
+impl Default for Negotiation {
+    fn default() -> Self {
+        Self::Pending {
+            suite: None,
+            group: None,
+            signature: None,
+            retried: false,
+        }
+    }
+}
+
+impl Snapshot {
+    pub(super) fn handshake(self) -> Option<super::HandshakeInfo> {
+        match self.negotiation {
+            Negotiation::Complete(info) => Some(info),
+            Negotiation::Pending { .. } => None,
+        }
+    }
+
+    pub(super) fn cipher_suite(self) -> Option<SupportedCipherSuite> {
+        match self.negotiation {
+            Negotiation::Complete(info) => Some(info.cipher_suite()),
+            Negotiation::Pending { suite, .. } => suite,
+        }
+    }
+
+    pub(super) fn group(self) -> Option<crate::tls::NamedGroup> {
+        match self.negotiation {
+            Negotiation::Complete(info) => Some(info.group()),
+            Negotiation::Pending { group, .. } => group,
+        }
+    }
+
+    pub(super) fn peer_signature_scheme(self) -> Option<SignatureScheme> {
+        match self.negotiation {
+            Negotiation::Complete(info) => info.peer_signature_scheme(),
+            Negotiation::Pending { signature, .. } => signature,
+        }
+    }
+
+    pub(super) fn retried(self) -> bool {
+        match self.negotiation {
+            Negotiation::Complete(info) => info.retried(),
+            Negotiation::Pending { retried, .. } => retried,
+        }
+    }
+
+    /// A retry commits both peers to TLS 1.3 before the final ServerHello.
+    pub(super) fn version(self) -> Option<ProtocolVersion> {
+        self.cipher_suite()
             .map(SupportedCipherSuite::version)
-            .or(self.retry.is_some().then_some(ProtocolVersion::TLSv1_3))
+            .or(self.retried().then_some(ProtocolVersion::TLSv1_3))
     }
 }
 
@@ -147,7 +201,7 @@ where
         Engine::is_handshake_complete(self)
     }
     fn fatal_alert_outcome(&self) -> AlertOutcome {
-        self.alert_outcome
+        self.records().fatal_alert_outcome()
     }
     fn sent_close_notify(&self) -> bool {
         self.records().sent_close_notify()
@@ -164,7 +218,7 @@ where
             group,
             alpn,
             server_name: _,
-            retry,
+            retried,
             peer_signature_scheme,
         } = self.observed();
         let established = self.established();
@@ -173,11 +227,15 @@ where
             alpn: alpn.as_deref(),
             peer_certificates: established.and_then(Established::peer_certificates),
             settled: Snapshot {
-                handshake: self.handshake_info(),
-                cipher_suite: *suite,
-                group: *group,
-                peer_signature_scheme: *peer_signature_scheme,
-                retry: *retry,
+                negotiation: match self.handshake_info() {
+                    Some(info) => Negotiation::Complete(info),
+                    None => Negotiation::Pending {
+                        suite: *suite,
+                        group: *group,
+                        signature: *peer_signature_scheme,
+                        retried: *retried,
+                    },
+                },
                 peer_key_updates: updates.received,
                 sent_key_updates: updates.sent,
                 extended_master_secret: established.and_then(Established::extended_master_secret),
@@ -238,5 +296,73 @@ where
     #[cfg(test)]
     fn holds_key_schedule(&self) -> bool {
         Engine::holds_key_schedule(self)
+    }
+}
+
+use crate::tls::conn::{Start, Started};
+impl Observed for Start {
+    fn write_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.io.write_tls_into(out)
+    }
+    fn take_received_into(&mut self, _out: &mut Vec<u8>) -> usize {
+        0
+    }
+    fn pending_output(&self) -> usize {
+        self.io.pending_output()
+    }
+    fn wants_write(&self) -> bool {
+        self.io.wants_write()
+    }
+    fn is_handshake_complete(&self) -> bool {
+        false
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.io.fatal_alert_outcome()
+    }
+    fn sent_close_notify(&self) -> bool {
+        self.io.sent_close_notify()
+    }
+    fn reply_required(&self) -> bool {
+        false
+    }
+    fn received_close_notify(&self) -> bool {
+        false
+    }
+    fn negotiated(&self) -> EngineReport<'_> {
+        EngineReport::default()
+    }
+}
+
+impl SessionEngine for Start {
+    fn feed(mut self: Box<Self>, wire: &[u8]) -> (Box<dyn SessionEngine>, Result<(), Error>) {
+        let engine: Box<dyn SessionEngine> = match self.advance(wire) {
+            Err(e) => return (self, Err(e)),
+            Ok(None) => return (self, Ok(())),
+            Ok(Some(Started::Client13(engine))) => engine,
+            Ok(Some(Started::Client12(engine))) => engine,
+            Ok(Some(Started::Server13(engine))) => engine,
+            Ok(Some(Started::Server12(engine))) => engine,
+        };
+        engine.feed(&[])
+    }
+    fn send(&mut self, _: &[u8]) -> Result<(), Error> {
+        Err(Error::InappropriateState)
+    }
+    fn close_notify(&mut self) -> Result<(), Error> {
+        self.close()
+    }
+    fn abort(&mut self, description: AlertDescription) {
+        Start::abort(self, description);
+    }
+    fn is_handshaking(&self) -> bool {
+        self.active()
+    }
+    fn exporter(&self, _: &[u8], _: Option<&[u8]>, _: &mut [u8]) -> Result<(), Error> {
+        use crate::tls::ExporterFault;
+        Err(Error::Exporter(if self.active() {
+            ExporterFault::Handshaking
+        } else {
+            ExporterFault::Ended
+        }))
     }
 }

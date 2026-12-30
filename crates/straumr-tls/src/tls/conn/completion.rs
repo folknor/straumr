@@ -28,6 +28,7 @@ pub(super) enum Shown {
 pub(super) trait PeerEvidence {
     /// What the peer's Finished says in TLS 1.2.
     const ROLE: Role;
+    fn signature(&self) -> Option<crate::signature_registry::SignatureScheme>;
     fn into_shown(self) -> Shown;
 }
 
@@ -73,8 +74,18 @@ impl<P> PeerFinished<P> {
     }
 }
 
+/// The exchange that supplied the keys. It accompanies them through
+/// verification, including a pause for an external signature.
+#[derive(Clone, Copy)]
+pub(super) struct Exchange {
+    pub(super) suite: crate::tls::SupportedCipherSuite,
+    pub(super) group: crate::tls::NamedGroup,
+    pub(super) retried: bool,
+}
+
 /// What a complete handshake leaves behind.
 pub(crate) struct Established {
+    pub(super) info: crate::tls::HandshakeInfo,
     shown: Shown,
     exporter: Exporter,
 }
@@ -99,8 +110,18 @@ impl Exporter {
 }
 
 impl Established {
-    fn new(PeerFinished(peer): PeerFinished<impl PeerEvidence>, exporter: Exporter) -> Self {
+    fn new(
+        exchange: Exchange,
+        PeerFinished(peer): PeerFinished<impl PeerEvidence>,
+        exporter: Exporter,
+    ) -> Self {
         Self {
+            info: crate::tls::HandshakeInfo::settled(
+                exchange.suite,
+                exchange.group,
+                exchange.retried,
+                peer.signature(),
+            ),
             shown: peer.into_shown(),
             exporter,
         }
@@ -109,6 +130,7 @@ impl Established {
     /// A TLS 1.3 client, whose Finished ends its flight. `handshake` and `application` are its
     /// own secrets.
     pub(super) fn client13(
+        exchange: Exchange,
         records: &mut ConnectionCore,
         transcript: &Transcript,
         handshake: &TrafficSecret,
@@ -120,33 +142,44 @@ impl Established {
         records.emit_handshake(&Finished(verify.as_slice()).encode())?;
         // The whole flight must be queued before the handshake may count as complete.
         records.open_application_write(application)?;
-        Ok(Self::new(server, Exporter::Tls13(exporter)))
+        Ok(Self::new(exchange, server, Exporter::Tls13(exporter)))
     }
 
     /// A TLS 1.3 server, whose flight went out first. Its writer is already active.
     pub(super) fn server13(
+        exchange: Exchange,
         records: &mut ConnectionCore,
         read: Box<TrafficSecret>,
         exporter: Box<ExporterSecret>,
         client: PeerFinished<ClientIdentity>,
     ) -> Result<Self, Error> {
         records.install_application(&client, read)?;
-        Ok(Self::new(client, Exporter::Tls13(exporter)))
+        Ok(Self::new(exchange, client, Exporter::Tls13(exporter)))
     }
 
     /// A TLS 1.2 client, whose flight went out first.
     pub(super) fn client12(
+        group: crate::tls::groups::Group12,
         records: &mut Records12,
         keys: Box<Keys12>,
         server: PeerFinished<VerifiedServer>,
     ) -> Result<Self, Error> {
         records.open_application()?;
-        Ok(Self::new(server, Exporter::of(keys)))
+        Ok(Self::new(
+            Exchange {
+                suite: keys.hello.suite.id,
+                group: group.name(),
+                retried: false,
+            },
+            server,
+            Exporter::of(keys),
+        ))
     }
 
     /// A TLS 1.2 server, which has its `ChangeCipherSpec` and its Finished still to send. The
     /// latter is under `write`.
     pub(super) fn server12(
+        group: crate::tls::groups::Group12,
         records: &mut Records12,
         mut transcript: Transcript,
         keys: Box<Keys12>,
@@ -157,7 +190,15 @@ impl Established {
         let finished = keys.finished(Role::Server, &transcript);
         send(records, &mut transcript, &finished)?;
         records.open_application()?;
-        Ok(Self::new(client, Exporter::of(keys)))
+        Ok(Self::new(
+            Exchange {
+                suite: keys.hello.suite.id,
+                group: group.name(),
+                retried: false,
+            },
+            client,
+            Exporter::of(keys),
+        ))
     }
 
     pub(crate) fn peer_certificates(&self) -> Option<&CertChain> {

@@ -36,6 +36,8 @@ pub(crate) fn retry_cookie(extensions: &[RawExtension]) -> Result<Option<RawExte
 /// `CertificateStatusType` for one OCSP response (RFC 6066 §8).
 const OCSP: u8 = 1;
 
+type Response<'a, T> = Result<(T, &'a ExtensionType, &'a Vec<u8>), Error>;
+
 /// Local readers are narrower than the registry. An extension such as
 /// early_data can legally appear in EncryptedExtensions, but we never offer it.
 macro_rules! readers {
@@ -43,13 +45,21 @@ macro_rules! readers {
         pub(crate) enum $kind { $($case,)+ }
 
         impl $kind {
-            pub(crate) fn of(ty: ExtensionType) -> Result<Self, Error> {
-                match ty {
-                    $(ExtensionType::$ty => Ok(Self::$case),)+
-                    _ => Err(ProtocolFault::Extension(
-                        Message::$message, ty, ExtensionRule::Unasked,
-                    ).into()),
-                }
+            /// Judge the whole block before interpreting any body.
+            pub(crate) fn read<'a>(
+                block: &'a [RawExtension],
+                offered: &[RawExtension],
+            ) -> Result<impl Iterator<Item = Response<'a, Self>> + use<'a>, Error> {
+                check_responses(offered, block, Message::$message)?;
+                Ok(block.iter().map(|(ty, body)| {
+                    let kind = match *ty {
+                        $(ExtensionType::$ty => Self::$case,)+
+                        _ => return Err(ProtocolFault::Extension(
+                            Message::$message, *ty, ExtensionRule::Unasked,
+                        ).into()),
+                    };
+                    Ok((kind, ty, body))
+                }))
             }
         }
     };
@@ -63,19 +73,62 @@ readers!(Encrypted, EncryptedExtensions,
 );
 readers!(Staple, Certificate, STATUS_REQUEST => Ocsp, STAPLED_CRL => Crl);
 
+pub(crate) use super::primitives::Response12;
+
+fn require_offer(
+    ty: ExtensionType,
+    offered: &[RawExtension],
+    message: Message,
+) -> Result<(), Error> {
+    if find(offered, ty).is_none() {
+        return Err(ProtocolFault::Extension(message, ty, ExtensionRule::Unasked).into());
+    }
+    Ok(())
+}
+
+impl Response12 {
+    /// A malformed record limit has its own diagnostic even if unsolicited.
+    pub(crate) fn read(
+        ty: ExtensionType,
+        data: &[u8],
+        offered: &[RawExtension],
+    ) -> Result<Self, Error> {
+        const SH: Message = Message::ServerHello;
+        let response =
+            ty.response12()
+                .ok_or(ProtocolFault::Extension(SH, ty, ExtensionRule::NotOfTls12))?;
+        if let Err(error) = require_offer(ty, offered, SH) {
+            if matches!(response, Self::RecordLimit) {
+                parse_record_size_limit(data, SH)?;
+            }
+            return Err(error);
+        }
+        Ok(response)
+    }
+}
+
 /// Judges an extension with which a server answers our ClientHello, whose
 /// extensions are `offered`. RFC 8446 §4.2: one we did not send is
 /// `unsupported_extension` (the cookie of a HelloRetryRequest is the
 /// exception), and one that has no place in `message` is `illegal_parameter`.
 /// Where both hold, the first is reported.
-pub(crate) fn check_response(
+pub(crate) fn check_responses(
+    offered: &[RawExtension],
+    block: &[RawExtension],
+    message: Message,
+) -> Result<(), Error> {
+    block
+        .iter()
+        .try_for_each(|(ty, _)| check_response(*ty, offered, message))
+}
+
+fn check_response(
     ty: ExtensionType,
     offered: &[RawExtension],
     message: Message,
 ) -> Result<(), Error> {
-    let unasked = ty == ExtensionType::COOKIE && message == Message::HelloRetryRequest;
-    if !unasked && find(offered, ty).is_none() {
-        return Err(ProtocolFault::Extension(message, ty, ExtensionRule::Unasked).into());
+    if !(ty == ExtensionType::COOKIE && message == Message::HelloRetryRequest) {
+        require_offer(ty, offered, message)?;
     }
     if ty.places().is_some_and(|places| places.contains(&message)) {
         Ok(())

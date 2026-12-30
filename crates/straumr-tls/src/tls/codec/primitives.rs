@@ -206,8 +206,16 @@ pub struct ExtensionType(u16);
 open_wire_id!(pub ExtensionType);
 
 macro_rules! extension_types {
-    ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal [$($place:ident),*], )*) => {
+    ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal [$($place:ident),*] $(=> $old:ident)?, )*) => {
+        /// The TLS 1.2 ServerHello responses implemented here.
+        pub(crate) enum Response12 { $( $($old,)? )* }
         impl ExtensionType {
+            pub(super) fn response12(self) -> Option<Response12> {
+                match self {
+                    $($(Self::$name => Some(Response12::$old),)? )*
+                    _ => None,
+                }
+            }
             /// TLS 1.3 response and independent request placements (RFC 8446 §4.2).
             /// The server_name in a CertificateRequest for exported authenticators
             /// (RFC 9261) does not apply to this handshake.
@@ -247,7 +255,7 @@ macro_rules! extension_types {
 
 extension_types! {
     /// server_name (SNI).
-    SERVER_NAME = 0x0000 => "server_name" [EncryptedExtensions],
+    SERVER_NAME = 0x0000 => "server_name" [EncryptedExtensions] => ServerName,
     /// status_request (OCSP stapling - RFC 6066 §8). In ClientHello, an
     /// empty-ish body (`status_type=1, responder_id_list=[], request_extensions=[]`)
     /// opts the client into stapling. In TLS 1.2 ServerHello, an empty
@@ -256,20 +264,20 @@ extension_types! {
     /// staple is carried as a per-certificate extension on the leaf
     /// CertificateEntry with body equal to the RFC 6066
     /// `CertificateStatus` struct (RFC 8446 §4.4.2.1).
-    STATUS_REQUEST = 0x0005 => "status_request" [Certificate, CertificateRequest],
+    STATUS_REQUEST = 0x0005 => "status_request" [Certificate, CertificateRequest] => Status,
     /// supported_groups.
-    SUPPORTED_GROUPS = 0x000a => "supported_groups" [EncryptedExtensions],
+    SUPPORTED_GROUPS = 0x000a => "supported_groups" [EncryptedExtensions] => Groups,
     /// ec_point_formats (RFC 4492 §5.1.2). TLS 1.2 ECDHE peers require
     /// this extension; we always offer/answer `uncompressed` (0).
-    EC_POINT_FORMATS = 0x000b => "ec_point_formats" [],
+    EC_POINT_FORMATS = 0x000b => "ec_point_formats" [] => Formats,
     /// signature_algorithms.
     SIGNATURE_ALGORITHMS = 0x000d => "signature_algorithms" [CertificateRequest],
     /// signature_algorithms_cert (RFC 8446 §4.2.3).
     SIGNATURE_ALGORITHMS_CERT = 0x0032 => "signature_algorithms_cert" [CertificateRequest],
     /// application_layer_protocol_negotiation (ALPN).
-    ALPN = 0x0010 => "application_layer_protocol_negotiation" [EncryptedExtensions],
+    ALPN = 0x0010 => "application_layer_protocol_negotiation" [EncryptedExtensions] => Alpn,
     /// record_size_limit (RFC 8449).
-    RECORD_SIZE_LIMIT = 0x001c => "record_size_limit" [EncryptedExtensions],
+    RECORD_SIZE_LIMIT = 0x001c => "record_size_limit" [EncryptedExtensions] => RecordLimit,
     /// compress_certificate (RFC 8879 §3, IANA 27 = 0x001b). TLS 1.3 only.
     /// Body: a `u8`-length list of `u16` algorithm IDs the sender can
     /// DECOMPRESS. Direction is unidirectional: in `ClientHello` it covers
@@ -285,7 +293,7 @@ extension_types! {
     /// derivation to `PRF(premaster, "extended master secret",
     /// session_hash)` (RFC 7627 §4) - closing the Triple Handshake
     /// attack class.
-    EXTENDED_MASTER_SECRET = 0x0017 => "extended_master_secret" [],
+    EXTENDED_MASTER_SECRET = 0x0017 => "extended_master_secret" [] => ExtendedMasterSecret,
     /// session_ticket (RFC 5077). A TLS 1.2 client asks for a ticket with
     /// it or resumes one. Known so that it is recognized out of place.
     SESSION_TICKET = 0x0023 => "session_ticket" [],
@@ -313,7 +321,7 @@ extension_types! {
     /// renegotiation_info (RFC 5746). In an initial TLS 1.2 ClientHello or
     /// ServerHello, the body is one zero byte encoding the length of the
     /// empty `renegotiated_connection` vector.
-    RENEGOTIATION_INFO = 0xff01 => "renegotiation_info" [],
+    RENEGOTIATION_INFO = 0xff01 => "renegotiation_info" [] => Renegotiation,
     /// CRL stapling, an extension of this crate alone, under a code point
     /// from IANA's private-use range (0xff00 to 0xffff): nothing keeps
     /// another program from using it for something else. In a ClientHello

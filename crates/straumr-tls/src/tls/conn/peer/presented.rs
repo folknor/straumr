@@ -63,12 +63,10 @@ impl ServerCertificates {
         let mut crl: Option<Vec<u8>> = None;
         let mut presented = Vec::with_capacity(entries.len());
         for (index, (der, extensions)) in entries.entries().enumerate() {
-            for (ty, _) in extensions {
-                ext::check_response(*ty, offered, Message::Certificate)?;
-            }
             let mut response = None;
-            for (ty, data) in extensions {
-                match ext::Staple::of(*ty)? {
+            for entry in ext::Staple::read(extensions, offered)? {
+                let (kind, ty, data) = entry?;
+                match kind {
                     // RFC 8446 §4.4.2.1 allows an OCSP response on every
                     // certificate.
                     ext::Staple::Ocsp => {

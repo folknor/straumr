@@ -50,12 +50,17 @@ impl ClientConnection {
         let ClientState::ServerHello(offered) = *now else {
             panic!("the hello was answered");
         };
-        let Round::First(transcript, _) = offered.round else {
+        let Round::First(transcript, _, _) = offered.round else {
             panic!("there was a retry");
         };
         let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
         self.assume_hello(suite.id, crate::tls::NamedGroup::X25519);
         let keyed = Keyed {
+            exchange: super::super::completion::Exchange {
+                suite: suite.id,
+                group: crate::tls::NamedGroup::X25519,
+                retried: false,
+            },
             transcript: transcript.with_alg(suite.hash),
             prepared_signer: offered.prepared_signer,
             offer: offered.offer,
@@ -107,29 +112,16 @@ fn message(kind: u8, body: &[u8]) -> Vec<u8> {
 fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     let mut rng = crate::test_util::drbg(b"handoff", b"nonce");
     let config = ClientConfig::trusting(RootCertStore::new()).spanning();
-    let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
-    assert!(client.take_handoff().is_none());
-    let Round::First(transcript, _) = &client.offered().round else {
-        panic!("there was no retry");
-    };
-    let original = transcript.buffered_bytes().as_ptr();
-    let out = client.write_tls();
-    let wire = read_record(&out).unwrap().unwrap().fragment;
+    let (_, first, out) =
+        ClientConnection::prepare(config, host("example.com"), &mut rng, None).unwrap();
+    let original = first.transcript.buffered_bytes().as_ptr();
+    let wire = &out[..];
     let (kind, body) = read_handshake(wire).unwrap();
     assert_eq!(kind, Message::ClientHello);
     assert_eq!(wire.len(), 4 + body.len());
     let ch = ClientHello::decode(body).unwrap();
 
-    let raw = ServerHello {
-        random: crate::tls::codec::ServerRandom([0x11; 32]),
-        session_id: Default::default(),
-        cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-        extensions: Vec::new(),
-    }
-    .encode();
-    client.receive_hello(&raw).unwrap();
-    let hello = client.take_handoff().unwrap();
-    assert!(client.take_handoff().is_none());
+    let hello = first.tls12(&mut rng).unwrap();
     assert_eq!(hello.transcript.buffered_bytes().as_ptr(), original);
     assert_eq!(hello.transcript.buffered_bytes(), wire);
     assert_eq!(hello.offer.random(), ch.random);
@@ -153,15 +145,7 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     );
     assert_eq!(hello.offer.extensions(), ch.extensions);
 
-    use crate::tls::conn::{ClientConfig12, ClientConnection12};
     assert!(hello.offer.offered(ExtensionType::EXTENDED_MASTER_SECRET));
-    let result = ClientConnection12::adopt_sent_client_hello(
-        ClientConfig12::trusting(RootCertStore::new()).common,
-        host("example.com"),
-        hello,
-        &mut rng,
-    );
-    result.unwrap();
 }
 
 #[test]
@@ -188,16 +172,16 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
     }
 }
 
-/// The same spanning offer in the other direction. The first engine
-/// hands the hello to TLS 1.2, which must check the suite for that version.
+/// TLS 1.2 must check the suite for that version even on a mixed offer.
 #[test]
 fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
     use crate::tls::conn::{ClientConfig12, ClientConnection12};
     let mut rng = crate::test_util::drbg(b"mixed12", b"nonce");
     let config = ClientConfig::trusting(RootCertStore::new()).spanning();
-    let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
+    let (_, first, _) =
+        ClientConnection::prepare(config, host("example.com"), &mut rng, None).unwrap();
     let cipher_suite = CipherSuite::AES_128_GCM_SHA256;
-    assert!(client.offered().offer.suites().contains(&cipher_suite));
+    assert!(first.offer.suites().contains(&cipher_suite));
     let raw = ServerHello {
         random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
@@ -208,21 +192,23 @@ fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
         ],
     }
     .encode();
-    client.receive_hello(&raw).unwrap();
-    let mut adopted = ClientConnection12::adopt_sent_client_hello(
-        ClientConfig12::trusting(RootCertStore::new()).common,
-        host("example.com"),
-        client.take_handoff().unwrap(),
-        &mut rng,
-    )
-    .unwrap();
+    let side = super::super::client12::Client12 {
+        common: ClientConfig12::trusting(RootCertStore::new()).common,
+        server_name: host("example.com"),
+    };
+    let mut adopted = ClientConnection12::opened(
+        side,
+        first.tls12(&mut rng).unwrap(),
+        super::super::opening::First::Fixture,
+        Default::default(),
+    );
     let error = adopted.handle_handshake_for_test(&raw).unwrap_err();
     assert_eq!(error, Fault::UnofferedSuite12.into());
     assert_eq!(error.alert(), AlertDescription::IllegalParameter);
 }
 
 /// Of two things that are wrong with a hello of the server, and which one is told. A
-/// HelloRetryRequest is checked in another order than a ServerHello.
+/// HelloRetryRequest follows the same order as a ServerHello.
 #[test]
 fn the_first_fault_of_a_server_hello_is_told() {
     use crate::tls::codec::{DOWNGRADE_SENTINEL_TLS12, HRR_RANDOM};
@@ -247,15 +233,15 @@ fn the_first_fault_of_a_server_hello_is_told() {
             HRR_RANDOM.0,
             old,
             alloc::vec![cut()],
-            Fault::SuiteOfTls12(HRR).into(),
-            47,
+            short(HRR, VERSIONS),
+            50,
         ),
         (
             HRR_RANDOM.0,
             old,
             Vec::new(),
-            Fault::SuiteOfTls12(HRR).into(),
-            47,
+            VersionFault::RetryWithoutVersion.into(),
+            70,
         ),
         (
             HRR_RANDOM.0,
@@ -830,7 +816,7 @@ fn requests_and_tickets_refuse_only_misplaced_extensions() {
     let ticket = |extensions: &[(ExtensionType, &[u8])]| {
         let mut body = alloc::vec![0, 0, 0, 60, 0, 0, 0, 0, 1, 7, 0, 1, 9];
         body.extend_from_slice(&extension_block(extensions));
-        validate_new_session_ticket(&body)
+        crate::tls::codec::validate_new_session_ticket(&body)
     };
     // Go's server asks for a staple and for timestamps like this.
     for (ty, body) in [
@@ -1331,6 +1317,7 @@ fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
             certificate: certificate_message(None),
             identity,
             tail: Tail {
+                exchange: keyed.exchange,
                 transcript: keyed.transcript,
                 handshake: keyed.client,
                 application: Box::new(TrafficSecret::aes128(CLIENT_APPLICATION)),

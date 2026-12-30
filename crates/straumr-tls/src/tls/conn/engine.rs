@@ -8,15 +8,15 @@
 //! and no step can find something missing that an earlier one should have left.
 
 use super::completion::Established;
-use super::records::{HandshakeReassembly, RecordBuffers};
+use super::records::RecordBuffers;
+use super::records::Writer;
 use crate::signature_registry::SignatureScheme;
-use crate::tls::AlertOutcome;
 use crate::tls::InternalFault;
 use crate::tls::codec::{AlertAction, ReceivePhase, read_handshake};
 use crate::tls::crypto::Transcript;
 use crate::tls::{
     AlertDescription, CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
-    RetryRequest, SupportedCipherSuite,
+    SupportedCipherSuite,
 };
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 pub(crate) enum Incoming {
     /// A complete handshake message, including its 4-byte header.
     Handshake(Vec<u8>),
-    /// The record layer applied an authenticated application key change.
-    KeyUpdated,
+    /// A post-handshake message has been processed under the application keys.
+    PostHandshake,
     /// Application data arrived and is buffered for the reader. The read
     /// epoch already decided it was allowed.
     ApplicationData,
@@ -43,7 +43,7 @@ pub(crate) struct Inbound {
 }
 
 /// What an [`Engine`] needs of the record layer of its version.
-pub(crate) trait RecordLayer {
+pub(crate) trait RecordLayer: super::records::Writer {
     fn io(&self) -> &RecordBuffers;
     fn io_mut(&mut self) -> &mut RecordBuffers;
     /// The next message that the peer sent, or `None` if more bytes are needed. After the
@@ -52,6 +52,29 @@ pub(crate) trait RecordLayer {
     /// Whether the peer's Finished was verified and its records are under the key of the
     /// application, so that a handshake message of it is no longer about the handshake.
     fn reads_application(&self) -> bool;
+    fn accounts_for_update(&self, _name: HandshakeMessage) -> bool {
+        false
+    }
+    fn post_handshake(&mut self, message: Received<'_>) -> Result<(), Error>;
+
+    /// Reassembly, admission while signing, and the transition to
+    /// application traffic have the same order in both versions.
+    fn take_message(&mut self, at: Inbound) -> Result<Option<Incoming>, Error> {
+        at.admit_beginning(self.io().hs_pending.first_kind())?;
+        let Some(raw) = self.io_mut().hs_pending.pop(at.certificate)? else {
+            return Ok(None);
+        };
+        if self.reads_application() {
+            let message = Received::read(&raw)?;
+            if !self.accounts_for_update(message.name()) {
+                self.io_mut().budget.control()?;
+            }
+            self.post_handshake(message)?;
+            return Ok(Some(Incoming::PostHandshake));
+        }
+        self.io_mut().budget.control()?;
+        Ok(Some(Incoming::Handshake(raw)))
+    }
     /// What is left to do when there is nothing more to read for now. Reports a record that
     /// could not be built.
     fn end_drain(&mut self) -> Result<(), Error>;
@@ -60,13 +83,18 @@ pub(crate) trait RecordLayer {
     fn check_write_error(&self) -> Result<(), Error> {
         self.io().output.check()
     }
+    fn application_writable(&self) -> Result<(), Error> {
+        self.check_write_error()?;
+        self.io().output.writable()?;
+        if self.reply_required() {
+            return Err(Error::InappropriateState);
+        }
+        Ok(())
+    }
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error>;
-    fn send_close_notify(&mut self) -> Result<(), Error>;
-    /// Queues a fatal alert, unless we have said goodbye.
-    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome;
     /// By which alert this version tells the peer of `error`.
     fn alert_for(error: &Error) -> AlertDescription;
-    fn sent_close_notify(&self) -> bool;
+
     /// The peer has closed and we must close too. Closing is mutual in TLS 1.2.
     fn reply_required(&self) -> bool;
     /// A close before the handshake completes ends it with an error instead.
@@ -137,10 +165,6 @@ impl<'a> Received<'a> {
     pub(super) fn name(&self) -> HandshakeMessage {
         self.name
     }
-
-    pub(super) fn out_of_turn(&self, due: Due) -> Error {
-        ProtocolFault::OutOfTurn(self.name(), due).into()
-    }
 }
 
 /// Each turn determines both reassembly and the diagnostic on an unexpected message.
@@ -149,18 +173,9 @@ pub(crate) enum Input<'a> {
     Certificate(CertificateMessageLimit),
     CertificateAfterRequest(CertificateMessageLimit),
     CertificateOrRequest(CertificateMessageLimit),
-    StatusOrKeyExchange,
-    HelloDoneOrRequest,
+    Message(Due),
     ClientSignature(&'a Unsigned),
     ServerSignature(&'a Unsigned),
-    ClientHello,
-    ServerHello,
-    EncryptedExtensions,
-    CertificateVerify,
-    ServerKeyExchange,
-    ServerHelloDone,
-    ClientKeyExchange,
-    Finished,
 }
 impl<'a> Input<'a> {
     fn limit(&self) -> Option<CertificateMessageLimit> {
@@ -177,45 +192,55 @@ impl<'a> Input<'a> {
             _ => None,
         }
     }
-    pub(super) fn accept(self, message: Received<'_>) -> Result<(), Error> {
+    pub(super) fn accept(self, message: Received<'_>) -> Result<Branch, Error> {
         use HandshakeMessage as M;
         let m = message.name();
-        let (due, accepted) = match self {
-            Self::ClientSignature(_) => return Err(Error::Internal(InternalFault::HandshakeState)),
-            Self::ServerSignature(_) => return Err(ProtocolFault::BeforeServerFinished(m).into()),
-            Self::CertificateOrRequest(_) => (
-                Due::CertificateOrRequest,
-                matches!(m, M::Certificate | M::CertificateRequest),
-            ),
-            Self::CertificateAfterRequest(_) | Self::ServerHelloDone
+        let due = match self {
+            Self::ServerSignature(_) | Self::ClientSignature(_) => {
+                return Err(InternalFault::HandshakeState.into());
+            }
+            Self::CertificateAfterRequest(_) | Self::Message(Due::ServerHelloDone)
                 if m == M::CertificateRequest =>
             {
                 return Err(ProtocolFault::Repeated(m).into());
             }
-            Self::Certificate(_) | Self::CertificateAfterRequest(_) => {
-                (Due::Certificate, m == M::Certificate)
-            }
-            Self::StatusOrKeyExchange => (
-                Due::StatusOrKeyExchange,
-                matches!(m, M::CertificateStatus | M::ServerKeyExchange),
-            ),
-            Self::HelloDoneOrRequest => (
-                Due::HelloDoneOrRequest,
-                matches!(m, M::ServerHelloDone | M::CertificateRequest),
-            ),
-            Self::ClientHello => (Due::ClientHello, m == M::ClientHello),
-            Self::ServerHello => (Due::ServerHello, m == M::ServerHello),
-            Self::EncryptedExtensions => (Due::EncryptedExtensions, m == M::EncryptedExtensions),
-            Self::CertificateVerify => (Due::CertificateVerify, m == M::CertificateVerify),
-            Self::ServerKeyExchange => (Due::ServerKeyExchange, m == M::ServerKeyExchange),
-            Self::ServerHelloDone => (Due::ServerHelloDone, m == M::ServerHelloDone),
-            Self::ClientKeyExchange => (Due::ClientKeyExchange, m == M::ClientKeyExchange),
-            Self::Finished => (Due::Finished, m == M::Finished),
+            Self::Certificate(_) | Self::CertificateAfterRequest(_) => Due::Certificate,
+            Self::CertificateOrRequest(_) => Due::CertificateOrRequest,
+            Self::Message(due) => due,
         };
-        if accepted {
-            Ok(())
+        due.accept(m)
+    }
+}
+
+/// The optional message precedes the required one without displacing it.
+#[derive(Clone, Copy)]
+pub(crate) enum Branch {
+    Required,
+    Optional,
+}
+
+impl Due {
+    pub(super) fn accept(self, m: HandshakeMessage) -> Result<Branch, Error> {
+        use HandshakeMessage as M;
+        let required = match self {
+            Self::CertificateOrRequest | Self::HelloDoneOrRequest if m == M::CertificateRequest => {
+                return Ok(Branch::Optional);
+            }
+            Self::StatusOrKeyExchange if m == M::CertificateStatus => return Ok(Branch::Optional),
+            Self::CertificateOrRequest | Self::Certificate => M::Certificate,
+            Self::StatusOrKeyExchange | Self::ServerKeyExchange => M::ServerKeyExchange,
+            Self::HelloDoneOrRequest | Self::ServerHelloDone => M::ServerHelloDone,
+            Self::ClientHello => M::ClientHello,
+            Self::ServerHello => M::ServerHello,
+            Self::EncryptedExtensions => M::EncryptedExtensions,
+            Self::CertificateVerify => M::CertificateVerify,
+            Self::ClientKeyExchange => M::ClientKeyExchange,
+            Self::Finished => M::Finished,
+        };
+        if m == required {
+            Ok(Branch::Required)
         } else {
-            Err(message.out_of_turn(due))
+            Err(ProtocolFault::OutOfTurn(m, self).into())
         }
     }
 }
@@ -240,16 +265,9 @@ pub(crate) struct Observations {
     pub(crate) alpn: Option<crate::tls::config::AlpnName>,
     /// The host name in the hello of a client.
     pub(crate) server_name: Option<String>,
-    pub(crate) retry: Option<Retry>,
+    pub(crate) retried: bool,
     /// Under which the signature of the peer was verified.
     pub(crate) peer_signature_scheme: Option<SignatureScheme>,
-}
-
-/// The HelloRetryRequest that there was.
-#[derive(Clone, Copy)]
-pub(crate) enum Retry {
-    Sent,
-    Received(RetryRequest),
 }
 
 /// What a step may use besides its state.
@@ -262,8 +280,6 @@ pub(crate) struct Cx<'a, S: Side> {
 pub(crate) enum Progress<S: Side> {
     Continue(S::State),
     Complete(Established),
-    /// Another engine goes on from here.
-    HandOff(S::Handoff),
 }
 
 pub(crate) type Step<S> = Result<Progress<S>, Error>;
@@ -280,16 +296,23 @@ pub(crate) trait Side: Sized {
     type Records: RecordLayer;
     /// Where the handshake is, with what it needs from there on.
     type State;
-    /// What an engine that takes over gets. `Infallible` if there is none.
-    type Handoff;
     /// A client's connection can go back into a pool.
     #[cfg(feature = "ureq")]
     const ROLE: crate::tls::Role;
 
+    fn peer_alert(_state: &Self::State, alert: AlertDescription) -> Error {
+        Error::AlertReceived(alert)
+    }
     fn input<'a>(&self, state: &'a Self::State) -> Input<'a>;
-    fn on_message(cx: &mut Cx<'_, Self>, state: Self::State, message: Received<'_>) -> Step<Self>;
-    /// A message behind the peer's Finished, wherever our own flight is.
-    fn on_post_handshake(records: &mut Self::Records, message: Received<'_>) -> Result<(), Error>;
+    fn skip(_message: Received<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn on_message(
+        cx: &mut Cx<'_, Self>,
+        state: Self::State,
+        message: Received<'_>,
+        branch: Branch,
+    ) -> Step<Self>;
     /// Whether `state` could still derive application secrets.
     #[cfg(test)]
     fn holds_key_schedule(_state: &Self::State) -> bool {
@@ -303,13 +326,12 @@ pub(crate) trait Side: Sized {
 /// How far a connection is.
 pub(super) enum Phase<S: Side> {
     Handshaking(Box<S::State>),
-    HandedOff(S::Handoff),
     /// We said goodbye before the handshake was complete, and it never will be. What only
     /// served to complete it is gone. The keys of the record layer stay: that for the peer's
     /// records to hear how it ends, and ours because a record layer without one writes
     /// plaintext. A Certificate that was due then can still be on its way.
     Cancelled(Option<CertificateMessageLimit>),
-    Established(Established, crate::tls::HandshakeInfo),
+    Established(Established),
     /// Over before the handshake was complete. This is also in place while a step runs, so it
     /// is what a step leaves behind that fails or panics. No operation that succeeds leaves it.
     /// The record layer is as it was and can still send the alert, which is all that this can
@@ -323,8 +345,10 @@ pub(crate) struct Engine<S: Side> {
     pub(super) side: S,
     pub(super) records: S::Records,
     observed: Observations,
-    pub(crate) alert_outcome: AlertOutcome,
+
     pub(super) phase: Phase<S>,
+    #[cfg(test)]
+    fixture: Option<(crate::tls::Role, crate::tls::Versions, super::Opening)>,
 }
 
 impl<S: Side> Engine<S> {
@@ -333,8 +357,10 @@ impl<S: Side> Engine<S> {
             side,
             records,
             observed: Observations::default(),
-            alert_outcome: AlertOutcome::None,
+
             phase: Phase::Handshaking(Box::new(state)),
+            #[cfg(test)]
+            fixture: None,
         }
     }
 
@@ -352,14 +378,11 @@ impl<S: Side> Engine<S> {
 
     /// What a complete handshake led to, also when the connection has failed since.
     pub(crate) fn handshake_info(&self) -> Option<crate::tls::HandshakeInfo> {
-        match &self.phase {
-            Phase::Established(_, info) => Some(*info),
-            _ => None,
-        }
+        self.established().map(|established| established.info)
     }
     pub(crate) fn established(&self) -> Option<&Established> {
         match &self.phase {
-            Phase::Established(established, _) => Some(established),
+            Phase::Established(established) => Some(established),
             _ => None,
         }
     }
@@ -374,10 +397,7 @@ impl<S: Side> Engine<S> {
     /// Whether the handshake is still in progress. After a goodbye of ours that is so until the
     /// peer has ended it.
     pub(crate) fn is_handshaking(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Handshaking(_) | Phase::HandedOff(_) | Phase::Cancelled(_)
-        )
+        matches!(self.phase, Phase::Handshaking(_) | Phase::Cancelled(_))
     }
 
     /// True once the handshake has actually completed (peer authenticated).
@@ -434,13 +454,11 @@ impl<S: Side> Engine<S> {
     ) -> Result<(), Error> {
         let established = self.established().ok_or_else(|| {
             use crate::tls::ExporterFault;
-            Error::Exporter(
-                if matches!(self.phase, Phase::Handshaking(_) | Phase::HandedOff(_)) {
-                    ExporterFault::Handshaking
-                } else {
-                    ExporterFault::Ended
-                },
-            )
+            Error::Exporter(if matches!(self.phase, Phase::Handshaking(_)) {
+                ExporterFault::Handshaking
+            } else {
+                ExporterFault::Ended
+            })
         })?;
         established.export(label, context, out)
     }
@@ -460,7 +478,7 @@ impl<S: Side> Engine<S> {
     /// Queues a fatal alert with `description` and ends the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        self.try_alert(description);
+        self.records.send_alert(description);
         self.end();
     }
 
@@ -497,7 +515,11 @@ impl<S: Side> Engine<S> {
     }
 
     fn drain(&mut self) -> Result<(), Error> {
-        while !matches!(self.phase, Phase::HandedOff(_)) {
+        #[cfg(test)]
+        if !self.read_fixture()? {
+            return Ok(());
+        }
+        loop {
             // Asked for each message, since the one before it can have changed the answer.
             let next = self.records.next_message(self.inbound());
             let Some(incoming) = next.map_err(|error| self.fail(error))? else {
@@ -508,7 +530,7 @@ impl<S: Side> Engine<S> {
                     let handled = self.on_handshake(&message);
                     handled.map_err(|error| self.fail(error))?;
                 }
-                Incoming::KeyUpdated
+                Incoming::PostHandshake
                 | Incoming::ApplicationData
                 | Incoming::Alerts(AlertAction::Continue) => {}
                 // An update requested just before it gets the same answer whether the records
@@ -518,12 +540,16 @@ impl<S: Side> Engine<S> {
                 }
                 // An alert is not answered.
                 Incoming::Alerts(AlertAction::Fatal(description)) => {
+                    let error = self
+                        .state()
+                        .map_or(Error::AlertReceived(description), |state| {
+                            S::peer_alert(state, description)
+                        });
                     self.end();
-                    return Err(Error::AlertReceived(description));
+                    return Err(error);
                 }
             }
         }
-        Ok(())
     }
 
     fn inbound(&self) -> Inbound {
@@ -544,15 +570,9 @@ impl<S: Side> Engine<S> {
         }
     }
 
-    fn try_alert(&mut self, description: AlertDescription) {
-        if self.alert_outcome == AlertOutcome::None {
-            self.alert_outcome = self.records.send_alert(description);
-        }
-    }
-
     /// Attempts the fatal alert for `error` and ends the connection.
     fn fail(&mut self, error: Error) -> Error {
-        self.try_alert(S::Records::alert_for(&error));
+        self.records.send_alert(S::Records::alert_for(&error));
         self.end();
         error
     }
@@ -562,10 +582,13 @@ impl<S: Side> Engine<S> {
     /// KeyUpdate still has to be followed to read what the peer answers.
     fn on_handshake(&mut self, message: &[u8]) -> Result<(), Error> {
         let message = Received::read(message)?;
-        if self.records.reads_application() {
-            return S::on_post_handshake(&mut self.records, message);
-        }
-        self.step(|cx, state| S::on_message(cx, state, message))
+        self.step(|cx, state| {
+            if S::skip(message)? {
+                return Ok(Progress::Continue(state));
+            }
+            let branch = cx.side.input(&state).accept(message)?;
+            S::on_message(cx, state, message, branch)
+        })
     }
 
     fn step(
@@ -585,35 +608,9 @@ impl<S: Side> Engine<S> {
         };
         self.phase = match step(&mut cx, *state)? {
             Progress::Continue(state) => Phase::Handshaking(Box::new(state)),
-            Progress::Complete(established) => {
-                let seen = &self.observed;
-                let group = seen
-                    .group
-                    .ok_or(Error::Internal(InternalFault::MissingGroup))?;
-                let suite = seen.suite.ok_or(InternalFault::MissingSuite)?;
-                let info = crate::tls::HandshakeInfo::settled(
-                    suite,
-                    group,
-                    seen.retry.is_some(),
-                    seen.peer_signature_scheme,
-                );
-                Phase::Established(established, info)
-            }
-            Progress::HandOff(handoff) => Phase::HandedOff(handoff),
+            Progress::Complete(established) => Phase::Established(established),
         };
         Ok(())
-    }
-
-    /// What another engine goes on with, once, if this one has come to that. This one can then
-    /// do nothing but tell the peer that the other could not be made.
-    pub(crate) fn take_handoff(&mut self) -> Option<S::Handoff> {
-        match core::mem::replace(&mut self.phase, Phase::Ended) {
-            Phase::HandedOff(handoff) => Some(handoff),
-            phase => {
-                self.phase = phase;
-                None
-            }
-        }
     }
 
     /// If a flight waits for an external signature, the scheme and the bytes to sign.
@@ -637,11 +634,13 @@ impl<S: Side> Engine<S> {
     }
 }
 
-/// Refuses a message that has begun where none can be, by its first byte.
-pub(super) fn refuse_begun(waiting: &HandshakeReassembly) -> Result<(), Error> {
-    match waiting.first_kind() {
-        Some(begun) => Err(ProtocolFault::BeforeServerFinished(begun).into()),
-        None => Ok(()),
+impl Inbound {
+    /// While the server signs, even a single byte of a new message is too early.
+    fn admit_beginning(self, begun: Option<HandshakeMessage>) -> Result<(), Error> {
+        if let (ReceivePhase::SigningServer, Some(kind)) = (self.phase, begun) {
+            return Err(ProtocolFault::BeforeServerFinished(kind).into());
+        }
+        Ok(())
     }
 }
 

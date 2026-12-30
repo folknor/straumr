@@ -1,4 +1,6 @@
 use super::*;
+use crate::tls::AlertOutcome;
+use crate::tls::codec::write_record;
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
 use straumr_crypto::cipher::AeadAlgorithm;
 
@@ -41,17 +43,15 @@ fn a_record_that_was_not_built_is_the_first_failure() {
         assert_eq!(core.check_write_error().as_ref(), Err(first));
         assert_eq!(core.send_application_data(b"y").as_ref(), Err(first));
         assert_eq!(core.send_close_notify().as_ref(), Err(first));
-        assert_eq!(
-            core.send_alert(AlertDescription::InternalError),
-            AlertOutcome::Failed
-        );
+        core.send_alert(AlertDescription::InternalError);
+        assert_eq!(core.fatal_alert_outcome(), AlertOutcome::Failed);
         assert_eq!(core.pending_output(), 0);
     }
 }
 
 #[test]
 fn a_failed_fragment_stops_the_flight() {
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.emit_handshake(b"hello").unwrap();
     let prefix = core.io.output.buffer().clone();
     let mut key = crypter(&TrafficSecret::aes128([1; 32]));
@@ -97,7 +97,7 @@ fn crypter(secret: &TrafficSecret) -> RecordCrypter {
 
 /// A client core whose read side is the handshake key under `secret`.
 fn handshake_reader(secret: &TrafficSecret) -> ConnectionCore {
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.install_handshake_read(HELLO, crypter(secret), None)
         .unwrap();
     core
@@ -138,7 +138,7 @@ fn our_application_key_is_installed_once() {
 #[test]
 fn key_update_checks_the_peer_before_the_epoch() {
     use crate::tls::InternalFault as I;
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     let body = HandshakeMessage::KeyUpdate.field(HandshakeField::Body);
     assert_eq!(
         core.receive_key_update(&[]),
@@ -153,7 +153,7 @@ fn key_update_checks_the_peer_before_the_epoch() {
         Err(Error::Internal(I::MissingTrafficSecrets))
     );
     let mut core = application_core(&TrafficSecret::aes128([7; 32]));
-    core.read = ReadEpoch::AwaitingHello;
+    core.read = ReadEpoch::Plaintext { skip: None };
     assert_eq!(
         core.receive_key_update(&[0]),
         Err(Error::Internal(I::MissingApplicationEpoch))
@@ -167,7 +167,7 @@ fn key_update_checks_the_peer_before_the_epoch() {
 /// negotiation, but the received header is the additional data.
 #[test]
 fn legacy_record_version_is_ignored_but_authenticated() {
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.read_tls(&[22, 3, 0, 0, 4, 1, 0, 0, 0]);
     assert!(matches!(
         core.next_message(AT),
@@ -213,7 +213,7 @@ fn emit_paths_fragment_at_the_record_cap() {
 
     // Plaintext: a 40 000-byte handshake message spans three records of
     // at most 2^14 bytes, and the peer's limit does not apply.
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(64).unwrap());
     core.emit_handshake(&alloc::vec![0u8; 40_000]).unwrap();
     assert!(core.check_write_error().is_ok());
@@ -277,13 +277,13 @@ fn records_interleaved_into_a_partial_handshake_message_are_refused() {
     }
 
     // Positive control: the continuation completes the message.
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     core.read_tls(&plain(ContentType::Handshake, first));
     core.read_tls(&plain(ContentType::Handshake, rest));
     assert!(matches!(core.next_message(AT), Ok(Some(Incoming::Handshake(m))) if m == msg));
 
     // Only completion spends the last slot, even across two records.
-    let mut limited = ConnectionCore::new_client(false);
+    let mut limited = ConnectionCore::new(Role::Client, RecordBuffers::default());
     for _ in 1..crate::tls::limits::MAX_QUIET_MESSAGES.max() {
         limited.io.budget.control().unwrap();
     }
@@ -305,7 +305,7 @@ fn records_interleaved_into_a_partial_handshake_message_are_refused() {
         (ContentType::Alert, &[2u8, 40][..]),
         (ContentType::ChangeCipherSpec, &[1u8][..]),
     ] {
-        let mut core = ConnectionCore::new_client(false);
+        let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
         core.read_tls(&plain(ContentType::Handshake, first));
         core.read_tls(&plain(ct, body));
         core.read_tls(&plain(ContentType::Handshake, rest));
@@ -352,7 +352,7 @@ fn records_interleaved_into_a_partial_handshake_message_are_refused() {
 /// reporting success. The failure must latch and be observable.
 #[test]
 fn write_side_cap_latches_instead_of_silently_dropping() {
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     let secret = TrafficSecret::aes128([0x5au8; 32]);
     let mut c = crypter(&secret);
     // Park the counter one record below the cap: the first record still
@@ -401,7 +401,7 @@ fn skip_early_data_discards_records_without_burning_read_sequence_numbers() {
 
     // The skip window is armed in plaintext (on the ClientHello) and
     // carries into the handshake epoch.
-    let mut core = ConnectionCore::new_server(RecordBuffers::default());
+    let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
     core.hello_received();
     core.skip_rejected_early_data(64 * 1024);
     core.install_handshake_read(HELLO, crypter(&real_secret), None)
@@ -464,7 +464,7 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
         .encrypt(ContentType::ApplicationData, b"0-RTT bytes")
         .unwrap();
     let server = |skip: Option<usize>| {
-        let mut core = ConnectionCore::new_server(RecordBuffers::default());
+        let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
         core.hello_received();
         if let Some(budget) = skip {
             core.skip_rejected_early_data(budget);
@@ -544,7 +544,7 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
 /// A record costs its header too, so empty ones do not go on forever.
 #[test]
 fn skip_early_data_budget_is_bounded() {
-    let mut core = ConnectionCore::new_server(RecordBuffers::default());
+    let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
     core.hello_received();
     core.skip_rejected_early_data(64);
     core.install_handshake_read(HELLO, crypter(&TrafficSecret::aes128([0x11u8; 32])), None)
@@ -569,7 +569,7 @@ fn skip_early_data_budget_is_bounded() {
     for (keyed, len) in [(false, 0u8), (true, 0), (true, 10), (true, 17)] {
         let mut record = alloc::vec![23, 3, 3, 0, len];
         record.resize(RECORD_HEADER_LEN + usize::from(len), 0);
-        let mut core = ConnectionCore::new_server(RecordBuffers::default());
+        let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
         core.hello_received();
         core.skip_rejected_early_data(3 * record.len());
         if keyed {
@@ -600,7 +600,7 @@ fn skip_early_data_budget_is_bounded() {
 fn the_second_hello_ends_the_early_data() {
     let early = [23, 3, 3, 0, 4, 1, 2, 3, 4];
     for whole in [false, true] {
-        let mut core = ConnectionCore::new_server(RecordBuffers::default());
+        let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
         core.hello_received();
         core.skip_rejected_early_data(1024);
         core.read_tls(&early);
@@ -836,7 +836,7 @@ fn split_key_updates_end_at_the_quiet_budget() {
     fn take(core: &mut ConnectionCore, wire: &[u8]) -> Result<(), Error> {
         core.read_tls(wire);
         match core.next_message(AT)? {
-            Some(Incoming::KeyUpdated) => Ok(()),
+            Some(Incoming::PostHandshake) => Ok(()),
             _ => panic!("a whole update"),
         }
     }
@@ -891,7 +891,7 @@ fn split_key_updates_end_at_the_quiet_budget() {
 /// ciphertext ceiling of 2^14 + 256.
 #[test]
 fn oversized_plaintext_record_is_record_overflow() {
-    let mut core = ConnectionCore::new_client(false);
+    let mut core = ConnectionCore::new(Role::Client, RecordBuffers::default());
     let mut wire = alloc::vec![22u8, 0x03, 0x03];
     let length = u16::try_from(MAX_PLAINTEXT_FRAGMENT + 1).unwrap();
     wire.extend_from_slice(&length.to_be_bytes());

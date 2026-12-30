@@ -1,10 +1,10 @@
 use super::*;
 use crate::test_dates::validity;
-use crate::tls::ProtocolVersion;
 use crate::tls::conn::engine::Phase;
 use crate::tls::conn::{host, loopback};
 use crate::tls::refusal::expect::*;
 use crate::tls::{AlertDescription, ContentType, FormRule, ProtocolFault, RecordRule};
+use crate::tls::{Due, ExtensionRule, ProtocolVersion, VersionFault};
 
 fn extension(ty: ExtensionType, rule: ExtensionRule) -> Error {
     ProtocolFault::Extension(Message::ServerHello, ty, rule).into()
@@ -43,19 +43,21 @@ impl ClientConnection12 {
         let suite = lookup_tls12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
         let hello = Hello12 {
             suite,
-            client_random: offered.offer.random(),
+            client_random: offered.first.offer.random(),
             server_random: crate::tls::codec::ServerRandom([0; 32]),
             extended: true,
         };
-        let transcript = offered.transcript.with_alg(suite.hash);
+        let transcript = offered.first.transcript.with_alg(suite.hash);
         let own = offered
-            .ephemerals
+            .first
+            .keys
             .choose(crate::tls::NamedGroup::X25519.tls12().unwrap())
             .unwrap();
         let premaster = own.premaster(&[9; 32], Message::ServerKeyExchange).unwrap();
         let (keys, _) = Keys12::derive(hello, premaster, &transcript, None);
-        self.records.hello_received();
+
         let flown = Box::new(Flown12 {
+            group: crate::tls::NamedGroup::X25519.tls12().unwrap(),
             keys,
             transcript,
             server: VerifiedServer::for_test(),

@@ -1,4 +1,4 @@
-//! A decoded ClientHello can cross the version selector before the engine
+//! A decoded ClientHello can cross the opening stage before the engine
 //! judges it. Keep the version result until the point where each path needs
 //! it. Peeking only needs the routing fields. In particular a TLS 1.2 server
 //! must never enforce TLS 1.3 extension dependencies.

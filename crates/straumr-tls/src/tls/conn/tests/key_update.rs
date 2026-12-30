@@ -117,7 +117,7 @@ fn deferred_key_update_reply_precedes_next_application_record() {
         client.read_tls(&server.write_tls());
         assert!(matches!(
             client.records.next_message(at),
-            Ok(Some(Incoming::KeyUpdated))
+            Ok(Some(Incoming::PostHandshake))
         ));
     }
     assert!(client.write_tls().is_empty(), "the reply is deferred");

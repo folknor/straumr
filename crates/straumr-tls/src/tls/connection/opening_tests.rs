@@ -4,7 +4,7 @@ use super::*;
 use crate::test_dates::validity;
 use crate::tls::codec::ExtensionType as Ty;
 use crate::tls::codec::write_record;
-use crate::tls::limits::{MAX_HS_PEEK, MAX_QUIET_MESSAGES};
+use crate::tls::limits::{MAX_QUIET_MESSAGES, MAX_VERSION_SELECTION};
 use crate::tls::pair::drive_pair;
 use crate::tls::{
     ClientHelloPeeker, ClientPolicy, ContentType, Due, ExtensionRule, FormRule,
@@ -23,6 +23,10 @@ pub(in crate::tls) const BOTH: &[ProtocolVersion] = &[TLSv1_2, TLSv1_3];
 const CANCELED: [u8; 2] = [1, 90];
 
 pub(in crate::tls) fn server(versions: &[ProtocolVersion]) -> Connection {
+    Connection::server(&server_config(versions))
+}
+
+fn server_config(versions: &[ProtocolVersion]) -> ServerConfig {
     let key = crate::test_util::p384_key(b"opening");
     let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
@@ -38,7 +42,7 @@ pub(in crate::tls) fn server(versions: &[ProtocolVersion]) -> Connection {
     .unwrap();
     let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public().versions(versions), identity);
-    Connection::server(&config.build().unwrap())
+    config.build().unwrap()
 }
 
 fn client(versions: &[ProtocolVersion]) -> Connection {
@@ -90,7 +94,7 @@ fn a_client_judges_alerts_by_both_versions_until_one_is_chosen() {
         }
     }
 
-    // What was passed over is passed over again by the engine of TLS 1.2.
+    // A cancellation before a TLS 1.2 selection costs one event.
     let mut old = client(BOTH);
     let mut server = server(&[TLSv1_2]);
     server.feed(&old.pop()).unwrap();
@@ -252,12 +256,21 @@ fn what_is_no_hello_gets_one_alert() {
             10,
         ),
     ] {
-        assert_eq!(ends(&[TLSv1_3], &wire), (error.clone(), vec![[2, code]]));
+        for version in [TLSv1_2, TLSv1_3] {
+            assert_eq!(ends(&[version], &wire), (error.clone(), vec![[2, code]]));
+        }
         assert_eq!(ends(BOTH, &wire), (error, vec![[2, code]]));
     }
     // Its header is enough.
     let expected = (RecordRule::PlaintextLength.into(), vec![[2, 22]]);
-    assert_eq!(ends(BOTH, &oversized), expected);
+    for versions in [BOTH, &[TLSv1_2], &[TLSv1_3]] {
+        assert_eq!(ends(versions, &oversized), expected);
+        let two = record(ContentType::Alert, &[1, 90, 1, 90]);
+        assert_eq!(
+            ends(versions, &two),
+            (RecordRule::AlertLength.into(), vec![[2, 50]])
+        );
+    }
     // A 65533-byte body exceeds the cap by one with its handshake header.
     let wire = [handshake(&[1, 0]), handshake(&[0xff, 0xfd])].concat();
     for versions in [BOTH, &[TLSv1_3], &[TLSv1_2]] {
@@ -491,29 +504,31 @@ fn a_partial_hello_has_no_negotiated_version() {
 }
 
 #[test]
-fn a_closed_selector_only_drains_its_goodbye() {
-    let hello = cut(&first_hello(&mut client(BOTH)), 1);
-    for prefix in [0, 5, 1000, hello.len() - 1] {
-        let mut server = server(BOTH);
-        server.feed(&hello[..prefix]).unwrap();
-        assert!(matches!(server.drive(), Ok(Step::WantRead)));
-        server.close().unwrap();
-        assert!(matches!(server.drive(), Ok(Step::WantWrite)));
-        assert_eq!(answers(&mut server), [[1, 0]]);
-        assert!(matches!(server.drive(), Err(Error::InappropriateState)));
-        assert_eq!(
-            server.feed(&hello[prefix..]),
-            Err(Error::InappropriateState)
-        );
-        assert_eq!(server.negotiated_version(), None);
+fn a_closed_opening_only_drains_its_goodbye() {
+    for versions in [BOTH, &[TLSv1_2], &[TLSv1_3]] {
+        let hello = cut(&first_hello(&mut client(BOTH)), 1);
+        for prefix in [0, 5, 1000, hello.len() - 1] {
+            let mut server = server(versions);
+            server.feed(&hello[..prefix]).unwrap();
+            assert!(matches!(server.drive(), Ok(Step::WantRead)));
+            server.close().unwrap();
+            assert!(matches!(server.drive(), Ok(Step::WantWrite)));
+            assert_eq!(answers(&mut server), [[1, 0]]);
+            assert!(matches!(server.drive(), Err(Error::InappropriateState)));
+            assert_eq!(
+                server.feed(&hello[prefix..]),
+                Err(Error::InappropriateState)
+            );
+            assert_eq!(server.negotiated_version(), None);
 
-        let mut server = self::server(BOTH);
-        server.feed(&hello[..prefix]).unwrap();
-        server.abort_with_alert(A::InternalError);
-        assert_eq!(answers(&mut server), [[2, 80]]);
-        assert_eq!(server.fatal_alert_outcome(), super::AlertOutcome::Queued);
-        let more = server.feed(&hello[prefix..]);
-        assert_eq!(more, Err(Error::InappropriateState));
+            let mut server = self::server(versions);
+            server.feed(&hello[..prefix]).unwrap();
+            server.abort_with_alert(A::InternalError);
+            assert_eq!(answers(&mut server), [[2, 80]]);
+            assert_eq!(server.fatal_alert_outcome(), super::AlertOutcome::Queued);
+            let more = server.feed(&hello[prefix..]);
+            assert_eq!(more, Err(Error::InappropriateState));
+        }
     }
 }
 
@@ -557,10 +572,11 @@ fn a_version_is_known_beside_a_refusal_in_the_same_read() {
 /// A client that gives up on the answer to its offer has agreed on no version.
 #[test]
 fn a_client_that_gives_up_has_no_version() {
-    // Not too long for a message, but for what such a client keeps.
+    // A legal message length can still exceed the wire budget for version selection.
     let mut endless = vec![2, 1, 0xff, 0xfc];
     endless.resize(16384, 0);
-    let endless = record(ContentType::Handshake, &endless).repeat(MAX_HS_PEEK.max() / 16384 + 1);
+    let endless =
+        record(ContentType::Handshake, &endless).repeat(MAX_VERSION_SELECTION.max() / 16384 + 1);
     for by_caller in [false, true] {
         let mut client = client(BOTH);
         client.pop();
@@ -581,11 +597,11 @@ fn a_client_that_gives_up_has_no_version() {
     }
 }
 
-/// What a read has behind the ServerHello is not kept, so the bound on what is comes after the
-/// hello. The engine that was chosen finds the fault in it.
+/// Charge only reads that leave the version undecided. The chosen
+/// engine finds the fault behind the ServerHello.
 #[test]
 fn a_read_that_decides_the_version_is_not_charged() {
-    let junk = vec![0xff; MAX_HS_PEEK.max()];
+    let junk = vec![0xff; MAX_VERSION_SELECTION.max()];
     // Each has its own bound for records that are not protected yet.
     for (version, rule) in [
         (TLSv1_2, RecordRule::PlaintextLength),
@@ -611,7 +627,7 @@ fn a_read_that_decides_the_version_is_not_charged() {
     let mut server = server(&[TLSv1_3]);
     server.feed(&client.pop()).unwrap();
     let mut wire = server.pop();
-    while wire.len() <= MAX_HS_PEEK.max() {
+    while wire.len() <= MAX_VERSION_SELECTION.max() {
         server.send_early(&[7; 16384]).unwrap();
         wire.extend(server.pop());
     }
@@ -754,11 +770,11 @@ fn tls12_change_of_keys_has_one_order_of_faults() {
     };
     for (wire, rule) in [
         (
-            [half_message(), half_alert(), change(&[2])],
+            [half_message(), Vec::new(), change(&[2])],
             RecordRule::ChangeCipherSpecContent,
         ),
         (
-            [half_message(), half_alert(), change(&[1])],
+            [half_message(), Vec::new(), change(&[1])],
             RecordRule::HandshakeInterrupted,
         ),
         (
@@ -777,10 +793,18 @@ fn tls12_change_of_keys_has_one_order_of_faults() {
         let (mut client, _) = waiting();
         assert_eq!(client.feed(&wire.concat()), Err(rule.into()));
     }
+    for alert in [half_alert(), alert(CANCELED)] {
+        let (mut client, _) = waiting();
+        client.feed(&half_message()).unwrap();
+        assert_eq!(
+            client.feed(&alert),
+            Err(RecordRule::HandshakeInterrupted.into())
+        );
+    }
     // It is not due yet at a server without the key exchange of the client.
     let mut early = server(&[TLSv1_2]);
     early.feed(&client(&[TLSv1_2]).pop()).unwrap();
-    let wire = [half_message(), half_alert(), change(&[1])].concat();
+    let wire = [half_message(), change(&[1])].concat();
     assert_eq!(
         early.feed(&wire),
         Err(RecordRule::ChangeCipherSpecTurn.into())
@@ -803,9 +827,172 @@ fn tls12_alerts_check_each_level_and_reject_empty_records() {
         (&[1, 90, 7], RecordRule::AlertLevel),
         (&[1, 90, 7, 0], RecordRule::AlertLevel),
     ] {
+        let mut server = server(&[TLSv1_2]);
+        server.feed(&client(&[TLSv1_2]).pop()).unwrap();
+        server.pop();
         assert_eq!(
-            ends(&[TLSv1_2], &record(ContentType::Alert, body)),
-            (rule.into(), vec![[2, 50]])
+            server.feed(&record(ContentType::Alert, body)),
+            Err(rule.into())
         );
+        assert_eq!(answers(&mut server), vec![[2, 50]]);
     }
+}
+
+#[test]
+fn routed_hello_continues_at_the_end_of_its_record() {
+    for versions in [BOTH, &[TLSv1_2], &[TLSv1_3]] {
+        let config = server_config(versions);
+        let mut client = client(versions);
+        let mut peek = ClientHelloPeeker::default();
+        let wire = cut(&first_hello(&mut client), 1);
+        for byte in wire[..wire.len() - 1].chunks(1) {
+            assert_eq!(peek.feed(byte), Ok((1, None)));
+        }
+        let tail = [&wire[wire.len() - 1..], &alert(CANCELED)].concat();
+        let (used, info) = peek.feed(&tail).unwrap();
+        assert_eq!(used, 1);
+        assert_eq!(
+            info.unwrap().server_name.as_deref(),
+            Some("opening.example")
+        );
+        let mut server = peek.accept(&config).unwrap();
+        assert_eq!(server.wire_received(), wire.len());
+        assert_eq!(
+            server.negotiated_version(),
+            Some(if versions == [TLSv1_2] {
+                TLSv1_2
+            } else {
+                TLSv1_3
+            })
+        );
+        // Leave the cancellation aside. The reader returned it unconsumed.
+        drive_pair(&mut client, &mut server);
+        assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    }
+}
+
+#[test]
+fn routing_keeps_the_record_checks_and_the_quiet_budget() {
+    let old = client(&[TLSv1_2]).pop();
+    let mut foreign = old.clone();
+    foreign[1] = 4;
+    let full = [
+        alert(CANCELED).repeat(usize::from(MAX_QUIET_MESSAGES.max())),
+        old,
+    ]
+    .concat();
+    let mut new = first_hello(&mut client(&[TLSv1_3]));
+    new.push(0);
+    for (wire, error) in [
+        (foreign, VersionFault::OpeningRecord.into()),
+        (full, FLOOD),
+        (
+            record(ContentType::Handshake, &new),
+            RecordRule::BehindMessage(Message::ClientHello).into(),
+        ),
+    ] {
+        let mut peek = ClientHelloPeeker::default();
+        assert!(peek.feed(&wire).unwrap().1.is_some());
+        let refused = peek.accept(&server_config(BOTH)).err().unwrap();
+        assert_eq!(refused.error, error);
+        assert_eq!(refused.outgoing, alert([2, error.alert().as_u8()]));
+    }
+}
+
+#[test]
+fn a_client_carries_early_record_checks_into_tls12() {
+    for version in [TLSv1_2, TLSv1_3] {
+        for change in [false, true] {
+            let mut client = client(BOTH);
+            let mut server = server(&[version]);
+            server.feed(&client.pop()).unwrap();
+            let mut flight = server.pop();
+            let fault = if change {
+                client
+                    .feed(&record(ContentType::ChangeCipherSpec, &[1]))
+                    .unwrap();
+                Error::from(RecordRule::ChangeCipherSpecTurn)
+            } else {
+                flight[2] = 0;
+                Error::from(VersionFault::OpeningRecord)
+            };
+            let result = flight
+                .chunks(1)
+                .try_for_each(|byte| client.feed(byte).map(|_| ()));
+            if version == TLSv1_2 {
+                assert_eq!(result, Err(fault.clone()));
+                assert_eq!(answers(&mut client), [[2, fault.alert().as_u8()]]);
+            } else {
+                result.unwrap();
+                drive_pair(&mut client, &mut server);
+                assert!(client.is_handshake_complete() && server.is_handshake_complete());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_closing_during_the_hello_can_only_drain() {
+    for versions in [BOTH, &[TLSv1_2], &[TLSv1_3]] {
+        let mut client = client(versions);
+        let mut server = server(versions);
+        server.feed(&client.pop()).unwrap();
+        let reply = server.pop();
+        client.feed(&reply[..6]).unwrap();
+        client.close().unwrap();
+        assert_eq!(answers(&mut client), [[1, 0]]);
+        assert_eq!(client.feed(&reply[6..]), Err(Error::InappropriateState));
+        assert_eq!(client.negotiated_version(), None);
+        assert!(client.pop().is_empty());
+    }
+}
+
+#[test]
+fn the_certificate_can_begin_in_the_record_completing_server_hello() {
+    for versions in [BOTH, &[TLSv1_2]] {
+        let mut client = client(versions);
+        let mut server = server(&[TLSv1_2]);
+        server.feed(&client.pop()).unwrap();
+        let flight = server.pop();
+        let mut rest = flight.as_slice();
+        let mut messages = Vec::new();
+        while !rest.is_empty() {
+            let parsed = crate::tls::codec::read_record(rest).unwrap().unwrap();
+            assert_eq!(parsed.content_type, ContentType::Handshake);
+            messages.extend_from_slice(parsed.fragment);
+            rest = &rest[parsed.len..];
+        }
+        assert_eq!(messages[0], 2);
+        let end = 4 + usize::from(u16::from_be_bytes([messages[2], messages[3]]));
+        assert_eq!(messages[end], 11);
+        for part in [&messages[..3], &messages[3..end + 2], &messages[end + 2..]] {
+            client.feed(&record(ContentType::Handshake, part)).unwrap();
+        }
+        drive_pair(&mut client, &mut server);
+        assert!(client.is_handshake_complete() && server.is_handshake_complete());
+        assert_eq!(client.negotiated_version(), Some(TLSv1_2));
+    }
+}
+
+#[test]
+fn a_retry_rules_out_a_valid_tls12_answer_to_the_first_hello() {
+    let policy = ClientPolicy::public().versions(BOTH).first_shares(&[]);
+    let config = ClientConfig::builder(policy, Trust::dangerously_accept_invalid_certificates())
+        .server_name("opening.example")
+        .build()
+        .unwrap();
+    let mut client = Connection::client(&config).unwrap();
+    let hello = client.pop();
+    let mut old = server(&[TLSv1_2]);
+    let mut new = server(&[TLSv1_3]);
+    old.feed(&hello).unwrap();
+    new.feed(&hello).unwrap();
+    assert_eq!(old.negotiated_version(), Some(TLSv1_2));
+    client.feed(&new.pop()).unwrap();
+    assert!(client.hello_retry_request_used());
+    assert!(!client.pop().is_empty());
+    let fault = Error::from(ProtocolFault::VersionAfterRetry);
+    assert_eq!(client.feed(&old.pop()), Err(fault.clone()));
+    assert_eq!(answers(&mut client), [[2, fault.alert().as_u8()]]);
+    assert_eq!(client.negotiated_version(), Some(TLSv1_3));
 }

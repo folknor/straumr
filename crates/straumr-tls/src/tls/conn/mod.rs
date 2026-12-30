@@ -16,14 +16,14 @@ mod server;
 mod server12;
 
 pub(crate) use client::ClientConfig;
-pub(crate) use client::{ClientConnection, SentHello};
+pub(crate) use client::ClientConnection;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use completion::Established;
-pub(crate) use engine::{Engine, Observations, RecordLayer, Retry, Side};
-pub(crate) use opening::{Opened, Opening, ServerOpening};
+pub(crate) use engine::{Engine, Observations, RecordLayer, Side};
+pub(crate) use opening::{Opened, Opening, Start, Started};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
-pub(crate) use records::drain_into;
+pub(crate) use records::{Writer, drain_into};
 pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
 pub(crate) use server12::ServerConfig12;

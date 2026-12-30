@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 pub(super) enum Mode {
     Pinned12,
     Modern {
-        spanning: bool,
+        versions: crate::tls::Versions,
         shares: RawExtension,
         #[cfg(test)]
         limit: Option<u16>,
@@ -67,19 +67,19 @@ impl Proposal<'_> {
         #[cfg(test)]
         let mut override_limit = None;
         if let Mode::Modern {
-            spanning,
+            versions,
             shares,
             #[cfg(test)]
             limit,
         } = mode
         {
-            old = spanning;
+            old = versions == crate::tls::Versions::Both;
             version = ProtocolVersion::TLSv1_3;
             #[cfg(test)]
             {
                 override_limit = limit;
             }
-            extensions.push(if spanning {
+            extensions.push(if old {
                 ext::client_supported_versions_with_tls12()
             } else {
                 ext::client_supported_versions()
@@ -150,6 +150,7 @@ impl Advertisement {
     pub(super) fn suites(&self) -> &[CipherSuite] {
         &self.wire.cipher_suites
     }
+    #[cfg(test)]
     pub(super) fn offered(&self, ty: ExtensionType) -> bool {
         self.wire.extensions.iter().any(|e| e.0 == ty)
     }

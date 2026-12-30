@@ -158,7 +158,7 @@ pub(crate) struct Server12<R> {
 pub(crate) enum ServerState12 {
     /// The hello can have been read already, to find its version. It is the message that comes
     /// first.
-    ClientHello(AlpnList, Option<Box<DecodedHello>>),
+    ClientHello(AlpnList, super::opening::First<DecodedHello>),
     /// mTLS only: after our `ServerHelloDone`, the client's first message
     /// MUST be `Certificate` (RFC 5246 §7.3).
     ClientCertificate(Box<Exchanging12>, CertificateRequested),
@@ -172,6 +172,7 @@ pub(crate) enum ServerState12 {
 
 /// Our flight is out, and our half of the key exchange with it.
 pub(crate) struct Exchanging12 {
+    group: Group12,
     hello: Hello12,
     transcript: Transcript,
     own: EcdheKey,
@@ -179,6 +180,7 @@ pub(crate) struct Exchanging12 {
 
 /// The keys are derived.
 pub(crate) struct Keyed12 {
+    group: Group12,
     keys: Box<Keys12>,
     transcript: Transcript,
     /// Ours, until our own `ChangeCipherSpec`.
@@ -189,25 +191,31 @@ impl<R: CryptoRng> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
     /// from the same `Arc`. It selects from the protocols of `alpn`.
-    pub(crate) fn awaiting(config: Arc<ServerConfig12>, alpn: AlpnList, rng: R) -> Self {
-        Self::reading(config, alpn, rng, RecordBuffers::default(), None)
+    #[cfg(test)]
+    pub(crate) fn fixture(config: Arc<ServerConfig12>, alpn: AlpnList, rng: R) -> Self {
+        Self::reading(
+            config,
+            alpn,
+            rng,
+            RecordBuffers::default(),
+            super::opening::First::Fixture,
+        )
+        .before_hello(Role::Server, crate::tls::Versions::Tls12)
     }
 
     /// One that has no protocols to select from.
     #[cfg(test)]
     pub fn new(config: impl Into<Arc<ServerConfig12>>, rng: R) -> Self {
-        Self::awaiting(config.into(), AlpnList::of(&[]), rng)
+        Self::fixture(config.into(), AlpnList::of(&[]), rng)
     }
 
-    /// [`awaiting`](Self::awaiting), for a ClientHello that was read before its version was
-    /// known.
     pub(crate) fn opened(
         config: Arc<ServerConfig12>,
         alpn: AlpnList,
         rng: R,
         opened: super::Opened,
     ) -> Self {
-        let hello = Some(Box::new(opened.offer));
+        let hello = super::opening::First::Decoded(Box::new(opened.offer));
         Self::reading(config, alpn, rng, opened.io, hello)
     }
 
@@ -216,7 +224,7 @@ impl<R: CryptoRng> ServerConnection12<R> {
         alpn: AlpnList,
         rng: R,
         io: RecordBuffers,
-        hello: Option<Box<DecodedHello>>,
+        hello: super::opening::First<DecodedHello>,
     ) -> Self {
         let side = Server12 {
             config: ServerSetup::Handshake(config),
@@ -225,7 +233,7 @@ impl<R: CryptoRng> ServerConnection12<R> {
             force_no_ems: false,
         };
         let state = ServerState12::ClientHello(alpn, hello);
-        Engine::at(side, Records12::of_server(io), state)
+        Engine::at(side, Records12::new(Role::Server, io), state)
     }
 
     #[cfg(test)]
@@ -237,27 +245,31 @@ impl<R: CryptoRng> ServerConnection12<R> {
 impl<R: CryptoRng> Side for Server12<R> {
     type Records = Records12;
     type State = ServerState12;
-    type Handoff = core::convert::Infallible;
     #[cfg(feature = "ureq")]
     const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState12) -> Input<'a> {
         use ServerState12::*;
         match state {
-            ClientHello(..) => Input::ClientHello,
+            ClientHello(..) => Input::Message(crate::tls::Due::ClientHello),
             ClientCertificate(_, r) => Input::Certificate(r.limit()),
-            ClientKeyExchange(..) => Input::ClientKeyExchange,
-            CertificateVerify(..) => Input::CertificateVerify,
-            Finished(..) => Input::Finished,
+            ClientKeyExchange(..) => Input::Message(crate::tls::Due::ClientKeyExchange),
+            CertificateVerify(..) => Input::Message(crate::tls::Due::CertificateVerify),
+            Finished(..) => Input::Message(crate::tls::Due::Finished),
         }
+    }
+    fn skip(message: Received<'_>) -> Result<bool, Error> {
+        if message.name() == Message::HelloRequest {
+            return Err(Fault::HelloRequestFromClient.into());
+        }
+        Ok(false)
     }
     fn on_message(
         cx: &mut Cx<'_, Self>,
         state: ServerState12,
         message: Received<'_>,
+        _: super::engine::Branch,
     ) -> Step<Self> {
-        refuse_hello_request(message)?;
-        cx.side.input(&state).accept(message)?;
         match state {
             ServerState12::ClientHello(alpn, read) => on_client_hello(cx, &alpn, read, message),
             ServerState12::ClientCertificate(mut exchanging, requested) => {
@@ -278,6 +290,7 @@ impl<R: CryptoRng> Side for Server12<R> {
             }
             ServerState12::Finished(keyed, client) => {
                 let Keyed12 {
+                    group,
                     keys,
                     mut transcript,
                     write,
@@ -285,30 +298,12 @@ impl<R: CryptoRng> Side for Server12<R> {
                 let client =
                     PeerFinished::tls12(client, &keys, cx.records, &mut transcript, message)?;
                 let established =
-                    Established::server12(cx.records, transcript, keys, write, client)?;
+                    Established::server12(group, cx.records, transcript, keys, write, client)?;
                 cx.side.config.finish(|config| &config.common)?;
                 Ok(Progress::Complete(established))
             }
         }
     }
-
-    /// This server never renegotiates.
-    fn on_post_handshake(records: &mut Records12, message: Received<'_>) -> Result<(), Error> {
-        refuse_hello_request(message)?;
-        match message.name() {
-            Message::ClientHello => records.decline_renegotiation(),
-            _ => Err(Fault::AfterFinished(message.name()).into()),
-        }
-    }
-}
-
-/// RFC 5246 §7.4.1.1: `HelloRequest` is server-emitted only. A client
-/// that sends one to us is misbehaving - reject in every state.
-fn refuse_hello_request(message: Received<'_>) -> Result<(), Error> {
-    if message.name() == Message::HelloRequest {
-        return Err(Fault::HelloRequestFromClient.into());
-    }
-    Ok(())
 }
 
 /// What the client's hello asked for that our flight answers.
@@ -328,15 +323,12 @@ struct Wanted12 {
 fn on_client_hello<R: CryptoRng>(
     cx: &mut Cx<'_, Server12<R>>,
     protocols: &AlpnList,
-    read: Option<Box<DecodedHello>>,
+    read: super::opening::First<DecodedHello>,
     message: Received<'_>,
 ) -> Step<Server12<R>> {
     // RFC 5246 §7.4.1.2: `SessionID<0..32>`. The shared codec rejects a
     // longer one with `decode_error`.
-    let offer = match read {
-        Some(offer) => *offer,
-        None => DecodedHello::decode(message.body())?,
-    };
+    let offer = read.get(message, DecodedHello::decode)?;
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
     let config = Arc::clone(cx.side.config.active()?);
@@ -422,7 +414,6 @@ fn on_client_hello<R: CryptoRng>(
     // Pin the transcript hash now that we know the suite.
     let mut transcript = Transcript::new().with_alg(suite.hash);
     transcript.update(message.raw());
-    cx.records.hello_received();
 
     // Server random. RFC 8446 §4.1.3: embed the `DOWNGRD\x01` downgrade
     // sentinel ONLY when this deployment is TLS-1.3-capable (a
@@ -481,6 +472,7 @@ fn on_client_hello<R: CryptoRng>(
     send(cx.records, &mut transcript, &ServerHelloDone.encode())?;
 
     let exchanging = Box::new(Exchanging12 {
+        group,
         hello,
         transcript,
         own,
@@ -593,6 +585,7 @@ fn on_client_key_exchange<R: CryptoRng>(
         .own
         .premaster(&cke.point, Message::ClientKeyExchange)?;
     let Exchanging12 {
+        group,
         hello,
         mut transcript,
         own,
@@ -603,6 +596,7 @@ fn on_client_key_exchange<R: CryptoRng>(
     let key_log = cx.side.config.active()?.common.key_log.as_ref();
     let (keys, pair) = Keys12::derive(hello, premaster, &transcript, key_log);
     let keyed = Box::new(Keyed12 {
+        group,
         keys,
         transcript,
         write: pair.server,

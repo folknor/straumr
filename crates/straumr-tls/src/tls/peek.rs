@@ -6,10 +6,8 @@
 //! ACME issuance, or answering a TLS-ALPN-01 (`acme-tls/1`) challenge - needs
 //! the SNI and offered ALPN list *before* the connection is built.
 //!
-//! [`peek_client_hello`] reads those out of the first bytes off the wire
-//! without consuming them: the caller buffers the initial read, peeks, picks
-//! the right [`ServerConfig`](crate::tls::ServerConfig), and then feeds the *same* bytes to
-//! `Connection::server`.
+//! Use [`ClientHelloPeeker::accept`] to start the selected server from
+//! the decoded offer, or [`peek_client_hello`] for non-consuming inspection.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -101,18 +99,72 @@ fn extract_client_hello_info(offer: &DecodedHello) -> Result<ClientHelloInfo, Er
     })
 }
 
-/// Incremental routing inspection. Pass each byte only once, retaining
-/// any bytes needed to replay the flight into the chosen TLS connection.
-/// Only the incomplete record and the handshake reassembly are retained.
+/// Incremental routing inspection. Pass each byte once. After `feed`
+/// returns routing information, call [`Self::accept`] with the selected
+/// configuration and feed the unconsumed suffix to that connection.
 #[derive(Default)]
 pub struct ClientHelloPeeker {
     opening: Opening,
     pending: Vec<u8>,
-    started: bool,
+    consumed: usize,
+    ready: Option<DecodedHello>,
     ended: bool,
 }
 
+/// A routing decision that could not start a server. Send any `outgoing`
+/// bytes before dropping the transport, as after a failed connection feed.
+pub struct RejectedHello {
+    /// The reason for rejection.
+    pub error: Error,
+    /// Records queued before the failure, including any fatal alert.
+    pub outgoing: Vec<u8>,
+}
+
+impl core::fmt::Debug for RejectedHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RejectedHello")
+            .field("error", &self.error)
+            .field("outgoing_bytes", &self.outgoing.len())
+            .finish()
+    }
+}
+
+impl core::fmt::Display for RejectedHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl core::error::Error for RejectedHello
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 impl ClientHelloPeeker {
+    /// Continue from the decoded hello with the chosen configuration.
+    /// The opening checks record versions and the receive budget just as
+    /// [`Connection::server`](super::Connection::server) does. Calling
+    /// this before a successful inspection returns [`Error::InappropriateState`].
+    pub fn accept(self, config: &super::ServerConfig) -> Result<super::Connection, RejectedHello> {
+        let Some(offer) = self.ready else {
+            return Err(RejectedHello {
+                error: Error::InappropriateState,
+                outgoing: Vec::new(),
+            });
+        };
+        let start = super::conn::Start::routed(config, self.opening, offer);
+        let mut connection = super::Connection::starting_server(config, start, self.consumed);
+        connection.feed(&[]).map_err(|error| RejectedHello {
+            error,
+            outgoing: connection.pop(),
+        })?;
+        Ok(connection)
+    }
+
     /// Returns the number of bytes consumed from this chunk and, when
     /// the record containing the end of the hello is complete, its routing
     /// information. After a result or error further input is refused.
@@ -121,13 +173,8 @@ impl ClientHelloPeeker {
             return Err(Error::InappropriateState);
         }
         self.ended = true;
-        if !self.started
-            && let Some(first) = buf.first()
-        {
-            if !could_start_tls(*first) {
-                return Err(Error::NotTls);
-            }
-            self.started = true;
+        if self.consumed == 0 && buf.first().is_some_and(|b| !could_start_tls(*b)) {
+            return Err(Error::NotTls);
         }
         let mut consumed = 0;
         for chunk in buf.chunks(super::limits::FEED_CHUNK) {
@@ -136,10 +183,14 @@ impl ClientHelloPeeker {
             if let Some(hello) = self.opening.read(&self.pending)? {
                 consumed -= self.pending.len() - self.opening.at();
                 self.pending = Vec::new();
-                return Ok((consumed, Some(extract_client_hello_info(&hello)?)));
+                let info = extract_client_hello_info(&hello)?;
+                self.consumed += consumed;
+                self.ready = Some(hello);
+                return Ok((consumed, Some(info)));
             }
             self.opening.compact(&mut self.pending);
         }
+        self.consumed += consumed;
         self.ended = false;
         Ok((consumed, None))
     }

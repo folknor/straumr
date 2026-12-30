@@ -1,7 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
-    Alert, CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
-    codec::{AlertAction, HANDSHAKE_HEADER_LEN, InboundAlertPolicy, handshake_header},
+    Alert, CertificateMessageLimit, Error, HandshakeMessage,
+    codec::{AlertAction, InboundAlertPolicy, handshake_header},
     limits::{
         MAX_CLIENT_HELLO, MAX_EMPTY_RECORDS, MAX_HANDSHAKE_MESSAGE, MAX_PENDING_OUTPUT,
         MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES,
@@ -17,10 +17,6 @@ use straumr_base::wipe::Bytes;
 pub(crate) struct ReceiveBudget {
     empty: u8,
     quiet: u16,
-}
-
-pub(super) fn opening_version(version: crate::tls::codec::RecordVersion) -> bool {
-    version.opening()
 }
 
 #[test]
@@ -124,12 +120,86 @@ pub(crate) struct RecordBuffers {
 /// The queued prefix remains readable after a gap. No subsequent flight
 /// can extend it, even under a fresh write key.
 #[derive(Default)]
-pub(super) struct Output {
+pub(crate) struct Output {
     bytes: Vec<u8>,
     first: Option<Error>,
+    closed: bool,
+    fatal: crate::tls::AlertOutcome,
+}
+
+use crate::tls::{AlertDescription, AlertOutcome, ContentType, ProtocolVersion};
+
+/// Protection differs by epoch. The lifetime of the write side does not.
+pub(crate) trait Writer {
+    fn output(&self) -> &Output;
+    fn output_mut(&mut self) -> &mut Output;
+    fn write_alert(&mut self, alert: Alert) -> Result<(), Error>;
+    fn closed(&mut self) {}
+
+    fn sent_close_notify(&self) -> bool {
+        self.output().closed
+    }
+    fn fatal_alert_outcome(&self) -> AlertOutcome {
+        self.output().fatal
+    }
+
+    fn send_close_notify(&mut self) -> Result<(), Error> {
+        self.output().check()?;
+        if !self.sent_close_notify() {
+            self.write_alert(Alert::warning(AlertDescription::CloseNotify))
+                .inspect_err(|error| self.output_mut().fail(error.clone()))?;
+            self.output_mut().closed = true;
+            self.closed();
+        }
+        Ok(())
+    }
+
+    fn send_alert(&mut self, description: AlertDescription) {
+        if self.output().fatal == AlertOutcome::None {
+            let result = if self.sent_close_notify() {
+                AlertOutcome::Suppressed
+            } else if self.write_alert(Alert::fatal(description)).is_ok() {
+                AlertOutcome::Queued
+            } else {
+                AlertOutcome::Failed
+            };
+            self.output_mut().fatal = result;
+        }
+    }
+}
+
+impl Writer for RecordBuffers {
+    fn output(&self) -> &Output {
+        &self.output
+    }
+    fn output_mut(&mut self) -> &mut Output {
+        &mut self.output
+    }
+    fn write_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        self.output.plain(ContentType::Alert, &alert.encode())
+    }
 }
 
 impl Output {
+    pub(super) fn plain(&mut self, kind: ContentType, bytes: &[u8]) -> Result<(), Error> {
+        use crate::tls::codec::{MAX_PLAINTEXT_FRAGMENT, fragments};
+        for fragment in fragments(bytes, MAX_PLAINTEXT_FRAGMENT) {
+            self.plain_fragment(kind, fragment)?;
+        }
+        self.check()
+    }
+
+    pub(super) fn plain_fragment(
+        &mut self,
+        kind: ContentType,
+        fragment: &[u8],
+    ) -> Result<(), Error> {
+        self.append(|out| {
+            crate::tls::codec::write_record(out, kind, ProtocolVersion::TLSv1_2, fragment)
+        })
+        .inspect_err(|e| self.fail(e.clone()))
+    }
+
     pub(super) fn check(&self) -> Result<(), Error> {
         self.first
             .as_ref()
@@ -145,7 +215,17 @@ impl Output {
         write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.check()?;
+        self.writable()?;
         write(&mut self.bytes)
+    }
+
+    /// Whether the write side is still open. A previous write error
+    /// is checked separately, after the KeyUpdate count for a rekey.
+    pub(super) fn writable(&self) -> Result<(), Error> {
+        if self.closed || self.fatal != AlertOutcome::None {
+            return Err(Error::InappropriateState);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -239,6 +319,15 @@ pub(crate) struct HandshakeReassembly {
 }
 
 impl HandshakeReassembly {
+    /// Once all complete messages have been removed, only a handshake
+    /// fragment may continue an unfinished message.
+    pub(super) fn allow_record(&self, kind: ContentType) -> Result<(), Error> {
+        if kind != ContentType::Handshake && !self.is_empty() {
+            return Err(crate::tls::RecordRule::HandshakeInterrupted.into());
+        }
+        Ok(())
+    }
+
     fn waiting(&self) -> &[u8] {
         &self.bytes[self.start..]
     }
@@ -253,39 +342,14 @@ impl HandshakeReassembly {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// Appends as much of `bytes` as belongs to a ClientHello that is the first message, and
-    /// returns the rest, which nothing here has looked at. The message is refused once its
-    /// header is there, if it is too long or another one.
-    ///
-    /// Only for a buffer that has at most the front of that message.
-    pub(super) fn push_client_hello<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], Error> {
-        loop {
-            let end = match handshake_header(&self.bytes) {
-                None => HANDSHAKE_HEADER_LEN,
-                Some((HandshakeMessage::ClientHello, total)) => {
-                    MAX_CLIENT_HELLO.check(total)?;
-                    total
-                }
-                Some((got, _)) => {
-                    return Err(ProtocolFault::OutOfTurn(got, Due::ClientHello).into());
-                }
-            };
-            debug_assert!(self.bytes.len() <= end, "more than the first message");
-            let missing = end.saturating_sub(self.bytes.len()).min(bytes.len());
-            if missing == 0 {
-                return Ok(bytes);
-            }
-            let (part, rest) = bytes.split_at(missing);
-            self.bytes.extend_from_slice(part);
-            bytes = rest;
-        }
+    pub(super) fn header(&self) -> Option<(HandshakeMessage, usize)> {
+        handshake_header(self.waiting())
     }
 
-    /// The first handshake message (`4 + u24` length), if it is complete. Its length is not
-    /// judged: [`push_client_hello`](Self::push_client_hello) has done that.
+    /// Only the first message, even if its last record began another.
     pub(super) fn first(&self) -> Option<&[u8]> {
         let waiting = self.waiting();
-        waiting.get(..handshake_header(waiting)?.1)
+        waiting.get(..self.header()?.1)
     }
 
     /// Removes the first message, if it is complete. One that says it is longer than accepted is
@@ -298,6 +362,17 @@ impl HandshakeReassembly {
         &mut self,
         certificate: Option<CertificateMessageLimit>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(len) = self.complete_len(certificate)? else {
+            return Ok(None);
+        };
+        let end = self.start + len;
+        Ok(Some(self.remove(end)))
+    }
+
+    pub(super) fn complete_len(
+        &self,
+        certificate: Option<CertificateMessageLimit>,
+    ) -> Result<Option<usize>, Error> {
         let waiting = self.waiting();
         let Some((kind, len)) = handshake_header(waiting) else {
             return Ok(None);
@@ -311,18 +386,21 @@ impl HandshakeReassembly {
         if waiting.len() < len {
             return Ok(None);
         }
-        let end = self.start + len;
+        Ok(Some(len))
+    }
+
+    fn remove(&mut self, end: usize) -> Vec<u8> {
         let behind = &self.bytes[end..];
         // Only whether it is all there. It is judged when it is asked for.
         if handshake_header(behind).is_some_and(|(_, next)| next <= behind.len()) {
             let message = self.bytes[self.start..end].to_vec();
             self.start = end;
-            return Ok(Some(message));
+            return message;
         }
         let behind = self.bytes.split_off(end);
         let mut message = core::mem::replace(&mut self.bytes, behind);
         message.drain(..core::mem::take(&mut self.start));
-        Ok(Some(message))
+        message
     }
 
     /// Whether part of a message is waiting. Records of another content

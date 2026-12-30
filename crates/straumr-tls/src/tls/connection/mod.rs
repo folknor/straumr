@@ -4,9 +4,8 @@
 //! API: [`Connection::drive`], [`feed`](Connection::feed),
 //! [`pop`](Connection::pop), [`send`](Connection::send) and
 //! [`recv`](Connection::recv). The facade drives them through one
-//! interface (`engine`); a version-spanning connection starts on a version
-//! selector (`select`) that hands over the engine the peer's hello decides
-//! on. A connection that fails gives its engine up (`session`). `translate` starts engines and handles downgrade adoption.
+//! interface. Both roles start in `conn::Start`, and the peer hello
+//! chooses the engine that consumes the rest of the flight.
 
 use crate::signature_registry::SignatureScheme;
 use crate::tls::SupportedCipherSuite;
@@ -15,8 +14,8 @@ use alloc::vec::Vec;
 
 use straumr_crypto::rng::{CryptoRng, EntropySource, RngCore};
 
-use super::config::{ClientConfig, ServerConfig, Versions};
-use super::error::{AlertDescription, Error, InternalFault, OfferRefused};
+use super::config::{ClientConfig, ServerConfig};
+use super::error::{AlertDescription, Error, InternalFault};
 use super::groups::NamedGroup;
 use super::version::ProtocolVersion;
 use alloc::sync::Arc;
@@ -38,15 +37,16 @@ pub enum AlertOutcome {
 
 mod engine;
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 pub(super) mod opening_tests;
-mod select;
+
 mod session;
 #[cfg(test)]
 mod signer_tests;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
-pub(crate) mod translate;
 
 use engine::SessionEngine;
 use session::Session;
@@ -57,7 +57,7 @@ use session::Session;
 /// generic over (the public enum itself cannot be generic).
 ///
 /// The protocol engines receive the selected source through their constructors.
-pub(super) struct ConfigRng(alloc::sync::Arc<dyn EntropySource>);
+pub(crate) struct ConfigRng(alloc::sync::Arc<dyn EntropySource>);
 
 impl ConfigRng {
     pub(super) fn new(source: &Arc<dyn EntropySource>) -> Self {
@@ -208,9 +208,7 @@ pub struct Connection {
     /// brokered by [`Connection::drive`]. Absent for built-in keys and manual signing.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
     signer_entropy: ConfigRng,
-    /// What a client offered in its first hello.
-    offer: Option<Arc<super::Offer>>,
-    /// How many wire bytes it was fed.
+    /// Wire bytes received, including the last failing input.
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
@@ -226,24 +224,11 @@ impl Connection {
             return Err(Error::MissingServerName);
         }
         let engines = &config.engines;
-        let name = config.server_name.clone();
-        let engine: Box<dyn SessionEngine> = match engines.plan.versions {
-            // When the configuration can do TLS 1.2 and 1.3, the client speaks first and so must offer
-            // both versions in one ClientHello and pick the engine from the
-            // ServerHello. Start a 1.3 client emitting a hybrid ClientHello;
-            // it downgrades to a 1.2 engine if the server selects 1.2.
-            Versions::Both => {
-                let t13 = engines.tls13(name.clone())?;
-                Box::new(select::ClientSelector::new(t13, engines.downgrade(name)))
-            }
-            Versions::Tls13 => Box::new(engines.tls13(name)?),
-            Versions::Tls12 => Box::new(engines.tls12(name)?),
-        };
+        let engine = Box::new(super::conn::Start::client(config)?);
         Ok(Connection {
             session: Session::new(engine),
             signer: engines.signer.clone(),
             signer_entropy: ConfigRng::new(&engines.rng),
-            offer: Some(Arc::clone(&engines.plan)),
             received: 0,
             blocks: engines.common.verification.blocks(),
         })
@@ -260,42 +245,23 @@ impl Connection {
     /// A server that waits for a client. Everything it could fail for was found when the
     /// configuration was built.
     pub fn server(config: &ServerConfig) -> Self {
-        use crate::tls::config::compile::ServerEngine;
+        Self::starting_server(config, super::conn::Start::server(config), 0)
+    }
+
+    pub(super) fn starting_server(
+        config: &ServerConfig,
+        start: super::conn::Start,
+        received: usize,
+    ) -> Self {
         let engines = &config.engines;
-        let alpn = config.alpn.clone();
-        let rng = ConfigRng::new(&engines.rng);
         // A client is only judged if it is asked for a certificate.
         let verifier = engines.common.peer_verifier.as_ref();
-        // When the server serves both versions, the engine cannot be
-        // chosen from config alone - a 1.2-only client offers no
-        // `supported_versions`, so the version is decided from the first
-        // ClientHello. Defer construction: hold both shared engine
-        // configurations and let the selector build the ONE matching engine
-        // after peeking the ClientHello.
-        let engine: Box<dyn SessionEngine> = match &engines.engine {
-            ServerEngine::Both { tls13, tls12 } => {
-                Box::new(select::ServerSelector::new(select::PendingServer {
-                    tls13: Arc::clone(tls13),
-                    tls12: Arc::clone(tls12),
-                    alpn,
-                    rng,
-                }))
-            }
-            ServerEngine::Tls13(config) => {
-                let config = Arc::clone(config);
-                Box::new(super::conn::ServerConnection::awaiting(config, alpn, rng))
-            }
-            ServerEngine::Tls12(config) => {
-                let config = Arc::clone(config);
-                Box::new(super::conn::ServerConnection12::awaiting(config, alpn, rng))
-            }
-        };
+        let engine = Box::new(start);
         Connection {
             session: Session::new(engine),
             signer: engines.signer.clone(),
             signer_entropy: ConfigRng::new(&engines.rng),
-            offer: None,
-            received: 0,
+            received,
             blocks: verifier.is_some_and(|v| v.blocks()),
         }
     }
@@ -536,32 +502,9 @@ impl Connection {
             }
         }
         self.received = self.received.saturating_add(wire_in.len());
-        if let Err(error) = self
-            .session
-            .advance(|engine, _| feed_engine(engine, wire_in))
-        {
-            return Err(self.explained(error));
-        }
+        self.session
+            .advance(|engine, _| feed_engine(engine, wire_in))?;
         Ok(wire_in.len())
-    }
-
-    /// Says what was offered beside an alert that came before the server's hello. The engine
-    /// has dealt with the alert by now, and this changes nothing but the report. One feed can
-    /// have both the hello and the alert, so what the engine has settled decides: the suite,
-    /// since a retry alone does not settle that.
-    fn explained(&self, error: Error) -> Error {
-        match (error, &self.offer) {
-            (Error::AlertReceived(alert), Some(offer))
-                if self.session.seen().negotiated().cipher_suite.is_none() =>
-            {
-                let retry = match self.session.seen().negotiated().retry {
-                    Some(super::conn::Retry::Received(request)) => Some(request),
-                    _ => None,
-                };
-                Error::OfferRefused(OfferRefused::new(alert, Arc::clone(offer), retry))
-            }
-            (error, _) => error,
-        }
     }
 
     /// Wire bytes the engine wants to send to the peer. This is a
@@ -658,8 +601,8 @@ impl Connection {
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
     /// RFC 5246 §7.2.1). The alert is queued for [`pop`](Self::pop);
     /// nothing more can be sent afterwards, but the peer's records - its
-    /// answering close_notify above all - are still read. A server still
-    /// waiting to select a version has no engine to read them. Once its
+    /// answering close_notify above all - are still read once an engine has started.
+    /// Closing before the first peer hello ends the opening for either role. Once its
     /// alert is drained, `drive` and `feed` return [`Error::InappropriateState`].
     /// Closing a failed or aborted connection succeeds without queuing anything.
     ///
@@ -773,7 +716,7 @@ impl Connection {
     /// (ServerHello processed on the client, ClientHello processed on
     /// the server).
     pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
-        self.session.seen().negotiated().cipher_suite
+        self.session.seen().negotiated().cipher_suite()
     }
 
     /// The IANA name of the negotiated cipher suite, or `None` until the
@@ -813,13 +756,13 @@ impl Connection {
     /// ServerHello `key_share` on TLS 1.3, the `ServerKeyExchange` curve
     /// on TLS 1.2. `None` until the handshake has fixed it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
-        self.session.seen().negotiated().group
+        self.session.seen().negotiated().group()
     }
 
     /// What the handshake settled, once it has
     /// [completed](Self::is_handshake_complete).
     pub fn handshake_info(&self) -> Option<HandshakeInfo> {
-        self.session.seen().negotiated().handshake
+        self.session.seen().negotiated().handshake()
     }
 
     /// The IANA `SignatureScheme` code point (RFC 8446 §4.2.3) the peer's
@@ -829,13 +772,13 @@ impl Connection {
     /// client authentication. `None` before that signature was verified, and on
     /// a server the client did not authenticate to.
     pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
-        self.session.seen().negotiated().peer_signature_scheme
+        self.session.seen().negotiated().peer_signature_scheme()
     }
 
     /// `true` when a TLS 1.3 HelloRetryRequest was part of this handshake
     /// (received, on a client; sent, on a server) - RFC 8446 §4.1.4.
     pub fn hello_retry_request_used(&self) -> bool {
-        self.session.seen().negotiated().retry.is_some()
+        self.session.seen().negotiated().retried()
     }
 
     /// TLS 1.3 post-handshake rekey (RFC 9846 §4.7.3): rolls this side's write key

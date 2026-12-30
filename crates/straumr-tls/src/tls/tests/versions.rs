@@ -212,8 +212,7 @@ fn auto_client_completes_with_tls13_server() {
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
 }
 
-/// The same auto client completes with a TLS 1.2-only server by downgrading
-/// the engine (adopting the already-sent ClientHello) - the gap this fixes.
+/// The same client completes with a TLS 1.2-only server using its original hello.
 #[test]
 fn auto_client_completes_with_tls12_server() {
     let mut client = Connection::client(&auto_client_cfg()).unwrap();

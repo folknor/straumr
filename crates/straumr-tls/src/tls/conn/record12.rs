@@ -10,34 +10,23 @@
 
 use super::engine::{Inbound, Incoming, RecordLayer};
 use super::records::RecordBuffers;
-use crate::tls::AlertOutcome;
+use super::records::{Output, Writer};
 use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
-    RECORD_HEADER_LEN, RecordHeader, RecordVersion, fragments, read_record_with, write_record,
+    RECORD_HEADER_LEN, RecordHeader, fragments, read_record_with,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::aead12::Slot;
 use crate::tls::{
     Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolFault, ProtocolVersion,
-    RecordRule, VersionFault,
+    RecordRule, Role,
 };
 use alloc::boxed::Box;
 use core::ops::Range;
 
-use crate::tls::Role;
-
-fn takes(role: Role, content_type: ContentType, version: RecordVersion) -> bool {
-    match role {
-        Role::Server if content_type != ContentType::Alert => version.before_server_hello(),
-        Role::Client | Role::Server => version.opening(),
-    }
-}
-
 /// What opens the peer's records, and so what those records may be.
 enum ReadEpoch12 {
-    /// Before its hello was taken.
-    FirstFlight(Role),
     Plaintext,
     /// Its `ChangeCipherSpec` is due, which puts this key in use.
     ChangeDue(Box<RecordCrypter12>),
@@ -50,7 +39,7 @@ enum ReadEpoch12 {
 impl ReadEpoch12 {
     fn crypter_mut(&mut self) -> Option<&mut RecordCrypter12> {
         match self {
-            Self::FirstFlight(_) | Self::Plaintext | Self::ChangeDue(_) => None,
+            Self::Plaintext | Self::ChangeDue(_) => None,
             Self::Finishing(key) | Self::Application(key) => Some(key),
         }
     }
@@ -58,36 +47,32 @@ impl ReadEpoch12 {
     fn is_keyed(&self) -> bool {
         matches!(self, Self::Finishing(_) | Self::Application(_))
     }
-
-    fn check_version(
-        &self,
-        content_type: ContentType,
-        version: RecordVersion,
-    ) -> Result<(), Error> {
-        match self {
-            Self::FirstFlight(rule) if takes(*rule, content_type, version) => Ok(()),
-            Self::FirstFlight(_) => Err(VersionFault::OpeningRecord.into()),
-            _ if version.tls12() => Ok(()),
-            _ => Err(RecordRule::Version.into()),
-        }
-    }
 }
 
 /// The TLS 1.2 record layer of one connection.
 pub(crate) struct Records12 {
+    role: Role,
     pub(super) io: RecordBuffers,
     /// Our protection, once our own `ChangeCipherSpec` is out.
     write: Option<Box<RecordCrypter12>>,
     read: ReadEpoch12,
     /// The first byte of a two-byte alert split across records.
     alert_level: Option<AlertLevel>,
-    /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
-    sent_close_notify: bool,
     received_close_notify: bool,
     /// We have answered a request to renegotiate. There is one answer in the life of a
     /// connection, so that a peer that goes on asking cannot make us queue without bound.
     declined_renegotiation: bool,
     limits: crate::tls::limits::RecordLimits,
+}
+
+/// RFC 5246 §7.4.1.1 excludes a HelloRequest during the handshake
+/// from both the state machine and the transcript.
+pub(super) fn hello_request(message: super::engine::Received<'_>) -> Result<bool, Error> {
+    if message.name() != crate::tls::HandshakeMessage::HelloRequest {
+        return Ok(false);
+    }
+    crate::tls::codec::handshake12::empty(message.name(), message.body())?;
+    Ok(true)
 }
 
 impl Records12 {
@@ -99,34 +84,16 @@ impl Records12 {
         self.limits
     }
 
-    pub(super) fn of_client() -> Self {
-        Self::new(Role::Server)
-    }
-
-    pub(super) fn of_server(io: RecordBuffers) -> Self {
-        Self {
-            io,
-            ..Self::new(Role::Client)
-        }
-    }
-
-    fn new(peer: Role) -> Self {
+    pub(super) fn new(role: Role, io: RecordBuffers) -> Self {
         Records12 {
-            io: RecordBuffers::default(),
+            role,
+            io,
             write: None,
-            read: ReadEpoch12::FirstFlight(peer),
+            read: ReadEpoch12::Plaintext,
             alert_level: None,
-            sent_close_notify: false,
             received_close_notify: false,
             declined_renegotiation: false,
             limits: Default::default(),
-        }
-    }
-
-    /// The peer's hello was taken, so the version is settled.
-    pub(super) fn hello_received(&mut self) {
-        if matches!(self.read, ReadEpoch12::FirstFlight(_)) {
-            self.read = ReadEpoch12::Plaintext;
         }
     }
 
@@ -165,37 +132,18 @@ impl Records12 {
     /// Sends our `ChangeCipherSpec` and protects everything after it under
     /// `write`.
     pub(super) fn change_write_key(&mut self, write: Box<RecordCrypter12>) -> Result<(), Error> {
-        self.emit_plain(ContentType::ChangeCipherSpec, &[0x01]);
-        if self.check_write_error().is_ok() {
-            self.write = Some(write);
-        }
-        self.check_write_error()
+        self.io.output.plain(ContentType::ChangeCipherSpec, &[1])?;
+        self.write = Some(write);
+        Ok(())
     }
 
     /// Answers a request to renegotiate with a warning (RFC 5746 §4.2), once, and passes over
     /// it after that.
     pub(super) fn decline_renegotiation(&mut self) -> Result<(), Error> {
-        if core::mem::replace(&mut self.declined_renegotiation, true) {
+        if self.sent_close_notify() || core::mem::replace(&mut self.declined_renegotiation, true) {
             return Ok(());
         }
         self.emit_alert(Alert::warning(AlertDescription::NoRenegotiation))
-    }
-
-    /// Frames `payload` unprotected, in records of at most 2^14 bytes.
-    fn emit_plain(&mut self, ct: ContentType, payload: &[u8]) {
-        if self.check_write_error().is_err() {
-            return;
-        }
-        for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            if let Err(error) = self
-                .io
-                .output
-                .append(|out| write_record(out, ct, ProtocolVersion::TLSv1_2, chunk))
-            {
-                self.io.output.fail(error);
-                break;
-            }
-        }
     }
 
     /// Protects `payload` (one fragment) under the write key and frames it.
@@ -213,10 +161,6 @@ impl Records12 {
 
     /// Queues an alert, protected once our write key is in.
     fn emit_alert(&mut self, alert: Alert) -> Result<(), Error> {
-        // RFC 5246 §7.2.1: nothing follows our own close_notify.
-        if self.sent_close_notify {
-            return Ok(());
-        }
         if self.write.is_some() {
             let slot = if alert.level == AlertLevel::Fatal
                 || alert.description == AlertDescription::CloseNotify
@@ -227,8 +171,7 @@ impl Records12 {
             };
             self.protect(ContentType::Alert, &alert.encode(), slot)
         } else {
-            self.emit_plain(ContentType::Alert, &alert.encode());
-            self.check_write_error()
+            self.io.output.plain(ContentType::Alert, &alert.encode())
         }
     }
 
@@ -254,6 +197,14 @@ impl Records12 {
         Ok(frag.start + r.start..frag.start + r.end)
     }
 
+    fn allow_record(&self, kind: ContentType) -> Result<(), Error> {
+        self.io.hs_pending.allow_record(kind)?;
+        if kind != ContentType::Alert && self.alert_level.is_some() {
+            return Err(RecordRule::AlertInterrupted.into());
+        }
+        Ok(())
+    }
+
     /// The peer's `ChangeCipherSpec`: exactly `[0x01]`, once (RFC 5246 §7.1), and only when all
     /// that is left is its Finished. RFC 5246 §6.2.1: no handshake message spans the key
     /// change, so nothing read in plaintext may be left half-assembled.
@@ -274,12 +225,7 @@ impl Records12 {
                 RecordRule::ChangeCipherSpecTurn.into()
             });
         };
-        if !self.io.hs_pending.is_empty() {
-            return Err(RecordRule::HandshakeInterrupted.into());
-        }
-        if self.alert_level.is_some() {
-            return Err(RecordRule::AlertInterrupted.into());
-        }
+        self.allow_record(ContentType::ChangeCipherSpec)?;
         self.read = ReadEpoch12::Finishing(key);
         self.io.budget.control()
     }
@@ -320,6 +266,18 @@ impl Records12 {
     }
 }
 
+impl Writer for Records12 {
+    fn output(&self) -> &Output {
+        &self.io.output
+    }
+    fn output_mut(&mut self) -> &mut Output {
+        &mut self.io.output
+    }
+    fn write_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        self.emit_alert(alert)
+    }
+}
+
 impl RecordLayer for Records12 {
     fn io(&self) -> &RecordBuffers {
         &self.io
@@ -327,6 +285,21 @@ impl RecordLayer for Records12 {
 
     fn io_mut(&mut self) -> &mut RecordBuffers {
         &mut self.io
+    }
+
+    fn post_handshake(&mut self, message: super::engine::Received<'_>) -> Result<(), Error> {
+        use crate::tls::HandshakeMessage as M;
+        match (self.role, message.name()) {
+            (Role::Client, M::HelloRequest) => {
+                crate::tls::codec::handshake12::empty(M::HelloRequest, message.body())?;
+            }
+            (Role::Server, M::ClientHello) => {}
+            (Role::Server, M::HelloRequest) => {
+                return Err(ProtocolFault::HelloRequestFromClient.into());
+            }
+            (_, other) => return Err(ProtocolFault::AfterFinished(other).into()),
+        }
+        self.decline_renegotiation()
     }
 
     fn reads_application(&self) -> bool {
@@ -339,7 +312,7 @@ impl RecordLayer for Records12 {
 
     fn emit_handshake(&mut self, message: &[u8]) -> Result<(), Error> {
         if self.write.is_none() {
-            self.emit_plain(ContentType::Handshake, message);
+            return self.io.output.plain(ContentType::Handshake, message);
         } else if let Err(error) = self.emit_encrypted(ContentType::Handshake, message) {
             self.io.output.fail(error);
         }
@@ -353,10 +326,7 @@ impl RecordLayer for Records12 {
     ///
     /// The peer's `close_notify` ends our side as well (RFC 5246 §7.2.1).
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.check_write_error()?;
-        if self.sent_close_notify || self.reply_required() {
-            return Err(Error::InappropriateState);
-        }
+        self.application_writable()?;
         let cap = self.limits.send.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
             l.send_cap(ProtocolVersion::TLSv1_2)
         });
@@ -380,35 +350,8 @@ impl RecordLayer for Records12 {
         self.emit_encrypted(ContentType::ApplicationData, data)
     }
 
-    fn send_close_notify(&mut self) -> Result<(), Error> {
-        self.check_write_error()?;
-        if !self.sent_close_notify {
-            self.emit_alert(Alert::warning(AlertDescription::CloseNotify))
-                .inspect_err(|error| {
-                    self.io.output.fail(error.clone());
-                })?;
-            self.sent_close_notify = true;
-        }
-        Ok(())
-    }
-
-    fn send_alert(&mut self, description: AlertDescription) -> AlertOutcome {
-        if self.sent_close_notify {
-            return AlertOutcome::Suppressed;
-        }
-        let result = self.emit_alert(Alert::fatal(description));
-        match result {
-            Ok(()) => AlertOutcome::Queued,
-            Err(_) => AlertOutcome::Failed,
-        }
-    }
-
     fn alert_for(error: &Error) -> AlertDescription {
         error.alert_tls12()
-    }
-
-    fn sent_close_notify(&self) -> bool {
-        self.sent_close_notify
     }
 
     fn reply_required(&self) -> bool {
@@ -426,10 +369,8 @@ impl RecordLayer for Records12 {
     /// nothing to re-read.
     fn next_message(&mut self, at: Inbound) -> Result<Option<Incoming>, Error> {
         loop {
-            // A complete buffered handshake message takes priority.
-            if let Some(msg) = self.io.hs_pending.pop(at.certificate)? {
-                self.io.budget.control()?;
-                return Ok(Some(Incoming::Handshake(msg)));
+            if let Some(incoming) = self.take_message(at)? {
+                return Ok(Some(incoming));
             }
 
             // Only protected records have room for ciphertext expansion.
@@ -448,7 +389,9 @@ impl RecordLayer for Records12 {
             else {
                 return Ok(None);
             };
-            self.read.check_version(content_type, version)?;
+            if !version.tls12() {
+                return Err(RecordRule::Version.into());
+            }
             // The header is the AAD; the fragment is decrypted where it is.
             let frag = self.io.in_off + RECORD_HEADER_LEN..self.io.in_off + len;
             self.io.in_off += len;
@@ -460,6 +403,7 @@ impl RecordLayer for Records12 {
                     // record, so a handshake record is opened when a read
                     // key is in and taken as it is before.
                     let plain = self.open(&header, frag)?;
+                    self.allow_record(content_type)?;
                     // RFC 5246 §6.2.1 / RFC 8446 §5.1: no zero-length
                     // handshake fragments, protected or not.
                     if plain.is_empty() {
@@ -476,6 +420,7 @@ impl RecordLayer for Records12 {
                         return Err(RecordRule::ApplicationDataWithoutKey.into());
                     }
                     let plain = self.open(&header, frag)?;
+                    self.allow_record(content_type)?;
                     // The peer is not authenticated yet, so nobody is ever shown this.
                     if !self.reads_application() {
                         return Err(RecordRule::EarlyApplicationData.into());
@@ -487,6 +432,7 @@ impl RecordLayer for Records12 {
                 }
                 ContentType::Alert => {
                     let plain = self.open(&header, frag)?;
+                    self.allow_record(content_type)?;
                     return Ok(Some(Incoming::Alerts(self.alerts(plain, at.phase)?)));
                 }
                 ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
@@ -517,7 +463,7 @@ mod tests {
         for flight in [false, true] {
             let mut write = key();
             write.fail_seals_for_test();
-            let mut records = Records12::of_client();
+            let mut records = Records12::new(Role::Client, RecordBuffers::default());
             records.write = Some(write);
             assert_eq!(records.emit_encrypted(data, &long), length);
             assert_eq!(records.send_application_data(b"x"), seal);
@@ -533,7 +479,7 @@ mod tests {
             assert!(records.io.write_tls().is_empty());
         }
 
-        let mut records = Records12::of_client();
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
         records.write = Some(key());
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
         records.io.output.buffer().resize(full, 0);
@@ -567,7 +513,7 @@ mod tests {
         ] {
             let mut write = key();
             write.set_seq_for_test(cap - 1);
-            let mut records = Records12::of_client();
+            let mut records = Records12::new(Role::Client, RecordBuffers::default());
             records.write = Some(write);
             let result = records.emit_alert(alert);
             if closing {
@@ -588,7 +534,7 @@ mod tests {
         write.set_seq_for_test(
             crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
         );
-        let mut records = Records12::of_client();
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
         records.write = Some(write);
 
         let full = Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
@@ -597,7 +543,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(records.send_close_notify(), full);
             assert_eq!(records.check_write_error(), full);
-            assert!(!records.sent_close_notify);
+            assert!(!records.sent_close_notify());
             assert!(records.io.write_tls().is_empty());
         }
     }
@@ -614,7 +560,7 @@ mod tests {
             phase: crate::tls::codec::ReceivePhase::Handshaking,
         };
         let outcome = |read, before: &[u8], body: u8| {
-            let mut records = Records12::of_client();
+            let mut records = Records12::new(Role::Client, RecordBuffers::default());
             records.read = read;
             records.io.feed(before);
             records.io.feed(&[20, 3, 3, 0, 1, body]);
@@ -624,16 +570,15 @@ mod tests {
             (done, records.check_changed().is_ok())
         };
         let refused = |rule: RecordRule| Err(rule.into());
-        let first = || ReadEpoch12::FirstFlight(Role::Server);
+
         for (read, wrong, right) in [
-            (first(), Content, Turn),
             (ReadEpoch12::Plaintext, Content, Turn),
             (ReadEpoch12::Application(key()), Turn, Turn),
         ] {
             let again = match &read {
                 ReadEpoch12::Application(_) => ReadEpoch12::Application(key()),
                 ReadEpoch12::Plaintext => ReadEpoch12::Plaintext,
-                _ => first(),
+                _ => unreachable!(),
             };
             assert_eq!(outcome(read, &[], 2), (refused(wrong), false));
             assert_eq!(outcome(again, &[], 1), (refused(right), false));
@@ -653,7 +598,7 @@ mod tests {
     /// Half an alert is not a message that is passed over, so it cannot span the change either.
     #[test]
     fn an_alert_does_not_span_the_change_of_keys() {
-        let mut records = Records12::of_client();
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
         records.read = ReadEpoch12::ChangeDue(key());
         records.io.feed(&[21, 3, 3, 0, 1, 1, 20, 3, 3, 0, 1, 1]);
         let at = Inbound {
@@ -673,10 +618,8 @@ mod tests {
     #[test]
     fn epochs_are_entered_in_order() {
         let state = Err(Error::Internal(InternalFault::RecordEpoch));
-        let mut records = Records12::of_client();
-        assert_eq!(records.expect_change(key()), state);
-        assert_eq!(records.open_application(), state);
-        records.hello_received();
+        let mut records = Records12::new(Role::Client, RecordBuffers::default());
+
         assert_eq!(records.open_application(), state);
         assert_eq!(records.expect_change(key()), Ok(()));
         assert_eq!(records.expect_change(key()), state);
