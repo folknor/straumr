@@ -59,7 +59,7 @@ impl fmt::Display for LocalOp {
 /// that is known to quote nobody. The payload is there for who asks
 /// with `get_ref()`.
 #[derive(Clone)]
-pub struct IoCause(Arc<io::Error>);
+pub struct IoCause(pub(crate) Arc<io::Error>);
 
 impl From<io::Error> for IoCause {
     fn from(error: io::Error) -> Self {
@@ -1260,7 +1260,7 @@ impl Error {
 
     pub(crate) fn worker_capacity(
         role: straumr_diagnostics::ThreadRole,
-        full: straumr_diagnostics::process::Full,
+        full: straumr_base::Full,
     ) -> Self {
         Self::WorkerCapacity {
             role,

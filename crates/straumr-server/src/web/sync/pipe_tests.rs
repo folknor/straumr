@@ -6,10 +6,10 @@ use straumr_test_support::watched;
 
 #[test]
 fn guide_worker_limits() {
-    assert_eq!(Permits::default().limit.load(Ordering::Relaxed), 256);
+    assert_eq!(Permits::default().0.limit(), 256);
     let shared = Workers::shared();
-    assert_eq!(shared.permits.limit.load(Ordering::Relaxed), 256);
-    assert!(Arc::ptr_eq(&shared.permits, &Workers::shared().permits));
+    assert_eq!(shared.permits.0.limit(), 256);
+    assert!(Arc::ptr_eq(&shared.permits.0, &Workers::shared().permits.0));
 }
 
 /// The ends of a pipe that nobody runs a job for.
@@ -103,7 +103,7 @@ fn a_worker_that_is_done_waits_for_nobody() {
     for case in 0..3 {
         let (tx, end) = async_channel::bounded(1);
         let (out, mut reader) = ends(None, Reading::new(None), end);
-        let permit = Arc::new(Permits::new(1)).permit().unwrap();
+        let permit = Permits::new(1).permit().unwrap();
         let worker = std::thread::spawn(move || {
             let owing = Whose::default().owing();
             perform(tx, permit, owing, Phase::Response, out, |out| {

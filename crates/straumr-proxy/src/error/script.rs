@@ -280,7 +280,7 @@ impl fmt::Display for WpadFailure {
             Self::Lease(why) => write!(
                 f,
                 "the DHCP lease cannot be read ({}: {why})",
-                SettingsHelper::Nmcli
+                SettingsHelper::LEASE
             ),
             Self::Domain { file, cause } => {
                 f.write_str("the domain of this host cannot be read (")?;

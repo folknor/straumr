@@ -26,7 +26,7 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::pin;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::task::{Context, Poll, Waker};
@@ -35,7 +35,7 @@ use std::time::Duration;
 use std::time::Instant;
 use straumr_base::{RankedGuard, Signal};
 
-use straumr_diagnostics::process::Reaper;
+use straumr_diagnostics::process::{Next, ProcessEnd, Supervised, blocking};
 use straumr_time::{Clock, Deadline, Sleeper, SystemClock, Watched};
 
 use super::{Launch, Prepared, connect_expired};
@@ -352,7 +352,7 @@ impl Shared {
             state.end_is_told = end.is_some();
         });
         if let Some(end) = end {
-            end.wait();
+            let _wake = end.wait();
             self.tell(|state| state.end_is_told = false);
         }
     }
@@ -395,42 +395,34 @@ impl Shared {
     /// Collect the child's stderr into `tail` until it ends, which is news, or the session
     /// stops. A quiet session costs no wake-ups, however long a `ProxyCommand` descendant
     /// keeps stderr open, and one that goes on writing does not hold up the stop.
-    #[cfg(unix)]
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
-        let mut buf = [0; crate::limits::STDERR_BUFFER];
-        while let Some(read) = self.attempt(|state| state.stop, || stderr.read_pipe(&mut buf)) {
-            if crate::process::record(tail, &buf, read) == crate::process::CollectionStep::Stop {
-                return self.tell(|_| {});
+        use straumr_diagnostics::process::output::{CollectionStep, drain};
+        #[cfg(unix)]
+        let read = |buf: &mut [u8]| self.attempt(|state| state.stop, || stderr.read_pipe(buf));
+        // Windows anonymous pipes cannot be waited on beside a stop event.
+        #[cfg(windows)]
+        let mut backoff = straumr_diagnostics::process::output::PipePoll::default();
+        #[cfg(windows)]
+        let read = |buf: &mut [u8]| loop {
+            let read = self.attempt(|state| state.stop, || stderr.read(buf).map_err(Into::into))?;
+            let Some(delay) = backoff.delay(read.as_ref().err().map(crate::LocalFault::kind))
+            else {
+                return Some(read);
+            };
+            let state = self.lock();
+            if state.stop {
+                return None;
             }
-        }
-    }
-
-    /// Collect the child's stderr into `tail` until it ends, which is news, or the session
-    /// stops.
-    ///
-    /// An anonymous pipe has no overlapped reads to wait on beside a stop event,
-    /// and a blocking read cannot be cancelled without a race, so this peeks and
-    /// waits a while between tries.
-    #[cfg(windows)]
-    fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
-        let mut buf = [0; crate::limits::STDERR_BUFFER];
-        let mut backoff = crate::process::StderrPoll::default();
-        while let Some(read) = self.attempt(
-            |state| state.stop,
-            || stderr.read(&mut buf).map_err(Into::into),
-        ) {
-            if let Some(delay) = backoff.delay(read.as_ref().err().map(crate::LocalFault::kind)) {
-                let state = self.lock();
-                if state.stop {
-                    return;
-                }
-                // real-time: the pipe tells nobody that it has something.
-                drop(self.changed.wait_timeout(state, delay));
-                continue;
-            }
-            if crate::process::record(tail, &buf, read) == crate::process::CollectionStep::Stop {
-                return self.tell(|_| {});
-            }
+            // real-time: the pipe tells nobody that it has something.
+            drop(self.changed.wait_timeout(state, delay));
+        };
+        if drain(
+            &mut [0; crate::limits::STDERR_BUFFER],
+            read,
+            |buf, result| crate::process::record(tail, buf, result),
+        ) == CollectionStep::Stop
+        {
+            self.tell(|_| {});
         }
     }
 }
@@ -467,18 +459,17 @@ type IoThreads<R, W> = (SyncSender<R>, SyncSender<(W, Option<ProcessEnd>)>);
 #[cfg(unix)]
 type Stderr = ChildPipe<std::process::ChildStderr>;
 #[cfg(windows)]
-type Stderr = crate::windows_pipe::ProcessStderr;
+type Stderr = straumr_diagnostics::process::ProcessStderr;
 
 struct Process {
-    child: Child,
+    child: Supervised,
     stderr: Arc<KnownLock<ProcessFailure>>,
-    reaper: Reaper,
 }
 
 impl Process {
     /// Look at the process and at what is known of it.
     fn observe(&mut self) -> RankedGuard<'_, ProcessFailure> {
-        crate::process::observe(&self.stderr, || self.child.try_wait())
+        crate::process::observe(&self.stderr, || self.child.observe())
     }
 }
 
@@ -738,36 +729,43 @@ impl Pipes {
         deadline: Deadline,
         wait: impl Fn(&ProcessFailure) -> crate::process::WaitFor,
     ) -> crate::transport::Close {
-        let mut backoff = crate::process::Backoff::default();
-        loop {
-            self.sleeper.begin();
-            let mut state = self.shared.lock();
-            state.news = false;
-            let told = state.end_is_told;
-            drop(state);
-            // Behind that, so whatever this does not see yet is told.
-            let Some(process) = &mut self.process else {
-                return crate::transport::Close::Finished;
-            };
-            let known = process.observe();
-            let observed = wait(&known).observed(&known);
-            // Then only the end of its standard error is missing, which is always told.
-            let ended = known.has_ended();
-            drop(known);
-            if let Some(outcome) =
-                observed.outcome(crate::transport::deadline_poll(deadline, self.now()))
-            {
-                return outcome;
-            }
-            self.wait(
-                deadline,
+        blocking(
+            self,
+            |pipes| {
+                pipes.sleeper.begin();
+                let mut state = pipes.shared.lock();
+                state.news = false;
+                let told = state.end_is_told;
+                drop(state);
+                // Behind that, so whatever this does not see yet is told.
+                let Some(process) = &mut pipes.process else {
+                    return Next::Done(crate::transport::Close::Finished);
+                };
+                let known = process.observe();
+                let observed = wait(&known).observed(&known);
+                // Then only the end of its standard error is missing, which is always told.
+                let ended = known.has_ended();
+                drop(known);
+                if let Some(outcome) = observed.outcome(crate::transport::deadline_poll(
+                    deadline,
+                    pipes.sleeper.now(),
+                )) {
+                    return Next::Done(outcome);
+                }
                 if told || ended {
-                    straumr_time::Timeout::Off
+                    Next::Notified
                 } else {
-                    straumr_time::Timeout::After(backoff.next())
-                },
-            );
-        }
+                    Next::Poll
+                }
+            },
+            |pipes, delay| {
+                pipes.wait(
+                    deadline,
+                    delay.map_or(straumr_time::Timeout::Off, straumr_time::Timeout::After),
+                );
+                std::ops::ControlFlow::Continue(())
+            },
+        )
     }
 }
 
@@ -801,12 +799,9 @@ impl ProcessLink for Pipes {
             }
         }
     }
-    fn relinquish(&mut self) {
-        drop(self.process.take());
-    }
     fn reap(&mut self) -> Option<StopFailure> {
         let process = self.process.take()?;
-        crate::process::stop(process.reaper, process.child, self.shared.session)
+        crate::process::stop(process.child, self.shared.session)
     }
 }
 
@@ -959,10 +954,9 @@ fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
         Err(io::ErrorKind::WouldBlock.into())
     } else {
         // Descendants and foreign readers can hold a pipe indefinitely.
-        static WORKERS: straumr_diagnostics::process::Capacity =
-            straumr_diagnostics::process::Capacity::new(1024);
+        static WORKERS: straumr_base::Capacity = straumr_base::Capacity::new(1024);
         let place = WORKERS
-            .reserve()
+            .take()
             .map_err(|full| Error::worker_capacity(role, full))?;
         straumr_diagnostics::NamedThread::new(role).spawn(move || {
             let _place = place;
@@ -1112,23 +1106,22 @@ impl Sftp {
         {
             return Err(connect_expired(Some(session), options.connect_timeout));
         }
-        let child = command
-            .spawn()
+        let (child, streams) = reaper
+            .spawn(
+                &mut command,
+                straumr_diagnostics::ProcessOwner::SftpSession(session),
+                None,
+            )
             .map_err(|source| crate::process::spawn_error(source, program_choice))?;
-        let pid = crate::process::ProcessId(child.id());
+        let pid = child.id();
         // From here `pipes` owns the child: an error below stops it.
         pipes.messages = Some(Arc::clone(&tail));
-        let child = &mut pipes
-            .process
-            .insert(Process {
-                child,
-                stderr: Arc::clone(&tail),
-                reaper,
-            })
-            .child;
+        pipes.process = Some(Process {
+            child,
+            stderr: Arc::clone(&tail),
+        });
         tail.lock().bind(diagnostics.bind(pid));
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (stdin, stdout, stderr) = (streams.stdin, streams.stdout, streams.stderr);
         // Release the rendered environment and redirected handles before login.
         // A caller's captures can panic on drop, so the child is already guarded.
         drop(command);
@@ -1160,7 +1153,7 @@ impl Sftp {
         #[cfg(all(unix, not(target_os = "linux")))]
         drop(wake);
         #[cfg(windows)]
-        let stderr = stderr.map(crate::windows_pipe::ProcessStderr::from_child);
+        let stderr = stderr.map(straumr_diagnostics::process::ProcessStderr::from_child);
         if let (Some(collector), Some(stderr)) = (collector, stderr) {
             give(&collector, stderr)?;
         }

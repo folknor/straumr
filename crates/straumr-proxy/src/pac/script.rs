@@ -50,15 +50,15 @@ const ENTRY_POINT: &str = "FindProxyForURL";
 /// How many threads there can be at once.
 struct Capacity {
     /// Each script keeps its place until its thread ends, which is after it was dropped.
-    scripts: async_lock::Semaphore,
+    scripts: straumr_base::Capacity,
     /// A timed-out lookup retains its permit until the system resolver returns.
-    lookups: async_lock::Semaphore,
+    lookups: straumr_base::Capacity,
 }
 impl Capacity {
     const fn new(scripts: usize, lookups: usize) -> Self {
         Self {
-            scripts: async_lock::Semaphore::new(scripts),
-            lookups: async_lock::Semaphore::new(lookups),
+            scripts: straumr_base::Capacity::new(scripts),
+            lookups: straumr_base::Capacity::new(lookups),
         }
     }
     fn of_process() -> &'static Self {

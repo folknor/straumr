@@ -7,6 +7,7 @@ pub mod ambient;
 pub mod base64;
 #[doc(hidden)]
 pub mod calendar;
+mod capacity;
 mod causes;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -52,6 +53,7 @@ pub mod wipe;
 struct ErrorsCrossThreads;
 
 mod count;
+pub use capacity::{Capacity, Full, Lease, Permit};
 pub use causes::WithCauses;
 pub use count::{BadCount, Transfer};
 #[doc(hidden)]

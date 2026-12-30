@@ -1,10 +1,11 @@
 //! Collecting the standard error of a process.
 
 use crate::locks::KnownLock;
+#[cfg(test)]
 use std::io;
 use std::sync::Arc;
 
-use ::tokio::io::{AsyncRead, AsyncReadExt};
+use ::tokio::io::AsyncRead;
 
 use crate::process::ProcessFailure;
 
@@ -14,93 +15,16 @@ use crate::process::ProcessFailure;
 /// read is followed by a turn for the others, for the limits of the session and for an
 /// abort of this task. Tokio's own budget would let many reads pass before that, and
 /// what is read can hold thousands of lines to look at.
-pub(super) async fn collect(
-    mut stderr: impl AsyncRead + Unpin,
-    tail: Arc<KnownLock<ProcessFailure>>,
-) {
+pub(super) async fn collect(stderr: impl AsyncRead + Unpin, tail: Arc<KnownLock<ProcessFailure>>) {
     let mut buf = [0; crate::limits::STDERR_BUFFER];
-    loop {
-        let read = stderr.read(&mut buf).await;
-        let interrupted = matches!(&read, Err(error) if error.kind() == io::ErrorKind::Interrupted);
-        if !interrupted
-            && crate::process::record(&tail, &buf, read.map_err(Into::into))
-                == crate::process::CollectionStep::Stop
-        {
-            return;
-        }
-        ::tokio::task::yield_now().await;
-    }
+    straumr_diagnostics::process::output::drain_async(stderr, &mut buf, |buf, read| {
+        crate::process::record(&tail, buf, read.map_err(Into::into))
+    })
+    .await;
 }
 
 #[cfg(any(windows, test))]
-pub(super) use polled::Polled;
-
-#[cfg(any(windows, test))]
-mod polled {
-    use std::io::{self, Read};
-    use std::pin::Pin;
-    use std::task::{Context, Poll, ready};
-
-    use ::tokio::io::{AsyncRead, ReadBuf};
-    use ::tokio::time::Sleep;
-
-    use crate::process::StderrPoll;
-
-    /// A reader that says `WouldBlock` and cannot say when to ask again. So it is
-    /// asked after a while.
-    ///
-    /// Reads that find something are not charged to Tokio's budget: whoever reads
-    /// in a loop has to yield.
-    pub(in crate::driver::tokio) struct Polled<R> {
-        reader: R,
-        backoff: StderrPoll,
-        pause: Option<Pin<Box<Sleep>>>,
-    }
-
-    impl<R> Polled<R> {
-        pub(in crate::driver::tokio) fn new(reader: R) -> Self {
-            Self {
-                reader,
-                backoff: StderrPoll::default(),
-                pause: None,
-            }
-        }
-    }
-
-    impl<R: Read + Unpin> AsyncRead for Polled<R> {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            loop {
-                if let Some(pause) = &mut this.pause {
-                    ready!(pause.as_mut().poll(cx));
-                    this.pause = None;
-                }
-                let result = this.reader.read(buf.initialize_unfilled());
-                if let Some(delay) = this
-                    .backoff
-                    .delay(result.as_ref().err().map(io::Error::kind))
-                {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "Windows pipe readiness follows runtime time independently of session limits."
-                    )]
-                    // real-time: how often to ask goes by the runtime, and no clock of a session tells of input.
-                    let pause = ::tokio::time::sleep(delay);
-                    this.pause = Some(Box::pin(pause));
-                    continue;
-                }
-                return Poll::Ready(result.map(|count| buf.advance(count)));
-            }
-        }
-    }
-}
+pub(super) use straumr_diagnostics::process::output::Polled;
 
 #[cfg(test)]
 mod tests {
@@ -110,7 +34,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use ::tokio::io::ReadBuf;
+    use ::tokio::io::{AsyncReadExt, ReadBuf};
     use ::tokio::time::Instant;
 
     use super::*;

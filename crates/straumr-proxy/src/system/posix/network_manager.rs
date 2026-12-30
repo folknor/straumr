@@ -72,11 +72,10 @@ pub(super) fn network_manager(output: &str) -> Option<SystemSettings> {
 // Both attempts spend the same cutoff captured by the caller.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub(super) fn active_proxy(
-    mut query: impl FnMut(&[&str]) -> Result<Option<Zeroizing<String>>>,
+    mut query: impl FnMut(Query<'_>) -> Result<Option<Zeroizing<String>>>,
 ) -> Result<Option<SystemSettings>> {
     let mut lookup = || {
-        let active = ["-g", "UUID", "connection", "show", "--active"];
-        let Some(uuids) = query(&active)? else {
+        let Some(uuids) = query(Query::Active)? else {
             return Ok(None);
         };
         let ids: Vec<_> = uuids
@@ -94,11 +93,7 @@ pub(super) fn active_proxy(
         // Keep the argument list small even on hosts with many profiles.
         for ids in ids.chunks(crate::tuning::NM_BATCH) {
             let candidates = if ids.len() > 1 {
-                let mut args = vec!["-g", "proxy.method", "connection", "show"];
-                for &id in ids {
-                    args.extend(["uuid", id]);
-                }
-                let Some(methods) = query(&args)? else {
+                let Some(methods) = query(Query::Methods(ids))? else {
                     return Ok(None);
                 };
                 // Recheck every profile individually on incomplete framing.
@@ -107,9 +102,7 @@ pub(super) fn active_proxy(
                 ids.to_vec()
             };
             for id in candidates {
-                let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
-                let args = ["-g", fields, "connection", "show", "uuid", id];
-                let Some(out) = query(&args)? else {
+                let Some(out) = query(Query::Profile(id))? else {
                     return Ok(None);
                 };
                 // One that has lost its settings since leaves it to the next. One that
@@ -121,17 +114,21 @@ pub(super) fn active_proxy(
         }
         Ok(None)
     };
-    let query = crate::SettingsHelper::Nmcli.query();
     let mut attempts = 1;
     loop {
         match lookup() {
             Err(
                 error @ crate::LookupError::SettingsProgram {
-                    program: crate::SettingsHelper::Nmcli,
-                    cause: crate::SettingsProgramFailure::Exit(Some(code)),
+                    cause: crate::SettingsProgramFailure::Vanished { helper, pid, code },
+                    ..
                 },
-            ) if query.exit(Some(code)) == straumr_diagnostics::ProxyHelperExit::Vanished => {
+            ) => {
                 if attempts >= crate::tuning::NM_ATTEMPTS {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyHelperFailed {
+                        helper,
+                        pid,
+                        code
+                    });
                     return Err(error);
                 }
                 attempts += 1;

@@ -1,12 +1,11 @@
 //! The settings that GNOME, MATE and others share, and those of KDE and
 //! NetworkManager.
+use super::query::Query;
 use super::{Origin, PacSource, SystemSettings};
 use crate::RouteSlot;
 use crate::{Bypass, Dialect, LookupResult as Result};
 use std::collections::BTreeMap;
 use straumr_crypto::Zeroizing;
-#[cfg(all(unix, not(target_os = "macos")))]
-use straumr_diagnostics::{Event, report};
 
 mod gnome;
 mod kde;
@@ -21,7 +20,8 @@ use crate::input::DesktopEnvironment;
 use crate::input::kde_variables;
 use crate::input::{Desktop, KdeEnvironment};
 #[cfg(all(unix, not(target_os = "macos")))]
-static KDE_READS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::files::READERS);
+static KDE_READS: straumr_base::Capacity =
+    straumr_base::Capacity::new(crate::tuning::files::READERS);
 
 /// Every `kioslaverc` in these directories. They are read on a thread that may be
 /// left behind, since nothing interrupts the read of a file whose server is gone.
@@ -84,8 +84,8 @@ pub(crate) fn read(
     env: &DesktopEnvironment,
     helpers: &super::HelperEnvironment,
 ) -> Result<Option<SystemSettings>> {
-    read_with(end, env, |helper, program, args, end| {
-        super::process::execute(helper, helpers, program, args, end)
+    read_with(end, env, |query, end| {
+        super::process::execute(query, helpers, end)
     })
 }
 
@@ -94,52 +94,26 @@ fn read_with(
     end: &straumr_time::Cutoff,
     env: &DesktopEnvironment,
     execute: impl Fn(
-        straumr_diagnostics::HelperInvocation,
-        crate::SettingsHelper,
-        &[&str],
+        Query<'_>,
         &straumr_time::Cutoff,
-    ) -> super::process::Output,
+    )
+        -> std::result::Result<Option<Zeroizing<String>>, crate::SettingsProgramFailure>,
 ) -> Result<Option<SystemSettings>> {
-    let last = std::cell::Cell::new(None);
-    let run = |program: crate::SettingsHelper, args: &[&str]| {
-        let query = program.query();
-        let helper = straumr_diagnostics::HelperInvocation::new(query);
-        let done = execute(helper, program, args, end);
-        last.set(
-            done.as_ref()
-                .ok()
-                .and_then(|out| out.as_ref())
-                .map(|(_, _, pid)| (helper, *pid)),
-        );
-        super::process::classify(helper, done)
-            .map_err(|cause| crate::LookupError::SettingsProgram { program, cause })
+    let run = |query: Query<'_>| {
+        execute(query, end).map_err(|cause| crate::LookupError::SettingsProgram {
+            program: query.program(),
+            cause,
+        })
     };
     let gnome = || {
-        let args = ["list-recursively", SCHEMA];
-        let output = run(crate::SettingsHelper::Gsettings, &args)?;
+        let output = run(Query::Gnome)?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
     let kioslaverc = || {
         let values = read_kde(&env.config_dirs, end)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
-    let network = || {
-        let result = active_proxy(|args| run(crate::SettingsHelper::Nmcli, args));
-        if let Err(crate::LookupError::SettingsProgram {
-            cause: crate::SettingsProgramFailure::Exit(Some(code)),
-            ..
-        }) = &result
-            && let Some((helper, pid)) = last.get()
-            && helper.query.exit(Some(*code)) == straumr_diagnostics::ProxyHelperExit::Vanished
-        {
-            report!(Event::ProxyHelperFailed {
-                helper,
-                pid,
-                code: *code
-            });
-        }
-        result
-    };
+    let network = || active_proxy(run);
     choose(env.desktop, &gnome, &kioslaverc, &network)
 }
 

@@ -1,17 +1,18 @@
 //! Shared process failure and stderr collection.
 
 use std::io;
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
+#[cfg(test)]
 use std::time::Duration;
 #[cfg(feature = "tokio")]
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_base::{RankedGuard, panics::run_both};
-use straumr_diagnostics::ProcessOwner;
-use straumr_diagnostics::process::{Reaper, ReaperRefused, is_gone};
+use straumr_diagnostics::process::output::CollectionStep;
+use straumr_diagnostics::process::{End, Reaper, ReaperRefused, Supervised};
 
 use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
-use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, REAP_BACKOFF_PART, STDERR_TAIL};
+use crate::limits::STDERR_TAIL;
 use crate::locks::KnownLock;
 use crate::login::Login;
 #[cfg(test)]
@@ -26,7 +27,6 @@ pub(crate) trait ProcessLink {
     fn pipe_failure(&self) -> Option<PipeFailure>;
     fn diagnostics(&self) -> Option<&KnownLock<ProcessFailure>>;
     fn interrupt(&mut self);
-    fn relinquish(&mut self);
     fn reap(&mut self) -> Option<StopFailure>;
 
     fn last_words(&mut self) -> Failure {
@@ -42,15 +42,11 @@ pub(crate) trait ProcessLink {
     fn stop(&mut self) -> Option<StopFailure> {
         // Retire before waking the collector so deliberate cancellation
         // cannot look like a lost worker.
-        let disposition = self.diagnostics().map(retire);
-        self.interrupt();
-        match disposition? {
-            Disposition::Relinquish => {
-                self.relinquish();
-                None
-            }
-            Disposition::Reap => self.reap(),
+        if let Some(state) = self.diagnostics() {
+            retire(state);
         }
+        self.interrupt();
+        self.reap()
     }
 }
 
@@ -176,12 +172,6 @@ enum Phase {
     Retired,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Disposition {
-    Relinquish,
-    Reap,
-}
-
 /// Process outcome and bounded stderr collected independently by the driver.
 /// No Debug, which would show the output.
 pub(crate) struct ProcessFailure {
@@ -274,7 +264,7 @@ impl Drop for Worker {
                 #[cfg(feature = "tokio")]
                 Self::Watcher(state) => {
                     // observe publishes and wakes on a wait error.
-                    drop(observe(state, || Err(lost())));
+                    drop(observe(state, || Some(End::Failed(lost().into()))));
                 }
             }
         });
@@ -317,12 +307,6 @@ impl ObservationState {
             None
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CollectionStep {
-    Continue,
-    Stop,
 }
 
 /// Record a read of standard error, and return whether it was the last.
@@ -404,23 +388,23 @@ pub(crate) fn wake(state: &KnownLock<ProcessFailure>) {
 /// The observer is not, as in [`record`].
 pub(crate) fn observe(
     state: &KnownLock<ProcessFailure>,
-    look: impl FnOnce() -> io::Result<Option<ExitStatus>>,
+    look: impl FnOnce() -> Option<End>,
 ) -> RankedGuard<'_, ProcessFailure> {
     let mut known = state.lock();
     if known.has_ended() || known.phase != Phase::Running {
         return known;
     }
     match look() {
-        Ok(exit) => {
-            if let Some(exit) = exit {
-                known.observation = Termination::Exited(exit);
-            }
+        None => known,
+        Some(End::Exited(exit)) => {
+            known.observation = Termination::Exited(exit);
             known
         }
-        // Yield to the scheduler so cancellation and deadlines still run.
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => known,
-        Err(error) => {
-            let failure = PipeFailure::untold(PipeOp::Wait, error);
+        Some(End::Lost(error) | End::Failed(error)) => {
+            let failure = PipeFailure::from_fault(
+                PipeOp::Wait,
+                crate::LocalFault::Io(crate::error::IoCause(error)),
+            );
             known.observation = Termination::Failed(failure.clone());
             let session = known.session;
             // The watcher can unwind in the report before it reaches its final wake.
@@ -439,17 +423,8 @@ pub(crate) fn observe(
     }
 }
 
-/// From now on the process belongs to whoever cleans it up. Whether there is nothing to
-/// do for that, since a look has found that it [is gone](is_gone), which whoever looked tells.
-pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> Disposition {
-    let mut state = state.lock();
-    state.phase = Phase::Retired;
-    match &state.observation {
-        Termination::Failed(failure) if failure.source.as_io().is_some_and(is_gone) => {
-            Disposition::Relinquish
-        }
-        _ => Disposition::Reap,
-    }
+pub(crate) fn retire(state: &KnownLock<ProcessFailure>) {
+    state.lock().phase = Phase::Retired;
 }
 
 #[cfg(test)]
@@ -577,106 +552,6 @@ impl ProcessFailure {
     }
 }
 
-/// Why process observation switched to another backend. Counted once
-/// per failed setup or wait, never once per retry of the polling loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WatchFallback {
-    /// The kernel has no process descriptors.
-    Unsupported,
-    /// The host refused a process descriptor.
-    Denied,
-    /// The process or system descriptor limit was reached.
-    Exhausted,
-    /// Another error opening a descriptor.
-    Open,
-    /// The descriptor could not be made nonblocking.
-    Flags,
-    /// The runtime could not register the descriptor.
-    Registration,
-    /// Polling the descriptor failed.
-    Readiness,
-    /// The descriptor became readable before exit could be observed.
-    Early,
-    /// No Unix child signal subscription could be maintained.
-    Signal,
-}
-impl WatchFallback {
-    fn counter(self) -> &'static std::sync::atomic::AtomicUsize {
-        use std::sync::atomic::AtomicUsize;
-        static COUNTS: [AtomicUsize; WatchFallback::Signal as usize + 1] =
-            [const { AtomicUsize::new(0) }; WatchFallback::Signal as usize + 1];
-        &COUNTS[self as usize]
-    }
-    /// Process-wide count since startup, wrapping at the machine word size.
-    pub fn count(self) -> usize {
-        self.counter().load(std::sync::atomic::Ordering::Relaxed)
-    }
-    #[cfg(any(target_os = "linux", all(feature = "tokio", unix)))]
-    pub(crate) fn record(self) {
-        self.counter()
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn descriptor<T>(open: impl FnOnce() -> rustix::io::Result<T>) -> Result<T, WatchFallback> {
-    use rustix::io::Errno;
-    open().map_err(|error| match error {
-        Errno::NOSYS => WatchFallback::Unsupported,
-        Errno::PERM | Errno::ACCESS => WatchFallback::Denied,
-        Errno::MFILE | Errno::NFILE => WatchFallback::Exhausted,
-        _ => WatchFallback::Open,
-    })
-}
-
-/// Readiness only advises another observation. The process number can
-/// already have been reused, so always check again after opening.
-#[cfg(target_os = "linux")]
-pub(crate) fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
-    let pid = rustix::process::Pid::from_raw(pid.0.cast_signed()).ok_or(WatchFallback::Open)?;
-    descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
-}
-
-/// How often to ask whether a process has ended where nothing tells of it.
-pub(crate) struct Backoff(straumr_time::Backoff);
-
-impl Default for Backoff {
-    fn default() -> Self {
-        Self(straumr_time::Backoff::new(
-            REAP_BACKOFF_INITIAL,
-            REAP_BACKOFF_MAX,
-            REAP_BACKOFF_PART,
-        ))
-    }
-}
-
-impl Backoff {
-    pub(crate) fn next(&mut self) -> Duration {
-        self.0.pause()
-    }
-}
-
-/// A temporarily empty pipe backs off. An interruption says nothing about
-/// readiness and must not restart the delay.
-#[cfg(any(windows, all(feature = "tokio", test)))]
-#[derive(Default)]
-pub(crate) struct StderrPoll(Backoff);
-
-#[cfg(any(windows, all(feature = "tokio", test)))]
-impl StderrPoll {
-    pub(crate) fn delay(&mut self, kind: Option<io::ErrorKind>) -> Option<Duration> {
-        match kind {
-            Some(io::ErrorKind::WouldBlock) => Some(self.0.next()),
-            Some(io::ErrorKind::Interrupted) => None,
-            _ => {
-                self.0 = Backoff::default();
-                None
-            }
-        }
-    }
-}
-
 /// There is a thread that waits for the end of a process that was killed. Asked before one is
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {
@@ -697,12 +572,11 @@ fn reaper_failure(reason: ReaperRefused) -> crate::Error {
 
 /// Kill the process unless it has ended, and have it reaped. Returns the first error.
 pub(crate) fn stop(
-    reaper: Reaper,
-    child: Child,
+    child: Supervised,
     session: straumr_diagnostics::SessionId,
 ) -> Option<StopFailure> {
-    let pid = ProcessId(child.id());
-    let stopped = reaper.stop(child, None, ProcessOwner::SftpSession(session));
+    let pid = child.id();
+    let stopped = child.stop()?;
     if stopped.attempted() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested {
             session,
@@ -806,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_full_reaper_identifies_the_attempt_without_a_thread_error() {
-        use straumr_diagnostics::process::Full;
+        use straumr_base::Full;
         let id = crate::session::next_id();
         let error = reaper_failure(ReaperRefused::Full(Full { limit: 7 })).in_session(id);
         assert_eq!(error.session(), Some(id));
@@ -822,7 +696,8 @@ mod tests {
 
     #[test]
     fn a_full_worker_pool_is_not_a_child_limit() {
-        use straumr_diagnostics::{ThreadRole, process::Full};
+        use straumr_base::Full;
+        use straumr_diagnostics::ThreadRole;
         let error = crate::Error::worker_capacity(ThreadRole::Read, Full { limit: 3 });
         assert_eq!(error.to_string(), "all 3 blocking worker places in use");
         assert!(matches!(
@@ -833,19 +708,6 @@ mod tests {
                 ..
             } if limit.get() == 3
         ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn descriptor_failures_select_a_reason_without_a_host_prerequisite() {
-        use rustix::io::Errno;
-        for (error, reason) in [
-            (Errno::NOSYS, WatchFallback::Unsupported),
-            (Errno::PERM, WatchFallback::Denied),
-            (Errno::MFILE, WatchFallback::Exhausted),
-        ] {
-            assert_eq!(descriptor::<()>(|| Err(error)), Err(reason));
-        }
     }
 
     #[test]
@@ -984,13 +846,13 @@ mod tests {
         let state = KnownLock::new(ProcessFailure::default());
         clock.advance(Duration::from_secs(1));
         let late = crate::transport::deadline_poll(until, clock.time());
-        let waiting = observe(&state, || Err(io::ErrorKind::Interrupted.into()));
+        let waiting = observe(&state, || None);
         assert!(matches!(
             WaitFor::Exit.observed(&waiting).outcome(late),
             Some(Close::Expired)
         ));
         drop(waiting);
-        let exited = observe(&state, || Ok(Some(ExitStatus::default())));
+        let exited = observe(&state, || Some(End::Exited(ExitStatus::default())));
         assert!(matches!(
             WaitFor::Exit.observed(&exited).outcome(late),
             Some(Close::Finished)
@@ -1002,20 +864,24 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_observation_is_retried_on_the_next_turn() {
+    fn pending_observation_is_retried_until_retirement() {
         let state = KnownLock::new(ProcessFailure::default());
-        assert!(!observe(&state, || Err(io::ErrorKind::Interrupted.into())).has_ended());
-        assert!(observe(&state, || Ok(Some(ExitStatus::default()))).has_ended());
+        assert!(!observe(&state, || None).has_ended());
+        assert!(observe(&state, || Some(End::Exited(ExitStatus::default()))).has_ended());
         let state = KnownLock::new(ProcessFailure::default());
-        assert!(!observe(&state, || Err(io::ErrorKind::Interrupted.into())).has_ended());
-        let _disposition = retire(&state);
+        assert!(!observe(&state, || None).has_ended());
+        retire(&state);
         drop(observe(&state, || unreachable!()));
     }
 
     #[test]
     fn wait_failure_and_stderr_end_are_both_required_for_completion() {
         let state = KnownLock::new(ProcessFailure::default());
-        let mut state = observe(&state, || Err(io::ErrorKind::PermissionDenied.into()));
+        let mut state = observe(&state, || {
+            Some(End::Failed(
+                io::Error::from(io::ErrorKind::PermissionDenied).into(),
+            ))
+        });
         assert!(!state.is_complete());
         assert_eq!(
             state.record_read(b"detail", Ok(6)),
@@ -1047,7 +913,11 @@ mod tests {
         for first in [PipeOp::Wait, PipeOp::ReadStderr] {
             let state = KnownLock::new(ProcessFailure::default());
             let wait = || {
-                let known = observe(&state, || Err(io::ErrorKind::PermissionDenied.into()));
+                let known = observe(&state, || {
+                    Some(End::Failed(
+                        io::Error::from(io::ErrorKind::PermissionDenied).into(),
+                    ))
+                });
                 assert!(known.has_ended());
             };
             if first == PipeOp::Wait {
@@ -1082,7 +952,12 @@ mod tests {
                 record(&state, &[], Err(io::ErrorKind::InvalidData.into())),
                 CollectionStep::Stop
             );
-            assert!(observe(&state, || Err(io::ErrorKind::PermissionDenied.into())).has_ended());
+            assert!(
+                observe(&state, || Some(End::Failed(
+                    io::Error::from(io::ErrorKind::PermissionDenied).into()
+                )))
+                .has_ended()
+            );
             // It is known by now, and neither asked for nor told again.
             assert!(observe(&state, || unreachable!()).has_ended());
         });
@@ -1123,7 +998,13 @@ mod tests {
         let panic = straumr_test_support::observe(
             |_| panic_any("wait observer"),
             || {
-                let wait = || drop(observe(&state, || Err(io::ErrorKind::InvalidData.into())));
+                let wait = || {
+                    drop(observe(&state, || {
+                        Some(End::Failed(
+                            io::Error::from(io::ErrorKind::InvalidData).into(),
+                        ))
+                    }));
+                };
                 catch_unwind(AssertUnwindSafe(wait)).unwrap_err()
             },
         );
@@ -1150,7 +1031,7 @@ mod tests {
     #[test]
     fn nobody_looks_at_a_process_that_is_being_cleaned_up() {
         let state = KnownLock::new(ProcessFailure::default());
-        assert_eq!(retire(&state), Disposition::Reap);
+        retire(&state);
         assert!(!observe(&state, || unreachable!()).has_ended());
     }
 
@@ -1158,11 +1039,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_that_somebody_else_has_reaped_is_left_alone() {
-        let gone = || Err(rustix::io::Errno::CHILD.into());
+        let gone = || Some(End::Lost(io::Error::from(rustix::io::Errno::CHILD).into()));
         let state = KnownLock::new(ProcessFailure::default());
         let ((), told) = straumr_test_support::observed(|| {
             assert!(observe(&state, gone).has_ended());
-            assert_eq!(retire(&state), Disposition::Relinquish);
+            retire(&state);
+            assert!(observe(&state, || unreachable!()).has_ended());
         });
         assert_eq!(failed_ops(&told), (vec![PipeOp::Wait], vec![]));
     }

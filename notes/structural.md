@@ -3015,37 +3015,6 @@ Move the shutdown capability to straumr-time alongside BoundedIo. Implement it o
 - **Unit tests sit in the middle of production files**: `blocking.rs` (two), `dial.rs` (three plus the `Says` stream), `driver/opening.rs`, `tokio/handshake.rs`. `Says` is a `cfg(test)` type at module level in `dial.rs` because two sibling modules use it.
 - `tools/autobahn.rs` is a peer for an external test suite declared as an example of a published crate. It belongs in `devtools/`.
 
-## STR-261 - Which helper was asked for what
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`process::execute` takes a `HelperInvocation` (with a query) and a `SettingsHelper`
-(the program) as separate arguments. The query determines the program.
-`posix.rs` maps program to query, `wpad.rs` pairs them by hand, `error/script.rs`
-hardcodes `SettingsHelper::Nmcli` for display, and `news.rs` maps program to origin.
-Make the query the only input. The arguments of the command belong to it as well.
-
-## STR-262 - Exits of proxy settings helpers
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`classify` in `system/process.rs` knows that an exit is `Vanished`, then flattens it to
-`Failure::Exit(code)`. `active_proxy` and `read_with` each run `query.exit(..)` again to
-recover it, and `read_with` keeps a `Cell` with the last PID so that it can report the
-event later. Return a typed `Vanished` and the cell, the second classification and the
-third one go.
-
-## STR-263 - The environment of proxy settings helpers
-
-*Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`HelperEnvironment { pinned: bool, vars: Option<..> }` encodes four states, and
-`vars: None` means "not captured", "no usable PATH" and "discarded because unneeded".
-`session` throws the reason away with `.ok()`, and at use it comes back as
-`Failure::Spawn(InvalidInput)`, "could not start". Three named states plus the reason
-would let the error say "no absolute directory in PATH", which `InvalidInput::HelperPath`
-already does for the pinned case.
-
 ## STR-265 - Fact and absence collapsed in public results
 
 *Hunter `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -3285,25 +3254,6 @@ Suggested: `LoginStep` and `RouteAttempt`, `Answer` and `Budget`, `PasswordTurn`
 - `connector/dial.rs`: `nonces` is taken from the first permit and passed to every later `Handshake::selected`, also after `destinations.renew` has fetched a new permit, whose entry can be another one if the refusals were cleared meanwhile. It is harmless today, as only SOCKS renews and SOCKS has no nonces. A permit that carries its nonces into the handshake would make it impossible.
 - `drive.rs::advance` zeroes a 4 KiB buffer on each poll, also when it only writes. SOCKS and CONNECT replies are small.
 - `Search::begin` clones the whole `ProxyConnector` for each attempt: 16 fields, two TLS policies among them. One `Arc<Config>` would do.
-
-## STR-309 - Process supervision belongs below this crate
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`process.rs` (900 lines) mixes four jobs: observing any child, collecting its stderr, the SSH login
-verdict of that stderr, and the vocabulary of driver setup (`PipeStage`, `Stream`). The first is not
-about SFTP: `end_of` and `descriptor` (pidfd), `Backoff`, `observe`, `retire`, `WatchFallback`,
-`driver/tokio/child.rs` nearly whole, and `ProcessEnd` in `driver/blocking/pipes.rs`. Of the family,
-`straumr-diagnostics` already owns the kill and the reaping, and the proxy crate has a third waiting
-loop.
-
-- Move observation of a child beside `Reaper`, with a blocking and a Tokio wait behind features.
-  The proxy then gets the pidfd wake for free.
-- That raises a question about the name. `straumr-diagnostics` would be "events, threads and
-  processes". A separate `straumr-process` crate over it is the honest shape.
-- `WatchFallback` is a public enum with global counters (`WatchFallback::Denied.count()`), the only
-  diagnostic of the crate that is not an `Event`. An operator who listens to the observer never
-  hears of it. Make it an event, with a rate limit, or move it with the code it describes.
 
 ## STR-310 - Module tree of straumr-sftp
 

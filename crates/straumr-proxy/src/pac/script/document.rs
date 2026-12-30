@@ -8,7 +8,7 @@ use std::sync::Arc;
 use straumr_time::Cutoff;
 use straumr_time::Timeout;
 // File reads retain their permit even if the lookup gives up.
-static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fetch::READERS);
+static FILE_READS: straumr_base::Capacity = straumr_base::Capacity::new(limits::fetch::READERS);
 
 /// UTF-8, or else Latin-1.
 pub(super) fn decode(bytes: Vec<u8>) -> Result<String, PacFetchFailure> {

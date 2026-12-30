@@ -30,10 +30,7 @@ use std::{
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 use straumr_base::panics::discard;
@@ -45,38 +42,20 @@ use straumr_base::panics::discard;
 /// running on the connection's own thread takes no permit. An HTTP/2
 /// connection must keep driving all its streams, including uploads a
 /// handler may be waiting for, so synchronous work there needs a worker.
-pub(crate) struct Permits {
-    used: AtomicUsize,
-    // Work that outlives its call holds this Arc, also while max_workers sets it.
-    // Relaxed suffices for the scalar. Only used tracks permits.
-    limit: AtomicUsize,
-}
+#[derive(Clone)]
+pub(crate) struct Permits(Arc<straumr_base::Capacity>);
 impl Default for Permits {
     fn default() -> Self {
         Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)
     }
 }
-pub(crate) struct Permit(Arc<Permits>);
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::Release);
-    }
-}
+pub(crate) type Permit = straumr_base::Permit<Arc<straumr_base::Capacity>>;
 impl Permits {
     fn new(limit: usize) -> Self {
-        Self {
-            used: AtomicUsize::new(0),
-            limit: AtomicUsize::new(limit),
-        }
+        Self(Arc::new(straumr_base::Capacity::new(limit)))
     }
-    pub(super) fn permit(self: &Arc<Self>) -> Option<Permit> {
-        let limit = self.limit.load(Ordering::Relaxed);
-        self.used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Permit(std::sync::Arc::<_>::clone(self)))
+    pub(super) fn permit(&self) -> Option<Permit> {
+        self.0.take_owned().ok()
     }
 }
 
@@ -85,7 +64,7 @@ impl Permits {
 /// See [`Reply::with_workers`].
 #[derive(Clone)]
 pub struct Workers {
-    pub(super) permits: Arc<Permits>,
+    pub(super) permits: Permits,
     pub(super) threads: Threads,
 }
 impl Workers {
@@ -94,7 +73,7 @@ impl Workers {
     #[must_use]
     pub fn new(limit: usize, threads: Threads) -> Self {
         Self {
-            permits: Arc::new(Permits::new(limit)),
+            permits: Permits::new(limit),
             threads,
         }
     }
@@ -840,7 +819,7 @@ impl App {
     /// moves to another thread. The default is 256. The body of a reply that was given
     /// [`Workers`] of its own counts there, see [`Reply::with_workers`].
     pub fn max_workers(&mut self, limit: usize) {
-        self.workers.limit.store(limit, Ordering::Relaxed);
+        self.workers.0.set_limit(limit);
     }
     /// [`call`](Self::call) without an executor, on this thread. Handlers and
     /// layers that are synchronous run on it too and need no worker, as with

@@ -40,8 +40,15 @@ fn reaped_without_another_thread() {
         let mut command = straumr_test_support::require_peer("sleep");
         command.arg("30");
         crate::process::prepare_process(&mut command, file);
-        let child = command.spawn().unwrap();
-        let pid = rustix::process::Pid::from_child(&child);
+        let (child, _streams) = crate::process::reaper()
+            .unwrap()
+            .spawn(
+                &mut command,
+                straumr_diagnostics::ProcessOwner::SftpSession(pipes.shared.session),
+                None,
+            )
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(child.id().0.cast_signed()).unwrap();
         let (wake, writer) = io::pipe().unwrap();
         pipes.wake = Some(writer);
         // Open until the process is reaped, as a descendant can hold it.
@@ -54,7 +61,6 @@ fn reaped_without_another_thread() {
         pipes.process = Some(Process {
             child,
             stderr: tail,
-            reaper: crate::process::reaper().unwrap(),
         });
         faults::asked();
         assert!(pipes.stop().is_none());
@@ -94,7 +100,9 @@ fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
 
 /// The process, which ends with its input, and the thread that reads what it says from
 /// `stderr`, without a session.
-fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
+fn pipes_of(
+    stderr: Option<std::os::fd::OwnedFd>,
+) -> (Pipes, io::PipeReader, std::process::ChildStdin) {
     let tail = Arc::new(KnownLock::new(ProcessFailure::new(
         crate::session::next_id(),
         if stderr.is_some() {
@@ -112,12 +120,19 @@ fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
     }
     let mut command = straumr_test_support::require_peer("cat");
     command.stdin(std::process::Stdio::piped());
+    let (child, streams) = crate::process::reaper()
+        .unwrap()
+        .spawn(
+            &mut command,
+            straumr_diagnostics::ProcessOwner::SftpSession(pipes.shared.session),
+            None,
+        )
+        .unwrap();
     pipes.process = Some(Process {
-        child: command.spawn().unwrap(),
+        child,
         stderr: tail,
-        reaper: crate::process::reaper().unwrap(),
     });
-    (pipes, wake)
+    (pipes, wake, streams.stdin.unwrap())
 }
 
 /// Drops `held` long after the caller has begun to wait. Asking by pauses it would look about
@@ -154,7 +169,7 @@ fn looks<T: Send + 'static>(pipes: &mut Pipes, held: T, enough: crate::process::
 fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
     straumr_test_support::require_process_descriptors();
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
-    let process = crate::process::ProcessId(pipes.process.as_ref().unwrap().child.id());
+    let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
     pipes.shared.lock().admission = Admission::Draining;
     give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
@@ -170,9 +185,9 @@ fn gives_up(pipes: &Pipes) {
 #[test]
 fn an_end_that_is_told_is_not_asked_for() {
     watched(|| {
-        let (mut pipes, wake) = pipes_of(None);
+        let (mut pipes, wake, input) = pipes_of(None);
         end_of_input(&pipes, wake);
-        let input = pipes.process.as_mut().unwrap().child.stdin.take();
+
         // At first, and when it is told.
         assert_eq!(looks(&mut pipes, input, crate::process::WaitFor::Exit), 2);
         gives_up(&pipes);
@@ -184,7 +199,7 @@ fn an_end_that_is_told_is_not_asked_for() {
 #[test]
 fn a_stop_ends_the_wait_for_a_process() {
     watched(|| {
-        let (mut pipes, wake) = pipes_of(None);
+        let (mut pipes, wake, _input) = pipes_of(None);
         end_of_input(&pipes, wake);
         drop(pipes.wake.take());
         gives_up(&pipes);
@@ -216,8 +231,8 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
 fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
     watched(|| {
         let (stderr, mut held) = io::pipe().unwrap();
-        let (mut pipes, _wake) = pipes_of(Some(stderr.into()));
-        drop(pipes.process.as_mut().unwrap().child.stdin.take());
+        let (mut pipes, _wake, input) = pipes_of(Some(stderr.into()));
+        drop(input);
         assert!(matches!(
             pipes.wait_for_process(Deadline::Never, |_| crate::process::WaitFor::Exit),
             crate::transport::Close::Finished
@@ -234,11 +249,11 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
 #[test]
 fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
     let (reader, _held) = io::pipe().unwrap();
-    let (mut pipes, _wake) = pipes_of(Some(reader.into()));
+    let (mut pipes, _wake, _input) = pipes_of(Some(reader.into()));
     let process = pipes.process.as_ref().unwrap();
     assert_eq!(
         crate::process::record(&process.stderr, &[], Err(io::ErrorKind::Other.into()),),
-        crate::process::CollectionStep::Stop
+        straumr_diagnostics::process::output::CollectionStep::Stop
     );
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});

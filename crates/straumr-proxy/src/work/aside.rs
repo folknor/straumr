@@ -38,8 +38,8 @@ impl From<Unanswered> for crate::FileFailure {
 /// held up one can let go hours later.
 pub(crate) fn aside<T: Send + 'static>(
     end: &Cutoff,
-    places: &'static async_lock::Semaphore,
-    work: impl FnOnce(async_lock::SemaphoreGuard<'static>) -> T + Send + 'static,
+    places: &'static straumr_base::Capacity,
+    work: impl FnOnce(straumr_base::Lease) -> T + Send + 'static,
 ) -> Result<T, Unanswered> {
     begin(end, places, work)?.finish(end)
 }
@@ -48,15 +48,15 @@ pub(crate) fn aside<T: Send + 'static>(
 /// be shorter or longer than that.
 pub(crate) fn begin<T: Send + 'static>(
     end: &Cutoff,
-    places: &'static async_lock::Semaphore,
-    work: impl FnOnce(async_lock::SemaphoreGuard<'static>) -> T + Send + 'static,
+    places: &'static straumr_base::Capacity,
+    work: impl FnOnce(straumr_base::Lease) -> T + Send + 'static,
 ) -> Result<Underway<T>, Unanswered> {
     if end.expired() {
         return Err(Unanswered::Expired);
     }
     let slot = places
-        .try_acquire()
-        .ok_or(Unanswered::Worker(WorkerFailure::Capacity))?;
+        .reserve()
+        .map_err(|_| Unanswered::Worker(WorkerFailure::Capacity))?;
     spawn(end, move || work(slot))
 }
 
@@ -142,7 +142,7 @@ pub(crate) mod bounded {
     /// taken until both are done.
     pub(crate) fn read_output<T: Send + 'static>(
         end: &Cutoff,
-        slot: straumr_diagnostics::process::Lease,
+        slot: straumr_base::Lease,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Unanswered> {
         super::spawn(end, move || {
@@ -152,13 +152,7 @@ pub(crate) mod bounded {
         .finish(end)
     }
 
-    /// Why a source was not read to its end.
-    #[derive(Debug)]
-    pub(crate) enum Unread {
-        Expired,
-        TooLong,
-        Failed(io::Error),
-    }
+    pub(crate) use straumr_diagnostics::process::output::Unread;
 
     /// Of a file that is open.
     impl From<Unread> for crate::FileFailure {
@@ -174,27 +168,15 @@ pub(crate) mod bounded {
     /// All of `source`, if that is at most `limit` bytes. It is read into one wiped
     /// allocation, since settings can hold a password.
     pub(crate) fn read_within(
-        mut source: impl io::Read,
+        source: impl io::Read,
         limit: usize,
         end: &Cutoff,
     ) -> Result<straumr_crypto::Zeroizing<Vec<u8>>, Unread> {
         let mut out = straumr_crypto::Zeroizing::new(vec![0; limit + 1]);
-        let mut len = 0;
-        while len < out.len() {
-            if end.expired() {
-                return Err(Unread::Expired);
-            }
-            match source.read(&mut out[len..]) {
-                Ok(0) => {
-                    out.truncate(len);
-                    return Ok(out);
-                }
-                Ok(n) => len += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(Unread::Failed(e)),
-            }
-        }
-        Err(Unread::TooLong)
+        let len =
+            straumr_diagnostics::process::output::bounded(source, &mut out, || end.expired())?;
+        out.truncate(len);
+        Ok(out)
     }
 }
 
@@ -213,8 +195,8 @@ mod tests {
     /// A permit is held by the work and not by who waits for it.
     #[test]
     fn a_permit_is_free_when_the_work_is_over() {
-        static PLACES: async_lock::Semaphore = async_lock::Semaphore::new(1);
-        let slot = || PLACES.try_acquire();
+        static PLACES: straumr_base::Capacity = straumr_base::Capacity::new(1);
+        let slot = || PLACES.reserve().ok();
         for _ in 0..200 {
             let end = Cutoff::after(Arc::new(SystemClock), BUDGET);
             let done = aside(&end, &PLACES, |_| 7);
@@ -256,7 +238,7 @@ mod tests {
             let clock = crate::testing::Late::after(in_time);
             let end = Cutoff::after(clock, Duration::from_secs(1));
             let (began, begins) = mpsc::channel();
-            static PLACE: async_lock::Semaphore = async_lock::Semaphore::new(1);
+            static PLACE: straumr_base::Capacity = straumr_base::Capacity::new(1);
             let result = aside(&end, &PLACE, move |_| began.send(()).unwrap());
             assert!(matches!(result, Err(Unanswered::Expired)));
             // Ends with the thread, which has the other end.

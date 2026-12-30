@@ -35,7 +35,7 @@
 //! they name is a source file of straumr's own, in [`Event::HttpInvariant`].
 //!
 //! What the crates here share about errors is in `straumr-base`.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod certificate;
 mod client;

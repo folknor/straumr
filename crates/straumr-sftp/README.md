@@ -231,7 +231,7 @@ rotation, quotas and any pipe reader. A full pipe can stall the child and
 descendants can keep writing after the session closes.
 
 On Linux both drivers try to watch a process descriptor during shutdown.
-`WatchFallback::count` distinguishes unavailable descriptors, resource limits
+`straumr_diagnostics::process::WatchFallback::count` distinguishes unavailable descriptors, resource limits
 and runtime registration or readiness failures. The Tokio fallback on Unix
 subscribes to the process-wide child signal facility and polls with backoff.
 

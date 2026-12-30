@@ -16,8 +16,14 @@ It compiles out dispatch and excludes the thread launcher and process supervisor
 - `threads` enables the shared thread launcher. Thread roles and startup
   failure events remain available in the model for all builds.
 - `process` enables shared child supervision for SFTP and proxy discovery, including
-  the Unix `rustix` dependency for error numbers. The shared owner keeps one
-  admission limit and one reaper across both crates.
+  Unix error handling and Linux process descriptors through `rustix`.
+  Reserve a reaper before spawning. The returned `Supervised` owns cleanup
+  even on setup failure. It remembers an exit, lost ownership or a wait
+  error, and never signals a child known to have exited or been reaped.
+  The two crates share the child limit and the reaper thread.
+- `tokio` adds asynchronous output draining and exit notification. Linux
+  uses a process descriptor when available. The Unix fallback listens for
+  child signals alongside a timer. Other platforms use the timer alone.
 - `observer` -- enables `set_observer`, which hands every event to one
   process-wide function or closure.
 - `log` -- forwards every event to the `log` crate with target `straumr`, using

@@ -1,19 +1,15 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
 use crate::{
-    FileFailure, HostFile, SettingsHelper, WpadCandidate, WpadFailure,
+    FileFailure, HostFile, WpadCandidate, WpadFailure,
     host::fits_dns,
-    system::{
-        HelperEnvironment,
-        process::{classify, execute},
-    },
+    system::{HelperEnvironment, process::execute, query::Query},
     tuning::files,
     work::aside::{aside, bounded::read_within},
 };
 use std::io;
-use straumr_diagnostics::ProxyHelperQuery;
 
-static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(files::READERS);
+static HOST_READS: straumr_base::Capacity = straumr_base::Capacity::new(files::READERS);
 
 /// Parent domains, nearest first, within the configured boundary. In ASCII, as
 /// they are asked for and as the list has them. None if there cannot be a host
@@ -91,13 +87,10 @@ fn leases(
     end: &straumr_time::Cutoff,
     helpers: &HelperEnvironment,
 ) -> Result<Vec<crate::SecretText>, WpadFailure> {
-    let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
-    let helper = straumr_diagnostics::HelperInvocation::new(ProxyHelperQuery::NetworkManagerLease);
-    let output = execute(helper, helpers, SettingsHelper::Nmcli, &args, end);
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let output = classify(helper, output).map_err(WpadFailure::Lease)?;
+    let output = execute(Query::Lease, helpers, end).map_err(WpadFailure::Lease)?;
     Ok(output.map_or_else(Vec::new, |out| leased(&out)))
 }
 
@@ -235,12 +228,12 @@ fn host_name(end: &straumr_time::Cutoff) -> Result<Option<String>, WpadFailure> 
     read_name(end, query, &HOST_READS)
 }
 
-type Query = fn(&mut [u8]) -> io::Result<()>;
+type HostQuery = fn(&mut [u8]) -> io::Result<()>;
 
 fn read_name(
     end: &straumr_time::Cutoff,
-    query: Option<Query>,
-    places: &'static async_lock::Semaphore,
+    query: Option<HostQuery>,
+    places: &'static straumr_base::Capacity,
 ) -> Result<Option<String>, WpadFailure> {
     let deadline = || WpadFailure::Domain {
         file: None,
@@ -528,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_system_name_needs_a_reader_only_for_the_search_domain() {
-        static FULL: async_lock::Semaphore = async_lock::Semaphore::new(0);
+        static FULL: straumr_base::Capacity = straumr_base::Capacity::new(0);
         let clock = std::sync::Arc::new(straumr_time::SystemClock);
         let end = straumr_time::Cutoff::after(
             std::sync::Arc::<straumr_time::SystemClock>::clone(&clock),
@@ -565,7 +558,7 @@ mod tests {
             Some("pc.a.b.test")
         );
         for query in [
-            (|_: &mut [u8]| Ok(())) as Query,
+            (|_: &mut [u8]| Ok(())) as HostQuery,
             |b| {
                 *b.last_mut().unwrap() = 0;
                 Ok(())

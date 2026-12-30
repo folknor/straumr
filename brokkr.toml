@@ -57,7 +57,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -118,7 +118,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -785,7 +785,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -853,7 +853,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process", "straumr-diagnostics/threads", "straumr-diagnostics/tokio",
     "straumr-http/blocking", "straumr-http/connector", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -1050,7 +1050,7 @@ paths = ["crates/*/src/**/*.rs"]
 exclude = ["crates/straumr-diagnostics/src/process/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
-message = "end it with straumr_diagnostics::process::Reaper::stop"
+message = "end it with straumr_diagnostics::process::Supervised::stop"
 
 # What a panic was thrown with can panic too when it is dropped, and a catch that forgets
 # that ends the process or a connection of others. The four functions there have it right.

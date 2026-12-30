@@ -90,6 +90,8 @@ impl LookupError {
 fn of_program(cause: &SettingsProgramFailure) -> Failure {
     use SettingsProgramFailure as Program;
     match cause {
+        Program::Environment(_) => Failure::Io(io::ErrorKind::InvalidInput),
+        Program::Vanished { code, .. } => Failure::Exit(Some(*code)),
         Program::Spawn(e) => Failure::Spawn(e.kind()),
         Program::Worker(why) => of_worker(why),
         Program::ReadOutput(None) => Failure::Stopped,

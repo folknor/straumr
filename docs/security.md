@@ -412,7 +412,10 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 `#[allow(unsafe_code)]` or `#[expect(unsafe_code, ...)]` exceptions.
 
 - **No `unsafe` (`#![forbid(unsafe_code)]`):** `straumr-http-core`,
-  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-diagnostics`.
+  `straumr-http`, `straumr-ws`, `straumr-time`, `straumr-sftp`.
+- **`straumr-diagnostics` (`#![deny(unsafe_code)]`):** registration of a Linux
+  process descriptor with Tokio (`src/process/watch.rs`) and Windows
+  `PeekNamedPipe` on child stderr (`src/process/windows_pipe.rs`).
 - **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
   which the other crates use from safe code.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
@@ -434,9 +437,6 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   connection parking (`src/web/park/kqueue.rs`) and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).
-- **`straumr-sftp` (`#![deny(unsafe_code)]`):** Windows `PeekNamedPipe` on `ssh`
-  stderr (`src/windows_pipe.rs`), and on Linux the registration of a process descriptor with
-  Tokio (`src/driver/tokio/child.rs`).
 
 Third-party Rust dependencies such as `getrandom`, `rustix`, `socket2`, `tokio`,
 `windows-sys`, and `boa_engine` contain `unsafe` of their own. TLS uses

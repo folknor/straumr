@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod api;
@@ -14,9 +14,7 @@ mod login;
 pub mod model;
 mod options;
 mod process;
-pub use process::{
-    Capture, Collection, PipeStage, ProcessReport, Retention, Stream, Termination, WatchFallback,
-};
+pub use process::{Capture, Collection, PipeStage, ProcessReport, Retention, Stream, Termination};
 pub mod session;
 pub use options::RejectedOption;
 pub use session::{DirHandle, FileHandle};
@@ -35,8 +33,6 @@ pub use driver::tokio;
 pub mod proto;
 mod transport;
 mod types;
-#[cfg(windows)]
-mod windows_pipe;
 
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
 pub use client::transfer::{

@@ -1558,6 +1558,8 @@ dependencies = [
  "rustix",
  "straumr-base",
  "straumr-test-wait",
+ "tokio",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1739,7 +1741,6 @@ dependencies = [
  "straumr-test-support",
  "straumr-time",
  "tokio",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

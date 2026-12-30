@@ -5,7 +5,6 @@ use crate::{
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
     work::board::Board,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cell::RefCell,
     io,
@@ -19,6 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::{Capacity, Permit};
 use straumr_base::{RankedGuard, panics::Contained};
 use straumr_diagnostics::NamedThread;
 use straumr_time::{Clock, Cutoff};
@@ -117,33 +117,25 @@ impl Allowance {
 }
 
 /// A caller owns both counts across every wake until cancellation or completion.
-#[derive(Default)]
-pub(crate) struct Callers(AtomicUsize);
-pub(crate) struct Ticket<'a>(&'a Callers);
-static TOTAL: AtomicUsize = AtomicUsize::new(0);
-impl Callers {
-    pub(crate) fn enter(&self) -> crate::LookupResult<Ticket<'_>> {
-        let charge = |count: &AtomicUsize, limit| {
-            count
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    (used < limit).then_some(used + 1)
-                })
-                .is_ok()
-        };
-        if !charge(&self.0, 256) {
-            return Err(crate::LookupError::LookupCapacity);
-        }
-        if !charge(&TOTAL, 4096) {
-            self.0.fetch_sub(1, Ordering::Relaxed);
-            return Err(crate::LookupError::LookupCapacity);
-        }
-        Ok(Ticket(self))
+pub(crate) struct Callers(Capacity);
+impl Default for Callers {
+    fn default() -> Self {
+        Self(Capacity::new(crate::tuning::RESOLVER_CALLERS))
     }
 }
-impl Drop for Ticket<'_> {
-    fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::Relaxed);
-        TOTAL.fetch_sub(1, Ordering::Relaxed);
+impl Callers {
+    pub(crate) fn enter(
+        &self,
+    ) -> crate::LookupResult<(Permit<&Capacity>, Permit<&'static Capacity>)> {
+        static TOTAL: Capacity = Capacity::new(crate::tuning::TOTAL_CALLERS);
+        let local = self
+            .0
+            .take()
+            .map_err(|_| crate::LookupError::LookupCapacity)?;
+        let global = TOTAL
+            .take()
+            .map_err(|_| crate::LookupError::LookupCapacity)?;
+        Ok((local, global))
     }
 }
 

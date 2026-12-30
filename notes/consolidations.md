@@ -1467,23 +1467,6 @@ The proxy now classifies opening and established failures together in `connector
 
 A typed failure returned by TLS opening could distinguish setup from transport before erasure to I/O. Let the HTTP TLS failure constructor consume that same evidence for the proxy, so its diagnostics can also distinguish an unknown setup failure from a transport error. Keep the proxy test for an unmarked connection reset.
 
-## CON-174 - Is the child gone, and when do we look again?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-This question crosses crates:
-
-| Site | Wait | Interrupted | `ECHILD` |
-|---|---|---|---|
-| `straumr_diagnostics::process` (reaper) | 1 ms doubling to 1 s | look again later | ownership lost |
-| `process::observe`, `process::retire` here | pidfd, `SIGCHLD`, 1 to 50 ms | look again | `Relinquish`, then dropped |
-| `crates/straumr-proxy/src/system/process.rs`, `supervise` | own backoff | `Failure::Wait`, an error | `Failure::Reaped` |
-
-The proxy's treatment of an interrupted `try_wait` differs from the other two. Within SFTP,
-`Disposition::Relinquish` repeats what `Reaper::stop` finds out by itself, so that a loss is told
-only once. A `Supervised` child in `straumr-diagnostics` that remembers its last observation would
-answer all of this in one place. See STR-309.
-
 ## CON-175 - What does a local path mean?
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -1541,18 +1524,6 @@ is composable with `carry`. One bounded event queue in the diagnostics crate, wi
 (keep the first N, and the most severe of the rest) and one event with a `source` field.
 `Mail::push` also has `unreachable!("only process observations enter the mailbox")`, because its
 queue is of `Event`, where a private two-variant enum would make that true.
-
-## CON-181 - "Is there a place left?"
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`diagnostics::process::Capacity` is a general try-only limit. It is used by `straumr-sftp` for its 1024
-worker threads (`driver/blocking.rs`), which has nothing to do with processes, and by the proxy
-for helpers. The proxy also has `Callers` in `work.rs`, two hand-written `try_update` counters with literal
-limits 256 and 4096, `async_lock::Semaphore` for the readers with the same count as `HELPERS`, and
-`Free`. Others are in `straumr-server/src/web/sync.rs` and `straumr-tls/src/stream/crew/workers.rs`.
-The queueing limiters are truly different. The try-only ones are one thing: put `Capacity` into
-`straumr-base` with the typed refusal of BUG-138.
 
 ## CON-182 - Smaller decisions of the foundation with two owners
 

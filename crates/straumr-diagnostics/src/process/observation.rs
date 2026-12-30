@@ -12,25 +12,25 @@ impl Process for Child {
     }
 }
 
-enum Probe {
+pub(super) enum Probe {
     /// A wait failure other than interruption or loss of ownership does
     /// not revoke the right to signal, but only Ok(None) confirms liveness.
     Ours(Option<io::Error>),
-    Exited,
+    Exited(ExitStatus),
     Interrupted,
     Gone(io::Error),
 }
 fn probe(process: &mut impl Process) -> Probe {
     match process.try_wait() {
         Ok(None) => Probe::Ours(None),
-        Ok(Some(_)) => Probe::Exited,
+        Ok(Some(status)) => Probe::Exited(status),
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Probe::Interrupted,
         Err(e) if is_gone(&e) => Probe::Gone(e),
         Err(e) => Probe::Ours(Some(e)),
     }
 }
 /// Allow one immediate retry before transferring the observation to the reaper.
-fn look(process: &mut impl Process) -> Probe {
+pub(super) fn look(process: &mut impl Process) -> Probe {
     match probe(process) {
         Probe::Interrupted => probe(process),
         result => result,
@@ -66,7 +66,7 @@ pub(super) fn observe_all<const REPORT: bool, P: Process>(
             });
         }
         match result {
-            Probe::Exited | Probe::Gone(_) => return false,
+            Probe::Exited(_) | Probe::Gone(_) => return false,
             Probe::Interrupted => {}
             Probe::Ours(error) => {
                 if one.pending_kill {
@@ -137,7 +137,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             self.arrival.notify_one();
         };
         let mut stopped = match look(&mut process) {
-            Probe::Exited => Stopped::AlreadyExited,
+            Probe::Exited(_) => Stopped::AlreadyExited,
             Probe::Gone(e) => Stopped::OwnershipLost(e),
             Probe::Interrupted => {
                 transfer(process, true, None);
@@ -146,7 +146,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             Probe::Ours(before) => {
                 let kill = process.kill();
                 let disposition = match look(&mut process) {
-                    Probe::Exited => Disposition::Reaped,
+                    Probe::Exited(_) => Disposition::Reaped,
                     Probe::Gone(e) => Disposition::Gone(e),
                     other @ (Probe::Interrupted | Probe::Ours(_)) => {
                         transfer(

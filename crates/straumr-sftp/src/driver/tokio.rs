@@ -79,7 +79,7 @@ impl Process {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = CallerWaker::new(cx.waker());
-        let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
+        let mut state = crate::process::observe(&self.stderr, || self.child.observe());
         if let Some(outcome) = wait.observed(&state).outcome(late) {
             return Poll::Ready(outcome);
         }
@@ -404,7 +404,7 @@ impl ProcessLink for Pipes {
     fn snapshot(&mut self) -> Failure {
         match &mut self.process {
             Some(process) => {
-                crate::process::observe(&process.stderr, || process.child.try_wait()).last_words()
+                crate::process::observe(&process.stderr, || process.child.observe()).last_words()
             }
             None => Failure::of(self.session),
         }
@@ -418,11 +418,6 @@ impl ProcessLink for Pipes {
         self.write = Writer::Stopped;
         if let Some(process) = &mut self.process {
             process.stop_collecting();
-        }
-    }
-    fn relinquish(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            process.child.forget();
         }
     }
     fn reap(&mut self) -> Option<StopFailure> {
@@ -688,7 +683,7 @@ impl Sftp {
             let stderr = if diagnostics.collects() {
                 // Tokio's Windows process stderr uses a blocking thread. Own
                 // the parent pipe directly so the reader can be cancelled.
-                let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
+                let (reader, writer) = straumr_diagnostics::process::ProcessStderr::pair()
                     .map_err(|e| PipeStage::Create(Stream::Stderr).error(e))?;
                 command.stderr(writer);
                 Some(stderr::Polled::new(reader))

@@ -15,20 +15,27 @@ all-features = true
 
 [features]
 threads = []
-process = ["threads", "dep:rustix"]
+process = ["threads", "dep:rustix", "dep:windows-sys"]
+tokio = ["process", "dep:tokio"]
 observer = []
 log = ["observer", "dep:log"]
 
 [dependencies]
 straumr-base.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt", "time", "signal", "net", "io-util"] }
 log = { workspace = true, optional = true }
 
-# Only for the number of an error.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["event", "fs", "process"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 straumr-test-wait.workspace = true

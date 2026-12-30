@@ -146,7 +146,7 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
     if budget.expired() {
         return failed(ScriptFailure::LoadTimeout);
     }
-    let Some(slot) = runtime.capacity.scripts.try_acquire() else {
+    let Ok(slot) = runtime.capacity.scripts.take() else {
         return failed(ScriptFailure::WorkerCapacity);
     };
     let (tx, rx) = mpsc::channel();

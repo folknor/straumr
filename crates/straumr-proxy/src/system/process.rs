@@ -1,6 +1,6 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
-    SettingsHelper, SettingsProgramFailure as Failure, WorkerFailure,
+    SettingsProgramFailure as Failure, WorkerFailure,
     tuning::helper,
     work::aside::{
         Unanswered, aside,
@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     io,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::Arc,
     time::Instant,
 };
@@ -18,40 +18,15 @@ use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::{
     Event, HelperInvocation, ProcessOwner,
-    process::{Capacity, Lease, Reaper, ReaperRefused, is_gone},
+    process::{Cancellation, End, ReaperRefused, cancellation},
     report,
 };
 use straumr_time::Cutoff;
 
+use straumr_base::{Capacity, Lease};
 #[cfg(all(test, unix))]
 use straumr_diagnostics::ProxyHelperQuery;
 static HELPERS: Capacity = Capacity::new(helper::READERS);
-static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
-
-/// A program that is ended with its owner, if it is not over by then. Nobody waits for that
-/// here: the place that it takes stays taken until it has been reaped, or cannot be asked
-/// after any more. Empty if the program is not ours any more.
-struct Running {
-    helper: HelperInvocation,
-    child: Option<Child>,
-    slot: Lease,
-    reaper: Option<Reaper>,
-}
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            // To let go of a place wakes nobody and runs nobody's code: all take one at once
-            // or not at all.
-            let slot = self.slot.clone();
-            // It tells what fails, and the lookup has its answer without that.
-            let _stopped = self.reaper.take().expect("one child").stop(
-                child,
-                Some(slot),
-                ProcessOwner::ProxyHelper(self.helper),
-            );
-        }
-    }
-}
 
 pub(super) type Ended = (
     Zeroizing<Vec<u8>>,
@@ -62,13 +37,21 @@ pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]
 pub(crate) fn execute(
-    helper: HelperInvocation,
+    query: super::query::Query<'_>,
     environment: &HelperEnvironment,
-    program: SettingsHelper,
-    args: &[&str],
     end: &Cutoff,
-) -> Output {
-    command(helper, environment, program.command(), args, end)
+) -> Result<Option<Zeroizing<String>>, Failure> {
+    let helper = HelperInvocation::new(query.purpose());
+    classify(
+        helper,
+        command(
+            helper,
+            environment,
+            query.program().command(),
+            &query.args(),
+            end,
+        ),
+    )
 }
 
 /// It is started on a thread that may be left behind as well: the search for it
@@ -88,7 +71,7 @@ fn command(
         return Err(Failure::Deadline);
     }
     let mut command = Command::new(name);
-    environment.apply(&mut command).map_err(Failure::Spawn)?;
+    environment.apply(&mut command)?;
     // After the environment, whoever gave it.
     command
         .args(args)
@@ -103,11 +86,9 @@ fn command(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let until = end.clone();
-    let slot = HELPERS
-        .reserve()
-        .map_err(|_| Failure::Worker(WorkerFailure::Capacity))?;
-    aside(end, &READERS, move |_reader| {
-        supervise(helper, command, slot, &until)
+    let (_cancel_on_return, cancel) = cancellation();
+    aside(end, &HELPERS, move |slot| {
+        supervise(helper, command, slot, cancel, &until)
     })
     .unwrap_or_else(|why| Err(why.into()))
 }
@@ -137,7 +118,14 @@ pub(crate) fn classify(
             report!(Event::ProxyHelperFailed { helper, pid, code });
             return Ok(None);
         }
-        Vanished | Failed => return Err(Failure::Exit(code)),
+        Vanished => {
+            return Err(Failure::Vanished {
+                helper,
+                pid,
+                code: code.expect("numbered disappearance"),
+            });
+        }
+        Failed => return Err(Failure::Exit(code)),
     }
     std::str::from_utf8(&out)
         .map(|text| Some(Zeroizing::new(text.to_owned())))
@@ -168,25 +156,28 @@ fn reaper_failure(reason: ReaperRefused) -> Failure {
 }
 
 /// What the program printed and how it ended. None if there is no such program.
-fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &Cutoff) -> Output {
+fn supervise(
+    helper: HelperInvocation,
+    mut command: Command,
+    slot: Lease,
+    cancel: Cancellation,
+    end: &Cutoff,
+) -> Output {
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
 
     let reaper = straumr_diagnostics::process::reaper().map_err(reaper_failure)?;
-    let child = match command.spawn() {
+    let (child, streams) = match reaper.spawn(
+        &mut command,
+        ProcessOwner::ProxyHelper(helper),
+        Some(Arc::clone(&slot)),
+    ) {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::Spawn(error)),
     };
-    let pid = straumr_diagnostics::ProcessId(child.id());
-    let mut running = Running {
-        helper,
-        child: Some(child),
-        slot: slot.clone(),
-        reaper: Some(reaper),
-    };
-    let output = running.child.as_mut().and_then(|child| child.stdout.take());
-    let stdout = output.ok_or(Failure::MissingOutput)?;
+    let pid = child.id();
+    let stdout = streams.stdout.ok_or(Failure::MissingOutput)?;
     // A grandchild can hold the pipe open past the kill. If the start of the
     // program took all the time, this does not begin.
     let until = end.clone();
@@ -199,46 +190,26 @@ fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &
         Unread::TooLong => Failure::OutputLimit,
         Unread::Failed(error) => Failure::ReadOutput(Some(error)),
     })?;
-    // Whoever waits for the program is also the one to kill it, so that it is not reaped
-    // by one thread while another is about to signal its number. gsettings and nmcli close
-    // stdout by ending, and are usually over before this thread has heard of it. Back off
-    // for one that closed it early, and wake on the caller's clock even when the next exit
-    // check would come much later.
     let mut sleeper = straumr_time::Sleeper::alone(straumr_time::BlockingClock::require(
         Arc::clone(end.clock()),
     ));
-    let mut pauses = helper::backoff();
-    loop {
+    let ended = child.wait(cancel, |pause| {
         sleeper.begin();
-        let Some(child) = &mut running.child else {
-            return Err(Failure::Worker(WorkerFailure::Stopped));
-        };
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some((out, status, pid))),
-            // It can close its output and stay.
-            Ok(None) => {
-                // real-time: a process knows no other, and its end is only looked for.
-                let look = Instant::now() + pauses.pause();
-                if !sleeper
-                    .sleep(end.end(), Some(straumr_time::SystemWake::at(look)), |()| {
-                        true
-                    })
-                    .recheck()
-                {
-                    return Err(Failure::Deadline);
-                }
-            }
-            Err(error) => {
-                if !is_gone(&error) {
-                    return Err(Failure::Wait(error));
-                }
-                // Its number can belong to another program by now. The output is there and
-                // may be whole, but a program that failed can print a part of its settings,
-                // and that it fails is how it says that there are none.
-                running.child = None;
-                return Err(Failure::Reaped(error));
-            }
-        }
+        // real-time: only the fallback probe follows system time.
+        let look = Instant::now() + pause;
+        sleeper
+            .sleep(end.end(), Some(straumr_time::SystemWake::at(look)), |()| {
+                true
+            })
+            .recheck()
+    });
+    // The supervisor was consumed by wait. No other observer shares the error.
+    let original = |error| Arc::try_unwrap(error).expect("only helper observer");
+    match ended {
+        None => Err(Failure::Deadline),
+        Some(End::Exited(status)) => Ok(Some((out, status, pid))),
+        Some(End::Failed(error)) => Err(Failure::Wait(original(error))),
+        Some(End::Lost(error)) => Err(Failure::Reaped(original(error))),
     }
 }
 
@@ -251,7 +222,7 @@ mod tests {
 
     #[test]
     fn reaper_capacity_is_distinct_from_thread_quota() {
-        use straumr_diagnostics::process::Full;
+        use straumr_base::Full;
         assert!(matches!(
             reaper_failure(ReaperRefused::Full(Full { limit: 1 })),
             Failure::Worker(WorkerFailure::Capacity)
@@ -296,6 +267,30 @@ mod tests {
             };
             eventually(&format!("the end of the {name} one"), || !there());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_a_helper_interrupts_the_descriptor_wait_without_polling() {
+        straumr_test_support::require_process_descriptors();
+        straumr_test_support::watched(straumr_test_support::patience(), || {
+            let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
+            let (writer, cancel) = cancellation();
+            let (child, _streams) = straumr_diagnostics::process::reaper()
+                .unwrap()
+                .spawn(
+                    straumr_test_support::require_peer("cat").stdin(Stdio::piped()),
+                    ProcessOwner::ProxyHelper(helper),
+                    None,
+                )
+                .unwrap();
+            drop(writer.expect("a cancellation pipe"));
+            assert!(
+                child
+                    .wait(cancel, |_| panic!("unexpected polling fallback"))
+                    .is_none()
+            );
+        });
     }
 
     /// After stdout closes the helper can still succeed. Under a frozen

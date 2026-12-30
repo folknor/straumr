@@ -1,7 +1,7 @@
 //! Resource limits and defaults for SFTP sessions.
 
 use crate::proto;
-use std::num::NonZeroU32;
+
 use std::time::Duration;
 
 pub(crate) const IO_BUFFER: usize = 64 * 1024;
@@ -19,17 +19,10 @@ pub(crate) const RECEIVE_BUFFER: usize = 1024 * 1024;
 pub(crate) const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
-pub(crate) const REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
-pub(crate) const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
-
 #[test]
 fn sftp_peer_waits_longer_than_a_session_pauses() {
-    assert!(straumr_test_support::HEIR_PAUSE >= 4 * REAP_BACKOFF_MAX);
+    assert!(straumr_test_support::HEIR_PAUSE >= 4 * straumr_diagnostics::process::Backoff::MAX);
 }
-/// The pauses double. They start over after each piece of stderr on Windows, so slower growth
-/// would ask many times more, and being late costs only the end of a session.
-pub(crate) const REAP_BACKOFF_PART: NonZeroU32 = NonZeroU32::MIN;
-
 /// The size of the buffer from which OpenSSH log.c do_log writes a line of its log, with
 /// everything in it escaped. So a longer line is none of those, and is not looked at.
 pub(crate) const LINE_MAX: usize = 4 * 1024 + 128;

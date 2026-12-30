@@ -327,7 +327,7 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
         mpsc,
     };
     const PLACES: usize = 3;
-    static READERS: async_lock::Semaphore = async_lock::Semaphore::new(PLACES);
+    static READERS: straumr_base::Capacity = straumr_base::Capacity::new(PLACES);
     let clock = straumr_test_support::HandClock::new();
     let begun = Arc::new(AtomicUsize::new(0));
     let (release, hold) = mpsc::channel::<()>();
@@ -396,7 +396,7 @@ fn lookups_do_not_pile_up_behind_readers_that_hang() {
     assert_eq!(begun.load(SeqCst), PLACES);
     // One place is enough for everybody.
     release.send(()).unwrap();
-    straumr_test_support::eventually("a free place", || READERS.try_acquire().is_some());
+    straumr_test_support::eventually("a free place", || READERS.reserve().is_ok());
     for resolver in &resolvers {
         assert_eq!(resolver.lookup(&target).unwrap(), [Route::Direct]);
     }

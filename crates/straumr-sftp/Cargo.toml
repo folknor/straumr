@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 default = []
-tokio = ["dep:tokio", "straumr-time/tokio"]
+tokio = ["dep:tokio", "straumr-diagnostics/tokio", "straumr-time/tokio"]
 
 [dependencies]
 straumr-base.workspace = true
@@ -26,12 +26,6 @@ tokio = { workspace = true, optional = true, features = ["rt", "time", "process"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "event"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["process"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }

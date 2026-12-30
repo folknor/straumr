@@ -207,7 +207,7 @@ fn a_job_nobody_waits_for_is_dropped_where_its_panic_is_caught() {
             panic!("test destructor panic");
         }
     }
-    let workers = Arc::new(Permits::new(1));
+    let workers = Permits::new(1);
     let (tx, rx) = async_channel::bounded::<Result<(), _>>(1);
     drop(rx);
     let (permit, bomb) = (workers.permit().unwrap(), Bomb);
@@ -469,7 +469,7 @@ fn a_route_slot_is_taken_when_the_handler_is_due() {
     let held = std::sync::atomic::AtomicBool::new(true);
     let mut app = App::default();
     app.layer(move |req, next| {
-        let hold = held.swap(false, Ordering::Relaxed);
+        let hold = held.swap(false, std::sync::atomic::Ordering::Relaxed);
         async move {
             let rest = next.run(req);
             if hold {

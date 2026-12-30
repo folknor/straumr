@@ -399,7 +399,9 @@ The explicit encoding asks GLib to print UTF-8 even when the locale is missing.
 Use trusted programs and directories. The executable is found anew on each
 launch, and a helper that substitutes `?` for a character can change a password
 or introduce a wildcard in a bypass rule. That output is valid UTF-8.
-Without an absolute directory in `PATH`, inspection reports `MissingHelperPath` where helpers are used and launch fails.
+Without an absolute directory in `PATH`, inspection reports `MissingHelperPath` where helpers are used.
+A helper request fails before launch with
+`SettingsProgramFailure::Environment(InvalidInput::HelperPath)`.
 
 Two independent settings control the environment.
 
@@ -568,7 +570,8 @@ for every target: settings of two sources are never combined.
     individually in order within the original deadline.
   - If a profile disappears between calls (exit code 10), discovery retries
     once from a fresh active list within the same deadline. A second such
-    failure fails the read.
+    failure ends the read with `SettingsProgramFailure::Vanished`. Its invocation,
+    process ID and exit code identify the final attempt.
   - The first active profile with automatic settings counts. If it has lost
     them by the time that they are read, the next one that had some does.
   - Supplies automatic proxy settings when `proxy.method` is `auto` (`none`,

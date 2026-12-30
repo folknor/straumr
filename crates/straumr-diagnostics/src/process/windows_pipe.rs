@@ -7,15 +7,15 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-pub(crate) struct ProcessStderr(File);
+pub struct ProcessStderr(File);
 
 impl ProcessStderr {
-    pub(crate) fn from_child(stderr: std::process::ChildStderr) -> Self {
+    pub fn from_child(stderr: std::process::ChildStderr) -> Self {
         Self(File::from(std::os::windows::io::OwnedHandle::from(stderr)))
     }
 
     #[cfg(any(feature = "tokio", test))]
-    pub(crate) fn pair() -> io::Result<(Self, io::PipeWriter)> {
+    pub fn pair() -> io::Result<(Self, io::PipeWriter)> {
         let (reader, writer) = io::pipe()?;
         let file = File::from(std::os::windows::io::OwnedHandle::from(reader));
         Ok((Self(file), writer))

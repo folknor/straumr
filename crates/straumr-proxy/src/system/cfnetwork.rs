@@ -418,8 +418,8 @@ pub(crate) fn evaluate(
 
 /// Held by an evaluation until it is over, also when nobody waits for it any
 /// more.
-static EVALUATIONS: async_lock::Semaphore =
-    async_lock::Semaphore::new(crate::tuning::CF_EVALUATIONS);
+static EVALUATIONS: straumr_base::Capacity =
+    straumr_base::Capacity::new(crate::tuning::CF_EVALUATIONS);
 
 /// Nothing says that CFNetwork comes back to the run loop while a script runs, so
 /// this happens on a thread that may be left behind. As a thread of its own it has

@@ -8,14 +8,7 @@ pub enum SettingsHelper {
     Nmcli,
 }
 impl SettingsHelper {
-    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-    pub(crate) fn query(self) -> straumr_diagnostics::ProxyHelperQuery {
-        use straumr_diagnostics::ProxyHelperQuery;
-        match self {
-            Self::Gsettings => ProxyHelperQuery::GnomeSettings,
-            Self::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
-        }
-    }
+    pub(crate) const LEASE: Self = Self::Nmcli;
     pub(crate) fn origin(self) -> crate::Origin {
         match self {
             Self::Gsettings => crate::Origin::Gnome,
@@ -39,6 +32,14 @@ impl fmt::Display for SettingsHelper {
 /// Why a system proxy helper did not provide settings.
 #[non_exhaustive]
 pub enum SettingsProgramFailure {
+    /// The captured environment cannot be used to find a helper.
+    Environment(InvalidInput),
+    /// The profile disappeared between enumeration and a settings query.
+    Vanished {
+        helper: straumr_diagnostics::HelperInvocation,
+        pid: straumr_diagnostics::ProcessId,
+        code: i32,
+    },
     Spawn(io::Error),
     /// That of the thread that ran it, or of one more that it needed. Too many others are
     /// also programs whose output is not over yet.
@@ -66,7 +67,9 @@ impl SettingsProgramFailure {
             | Self::Wait(error)
             | Self::Reaped(error) => Some(error),
             Self::Worker(why) => why.source(),
-            Self::MissingOutput
+            Self::Environment(_)
+            | Self::Vanished { .. }
+            | Self::MissingOutput
             | Self::ReadOutput(None)
             | Self::Deadline
             | Self::OutputLimit
@@ -78,8 +81,8 @@ impl SettingsProgramFailure {
     pub(crate) fn says(&self) -> Says {
         match self {
             // The thread that read the output is gone, which says nothing of the program.
-            Self::Worker(why)=>why.says(),
-            Self::ReadOutput(None) => Says::Here,
+            Self::Worker(why) => why.says(),
+            Self::Environment(_) | Self::ReadOutput(None) => Says::Here,
             Self::Spawn(e) | Self::ReadOutput(Some(e)) if exhausted(e) => Says::Here,
             Self::Deadline => Says::Time,
             Self::Spawn(_)
@@ -90,6 +93,7 @@ impl SettingsProgramFailure {
             | Self::Reaped(_)
             | Self::OutputLimit
             | Self::InvalidUtf8
+            | Self::Vanished { .. }
             | Self::Exit(_) => Says::Source,
         }
     }
@@ -98,6 +102,10 @@ impl SettingsProgramFailure {
 impl fmt::Debug for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Environment(reason) => {
+                return f.debug_tuple("Environment").field(reason).finish();
+            }
+            Self::Vanished { code, .. } => return f.debug_tuple("Vanished").field(code).finish(),
             Self::Spawn(e) => return f.debug_tuple("Spawn").field(&SafeDebug(e)).finish(),
             Self::Worker(why) => return f.debug_tuple("Worker").field(why).finish(),
             Self::Exit(code) => return f.debug_tuple("Exit").field(code).finish(),
@@ -118,6 +126,9 @@ impl fmt::Debug for SettingsProgramFailure {
 impl fmt::Display for SettingsProgramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Environment(InvalidInput::HelperPath) => "no absolute directory in PATH for settings helpers",
+            Self::Environment(reason) => return write!(f, "invalid {reason}"),
+            Self::Vanished { code, .. } => return write!(f, "profile vanished (exit code {code})"),
             Self::Spawn(_) => "could not start",
             Self::Worker(why) => return why.fmt(f),
             Self::MissingOutput => "missing standard output pipe",

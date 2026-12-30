@@ -4,7 +4,7 @@ pub(super) type Values = BTreeMap<(String, String), Zeroizing<String>>;
 /// GNOME's schema. MATE's network settings write it too. Some programs set or
 /// read an `org.mate.system.proxy`, but no such schema was found in MATE's own
 /// sources or in Debian, so it is not read.
-pub(super) const SCHEMA: &str = "org.gnome.system.proxy";
+pub(super) use crate::system::query::SCHEMA;
 
 /// `gsettings list-recursively`: a schema, a key and a value on each line.
 pub(super) fn parse_gsettings(output: &str) -> Values {

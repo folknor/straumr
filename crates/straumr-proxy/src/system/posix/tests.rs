@@ -46,12 +46,17 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     );
     let query = |calls: Vec<Call<'_>>| {
         let queue = RefCell::new(calls.into_iter());
-        let result = read_with(&end, &env, |_, program, args, cutoff| {
+        let result = read_with(&end, &env, |query, cutoff| {
+            let program = query.program();
+            let args = query.args();
             assert!(std::ptr::eq(cutoff, &end));
             let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
             assert_eq!(program, expected);
             assert_eq!(args, arguments);
-            Ok(output)
+            super::super::process::classify(
+                straumr_diagnostics::HelperInvocation::new(query.purpose()),
+                Ok(output),
+            )
         });
         assert_eq!(queue.into_inner().len(), 0);
         result
@@ -99,6 +104,25 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             })
         ));
     }
+    let (result, events) = straumr_test_support::observed(|| {
+        query(vec![
+            (Gsettings, &gnome, exit(0, b"")),
+            (Nmcli, &active, exit(10, b"partial")),
+            (Nmcli, &active, exit(10, b"partial")),
+        ])
+    });
+    let Err(crate::LookupError::SettingsProgram {
+        cause: crate::SettingsProgramFailure::Vanished { helper, pid, code },
+        ..
+    }) = result
+    else {
+        panic!("expected a vanished profile")
+    };
+    assert_eq!(code, 10);
+    assert_eq!(
+        events,
+        [straumr_diagnostics::Event::ProxyHelperFailed { helper, pid, code }]
+    );
     let signal = Some((
         Zeroizing::new(Vec::new()),
         ExitStatus::from_raw(9),
@@ -219,6 +243,14 @@ fn nmcli_is_started_no_more_than_the_profiles_need() {
     }
 }
 
+fn vanished() -> crate::SettingsProgramFailure {
+    crate::SettingsProgramFailure::Vanished {
+        helper: straumr_diagnostics::HelperInvocation::new(Query::Active.purpose()),
+        pid: straumr_diagnostics::ProcessId(1),
+        code: 10,
+    }
+}
+
 #[test]
 fn vanished_profiles_restart_from_the_active_list_once() {
     for lost in [1, 2] {
@@ -226,10 +258,11 @@ fn vanished_profiles_restart_from_the_active_list_once() {
         let missing = || {
             Err(crate::LookupError::SettingsProgram {
                 program: crate::SettingsHelper::Nmcli,
-                cause: crate::SettingsProgramFailure::Exit(Some(10)),
+                cause: vanished(),
             })
         };
-        let settings = active_proxy(|args| {
+        let settings = active_proxy(|query| {
+            let args = query.args();
             let step = calls;
             calls += 1;
             let output = match step {
@@ -262,14 +295,19 @@ fn vanished_profiles_restart_from_the_active_list_once() {
 fn missing_profiles_retry_once_and_other_exits_are_final() {
     for code in [1, 10] {
         let mut calls = 0;
-        let result = active_proxy(|args| {
+        let result = active_proxy(|query| {
+            let args = query.args();
             calls += 1;
             if args.last() == Some(&"--active") {
                 return Ok(Some(Zeroizing::new("vpn".to_owned())));
             }
             Err(crate::LookupError::SettingsProgram {
                 program: crate::SettingsHelper::Nmcli,
-                cause: crate::SettingsProgramFailure::Exit(Some(code)),
+                cause: if code == 10 {
+                    vanished()
+                } else {
+                    crate::SettingsProgramFailure::Exit(Some(code))
+                },
             })
         });
         if code == 10 {
@@ -1187,7 +1225,8 @@ fn ignored_desktop_inputs_keep_only_kind_and_ordinal() {
 #[test]
 fn nmcli_preserves_priority_across_batches() {
     let mut next = 0;
-    let found = active_proxy(|args| {
+    let found = active_proxy(|query| {
+        let args = query.args();
         let output = match args[1] {
             "UUID" => (0..130).map(|i| format!("{i}\n")).collect(),
             "proxy.method" => {

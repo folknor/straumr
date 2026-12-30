@@ -8,6 +8,13 @@ Use this crate directly to mark errors from your own TLS implementation as descr
 The crypto, TLS, HTTP core, HTTP client, server, WebSocket, proxy and SFTP crates also
 re-export `WithCauses` at their roots.
 
+## Try-only limits
+
+`Capacity::take` returns a borrowed permit or `Full { limit }` immediately.
+Use `take_owned` on an `Arc<Capacity>` for an independent worker. For a static
+pool, `reserve` gives a shared lease, charged until its last holder drops it.
+Lowering the limit leaves existing permits intact.
+
 ## Printing an error with its causes
 
 An error of straumr describes one layer and has its cause in `source()`. `WithCauses` prints

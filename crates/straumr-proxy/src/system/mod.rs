@@ -20,6 +20,12 @@ mod native_pac;
 pub(crate) mod nmcli;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos")),
+    all(feature = "pac", not(any(windows, target_os = "macos")))
+))]
+pub(crate) mod query;
 // The Windows test build needs it only for the WPAD tests.
 #[cfg(any(
     all(unix, any(test, not(target_os = "macos"))),
@@ -384,8 +390,8 @@ fn native_read(
         NativeSettingsFailure as Failure,
         work::aside::{Unanswered, aside},
     };
-    static READS: async_lock::Semaphore =
-        async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);
+    static READS: straumr_base::Capacity =
+        straumr_base::Capacity::new(crate::tuning::SETTINGS_READERS);
     aside(end, &READS, move |_slot| query()).map_err(|why| {
         error(match why {
             Unanswered::Expired => Failure::Deadline,

@@ -1,5 +1,7 @@
-//! How the family ends a process that it has started. It is here since both crates that start
-//! some depend on this one, and what goes wrong with it is told.
+//! The family starts children through [`Reaper::spawn`]. [`Supervised`] remembers
+//! the first terminal observation. A process known to be gone must never be
+//! signalled again. Applications should leave reaping to this owner. An external
+//! reaper can still race the interval between the final probe and a signal.
 //!
 //! A kill is a request. Mostly the process is gone moments later, but one that hangs in a file
 //! system whose server is away can stay for good. Somebody has to wait for its end, or a zombie
@@ -55,15 +57,7 @@ static DESK: Desk<Child> = Desk::new(PRODUCTION);
 #[derive(Debug)]
 pub struct Reaper(Lease);
 
-/// A try-only limit. Releasing a lease calls no application code and wakes no waiter.
-#[derive(Debug)]
-pub struct Capacity(std::sync::atomic::AtomicUsize, usize);
-
-/// Every place in this pool is in use.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Full {
-    pub limit: usize,
-}
+use straumr_base::{Capacity, Full, Lease};
 
 /// Why a child cannot be entrusted to the reaper.
 #[derive(Debug)]
@@ -72,34 +66,6 @@ pub enum ReaperRefused {
     Thread(io::Error),
 }
 
-/// Held until the last owner (worker or reaper) is finished.
-#[derive(Debug, Clone)]
-pub struct Lease {
-    _charge: std::sync::Arc<Charge>,
-}
-#[derive(Debug)]
-struct Charge(&'static Capacity);
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-impl Capacity {
-    pub const fn new(limit: usize) -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(0), limit)
-    }
-    pub fn reserve(&'static self) -> Result<Lease, Full> {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.0
-            .try_update(Relaxed, Relaxed, |used| {
-                if used < self.1 { Some(used + 1) } else { None }
-            })
-            .map_err(|_| Full { limit: self.1 })?;
-        Ok(Lease {
-            _charge: std::sync::Arc::new(Charge(self)),
-        })
-    }
-}
 static CHILDREN: Capacity = Capacity::new(256);
 type Kept = (Lease, Option<Lease>);
 
@@ -111,7 +77,7 @@ pub enum Disposition {
     HandedOff(Option<io::Error>),
 }
 
-/// How [`Reaper::stop`] went, independent of event delivery.
+/// How [`Supervised::stop`] went, independent of event delivery.
 #[derive(Debug)]
 pub enum Stopped {
     AlreadyExited,
@@ -178,25 +144,23 @@ fn reserve_reaper(
     Ok(Reaper(place))
 }
 
-impl Reaper {
-    /// Kill the process unless it has ended, without waiting for its end. The thread does that,
-    /// and holds what is `kept` for as long.
-    ///
-    /// One that [is gone](is_gone) is not killed. If somebody else reaps the children of this
-    /// program, one can go between the look and the kill all the same, and nothing here can
-    /// prevent that its number has another owner by then.
-    ///
-    /// The observer is somebody else's code. By the time it is called, and may panic, the
-    /// process is reaped, gone or handed over.
-    pub fn stop(self, process: Child, kept: Option<Lease>, owner: ProcessOwner) -> Stopped {
-        DESK.stop(process, Some((self.0, kept)), owner)
-    }
-}
+#[cfg(windows)]
+mod windows_pipe;
+#[cfg(windows)]
+pub use windows_pipe::ProcessStderr;
+
+pub mod output;
+mod supervised;
+pub use supervised::{Cancellation, End, Streams, Supervised, cancellation};
+mod watch;
+pub use watch::{Backoff, Next, ProcessEnd, WatchFallback, blocking};
+#[cfg(feature = "tokio")]
+pub use watch::{asked, settled};
 
 /// Whether a failed wait says that there is no such child any more: somebody else has reaped it,
 /// or the application ignores `SIGCHLD`. Its number can belong to another process by now, which
 /// must not be killed.
-pub fn is_gone(error: &io::Error) -> bool {
+fn is_gone(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
         error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
@@ -434,6 +398,39 @@ mod tests {
     const GONE: Answer = || Err(rustix::io::Errno::CHILD.into());
     const INTERRUPTED: Answer = || Err(io::ErrorKind::Interrupted.into());
     const UNKNOWN: Answer = || Err(refused());
+
+    #[test]
+    fn a_live_observation_yields_after_two_interruptions_and_remembers_its_answer() {
+        use supervised::observe;
+        let never: Answer = || panic!("terminal observation repeated");
+        let mut saved = None;
+        let mut script = Script::new(&[INTERRUPTED, INTERRUPTED, INTERRUPTED, ENDED, never]);
+        assert!(observe(&mut script, &mut saved).is_none());
+        for _ in 0..2 {
+            assert!(matches!(
+                observe(&mut script, &mut saved),
+                Some(End::Exited(_))
+            ));
+        }
+        let mut saved = None;
+        let mut script = Script::new(&[UNKNOWN, never]);
+        for _ in 0..2 {
+            assert!(
+                matches!(observe(&mut script, &mut saved), Some(End::Failed(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+        #[cfg(unix)]
+        {
+            let mut saved = None;
+            let mut script = Script::new(&[GONE, never]);
+            for _ in 0..2 {
+                assert!(matches!(
+                    observe(&mut script, &mut saved),
+                    Some(End::Lost(_))
+                ));
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -931,7 +928,7 @@ mod tests {
         let kill = || {
             let end = Arc::new(AtomicBool::new(false));
             let kept = POOL.reserve().unwrap();
-            let free = std::sync::Arc::downgrade(&kept._charge);
+            let free = std::sync::Arc::downgrade(&kept);
             assert!(
                 DESK.stop(Stuck(Arc::clone(&end)), Some((kept, None)), HELPER)
                     .attempted()

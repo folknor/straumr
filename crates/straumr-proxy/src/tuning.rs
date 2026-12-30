@@ -2,6 +2,9 @@
 //! process-wide pools that other resolvers are already using.
 use std::time::Duration;
 
+pub(crate) const RESOLVER_CALLERS: usize = 256;
+pub(crate) const TOTAL_CALLERS: usize = 4096;
+
 /// Resolver reports retained while delivery stalls. One additional
 /// summary counts omitted reports. Distinct failures have their own cap.
 pub(crate) mod news {
@@ -56,25 +59,6 @@ pub(crate) const SOCKS_ADDRESSES: usize = 4;
     all(feature = "pac", any(test, not(any(windows, target_os = "macos"))))
 ))]
 pub(crate) mod helper {
-    use std::num::NonZeroU32;
-    use std::time::Duration;
-
-    pub(crate) const FIRST_POLL: Duration = Duration::from_millis(1);
-    pub(crate) const MAX_POLL: Duration = Duration::from_millis(100);
-    /// The pauses double, so the end of a helper can be noticed late by up to as long as it
-    /// has stayed after closing its output. gsettings and nmcli do not stay: they close it by
-    /// ending. A shorter first pause made no start of a real nmcli faster, and a descriptor
-    /// that tells of the end would only serve helpers that there are none of.
-    pub(crate) fn backoff() -> straumr_time::Backoff {
-        straumr_time::Backoff::new(FIRST_POLL, MAX_POLL, NonZeroU32::MIN)
-    }
-    #[test]
-    fn settings_helper_schedule() {
-        let mut pauses = backoff();
-        for ms in [1, 2, 4, 8, 16, 32, 64, 100, 100] {
-            assert_eq!(pauses.pause(), Duration::from_millis(ms));
-        }
-    }
     pub(crate) const OUTPUT: usize = 1 << 20;
     pub(crate) const READERS: usize = super::BLOCKING_READERS;
 }

@@ -872,26 +872,26 @@ fn a_script_without_a_place_is_refused_until_one_is_free() {
     let text = "function FindProxyForURL() { return dnsResolve('office'); }";
     let load = || PacScript::load_inline(text, Timeout::After(SCRIPT_TIME), runtime.clone());
     let full = |answer| matches!(answer, Err(Error::Script(ScriptFailure::WorkerCapacity)));
-    let place = ONE.scripts.try_acquire().unwrap();
+    let place = ONE.scripts.reserve().unwrap();
     assert!(full(load().map(drop)));
     drop(place);
     let script = load().unwrap();
     assert!(full(load().map(drop)));
 
     // No lookup while there is no place for it, and one that is known needs none.
-    let place = ONE.lookups.try_acquire().unwrap();
+    let place = ONE.lookups.reserve().unwrap();
     let answered = ask(&script);
     assert_eq!(told(&answered), Err("Limit"));
     assert_eq!(causes(&answered), [(false, Shortage::NameCapacity)]);
     drop(place);
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
-    let place = eventually_some("the end of the lookup", || ONE.lookups.try_acquire());
+    let place = eventually_some("the end of the lookup", || ONE.lookups.reserve().ok());
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
     drop(place);
 
     // The thread before it is gone, and somebody else has its place.
     block_on(script.shared.worker.enter()).state = super::super::State::Lost;
-    let place = eventually_some("the end of the script", || ONE.scripts.try_acquire());
+    let place = eventually_some("the end of the script", || ONE.scripts.reserve().ok());
     assert!(full(ask(&script).answer.map(drop)));
     drop(place);
     assert_eq!(told(&ask(&script)), Ok("192.0.2.7"));
