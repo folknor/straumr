@@ -205,33 +205,40 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let subject = template.subject();
     let subject_key = template.decoded_key().clone();
     let validity = template.validity();
-    let extensions = template.extensions();
+    let mut extensions = template.extensions();
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
-    let algorithm = signer.algorithm();
-    // The serial is the only thing that differs from call to call.
-    let issue = |serial| {
-        Certificate::issue_with_extensions(
-            &signer,
+    use straumr_tls::x509::{DeclaredRole, Issuer, Profile};
+    let ca = Issuer::self_signed(
+        signer,
+        Profile::new(
             &issuer,
-            &subject,
-            &subject_key,
+            &signer.public_key(),
             &validity,
-            serial,
-            &extensions,
-        )
-        .map_err(|e| format!("not issued: {e:?}"))
+            1,
+            DeclaredRole::Ca { path_len: None },
+        ),
+    )
+    .map_err(|e| format!("issuer: {e:?}"))?;
+    let authority = Issuer::from_certificate(&ca, signer).map_err(|e| format!("issuer: {e:?}"))?;
+    // The benchmark rotates the signing key independently of the template.
+    for e in &mut extensions {
+        if e.oid == straumr_tls::x509::oid::AUTHORITY_KEY_IDENTIFIER {
+            *e = straumr_tls::x509::extension::authority_key_identifier(
+                &ca.subject_key_identifier().ok_or("missing CA identifier")?,
+            );
+        }
+    }
+    let profile =
+        |serial| Profile::from_extensions(&subject, &subject_key, &validity, serial, &extensions);
+    let issue = |serial| {
+        authority
+            .issue(profile(serial))
+            .map_err(|e| format!("not issued: {e:?}"))
     };
     let prepare = |serial| {
-        Certificate::prepare(
-            algorithm,
-            &issuer,
-            &subject,
-            &subject_key,
-            &validity,
-            serial,
-            &extensions,
-        )
-        .map_err(|e| format!("not prepared: {e:?}"))
+        authority
+            .prepare(profile(serial))
+            .map_err(|e| format!("not prepared: {e:?}"))
     };
     const FIRST: u64 = 1 << 40;
     let issued = issue(FIRST)?;

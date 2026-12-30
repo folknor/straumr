@@ -9,8 +9,8 @@ use crate::tls::{
     HandshakeMessage, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig, SigningKey,
 };
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError,
-    OcspResponseBuilder, Time, extension,
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError, ResponseData,
+    Time, extension,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use straumr_crypto::ec::EcdsaPrivateKey;
@@ -32,7 +32,7 @@ impl Ca {
     fn root(name: &str) -> Self {
         let key = ecdsa_key(name.as_bytes());
         let dn = DistinguishedName::common_name(name);
-        let cert = Certificate::self_signed_general(
+        let cert = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&key),
             &dn,
             &validity(),
@@ -58,14 +58,16 @@ impl Ca {
         extensions.extend_from_slice(extra);
         let key = ecdsa_key(name.as_bytes());
         let dn = DistinguishedName::common_name(name);
-        let cert = Certificate::issue_with_extensions(
+        let cert = Certificate::fixture(
             &CertSigner::Ecdsa(&self.key),
             &self.name,
-            &dn,
-            &CertSigner::Ecdsa(&key).public_key(),
-            &validity(),
-            serial,
-            &extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &dn,
+                &CertSigner::Ecdsa(&key).public_key(),
+                &validity(),
+                serial,
+                &extensions,
+            )),
         )
         .unwrap();
         Self {
@@ -76,17 +78,17 @@ impl Ca {
     }
     fn leaf(&self, serial: u64) -> (Certificate, SigningKey) {
         let key = ecdsa_key(b"stapling leaf");
-        let cert = Certificate::issue_general(
+        let cert = Certificate::fixture(
             &CertSigner::Ecdsa(&self.key),
-            crate::x509::Issue {
-                issuer: &self.name,
-                subject: &DistinguishedName::common_name(HOST),
-                subject_key: &CertSigner::Ecdsa(&key).public_key(),
-                validity: &validity(),
+            &self.name,
+            crate::x509::Profile::new(
+                &DistinguishedName::common_name(HOST),
+                &CertSigner::Ecdsa(&key).public_key(),
+                &validity(),
                 serial,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &[HOST],
-            },
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[HOST]),
         )
         .unwrap();
         (cert, SigningKey::Ecdsa(key))
@@ -98,17 +100,15 @@ impl Ca {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
         let builder = match status {
-            Says::Good => OcspResponseBuilder::good(cert, &self.cert, from, until),
+            Says::Good => ResponseData::good(cert, &self.cert, from, until),
             Says::Stale => {
                 let until = Some(Time::utc(2030, 2, 1, 0, 0, 0));
-                OcspResponseBuilder::good(cert, &self.cert, from, until)
+                ResponseData::good(cert, &self.cert, from, until)
             }
-            Says::Revoked => {
-                OcspResponseBuilder::revoked(cert, &self.cert, from, until, from, None)
-            }
+            Says::Revoked => ResponseData::revoked(cert, &self.cert, from, until, from, None),
             Says::Unknown => {
                 let unknown = crate::x509::OcspCertStatus::Unknown;
-                OcspResponseBuilder::with_status(cert, &self.cert, from, until, unknown)
+                ResponseData::with_status(cert, &self.cert, from, until, unknown)
             }
         };
         let signed = builder.unwrap().sign(&CertSigner::Ecdsa(&self.key));
@@ -311,7 +311,9 @@ fn a_refused_staple_leaves_another_path() {
     // What an unusable response stops is reported before what stopped a path
     // that was worse off, in either order.
     let elsewhere = extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns("elsewhere.test".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            "elsewhere.test".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -395,7 +397,7 @@ fn staples_belong_to_certificates_of_the_path() {
     // Right in all but the key that signed it.
     let forged = {
         let signer = CertSigner::Ecdsa(&stranger.key);
-        let response = OcspResponseBuilder::good(&middle.cert, &root.cert, now(), None).unwrap();
+        let response = ResponseData::good(&middle.cert, &root.cert, now(), None).unwrap();
         Some(response.sign(&signer).unwrap().to_der().to_vec())
     };
     let invalid = |check| Reason::OcspResponse(OcspRefusal::Check(check));
@@ -528,7 +530,7 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
     let SigningKey::Ecdsa(own) = &key else {
         unreachable!()
     };
-    let by_itself = OcspResponseBuilder::good(&leaf, &leaf, now(), None)
+    let by_itself = ResponseData::good(&leaf, &leaf, now(), None)
         .unwrap()
         .sign(&CertSigner::Ecdsa(own))
         .unwrap()
@@ -638,17 +640,19 @@ fn a_staple_on_a_pinned_leaf_needs_its_ca() {
 
 /// A responder certificate of `ca`.
 fn responder(ca: &Ca, name: &str, key: &EcdsaPrivateKey, serial: u64) -> Certificate {
-    Certificate::issue_with_extensions(
+    Certificate::fixture(
         &CertSigner::Ecdsa(&ca.key),
         &ca.name,
-        &DistinguishedName::common_name(name),
-        &CertSigner::Ecdsa(key).public_key(),
-        &validity(),
-        serial,
-        &[
-            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name(name),
+            &CertSigner::Ecdsa(key).public_key(),
+            &validity(),
+            serial,
+            &[
+                extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
+            ],
+        )),
     )
     .unwrap()
 }
@@ -674,7 +678,7 @@ fn a_signature_that_does_not_verify_says_why() {
         let signature = encode_bit_string(&sign(tbs));
         encode_sequence(&[tbs, algorithm, &signature].concat())
     };
-    let good = || OcspResponseBuilder::good(&leaf, &ca.cert, now(), None).unwrap();
+    let good = || ResponseData::good(&leaf, &ca.cert, now(), None).unwrap();
     let null = |_: &[u8]| vec![5, 0];
     let forged = |tbs: &[u8]| CertSigner::Ecdsa(&stranger).sign(tbs).unwrap();
     let ways: [Sign<'_>; 2] = [&null, &forged];
@@ -703,11 +707,15 @@ fn a_signature_that_does_not_verify_says_why() {
             .sign(&CertSigner::Ecdsa(&responder_key))
             .unwrap();
         assert_eq!(
-            odd_response.check_for_cert(&leaf, &ca.cert, &now()),
+            odd_response
+                .check_for_cert(&leaf, &ca.cert, &now())
+                .map(crate::tls::VerifiedStaple::into_status),
             Err(OcspCheckError::InvalidSignature(cause))
         );
         assert_eq!(
-            odd_delegate.check_for_cert(&leaf, &ca.cert, &now()),
+            odd_delegate
+                .check_for_cert(&leaf, &ca.cert, &now())
+                .map(crate::tls::VerifiedStaple::into_status),
             Err(OcspCheckError::ResponderSignature(cause))
         );
         let staple = |response: crate::x509::OcspResponse| Some(response.to_der().to_vec());
@@ -764,7 +772,7 @@ fn a_response_is_judged_by_whoever_it_names() {
     let der = |cert: &Certificate| cert.to_der().to_vec();
     let mut crls = crate::tls::CrlStore::new();
     let mut list =
-        crate::x509::CrlBuilder::new(&ca.name, 1.into(), now(), Time::utc(2099, 1, 1, 0, 0, 0))
+        crate::x509::CrlFixture::new(&ca.name, 1.into(), now(), Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap();
     list.revoke(
         crate::x509::SerialNumber::from_magnitude(&[11]),
@@ -789,7 +797,7 @@ fn a_response_is_judged_by_whoever_it_names() {
             crate::tls::OcspIndex(0),
         ))
     };
-    let good = || OcspResponseBuilder::good(&leaf, &ca.cert, now(), None).unwrap();
+    let good = || ResponseData::good(&leaf, &ca.cert, now(), None).unwrap();
     for (what, builder, signer, unlisted, listed) in [
         (
             "by key",
@@ -836,7 +844,10 @@ fn a_response_is_judged_by_whoever_it_names() {
     ] {
         let response = builder.sign(&CertSigner::Ecdsa(signer)).unwrap();
         assert_eq!(
-            response.check_for_cert(&leaf, &ca.cert, &now()).is_ok(),
+            response
+                .check_for_cert(&leaf, &ca.cert, &now())
+                .map(crate::tls::VerifiedStaple::into_status)
+                .is_ok(),
             unlisted.is_ok(),
             "{what}"
         );
@@ -849,7 +860,7 @@ fn a_response_is_judged_by_whoever_it_names() {
 
     // Named by neither, whoever signed it.
     let stranger = Ca::root("staple named stranger");
-    let named = OcspResponseBuilder::good(&leaf, &stranger.cert, now(), None).unwrap();
+    let named = ResponseData::good(&leaf, &stranger.cert, now(), None).unwrap();
     for builder in [named.clone(), named.responder_id_by_name()] {
         let response = builder.sign(&CertSigner::Ecdsa(&ca.key)).unwrap();
         let staple = Some(response.to_der().to_vec());
@@ -878,8 +889,8 @@ fn a_response_without_an_end_counts_for_a_day() {
     };
     let day = Time::utc(2030, 6, 2, 0, 0, 0);
     let later = Time::utc(2030, 6, 2, 0, 0, 1);
-    let good = OcspResponseBuilder::good(&leaf, &ca.cert, from, None);
-    let revoked = OcspResponseBuilder::revoked(&leaf, &ca.cert, from, None, from, None);
+    let good = ResponseData::good(&leaf, &ca.cert, from, None);
+    let revoked = ResponseData::revoked(&leaf, &ca.cert, from, None, from, None);
     for (response, fresh) in [
         (good, Ok(())),
         (
@@ -999,7 +1010,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
     // response is about both spellings, and its signature is checked once.
     // Identical lists count once, so each needs a number of its own.
     let clean = |number: u64| {
-        let list = crate::x509::CrlBuilder::new(
+        let list = crate::x509::CrlFixture::new(
             &root.name,
             number.into(),
             now(),
@@ -1009,7 +1020,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
         list.sign(&CertSigner::Ecdsa(&root.key)).unwrap()
     };
     let chain = vec![der, short.der(), plain.der()];
-    let by_name = OcspResponseBuilder::good(&leaf, &plain.cert, now(), None)
+    let by_name = ResponseData::good(&leaf, &plain.cert, now(), None)
         .unwrap()
         .responder_id_by_name()
         .sign(&CertSigner::Ecdsa(&plain.key))

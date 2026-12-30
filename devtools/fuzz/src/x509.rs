@@ -13,10 +13,11 @@ use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_tls::{
     signature_registry::SignaturePolicy,
     tls::{Admission, CrlStore, RootCertStore},
+    tls::{OcspCheckOptions, OcspSigner, VerifiedStaple},
     x509::{
         CertSigner, Certificate, CertificateRevocationList, CertificationRequest, Extension,
-        ListedSct, Name, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, OcspSigner,
-        SctVerification, SerialNumber, extension, oid,
+        ListedSct, Name, OcspCertStatus, OcspError, OcspResponse, SctVerification, SerialNumber,
+        extension, oid,
         sct::{
             parse_sct_list, reconstruct_precert_tbs, sct_list_from_extension, serialize_sct_list,
             verify_embedded_scts, verify_standalone_scts,
@@ -408,18 +409,23 @@ fn request(data: &[u8], marks: &mut Marks) {
     assert_eq!(Name::from_der(subject.to_der()).as_ref(), Ok(subject));
     let (key, names) = (request.public_key(), request.requested_alt_names());
     let verified = request.verify_self_signed();
-    let issued = verified.as_ref().map_err(|e| *e).and_then(|proof| {
-        Certificate::issue_from_csr(
-            &CertSigner::Ecdsa(&KEYS.ca),
-            &CERTIFICATES.ca.subject(),
-            proof
-                .review(straumr_tls::x509::DeclaredRole::EndEntity)?
-                .authorize(|_| true)
-                .unwrap(),
-            &fixtures::validity(),
-            6,
-        )
-    });
+    let issued = verified
+        .as_ref()
+        .map_err(|e| straumr_tls::x509::IssueError::Invalid(*e))
+        .and_then(|proof| {
+            straumr_tls::x509::Issuer::from_certificate(
+                &CERTIFICATES.ca,
+                CertSigner::Ecdsa(&KEYS.ca),
+            )?
+            .issue(straumr_tls::x509::Profile::from_request(
+                proof
+                    .review(straumr_tls::x509::DeclaredRole::EndEntity)?
+                    .authorize(|_| true)
+                    .unwrap(),
+                &fixtures::validity(),
+                6,
+            )?)
+        });
     if verified.is_ok() {
         assert!(
             key.is_some()
@@ -456,6 +462,12 @@ fn request(data: &[u8], marks: &mut Marks) {
                 ..names.clone()
             }),
     );
+    expected.push(extension::subject_key_identifier(
+        &straumr_tls::x509::KeyIdentifier::of(key).unwrap(),
+    ));
+    expected.push(extension::authority_key_identifier(
+        &CERTIFICATES.ca.subject_key_identifier().unwrap(),
+    ));
     assert_eq!(issued.extensions(), expected);
     assert_eq!(&issued.subject(), subject);
     marks.reached("issued");
@@ -589,20 +601,25 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
     let options = OcspCheckOptions::new(&policy, &now);
     let name = ca.subject();
     let issuer = (name.encoded(), ca.spki_der());
-    let checked = response.check_for_cert_with_issuer_info(leaf, issuer.0, issuer.1, &options);
+    let checked = response.check_for_cert_with_issuer_info(
+        leaf,
+        issuer.0,
+        issuer.1,
+        ca.key_usage(),
+        &options,
+    );
     assert_eq!(
-        checked
+        checked.as_ref().map(VerifiedStaple::status),
+        response
+            .check_for_cert(leaf, ca, &now)
             .as_ref()
-            .map(straumr_tls::x509::VerifiedStaple::status),
-        response.check_for_cert(leaf, ca, &now).as_ref()
+            .map(VerifiedStaple::status)
     );
     let bound = response.check_for_cert_with_nonce(leaf, ca, &now, fixtures::NONCE);
     if bound.is_ok() {
         assert_eq!(
-            bound.as_ref(),
-            checked
-                .as_ref()
-                .map(straumr_tls::x509::VerifiedStaple::status)
+            bound.as_ref().map(VerifiedStaple::status),
+            checked.as_ref().map(VerifiedStaple::status)
         );
         assert_eq!(response.nonce(), Ok(Some(fixtures::NONCE)));
         marks.reached("nonce");

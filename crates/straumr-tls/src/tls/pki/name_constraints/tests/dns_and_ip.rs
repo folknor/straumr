@@ -16,8 +16,8 @@ fn blank_cn_is_not_a_dns_name() {
 fn name_constraints_excluded_not_bypassed_by_wildcard_san() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns("example.com".into())]),
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns("example.com".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
             "secure.example.com".into(),
         )]),
     })
@@ -53,8 +53,8 @@ fn name_constraints_excluded_not_bypassed_by_wildcard_san() {
 fn name_constraints_wildcard_san_outside_excluded_subtree_accepted() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns("example.com".into())]),
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns("example.com".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
             "secure.example.com".into(),
         )]),
     })
@@ -88,7 +88,7 @@ fn name_constraints_cn_ignored_when_ip_only_san_present() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let leaf_sans = [GeneralName::Ip([10, 0, 0, 1].into())];
@@ -108,9 +108,11 @@ fn name_constraints_cn_ignored_when_ip_only_san_present() {
     .unwrap();
     // ...and the CN it carries authenticates nothing.
     assert!(
-        leaf.sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("host.bad.example").unwrap())
-            .is_err()
+        crate::tls::pki::identity::verify_hostname(
+            &leaf.sans(),
+            &crate::tls::ReferenceName::parse("host.bad.example").unwrap()
+        )
+        .is_err()
     );
 }
 
@@ -178,7 +180,7 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
             "secure.example.com".into(),
         )]),
     })
@@ -188,14 +190,18 @@ fn trailing_dot_san_cannot_escape_excluded_subtree() {
 
     // The trailing-dot SAN still names the excluded host...
     assert_eq!(
-        leaf.sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com.").unwrap()),
+        crate::tls::pki::identity::verify_hostname(
+            &leaf.sans(),
+            &crate::tls::ReferenceName::parse("secure.example.com.").unwrap()
+        ),
         Ok(()),
         "trailing-dot reference identifier matches the trailing-dot SAN"
     );
     assert_eq!(
-        leaf.sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("secure.example.com").unwrap()),
+        crate::tls::pki::identity::verify_hostname(
+            &leaf.sans(),
+            &crate::tls::ReferenceName::parse("secure.example.com").unwrap()
+        ),
         Ok(()),
         "and the same host without the dot"
     );
@@ -245,8 +251,8 @@ fn empty_dns_name_constraint_matches_all_names() {
     // Excluded "" → no DNS name may be issued.
     let excluded_all = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
-            alloc::string::String::new(),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            alloc::string::String::new().into(),
         )]),
     })
     .unwrap();
@@ -262,8 +268,8 @@ fn empty_dns_name_constraint_matches_all_names() {
     );
     // Permitted "" → every DNS name is inside the subtree.
     let permitted_all = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
-            alloc::string::String::new(),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            alloc::string::String::new().into(),
         )]),
         excluded: &[],
     })
@@ -346,14 +352,8 @@ fn build_chain_with_nc(
         basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
-    let root = Certificate::self_signed_with_extensions(
-        &root_signer,
-        &root_name,
-        &validity(),
-        1,
-        &root_exts,
-    )
-    .unwrap();
+    let root =
+        Certificate::fixture_self(&root_signer, &root_name, &validity(), 1, &root_exts).unwrap();
 
     let int_exts: alloc::vec::Vec<Extension> = alloc::vec![
         basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
@@ -361,14 +361,16 @@ fn build_chain_with_nc(
         nc_ext,
     ];
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        &int_name,
-        &int_pub,
-        &validity(),
-        2,
-        &int_exts,
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &int_pub,
+            &validity(),
+            2,
+            &int_exts,
+        )),
     )
     .unwrap();
 
@@ -387,14 +389,16 @@ fn build_chain_with_nc(
         leaf_exts.push(san);
     }
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        &leaf_name,
-        &leaf_pub,
-        &validity(),
-        3,
-        &leaf_exts,
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &leaf_pub,
+            &validity(),
+            3,
+            &leaf_exts,
+        )),
     )
     .unwrap();
     (root, int, leaf)
@@ -404,7 +408,9 @@ fn build_chain_with_nc(
 fn name_constraints_permitted_dns_accepts_matching() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -429,7 +435,9 @@ fn name_constraints_permitted_dns_accepts_matching() {
 fn name_constraints_permitted_dns_rejects_outside_subtree() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -461,7 +469,7 @@ fn name_constraints_excluded_dns_rejects_matching() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let leaf_sans = [GeneralName::Dns("host.bad.example".into())];
@@ -495,7 +503,9 @@ fn name_constraints_chain_rejects_san_less_leaf() {
     // SAN-less-under-permitted rule; either way it must not verify.)
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -533,7 +543,7 @@ fn name_constraints_excluded_cn_fallback_rejected() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let leaf_sans: [GeneralName; 0] = [];
@@ -563,16 +573,20 @@ fn permitted_cn_does_not_authenticate_a_host() {
     // Passing path constraints does not authenticate a DNS name.
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
     let leaf_sans: [GeneralName; 0] = [];
     let (root, int, leaf) = build_chain_with_nc(nc, "host.good.example", &leaf_sans);
     assert!(
-        leaf.sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("host.good.example").unwrap())
-            .is_err()
+        crate::tls::pki::identity::verify_hostname(
+            &leaf.sans(),
+            &crate::tls::ReferenceName::parse("host.good.example").unwrap()
+        )
+        .is_err()
     );
 
     let mut store = RootCertStore::new();
@@ -598,7 +612,7 @@ fn name_constraints_cn_ignored_when_dns_san_present() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let leaf_sans = [GeneralName::Dns("host.good.example".into())];
@@ -629,7 +643,7 @@ fn name_constraints_ip_shaped_cn_not_dns_evaluated() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let leaf_sans: [GeneralName; 0] = [];
@@ -658,7 +672,7 @@ fn name_constraints_critical_rfc822_subtree_is_evaluated() {
     // extension); a leaf with an out-of-range rfc822Name is refused.
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Email(
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Email(
             "admin@example.com".into(),
         )]),
         excluded: &[],

@@ -40,7 +40,7 @@ impl LongChain {
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let name = DistinguishedName::common_name("long.example");
-        let long = Certificate::self_signed_general(
+        let long = Certificate::fixture_self_hosts(
             &signer,
             &name,
             &validity(),

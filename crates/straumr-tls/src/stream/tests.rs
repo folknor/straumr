@@ -579,7 +579,7 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
     let valid = validity();
     // For either role.
     let key = crate::test_util::p384_key(b"device");
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("localhost"),
         &valid,

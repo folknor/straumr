@@ -105,6 +105,9 @@ impl Name {
     /// `subjectAltName` cannot stand in for it, and it falls under constraints on
     /// names. See [`walk`] for why it can be read.
     pub(crate) fn check_for_signing(&self, field: NameField) -> Result<(), Error> {
+        for email in self.identities().1 {
+            super::Mailbox::parse(&email)?;
+        }
         let blank = |a: NameAttribute<'_>| matches!(a.value(), NameValue::Text(t) if is_blank(&t));
         if !self.is_empty() && self.attributes().all(blank) {
             return Err(field.breaks(NameRule::Blank));
@@ -249,7 +252,7 @@ pub struct DistinguishedName {
     pub common_name: Option<String>,
     /// PKCS#9 `emailAddress` (RFC 5280 §4.1.2.6 legacy attribute; encoded
     /// as an IA5String and placed last, after the CN).
-    pub email_address: Option<String>,
+    pub email_address: Option<super::Mailbox>,
 }
 
 impl core::fmt::Debug for DistinguishedName {
@@ -291,8 +294,8 @@ impl DistinguishedName {
     }
 
     /// Builder setter for the PKCS#9 `emailAddress` attribute.
-    pub fn with_email_address(mut self, email: &str) -> Self {
-        self.email_address = Some(String::from(email));
+    pub fn with_email_address(mut self, email: super::Mailbox) -> Self {
+        self.email_address = Some(email);
         self
     }
 
@@ -307,13 +310,13 @@ impl DistinguishedName {
 
     fn write(&self, field: NameField) -> Result<Name, Error> {
         let parts = [
-            &self.country,
-            &self.organization,
-            &self.organizational_unit,
-            &self.common_name,
-            &self.email_address,
+            self.country.as_deref(),
+            self.organization.as_deref(),
+            self.organizational_unit.as_deref(),
+            self.common_name.as_deref(),
+            self.email_address.as_ref().map(super::Mailbox::as_str),
         ];
-        if parts.into_iter().flatten().any(|part| is_blank(part)) {
+        if parts.into_iter().flatten().any(is_blank) {
             return Err(field.breaks(NameRule::BlankPart));
         }
         Name::from_field(field, &self.to_der())
@@ -336,7 +339,7 @@ impl DistinguishedName {
             rdns.extend_from_slice(&rdn(oid::COMMON_NAME, tag::UTF8_STRING, cn));
         }
         if let Some(email) = &self.email_address {
-            rdns.extend_from_slice(&rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, email));
+            rdns.extend_from_slice(&rdn(oid::EMAIL_ADDRESS, tag::IA5_STRING, email.as_str()));
         }
         encode_sequence(&rdns)
     }

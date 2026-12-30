@@ -6,7 +6,11 @@ use super::*;
 fn a_local_signer_serves_every_listener() {
     use straumr_tls::{tls::LocalSigner, x509::Certificate};
     let validity = straumr_test_tls::validity();
-    let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let (leaf, key) = Certificate::loopback_server(
+        &validity,
+        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
     let signer = LocalSigner::new(SigningKey::Ecdsa(key)).unwrap();
     let own = straumr_tls::tls::Identity::with_signer(
@@ -134,7 +138,11 @@ fn device(
 ) {
     use straumr_tls::x509::Certificate;
     let validity = straumr_test_tls::validity();
-    let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+    let (leaf, key) = Certificate::loopback_server(
+        &validity,
+        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
     let (said, heard) = mpsc::channel();
     let device = Device {
@@ -284,7 +292,7 @@ fn a_staple_is_renewed_under_the_same_device() {
         ec::{CurveId, EcdsaPrivateKey},
         rng::OsRng,
     };
-    use straumr_tls::x509::{CertSigner, Certificate, OcspResponseBuilder, Time};
+    use straumr_tls::x509::{CertSigner, Time};
     // Nobody here checks who has signed the response.
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
     for kind in ALL {
@@ -315,10 +323,25 @@ fn a_staple_is_renewed_under_the_same_device() {
         for year in [2025, 2026] {
             let now = acceptor.snapshot();
             let own = now.config().identity().clone();
-            let leaf = Certificate::from_der(own.identity().chain().leaf().to_vec()).unwrap();
             let from = Time::utc_checked(year, 1, 1, 0, 0, 0).expect("valid fixture date");
-            let response = OcspResponseBuilder::good(&leaf, &leaf, from, None).unwrap();
-            let response = response.sign(&CertSigner::Ecdsa(&key)).unwrap();
+            let signer = CertSigner::Ecdsa(&key);
+            let ca = Issuer::self_signed(
+                signer,
+                Profile::new(
+                    &straumr_tls::x509::DistinguishedName::common_name("status"),
+                    &signer.public_key(),
+                    &straumr_test_tls::validity(),
+                    1,
+                    straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+                ),
+            )
+            .unwrap();
+            let response = Issuer::from_certificate(&ca, signer)
+                .unwrap()
+                .ocsp(&ca, straumr_tls::x509::OcspCertStatus::Good, from, None)
+                .unwrap()
+                .sign()
+                .unwrap();
             let response = response.to_der().to_vec();
             let own = own.stapled_ocsp_response(response.clone()).unwrap();
             let next = now.config().to_builder().identity(own).build().unwrap();
@@ -339,7 +362,7 @@ fn new_crls_count_for_clients_that_come_later() {
     };
     use straumr_tls::{
         tls::CrlStore,
-        x509::{CertSigner, Certificate, CrlBuilder, DistinguishedName},
+        x509::{CertSigner, DistinguishedName},
     };
     let validity = straumr_test_tls::validity();
     let (from, until) = (validity.not_before(), validity.not_after());
@@ -347,25 +370,28 @@ fn new_crls_count_for_clients_that_come_later() {
     let (ca_key, client_key) = (key(), key());
     let ca_signer = CertSigner::Ecdsa(&ca_key);
     let ca_name = DistinguishedName::common_name("client CA");
-    let ca = Certificate::self_signed_general(
-        &ca_signer,
-        &ca_name,
-        &validity,
-        1,
-        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-        &[],
+    let ca = Issuer::self_signed(
+        ca_signer,
+        Profile::new(
+            &ca_name,
+            &ca_signer.public_key(),
+            &validity,
+            1,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        ),
     );
-    let leaf = Certificate::issue_general(
-        &ca_signer,
-        straumr_tls::x509::Issue {
-            issuer: &ca_name,
-            subject: &DistinguishedName::common_name("client"),
-            subject_key: &AnyPublicKey::Ecdsa(client_key.public_key()),
-            validity: &validity,
-            serial: 2,
-            role: straumr_tls::x509::DeclaredRole::EndEntity,
-            dns_names: &["client"],
-        },
+    let ca = ca.unwrap();
+    let authority = Issuer::from_certificate(&ca, ca_signer).unwrap();
+    let leaf = authority.issue(
+        Profile::new(
+            &DistinguishedName::common_name("client"),
+            &AnyPublicKey::Ecdsa(client_key.public_key()),
+            &validity,
+            2,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts(["client"]).unwrap())
+        .unwrap(),
     );
     let own = straumr_tls::tls::Identity::new(
         vec![leaf.unwrap().to_der().to_vec()],
@@ -373,14 +399,14 @@ fn new_crls_count_for_clients_that_come_later() {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(ca.unwrap().to_der()).unwrap();
+    roots.add_der(ca.to_der()).unwrap();
     let crls = |revoked: &[u64]| {
-        let mut crl = CrlBuilder::new(&ca_name, 1.into(), from, until).unwrap();
+        let mut crl = authority.crl(1.into(), from, until).unwrap();
         for &serial in revoked {
             crl.revoke(serial.into(), from, None);
         }
         let mut store = CrlStore::new();
-        store.add(crl.sign(&ca_signer).unwrap()).unwrap();
+        store.add(crl.sign().unwrap()).unwrap();
         store
     };
     for kind in ALL {
@@ -412,3 +438,5 @@ fn new_crls_count_for_clients_that_come_later() {
         server.finish();
     }
 }
+
+use straumr_tls::x509::{Issuer, Profile};

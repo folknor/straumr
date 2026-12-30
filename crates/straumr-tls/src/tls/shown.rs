@@ -99,7 +99,7 @@ impl ShownChain {
                     signers.push(by);
                 }
             }
-            let issues = |role| fields.constraints.status.permits(fields.usage, role);
+            let issues = |role: CaRole| role.permits(fields.constraints.status, fields.usage);
             links.push(Some(Link {
                 algorithm: fields.signed.algorithm().keep(),
                 key: cert.key.clone(),
@@ -242,14 +242,16 @@ mod tests {
     ) -> Vec<u8> {
         let name = DistinguishedName::common_name;
         let key = to.1.public_key().unwrap();
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &signer(by.1),
             &name(by.0),
-            &name(to.0),
-            &key,
-            &validity(),
-            7,
-            extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &name(to.0),
+                &key,
+                &validity(),
+                7,
+                extensions,
+            )),
         )
         .unwrap()
         .to_der()

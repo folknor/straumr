@@ -394,6 +394,7 @@ impl CertificateInspection {
         SpkiRef::from_der(self.tbs()?.spki_der()?)
     }
 
+    #[cfg(test)]
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
     /// with the leading unused-bits octet stripped, exactly as the wire
     /// carried them). Used to compute the `issuerKeyHash` field of an OCSP
@@ -981,10 +982,12 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
     let mut out = Vec::new();
     walk_general_names(der, |entry| {
         out.push(match entry.decode()? {
-            DecodedName::Dns(name) => GeneralName::Dns(name.encoded().into()),
+            DecodedName::Dns(name) => {
+                GeneralName::Dns(crate::x509::DnsPattern::encoded(name.encoded())?)
+            }
             DecodedName::Ip(ip) => GeneralName::Ip(ip),
-            DecodedName::Email(name) => GeneralName::Email(name.into()),
-            DecodedName::Uri(name) => GeneralName::Uri(name.into()),
+            DecodedName::Email(name) => GeneralName::email(name)?,
+            DecodedName::Uri(name) => GeneralName::uri(name)?,
             DecodedName::Directory(name) => GeneralName::DirectoryName(name),
             DecodedName::Unsupported => return Err(Error::UnsupportedName),
         });

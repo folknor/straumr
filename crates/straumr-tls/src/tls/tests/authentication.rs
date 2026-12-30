@@ -28,7 +28,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     let boxed = key.clone();
     let name = DistinguishedName::common_name("ext.example");
     let validity = validity();
-    let pss_leaf = Certificate::self_signed_general(
+    let pss_leaf = Certificate::fixture_self_hosts(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
@@ -39,7 +39,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     .unwrap()
     .to_der()
     .to_vec();
-    let rsae_leaf = Certificate::self_signed_general(
+    let rsae_leaf = Certificate::fixture_self_hosts(
         &CertSigner::Rsa(&boxed),
         &name,
         &validity,

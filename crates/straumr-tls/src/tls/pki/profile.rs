@@ -50,14 +50,16 @@ impl CaRole {
     }
 }
 
-impl CaStatus {
-    pub(crate) fn permits(self, usage: KeyUsage, role: CaRole) -> bool {
+impl CaRole {
+    pub(crate) fn permits(self, status: CaStatus, usage: KeyUsage) -> bool {
+        let role = self;
         use crate::x509::KeyUsageBit::KeyCertSign;
 
-        let declared_ca = matches!(self, Self::Ca { .. });
+        let declared_ca = matches!(status, CaStatus::Ca { .. });
         match role {
             CaRole::Anchor | CaRole::Intermediate => {
-                (declared_ca || matches!((self, role), (Self::LegacyUnstated, CaRole::Anchor)))
+                (declared_ca
+                    || matches!((status, role), (CaStatus::LegacyUnstated, CaRole::Anchor)))
                     && role.permits_usage(usage)
             }
             CaRole::Leaf => declared_ca || !usage.is_set(KeyCertSign),
@@ -75,10 +77,27 @@ impl CaRole {
         self,
         cert: &cert::CertFields<'_>,
     ) -> Result<(), UnsupportedExtension> {
-        for extension in &cert.critical {
-            let understood = extension.processing == cert::Processing::Understood;
-            if !understood || !extension.kind.permits(self) {
-                return Err(extension.kind.oid().into());
+        self.check_critical(cert.critical.iter().map(|e| (e.kind, e.processing)))
+    }
+
+    pub(crate) fn permits_extension(self, kind: cert::Kind<'_>) -> bool {
+        use cert::Kind::*;
+        match kind {
+            Basic | Usage | Extended | San => true,
+            Names | Constraints | InhibitAny => self != Self::OcspResponder,
+            Policies | Mappings => matches!(self, Self::Intermediate | Self::Leaf),
+            NoCheck => self == Self::OcspResponder,
+            SubjectKey | AuthorityKey | DistributionPoints | Sct | Poison | Unknown(_) => false,
+        }
+    }
+
+    pub(crate) fn check_critical<'a>(
+        self,
+        extensions: impl Iterator<Item = (cert::Kind<'a>, cert::Processing)>,
+    ) -> Result<(), UnsupportedExtension> {
+        for (kind, processing) in extensions {
+            if processing != cert::Processing::Understood || !self.permits_extension(kind) {
+                return Err(kind.oid().into());
             }
         }
         Ok(())

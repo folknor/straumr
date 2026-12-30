@@ -9,21 +9,22 @@ use super::error::{CertificateReason, Fault};
 mod public_suffix;
 pub use public_suffix::registry_suffix;
 
-impl SubjectAltNames<'_> {
-    /// These are the names of the peer's own certificate.
-    pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Fault> {
-        let matched = match host {
-            ReferenceName::Ip(ip) => self.ips.contains(ip),
-            ReferenceName::Dns(name) => dns_names_match(&self.dns, name),
-        };
-        if matched {
-            Ok(())
-        } else {
-            Err(Fault::at(
-                CertificateReason::NameMismatch,
-                crate::tls::ChainIndex(0),
-            ))
-        }
+/// These are the names of the peer's own certificate.
+pub(crate) fn verify_hostname(
+    names: &SubjectAltNames<'_>,
+    host: &ReferenceName,
+) -> Result<(), Fault> {
+    let matched = match host {
+        ReferenceName::Ip(ip) => names.ips.contains(ip),
+        ReferenceName::Dns(name) => dns_names_match(&names.dns, name),
+    };
+    if matched {
+        Ok(())
+    } else {
+        Err(Fault::at(
+            CertificateReason::NameMismatch,
+            crate::tls::ChainIndex(0),
+        ))
     }
 }
 
@@ -77,7 +78,7 @@ mod tests {
         let rsa_key = rsa_test_key_a();
         let any_key = straumr_crypto::keys::AnyPrivateKey::Rsa(rsa_key.clone());
         // SAN cert: matches SAN entries (incl. wildcard), ignores CN.
-        let san_cert = Certificate::self_signed_with_sans(
+        let san_cert = Certificate::fixture_private(
             &any_key,
             &DistinguishedName::common_name("ignored"),
             &validity(),
@@ -88,9 +89,11 @@ mod tests {
         .unwrap();
         let names = san_cert.sans();
         for host in ["example.com", "api.svc.example.com"] {
-            names
-                .verify_hostname(&ReferenceName::parse(host).unwrap())
-                .unwrap();
+            crate::tls::pki::identity::verify_hostname(
+                &names,
+                &ReferenceName::parse(host).unwrap(),
+            )
+            .unwrap();
         }
         // A CN is ignored. A wildcard must consume exactly one label.
         for host in [
@@ -100,26 +103,31 @@ mod tests {
             "a.b.svc.example.com",
         ] {
             assert_eq!(
-                names.verify_hostname(&ReferenceName::parse(host).unwrap()),
+                crate::tls::pki::identity::verify_hostname(
+                    &names,
+                    &ReferenceName::parse(host).unwrap()
+                ),
                 Err(Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))),
                 "{host}"
             );
         }
 
         // RFC 9525 never authenticates a common name.
-        let cn_cert = Certificate::self_signed(
-            &rsa_key,
+        let cn_cert = Certificate::fixture_self_hosts(
+            &crate::x509::CertSigner::Rsa(&rsa_key),
             &DistinguishedName::common_name("host.example"),
             &validity(),
             2,
             crate::x509::DeclaredRole::EndEntity,
+            &[],
         )
         .unwrap();
         for host in ["HOST.example", "wrong.example"] {
             assert_eq!(
-                cn_cert
-                    .sans()
-                    .verify_hostname(&ReferenceName::parse(host).unwrap()),
+                crate::tls::pki::identity::verify_hostname(
+                    &cn_cert.sans(),
+                    &ReferenceName::parse(host).unwrap()
+                ),
                 Err(Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))),
                 "{host}"
             );
@@ -146,7 +154,7 @@ mod tests {
             // SAN present, but with no dNSName at all.
             subject_alt_name(&[GeneralName::Ip([203, 0, 113, 5].into())]).unwrap(),
         ];
-        let cert = Certificate::self_signed_with_extensions(
+        let cert = Certificate::fixture_self(
             &signer,
             &DistinguishedName::common_name("login.bank.example"),
             &validity(),
@@ -157,20 +165,25 @@ mod tests {
 
         // The misleading CN must NOT authenticate the hostname.
         assert!(
-            cert.sans()
-                .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
-                .is_err()
+            crate::tls::pki::identity::verify_hostname(
+                &cert.sans(),
+                &ReferenceName::parse("login.bank.example").unwrap()
+            )
+            .is_err()
         );
         // The iPAddress SAN still works for the IP-literal reference identifier.
-        cert.sans()
-            .verify_hostname(&ReferenceName::parse("203.0.113.5").unwrap())
-            .unwrap();
+        crate::tls::pki::identity::verify_hostname(
+            &cert.sans(),
+            &ReferenceName::parse("203.0.113.5").unwrap(),
+        )
+        .unwrap();
         // The same address as a mapped one is of another family.
         for other in ["203.0.113.6", "::ffff:203.0.113.5"] {
-            let refused = cert
-                .sans()
-                .verify_hostname(&ReferenceName::parse(other).unwrap())
-                .unwrap_err();
+            let refused = crate::tls::pki::identity::verify_hostname(
+                &cert.sans(),
+                &ReferenceName::parse(other).unwrap(),
+            )
+            .unwrap_err();
             assert_eq!(
                 refused,
                 Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0)),
@@ -184,7 +197,7 @@ mod tests {
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             subject_alt_name(&[GeneralName::Email("ops@bank.example".into())]).unwrap(),
         ];
-        let email_cert = Certificate::self_signed_with_extensions(
+        let email_cert = Certificate::fixture_self(
             &signer,
             &DistinguishedName::common_name("login.bank.example"),
             &validity(),
@@ -193,10 +206,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            email_cert
-                .sans()
-                .verify_hostname(&ReferenceName::parse("login.bank.example").unwrap())
-                .is_err()
+            crate::tls::pki::identity::verify_hostname(
+                &email_cert.sans(),
+                &ReferenceName::parse("login.bank.example").unwrap()
+            )
+            .is_err()
         );
     }
 
@@ -244,7 +258,7 @@ mod tests {
 
         let rsa_key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&rsa_key);
-        let cert = Certificate::self_signed_with_extensions(
+        let cert = Certificate::fixture_self(
             &signer,
             &DistinguishedName::common_name("ip.example"),
             &validity(),
@@ -260,12 +274,16 @@ mod tests {
             ],
         )
         .unwrap();
-        cert.sans()
-            .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
-            .unwrap();
-        cert.sans()
-            .verify_hostname(&ReferenceName::parse("8.0.0.1").unwrap())
-            .unwrap();
+        crate::tls::pki::identity::verify_hostname(
+            &cert.sans(),
+            &ReferenceName::parse("10.0.0.1").unwrap(),
+        )
+        .unwrap();
+        crate::tls::pki::identity::verify_hostname(
+            &cert.sans(),
+            &ReferenceName::parse("8.0.0.1").unwrap(),
+        )
+        .unwrap();
         for bad in ["010.0.0.1", "+10.0.0.1", "10.0.0.01", "::ffff:010.0.0.1"] {
             assert!(ReferenceName::parse(bad).is_err(), "{bad:?}");
         }
@@ -377,20 +395,22 @@ mod tests {
 
         // A CN-only leaf (no SAN) whose CN is an IP short form authenticates
         // neither the short form nor any IP.
-        let cn_leaf = Certificate::self_signed(
-            &rsa_test_key_a(),
+        let cn_leaf = Certificate::fixture_self_hosts(
+            &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
             &DistinguishedName::common_name("10.1"),
             &validity(),
             3,
             crate::x509::DeclaredRole::EndEntity,
+            &[],
         )
         .unwrap();
         assert!(ReferenceName::parse("10.1").is_err());
         assert!(
-            cn_leaf
-                .sans()
-                .verify_hostname(&ReferenceName::parse("10.0.0.1").unwrap())
-                .is_err()
+            crate::tls::pki::identity::verify_hostname(
+                &cn_leaf.sans(),
+                &ReferenceName::parse("10.0.0.1").unwrap()
+            )
+            .is_err()
         );
     }
 

@@ -293,7 +293,7 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
         let leaf = Party::new("leaf", own);
         let own_id = leaf.under(&root);
         let cert = |der| Certificate::from_der(der).unwrap();
-        let good = OcspResponseBuilder::good(
+        let good = ResponseData::good(
             &cert(own_id.chain().leaf().to_vec()),
             &cert(root.ca(&root)),
             now(),

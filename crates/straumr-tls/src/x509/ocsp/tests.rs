@@ -18,7 +18,7 @@ use straumr_crypto::rsa::RsaPrivateKey;
 fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
     let issuer_key = rsa_test_key_a();
     let issuer_dn = DistinguishedName::common_name("OCSP test root");
-    let issuer = Certificate::self_signed_general(
+    let issuer = Certificate::fixture_self_hosts(
         &CertSigner::Rsa(&issuer_key),
         &issuer_dn,
         &validity(),
@@ -34,14 +34,16 @@ fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
     let leaf_extensions = vec![extension::basic_constraints(
         crate::x509::DeclaredRole::EndEntity,
     )];
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &signer,
         &issuer_dn,
-        &leaf_dn,
-        &AnyPublicKey::Rsa(leaf_key.public_key().clone()),
-        &validity(),
-        42,
-        &leaf_extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_dn,
+            &AnyPublicKey::Rsa(leaf_key.public_key().clone()),
+            &validity(),
+            42,
+            &leaf_extensions,
+        )),
     )
     .expect("issue leaf");
 
@@ -52,7 +54,7 @@ fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
 #[test]
 fn from_pem_rejects_trailing_bytes() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&CertSigner::Rsa(&issuer_key))
         .unwrap();
@@ -79,7 +81,7 @@ fn pss_signed_response_verifies_under_its_parameters() {
         straumr_crypto::hash::HashId::Sha512,
     ] {
         let signer = CertSigner::RsaPss(&issuer_key, hash);
-        let resp = OcspResponseBuilder::good(
+        let resp = ResponseData::good(
             &leaf,
             &issuer,
             Time::utc(2026, 1, 1, 0, 0, 0),
@@ -101,11 +103,14 @@ fn pss_signed_response_verifies_under_its_parameters() {
         let without =
             SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha256);
         assert!(matches!(
-            resp.verify_signature_with_policy(&issuer_pub, &without),
+            resp.verify_signature_with_policy(&issuer_pub, &without)
+                .map_err(OcspCheckError::from),
             Err(OcspCheckError::SignaturePolicy)
         ));
         assert_eq!(
-            resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
+            resp.check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status)
+                .unwrap(),
             OcspCertStatus::Good
         );
         let mut der = resp.to_der().to_vec();
@@ -122,7 +127,7 @@ fn good_roundtrip_and_verify() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
 
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -172,7 +177,7 @@ fn issuer_name_hash_is_over_full_name_tlv() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
 
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -198,7 +203,7 @@ fn revoked_with_reason_roundtrip() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
 
-    let resp = OcspResponseBuilder::revoked(
+    let resp = ResponseData::revoked(
         &leaf,
         &issuer,
         Time::utc(2026, 6, 1, 0, 0, 0),
@@ -235,7 +240,7 @@ fn unknown_status_decodes() {
 
     // No builder shortcut for Unknown - exercise it by injecting the
     // status directly through the with_status seam.
-    let resp = OcspResponseBuilder::with_status(
+    let resp = ResponseData::with_status(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -255,7 +260,7 @@ fn responder_id_by_name() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
 
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .responder_id_by_name()
         .sign(&signer)
@@ -271,7 +276,7 @@ fn responder_id_by_name() {
 fn verify_rejects_wrong_key_or_tamper() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -300,13 +305,13 @@ fn two_phase_external_signing_matches_one_shot() {
     let signer = CertSigner::Rsa(&issuer_key);
 
     // One-shot, in-process signing.
-    let one_shot = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let one_shot = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&signer)
         .unwrap();
 
     // Two-phase: the responder key is exercised only on the prepared TBS.
-    let prepared = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let prepared = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .prepare(SignatureAlgorithm::RsaPkcs1(
             straumr_crypto::hash::HashId::Sha256,
@@ -362,7 +367,7 @@ fn responses_for_serial_magnitude() {
         ];
         let tbs = encode_sequence(&data.concat());
         let signature = signer.sign(&tbs).unwrap();
-        let prepared = PreparedOcsp {
+        let prepared = ResponseTbs {
             tbs,
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -422,7 +427,9 @@ fn responses_for_serial_magnitude() {
             assert_eq!(response.responses().len(), 2);
             let found = response.responses_for(&leaf, &issuer).next();
             assert_eq!(&found.unwrap().status, own);
-            let status = response.check_for_cert(&leaf, &issuer, &from);
+            let status = response
+                .check_for_cert(&leaf, &issuer, &from)
+                .map(crate::tls::VerifiedStaple::into_status);
             assert_eq!(status.as_ref(), Ok(own));
         }
     }
@@ -437,7 +444,7 @@ fn a_response_is_judged_in_unix_time() {
     let ancient = Time::utc(1969, 12, 31, 23, 59, 59);
     let at = |seconds| Time::from_unix(seconds);
     let respond = |this_update, next_update| {
-        let mut builder = OcspResponseBuilder::good(&leaf, &issuer, at(1), None).unwrap();
+        let mut builder = ResponseData::good(&leaf, &issuer, at(1), None).unwrap();
         // The builder would refuse these. A responder need not be one of ours.
         builder.this_update = this_update;
         builder.next_update = next_update;
@@ -453,7 +460,9 @@ fn a_response_is_judged_in_unix_time() {
         (at(1), Some(ancient), at(2), &invalid),
         (at(1), Some(at(3)), ancient, &invalid),
     ] {
-        let status = respond(this_update, next_update).check_for_cert(&leaf, &issuer, &now);
+        let status = respond(this_update, next_update)
+            .check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status);
         assert_eq!(status, *expected);
     }
 
@@ -465,7 +474,9 @@ fn a_response_is_judged_in_unix_time() {
         (u64::MAX - 2, Err(OcspCheckError::MaxAgeExceeded)),
     ] {
         let options = OcspCheckOptions::new(&policy, &last).with_max_age(max_age);
-        let status = response.check_for_cert_with_options(&leaf, &issuer, &options);
+        let status = response
+            .check_for_cert_with_options(&leaf, &issuer, &options)
+            .map(crate::tls::VerifiedStaple::into_status);
         assert_eq!(status, expected, "{max_age}");
     }
 }
@@ -478,7 +489,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&key);
     let renamed = DistinguishedName::common_name("OCSP TEST ROOT");
-    let renamed = Certificate::self_signed_general(
+    let renamed = Certificate::fixture_self_hosts(
         &signer,
         &renamed,
         &validity(),
@@ -489,7 +500,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
     .unwrap();
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
     for by in [&issuer, &renamed] {
-        let response = OcspResponseBuilder::good(&leaf, by, from, None)
+        let response = ResponseData::good(&leaf, by, from, None)
             .unwrap()
             .responder_id_by_name();
         let tbs = response.build_tbs_response_data().unwrap();
@@ -501,7 +512,9 @@ fn the_certificate_says_what_its_issuer_is_called() {
             let known =
                 by.subject_der() == issuer.subject_der() || by.subject_der() == leaf.issuer_der();
             assert_eq!(
-                response.check_for_cert(&leaf, issuer, &from),
+                response
+                    .check_for_cert(&leaf, issuer, &from)
+                    .map(crate::tls::VerifiedStaple::into_status),
                 if known {
                     Ok(OcspCertStatus::Good)
                 } else {
@@ -527,10 +540,9 @@ fn every_matching_row_counts() {
     let until = Some(Time::utc(2026, 6, 1, 0, 0, 0));
     let old = Some(Time::utc(2026, 2, 1, 0, 0, 0));
     let now = Time::utc(2026, 3, 1, 0, 0, 0);
-    let good = |until| OcspResponseBuilder::good(&leaf, &issuer, from, until).unwrap();
-    let revoked =
-        |until| OcspResponseBuilder::revoked(&leaf, &issuer, from, until, from, None).unwrap();
-    let row = |builder: OcspResponseBuilder| {
+    let good = |until| ResponseData::good(&leaf, &issuer, from, until).unwrap();
+    let revoked = |until| ResponseData::revoked(&leaf, &issuer, from, until, from, None).unwrap();
+    let row = |builder: ResponseData| {
         let tbs = builder.build_tbs_response_data().unwrap();
         let mut data = Reader::new(&tbs);
         let mut data = data.read_sequence().unwrap();
@@ -551,7 +563,7 @@ fn every_matching_row_counts() {
         let tbs = encode_sequence(&data);
         let signer = CertSigner::Rsa(&key);
         let signature = signer.sign(&tbs).unwrap();
-        PreparedOcsp {
+        ResponseTbs {
             tbs,
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -566,8 +578,7 @@ fn every_matching_row_counts() {
     let mut inverted = good(until);
     inverted.next_update = Some(Time::utc(2025, 1, 1, 0, 0, 0));
     let inverted = row(inverted);
-    let other =
-        row(OcspResponseBuilder::revoked(&issuer, &issuer, from, until, from, None).unwrap());
+    let other = row(ResponseData::revoked(&issuer, &issuer, from, until, from, None).unwrap());
     let mut unknown = good(until);
     unknown.status = OcspCertStatus::Unknown;
     let unknown = row(unknown);
@@ -600,12 +611,16 @@ fn every_matching_row_counts() {
                 response.responses_for(&leaf, &issuer).count(),
                 expected_count
             );
-            let status = response.check_for_cert(&leaf, &issuer, &now);
+            let status = response
+                .check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status);
             assert_eq!(status, expected);
             let bound = OcspCheckOptions::new(&policy, &now)
                 .with_nonce(b"asked")
                 .unwrap();
-            let bound = response.check_for_cert_with_options(&leaf, &issuer, &bound);
+            let bound = response
+                .check_for_cert_with_options(&leaf, &issuer, &bound)
+                .map(crate::tls::VerifiedStaple::into_status);
             let expected = expected
                 .clone()
                 .err()
@@ -637,8 +652,8 @@ fn a_response_is_signed_and_has_its_time() {
         // What is before 1970 counts before what is in the wrong order.
         (&from, Some(&ancient), Some(next_too_early)),
     ] {
-        let good = OcspResponseBuilder::good(&leaf, &issuer, *this_update, next_update.copied());
-        let revoked = OcspResponseBuilder::revoked(
+        let good = ResponseData::good(&leaf, &issuer, *this_update, next_update.copied());
+        let revoked = ResponseData::revoked(
             &leaf,
             &issuer,
             *this_update,
@@ -670,7 +685,7 @@ fn a_response_is_signed_and_has_its_time() {
 fn only_version_1_of_a_response_is_read() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let plain = OcspResponseBuilder::good(&leaf, &issuer, at, None)
+    let plain = ResponseData::good(&leaf, &issuer, at, None)
         .unwrap()
         .build_tbs_response_data()
         .unwrap();
@@ -679,7 +694,7 @@ fn only_version_1_of_a_response_is_read() {
     let with_version = |version: &[u8]| {
         let tbs = encode_sequence(&[&encode_context::<0>(version)[..], fields].concat());
         let signature = signer.sign(&tbs).unwrap();
-        PreparedOcsp {
+        ResponseTbs {
             tbs,
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -689,7 +704,9 @@ fn only_version_1_of_a_response_is_read() {
     let v1 = encode_integer(&[0]);
     let spelled_out = OcspResponse::from_der(with_version(&v1)).unwrap();
     assert_eq!(
-        spelled_out.check_for_cert(&leaf, &issuer, &at),
+        spelled_out
+            .check_for_cert(&leaf, &issuer, &at)
+            .map(crate::tls::VerifiedStaple::into_status),
         Ok(OcspCertStatus::Good)
     );
     assert_eq!(
@@ -939,7 +956,7 @@ fn identifiers_can_be_of_any_size() {
 fn the_name_of_a_responder_is_a_name() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+    let good = ResponseData::good(&leaf, &issuer, at, None).unwrap();
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
     fields.read_element().unwrap().encoded();
@@ -947,7 +964,7 @@ fn the_name_of_a_responder_is_a_name() {
     let signer = CertSigner::Rsa(&key);
     let read = |named: &[u8]| {
         let responder = encode_context::<1>(named);
-        let prepared = PreparedOcsp {
+        let prepared = ResponseTbs {
             tbs: encode_sequence(&[&responder[..], rest].concat()),
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -1076,7 +1093,7 @@ fn a_broken_row_says_what_is_wrong_with_it() {
 fn an_unknown_hash_in_a_row_spoils_no_other() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+    let good = ResponseData::good(&leaf, &issuer, at, None).unwrap();
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
     let head = [
@@ -1110,7 +1127,7 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
         let rows = encode_sequence(&[&other[..], row].concat());
         let tbs = encode_sequence(&[&head[..], &rows].concat());
         let signature = signer.sign(&tbs).unwrap();
-        let response = PreparedOcsp {
+        let response = ResponseTbs {
             tbs,
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -1120,7 +1137,9 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
         if let Ok(response) = response {
             assert_eq!(response.responses().len(), 2);
             assert_eq!(
-                response.check_for_cert(&leaf, &issuer, &at),
+                response
+                    .check_for_cert(&leaf, &issuer, &at)
+                    .map(crate::tls::VerifiedStaple::into_status),
                 Ok(OcspCertStatus::Good)
             );
         }
@@ -1133,7 +1152,7 @@ fn missing_next_update_bounded_by_max_age() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let this_update = Time::utc(2026, 1, 1, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, this_update, None)
+    let resp = ResponseData::good(&leaf, &issuer, this_update, None)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -1146,6 +1165,7 @@ fn missing_next_update_bounded_by_max_age() {
     let lenient = OcspCheckOptions::new(&policy, &later).without_max_age();
     assert_eq!(
         resp.check_for_cert_with_options(&leaf, &issuer, &lenient)
+            .map(crate::tls::VerifiedStaple::into_status)
             .unwrap(),
         OcspCertStatus::Good
     );
@@ -1153,7 +1173,8 @@ fn missing_next_update_bounded_by_max_age() {
     // The default of one day: the two-day-old response is stale.
     let strict = OcspCheckOptions::new(&policy, &later);
     assert!(matches!(
-        resp.check_for_cert_with_options(&leaf, &issuer, &strict),
+        resp.check_for_cert_with_options(&leaf, &issuer, &strict)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::MaxAgeExceeded)
     ));
 
@@ -1161,12 +1182,13 @@ fn missing_next_update_bounded_by_max_age() {
     let generous = OcspCheckOptions::new(&policy, &later).with_max_age(7 * 86_400);
     assert_eq!(
         resp.check_for_cert_with_options(&leaf, &issuer, &generous)
+            .map(crate::tls::VerifiedStaple::into_status)
             .unwrap(),
         OcspCertStatus::Good
     );
 
     // `max_age` must not touch a response that states its own nextUpdate.
-    let with_nu = OcspResponseBuilder::good(
+    let with_nu = ResponseData::good(
         &leaf,
         &issuer,
         this_update,
@@ -1178,6 +1200,7 @@ fn missing_next_update_bounded_by_max_age() {
     assert_eq!(
         with_nu
             .check_for_cert_with_options(&leaf, &issuer, &strict)
+            .map(crate::tls::VerifiedStaple::into_status)
             .unwrap(),
         OcspCertStatus::Good
     );
@@ -1276,7 +1299,7 @@ fn what_a_check_misses_is_told_as_that() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
     let signer = CertSigner::Rsa(&key);
-    let good = OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+    let good = ResponseData::good(&leaf, &issuer, at, None).unwrap();
     let data = good.build_tbs_response_data().unwrap();
     let mut fields = Reader::only_sequence(&data).unwrap();
     let responder = fields.read_element().unwrap().encoded();
@@ -1285,7 +1308,7 @@ fn what_a_check_misses_is_told_as_that() {
     let respond = |rows: &[u8], tail: &[u8]| {
         let tbs = encode_sequence(&[responder, produced, rows, tail].concat());
         let signature = signer.sign(&tbs).unwrap();
-        PreparedOcsp {
+        ResponseTbs {
             tbs,
             algorithm: signer.algorithm(),
             certs: Vec::new(),
@@ -1295,7 +1318,9 @@ fn what_a_check_misses_is_told_as_that() {
     let empty = respond(&encode_sequence(&[]), &[]).unwrap();
     assert!(empty.responses().is_empty());
     assert_eq!(
-        empty.check_for_cert(&leaf, &issuer, &at),
+        empty
+            .check_for_cert(&leaf, &issuer, &at)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::NoMatchingResponse)
     );
 
@@ -1315,16 +1340,18 @@ fn what_a_check_misses_is_told_as_that() {
 fn who_cannot_check_a_signature_says_why() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let good = || OcspResponseBuilder::good(&leaf, &issuer, at, None).unwrap();
+    let good = || ResponseData::good(&leaf, &issuer, at, None).unwrap();
     let response = good().sign(&CertSigner::Rsa(&key)).unwrap();
     let large = SignaturePolicy::modern().with_min_rsa_bits(4096);
     assert_eq!(
-        response.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&large, &at)),
+        response
+            .check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&large, &at))
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::KeyPolicy)
     );
 
     let public = issuer.decoded_key().clone();
-    let unknown = OcspResponse::from_der(PreparedOcsp::encode(
+    let unknown = OcspResponse::from_der(ResponseTbs::encode(
         good().build_tbs_response_data().unwrap(),
         &algorithm_identifier(OID_ARCHIVE_CUTOFF, straumr_crypto::der::Parameters::Absent),
         &[],
@@ -1333,10 +1360,16 @@ fn who_cannot_check_a_signature_says_why() {
     .unwrap();
     assert_eq!(unknown.signature_algorithm_oid(), OID_ARCHIVE_CUTOFF);
     let unsupported = Err(OcspCheckError::X509(Error::UnsupportedAlgorithm));
-    assert_eq!(unknown.check_for_cert(&leaf, &issuer, &at), unsupported);
+    assert_eq!(
+        unknown
+            .check_for_cert(&leaf, &issuer, &at)
+            .map(crate::tls::VerifiedStaple::into_status),
+        unsupported
+    );
     assert_eq!(
         unknown
             .verify_signature_with_policy(&public, &SignaturePolicy::modern())
+            .map_err(OcspCheckError::from)
             .err(),
         unsupported.err()
     );
@@ -1346,7 +1379,7 @@ fn who_cannot_check_a_signature_says_why() {
 fn next_update_optional() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -1358,7 +1391,7 @@ fn next_update_optional() {
 fn sha256_certid_path() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .hash_algorithm(OcspHash::Sha256)
         .sign(&signer)
@@ -1377,7 +1410,7 @@ fn check_for_cert_accepts_fresh_response() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -1387,7 +1420,9 @@ fn check_for_cert_accepts_fresh_response() {
     .sign(&signer)
     .unwrap();
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .unwrap(),
         OcspCertStatus::Good
     );
 }
@@ -1397,25 +1432,29 @@ fn check_for_cert_distinguishes_freshness_from_missing_and_invalid_signatures() 
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let start = Time::utc(2026, 1, 1, 0, 0, 0);
     let end = Time::utc(2026, 1, 8, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, start, Some(end))
+    let resp = ResponseData::good(&leaf, &issuer, start, Some(end))
         .unwrap()
         .sign(&CertSigner::Rsa(&issuer_key))
         .unwrap();
     let before = Time::utc(2025, 12, 31, 23, 59, 59);
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &before),
+        resp.check_for_cert(&leaf, &issuer, &before)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::FutureThisUpdate)
     );
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &start),
+        resp.check_for_cert(&leaf, &issuer, &start)
+            .map(crate::tls::VerifiedStaple::into_status),
         Ok(OcspCertStatus::Good)
     );
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &end),
+        resp.check_for_cert(&leaf, &issuer, &end)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::Stale)
     );
     assert_eq!(
-        resp.check_for_cert(&issuer, &issuer, &start),
+        resp.check_for_cert(&issuer, &issuer, &start)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::NoMatchingResponse)
     );
 
@@ -1424,7 +1463,8 @@ fn check_for_cert_distinguishes_freshness_from_missing_and_invalid_signatures() 
     *der.last_mut().unwrap() ^= 1;
     let bad = OcspResponse::from_der(der).unwrap();
     assert_eq!(
-        bad.check_for_cert(&leaf, &issuer, &end),
+        bad.check_for_cert(&leaf, &issuer, &end)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::InvalidSignature(Error::Rsa(
             straumr_crypto::rsa::VerifyError::Verification
         )))
@@ -1441,7 +1481,7 @@ fn impossible_times_are_refused() {
         (b"20260101000000Z", TimeField::ThisUpdate),
         (b"20260108000000Z", TimeField::NextUpdate),
     ] {
-        let mut prepared = OcspResponseBuilder::good(
+        let mut prepared = ResponseData::good(
             &leaf,
             &issuer,
             Time::utc(2026, 1, 1, 0, 0, 0),
@@ -1481,7 +1521,7 @@ fn check_for_cert_rejects_staple_signature_outside_policy() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -1495,12 +1535,14 @@ fn check_for_cert_rejects_staple_signature_outside_policy() {
     let none =
         SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
     assert!(matches!(
-        resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&none, &now)),
+        resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&none, &now))
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::SignaturePolicy)
     ));
     // The direct policy-aware verifier rejects it for the same reason...
     assert!(matches!(
-        resp.verify_signature_with_policy(&issuer.decoded_key().clone(), &none),
+        resp.verify_signature_with_policy(&issuer.decoded_key().clone(), &none)
+            .map_err(OcspCheckError::from),
         Err(OcspCheckError::SignaturePolicy)
     ));
     // ...while the policy-free verifier still accepts the (valid) signature,
@@ -1510,7 +1552,9 @@ fn check_for_cert_rejects_staple_signature_outside_policy() {
     // And under the default modern() policy (which permits rsa-pkcs1-sha256)
     // the same response validates Good.
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .unwrap(),
         OcspCertStatus::Good
     );
 }

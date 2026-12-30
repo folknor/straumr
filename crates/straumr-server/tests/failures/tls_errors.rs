@@ -122,7 +122,11 @@ fn an_identity_says_which_part_is_wrong() {
             .as_secs();
         let validity =
             Validity::new(Time::from_unix(now - 60), Time::from_unix(now + 3600)).unwrap();
-        let (cert, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let (cert, key) = Certificate::loopback_server(
+            &validity,
+            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        )
+        .unwrap();
         (cert.to_der().to_vec(), key.to_pkcs8_der())
     };
     let ((leaf, key), (another, _)) = (pair(), pair());

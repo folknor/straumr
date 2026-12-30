@@ -66,7 +66,7 @@ fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
 }
 fn root_with(name: &str, key: &EcdsaPrivateKey, extensions: &[Extension]) -> Certificate {
     let (signer, name) = (CertSigner::Ecdsa(key), Name::common_name(name));
-    Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, extensions).unwrap()
+    Certificate::fixture_self(&signer, &name, &validity(), 1, extensions).unwrap()
 }
 
 /// The trust of a machine whose verifier is `verifier`, with these extra roots.
@@ -105,16 +105,18 @@ fn system_extra_roots_are_checked() {
         let extra = parse(&root("extra", &k, ca, usage)).unwrap();
         assert_eq!(extra.anchor.issues(), issues);
     }
-    let issued = Certificate::issue_with_extensions(
+    let issued = Certificate::fixture(
         &CertSigner::Ecdsa(&k),
         &Name::common_name("ca"),
-        &Name::common_name("sub"),
-        &CertSigner::Ecdsa(&key()).public_key(),
-        &validity(),
-        2,
-        &[basic_constraints(crate::x509::DeclaredRole::Ca {
-            path_len: None,
-        })],
+        Ok(crate::x509::Profile::from_extensions(
+            &Name::common_name("sub"),
+            &CertSigner::Ecdsa(&key()).public_key(),
+            &validity(),
+            2,
+            &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                path_len: None,
+            })],
+        )),
     )
     .unwrap();
     assert!(parse(&issued).is_err());
@@ -415,17 +417,19 @@ impl Pki {
         ];
         extensions.extend(limit);
         let root = root_with(&ca_name, &ca, &extensions);
-        let middle = Certificate::issue_with_extensions(
+        let middle = Certificate::fixture(
             &CertSigner::Ecdsa(&ca),
             &Name::common_name(&ca_name),
-            &Name::common_name(&issuer_name),
-            &CertSigner::Ecdsa(&issuer).public_key(),
-            &validity(),
-            2,
-            &[
-                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
-            ],
+            Ok(crate::x509::Profile::from_extensions(
+                &Name::common_name(&issuer_name),
+                &CertSigner::Ecdsa(&issuer).public_key(),
+                &validity(),
+                2,
+                &[
+                    basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                    key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
+                ],
+            )),
         )
         .unwrap();
         Self {
@@ -439,23 +443,25 @@ impl Pki {
         self.numbered_leaf(3, valid, purpose)
     }
     fn numbered_leaf(&self, serial: u64, valid: &Validity, purpose: Oid<'_>) -> Certificate {
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &CertSigner::Ecdsa(&self.issuer),
             &self.middle.subject(),
-            &Name::common_name("leaf"),
-            &CertSigner::Ecdsa(&key()).public_key(),
-            valid,
-            serial,
-            &[
-                basic_constraints(crate::x509::DeclaredRole::EndEntity),
-                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
-                extended_key_usage(&[purpose]).unwrap(),
-                subject_alt_name(&[
-                    San::Dns("server.example".into()),
-                    San::Ip([127, 0, 0, 1].into()),
-                ])
-                .unwrap(),
-            ],
+            Ok(crate::x509::Profile::from_extensions(
+                &Name::common_name("leaf"),
+                &CertSigner::Ecdsa(&key()).public_key(),
+                valid,
+                serial,
+                &[
+                    basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                    key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                    extended_key_usage(&[purpose]).unwrap(),
+                    subject_alt_name(&[
+                        San::Dns("server.example".into()),
+                        San::Ip([127, 0, 0, 1].into()),
+                    ])
+                    .unwrap(),
+                ],
+            )),
         )
         .unwrap()
     }
@@ -641,7 +647,7 @@ fn system_private_root() {
     assert!(ask(&forged, "server.example", &[&pki.root]).is_err());
     // A root of the same name with another key.
     let name = pki.root.subject();
-    let imposter = Certificate::self_signed_with_extensions(
+    let imposter = Certificate::fixture_self(
         &CertSigner::Ecdsa(&key()),
         &name,
         &now,
@@ -665,19 +671,21 @@ fn system_private_root() {
 fn system_host_name_with_an_underscore() {
     let pki = Pki::new();
     let issue = |san: &str| {
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &CertSigner::Ecdsa(&pki.issuer),
             &pki.middle.subject(),
-            &Name::common_name("leaf"),
-            &CertSigner::Ecdsa(&key()).public_key(),
-            &current(),
-            4,
-            &[
-                basic_constraints(crate::x509::DeclaredRole::EndEntity),
-                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-                subject_alt_name(&[San::Dns(san.into())]).unwrap(),
-            ],
+            Ok(crate::x509::Profile::from_extensions(
+                &Name::common_name("leaf"),
+                &CertSigner::Ecdsa(&key()).public_key(),
+                &current(),
+                4,
+                &[
+                    basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                    key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                    extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                    subject_alt_name(&[San::Dns(san.into())]).unwrap(),
+                ],
+            )),
         )
         .unwrap()
     };
@@ -731,7 +739,11 @@ fn system_hostname_exemption() {
             assert!(ask(&chain, name, &[&pki.root]).is_err(), "{what} {name}");
         }
     }
-    let (cert, _) = Certificate::loopback_server(&now, &["localhost"]).unwrap();
+    let (cert, _) = Certificate::loopback_server(
+        &now,
+        &[crate::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let pinned = [cert.to_der().to_vec()];
     assert_eq!(ask(&pinned, "elsewhere", &[&cert]), Ok(()));
     assert_eq!(ask(&pinned, "elsewhere", &[]), Err(Some(Alert::UnknownCa)));
@@ -739,7 +751,11 @@ fn system_hostname_exemption() {
 
 #[test]
 fn system_self_signed_server() {
-    let (cert, _) = Certificate::loopback_server(&current(), &["localhost"]).unwrap();
+    let (cert, _) = Certificate::loopback_server(
+        &current(),
+        &[crate::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let chain = [cert.to_der().to_vec()];
     for name in ["localhost", "127.0.0.1"] {
         assert_eq!(ask(&chain, name, &[&cert]), Ok(()));
@@ -750,7 +766,7 @@ fn system_self_signed_server() {
 
 /// A self-signed server whose certificate says CA, as those of `openssl req -x509` do.
 fn own_ca(key: &EcdsaPrivateKey) -> Certificate {
-    Certificate::self_signed_with_extensions(
+    Certificate::fixture_self(
         &CertSigner::Ecdsa(key),
         &Name::common_name(&names().0),
         &current(),
@@ -837,12 +853,12 @@ fn response(
     key: &EcdsaPrivateKey,
     good: bool,
 ) -> Vec<u8> {
-    use crate::x509::OcspResponseBuilder;
+    use crate::x509::ResponseData;
     let (now, until) = (*now, Some(Time::utc(2044, 1, 1, 0, 0, 0)));
     let builder = if good {
-        OcspResponseBuilder::good(cert, ca, now, until)
+        ResponseData::good(cert, ca, now, until)
     } else {
-        OcspResponseBuilder::revoked(cert, ca, now, until, now, None)
+        ResponseData::revoked(cert, ca, now, until, now, None)
     };
     let signed = builder.unwrap().sign(&CertSigner::Ecdsa(key)).unwrap();
     signed.to_der().to_vec()
@@ -866,7 +882,7 @@ fn limits() -> Vec<Limit> {
             Some(
                 name_constraints(crate::x509::ConstraintSet {
                     permitted: &[],
-                    excluded: &crate::x509::Subtree::from_names(&dns("other.example")),
+                    excluded: &crate::x509::Subtree::fixture_bases(&dns("other.example")),
                 })
                 .unwrap(),
             ),
@@ -877,7 +893,7 @@ fn limits() -> Vec<Limit> {
             Some(
                 name_constraints(crate::x509::ConstraintSet {
                     permitted: &[],
-                    excluded: &crate::x509::Subtree::from_names(&dns("server.example")),
+                    excluded: &crate::x509::Subtree::fixture_bases(&dns("server.example")),
                 })
                 .unwrap(),
             ),
@@ -887,7 +903,7 @@ fn limits() -> Vec<Limit> {
             None,
             Some(
                 name_constraints(crate::x509::ConstraintSet {
-                    permitted: &crate::x509::Subtree::from_names(&dns("other.example")),
+                    permitted: &crate::x509::Subtree::fixture_bases(&dns("other.example")),
                     excluded: &[],
                 })
                 .unwrap(),
@@ -973,7 +989,11 @@ fn a_fault_of_the_path_is_not_taken_for_a_self_signed_server() {
             })
         }
     }
-    let (cert, key) = Certificate::loopback_server(&current(), &["localhost"]).unwrap();
+    let (cert, key) = Certificate::loopback_server(
+        &current(),
+        &[crate::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
     let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
@@ -1022,7 +1042,11 @@ fn system_trust_applies_the_rule_in_a_handshake() {
             Ok(PlatformPath::Machine(self.0.clone()))
         }
     }
-    let (cert, key) = Certificate::loopback_server(&validity(), &["localhost"]).unwrap();
+    let (cert, key) = Certificate::loopback_server(
+        &validity(),
+        &[crate::tls::ReferenceName::parse("localhost").unwrap()],
+    )
+    .unwrap();
     let der = cert.to_der().to_vec();
     let above = root("weak", &self::key(), true, Ku::KEY_CERT_SIGN);
     let path = vec![vec![der.clone(), above.to_der().to_vec()]];

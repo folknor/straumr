@@ -22,7 +22,7 @@ use straumr_tls::{
         PrivateAuthentication as Auth, PrivateExchange as Exchange, ProtocolVersion,
         RecordSizeLimit, ServerPolicy, SigningKey, SupportedCipherSuite as Suite,
     },
-    x509::{CertSigner, Certificate, DistinguishedName},
+    x509::{CertSigner, DistinguishedName},
 };
 
 fn rsa_key(pem: &str) -> RsaPrivateKey {
@@ -179,13 +179,17 @@ fn mldsa_on_baseline_and_avx2_without_aes() {
 fn issue_with_pss(key: &RsaPrivateKey) -> Vec<u8> {
     let signer = CertSigner::RsaPss(key, HashId::Sha256);
     let name = DistinguishedName::common_name(HOST);
-    let certificate = Certificate::self_signed_general(
-        &signer,
-        &name,
-        &validity(),
-        1,
-        straumr_tls::x509::DeclaredRole::EndEntity,
-        &[HOST],
+    let certificate = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &name,
+            &signer.public_key(),
+            &validity(),
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts([HOST]).unwrap())
+        .unwrap(),
     )
     .unwrap();
     certificate
@@ -216,19 +220,16 @@ fn deterministic_pss_issuance_does_not_repeat_the_blinding() {
 fn no_certificate_is_shown(broken: &RsaPrivateKey) {
     let ca = Party::p256("broken-ca");
     let server_key = Party::p256("broken-server");
-    let leaf = Certificate::issue_general(
-        &ca.signer(),
-        straumr_tls::x509::Issue {
-            issuer: &DistinguishedName::common_name("broken-ca"),
-            subject: &DistinguishedName::common_name("broken-client"),
-            subject_key: &AnyPublicKey::Rsa(broken.public_key().clone()),
-            validity: &validity(),
-            serial: 3,
-            role: straumr_tls::x509::DeclaredRole::EndEntity,
-            dns_names: &[],
-        },
-    )
-    .unwrap();
+    let leaf = ca
+        .authority()
+        .issue(Profile::new(
+            &DistinguishedName::common_name("broken-client"),
+            &AnyPublicKey::Rsa(broken.public_key().clone()),
+            &validity(),
+            3,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        ))
+        .unwrap();
     let own = Identity::new(
         vec![leaf.to_der().to_vec()],
         SigningKey::Rsa(broken.clone()),
@@ -307,3 +308,5 @@ fn a_level_ends_with_what_ran_under_it() {
     assert_eq!(panicked.downcast_ref(), Some(&0x5eed_u32));
     assert_eq!(suites_offered(), before);
 }
+
+use straumr_tls::x509::{Issuer, Profile};

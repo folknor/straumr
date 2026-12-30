@@ -156,7 +156,11 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let local = Local(listener.local_addr().unwrap());
     let validity = straumr_test_tls::validity();
-    let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
+    let (cert, key) = Certificate::loopback_server(
+        &validity,
+        &[straumr_tls::tls::ReferenceName::parse("::1").unwrap()],
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der()).unwrap();
     let server = ServerConfig::builder(

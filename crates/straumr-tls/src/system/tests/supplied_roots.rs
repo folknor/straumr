@@ -123,7 +123,7 @@ fn not_by_the_issuer() -> Reason {
 fn a_supplied_root_is_held_to_its_own_limits() {
     let any = IssuerPolicy::accept_p256();
     let within = name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[San::Dns("server.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[San::Dns("server.example".into())]),
         excluded: &[],
     })
     .unwrap();
@@ -156,7 +156,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let issuer = pki.middle.subject();
     // The intermediate once more, by its own key.
     let detour = |serial, more: Extension| {
-        Certificate::self_signed_with_extensions(
+        Certificate::fixture_self(
             &CertSigner::Ecdsa(&pki.issuer),
             &issuer,
             &validity(),
@@ -311,11 +311,10 @@ fn a_supplied_root_asks_for_good_staples() {
     // By somebody else, out of date, and unreadable.
     let forged = response(&now, &leaf, &pki.middle, &pki.ca, true);
     let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
-    let stale =
-        crate::x509::OcspResponseBuilder::good(&leaf, &pki.middle, month(1), Some(month(2)))
-            .unwrap()
-            .sign(&CertSigner::Ecdsa(&pki.issuer))
-            .unwrap();
+    let stale = crate::x509::ResponseData::good(&leaf, &pki.middle, month(1), Some(month(2)))
+        .unwrap()
+        .sign(&CertSigner::Ecdsa(&pki.issuer))
+        .unwrap();
     for (response, is_stale) in [
         (forged, false),
         (stale.to_der().to_vec(), true),
@@ -329,7 +328,7 @@ fn a_supplied_root_asks_for_good_staples() {
         let Reason::OcspResponse(cause) = refusal.reason() else {
             panic!("{refusal:?}");
         };
-        let stale = crate::tls::OcspRefusal::Check(crate::x509::ocsp::OcspCheckError::Stale);
+        let stale = crate::tls::OcspRefusal::Check(crate::tls::OcspCheckError::Stale);
         assert_eq!(*cause == stale, is_stale);
         assert_eq!(
             (
@@ -404,14 +403,16 @@ fn a_supplied_root_that_did_not_sign_itself() {
             key_usage(usage).unwrap(),
         ];
         extensions.extend_from_slice(more);
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &CertSigner::Ecdsa(&key()),
             &name,
-            &name,
-            &CertSigner::Ecdsa(&pki.ca).public_key(),
-            &current(),
-            5,
-            &extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &name,
+                &CertSigner::Ecdsa(&pki.ca).public_key(),
+                &current(),
+                5,
+                &extensions,
+            )),
         )
         .unwrap()
     };

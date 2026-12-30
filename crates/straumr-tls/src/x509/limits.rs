@@ -16,11 +16,6 @@ pub(super) const EXTENSIONS: usize = 64;
 /// SCTs in one list. The public name is [`MAX_SCTS`](super::MAX_SCTS).
 pub(crate) const SCTS: usize = 32;
 
-/// Seconds that an OCSP response without `nextUpdate` counts for, unless its caller says
-/// otherwise. The public name is
-/// [`DEFAULT_MAX_AGE`](super::OcspCheckOptions::DEFAULT_MAX_AGE).
-pub(crate) const OCSP_MAX_AGE: u64 = 24 * 60 * 60;
-
 /// The time that Windows has for fetching revocation data, for all certificates together. It
 /// is not one for the whole verification.
 #[cfg(all(windows, feature = "system-trust"))]

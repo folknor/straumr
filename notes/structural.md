@@ -483,14 +483,6 @@ line encoded, with `expect` in `keys/pss.rs`, three times in `keys/pbes2/wire.rs
 - `Codec::fixed()` has an `unreachable!` and `check_fixed` returns `Malformed` for codecs with variable parameters.
   Split the enum into fixed and variable codecs and neither exists.
 
-## STR-048 - Host patterns and constraint inputs for issuance
-
-Certificate matching and constraint checking now use checked host representations. The issuance API still accepts
-strings in `Issue::dns_names`, CSR constructors and `GeneralName`. Some accept IP addresses and wildcards too.
-Consider typed pattern inputs for issuance, with distinct concrete hosts and networks, and a shared representation
-for writing constraints and reading intelligible bases. Preserve the fail-closed treatment of unintelligible bases
-on input and the separate checks on what the issuer may sign.
-
 ## STR-049 - Smaller axes of keys and algorithms
 
 *Hunter `crypto-keys`; paths relative to `crates/`, or the crate's `src/` where no crate is named.*
@@ -526,22 +518,15 @@ on input and the separate checks on what the issuer may sign.
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
 
-`x509::Error` is one enum for reading, writing, signing, verifying and policy.
+The certificate, CRL and OCSP writers now have `IssueError` and verify each prepared
+signature against its bound key. The following distinctions remain open.
 
-- **`UnsupportedAlgorithm`** means: unknown OID; key kind and algorithm do not go together; an X25519 key was asked to
-  sign; the signer is not the one the document was prepared for; PSS parameters are absent. The comment on
-  `Unverified` says that the error alone does not tell.
-- Signature policy refusals pass directly to OCSP during delegation. The general verification path still folds
-  `AdmissionFailure` into `Unverified::Unchecked(Error)`. Platform diagnostics have to classify it again.
-- **`Malformed(Fault)`** covers both "the peer sent this" and "you asked to issue this". `HostName`,
-  `WildcardAddress`, `SerialZero`, `SerialTooWide`, `CrlNumberTooWide`, the distribution point rules, `BlankPart`,
-  `Blank` and the SCT length rules can only be the caller's. They are nevertheless in the vocabulary of what a
-  verifier reports about a peer, in `tls/pki/rule.rs` and `straumr-diagnostics`.
-- **`Prepared*`** return `Error` for certificates, requests and OCSP, and `CrlError` for CRLs. `PreparedOcsp::finish`
-  drops the row index and has an `unreachable!` for what it cannot convert.
-
-Proposed: `ReadError { rule or limit, place }`, `IssueError` (caller input, entropy, signing) and `SignatureVerdict`
-(`Unknown`, `Refused(SignatureRefusal)`, `Mismatch`, `Invalid(cause)`), with the document errors around them.
+- Signature policy refusals pass directly to OCSP during delegation. General verification
+  folds `AdmissionFailure` into `Unverified::Unchecked(Error)`. Platform diagnostics
+  have to classify it again.
+- `Malformed(Fault)` covers both caller input and peer documents. Rules such as
+  `WildcardAddress` and `BlankPart` still appear in the vocabulary of peer diagnostics
+  in `tls/pki/rule.rs` and `straumr-diagnostics`.
 
 ## STR-055 - Durations and skip counts
 
@@ -554,15 +539,6 @@ Proposed: `ReadError { rule or limit, place }`, `IssueError` (caller input, entr
   repeats it. A `CertificateCount` would carry it. `PolicyCounters`, `PolicyConstraints` and `PolicyLimits` are three
   shapes of the same numbers.
 
-## STR-056 - Explicit proof of OCSP status, issuer usage and signer choice
-
-OCSP status and verified staples are must-use. Some check variants still return only status and discard signer
-information. Consider a uniform verified staple with a method requiring Good. The issuer-info variant relies on
-the caller to establish issuer key usage. Consider making that assertion explicit in the argument type.
-
-Prepared document finish methods accept raw signature bytes and rely on the caller to use the intended signer.
-A signature carrying its algorithm could make this contract explicit.
-
 ## STR-057 - `x509` and `signature_registry` are outside the panic lints
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -572,54 +548,6 @@ A signature carrying its algorithm could make this contract explicit.
 peer's bytes and are not covered. `x509` has non-test `expect`, `assert!` and `unreachable!` in `cert/parse.rs`,
 `cert/parse/inspection.rs`, `name.rs`, `crl.rs`, `signed.rs`, `serial.rs`, `time.rs`, `extension.rs` and
 `ocsp/build.rs`. I found none that a peer can reach. The types below remove most of them.
-
-## STR-059 - Move responder authorization and the budget out of `x509`
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`x509/ocsp/verify.rs` imports `tls::pki::profile::CaRole`, and `x509/signed.rs` imports `tls::pki::limits`. `tls::pki`
-in turn imports most of `x509`. The header of `ocsp.rs` says "The PKI layer authorizes the signer in
-`OcspResponse::check_for_cert_with_options`", which is a method in `x509`.
-
-What is in `verify.rs` is path policy: roles, purposes, critical extensions, delegation, who may sign for whom. The
-trait `SignerFailure`, its `kind()`, the generic `E: From<OcspCheckError>`, the `charge` callbacks and the split between
-`check_pair`, `evaluate` and `authenticate` exist because the evaluator does not know its real caller's error type.
-
-Move to `tls/pki/ocsp.rs`: `verify.rs`, `OcspCheckError`, `OcspCheckOptions`, `VerifiedStaple`, `OcspSigner`,
-`SignatureBudget` and `Exhausted`. In `x509/ocsp.rs` remain the document, its builder, the signature check, and "which
-rows are about this certificate". The current split between `revocation.rs`, `platform_staples.rs` and `verify.rs` then
-becomes one module with two callers.
-
-`CaStatus::permits` is an inherent method of an `x509` type written in `tls/pki/profile.rs`, and
-`SubjectAltNames::verify_hostname` one in `tls/pki/identity.rs`. They are policy, are in the right file, and should be
-functions of `CaRole` and of the matcher.
-
-## STR-060 - Issuance around an `Issuer`
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-There are sixteen public functions that give a certificate: `issue`, `issue_with_sans`, `issue_general`,
-`issue_with_extensions`, `issue_from_csr`, `self_signed`, `self_signed_with_sans`, `self_signed_general`,
-`self_signed_with_extensions`, `prepare`, `prepare_general`, `prepare_from_csr` and four for loopback identities.
-Several need `#[allow(clippy::too_many_arguments)]`. `issuer` and `subject` are both `&dyn ToName` next to each other.
-
-More important, nothing connects the signer with the name. The documentation asks that `issuer` be the subject of the
-CA's certificate and that the signer hold its key. The same holds for `CrlBuilder::new`. A swap or a stale name gives a
-document that no verifier links, and nobody notices at issuance.
-
-Proposed:
-
-- `Issuer::from_certificate(&Certificate, CertSigner) -> Result<Issuer, IssueError>`: the key matches, and it knows the
-  name, the key identifier, the CA status, the usage and the constraints. `Issuer::self_signed(name, signer)` for roots.
-- `issuer.certificate(Profile)`, `issuer.crl(..)` which requires `cRLSign`, `issuer.ocsp(..)`. The AKI follows from the
-  issuer, which fixes BUG-013. Path length and validity can be checked against the issuer.
-- `Profile` with subject, key, validity, serial, role, hosts and extra extensions. A CSR's `AuthorizedRequest` makes one.
-- One `Prepared<D>` for the four documents, in place of `PreparedCertificate`, `PreparedCrl`, `PreparedRequest` and
-  `PreparedOcsp`. These differ in one real decision: a request verifies the signature it is given (it has the key at
-  hand), the other three only say in a comment that they do not. If `Prepared` knows the public key, `finish` verifies always.
-
-`OcspResponseBuilder::delegated_responder_cert(Vec<u8>)` takes bytes and reports a bad one at signing time, next to
-arguments that are `&Certificate`. It would take a `Certificate`.
 
 ## STR-061 - Limits of X.509 should be with their owners
 

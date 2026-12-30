@@ -340,7 +340,7 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
         let valid = Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap();
         let name = DistinguishedName::common_name("nested");
         let signer = CertSigner::Ecdsa(&key);
-        Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &[comment])
+        Certificate::fixture_self(&signer, &name, &valid, 1, &[comment])
             .unwrap()
             .to_der()
             .to_vec()
@@ -553,9 +553,12 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
     use crate::x509::{Certificate, Time};
     let valid = validity();
     let server = || {
-        Certificate::loopback_server(&valid, &["localhost"])
-            .unwrap()
-            .0
+        Certificate::loopback_server(
+            &valid,
+            &[crate::tls::ReferenceName::parse("localhost").unwrap()],
+        )
+        .unwrap()
+        .0
     };
     let (known, stranger) = (server(), server());
     let scratch = straumr_test_support::Scratch::new("named-alone");

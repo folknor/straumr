@@ -109,13 +109,17 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
         SigningKey::Ecdsa(k) => (CertSigner::Ecdsa(k), k.to_pkcs8_pem()),
         _ => panic!(),
     };
-    let cert = Certificate::self_signed_general(
-        &signer,
-        &DistinguishedName::common_name("localhost"),
-        &validity(),
-        1,
-        straumr_tls::x509::DeclaredRole::EndEntity,
-        &["localhost"],
+    let cert = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &DistinguishedName::common_name("localhost"),
+            &signer.public_key(),
+            &validity(),
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .unwrap(),
     )
     .unwrap();
     let mut roots = RootCertStore::new();
@@ -135,15 +139,21 @@ impl ServerCertificate {
         Self::localhost_with(&validity(), &mut OsRng).unwrap()
     }
 
-    pub fn localhost_with(dates: &Validity, rng: &mut impl CryptoRng) -> Result<Self, Error> {
+    pub fn localhost_with(
+        dates: &Validity,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Self, straumr_tls::x509::IssueError> {
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
-        let certificate = Certificate::self_signed_general(
-            &CertSigner::Ecdsa(&key),
-            &DistinguishedName::common_name("localhost"),
-            dates,
-            1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
-            &["localhost"],
+        let certificate = Issuer::self_signed(
+            CertSigner::Ecdsa(&key),
+            Profile::new(
+                &DistinguishedName::common_name("localhost"),
+                &CertSigner::Ecdsa(&key).public_key(),
+                dates,
+                1,
+                straumr_tls::x509::DeclaredRole::EndEntity,
+            )
+            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"])?)?,
         )?;
         Ok(Self { certificate, key })
     }
@@ -157,8 +167,9 @@ impl ServerCertificate {
         names: &[&str],
         dates: &Validity,
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, Error> {
-        let (certificate, key) = Certificate::loopback_server_with_rng(dates, names, rng)?;
+    ) -> Result<Self, straumr_tls::x509::IssueError> {
+        let names = straumr_tls::tls::ReferenceName::parse_hosts(names)?;
+        let (certificate, key) = Certificate::loopback_server_with_rng(dates, &names, rng)?;
         Ok(Self { certificate, key })
     }
 
@@ -214,6 +225,13 @@ fn certificate_builders_propagate_entropy_failure() {
         ServerCertificate::localhost_with(&validity(), &mut NoneAvailable),
         ServerCertificate::loopback_with(&[], &validity(), &mut NoneAvailable),
     ] {
-        assert!(matches!(result, Err(Error::Entropy(RngError::Unavailable))));
+        assert!(matches!(
+            result,
+            Err(straumr_tls::x509::IssueError::Invalid(Error::Entropy(
+                RngError::Unavailable
+            )))
+        ));
     }
 }
+
+use straumr_tls::x509::{Issuer, Profile};

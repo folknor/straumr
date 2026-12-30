@@ -425,7 +425,7 @@ where
 mod tests {
     use super::*;
     use crate::tls::pki::OcspRefusal;
-    use crate::x509::{CrlError, ocsp::OcspCheckError};
+    use crate::{tls::OcspCheckError, x509::CrlError};
     use alloc::{format, vec::Vec};
     use core::error::Error as _;
 
@@ -588,9 +588,9 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod expect {
     use super::*;
+    pub(crate) use crate::tls::OcspCheckError;
     pub(crate) use crate::tls::pki::CertificateReason as Reason;
     pub(crate) use crate::tls::pki::{Fault, OcspRefusal, PathLimit};
-    pub(crate) use crate::x509::ocsp::OcspCheckError;
 
     /// The refusal of the peer's own certificate.
     pub(crate) fn refused(reason: CertificateReason) -> Error {

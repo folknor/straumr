@@ -52,9 +52,15 @@ mod sigalg;
 mod signed;
 pub use encoded::{EncodedName, EncodedSpki, NameRef, SpkiRef};
 pub use signed::Unverified;
-pub(crate) use signed::{AdmissionFailure, Admitted, Exhausted, SignatureBudget};
+pub(crate) use signed::{AdmissionFailure, Admitted};
+mod issue;
+#[cfg(test)]
+mod issue_tests;
+mod names;
 mod signer;
-mod time;
+pub use issue::{IssueError, Issuer, Prepared, Profile};
+pub use names::{DnsBase, DnsPattern, EmailBase, Mailbox, Uri, UriBase};
+pub(crate) mod time;
 pub(crate) use time::Window;
 
 /// Strictly decoded fields and subject key borrowing the original bytes.
@@ -86,15 +92,11 @@ impl<'a> CertificateRef<'a> {
     }
 }
 
-pub(super) use cert::HostInput;
-pub use cert::{CaStatus, Certificate, CertificateInspection, Issue, PreparedCertificate};
+pub use cert::{CaStatus, Certificate, CertificateInspection};
 pub use crl::{
-    CertificateRevocationList, CrlBuilder, CrlError, CrlInspection, PreparedCrl, RevocationReason,
-    RevokedCertificate,
+    CertificateRevocationList, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
 };
-pub use csr::{
-    AuthorizedRequest, CertificationRequest, PreparedRequest, RequestReview, VerifiedRequest,
-};
+pub use csr::{AuthorizedRequest, CertificationRequest, RequestReview, VerifiedRequest};
 pub use extension::{
     ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyIdentifier,
     KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits, PolicyOid, Subtree,
@@ -107,9 +109,8 @@ pub use name_constraints::{
     NameConstraints, NameSubtrees,
 };
 pub use ocsp::{
-    OcspCertId, OcspCertStatus, OcspCheckError, OcspCheckOptions, OcspError, OcspErrorStatus,
-    OcspHash, OcspRequest, OcspRequestBuilder, OcspResponse, OcspResponseBuilder, OcspResponseType,
-    OcspSigner, OcspSingleResponse, PreparedOcsp, VerifiedStaple,
+    OcspCertId, OcspCertStatus, OcspError, OcspErrorStatus, OcspHash, OcspRequest,
+    OcspRequestBuilder, OcspResponse, OcspResponseType, OcspSingleResponse,
 };
 pub use sct::{
     CheckedScts, CtLog, CtLogError, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct, SctList,
@@ -200,7 +201,7 @@ pub enum ParseLimit {
 }
 
 impl ParseLimit {
-    fn check(self, count: usize) -> Result<(), Error> {
+    pub(crate) fn check(self, count: usize) -> Result<(), Error> {
         if count > self.max() {
             return Err(Error::LimitExceeded(self));
         }
@@ -519,10 +520,17 @@ mod profile_tests {
             (oid::CT_POISON, [false; 4]),
         ] {
             assert_eq!(
-                profiles.map(|profile| super::cert::Kind::of(id).permits(profile)),
+                profiles.map(|profile| profile.permits_extension(super::cert::Kind::of(id))),
                 expected,
                 "{id:?}"
             );
         }
     }
 }
+
+pub use crl::Crl;
+#[cfg(test)]
+pub(crate) use crl::CrlFixture;
+pub use ocsp::Response;
+#[cfg(test)]
+pub(crate) use ocsp::ResponseData;

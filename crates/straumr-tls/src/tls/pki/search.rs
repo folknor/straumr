@@ -259,7 +259,7 @@ impl Work {
     }
 }
 
-use crate::x509::{Exhausted, SignatureBudget};
+use super::limits::{Exhausted, SignatureBudget};
 impl From<Exhausted> for CertificateReason {
     fn from(_: Exhausted) -> Self {
         Self::Limit(PathLimit::Signatures)

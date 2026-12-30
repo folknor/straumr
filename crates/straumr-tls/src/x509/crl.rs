@@ -32,7 +32,7 @@
 //! }
 //! ```
 //!
-//! See [`CertificateRevocationList`] and [`CrlBuilder`] for the read/write APIs.
+//! See [`CertificateRevocationList`] and [`Crl`] for the read/write APIs.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -42,10 +42,9 @@ use super::extension::{ExtensionRef, Extensions};
 use super::fault::{ExtensionsField, NameField, NameRule, TimeField};
 use super::signed::{Envelope, KeptEnvelope, Signed};
 use super::time::read_time;
-use super::{
-    CertSigner, CrlNumber, Error, Fault, Name, SerialNumber, SignatureAlgorithm, Time, ToName,
-    UnsupportedExtension, oid,
-};
+#[cfg(test)]
+use super::{CertSigner, SignatureAlgorithm, ToName};
+use super::{CrlNumber, Error, Fault, Name, SerialNumber, Time, UnsupportedExtension, oid};
 use crate::signature_registry::SignaturePolicy;
 #[cfg(test)]
 use straumr_crypto::der::encode_bit_string;
@@ -241,7 +240,9 @@ struct Listed {
 }
 
 mod build;
-pub use build::{CrlBuilder, PreparedCrl};
+pub use build::Crl;
+#[cfg(test)]
+pub(crate) use build::fixtures::CrlFixture;
 #[cfg(test)]
 use build::{crl_reason_extension, encode_tbs_cert_list};
 

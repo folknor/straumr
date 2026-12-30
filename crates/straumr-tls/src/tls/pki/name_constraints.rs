@@ -13,7 +13,8 @@ use straumr_crypto::der::Oid;
 use crate::tls::pki::profile::ChainPurpose;
 
 struct Names<'a> {
-    cert: &'a CertFields<'a>,
+    subject: &'a crate::x509::Name,
+    san: &'a crate::x509::cert::SubjectAltNames<'a>,
     legacy_server: bool,
     candidates: &'a [String],
     fallback: &'a [String],
@@ -23,7 +24,8 @@ impl<'a> Names<'a> {
     fn select(cert: &'a CertFields<'a>, leaf: Option<ChainPurpose>) -> Self {
         let legacy_server = leaf == Some(ChainPurpose::Server) && !cert.san.present();
         Self {
-            cert,
+            subject: cert.subject(),
+            san: &cert.san,
             legacy_server,
             candidates: if legacy_server {
                 &cert.common_names
@@ -41,8 +43,32 @@ impl<'a> Names<'a> {
     // Charge the subject even when empty, all SANs including unhandled
     // forms, and every selected CN before filtering for DNS syntax.
     fn cost(&self) -> usize {
-        self.cert.san.len() + 1 + self.candidates.len() + self.fallback.len()
+        self.san.len() + 1 + self.candidates.len() + self.fallback.len()
     }
+}
+
+/// Apply the very same subtree comparisons to an unsigned grant.
+pub(crate) fn permits_grant(
+    subject: &crate::x509::Name,
+    san: &crate::x509::cert::SubjectAltNames<'_>,
+    ca: bool,
+    nc: &crate::x509::NameConstraints,
+) -> bool {
+    let (common, emails) = subject.identities();
+    let legacy_server = !ca && !san.present();
+    let names = Names {
+        subject,
+        san,
+        legacy_server,
+        candidates: if legacy_server { &common } else { &[] },
+        fallback: if san.emails.is_empty() { &emails } else { &[] },
+    };
+    let cost = nc
+        .permitted
+        .comparison_cost()
+        .saturating_add(nc.excluded.comparison_cost());
+    names.cost().saturating_mul(cost) <= super::VERIFY_LIMITS.comparisons
+        && enforce_constraints_on_cert(names, &[nc]).is_ok()
 }
 
 /// Charge all comparisons on this edge to the shared search budget.
@@ -117,14 +143,14 @@ pub(super) fn check_names(
 /// and a CA certificate carries no SAN as a rule.
 fn enforce_constraints_on_cert(
     Names {
-        cert,
+        subject,
+        san,
         candidates,
         fallback,
         legacy_server,
     }: Names<'_>,
     active: &[&crate::x509::NameConstraints],
 ) -> Result<(), CertificateReason> {
-    let san = &cert.san;
     let ips = &san.ips;
     let hosts = core::cell::OnceCell::new();
     let mail = core::cell::OnceCell::new();
@@ -149,8 +175,8 @@ fn enforce_constraints_on_cert(
     let dir_names = core::cell::OnceCell::new();
     let directories = || {
         dir_names.get_or_init(|| {
-            (!cert.subject().is_empty())
-                .then_some(cert.subject())
+            (!subject.is_empty())
+                .then_some(subject)
                 .into_iter()
                 .chain(san.directory.iter())
                 .map(crate::x509::Name::canonical)

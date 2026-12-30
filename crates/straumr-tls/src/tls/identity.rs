@@ -786,7 +786,7 @@ mod tests {
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = crate::test_dates::validity();
         let name = DistinguishedName::common_name("id.example");
-        Certificate::self_signed_general(
+        Certificate::fixture_self_hosts(
             signer,
             &name,
             &validity,
@@ -1074,14 +1074,16 @@ mod tests {
             critical: true,
             value: encode_sequence(&encode_context::<0>(&other_name.concat())),
         };
-        let leaf = Certificate::issue_with_extensions(
+        let leaf = Certificate::fixture(
             &CertSigner::Ecdsa(&p384_key(b"authority")),
             &DistinguishedName::common_name("ca"),
-            &DistinguishedName::new(),
-            &AnyPublicKey::Ecdsa(key.public_key()),
-            &Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap(),
-            1,
-            &[names],
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::new(),
+                &AnyPublicKey::Ecdsa(key.public_key()),
+                &Validity::new(Time::from_unix(1), Time::from_unix(2)).unwrap(),
+                1,
+                &[names],
+            )),
         );
         let chain = vec![leaf.unwrap().to_der().to_vec()];
         assert_eq!(Identity::new(chain, SigningKey::Ecdsa(key)).err(), None);

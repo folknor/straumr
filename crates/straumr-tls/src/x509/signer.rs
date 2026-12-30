@@ -49,24 +49,15 @@ pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 ///
 /// ```
 /// use straumr_crypto::{ec::{EcdsaPrivateKey, CurveId}, rng::EntropySource};
-/// use straumr_tls::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Issue, Validity};
+/// use straumr_tls::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Issuer, Profile, IssueError, Validity};
 ///
-/// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, Error> {
+/// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, IssueError> {
 ///     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut source)
 ///         .map_err(Error::Entropy)?;
 ///     let signer = CertSigner::Ecdsa(&key);
 ///     let name = DistinguishedName::common_name("My root");
-///     let prepared = Certificate::prepare_general(
-///         signer.algorithm(), Issue {
-///             issuer: &name,
-///             subject: &name,
-///             subject_key: &signer.public_key(),
-///             validity,
-///             serial: 1,
-///             role: DeclaredRole::Ca { path_len: None },
-///             dns_names: &[],
-///         },
-///     )?;
+///     let prepared = Issuer::prepare_self_signed(&signer,
+///         Profile::new(&name,&signer.public_key(),validity,1,DeclaredRole::Ca {path_len:None}))?;
 ///     prepared.sign_with_rng(&signer, &mut source)
 /// }
 /// # let hour = Validity::new(
@@ -74,6 +65,7 @@ pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 /// # assert!(root(&straumr_crypto::rng::OsRng, &hour).is_ok());
 /// ```
 #[non_exhaustive]
+#[derive(Clone, Copy)]
 pub enum CertSigner<'a> {
     /// An RSA signing key, signing PKCS#1 v1.5 over SHA-256; the subject
     /// key it certifies for itself is `rsaEncryption`.
@@ -97,7 +89,7 @@ pub enum CertSigner<'a> {
 }
 
 /// Borrows a key to issue certificates, CRLs and OCSP responses with, e.g. via
-/// [`Certificate::self_signed_general`](super::Certificate::self_signed_general).
+/// [`super::Issuer::self_signed`].
 ///
 /// The kinds that sign (RSA, ECDSA, ML-DSA) map directly. X25519 agrees on keys and signs
 /// nothing, which is [`Error::UnsupportedAlgorithm`].
@@ -119,7 +111,7 @@ impl<'a> TryFrom<&'a AnyPrivateKey> for CertSigner<'a> {
 impl CertSigner<'_> {
     const PKCS1_HASH: HashId = HashId::Sha256;
 
-    /// The algorithm that this signs with, to [`prepare`](super::Certificate::prepare) a
+    /// The algorithm that this signs with, to [`prepare`](super::Issuer::prepare) a
     /// document for [`sign_with_rng`](Self::sign_with_rng).
     pub fn algorithm(&self) -> SignatureAlgorithm {
         match self {
@@ -145,8 +137,7 @@ impl CertSigner<'_> {
     }
 
     /// Signs the `tbs` of a prepared document, for its `finish`. The document has to be
-    /// prepared for the [`algorithm`](Self::algorithm) of this very signer, which nobody
-    /// checks.
+    /// prepared for the [`algorithm`](Self::algorithm) of this very signer.
     ///
     /// ML-DSA mixes what it draws from `rng` into the signature, RSA only blinds the
     /// computation with it, and ECDSA draws nothing.
@@ -251,8 +242,8 @@ mod tests {
         let ec = crate::test_util::p384_key(b"source");
         let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
         use crate::x509::{
-            Certificate, CertificationRequest, CrlBuilder, CrlError, DistinguishedName,
-            OcspResponseBuilder,
+            Certificate, CertificationRequest, CrlError, CrlFixture, DistinguishedName,
+            ResponseData,
         };
         let name = DistinguishedName::common_name("source");
         let validity = crate::test_dates::validity();
@@ -260,8 +251,20 @@ mod tests {
         let other = CertSigner::Ecdsa(&ec);
         let algorithm = signer.algorithm();
         let public = signer.public_key();
-        let certificate =
-            || Certificate::prepare(algorithm, &name, &name, &public, &validity, 1, &[]).unwrap();
+        let certificate = || {
+            Certificate::fixture_tbs(
+                algorithm,
+                &name,
+                Ok(crate::x509::Profile::from_extensions(
+                    &name,
+                    &public,
+                    &validity,
+                    1,
+                    &[],
+                )),
+            )
+            .unwrap()
+        };
         let issuer = certificate()
             .sign_with_rng(&signer, &mut Source(Some(5), 0))
             .unwrap();
@@ -282,7 +285,7 @@ mod tests {
                 Some(expected)
             );
             assert_eq!(
-                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before(), None)
+                ResponseData::good(&issuer, &issuer, validity.not_before(), None)
                     .unwrap()
                     .prepare(algorithm)
                     .unwrap()
@@ -291,7 +294,7 @@ mod tests {
                 Some(expected)
             );
             assert_eq!(
-                CrlBuilder::new(&name, 1.into(), validity.not_before(), validity.not_after())
+                CrlFixture::new(&name, 1.into(), validity.not_before(), validity.not_after())
                     .unwrap()
                     .prepare(
                         algorithm,

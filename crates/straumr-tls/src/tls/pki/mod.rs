@@ -1,6 +1,7 @@
 //! TLS PKI: trust anchors and certificate-chain verification.
 
 pub(crate) mod limits;
+pub(crate) mod ocsp;
 pub(crate) mod profile;
 pub(crate) use limits::VERIFY_LIMITS;
 
@@ -111,7 +112,7 @@ mod identity;
 mod issuers;
 mod judgement;
 mod keys;
-mod name_constraints;
+pub(crate) mod name_constraints;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 mod platform_staples;
 mod policy;

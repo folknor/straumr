@@ -23,6 +23,7 @@ pub(crate) mod opts;
 pub(crate) mod pair;
 pub(crate) mod peek;
 pub(crate) mod pki;
+pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub(crate) mod plan;
 mod policy;
 pub(crate) mod refusal;

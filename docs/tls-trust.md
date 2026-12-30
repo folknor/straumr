@@ -354,6 +354,40 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 - **`straumr-server`:** servers load no roots automatically. For client
   authentication you supply the store to `ClientAuth::new`.
 
+## Issuing certificates and status documents
+
+Start with `x509::Issuer::from_certificate(&certificate, signer)`. This checks
+that the key belongs to the certificate. The application establishes trust in
+that certificate, allocates unique serial numbers and decides who may receive
+which names. To bootstrap a root, use `Issuer::self_signed(signer, profile)`.
+
+Build a `Profile` with the subject, public key, validity, serial and role.
+Use `with_names` for alternative names. `GeneralName::hosts` normalizes hosts,
+addresses and leftmost wildcard patterns. `GeneralName::email` accepts an
+ASCII dot-atom mailbox with a DNS domain. For a verified request, authorize
+the proposed grant and pass it to `Profile::from_request`. The issuer applies
+the same checks to `Profile::from_extensions`, including caller-encoded DER.
+
+`issuer.issue(profile)` requires a CA with explicit `keyCertSign`. It checks
+the immediate issuer's validity, name constraints, purposes and path length.
+A subordinate CA inherits the remaining path length if the profile omits
+it. A CA profile defaults to certificate signing, CRL signing and digital
+signatures. The authority key identifier follows the issuer's subject key
+identifier, falling back to a digest of its original subject public key bits.
+An application issuing below an intermediate still has to account for the
+rest of the chain.
+
+For OCSP, start with `issuer.ocsp(&leaf, status, this_update, next_update)`.
+The issuer checks the leaf's issuer name and signature. Use `delegated` to
+supply a signing identity directly certified for OCSP by that CA. On receipt,
+`check_for_cert` returns a `tls::VerifiedStaple`. Call `require_good` to
+obtain the authenticated signer only for a good status.
+
+For two-phase signing, prepare the document and sign `Prepared::tbs()` with
+the indicated algorithm. `finish` verifies the signature against the key
+bound at preparation. This also applies to certification requests and to
+local signing with a supplied random source.
+
 ## Certificate validation rules
 
 ### Host names, SANs, wildcards, and underscores
@@ -574,10 +608,9 @@ still share the signature budget with path validation.
   permits `cRLSign`) must decide, or the path fails closed. A CRL without
   `nextUpdate` still revokes listed serials (including lifted holds until
   replaced) but vouches for nothing else; add a dated CRL beside it.
-- **Issuing:** `CrlBuilder` writes the number and the `authorityKeyIdentifier` into every list. `sign`
-  derives the identifier from the signing key, as RFC 5280 section 4.2.1.2 describes first. If the CA
-  certificate has another one, give that to `prepare`. A list of your own making is not held to
-  the budget of a reader when it is finished.
+- Use `issuer.crl(number, this_update, next_update)` to start a complete list.
+  The issuer needs `cRLSign`. The application allocates the number from its
+  persistent sequence. The list carries the issuer's key identifier.
 - **Beside unchecked trust:** `ConfigError::CrlsWithUncheckedTrust` refuses a nonempty `CrlStore` together
   with `Trust::dangerously_accept_invalid_certificates()`, under which nobody would look at it.
 - **Private CRL stapling:** in TLS 1.3, two `straumr-tls` peers can staple a

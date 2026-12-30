@@ -431,7 +431,7 @@ pub(crate) fn a_strangers_root() -> RootCertStore {
         CertSigner::Ecdsa(&key),
         DistinguishedName::common_name("a stranger"),
     );
-    let root = Certificate::self_signed_general(
+    let root = Certificate::fixture_self_hosts(
         &signer,
         &name,
         &validity,

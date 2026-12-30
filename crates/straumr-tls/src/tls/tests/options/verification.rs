@@ -267,17 +267,19 @@ fn a_verifier_with_a_policy_judges_clients_too() {
     let (server_leaf, server_key) = ca.issue(b"policy-srv", HOST, 2, &validity());
     // Good for clients alone, so the purpose shows.
     let client_key = ecdsa_key(b"policy-cli");
-    let client_leaf = Certificate::issue_with_extensions(
+    let client_leaf = Certificate::fixture(
         &CertSigner::Ecdsa(&ca.ca_key),
         &ca.ca_name,
-        &DistinguishedName::common_name("client.example"),
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
-        &validity(),
-        3,
-        &[
-            crate::x509::extension::extended_key_usage(&[crate::x509::oid::ID_KP_CLIENT_AUTH])
-                .unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("client.example"),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(client_key.public_key()),
+            &validity(),
+            3,
+            &[
+                crate::x509::extension::extended_key_usage(&[crate::x509::oid::ID_KP_CLIENT_AUTH])
+                    .unwrap(),
+            ],
+        )),
     )
     .unwrap()
     .to_der()

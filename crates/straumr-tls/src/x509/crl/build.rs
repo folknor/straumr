@@ -1,63 +1,36 @@
 //! Issue complete CRLs.
 use super::*;
-use crate::x509::extension::{KeyIdentifier, authority_key_identifier};
+#[cfg(test)]
+use crate::x509::KeyIdentifier;
+use crate::x509::extension::authority_key_identifier;
 use crate::x509::serial::IssuableNumber;
+use crate::x509::{IssueError, Issuer, KeyUsageBit, Prepared};
 
-/// Builder for a [`CertificateRevocationList`].
-pub struct CrlBuilder {
-    issuer: Name,
-    this_update: Time,
-    next_update: Option<Time>,
+/// A complete, numbered CRL bound to its issuing CA.
+pub struct Crl<'a> {
+    issuer: &'a Issuer<'a>,
+    number: IssuableNumber,
+    this: Time,
+    next: Time,
     entries: Vec<RevokedCertificate>,
-    /// The number allocated by the issuer.
-    crl_number: IssuableNumber,
 }
-
-impl CrlBuilder {
-    /// Starts a new CRL of `issuer`: the subject of the CA's certificate, as
-    /// [`Certificate::subject`](crate::x509::Certificate::subject) gives it. It is
-    /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3) or has nothing
-    /// but white space in its attributes, or if `next_update` is before
-    /// `this_update`.
-    ///
-    /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
-    /// `cRLNumber` extension, and the chain validator refuses a CRL without
-    /// one. Allocate the next number from the issuer's persistent sequence
-    /// before construction. Construction refuses numbers wider
-    /// than 159 bits. The issuer coordinates allocation across processes.
-    ///
-    /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
-    /// list, and after it this one counts for nothing any more.
-    pub fn new(
-        issuer: &dyn ToName,
-        crl_number: CrlNumber,
-        this_update: Time,
-        next_update: Time,
-    ) -> Result<Self, Error> {
-        let issuer = issuer.to_field(NameField::Issuer)?;
-        if issuer.is_empty() {
-            return Err(NameField::Issuer.breaks(NameRule::Empty));
-        }
-        issuer.check_for_signing(NameField::Issuer)?;
-        check_window(&this_update, Some(&next_update))?;
-        Ok(CrlBuilder {
-            issuer,
-            this_update,
-            next_update: Some(next_update),
+impl Issuer<'_> {
+    /// Allocate a fresh number from the CA's persistent sequence.
+    pub fn crl(&self, number: CrlNumber, this: Time, next: Time) -> Result<Crl<'_>, IssueError> {
+        self.ca(KeyUsageBit::CrlSign)?;
+        self.at(this)?;
+        self.at(next)?;
+        check_window(&this, Some(&next))?;
+        Ok(Crl {
+            issuer: self,
+            number: number.for_issuance()?,
+            this,
+            next,
             entries: Vec::new(),
-            crl_number: crl_number.for_issuance()?,
         })
     }
-
-    /// Leaves `nextUpdate` out, as no CA may.
-    #[cfg(test)]
-    pub(crate) fn undated(mut self) -> Self {
-        self.next_update = None;
-        self
-    }
-
-    /// Lists an existing serial, even one too wide to issue here.
-    /// Pass `None` to omit the reason.
+}
+impl Crl<'_> {
     pub fn revoke(
         &mut self,
         serial: SerialNumber,
@@ -71,115 +44,52 @@ impl CrlBuilder {
         });
         self
     }
-
-    /// Signs the accumulated CRL with `signer`, producing a
-    /// [`CertificateRevocationList`]. Uses the method 1 identifier of the
-    /// signing key (RFC 5280 §4.2.1.2). If the CA certificate uses another
-    /// identifier, pass it to [`Self::prepare`] and use [`PreparedCrl::sign_with_rng`].
-    pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
-        // system source: `sign_with_rng` takes another
-        self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+    pub fn sign(self) -> Result<CertificateRevocationList, IssueError> {
+        let signer = self.issuer.signer();
+        self.prepare()?
+            .sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
     }
-
-    /// Like [`Self::sign`] with a caller-supplied source for signing and blinding.
-    pub fn sign_with_rng(
-        self,
-        signer: &CertSigner<'_>,
-        rng: &mut impl straumr_crypto::rng::CryptoRng,
-    ) -> Result<CertificateRevocationList, CrlError> {
-        let identifier = KeyIdentifier::of(&signer.public_key())?;
-        let prepared = self.prepare(signer.algorithm(), &identifier)?;
-        prepared.sign_with_rng(signer, rng)
-    }
-
-    /// Begins two-phase signing for a CA key held outside the process
-    /// (TPM/HSM): encodes the `TBSCertList` with the `sig_alg` algorithm
-    /// identifier and returns a [`PreparedCrl`] exposing the exact bytes to
-    /// sign. The caller signs [`PreparedCrl::tbs`] with its external key and
-    /// calls [`PreparedCrl::finish`] with the signature to assemble the CRL.
-    ///
-    /// No key material is required here - `sig_alg` must match the algorithm
-    /// the external signer will use, since it is written into both the inner
-    /// `signature` field and the outer `signatureAlgorithm`.
-    ///
-    /// Supply the issuer certificate's subject key identifier
-    /// for the mandatory authority key identifier (RFC 5280 §5.2.1).
-    pub fn prepare(
-        self,
-        sig_alg: SignatureAlgorithm,
-        issuer_ski: &KeyIdentifier,
-    ) -> Result<PreparedCrl, Error> {
-        crate::x509::signer::check_issuance(sig_alg)?;
-        let algid = sig_alg.algorithm_identifier();
+    pub fn prepare(self) -> Result<Prepared<CertificateRevocationList, IssueError>, IssueError> {
+        let cert = self.issuer.certificate();
+        let algorithm = self.issuer.signer().algorithm();
+        cert.subject().check_for_signing(NameField::Issuer)?;
+        let records = self.entries.len();
+        for entry in &self.entries {
+            if !entry.serial.is_positive() {
+                return Err(Error::Malformed(Fault::SerialZero).into());
+            }
+            if entry.revocation_date.unix_seconds() > self.this.unix_seconds() {
+                return Err(IssueError::Validity);
+            }
+        }
         let tbs = encode_tbs_cert_list(
-            self.issuer.encoded(),
-            &self.this_update,
-            self.next_update.as_ref(),
+            cert.subject_der(),
+            &self.this,
+            Some(&self.next),
             &self.entries,
             &[
-                crl_number_extension(self.crl_number.magnitude()),
-                authority_key_identifier(issuer_ski),
+                crl_number_extension(self.number.magnitude()),
+                authority_key_identifier(self.issuer.identifier()),
             ],
-            &algid,
+            &algorithm.algorithm_identifier(),
         )?;
-        Ok(PreparedCrl {
+        Ok(Prepared::new(
             tbs,
-            algorithm: sig_alg,
-            entries: self.entries.len(),
-        })
+            algorithm,
+            cert.decoded_key(),
+            move |fields| {
+                let der = encode_sequence(&fields);
+                let budget = crate::x509::ParseBudget {
+                    bytes: der.len(),
+                    records,
+                };
+                CertificateRevocationList::from_der_with_budget(der, budget)
+                    .map_err(IssueError::Crl)
+            },
+        )?)
     }
 }
 
-/// A `TBSCertList` awaiting an externally produced signature.
-///
-/// Returned by [`CrlBuilder::prepare`]. Sign [`tbs`](Self::tbs) with the CA's
-/// out-of-process key, then call [`finish`](Self::finish) with the resulting
-/// signature to obtain the complete [`CertificateRevocationList`].
-pub struct PreparedCrl {
-    pub(super) tbs: Vec<u8>,
-    pub(super) algorithm: SignatureAlgorithm,
-    entries: usize,
-}
-
-impl PreparedCrl {
-    /// Signs with the supplied source after checking the prepared algorithm.
-    /// The caller must select the correct key among keys of that algorithm.
-    pub fn sign_with_rng(
-        self,
-        signer: &crate::x509::CertSigner<'_>,
-        rng: &mut impl straumr_crypto::rng::CryptoRng,
-    ) -> Result<CertificateRevocationList, CrlError> {
-        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
-        self.finish(&signature)
-    }
-
-    /// The DER `TBSCertList` bytes the external signer must sign. The signer
-    /// applies the hash/padding of the algorithm passed to
-    /// [`CrlBuilder::prepare`]; these bytes are unhashed.
-    pub fn tbs(&self) -> &[u8] {
-        &self.tbs
-    }
-
-    /// Assembles the final `CertificateList` from the externally produced
-    /// `signature` (the raw `signatureValue` bytes, encoding as documented on
-    /// the [`SignatureAlgorithm`] variant).
-    /// Checks structure without verifying the signature. The list was already
-    /// built locally, so no input budget can refuse it after signing.
-    pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
-        let der = encode_sequence(&crate::x509::signed::signed_fields(
-            self.tbs,
-            &self.algorithm.algorithm_identifier(),
-            signature,
-        ));
-        let budget = crate::x509::ParseBudget {
-            bytes: der.len(),
-            records: self.entries,
-        };
-        CertificateRevocationList::from_der_with_budget(der, budget)
-    }
-}
-
-/// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
 pub(super) fn crl_reason_extension(reason: RevocationReason) -> crate::x509::Extension {
     crate::x509::Extension {
         oid: OidBuf::from_static(oid::CRL_REASON_CODE),
@@ -251,4 +161,133 @@ pub(super) fn encode_tbs_cert_list(
         body.extend_from_slice(&encode_context::<0>(&exts));
     }
     Ok(encode_sequence(&body))
+}
+
+#[cfg(test)]
+pub(super) mod fixtures {
+    use super::*;
+    pub struct CrlFixture {
+        issuer: Name,
+        this_update: Time,
+        next_update: Option<Time>,
+        entries: Vec<RevokedCertificate>,
+        crl_number: IssuableNumber,
+    }
+
+    impl CrlFixture {
+        pub fn new(
+            issuer: &dyn ToName,
+            crl_number: CrlNumber,
+            this_update: Time,
+            next_update: Time,
+        ) -> Result<Self, Error> {
+            let issuer = issuer.to_field(NameField::Issuer)?;
+            if issuer.is_empty() {
+                return Err(NameField::Issuer.breaks(NameRule::Empty));
+            }
+            issuer.check_for_signing(NameField::Issuer)?;
+            check_window(&this_update, Some(&next_update))?;
+            Ok(CrlFixture {
+                issuer,
+                this_update,
+                next_update: Some(next_update),
+                entries: Vec::new(),
+                crl_number: crl_number.for_issuance()?,
+            })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn undated(mut self) -> Self {
+            self.next_update = None;
+            self
+        }
+
+        pub fn revoke(
+            &mut self,
+            serial: SerialNumber,
+            revocation_date: Time,
+            reason: Option<RevocationReason>,
+        ) -> &mut Self {
+            self.entries.push(RevokedCertificate {
+                serial,
+                revocation_date,
+                reason,
+            });
+            self
+        }
+
+        pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
+            // system source: `sign_with_rng` takes another
+            self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+        }
+
+        pub fn sign_with_rng(
+            self,
+            signer: &CertSigner<'_>,
+            rng: &mut impl straumr_crypto::rng::CryptoRng,
+        ) -> Result<CertificateRevocationList, CrlError> {
+            let identifier = KeyIdentifier::of(&signer.public_key())?;
+            let prepared = self.prepare(signer.algorithm(), &identifier)?;
+            prepared.sign_with_rng(signer, rng)
+        }
+
+        pub fn prepare(
+            self,
+            sig_alg: SignatureAlgorithm,
+            issuer_ski: &KeyIdentifier,
+        ) -> Result<CrlTbs, Error> {
+            crate::x509::signer::check_issuance(sig_alg)?;
+            let algid = sig_alg.algorithm_identifier();
+            let tbs = encode_tbs_cert_list(
+                self.issuer.encoded(),
+                &self.this_update,
+                self.next_update.as_ref(),
+                &self.entries,
+                &[
+                    crl_number_extension(self.crl_number.magnitude()),
+                    authority_key_identifier(issuer_ski),
+                ],
+                &algid,
+            )?;
+            Ok(CrlTbs {
+                tbs,
+                algorithm: sig_alg,
+                entries: self.entries.len(),
+            })
+        }
+    }
+
+    pub struct CrlTbs {
+        pub(crate) tbs: Vec<u8>,
+        pub(crate) algorithm: SignatureAlgorithm,
+        entries: usize,
+    }
+
+    impl CrlTbs {
+        pub fn sign_with_rng(
+            self,
+            signer: &crate::x509::CertSigner<'_>,
+            rng: &mut impl straumr_crypto::rng::CryptoRng,
+        ) -> Result<CertificateRevocationList, CrlError> {
+            let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
+            self.finish(&signature)
+        }
+
+        pub fn tbs(&self) -> &[u8] {
+            &self.tbs
+        }
+
+        pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
+            let der = encode_sequence(&crate::x509::signed::signed_fields(
+                self.tbs,
+                &self.algorithm.algorithm_identifier(),
+                signature,
+            ));
+            let budget = crate::x509::ParseBudget {
+                bytes: der.len(),
+                records: self.entries,
+            };
+            CertificateRevocationList::from_der_with_budget(der, budget)
+        }
+    }
 }

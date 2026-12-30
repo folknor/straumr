@@ -90,7 +90,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
         let mut roots = RootCertStore::new();
         roots.add_der(server_cert_der).unwrap();
         let client_key = crate::test_util::p384_key(b"cv-scheme-client-key");
-        let client_cert_der = Certificate::self_signed_general(
+        let client_cert_der = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&client_key),
             &DistinguishedName::common_name("cv-scheme-client"),
             &validity(),
@@ -193,7 +193,7 @@ fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
     let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
     let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,

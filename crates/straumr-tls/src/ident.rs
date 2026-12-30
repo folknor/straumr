@@ -76,6 +76,24 @@ impl core::fmt::Display for ReferenceNameError {
 impl core::error::Error for ReferenceNameError where Self: Send + Sync + 'static {}
 
 impl ReferenceName {
+    /// Parse and deduplicate concrete hosts, charging the issuance limit
+    /// for every input, including a repeated name.
+    pub fn parse_hosts(
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<alloc::vec::Vec<Self>, crate::x509::Error> {
+        use crate::x509::{Error, Fault, ParseLimit};
+        let mut hosts = alloc::vec::Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (index, name) in names.into_iter().enumerate() {
+            ParseLimit::Hosts.check(index + 1)?;
+            let name = Self::parse(name.as_ref()).map_err(|_| Error::Malformed(Fault::HostName))?;
+            if seen.insert(name.clone()) {
+                hosts.push(name);
+            }
+        }
+        Ok(hosts)
+    }
+
     /// Parse a DNS name or unbracketed IP address. Ambiguous numeric
     /// spellings cannot fall back to DNS.
     ///
@@ -126,7 +144,7 @@ impl ReferenceName {
 /// on `secure.example.com` while still matching a hostname check for
 /// `secure.example.com.`. A bare `"."` (the root) is left alone - stripping it
 /// would produce the empty name.
-fn strip_trailing_dot(name: &str) -> &str {
+pub(crate) fn strip_trailing_dot(name: &str) -> &str {
     match name.strip_suffix('.') {
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => name,
@@ -177,6 +195,7 @@ pub(crate) fn has_empty_dns_label(s: &str) -> bool {
 /// letters, digits, `-` and `_`, none of them empty. Anything else (`%2e`, a
 /// wildcard, a URL, a letter outside ASCII) may denote a host that a comparison
 /// of the text does not find. A trailing dot is for the caller to strip.
+#[cfg(test)]
 pub(crate) fn is_plain_host(s: &str) -> bool {
     ComparableHost::labels(s).is_some()
 }
@@ -396,9 +415,6 @@ impl<'a> PresentedDns<&'a str> {
     }
     fn wildcard_suffix(self) -> Option<&'a str> {
         self.wildcard.then(|| &self.normalized()[2..])
-    }
-    pub(crate) fn can_issue(self) -> bool {
-        is_plain_host(self.wildcard_suffix().unwrap_or(self.normalized()))
     }
     pub(crate) fn matches(self, host: &DnsName, allowed: impl FnOnce(&str) -> bool) -> bool {
         let name = host.as_str();

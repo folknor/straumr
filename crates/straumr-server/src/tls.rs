@@ -263,9 +263,13 @@ impl Identity {
             Time::from_unix(expires),
         )
         .map_err(io::Error::other)?;
-        let (cert, key) = Certificate::loopback_server_with_rng(&validity, names, rng)
+        let names = straumr_tls::tls::ReferenceName::parse_hosts(names).map_err(invalid)?;
+        let (cert, key) = Certificate::loopback_server_with_rng(&validity, &names, rng)
             .inspect_err(|error| {
-                if matches!(error, straumr_tls::x509::Error::Entropy(_)) {
+                if matches!(
+                    error,
+                    straumr_tls::x509::IssueError::Invalid(straumr_tls::x509::Error::Entropy(_))
+                ) {
                     // diagnostics only: no server has this identity yet.
                     straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
                 }
@@ -724,11 +728,16 @@ fn leaf(config: &ServerConfig) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use straumr_tls::x509::{Issuer, Profile};
 
     #[test]
     fn a_key_file_never_selects_between_private_keys() {
         let validity = straumr_test_tls::validity();
-        let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let (leaf, key) = Certificate::loopback_server(
+            &validity,
+            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        )
+        .unwrap();
         let cert = leaf.to_pem();
         let sec1 = key.to_sec1_pem();
         let pkcs8 = key.to_pkcs8_pem();
@@ -749,7 +758,13 @@ mod tests {
     fn a_chain_has_every_certificate_of_its_text() {
         use straumr_crypto::der::PemError;
         let validity = straumr_test_tls::validity();
-        let new = || Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let new = || {
+            Certificate::loopback_server(
+                &validity,
+                &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+            )
+            .unwrap()
+        };
         let ((leaf, key), (other, _)) = (new(), new());
         let (leaf, other, key) = (leaf.to_pem(), other.to_pem(), key.to_pkcs8_pem());
         // Joined without a line end, and with the key in the same text.
@@ -790,7 +805,11 @@ mod tests {
     #[test]
     fn a_chain_too_large_for_one_message_has_no_faulty_index() {
         let validity = straumr_test_tls::validity();
-        let (leaf, key) = Certificate::loopback_server(&validity, &["localhost"]).unwrap();
+        let (leaf, key) = Certificate::loopback_server(
+            &validity,
+            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        )
+        .unwrap();
         let der = leaf.to_der();
         let key = key.to_pkcs8_der();
         Identity::from_der(vec![der.to_vec()], &key).unwrap();
@@ -835,13 +854,17 @@ mod tests {
         let validity = straumr_test_tls::validity();
         let name = DistinguishedName::common_name("localhost");
         let signer = CertSigner::Ecdsa(&key);
-        let cert = Certificate::self_signed_general(
-            &signer,
-            &name,
-            &validity,
-            1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
-            &["localhost"],
+        let cert = Issuer::self_signed(
+            signer,
+            Profile::new(
+                &name,
+                &signer.public_key(),
+                &validity,
+                1,
+                straumr_tls::x509::DeclaredRole::EndEntity,
+            )
+            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+            .unwrap(),
         )
         .unwrap();
         Identity::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key)).unwrap()

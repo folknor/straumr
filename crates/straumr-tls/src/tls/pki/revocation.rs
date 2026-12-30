@@ -18,23 +18,21 @@
 use super::CrlStore;
 use super::crls::{Coverage, Expiry, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal};
+use super::ocsp::CandidateSigner;
 use super::store::RootCertStore;
 #[cfg(test)]
 use crate::tls::pki::limits::VERIFY_LIMITS;
-use crate::x509::{
-    KeyUsage,
-    cert::CertFields,
-    ocsp::{CandidateSigner, OcspCheckError},
-};
+use crate::x509::{KeyUsage, cert::CertFields};
 
 use crate::signature_registry::SignaturePolicy;
 #[cfg(test)]
 use crate::x509::Certificate;
-use crate::x509::{OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, Time};
+use crate::x509::{OcspCertStatus, OcspError, OcspResponse, Time};
 use alloc::boxed::Box;
 
-pub(crate) use crate::x509::ocsp::verify::Pair;
-use crate::x509::ocsp::verify::{Failure, SignerFailure, authenticate};
+pub(crate) use super::ocsp::Pair;
+use super::ocsp::{Failure, SignerFailure, authenticate};
+use crate::tls::{OcspCheckError, OcspCheckOptions};
 impl SignerFailure for CertificateReason {
     fn kind(&self) -> Failure {
         match self {

@@ -78,25 +78,28 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
     let ca_b = ca_key.clone();
     let ca_name = DistinguishedName::common_name("CT Issuer");
     let leaf_name = DistinguishedName::common_name("ct.example");
-    let issuer = Certificate::self_signed(
-        &ca_key,
+    let issuer = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &ca_name,
-        &leaf_name,
-        &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        2,
-        &[
-            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &validity(),
+            2,
+            &[
+                extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     (issuer, leaf)
@@ -404,7 +407,7 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
         })
         .collect();
     let issue = |extensions: &[Extension]| {
-        Certificate::self_signed_with_extensions(
+        Certificate::fixture_self(
             &CertSigner::Rsa(&rsa_test_key_a()),
             &DistinguishedName::common_name("x"),
             &validity(),
@@ -433,7 +436,7 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
 #[test]
 fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
     let twice = [extension::ct_poison(), extension::ct_poison()];
-    let good = Certificate::self_signed_with_extensions(
+    let good = Certificate::fixture_self(
         &CertSigner::Rsa(&rsa_test_key_a()),
         &DistinguishedName::common_name("x"),
         &validity(),
@@ -545,14 +548,16 @@ fn duplicate_log_id_counts_once() {
         extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
     ];
-    let bare = Certificate::issue_with_extensions(
+    let bare = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CT Issuer"),
-        &DistinguishedName::common_name("ct.example"),
-        &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        2,
-        &base_exts,
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("ct.example"),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &validity(),
+            2,
+            &base_exts,
+        )),
     )
     .unwrap();
     let tbs = reconstruct_precert_tbs(&bare).unwrap();
@@ -573,14 +578,16 @@ fn duplicate_log_id_counts_once() {
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
         ];
         exts.push(extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap());
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &CertSigner::Rsa(&ca_b),
             &DistinguishedName::common_name("CT Issuer"),
-            &DistinguishedName::common_name("ct.example"),
-            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-            &validity(),
-            2,
-            &exts,
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name("ct.example"),
+                &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+                &validity(),
+                2,
+                &exts,
+            )),
         )
         .unwrap()
     };
@@ -684,18 +691,20 @@ fn embedded_precert_sct_accepts_and_rejects() {
     let list = encode_v1(core::slice::from_ref(&sct)).unwrap();
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
-    let leaf_with_sct = Certificate::issue_with_extensions(
+    let leaf_with_sct = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CT Issuer"),
-        &DistinguishedName::common_name("ct.example"),
-        &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        2,
-        &[
-            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
-            extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("ct.example"),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &validity(),
+            2,
+            &[
+                extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
+                extension::sct_list(&parse_sct_list(&list).unwrap()).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
@@ -714,12 +723,13 @@ fn embedded_precert_sct_accepts_and_rejects() {
     // Wrong issuer (different SPKI) → issuer_key_hash differs → BadSignature.
     let wrong_issuer = {
         let k = crate::test_util::rsa_test_key_b();
-        Certificate::self_signed(
-            &k,
+        Certificate::fixture_self_hosts(
+            &crate::x509::CertSigner::Rsa(&k),
             &DistinguishedName::common_name("Wrong"),
             &validity(),
             9,
             crate::x509::DeclaredRole::Ca { path_len: None },
+            &[],
         )
         .unwrap()
     };
@@ -749,33 +759,37 @@ fn precert_reconstruction_strips_poison_and_sct() {
     // re-parse as a valid TBS prefix.
     let ca_key = rsa_test_key_a();
     let ca_b = ca_key.clone();
-    let with_both = Certificate::issue_with_extensions(
+    let with_both = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CA"),
-        &DistinguishedName::common_name("leaf"),
-        &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        2,
-        &[
-            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extension::ct_poison(),
-            extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
-            versioned_extension(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("leaf"),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &validity(),
+            2,
+            &[
+                extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extension::ct_poison(),
+                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
+                versioned_extension(),
+            ],
+        )),
     )
     .unwrap();
     // Same cert WITHOUT poison/SCT - its TBS is the reconstruction target.
-    let without = Certificate::issue_with_extensions(
+    let without = Certificate::fixture(
         &CertSigner::Rsa(&ca_b),
         &DistinguishedName::common_name("CA"),
-        &DistinguishedName::common_name("leaf"),
-        &AnyPublicKey::Rsa(ca_b.public_key().clone()),
-        &validity(),
-        2,
-        &[
-            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("leaf"),
+            &AnyPublicKey::Rsa(ca_b.public_key().clone()),
+            &validity(),
+            2,
+            &[
+                extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     let rebuilt = reconstruct_precert_tbs(&with_both).unwrap();
@@ -792,7 +806,7 @@ fn versioned_extension() -> crate::x509::Extension {
     let mut empty = ext.clone();
     empty.value = straumr_crypto::der::encode_octet_string(&[0, 0]);
     assert_eq!(
-        Certificate::self_signed_with_extensions(
+        Certificate::fixture_self(
             &CertSigner::Rsa(&rsa_test_key_a()),
             &DistinguishedName::common_name("x"),
             &validity(),

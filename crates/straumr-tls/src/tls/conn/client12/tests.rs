@@ -850,7 +850,7 @@ fn p256_identity() -> (Vec<Vec<u8>>, straumr_crypto::ec::EcdsaPrivateKey) {
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let mut rng = crate::test_util::drbg(b"c12-p256", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name(crate::tls::conn::LOOPBACK),
         &validity(),

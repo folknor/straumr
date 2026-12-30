@@ -833,7 +833,7 @@ mod tests {
         ];
 
         for (signer, id, permitted) in &cases {
-            let cert = Certificate::self_signed_general(
+            let cert = Certificate::fixture_self_hosts(
                 signer,
                 &name,
                 &validity,

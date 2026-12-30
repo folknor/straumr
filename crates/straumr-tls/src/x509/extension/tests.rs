@@ -1,4 +1,5 @@
 use super::*;
+use alloc::string::String;
 use alloc::vec;
 
 #[test]
@@ -106,7 +107,7 @@ fn a_mapped_address_is_no_constraint() {
     let mapped = [GeneralName::Ip(v4.to_ipv6_mapped().into())];
     assert_eq!(
         name_constraints(crate::x509::ConstraintSet {
-            permitted: &crate::x509::Subtree::from_names(&mapped),
+            permitted: &crate::x509::Subtree::fixture_bases(&mapped),
             excluded: &[]
         }),
         Err(Error::Malformed(Fault::Constraint(
@@ -117,7 +118,7 @@ fn a_mapped_address_is_no_constraint() {
     assert_eq!(
         name_constraints(crate::x509::ConstraintSet {
             permitted: &[],
-            excluded: &crate::x509::Subtree::from_names(&mapped)
+            excluded: &crate::x509::Subtree::fixture_bases(&mapped)
         }),
         Err(Error::Malformed(Fault::Constraint(
             ConstraintList::Excluded,
@@ -130,8 +131,8 @@ fn a_mapped_address_is_no_constraint() {
     ];
     assert!(
         name_constraints(crate::x509::ConstraintSet {
-            permitted: &crate::x509::Subtree::from_names(&plain),
-            excluded: &crate::x509::Subtree::from_names(&plain)
+            permitted: &crate::x509::Subtree::fixture_bases(&plain),
+            excluded: &crate::x509::Subtree::fixture_bases(&plain)
         })
         .is_ok()
     );
@@ -141,13 +142,16 @@ fn a_mapped_address_is_no_constraint() {
 fn ia5_fields_require_printable_ascii() {
     for bad in ["é", "a\0b", "a\nb", "\x7f"] {
         for (name, form) in [
-            (GeneralName::Dns as fn(String) -> GeneralName, TextName::Dns),
-            (GeneralName::Email, TextName::Email),
-            (GeneralName::Uri, TextName::Uri),
+            (
+                (|s: String| GeneralName::Dns(s.into())) as fn(String) -> GeneralName,
+                TextName::Dns,
+            ),
+            (|s| GeneralName::Email(s.into()), TextName::Email),
+            (|s| GeneralName::Uri(s.into()), TextName::Uri),
         ] {
             assert_eq!(
                 name_constraints(crate::x509::ConstraintSet {
-                    permitted: &crate::x509::Subtree::from_names(&[name(bad.into())]),
+                    permitted: &crate::x509::Subtree::fixture_bases(&[name(bad.into())]),
                     excluded: &[]
                 }),
                 Err(Error::Malformed(Fault::Constraint(
@@ -158,7 +162,7 @@ fn ia5_fields_require_printable_ascii() {
             assert_eq!(
                 name_constraints(crate::x509::ConstraintSet {
                     permitted: &[],
-                    excluded: &crate::x509::Subtree::from_names(&[name(bad.into())])
+                    excluded: &crate::x509::Subtree::fixture_bases(&[name(bad.into())])
                 }),
                 Err(Error::Malformed(Fault::Constraint(
                     ConstraintList::Excluded,
@@ -359,7 +363,7 @@ fn general_name_directory_name_is_explicit_context_4() {
 fn name_constraints_permitted_only() {
     let permitted = [GeneralName::Dns(".internal".into())];
     let ext = name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&permitted),
+        permitted: &crate::x509::Subtree::fixture_bases(&permitted),
         excluded: &[],
     })
     .unwrap();
@@ -375,7 +379,7 @@ fn name_constraints_excluded_only() {
     let excluded = [GeneralName::Dns(".bad".into())];
     let ext = name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&excluded),
+        excluded: &crate::x509::Subtree::fixture_bases(&excluded),
     })
     .unwrap();
     let mut r = Reader::new(&ext.value);
@@ -458,7 +462,7 @@ fn subtrees_issue_network_prefixes_and_only_uri_hosts() {
             let network = IpSubtree::new(ip, prefix).unwrap();
             let ext = name_constraints(ConstraintSet {
                 permitted: &[Subtree::Ip(network)],
-                excluded: &[Subtree::Dns(String::new())],
+                excluded: &[Subtree::Dns(String::new().into())],
             })
             .unwrap();
             let read = parse_name_constraints(&ext.value).unwrap();
@@ -481,7 +485,7 @@ fn uri_names_constrain_only_their_exact_dns_host() {
     let constraint = |uri: &str| {
         name_constraints(ConstraintSet {
             permitted: &[],
-            excluded: &Subtree::from_names(&[GeneralName::Uri(uri.into())]),
+            excluded: &Subtree::fixture_bases(&[GeneralName::Uri(uri.into())]),
         })
     };
     for uri in [

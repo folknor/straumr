@@ -11,7 +11,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
     let name = DistinguishedName::common_name("issuer");
     let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000)).unwrap();
     let issue = |serial| {
-        Certificate::self_signed_general(
+        Certificate::fixture_self_hosts(
             &signer,
             &name,
             &dates,
@@ -34,15 +34,7 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
         let number = SerialNumber::from_magnitude(bytes);
         assert_eq!(issue(number.clone()), Err(Error::Malformed(fault)));
         assert!(matches!(
-            Certificate::prepare(
-                SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
-                &name,
-                &name,
-                &signer.public_key(),
-                &dates,
-                number,
-                &[]
-            ),
+            Certificate::fixture_tbs(SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),&name,Ok(crate::x509::Profile::from_extensions(&name,&signer.public_key(),&dates,number,&[]))),
             Err(Error::Malformed(refused)) if refused == fault
         ));
     }
@@ -76,8 +68,14 @@ fn an_authority_has_a_subject() {
         Certificate::from_der((cert.to_der()).to_vec()).map(|_| ())
     };
     let issue = |subject: &DistinguishedName, extensions: &[Extension]| {
-        Certificate::issue_with_extensions(&signer, &ca, subject, &public, &validity, 1, extensions)
-            .map(|_| ())
+        Certificate::fixture(
+            &signer,
+            &ca,
+            Ok(crate::x509::Profile::from_extensions(
+                subject, &public, &validity, 1, extensions,
+            )),
+        )
+        .map(|_| ())
     };
     let usage = |bits| extension::key_usage(bits).unwrap();
     let basic = |ca, limit| {
@@ -132,41 +130,43 @@ fn an_authority_has_a_subject() {
     }
 
     let hosts = ["host.example"];
-    let request = CertificationRequest::create(&signer, &empty, &hosts).unwrap();
+    let request = CertificationRequest::request_hosts(&signer, &empty, &hosts).unwrap();
     for is_ca in [false, true] {
         for issued in [
-            Certificate::issue_general(
+            Certificate::fixture(
                 &signer,
-                crate::x509::Issue {
-                    issuer: &ca,
-                    subject: &empty,
-                    subject_key: &public,
-                    validity: &validity,
-                    serial: 1,
-                    role: if is_ca {
+                &ca,
+                crate::x509::Profile::new(
+                    &empty,
+                    &public,
+                    &validity,
+                    1,
+                    if is_ca {
                         crate::x509::DeclaredRole::Ca { path_len: None }
                     } else {
                         crate::x509::DeclaredRole::EndEntity
                     },
-                    dns_names: &hosts,
-                },
+                )
+                .fixture_names(&hosts),
             ),
-            Certificate::issue_from_csr(
+            Certificate::fixture(
                 &signer,
                 &ca,
-                request
-                    .verify_self_signed()
-                    .unwrap()
-                    .review(if is_ca {
-                        crate::x509::DeclaredRole::Ca { path_len: None }
-                    } else {
-                        crate::x509::DeclaredRole::EndEntity
-                    })
-                    .unwrap()
-                    .authorize(|_| true)
-                    .unwrap(),
-                &validity,
-                1,
+                crate::x509::Profile::from_request(
+                    request
+                        .verify_self_signed()
+                        .unwrap()
+                        .review(if is_ca {
+                            crate::x509::DeclaredRole::Ca { path_len: None }
+                        } else {
+                            crate::x509::DeclaredRole::EndEntity
+                        })
+                        .unwrap()
+                        .authorize(|_| true)
+                        .unwrap(),
+                    &validity,
+                    1,
+                ),
             ),
         ] {
             assert_eq!(
@@ -190,14 +190,16 @@ fn a_san_names_somebody() {
     let validity = validity();
     let cn = DistinguishedName::common_name;
     let issue = |extensions: &[Extension]| {
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &signer,
             &cn("ca"),
-            &cn("leaf"),
-            &public,
-            &validity,
-            1,
-            extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &cn("leaf"),
+                &public,
+                &validity,
+                1,
+                extensions,
+            )),
         )
     };
     let raw = |critical, entries: &[Vec<u8>]| Extension {
@@ -224,15 +226,15 @@ fn a_san_names_somebody() {
     let mapped = core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
     let blank = Fault::AltNameBlank;
     for (bad, fault) in [
-        (Dns(String::new()), blank(TextName::Dns)),
+        (Dns(String::new().into()), blank(TextName::Dns)),
         (Dns(" ".into()), blank(TextName::Dns)),
         (Dns("::1".into()), Fault::DnsNameIsAddress),
         (Dns("10.0.0.1".into()), Fault::DnsNameIsAddress),
         (Dns("a..example".into()), Fault::DnsNameLabel),
         (Dns("a\nb".into()), Fault::AltNameText(TextName::Dns)),
-        (Email(String::new()), blank(TextName::Email)),
+        (Email(String::new().into()), blank(TextName::Email)),
         (Email("  ".into()), blank(TextName::Email)),
-        (Uri(String::new()), blank(TextName::Uri)),
+        (Uri(String::new().into()), blank(TextName::Uri)),
         (Uri(" ".into()), blank(TextName::Uri)),
         (Ip(mapped.into()), Fault::MappedAltAddress),
         (
@@ -299,7 +301,7 @@ fn a_san_names_somebody() {
             );
             assert_eq!(read(&san), expected, "{entry:02x?}");
             // It hides nothing that is wrong on either side of it.
-            let bad = Dns(String::new()).to_der();
+            let bad = Dns(String::new().into()).to_der();
             for entries in [[entry.clone(), bad.clone()], [bad, entry.clone()]] {
                 let hiding = raw(is_critical, &entries);
                 assert_eq!(
@@ -466,17 +468,17 @@ fn a_san_names_somebody() {
     let san = extension::subject_alt_name(&[host()]).unwrap();
     assert!(issue(&[san.clone(), san]).is_err());
     let general = |host: &str| {
-        Certificate::issue_general(
+        Certificate::fixture(
             &signer,
-            crate::x509::Issue {
-                issuer: &cn("ca"),
-                subject: &cn("leaf"),
-                subject_key: &public,
-                validity: &validity,
-                serial: 1,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &[host],
-            },
+            &cn("ca"),
+            crate::x509::Profile::new(
+                &cn("leaf"),
+                &public,
+                &validity,
+                1,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[host]),
         )
     };
     assert!(general("10.0.0.1").is_ok());
@@ -494,17 +496,19 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
     let public = signer.public_key();
     let validity = validity();
     let issue = |issuer: &DistinguishedName, subject: &DistinguishedName, serial, exts: &[_]| {
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             issuer,
-            subject,
-            &public,
-            &validity,
-            serial,
-            exts,
+            Ok(crate::x509::Profile::from_extensions(
+                subject, &public, &validity, serial, exts,
+            )),
         );
-        let issued = Certificate::issue_with_extensions(
-            &signer, issuer, subject, &public, &validity, serial, exts,
+        let issued = Certificate::fixture(
+            &signer,
+            issuer,
+            Ok(crate::x509::Profile::from_extensions(
+                subject, &public, &validity, serial, exts,
+            )),
         );
         assert_eq!(prepared.is_ok(), issued.is_ok());
         issued.map(|cert| Certificate::from_der((cert.to_der()).to_vec()).unwrap())
@@ -519,7 +523,11 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
         (&ca, &cn("two\nlines"), 1),
         (&cn("nul\0"), &leaf, 1),
         (&ca, &cn("leaf").with_country("Ø"), 1),
-        (&ca, &cn("leaf").with_email_address("a@bücher.example"), 1),
+        (
+            &ca,
+            &cn("leaf").with_email_address("a@bücher.example".into()),
+            1,
+        ),
     ] {
         assert!(issue(issuer, subject, serial, &[]).is_err(), "{subject:?}");
     }
@@ -539,15 +547,25 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
         (&ca, &blank, NameField::Subject),
         (&blank, &ca, NameField::Issuer),
     ] {
-        let issued = Certificate::issue_with_extensions(
-            &signer, issuer, subject, &public, &validity, 1, san,
+        let issued = Certificate::fixture(
+            &signer,
+            issuer,
+            Ok(crate::x509::Profile::from_extensions(
+                subject, &public, &validity, 1, san,
+            )),
         );
         assert_eq!(
             issued.err(),
             Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
         );
         let algorithm = SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384);
-        let prepared = Certificate::prepare(algorithm, issuer, subject, &public, &validity, 1, san);
+        let prepared = Certificate::fixture_tbs(
+            algorithm,
+            issuer,
+            Ok(crate::x509::Profile::from_extensions(
+                subject, &public, &validity, 1, san,
+            )),
+        );
         assert_eq!(
             prepared.err(),
             Some(Error::Malformed(Fault::Name(field, NameRule::Blank)))
@@ -593,23 +611,27 @@ fn an_unreadable_extension_hides_nothing() {
     let signer = CertSigner::Ecdsa(&key);
     let subject = DistinguishedName::common_name("leaf");
     let issue = |order: &Order| {
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &order.issuer,
-            &subject,
-            &order.public,
-            &order.validity,
-            order.serial,
-            &order.extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &subject,
+                &order.public,
+                &order.validity,
+                order.serial,
+                &order.extensions,
+            )),
         );
-        let issued = Certificate::issue_with_extensions(
+        let issued = Certificate::fixture(
             &signer,
             &order.issuer,
-            &subject,
-            &order.public,
-            &order.validity,
-            order.serial,
-            &order.extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &subject,
+                &order.public,
+                &order.validity,
+                order.serial,
+                &order.extensions,
+            )),
         );
         assert_eq!(prepared.err(), issued.as_ref().err().copied());
         issued
@@ -773,14 +795,16 @@ fn an_unreadable_extension_hides_nothing() {
             continue;
         }
         // One that never got a signature is none.
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &sound.issuer,
-            &subject,
-            &sound.public,
-            &sound.validity,
-            sound.serial,
-            &sound.extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &subject,
+                &sound.public,
+                &sound.validity,
+                sound.serial,
+                &sound.extensions,
+            )),
         );
         assert_eq!(
             prepared.unwrap().finish(&[]).err(),
@@ -795,7 +819,7 @@ fn an_unreadable_extension_hides_nothing() {
 #[test]
 fn what_a_ca_issues_has_its_exact_name() {
     use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore};
-    use crate::x509::{CrlBuilder, KeyUsageBits};
+    use crate::x509::{CrlFixture, KeyUsageBits};
     use straumr_crypto::der::{encode_oid, encode_string, encode_tlv, tag};
     const LOCALITY: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 7);
     const SERIAL_NUMBER: Oid<'static> = straumr_crypto::oid!(2, 5, 4, 5);
@@ -823,7 +847,7 @@ fn what_a_ca_issues_has_its_exact_name() {
     let until = Time::utc(2034, 1, 1, 0, 0, 0);
     let validity = Validity::new(from, until).unwrap();
     let written = Name::from_der(&der).unwrap();
-    let root = Certificate::self_signed_general(
+    let root = Certificate::fixture_self_hosts(
         &ca,
         &written,
         &validity,
@@ -832,14 +856,9 @@ fn what_a_ca_issues_has_its_exact_name() {
         &[],
     )
     .unwrap();
-    let extended = Certificate::self_signed_with_extensions(
-        &ca,
-        &written,
-        &validity,
-        1,
-        &legacy_extensions(true, &[]),
-    )
-    .unwrap();
+    let extended =
+        Certificate::fixture_self(&ca, &written, &validity, 1, &legacy_extensions(true, &[]))
+            .unwrap();
     for cert in [&root, &extended] {
         assert_eq!(cert.subject_der().as_bytes(), der);
         assert_eq!(cert.issuer_der().as_bytes(), der);
@@ -849,44 +868,48 @@ fn what_a_ca_issues_has_its_exact_name() {
     let host = DistinguishedName::common_name("host.example");
     let sans = ["host.example"];
     let extensions = legacy_extensions(false, &sans);
-    let request = CertificationRequest::create(&holder, &host, &sans).unwrap();
-    let prepared = Certificate::prepare(
+    let request = CertificationRequest::request_hosts(&holder, &host, &sans).unwrap();
+    let prepared = Certificate::fixture_tbs(
         SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
         &name,
-        &host,
-        &public,
-        &validity,
-        4,
-        &extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &host,
+            &public,
+            &validity,
+            4,
+            &extensions,
+        )),
     )
     .unwrap();
     let signature = ca.sign(prepared.tbs()).unwrap();
     let issued = [
-        Certificate::issue_general(
-            &ca,
-            crate::x509::Issue {
-                issuer: &name,
-                subject: &host,
-                subject_key: &public,
-                validity: &validity,
-                serial: 2,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &sans,
-            },
-        )
-        .unwrap(),
-        Certificate::issue_from_csr(
+        Certificate::fixture(
             &ca,
             &name,
-            request
-                .verify_self_signed()
-                .unwrap()
-                .review(crate::x509::DeclaredRole::EndEntity)
-                .unwrap()
-                .authorize(|_| true)
-                .unwrap(),
-            &validity,
-            3,
+            crate::x509::Profile::new(
+                &host,
+                &public,
+                &validity,
+                2,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&sans),
+        )
+        .unwrap(),
+        Certificate::fixture(
+            &ca,
+            &name,
+            crate::x509::Profile::from_request(
+                request
+                    .verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
+                &validity,
+                3,
+            ),
         )
         .unwrap(),
         prepared.finish(&signature).unwrap(),
@@ -900,7 +923,7 @@ fn what_a_ca_issues_has_its_exact_name() {
         let chain = [cert.to_der().to_vec()];
         policy.verify_server_path(&chain, &now).unwrap();
 
-        let mut list = CrlBuilder::new(&name, 1.into(), from, until).unwrap();
+        let mut list = CrlFixture::new(&name, 1.into(), from, until).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             from,
@@ -918,14 +941,20 @@ fn what_a_ca_issues_has_its_exact_name() {
     }
 
     // It holds as a subject, in a request and in extensions too.
-    let request = CertificationRequest::create(&holder, &name, &[]).unwrap();
+    let request = CertificationRequest::request_hosts(&holder, &name, &[]).unwrap();
     assert_eq!(*request.subject(), name);
     let exts = [
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extension::subject_alt_name(&[GeneralName::DirectoryName(name.clone())]).unwrap(),
     ];
-    let cert = Certificate::issue_with_extensions(&ca, &host, &name, &public, &validity, 5, &exts)
-        .unwrap();
+    let cert = Certificate::fixture(
+        &ca,
+        &host,
+        Ok(crate::x509::Profile::from_extensions(
+            &name, &public, &validity, 5, &exts,
+        )),
+    )
+    .unwrap();
     assert_eq!(cert.subject(), name);
     assert_eq!(
         cert.subject_alt_directory_names(),
@@ -934,17 +963,17 @@ fn what_a_ca_issues_has_its_exact_name() {
 
     // The same words written anew are another name, and nobody finds the CA.
     let anew = DistinguishedName::common_name("ca").with_organizational_unit("South");
-    let astray = Certificate::issue_general(
+    let astray = Certificate::fixture(
         &ca,
-        crate::x509::Issue {
-            issuer: &anew,
-            subject: &host,
-            subject_key: &public,
-            validity: &validity,
-            serial: 6,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &sans,
-        },
+        &anew,
+        crate::x509::Profile::new(
+            &host,
+            &public,
+            &validity,
+            6,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&sans),
     )
     .unwrap();
     let chain = [astray.to_der().to_vec()];
@@ -960,75 +989,60 @@ fn what_is_prepared_is_what_is_issued() {
     let public = signer.public_key();
     let mut rng = crate::test_util::drbg(b"both ways", b"n");
     let validity = validity();
-    let ca = DistinguishedName::common_name("ca");
+    let root = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &DistinguishedName::common_name("ca"),
+            &signer.public_key(),
+            &validity,
+            10,
+            DeclaredRole::Ca { path_len: None },
+        ),
+    )
+    .unwrap();
+    let ca = Issuer::from_certificate(&root, signer).unwrap();
     let hosts = ["BÜCHER.example.", "*.EXAMPLE.org", "::1"];
     for subject in [
         DistinguishedName::new(),
         DistinguishedName::common_name("leaf"),
     ] {
-        let request = CertificationRequest::create(&signer, &subject, &hosts).unwrap();
+        let request = CertificationRequest::request_hosts(&signer, &subject, &hosts).unwrap();
         assert_eq!(
-            CertificationRequest::create_with_rng(&signer, &subject, &hosts, &mut rng),
+            CertificationRequest::create_with_rng(
+                &signer,
+                &subject,
+                &GeneralName::hosts(hosts).unwrap(),
+                &mut rng
+            ),
             Ok(request.clone())
         );
         let proof = request.verify_self_signed().unwrap();
-        let algorithm = signer.algorithm();
+        let direct = || {
+            Profile::new(&subject, &public, &validity, 7, DeclaredRole::EndEntity)
+                .with_names(&GeneralName::hosts(hosts).unwrap())
+                .unwrap()
+        };
+        let approved = || {
+            Profile::from_request(
+                proof
+                    .review(DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
+                &validity,
+                7,
+            )
+            .unwrap()
+        };
+        let expected = ca.issue(direct()).unwrap();
         for (prepared, issued) in [
-            (
-                Certificate::prepare_general(
-                    algorithm,
-                    crate::x509::Issue {
-                        issuer: &ca,
-                        subject: &subject,
-                        subject_key: &public,
-                        validity: &validity,
-                        serial: 7,
-                        role: crate::x509::DeclaredRole::EndEntity,
-                        dns_names: &hosts,
-                    },
-                ),
-                Certificate::issue_general(
-                    &signer,
-                    crate::x509::Issue {
-                        issuer: &ca,
-                        subject: &subject,
-                        subject_key: &public,
-                        validity: &validity,
-                        serial: 7,
-                        role: crate::x509::DeclaredRole::EndEntity,
-                        dns_names: &hosts,
-                    },
-                ),
-            ),
-            (
-                Certificate::prepare_from_csr(
-                    algorithm,
-                    &ca,
-                    proof
-                        .review(crate::x509::DeclaredRole::EndEntity)
-                        .unwrap()
-                        .authorize(|_| true)
-                        .unwrap(),
-                    &validity,
-                    7,
-                ),
-                Certificate::issue_from_csr(
-                    &signer,
-                    &ca,
-                    proof
-                        .review(crate::x509::DeclaredRole::EndEntity)
-                        .unwrap()
-                        .authorize(|_| true)
-                        .unwrap(),
-                    &validity,
-                    7,
-                ),
-            ),
+            (ca.prepare(direct()), ca.issue(direct())),
+            (ca.prepare(approved()), ca.issue(approved())),
         ] {
             let prepared = prepared.unwrap();
             let signature = signer.sign_with_rng(prepared.tbs(), &mut rng).unwrap();
-            assert_eq!(prepared.finish(&signature), issued);
-            assert!(issued.is_ok());
+            assert_eq!(prepared.finish(&signature).unwrap(), expected);
+            assert_eq!(issued.unwrap(), expected);
         }
     }
 }
@@ -1040,39 +1054,38 @@ fn a_san_in_place_of_the_subject_is_critical() {
     let key = crate::test_util::p384_key(b"no subject");
     let signer = CertSigner::Ecdsa(&key);
     let validity = validity();
-    let ca = DistinguishedName::common_name("ca");
+    let root = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &DistinguishedName::common_name("ca"),
+            &signer.public_key(),
+            &validity,
+            10,
+            DeclaredRole::Ca { path_len: None },
+        ),
+    )
+    .unwrap();
+    let ca = Issuer::from_certificate(&root, signer).unwrap();
     for (subject, critical) in [
         (DistinguishedName::new(), true),
         (DistinguishedName::common_name("leaf"), false),
     ] {
-        let request = CertificationRequest::create(&signer, &subject, &["host.example"]).unwrap();
+        let request =
+            CertificationRequest::request_hosts(&signer, &subject, &["host.example"]).unwrap();
         let public = signer.public_key();
+        let proof = request.verify_self_signed().unwrap();
+        let grant = proof
+            .review(DeclaredRole::EndEntity)
+            .unwrap()
+            .authorize(|_| true)
+            .unwrap();
         for cert in [
-            Certificate::issue_from_csr(
-                &signer,
-                &ca,
-                request
-                    .verify_self_signed()
-                    .unwrap()
-                    .review(crate::x509::DeclaredRole::EndEntity)
-                    .unwrap()
-                    .authorize(|_| true)
+            ca.issue(Profile::from_request(grant, &validity, 1).unwrap())
+                .unwrap(),
+            ca.issue(
+                Profile::new(&subject, &public, &validity, 1, DeclaredRole::EndEntity)
+                    .with_names(&[GeneralName::dns("host.example").unwrap()])
                     .unwrap(),
-                &validity,
-                1,
-            )
-            .unwrap(),
-            Certificate::issue_general(
-                &signer,
-                crate::x509::Issue {
-                    issuer: &ca,
-                    subject: &subject,
-                    subject_key: &public,
-                    validity: &validity,
-                    serial: 1,
-                    role: crate::x509::DeclaredRole::EndEntity,
-                    dns_names: &["host.example"],
-                },
             )
             .unwrap(),
         ] {
@@ -1083,23 +1096,18 @@ fn a_san_in_place_of_the_subject_is_critical() {
             assert_eq!(san.unwrap().critical, critical);
         }
     }
-    let bare = CertificationRequest::create(&signer, &DistinguishedName::new(), &[]).unwrap();
-    assert_eq!(
-        Certificate::issue_from_csr(
-            &signer,
-            &ca,
-            bare.verify_self_signed()
-                .unwrap()
-                .review(crate::x509::DeclaredRole::EndEntity)
-                .unwrap()
-                .authorize(|_| true)
-                .unwrap(),
-            &validity,
-            1
-        )
-        .err(),
-        Some(Error::Malformed(Fault::EmptySubject))
-    );
+    let bare =
+        CertificationRequest::request_hosts(&signer, &DistinguishedName::new(), &[]).unwrap();
+    let proof = bare.verify_self_signed().unwrap();
+    let grant = proof
+        .review(DeclaredRole::EndEntity)
+        .unwrap()
+        .authorize(|_| true)
+        .unwrap();
+    assert!(matches!(
+        ca.issue(Profile::from_request(grant, &validity, 1).unwrap()),
+        Err(IssueError::Invalid(Error::Malformed(Fault::EmptySubject)))
+    ));
 }
 
 #[test]
@@ -1112,17 +1120,19 @@ fn extension_rules_apply_before_local_and_external_signing() {
     let dates = validity();
     let refuse = |ext: Extension, expected| {
         let extensions = &[ext];
-        let issued = Certificate::issue_with_extensions(
-            &signer, &name, &name, &public, &dates, 1, extensions,
+        let issued = Certificate::fixture(
+            &signer,
+            &name,
+            Ok(crate::x509::Profile::from_extensions(
+                &name, &public, &dates, 1, extensions,
+            )),
         );
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             signer.algorithm(),
             &name,
-            &name,
-            &public,
-            &dates,
-            1,
-            extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &name, &public, &dates, 1, extensions,
+            )),
         );
         assert_eq!(issued.unwrap_err(), expected);
         assert_eq!(prepared.err(), Some(expected));
@@ -1149,14 +1159,7 @@ fn extension_rules_apply_before_local_and_external_signing() {
         extension::subject_key_identifier(&crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()),
         extension::authority_key_identifier(&crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap()),
     ] {
-        Certificate::self_signed_with_extensions(
-            &signer,
-            &name,
-            &dates,
-            1,
-            core::slice::from_ref(&ext),
-        )
-        .unwrap();
+        Certificate::fixture_self(&signer, &name, &dates, 1, core::slice::from_ref(&ext)).unwrap();
         ext.critical = true;
         refuse(
             ext,

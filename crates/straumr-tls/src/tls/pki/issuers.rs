@@ -207,7 +207,7 @@ mod tests {
             refusal::expect::*,
         },
         x509::{
-            CertSigner, Certificate, CrlBuilder, DistinguishedName as Name, Extension,
+            CertSigner, Certificate, CrlFixture, DistinguishedName as Name, Extension,
             GeneralName as San, Time, extension::*,
         },
     };
@@ -248,14 +248,16 @@ mod tests {
 
     impl Party {
         fn issue(&self, subject: &Self, serial: u64, extensions: &[Extension]) -> Vec<u8> {
-            Certificate::issue_with_extensions(
+            Certificate::fixture(
                 &CertSigner::Ecdsa(&self.key),
                 &self.name,
-                &subject.name,
-                &AnyPublicKey::Ecdsa(subject.key.public_key()),
-                &validity(),
-                serial,
-                extensions,
+                Ok(crate::x509::Profile::from_extensions(
+                    &subject.name,
+                    &AnyPublicKey::Ecdsa(subject.key.public_key()),
+                    &validity(),
+                    serial,
+                    extensions,
+                )),
             )
             .unwrap()
             .to_der()
@@ -286,7 +288,7 @@ mod tests {
         fn crl(&self, revoked: Option<u8>) -> Vec<u8> {
             let since = Time::utc(2025, 1, 1, 0, 0, 0);
             let mut list =
-                CrlBuilder::new(&self.name, 1.into(), since, Time::utc(2099, 1, 1, 0, 0, 0))
+                CrlFixture::new(&self.name, 1.into(), since, Time::utc(2099, 1, 1, 0, 0, 0))
                     .unwrap();
             if let Some(serial) = revoked {
                 list.revoke(
@@ -503,7 +505,7 @@ mod tests {
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(crate::x509::ConstraintSet {
-                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                permitted: &crate::x509::Subtree::fixture_bases(&[San::Dns(
                     "elsewhere.example".into(),
                 )]),
                 excluded: &[],
@@ -541,12 +543,12 @@ mod tests {
     #[test]
     fn a_revocation_outlives_the_allowance() {
         use crate::tls::pki::search::{ChainPurpose, Verifier};
-        use crate::x509::OcspResponseBuilder;
+        use crate::x509::ResponseData;
         let (weak, leaf) = (party("weak root", P256), party("leaf", P256));
         let sent = vec![weak.leaf(&leaf); 2];
         let of = |der: &[u8]| Certificate::from_der(der.to_vec()).unwrap();
         let since = Time::utc(2025, 1, 1, 0, 0, 0);
-        let revoked = OcspResponseBuilder::revoked(
+        let revoked = ResponseData::revoked(
             &of(&sent[0]),
             &of(&weak.root()),
             since,
@@ -587,7 +589,7 @@ mod tests {
                 ))
             );
         }
-        let good = OcspResponseBuilder::good(&of(&sent[0]), &of(&weak.root()), now, None)
+        let good = ResponseData::good(&of(&sent[0]), &of(&weak.root()), now, None)
             .unwrap()
             .sign(&CertSigner::Ecdsa(&weak.key))
             .unwrap();
@@ -645,7 +647,7 @@ mod tests {
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(crate::x509::ConstraintSet {
-                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                permitted: &crate::x509::Subtree::fixture_bases(&[San::Dns(
                     "elsewhere.example".into(),
                 )]),
                 excluded: &[],
@@ -770,7 +772,7 @@ mod tests {
         let elsewhere = [
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(crate::x509::ConstraintSet {
-                permitted: &crate::x509::Subtree::from_names(&[San::Dns(
+                permitted: &crate::x509::Subtree::fixture_bases(&[San::Dns(
                     "elsewhere.example".into(),
                 )]),
                 excluded: &[],

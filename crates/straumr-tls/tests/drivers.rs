@@ -191,19 +191,21 @@ fn drivers_tell_certificate_failures_apart() {
             AlertDescription, CertificatePolicy, CertificateReason, Error, ReferenceName,
             SigningKey,
         },
-        x509::{CertSigner, Certificate, DistinguishedName, Time},
+        x509::{CertSigner, DistinguishedName, Time},
     };
     let validity = straumr_test_tls::validity();
     let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
     let ca_signer = CertSigner::Ecdsa(&ca_key);
-    let ca = Certificate::self_signed_general(
-        &ca_signer,
-        &ca_name,
-        &validity,
-        1,
-        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-        &[],
+    let ca = Issuer::self_signed(
+        ca_signer,
+        Profile::new(
+            &ca_name,
+            &ca_signer.public_key(),
+            &validity,
+            1,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        ),
     )
     .unwrap();
     let mut ca_roots = RootCertStore::new();
@@ -211,38 +213,45 @@ fn drivers_tell_certificate_failures_apart() {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let signer = CertSigner::Ecdsa(&key);
     let localhost = DistinguishedName::common_name("localhost");
-    let issued = Certificate::issue_general(
-        &ca_signer,
-        straumr_tls::x509::Issue {
-            issuer: &ca_name,
-            subject: &localhost,
-            subject_key: &signer.public_key(),
-            validity: &validity,
-            serial: 2,
-            role: straumr_tls::x509::DeclaredRole::EndEntity,
-            dns_names: &["localhost"],
-        },
-    )
-    .unwrap();
-    let own = Certificate::self_signed_general(
-        &signer,
-        &localhost,
-        &validity,
-        3,
-        straumr_tls::x509::DeclaredRole::EndEntity,
-        &["localhost"],
+    let issued = Issuer::from_certificate(&ca, ca_signer)
+        .unwrap()
+        .issue(
+            Profile::new(
+                &localhost,
+                &signer.public_key(),
+                &validity,
+                2,
+                straumr_tls::x509::DeclaredRole::EndEntity,
+            )
+            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+            .unwrap(),
+        )
+        .unwrap();
+    let own = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &localhost,
+            &signer.public_key(),
+            &validity,
+            3,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .unwrap(),
     )
     .unwrap();
     // Trusts another certificate of the same name.
     let (_, _, _, namesake) = straumr_test_tls::identity("p256");
     let stranger = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let stranger = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&stranger),
-        &DistinguishedName::common_name("another CA"),
-        &validity,
-        1,
-        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-        &[],
+    let stranger = Issuer::self_signed(
+        CertSigner::Ecdsa(&stranger),
+        Profile::new(
+            &DistinguishedName::common_name("another CA"),
+            &CertSigner::Ecdsa(&stranger).public_key(),
+            &validity,
+            1,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        ),
     )
     .unwrap();
     let mut elsewhere = RootCertStore::new();
@@ -1172,3 +1181,5 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .unwrap();
     });
 }
+
+use straumr_tls::x509::{Issuer, Profile};

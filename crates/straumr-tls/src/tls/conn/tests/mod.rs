@@ -56,7 +56,7 @@ fn p384_client_cert(seed: &[u8]) -> (Vec<u8>, EcdsaPrivateKey) {
 
 fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, EcdsaPrivateKey) {
     let key = crate::test_util::p384_key(seed);
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name(name),
         &validity(),
@@ -131,7 +131,7 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name(LOOPBACK);
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,

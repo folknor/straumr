@@ -12,8 +12,7 @@ fn replacing_delegated_responder_omits_the_previous_certificate() {
     let (issuer, leaf, _) = issuer_and_leaf();
     let key = rsa_test_key_b();
     let signer = CertSigner::Rsa(&key);
-    let builder =
-        OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None).unwrap();
+    let builder = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None).unwrap();
     let selected = leaf.to_der().to_vec();
     let prepared = builder
         .clone()
@@ -53,25 +52,26 @@ fn delegated_responder_cert_extraction() {
         critical: false,
         value: encode_null(),
     });
-    let responder_cert = Certificate::issue_with_extensions(
+    let responder_cert = Certificate::fixture(
         &issuer_signer,
         &issuer.subject(),
-        &responder_dn,
-        &responder_pub,
-        &validity(),
-        99,
-        &responder_extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &responder_dn,
+            &responder_pub,
+            &validity(),
+            99,
+            &responder_extensions,
+        )),
     )
     .expect("issue responder");
 
     // Keep the responder ID but supply only an unreadable certificate.
     let signer = CertSigner::Ecdsa(&responder_key);
-    let mut prepared =
-        OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
-            .unwrap()
-            .delegated_responder_cert(responder_cert.to_der().to_vec())
-            .prepare(signer.algorithm())
-            .unwrap();
+    let mut prepared = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+        .unwrap()
+        .delegated_responder_cert(responder_cert.to_der().to_vec())
+        .prepare(signer.algorithm())
+        .unwrap();
     let bad = vec![0x30, 0];
     // A SEQUENCE is all that `from_der` asks for: the subject is what fails.
     let unreadable = crate::x509::CertificateInspection::from_der(bad.clone()).unwrap();
@@ -81,13 +81,13 @@ fn delegated_responder_cert_extraction() {
     let resp = prepared.finish(&signature).unwrap();
     assert_eq!(
         resp.responder_certificate_error(),
-        Some(OcspCheckError::Embedded(
+        Some(OcspError::Embedded(
             crate::x509::ocsp::EmbeddedIndex(0),
             expected
         ))
     );
 
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .delegated_responder_cert(responder_cert.to_der().to_vec())
         .embed(vec![0x30, 0])
@@ -151,7 +151,12 @@ fn a_delegated_responder_needs_a_positive_serial() {
         } else {
             Ok(OcspCertStatus::Good)
         };
-        assert_eq!(response.check_for_cert(&leaf, &issuer, &now), expected);
+        assert_eq!(
+            response
+                .check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status),
+            expected
+        );
     }
 }
 
@@ -184,7 +189,7 @@ fn delegated_with_serial(
         &responder_extensions,
     );
 
-    OcspResponseBuilder::good(leaf, issuer, Time::utc(2026, 6, 1, 0, 0, 0), None)
+    ResponseData::good(leaf, issuer, Time::utc(2026, 6, 1, 0, 0, 0), None)
         .unwrap()
         .delegated_responder_cert(responder_cert.to_der().to_vec())
         .sign(&CertSigner::Ecdsa(&responder_key))
@@ -198,7 +203,7 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
     let (issuer, leaf, ca) = issuer_and_leaf();
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
     let key = rsa_test_key_b();
-    let good = || OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
+    let good = || ResponseData::good(&leaf, &issuer, now, None).unwrap();
     let direct = good()
         .embed(vec![0x30, 0])
         .sign(&CertSigner::Rsa(&ca))
@@ -209,10 +214,16 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
             &leaf,
             issuer.subject_der(),
             issuer.spki_der(),
+            issuer.key_usage(),
             &OcspCheckOptions::new(&policy, &now),
         )
     };
-    assert!(direct.check_for_cert(&leaf, &issuer, &now).is_ok());
+    assert!(
+        direct
+            .check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .is_ok()
+    );
     assert_eq!(check(&direct).unwrap().signer(), &OcspSigner::Issuer);
     for (name, usage, accepted) in [
         (issuer.subject(), Ku::NON_REPUDIATION, true),
@@ -226,17 +237,19 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
             false,
         ),
     ] {
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             SignatureAlgorithm::RsaPkcs1(straumr_crypto::hash::HashId::Sha512),
             &name,
-            &DistinguishedName::common_name("responder"),
-            &AnyPublicKey::Rsa(key.public_key().clone()),
-            &validity(),
-            12,
-            &[
-                extension::key_usage(usage).unwrap(),
-                extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
-            ],
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name("responder"),
+                &AnyPublicKey::Rsa(key.public_key().clone()),
+                &validity(),
+                12,
+                &[
+                    extension::key_usage(usage).unwrap(),
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+                ],
+            )),
         )
         .unwrap();
         let signature = ca.sign_pkcs1v15::<Sha512>(prepared.tbs()).unwrap();
@@ -250,7 +263,10 @@ fn pki_delegation_requires_issuer_and_signing_usage() {
         let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
         let response = response.finish(&signature).unwrap();
         assert_eq!(
-            response.check_for_cert(&leaf, &issuer, &now).is_ok(),
+            response
+                .check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status)
+                .is_ok(),
             accepted
         );
         if accepted {
@@ -283,18 +299,20 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
             value: encode_sequence(&encode_oid(oid::ID_KP_OCSP_SIGNING)),
         },
     ];
-    let responder_cert = Certificate::issue_with_extensions(
+    let responder_cert = Certificate::fixture(
         &issuer_signer,
         &issuer.subject(),
-        &responder_dn,
-        &responder_pub,
-        &validity(),
-        100,
-        &responder_extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &responder_dn,
+            &responder_pub,
+            &validity(),
+            100,
+            &responder_extensions,
+        )),
     )
     .expect("issue responder");
 
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .delegated_responder_cert(responder_cert.to_der().to_vec())
         .sign(&CertSigner::Ecdsa(&responder_key))
@@ -302,7 +320,8 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
 
     let now = Time::utc(2026, 6, 1, 0, 0, 0);
     assert!(matches!(
-        resp.check_for_cert(&leaf, &issuer, &now),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::ResponderCa)
     ));
 
@@ -310,7 +329,9 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
     // rejection above is attributable to basicConstraints alone.
     let ok = delegated_good_response(&issuer, &leaf, &issuer_key, &validity());
     assert_eq!(
-        ok.check_for_cert(&leaf, &issuer, &now).unwrap(),
+        ok.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .unwrap(),
         OcspCertStatus::Good
     );
 }
@@ -341,18 +362,20 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
             value: encode_null(),
         },
     ];
-    let responder_cert = Certificate::issue_with_extensions(
+    let responder_cert = Certificate::fixture(
         &issuer_signer,
         &issuer.subject(),
-        &responder_dn,
-        &responder_pub,
-        &validity(),
-        101,
-        &responder_extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &responder_dn,
+            &responder_pub,
+            &validity(),
+            101,
+            &responder_extensions,
+        )),
     )
     .expect("issue responder");
 
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .delegated_responder_cert(responder_cert.to_der().to_vec())
         .sign(&CertSigner::Ecdsa(&responder_key))
@@ -360,7 +383,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
 
     let now = Time::utc(2026, 6, 1, 0, 0, 0);
     assert!(matches!(
-        resp.check_for_cert(&leaf, &issuer, &now),
+        resp.check_for_cert(&leaf, &issuer, &now).map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::ResponderCriticalExtension(oid)) if oid.oid() == straumr_crypto::oid!(1,3,6,1,4,1,99999,1)
     ));
 
@@ -380,23 +403,27 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
             value: encode_null(),
         },
     ];
-    let responder_cert = Certificate::issue_with_extensions(
+    let responder_cert = Certificate::fixture(
         &issuer_signer,
         &issuer.subject(),
-        &responder_dn,
-        &responder_pub,
-        &validity(),
-        102,
-        &responder_extensions,
+        Ok(crate::x509::Profile::from_extensions(
+            &responder_dn,
+            &responder_pub,
+            &validity(),
+            102,
+            &responder_extensions,
+        )),
     )
     .expect("issue responder");
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, now, None)
+    let resp = ResponseData::good(&leaf, &issuer, now, None)
         .unwrap()
         .delegated_responder_cert(responder_cert.to_der().to_vec())
         .sign(&CertSigner::Ecdsa(&responder_key))
         .unwrap();
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .unwrap(),
         OcspCertStatus::Good
     );
 }
@@ -417,7 +444,8 @@ fn check_for_cert_rejects_expired_delegated_responder() {
     let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &expired);
     let now = Time::utc(2026, 6, 1, 0, 0, 0);
     assert!(matches!(
-        resp.check_for_cert(&leaf, &issuer, &now),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::ResponderValidity)
     ));
 
@@ -425,14 +453,17 @@ fn check_for_cert_rejects_expired_delegated_responder() {
     let valid = validity();
     let resp = delegated_good_response(&issuer, &leaf, &issuer_key, &valid);
     assert_eq!(
-        resp.check_for_cert(&leaf, &issuer, &now).unwrap(),
+        resp.check_for_cert(&leaf, &issuer, &now)
+            .map(crate::tls::VerifiedStaple::into_status)
+            .unwrap(),
         OcspCertStatus::Good
     );
 
     let policy = SignaturePolicy::modern();
     let later = crate::test_dates::expired();
     assert_eq!(
-        resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&policy, &later)),
+        resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&policy, &later))
+            .map(crate::tls::VerifiedStaple::into_status),
         Err(OcspCheckError::ResponderValidity)
     );
 }

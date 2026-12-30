@@ -25,23 +25,27 @@ fn critical_values_survive_assembly_and_inspection() {
             critical: true,
             value,
         }];
-        let local = Certificate::issue_with_extensions(
+        let local = Certificate::fixture(
             &signer,
             &issuer,
-            &subject,
-            &public,
-            &dates,
-            7,
-            &extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &subject,
+                &public,
+                &dates,
+                7,
+                &extensions,
+            )),
         );
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             signer.algorithm(),
             &issuer,
-            &subject,
-            &public,
-            &dates,
-            7,
-            &extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &subject,
+                &public,
+                &dates,
+                7,
+                &extensions,
+            )),
         );
         let assembled = if readable {
             let prepared = prepared.unwrap();

@@ -17,15 +17,16 @@ fn rsa_client_certificates_under_mtls() {
     let boxed = client_key.clone();
     let name = DistinguishedName::common_name("mtls-rsa-client");
     let validity = validity();
-    let rsae_cert = Certificate::self_signed(
-        &client_key,
+    let rsae_cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&client_key),
         &name,
         &validity,
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
-    let pss384_cert = Certificate::self_signed_general(
+    let pss384_cert = Certificate::fixture_self_hosts(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
@@ -85,7 +86,7 @@ fn mtls_required_round_trip() {
     let client_key = crate::test_util::p384_key(b"mtls-client-key");
     let client_name = DistinguishedName::common_name("mtls-client");
     let validity = validity();
-    let client_cert = Certificate::self_signed_general(
+    let client_cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&client_key),
         &client_name,
         &validity,
@@ -155,7 +156,7 @@ fn mtls_rejects_untrusted_client() {
 
     // Trusted client root and an unrelated client cert.
     let trusted_key = crate::test_util::p384_key(b"mtls-trusted-root");
-    let trusted_cert = Certificate::self_signed_general(
+    let trusted_cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&trusted_key),
         &DistinguishedName::common_name("trusted-root"),
         &validity(),
@@ -167,7 +168,7 @@ fn mtls_rejects_untrusted_client() {
     let trusted_der = trusted_cert.to_der().to_vec();
 
     let untrusted_key = crate::test_util::p384_key(b"mtls-untrusted");
-    let untrusted_cert = Certificate::self_signed_general(
+    let untrusted_cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&untrusted_key),
         &DistinguishedName::common_name("untrusted"),
         &validity(),
@@ -265,7 +266,7 @@ fn tls12_mtls_required_roundtrip() {
     let client_key = crate::test_util::p384_key(b"mtls12-client-key");
     let client_name = DistinguishedName::common_name("mtls12-client");
     let validity = validity();
-    let client_cert = Certificate::self_signed_general(
+    let client_cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&client_key),
         &client_name,
         &validity,
@@ -336,12 +337,13 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
     roots.add_der(server_cert_der).unwrap();
     let client_key = rsa_test_key_b();
     let validity = validity();
-    let client_cert_der = Certificate::self_signed(
-        &client_key,
+    let client_cert_der = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&client_key),
         &DistinguishedName::common_name("pkcs1-client"),
         &validity,
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap()
     .to_der()
@@ -391,7 +393,7 @@ fn tls12_mtls_optional_with_cert() {
 
     let client_key = crate::test_util::p384_key(b"mtls12-opt-c-key");
     let validity = validity();
-    let client_cert = Certificate::self_signed_general(
+    let client_cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("mtls12-opt"),
         &validity,
@@ -586,17 +588,18 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
     let boxed = client_key.clone();
     let name = DistinguishedName::common_name("pss-family-client");
     let validity = validity();
-    let rsae_cert = Certificate::self_signed(
-        &client_key,
+    let rsae_cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&client_key),
         &name,
         &validity,
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap()
     .to_der()
     .to_vec();
-    let pss_cert = Certificate::self_signed_general(
+    let pss_cert = Certificate::fixture_self_hosts(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha256),
         &name,
         &validity,

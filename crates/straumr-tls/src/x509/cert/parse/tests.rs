@@ -33,7 +33,7 @@ fn subject_public_key_matches_across_rsa_forms() {
     let key_b = rsa_test_key_b();
     let name = DistinguishedName::common_name("forms.example");
     let validity = validity();
-    let pss_cert = Certificate::self_signed_general(
+    let pss_cert = Certificate::fixture_self_hosts(
         &CertSigner::RsaPss(&key_a, straumr_crypto::hash::HashId::Sha256),
         &name,
         &validity,
@@ -42,7 +42,7 @@ fn subject_public_key_matches_across_rsa_forms() {
         &[],
     )
     .unwrap();
-    let rsa_cert = Certificate::self_signed_general(
+    let rsa_cert = Certificate::fixture_self_hosts(
         &CertSigner::Rsa(&key_a),
         &name,
         &validity,
@@ -83,7 +83,7 @@ fn subject_public_key_matches_distinguishes_keys() {
     use straumr_crypto::keys::AnyPublicKey;
     let key_a = p384_key(b"match-a");
     let key_b = p384_key(b"match-b");
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key_a),
         &DistinguishedName::common_name("match.example"),
         &validity(),
@@ -154,12 +154,13 @@ tvee2FY=\n\
 #[test]
 fn from_pem_rejects_trailing_data() {
     let name = DistinguishedName::common_name("pem trailing data");
-    let cert = Certificate::self_signed(
-        &rsa_test_key_a(),
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
         &name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     assert_eq!(Certificate::from_pem(&cert.to_pem()).unwrap(), cert);
@@ -176,12 +177,13 @@ fn self_signed_roundtrip_and_verify() {
     // A non-ASCII organization exercises UTF8String encoding.
     let name = DistinguishedName::common_name("straumr test CA").with_organization("Þórsmörk Lab");
 
-    let cert = Certificate::self_signed(
-        &key,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
 
@@ -216,14 +218,17 @@ fn ca_signs_leaf() {
     let ca_name = DistinguishedName::common_name("Root CA");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &leaf_name,
-        leaf_key.public_key(),
-        &validity(),
-        2,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -237,12 +242,13 @@ fn ca_signs_leaf() {
 #[test]
 fn tampered_cert_fails_verification() {
     let key = rsa_test_key_a();
-    let cert = Certificate::self_signed(
-        &key,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
 
@@ -293,7 +299,7 @@ fn ec_self_signed_general() {
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ec self-signed");
 
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &signer,
         &name,
         &validity(),
@@ -624,12 +630,13 @@ fn well_formed_does_not_ask_who_can_verify_it() {
 #[test]
 fn validity_and_well_formed() {
     let key = rsa_test_key_a();
-    let cert = Certificate::self_signed(
-        &key,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
     assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
@@ -643,7 +650,7 @@ fn validity_and_well_formed() {
 #[test]
 fn subject_alt_name_roundtrip() {
     let key = AnyPrivateKey::Rsa(rsa_test_key_a());
-    let cert = Certificate::self_signed_with_sans(
+    let cert = Certificate::fixture_private(
         &key,
         &DistinguishedName::common_name("ignored-cn"),
         &validity(),
@@ -668,7 +675,7 @@ fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
     let mut rng = crate::test_util::drbg(b"cert-sans-nonrsa", b"nonce");
 
     let ec = AnyPrivateKey::Ecdsa(crate::test_util::p384_key(b"sans"));
-    let cert = Certificate::self_signed_with_sans(
+    let cert = Certificate::fixture_private(
         &ec,
         &DistinguishedName::common_name("cn"),
         &validity(),
@@ -686,7 +693,7 @@ fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
         Err(Error::UnsupportedAlgorithm)
     ));
     assert!(matches!(
-        Certificate::self_signed_with_sans(
+        Certificate::fixture_private(
             &x,
             &DistinguishedName::common_name("cn"),
             &validity(),
@@ -748,11 +755,11 @@ fn policy_and_name_builders_round_trip() {
     }
 
     let names = name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[
+        permitted: &crate::x509::Subtree::fixture_bases(&[
             GeneralName::Ip([1, 2, 3, 4].into()),
-            GeneralName::Dns(String::new()),
+            GeneralName::Dns(String::new().into()),
         ]),
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Ip([1; 16].into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Ip([1; 16].into())]),
     })
     .unwrap();
     let read = parse_name_constraints(&names.value).unwrap();
@@ -782,8 +789,7 @@ fn issue_with_extensions_round_trip() {
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
-    let cert =
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &exts).unwrap();
+    let cert = Certificate::fixture_self(&signer, &name, &validity(), 1, &exts).unwrap();
     assert!(Certificate::from_der(cert.to_der().to_vec()).is_ok());
 
     // CA status accessor reflects what we encoded.
@@ -861,27 +867,31 @@ fn two_phase_external_signing_matches_one_shot() {
     ];
 
     // One-shot, in-process signing.
-    let one_shot = Certificate::issue_with_extensions(
+    let one_shot = Certificate::fixture(
         &signer,
         &subject,
-        &subject,
-        &subject_key,
-        &validity(),
-        7,
-        &exts,
+        Ok(crate::x509::Profile::from_extensions(
+            &subject,
+            &subject_key,
+            &validity(),
+            7,
+            &exts,
+        )),
     )
     .unwrap();
 
     // Two-phase: the CA key is invoked only on the prepared TBS - the
     // builder is handed a SignatureAlgorithm, not a key.
-    let prepared = Certificate::prepare(
+    let prepared = Certificate::fixture_tbs(
         SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha256),
         &subject,
-        &subject,
-        &subject_key,
-        &validity(),
-        7,
-        &exts,
+        Ok(crate::x509::Profile::from_extensions(
+            &subject,
+            &subject_key,
+            &validity(),
+            7,
+            &exts,
+        )),
     )
     .unwrap();
     let sig = signer.sign(prepared.tbs()).unwrap();
@@ -916,7 +926,7 @@ fn key_usage_rejects_invalid_unused_bits() {
         value: bad_bs,
     };
     let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
-    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    let issued = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
         Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
@@ -951,7 +961,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
         value: bad_bs,
     };
     let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
-    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    let issued = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
         Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
@@ -968,8 +978,7 @@ fn key_usage_rejects_nonzero_unused_trailing_bits() {
         critical: true,
         value: good_bs,
     };
-    let cert =
-        Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]).unwrap();
+    let cert = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]).unwrap();
     assert_eq!(
         cert.key_usage(),
         KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE)
@@ -1001,12 +1010,13 @@ fn cert_rejects_intra_sequence_trailing_bytes() {
     use straumr_crypto::der::{encode_sequence, encode_tlv};
 
     let key = rsa_test_key_a();
-    let good = Certificate::self_signed(
-        &key,
+    let good = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &DistinguishedName::common_name("trail.example"),
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
 
@@ -1342,7 +1352,7 @@ fn an_identifier_of_any_size_is_like_any_other() {
                 value: alloc::vec![0x05, 0x00],
             };
             let usage = extension::extended_key_usage(&[id.as_oid()]).unwrap();
-            Certificate::self_signed_with_extensions(
+            Certificate::fixture_self(
                 &CertSigner::Rsa(&key),
                 &DistinguishedName::common_name("x"),
                 &validity,
@@ -1439,17 +1449,17 @@ fn ca_status_role_permissions() {
     let signing = KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN);
     let digital = KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE);
 
-    assert!(LegacyUnstated.permits(missing, Anchor));
-    assert!(!LegacyUnstated.permits(missing, Intermediate));
-    assert!(!LegacyUnstated.permits(digital, Anchor));
-    assert!(!EndEntity.permits(signing, Anchor));
-    assert!(!EndEntity.permits(signing, Leaf));
-    assert!(!EndEntity.permits(signing, OcspResponder));
-    assert!(EndEntity.permits(missing, OcspResponder));
+    assert!(Anchor.permits(LegacyUnstated, missing));
+    assert!(!Intermediate.permits(LegacyUnstated, missing));
+    assert!(!Anchor.permits(LegacyUnstated, digital));
+    assert!(!Anchor.permits(EndEntity, signing));
+    assert!(!Leaf.permits(EndEntity, signing));
+    assert!(!OcspResponder.permits(EndEntity, signing));
+    assert!(OcspResponder.permits(EndEntity, missing));
     let ca = Ca { path_len: Some(0) };
-    assert!(ca.permits(missing, Intermediate));
-    assert!(!ca.permits(digital, Intermediate));
-    assert!(!ca.permits(digital, OcspResponder));
+    assert!(Intermediate.permits(ca, missing));
+    assert!(!Intermediate.permits(ca, digital));
+    assert!(!OcspResponder.permits(ca, digital));
 }
 
 /// `cA BOOLEAN DEFAULT FALSE` - DER forbids encoding the default,
@@ -1470,7 +1480,7 @@ fn basic_constraints_rejects_explicit_default_false() {
         value: encode_sequence(&encode_boolean(false)),
     };
     let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
-    let issued = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+    let issued = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]);
     assert_eq!(
         issued.unwrap_err(),
         Certificate::from_der((cert.to_der()).to_vec()).unwrap_err()
@@ -1480,7 +1490,7 @@ fn basic_constraints_rejects_explicit_default_false() {
         Err(Error::Malformed(Fault::CaFalse))
     ));
     // The canonical empty SEQUENCE still reads as CA:FALSE.
-    let cert = Certificate::self_signed_with_extensions(
+    let cert = Certificate::fixture_self(
         &signer,
         &name,
         &validity(),
@@ -1554,8 +1564,7 @@ fn key_usage_rejects_non_minimal_bit_string() {
             value: encode_tlv(tag::BIT_STRING, content),
         };
         let cert = forge_cert_with_version_and_exts(2, core::slice::from_ref(&ext));
-        let issued =
-            Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext]);
+        let issued = Certificate::fixture_self(&signer, &name, &validity(), 1, &[ext]);
         let usage = cert.key_usage();
         assert_eq!(issued.err(), usage.as_ref().err().copied());
         usage
@@ -1657,12 +1666,13 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         ))
     );
     // A different key never verifies.
-    let other = Certificate::self_signed(
-        &rsa_test_key_a(),
+    let other = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap()
     .decoded_key()

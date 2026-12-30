@@ -970,14 +970,8 @@ fn oversized_rsa_server12() -> (ServerConfig12, Vec<u8>) {
             value,
         },
     ];
-    let cert = Certificate::self_signed_with_extensions(
-        &CertSigner::Rsa(&boxed),
-        &name,
-        &validity,
-        1,
-        &exts,
-    )
-    .unwrap();
+    let cert =
+        Certificate::fixture_self(&CertSigner::Rsa(&boxed), &name, &validity, 1, &exts).unwrap();
     let der = cert.to_der().to_vec();
     assert!(
         der.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT,

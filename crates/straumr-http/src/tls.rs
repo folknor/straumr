@@ -468,6 +468,7 @@ mod tests {
         AlertDescription, CertificateVerifier, Error, PeerCertificates, ServerConfig, ServerPolicy,
         VerifierError,
     };
+    use straumr_tls::x509::{Issuer, Profile};
     use straumr_tls::{
         tls::{Identity, SigningKey},
         x509::{Certificate, Time, Validity},
@@ -893,28 +894,31 @@ mod tests {
         // An authority with a P-256 key, and a server below it.
         let (authority, leaf) = (key(CurveId::P256), key(CurveId::P256));
         let signer = CertSigner::Ecdsa(&authority);
-        let root = Certificate::self_signed_general(
-            &signer,
-            &name("ca"),
-            &valid,
-            1,
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-            &[],
+        let root = Issuer::self_signed(
+            signer,
+            Profile::new(
+                &name("ca"),
+                &signer.public_key(),
+                &valid,
+                1,
+                straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            ),
         )
         .unwrap();
-        let cert = Certificate::issue_general(
-            &signer,
-            straumr_tls::x509::Issue {
-                issuer: &name("ca"),
-                subject: &name("a.test"),
-                subject_key: &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
-                validity: &valid,
-                serial: 2,
-                role: straumr_tls::x509::DeclaredRole::EndEntity,
-                dns_names: &["a.test"],
-            },
-        )
-        .unwrap();
+        let cert = Issuer::from_certificate(&root, signer)
+            .unwrap()
+            .issue(
+                Profile::new(
+                    &name("a.test"),
+                    &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
+                    &valid,
+                    2,
+                    straumr_tls::x509::DeclaredRole::EndEntity,
+                )
+                .with_names(&straumr_tls::x509::GeneralName::hosts(["a.test"]).unwrap())
+                .unwrap(),
+            )
+            .unwrap();
         let mut roots = RootCertStore::new();
         roots.add_der(root.to_der()).unwrap();
         let server = ServerConfig::builder(

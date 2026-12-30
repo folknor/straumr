@@ -2,11 +2,10 @@
 //!
 //! Each builder returns a fully-formed [`Extension`] (oid + critical bit +
 //! DER-encoded inner value). Pass a slice of these to
-//! [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions)
+//! [`super::Profile::from_extensions`]
 //! or
 //! [`CertificationRequest::create_with_extensions`](super::CertificationRequest::create_with_extensions).
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
@@ -65,13 +64,13 @@ impl Extension {
 #[derive(Clone, PartialEq, Eq)]
 pub enum GeneralName {
     /// `dNSName` (`[2] IA5String`). Encoded as ASCII.
-    Dns(String),
+    Dns(super::DnsPattern),
     /// An IPv4 or IPv6 address.
     Ip(IpAddr),
     /// `rfc822Name` (`[1] IA5String`).
-    Email(String),
+    Email(super::Mailbox),
     /// `uniformResourceIdentifier` (`[6] IA5String`).
-    Uri(String),
+    Uri(super::Uri),
     /// `directoryName` (`[4] Name`): an X.500 distinguished name. In a
     /// `nameConstraints` subtree it matches every name it is an RDN-prefix
     /// of (RFC 5280 §4.2.1.10), an empty one all of them. In a
@@ -97,16 +96,18 @@ impl GeneralName {
     pub(crate) fn to_der(&self) -> Vec<u8> {
         match self {
             // [1] IMPLICIT IA5String → primitive context tag 0x81.
-            GeneralName::Email(s) => encode_tlv(GeneralNameForm::Email as u8, s.as_bytes()),
+            GeneralName::Email(s) => {
+                encode_tlv(GeneralNameForm::Email as u8, s.as_str().as_bytes())
+            }
             // [2] IMPLICIT IA5String → primitive context tag 0x82.
-            GeneralName::Dns(s) => encode_tlv(GeneralNameForm::Dns as u8, s.as_bytes()),
+            GeneralName::Dns(s) => encode_tlv(GeneralNameForm::Dns as u8, s.as_str().as_bytes()),
             // [4] EXPLICIT Name → constructed context tag 0xA4 wrapping the
             // Name SEQUENCE (EXPLICIT because Name is a CHOICE).
             GeneralName::DirectoryName(name) => {
                 encode_tlv(GeneralNameForm::Directory as u8, name.to_der())
             }
             // [6] IMPLICIT IA5String → primitive context tag 0x86.
-            GeneralName::Uri(s) => encode_tlv(GeneralNameForm::Uri as u8, s.as_bytes()),
+            GeneralName::Uri(s) => encode_tlv(GeneralNameForm::Uri as u8, s.as_str().as_bytes()),
             // [7] IMPLICIT OCTET STRING → primitive context tag 0x87.
             GeneralName::Ip(IpAddr::V4(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
             GeneralName::Ip(IpAddr::V6(ip)) => encode_tlv(GeneralNameForm::Ip as u8, &ip.octets()),
@@ -485,7 +486,7 @@ impl KeyIdentifier {
             SubjectPublicKeyInfo::from_der(&spki)?.key(),
         ))
     }
-    fn from_bits(bits: &[u8]) -> Self {
+    pub(super) fn from_bits(bits: &[u8]) -> Self {
         Self(Sha1::digest(bits).to_vec())
     }
     pub fn as_bytes(&self) -> &[u8] {
@@ -517,25 +518,45 @@ pub fn authority_key_identifier(issuer_ski: &KeyIdentifier) -> Extension {
 
 /// Subtrees to issue. A URI constraint is a host or a suffix, never a URL.
 pub enum Subtree {
-    Dns(String),
-    Email(String),
-    UriHost(String),
+    Dns(super::DnsBase),
+    Email(super::EmailBase),
+    UriHost(super::UriBase),
     Ip(super::IpSubtree),
     Directory(Name),
 }
 
+impl TryFrom<&GeneralName> for Subtree {
+    type Error = Error;
+    /// Convert one name into a constraint. A URI must have an unambiguous
+    /// DNS host and an address becomes a single-host prefix.
+    fn try_from(name: &GeneralName) -> Result<Self, Error> {
+        Ok(match name {
+            GeneralName::Dns(text) => Self::Dns(super::DnsBase::parse(text.as_str())?),
+            GeneralName::Email(text) => Self::Email(super::EmailBase::parse(text.as_str())?),
+            GeneralName::Uri(text) => Self::UriHost(super::UriBase::parse(
+                uri_dns_host(text.as_str()).ok_or(Error::Malformed(Fault::HostName))?,
+            )?),
+            GeneralName::DirectoryName(name) => Self::Directory(name.clone()),
+            GeneralName::Ip(ip) => Self::Ip(super::IpSubtree::new(
+                *ip,
+                if ip.is_ipv4() { 32 } else { 128 },
+            )?),
+        })
+    }
+}
+
+#[cfg(test)]
 impl Subtree {
-    /// Interpret text as constraint bases and single addresses as host prefixes.
-    /// For a hierarchical URI, constrain its exact DNS host. Bare hosts and
-    /// leading-dot suffixes are already bases. [`name_constraints`] rejects a
-    /// URI without an unambiguous DNS host when it knows which list to report.
-    pub fn from_names(names: &[GeneralName]) -> Vec<Self> {
+    // Reader fixtures also encode constraint bases that are not names.
+    pub(crate) fn fixture_bases(names: &[GeneralName]) -> Vec<Self> {
         names
             .iter()
             .map(|name| match name {
-                GeneralName::Dns(text) => Self::Dns(text.clone()),
-                GeneralName::Email(text) => Self::Email(text.clone()),
-                GeneralName::Uri(text) => Self::UriHost(uri_dns_host(text).unwrap_or(text).into()),
+                GeneralName::Dns(text) => Self::Dns(super::DnsBase::from(text.as_str())),
+                GeneralName::Email(text) => Self::Email(super::EmailBase::from(text.as_str())),
+                GeneralName::Uri(text) => Self::UriHost(super::UriBase::from(
+                    uri_dns_host(text.as_str()).unwrap_or(text.as_str()),
+                )),
                 GeneralName::DirectoryName(name) => Self::Directory(name.clone()),
                 GeneralName::Ip(ip) => Self::Ip(
                     super::IpSubtree::new(*ip, if ip.is_ipv4() { 32 } else { 128 })
@@ -617,13 +638,13 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
     for n in names {
         let base = match n {
             Subtree::Dns(s) => text(
-                s,
+                s.as_str(),
                 TextName::Dns,
                 GeneralNameForm::Dns,
                 !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
             )?,
             Subtree::Email(s) => text(
-                s,
+                s.as_str(),
                 TextName::Email,
                 GeneralNameForm::Email,
                 !matches!(
@@ -632,7 +653,7 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                 ),
             )?,
             Subtree::UriHost(s) => text(
-                s,
+                s.as_str(),
                 TextName::Uri,
                 GeneralNameForm::Uri,
                 !matches!(HostSubtree::from(s.as_str()), HostSubtree::Invalid),

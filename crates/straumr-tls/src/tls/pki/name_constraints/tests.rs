@@ -98,9 +98,16 @@ fn build_nc_chain(
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
     if !leaf_sans.is_empty() {
-        let mut san = subject_alt_name(leaf_sans).unwrap();
-        san.critical = leaf_subject.to_name().unwrap().is_empty();
-        leaf_exts.push(san);
+        // Peer names include malformed mailboxes and relative URIs.
+        let body: Vec<_> = leaf_sans
+            .iter()
+            .flat_map(crate::x509::GeneralName::to_der)
+            .collect();
+        leaf_exts.push(Extension {
+            oid: oid::SUBJECT_ALT_NAME.into(),
+            critical: leaf_subject.to_name().unwrap().is_empty(),
+            value: straumr_crypto::der::encode_sequence(&body),
+        });
     }
     leaf_exts.extend_from_slice(leaf_extra);
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
@@ -147,8 +154,8 @@ fn nc_ext(
     critical: bool,
 ) -> crate::x509::Extension {
     let mut ext = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(permitted),
-        excluded: &crate::x509::Subtree::from_names(excluded),
+        permitted: &crate::x509::Subtree::fixture_bases(permitted),
+        excluded: &crate::x509::Subtree::fixture_bases(excluded),
     })
     .unwrap();
     ext.critical = critical;
@@ -244,7 +251,7 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
         (Dns("..victim.example".into()), &dns, &email, NameForm::Dns),
         (Dns("victim.example..".into()), &dns, &email, NameForm::Dns),
         (Dns("victim.example ".into()), &dns, &email, NameForm::Dns),
-        (Email(String::new()), &email, &dns, NameForm::Email),
+        (Email(String::new().into()), &email, &dns, NameForm::Email),
         (
             Email("@victim.example".into()),
             &email,
@@ -269,7 +276,7 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
             &dns,
             NameForm::Email,
         ),
-        (Uri(String::new()), &uri, &dns, NameForm::Uri),
+        (Uri(String::new().into()), &uri, &dns, NameForm::Uri),
         (
             Uri("https://victim.example".into()),
             &uri,
@@ -284,8 +291,8 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
         let one = encoded.as_slice();
         // `from_names` would take the host out of a URL.
         let bases = match &base {
-            Uri(text) => alloc::vec![crate::x509::Subtree::UriHost(text.clone())],
-            other => crate::x509::Subtree::from_names(core::slice::from_ref(other)),
+            Uri(text) => alloc::vec![crate::x509::Subtree::UriHost(text.as_str().into())],
+            other => crate::x509::Subtree::fixture_bases(core::slice::from_ref(other)),
         };
         assert!(
             crate::x509::extension::name_constraints(crate::x509::ConstraintSet {

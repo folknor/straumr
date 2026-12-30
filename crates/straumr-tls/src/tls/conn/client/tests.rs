@@ -1635,7 +1635,7 @@ fn external_key(curve: straumr_crypto::ec::CurveId) -> straumr_crypto::ec::Ecdsa
 fn external_chain(curve: straumr_crypto::ec::CurveId) -> Vec<Vec<u8>> {
     use crate::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName};
     let key = external_key(curve);
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("client"),
         &crate::test_dates::validity(),

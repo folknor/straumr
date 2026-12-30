@@ -21,14 +21,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## BUG-013 - The default certificate profile gives a CA no key usage and no key identifiers
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`default_extensions` in `x509/cert/build.rs` writes `basicConstraints` and the SAN only. A CA issued through
-`issue_general` has no `keyUsage`, SKI or AKI, which RFC 5280 asks of conforming CAs. The identifier of the issuer has to
-come from somewhere: the `Issuer` type of STR-060 would have it.
-
 ## BUG-035 - Trust settings that the chosen kind of trust cannot use are ignored without a word
 
 *Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*

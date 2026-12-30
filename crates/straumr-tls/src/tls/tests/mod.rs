@@ -56,7 +56,7 @@ fn tls13_server_builder() -> super::super::ServerConfigBuilder {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
@@ -93,7 +93,7 @@ fn auto_server_cfg() -> ServerConfig {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
@@ -150,7 +150,7 @@ fn refragment_handshake_record(rec: &[u8], chunk: usize) -> Vec<u8> {
 fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey) -> ServerConfig {
     let name = DistinguishedName::common_name("tls.example");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         signer,
         &name,
         &validity,
@@ -187,7 +187,7 @@ fn tls12_server_cfg() -> ServerConfig {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let name = DistinguishedName::common_name("tls.example");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
@@ -217,7 +217,7 @@ fn ecdsa_identity(seed: &[u8], cn: &str) -> (EcdsaPrivateKey, Vec<u8>) {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name(cn);
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,

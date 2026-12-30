@@ -18,7 +18,7 @@ pub(in crate::x509::cert) struct Decoded {
     spki: Range<usize>,
     bits: Range<usize>,
     key: AnyPublicKey,
-    responder_critical: Result<(), crate::x509::UnsupportedExtension>,
+    critical: Vec<(OidBuf, Processing)>,
     nocheck: bool,
     validity: Validity,
     usage: KeyUsage,
@@ -49,8 +49,11 @@ impl CertificateRef<'_> {
         let spki = at + loc.spki_end - f.spki_der().as_bytes().len()..at + loc.spki_end;
         let fields = tbs.end - loc.fields_len..tbs.end;
         Certificate(Arc::new(Decoded {
-            responder_critical: crate::tls::pki::profile::CaRole::OcspResponder
-                .check_critical_extensions(&f),
+            critical: f
+                .critical
+                .iter()
+                .map(|e| (e.kind.oid().into(), e.processing))
+                .collect(),
             nocheck: f.ocsp_nocheck,
             document: start..end,
             tbs,
@@ -177,24 +180,13 @@ impl Certificate {
     pub(crate) fn ocsp_nocheck(&self) -> bool {
         self.0.nocheck
     }
-    pub(in crate::x509) fn check_responder_fields(
-        &self,
-        now: &crate::x509::Time,
-    ) -> Result<(), crate::x509::OcspCheckError> {
-        use crate::x509::OcspCheckError;
-        if !self.0.serial.is_positive() {
-            return Err(AdmissionError::Serial.x509().into());
-        }
+    pub(crate) fn critical(&self) -> impl Iterator<Item = (Kind<'_>, Processing)> {
         self.0
-            .responder_critical
-            .clone()
-            .map_err(OcspCheckError::ResponderCriticalExtension)?;
-        self.0
-            .validity
-            .check(now)
-            .map_err(|_| OcspCheckError::ResponderValidity)
+            .critical
+            .iter()
+            .map(|(oid, processing)| (Kind::of(oid.as_oid()), *processing))
     }
-    pub(in crate::x509) fn input(&self) -> crate::x509::signed::SignatureInput<'_> {
+    pub(crate) fn input(&self) -> crate::x509::signed::SignatureInput<'_> {
         crate::x509::signed::SignatureInput::stored(
             self.signature_algorithm(),
             &self.0.der[self.0.tbs.clone()],

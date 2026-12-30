@@ -235,7 +235,7 @@ mod tests {
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
         let validity = Validity::new(Time::from_unix(0), Time::from_unix(9)).unwrap();
-        let cert = Certificate::self_signed_general(
+        let cert = Certificate::fixture_self_hosts(
             signer,
             &name,
             &validity,

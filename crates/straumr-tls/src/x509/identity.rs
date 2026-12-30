@@ -19,15 +19,17 @@ impl Certificate {
         validity: &crate::x509::Validity,
         host: &str,
     ) -> crate::x509::Certificate {
-        crate::x509::Certificate::issue_with_sans(
-            key,
+        crate::x509::Certificate::fixture(
+            &crate::x509::CertSigner::Rsa(key),
             name,
-            name,
-            key.public_key(),
-            validity,
-            1,
-            crate::x509::DeclaredRole::EndEntity,
-            &[host],
+            crate::x509::Profile::new(
+                name,
+                &straumr_crypto::keys::AnyPublicKey::Rsa((key.public_key()).clone()),
+                validity,
+                1,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[host]),
         )
         .unwrap()
     }
@@ -36,8 +38,8 @@ impl Certificate {
     /// Additional names may be DNS names or IPv4/IPv6 addresses.
     pub fn loopback_server(
         validity: &Validity,
-        extra_names: &[&str],
-    ) -> Result<(Self, EcdsaPrivateKey), Error> {
+        extra_names: &[crate::ident::ReferenceName],
+    ) -> Result<(Self, EcdsaPrivateKey), super::IssueError> {
         // system source: `loopback_server_with_rng` takes another
         Self::loopback_server_with_rng(validity, extra_names, &mut OsRng)
     }
@@ -45,20 +47,21 @@ impl Certificate {
     /// Creates the same identity with a caller-supplied cryptographic RNG.
     pub fn loopback_server_with_rng(
         validity: &Validity,
-        extra_names: &[&str],
+        extra_names: &[crate::ident::ReferenceName],
         rng: &mut impl CryptoRng,
-    ) -> Result<(Self, EcdsaPrivateKey), Error> {
+    ) -> Result<(Self, EcdsaPrivateKey), super::IssueError> {
         let (name, extensions) = loopback_profile(extra_names)?;
         let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::Ecdsa(&key);
-        let cert = Self::prepare(
-            signer.algorithm(),
-            &name,
-            &name,
-            &signer.public_key(),
-            validity,
-            serial(rng)?,
-            &extensions,
+        let cert = super::Issuer::prepare_self_signed(
+            &signer,
+            super::Profile::from_extensions(
+                &name,
+                &signer.public_key(),
+                validity,
+                serial(rng)?,
+                &extensions,
+            ),
         )?
         .sign_with_rng(&signer, rng)?;
         Ok((cert, key))
@@ -69,8 +72,8 @@ impl Certificate {
     pub fn loopback_mldsa(
         set: ParameterSet,
         validity: &Validity,
-        extra_names: &[&str],
-    ) -> Result<(Self, PrivateKey), Error> {
+        extra_names: &[crate::ident::ReferenceName],
+    ) -> Result<(Self, PrivateKey), super::IssueError> {
         // system source: `loopback_mldsa_with_rng` takes another
         Self::loopback_mldsa_with_rng(set, validity, extra_names, &mut OsRng)
     }
@@ -79,20 +82,21 @@ impl Certificate {
     pub fn loopback_mldsa_with_rng(
         set: ParameterSet,
         validity: &Validity,
-        extra_names: &[&str],
+        extra_names: &[crate::ident::ReferenceName],
         rng: &mut impl CryptoRng,
-    ) -> Result<(Self, PrivateKey), Error> {
+    ) -> Result<(Self, PrivateKey), super::IssueError> {
         let (name, extensions) = loopback_profile(extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
         let signer = CertSigner::MlDsa(&key);
-        let prepared = Self::prepare(
-            signer.algorithm(),
-            &name,
-            &name,
-            &signer.public_key(),
-            validity,
-            serial(rng)?,
-            &extensions,
+        let prepared = super::Issuer::prepare_self_signed(
+            &signer,
+            super::Profile::from_extensions(
+                &name,
+                &signer.public_key(),
+                validity,
+                serial(rng)?,
+                &extensions,
+            ),
         )?;
         Ok((prepared.sign_with_rng(&signer, rng)?, key))
     }
@@ -105,11 +109,17 @@ fn serial(rng: &mut impl CryptoRng) -> Result<u64, Error> {
 }
 
 fn loopback_profile(
-    extra_names: &[&str],
+    extra_names: &[crate::ident::ReferenceName],
 ) -> Result<(DistinguishedName, Vec<super::Extension>), Error> {
     let address = Ipv4Addr::LOCALHOST.to_string();
-    let hosts = core::iter::once(address.as_str()).chain(extra_names.iter().copied());
-    let names = super::cert::names_from_strings(hosts, crate::x509::HostInput::Concrete)?;
+    super::ParseLimit::Hosts.check(extra_names.len().saturating_add(1))?;
+    let mut seen = std::collections::HashSet::new();
+    let hosts = core::iter::once(crate::ident::ReferenceName::Ip(Ipv4Addr::LOCALHOST.into()))
+        .chain(extra_names.iter().cloned());
+    let names: Vec<_> = hosts
+        .filter(|name| seen.insert(name.clone()))
+        .map(super::GeneralName::from)
+        .collect();
     Ok((
         DistinguishedName::common_name(&address),
         vec![

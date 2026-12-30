@@ -205,7 +205,7 @@ impl<T: Ord> Window<T> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum MissingNextUpdate {
+pub(crate) enum MissingNextUpdate {
     AtMostSeconds(u64),
     Unbounded,
 }
@@ -230,7 +230,7 @@ impl Window<i128> {
 }
 
 impl Window<u64> {
-    pub(super) fn ocsp(start: u64, next: Option<u64>, age: MissingNextUpdate) -> Self {
+    pub(crate) fn ocsp(start: u64, next: Option<u64>, age: MissingNextUpdate) -> Self {
         let end = match (next, age) {
             (Some(next), _) => Bound::Excluded(next),
             (None, MissingNextUpdate::AtMostSeconds(limit)) => {
@@ -779,7 +779,7 @@ mod tests {
         use crate::x509::{CertSigner, Certificate, DistinguishedName};
         let key = crate::test_util::p384_key(b"epoch");
         let before = |second| Time::utc(1969, 12, 31, 23, 59, second);
-        let cert = Certificate::self_signed_general(
+        let cert = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("epoch"),
             &Validity::new(before(50), Time::from_unix(10)).unwrap(),

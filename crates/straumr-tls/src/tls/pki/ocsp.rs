@@ -1,19 +1,291 @@
 //! Authenticate OCSP signers and evaluate a response for one certificate.
-use super::{
-    Embedded, KeyBits, MissingNextUpdate, OcspHash, OcspSingleResponse, ResponderId, Target,
-    Window, sha1,
-};
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::pki::profile::CaRole;
 use crate::x509::{
-    Certificate, KeyPurpose, KeyUsage, NameRef, SerialNumber, SpkiRef, Time, VerifiedStaple,
+    Certificate, Error, KeyPurpose, KeyUsage, NameRef, OcspError, OcspRequest, SerialNumber,
+    SpkiRef, Time, UnsupportedExtension, Unverified,
     cert::CertFields,
-    ocsp::{
-        CandidateSigner, OcspCertStatus, OcspCheckError, OcspCheckOptions, OcspResponse, OcspSigner,
-    },
+    ocsp::{EmbeddedIndex, OcspCertStatus, OcspResponse, ResponseNonce},
+};
+use crate::x509::{
+    Window,
+    ocsp::{Embedded, KeyBits, Target},
+    time::MissingNextUpdate,
 };
 use alloc::{borrow::Cow, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
+
+/// The key that authenticated a response. An embedded certificate by
+/// itself says nothing about which key signed it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OcspSigner {
+    Issuer,
+    /// Beside a revocation, extensions of this certificate can be unreadable that have no part
+    /// in what a responder may do. Its accessors leave those out, except for
+    /// [`Certificate::extensions`].
+    Delegated(Certificate),
+}
+
+/// Outcome of a successful OCSP check. The relying party still applies
+/// its local distrust and revocation policy to a delegated responder.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "check the authenticated certificate status"]
+pub struct VerifiedStaple {
+    status: OcspCertStatus,
+    signer: OcspSigner,
+}
+
+impl VerifiedStaple {
+    pub(crate) fn authenticated(status: OcspCertStatus, signer: OcspSigner) -> Self {
+        Self { status, signer }
+    }
+
+    /// Status across all matching rows. Among equally ranked results the
+    /// first supplies the details, including any revocation time and reason.
+    pub fn status(&self) -> &OcspCertStatus {
+        &self.status
+    }
+
+    /// The signer whose signature and authority were checked.
+    pub fn signer(&self) -> &OcspSigner {
+        &self.signer
+    }
+
+    /// Keep the authenticated signer only for a good status.
+    pub fn require_good(self) -> Result<OcspSigner, OcspCertStatus> {
+        match self.status {
+            OcspCertStatus::Good => Ok(self.signer),
+            status => Err(status),
+        }
+    }
+
+    pub fn into_status(self) -> OcspCertStatus {
+        self.status
+    }
+}
+
+/// Why a response could not establish certificate status. A verified
+/// revoked or unknown status is an [`OcspCertStatus`], not a check error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OcspCheckError {
+    /// Position among all embedded certificates, counting from zero.
+    Embedded(EmbeddedIndex, Error),
+    /// A certificate, a key or a signature algorithm that the check needs cannot be read or
+    /// is not supported.
+    X509(Error),
+    /// The signature policy does not permit the key of the issuer, or a signature of the
+    /// response or of the responder's certificate. Nothing was verified with it.
+    SignaturePolicy,
+    /// The key is outside the signature policy.
+    KeyPolicy,
+    /// The signature verification budget ran out.
+    SignatureLimit,
+    /// The signature of the response does not verify with the key of the signer that was tried.
+    InvalidSignature(Error),
+    /// The response names a signer that is neither the issuer nor among the
+    /// certificates it came with.
+    ResponderId,
+    ResponderIssuer,
+    ResponderKeyUsage,
+    ResponderCa,
+    /// The signature on the certificate of the responder does not verify with the key of the
+    /// issuer.
+    ResponderSignature(Error),
+    ResponderPurpose,
+    ResponderCriticalExtension(UnsupportedExtension),
+    ResponderValidity,
+    NoMatchingResponse,
+    InvalidTime,
+    FutureThisUpdate,
+    Stale,
+    MaxAgeExceeded,
+    NonceMissing,
+    /// The expected nonce supplied by the caller has an invalid length, or a nonce was
+    /// expected and that of the response cannot be read.
+    InvalidNonce(Error),
+    NonceMismatch,
+    /// An extension without a part in the status cannot be read, see
+    /// [`OcspResponse::check_extensions`]. The status is authentic and current, and is not
+    /// revoked, which would have counted all the same.
+    Extension(OcspError),
+}
+
+impl From<crate::signature_registry::SignatureRefusal> for OcspCheckError {
+    fn from(refusal: crate::signature_registry::SignatureRefusal) -> Self {
+        use crate::signature_registry::SignatureRefusal;
+        match refusal {
+            SignatureRefusal::Mismatch => Self::ResponderSignature(Error::KeyMismatch),
+            SignatureRefusal::UnsupportedAlgorithm => Self::X509(Error::UnsupportedAlgorithm),
+            SignatureRefusal::DisallowedAlgorithm => Self::SignaturePolicy,
+            SignatureRefusal::DisallowedKey => Self::KeyPolicy,
+        }
+    }
+}
+
+impl From<Error> for OcspCheckError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::DisallowedAlgorithm => Self::SignaturePolicy,
+            Error::DisallowedKey => Self::KeyPolicy,
+            error => Self::X509(error),
+        }
+    }
+}
+
+impl From<Unverified> for OcspCheckError {
+    fn from(error: Unverified) -> Self {
+        match error {
+            Unverified::Unchecked(error) => error.into(),
+            Unverified::Failed(cause) => Self::InvalidSignature(cause),
+        }
+    }
+}
+
+impl core::fmt::Display for OcspCheckError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Embedded(index, _) => {
+                return write!(f, "cannot read OCSP signer certificate {index}");
+            }
+            Self::X509(_) => "a certificate, key or algorithm for the OCSP check cannot be used",
+            Self::KeyPolicy => "OCSP key outside policy",
+            Self::SignaturePolicy => "OCSP signature outside policy",
+            Self::SignatureLimit => "OCSP signature verification limit exceeded",
+            Self::InvalidSignature(_) => "the signature of the OCSP response does not verify",
+            Self::ResponderId => "nobody known has the name the OCSP response gives its signer",
+            Self::ResponderIssuer => "wrong OCSP responder issuer",
+            Self::ResponderKeyUsage => "invalid OCSP responder key usage",
+            Self::ResponderCa => "OCSP responder has CA authority",
+            Self::ResponderSignature(_) => {
+                "the signature on the certificate of the OCSP responder does not verify"
+            }
+            Self::ResponderPurpose => "missing OCSP signing purpose",
+            Self::ResponderCriticalExtension(_) => "unsupported critical responder extension",
+            Self::ResponderValidity => "responder outside validity period",
+            Self::NoMatchingResponse => "no OCSP status for this certificate",
+            Self::InvalidTime => "invalid OCSP time",
+            Self::FutureThisUpdate => "OCSP thisUpdate is in the future",
+            Self::Stale => "OCSP nextUpdate has passed",
+            Self::MaxAgeExceeded => "OCSP status exceeds maximum age",
+            Self::NonceMissing => "missing OCSP nonce",
+            Self::InvalidNonce(_) => "the OCSP nonce cannot be read",
+            Self::NonceMismatch => "OCSP nonce mismatch",
+            Self::Extension(_) => "an extension of the OCSP response cannot be read",
+        })
+    }
+}
+
+impl core::error::Error for OcspCheckError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::X509(error)
+            | Self::Embedded(_, error)
+            | Self::InvalidSignature(error)
+            | Self::ResponderSignature(error)
+            | Self::InvalidNonce(error) => Some(error),
+            Self::Extension(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Options for [`OcspResponse::check_for_cert_with_options`].
+///
+/// Provide a verification time for both response freshness and delegated
+/// responder validity.
+/// The nonce is optional. The maximum age has a default.
+///
+/// ```no_run
+/// use straumr_tls::signature_registry::SignaturePolicy;
+/// use straumr_tls::{tls::OcspCheckOptions,x509::{Certificate, OcspResponse, Time}};
+///
+/// # fn check(resp: &OcspResponse, leaf: &Certificate, issuer: &Certificate,
+/// #          policy: &SignaturePolicy, now: &Time, nonce: &[u8]) {
+/// let opts = OcspCheckOptions::new(policy, now).with_nonce(nonce).unwrap();
+/// let _status = resp.check_for_cert_with_options(leaf, issuer, &opts).unwrap();
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct OcspCheckOptions<'a> {
+    pub(crate) policy: &'a SignaturePolicy,
+    pub(crate) now: &'a Time,
+    pub(crate) nonce: Option<ResponseNonce<&'a [u8]>>,
+    pub(crate) max_age: MissingNextUpdate,
+}
+
+impl<'a> OcspCheckOptions<'a> {
+    /// How long after its `thisUpdate` a response counts that names no
+    /// `nextUpdate`, in seconds, unless [`with_max_age`](Self::with_max_age) says
+    /// otherwise. The handshake holds stapled responses to the same.
+    ///
+    /// Such a response says that newer information is always to be had (RFC 6960
+    /// section 4.2.2.1), so whoever hands over an old one keeps something back.
+    /// Firefox allows the same day. A revocation ages like the rest, since a hold
+    /// can be lifted.
+    pub const DEFAULT_MAX_AGE: u64 = super::limits::OCSP_MAX_AGE;
+
+    /// New options gating every verified signature - the BasicOCSPResponse
+    /// signature and any delegated-responder cert signature - by `policy`.
+    /// The same instant governs response freshness and responder validity. A
+    /// response without `nextUpdate` counts for [`DEFAULT_MAX_AGE`](Self::DEFAULT_MAX_AGE).
+    ///
+    /// ```compile_fail
+    /// use straumr_tls::{signature_registry::SignaturePolicy, tls::OcspCheckOptions};
+    /// let policy = SignaturePolicy::modern();
+    /// let options = OcspCheckOptions::new(&policy);
+    /// ```
+    pub fn new(policy: &'a SignaturePolicy, now: &'a Time) -> Self {
+        Self {
+            policy,
+            now,
+            nonce: None,
+            max_age: MissingNextUpdate::AtMostSeconds(Self::DEFAULT_MAX_AGE),
+        }
+    }
+
+    /// Requires the response to echo `nonce` byte-for-byte (RFC 6960 §4.4.1).
+    /// Use when a fresh `OCSPRequest` is dispatched over a network; a missing
+    /// or mismatched nonce fails closed. Stapled-OCSP callers leave this unset.
+    pub fn with_nonce(mut self, nonce: &'a [u8]) -> Result<Self, OcspCheckError> {
+        self.nonce = Some(ResponseNonce::new(nonce).map_err(OcspCheckError::InvalidNonce)?);
+        Ok(self)
+    }
+
+    /// Bind to the nonce actually sent. A request without one cannot establish freshness this way.
+    pub fn with_request(self, request: &'a OcspRequest) -> Result<Self, OcspCheckError> {
+        self.with_nonce(request.nonce().ok_or(OcspCheckError::NonceMissing)?)
+    }
+
+    /// Caps how old a response with **no `nextUpdate`** may be, in seconds, in
+    /// place of [`DEFAULT_MAX_AGE`](Self::DEFAULT_MAX_AGE).
+    ///
+    /// RFC 6960 §4.2.2.1 makes `nextUpdate` optional, and its absence means
+    /// "newer status information is always available" - a responder saying
+    /// the answer has no stated expiry. Without an upper bound such a
+    /// response never goes stale, so a single captured `good` staple stays
+    /// replayable for the life of the certificate. With `max_age` set, a
+    /// response whose `nextUpdate` is absent is rejected once
+    /// `now - thisUpdate` exceeds it.
+    ///
+    /// This only affects responses lacking `nextUpdate`: when the field is
+    /// present it remains the responder-stated bound.
+    pub fn with_max_age(mut self, max_age: u64) -> Self {
+        self.max_age = MissingNextUpdate::AtMostSeconds(max_age);
+        self
+    }
+
+    /// Lets a response without `nextUpdate` count for ever. A captured `good` can
+    /// then be replayed for the life of the certificate, see
+    /// [`with_max_age`](Self::with_max_age).
+    pub fn without_max_age(mut self) -> Self {
+        self.max_age = MissingNextUpdate::Unbounded;
+        self
+    }
+}
 
 impl OcspResponse {
     /// Checks the response using [`SignaturePolicy::modern()`] for every signature.
@@ -25,14 +297,14 @@ impl OcspResponse {
         leaf: &Certificate,
         issuer: &Certificate,
         now: &Time,
-    ) -> Result<OcspCertStatus, OcspCheckError> {
+    ) -> Result<VerifiedStaple, OcspCheckError> {
         let policy = SignaturePolicy::modern();
         self.check_for_cert_with_options(leaf, issuer, &OcspCheckOptions::new(&policy, now))
     }
 
     /// End-to-end validation of a stapled OCSP response. Combines the
     /// signature verification, freshness check, and `(leaf, issuer)`
-    /// match into a single call returning the asserted `CertStatus`.
+    /// match into a single call returning the status and authenticated signer.
     ///
     /// - Signature verification: under the key of whoever the response names as
     ///   its signer (RFC 6960 §4.2.2.3). That is the issuer, or a delegated
@@ -55,21 +327,22 @@ impl OcspResponse {
     /// Policy gates both the response signature and any delegation.
     /// For ML-DSA an issuer's key usage must allow signing responses
     /// directly or signing the delegate's certificate, as applicable.
-    /// For classical issuers the caller establishes the issuer's key usage.
+    /// Issuer usage is taken from the certificate.
     pub fn check_for_cert_with_options(
         &self,
         leaf: &Certificate,
         issuer: &Certificate,
         opts: &OcspCheckOptions<'_>,
-    ) -> Result<OcspCertStatus, OcspCheckError> {
+    ) -> Result<VerifiedStaple, OcspCheckError> {
         let pair = Pair::of(
             leaf,
             issuer.subject_der(),
             issuer.spki_der(),
             opts,
             Some(issuer),
+            issuer.key_usage(),
         )?;
-        Ok(self.check_with_allowance(&pair, opts)?.into_status())
+        self.check_with_allowance(&pair, opts)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -95,9 +368,10 @@ impl OcspResponse {
         leaf: &Certificate,
         issuer_name_der: NameRef<'_>,
         issuer_spki_der: SpkiRef<'_>,
+        usage: KeyUsage,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts, None)?;
+        let pair = Pair::of(leaf, issuer_name_der, issuer_spki_der, opts, None, usage)?;
         self.check_with_allowance(&pair, opts)
     }
 
@@ -107,7 +381,7 @@ impl OcspResponse {
         pair: &Pair<'_>,
         opts: &OcspCheckOptions<'_>,
     ) -> Result<VerifiedStaple, OcspCheckError> {
-        let mut budget = crate::x509::SignatureBudget::new();
+        let mut budget = super::limits::SignatureBudget::new();
         self.check_pair(pair, opts, || budget.charge().map_err(Into::into))
     }
 
@@ -153,7 +427,7 @@ impl OcspResponse {
         issuer: &Certificate,
         now: &Time,
         expected_nonce: &[u8],
-    ) -> Result<OcspCertStatus, OcspCheckError> {
+    ) -> Result<VerifiedStaple, OcspCheckError> {
         let policy = SignaturePolicy::modern();
         self.check_for_cert_with_options(
             leaf,
@@ -213,46 +487,12 @@ impl SignerFailure for OcspCheckError {
     }
 }
 
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 impl<'a> Pair<'a> {
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn issuer_digest(&self) -> crate::SpkiSha256 {
         self.authority.spki.fingerprint()
     }
 
-    fn of(
-        cert: &'a Certificate,
-        subject: NameRef<'a>,
-        spki: SpkiRef<'a>,
-        opts: &OcspCheckOptions<'_>,
-        issuer: Option<&Certificate>,
-    ) -> Result<Self, OcspCheckError> {
-        let key = match issuer {
-            Some(issuer) => {
-                opts.policy.admit_key(Use::Chain, issuer.decoded_key())?;
-                issuer.decoded_key().clone()
-            }
-            None => opts.policy.key_from_spki(Use::Chain, spki.as_bytes())?,
-        };
-        let target = StatusTarget {
-            issuer_name: cert.issuer_der(),
-            serial: Cow::Owned(cert.serial_number()),
-        };
-        let usage = match issuer {
-            Some(issuer) if needs_usage(&key) => Usage::Certificate(issuer.key_usage()),
-            _ => Usage::Established,
-        };
-        Ok(Self {
-            target,
-            authority: Authority {
-                subject,
-                spki,
-                key: Cow::Owned(key),
-                usage,
-            },
-        })
-    }
-
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn platform(
         serial: SerialNumber,
         issuer_name: NameRef<'a>,
@@ -272,6 +512,43 @@ impl<'a> Pair<'a> {
                 serial: Cow::Owned(serial),
                 issuer_name,
             },
+            authority: Authority {
+                subject,
+                spki,
+                key: Cow::Owned(key),
+                usage,
+            },
+        })
+    }
+}
+
+impl<'a> Pair<'a> {
+    fn of(
+        cert: &'a Certificate,
+        subject: NameRef<'a>,
+        spki: SpkiRef<'a>,
+        opts: &OcspCheckOptions<'_>,
+        issuer: Option<&Certificate>,
+        usage: KeyUsage,
+    ) -> Result<Self, OcspCheckError> {
+        let key = match issuer {
+            Some(issuer) => {
+                opts.policy.admit_key(Use::Chain, issuer.decoded_key())?;
+                issuer.decoded_key().clone()
+            }
+            None => opts.policy.key_from_spki(Use::Chain, spki.as_bytes())?,
+        };
+        let target = StatusTarget {
+            issuer_name: cert.issuer_der(),
+            serial: Cow::Owned(cert.serial_number()),
+        };
+        let usage = if matches!(usage, KeyUsage::Absent) && !needs_usage(&key) {
+            Usage::Established
+        } else {
+            Usage::Certificate(usage)
+        };
+        Ok(Self {
+            target,
             authority: Authority {
                 subject,
                 spki,
@@ -368,7 +645,9 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
     let issuer_key = authority.key.as_ref();
     let CandidateSigner::Delegate(embedded) = signer else {
         charge()?;
-        response.verify_signature_with_policy(issuer_key, policy)?;
+        response
+            .verify_signature_with_policy(issuer_key, policy)
+            .map_err(OcspCheckError::from)?;
         return Ok(None);
     };
     let responder = embedded.checked(opts.now)?;
@@ -385,7 +664,9 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
         .verify()
         .map_err(OcspCheckError::ResponderSignature)?;
     charge()?;
-    response.verify_signature_with_policy(responder.decoded_key(), policy)?;
+    response
+        .verify_signature_with_policy(responder.decoded_key(), policy)
+        .map_err(OcspCheckError::from)?;
     Ok(Some(responder))
 }
 
@@ -396,8 +677,9 @@ fn issuer_usage(
     usage: Usage,
     signer: CandidateSigner<'_>,
 ) -> Result<(), OcspCheckError> {
-    let Usage::Certificate(usage) = usage else {
-        return Ok(());
+    let usage = match usage {
+        Usage::Certificate(usage) => usage,
+        Usage::Established => return Ok(()),
     };
     let role = match signer {
         CandidateSigner::Delegate(_) => CaRole::Intermediate,
@@ -428,9 +710,21 @@ impl<'a> Embedded<'a> {
             crate::x509::cert::AdmissionError::Forbidden(_) => OcspCheckError::ResponderKeyUsage,
             _ => OcspCheckError::from(e.x509()),
         })?;
-        responder.cert.check_responder_fields(now)?;
+        check_responder_fields(&responder.cert, now)?;
         Ok(&responder.cert)
     }
+}
+
+fn check_responder_fields(cert: &Certificate, now: &Time) -> Result<(), OcspCheckError> {
+    if !cert.serial_number().is_positive() {
+        return Err(crate::x509::cert::AdmissionError::Serial.x509().into());
+    }
+    CaRole::OcspResponder
+        .check_critical(cert.critical())
+        .map_err(OcspCheckError::ResponderCriticalExtension)?;
+    cert.validity()
+        .check(now)
+        .map_err(|_| OcspCheckError::ResponderValidity)
 }
 
 /// Whether a certificate has what a delegated responder of the CA named
@@ -450,7 +744,7 @@ fn check_responder(
     }
     // A delegated responder may sign status responses. Its
     // basicConstraints and keyUsage must permit the responder role.
-    if !responder.ca_status().permits(usage, role) {
+    if !role.permits(responder.ca_status(), usage) {
         return Err(OcspCheckError::ResponderCa);
     }
     if !role.permits_eku(&responder.extended_key_usages(), &KeyPurpose::OCSP_SIGNING) {
@@ -460,64 +754,6 @@ fn check_responder(
 }
 
 impl OcspResponse {
-    /// Whether the response names whoever has this name and key as its signer.
-    pub(super) fn names(&self, subject: NameRef<'_>, key_bits: KeyBits<&[u8]>) -> bool {
-        match &self.responder {
-            ResponderId::Name(name) => name.as_slice() == subject.as_bytes(),
-            ResponderId::Key(hash) => hash.as_slice() == sha1(key_bits.0),
-        }
-    }
-
-    /// The certificates in `BasicOCSPResponse.certs` that the response names as its
-    /// signer. There can be more than one: a renewed one keeps its name, or its key. They
-    /// come in any order, with others among them. Report the first unreadable candidate
-    /// only when neither the issuer nor any readable certificate matches.
-    pub(super) fn named(&self, issuer_matches: bool) -> Result<Vec<Embedded<'_>>, OcspCheckError> {
-        if !issuer_matches
-            && self.certs.is_empty()
-            && let Some((index, error)) = self.unreadable
-        {
-            return Err(OcspCheckError::Embedded(index, error));
-        }
-        Ok(self
-            .certs
-            .iter()
-            .map(|c| Embedded {
-                index: c.index,
-                cert: &c.cert,
-            })
-            .collect())
-    }
-
-    /// Who may have signed the response by what it says itself (RFC 6960
-    /// §4.2.2.3): the issuer and then whoever it brought along. Each
-    /// of `issuer_names` is a name of the issuer. The key that the hash of a
-    /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
-    /// there.
-    pub(crate) fn signers(
-        &self,
-        issuer_names: &[NameRef<'_>],
-        issuer_spki_der: SpkiRef<'_>,
-    ) -> Result<Vec<CandidateSigner<'_>>, OcspCheckError> {
-        let bits = issuer_spki_der.key_bits();
-        let issuer = issuer_names
-            .iter()
-            .any(|name| self.names(*name, KeyBits(bits)));
-        let signers: Vec<_> = issuer
-            .then_some(CandidateSigner::Issuer)
-            .into_iter()
-            .chain(
-                self.named(issuer)?
-                    .into_iter()
-                    .map(CandidateSigner::Delegate),
-            )
-            .collect();
-        if signers.is_empty() {
-            return Err(OcspCheckError::ResponderId);
-        }
-        Ok(signers)
-    }
-
     /// The status of a certificate once the response's signer is authenticated:
     /// the rows about it, their freshness and the request binding.
     /// `issuer_name_der` is the name the certificate gives its issuer, which is
@@ -575,30 +811,7 @@ impl OcspResponse {
 
         Ok(status)
     }
-
-    /// Every `SingleResponse` about the certificate with this serial number,
-    /// issuer `Name` TLV and issuer `subjectPublicKey` BIT STRING content, the
-    /// inputs of an RFC 6960 §4.1.1 `CertID`.
-    pub(super) fn rows_about<'r, 'q>(
-        &'r self,
-        target: Target<&'q [u8]>,
-    ) -> impl Iterator<Item = &'r OcspSingleResponse> + use<'r, 'q> {
-        // Rows mostly share an algorithm, so each pair is hashed once.
-        let mut hashed = alloc::collections::BTreeMap::new();
-        self.rows.iter().filter(move |row| {
-            if row.id.serial != target.serial {
-                return false;
-            }
-            // Unknown wire algorithms cannot match this certificate.
-            let Some(hash) = OcspHash::from_oid(row.id.hash_alg_oid.as_oid()) else {
-                return false;
-            };
-            let digests = hashed.entry(hash).or_insert_with(|| target.digests(hash));
-            row.id.issuer_name_hash == digests.name && row.id.issuer_key_hash == digests.key
-        })
-    }
 }
-
 /// Whether a row speaks about the time of the check, by its `thisUpdate` and
 /// `nextUpdate`.
 ///
@@ -606,7 +819,7 @@ impl OcspResponse {
 /// caller's max_age supplies an inclusive ceiling only when the response omits
 /// nextUpdate. Dates are validated during decoding. Pre-epoch dates are refused
 /// here since the age policy uses unsigned seconds.
-pub(super) fn check_current(
+pub(crate) fn check_current(
     (this_update, next_update): (&Time, Option<&Time>),
     max_age: MissingNextUpdate,
     now: &Time,
@@ -621,4 +834,61 @@ pub(super) fn check_current(
             crate::x509::ValidityError::Expired if next_update.is_some() => OcspCheckError::Stale,
             crate::x509::ValidityError::Expired => OcspCheckError::MaxAgeExceeded,
         })
+}
+
+/// Issuance has no relying-party algorithm policy. It shares the responder
+/// profile and requires proof of direct delegation under this exact key.
+pub(crate) fn authorize_response(
+    ca: &Certificate,
+    delegate: Option<&Certificate>,
+    now: &Time,
+) -> Result<(), OcspCheckError> {
+    if let Some(cert) = delegate {
+        check_responder_fields(cert, now)?;
+        check_responder(cert, ca.subject_der())?;
+        cert.verify_signature_with(ca.decoded_key())
+            .map_err(OcspCheckError::ResponderSignature)
+    } else if CaRole::OcspResponder.permits_usage(ca.key_usage()) {
+        Ok(())
+    } else {
+        Err(OcspCheckError::ResponderKeyUsage)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateSigner<'a> {
+    Issuer,
+    Delegate(Embedded<'a>),
+}
+
+impl OcspResponse {
+    /// Who may have signed the response by what it says itself (RFC 6960
+    /// §4.2.2.3): the issuer and then whoever it brought along. Each
+    /// of `issuer_names` is a name of the issuer. The key that the hash of a
+    /// `byKey` is compared with is the one in `issuer_spki_der`, as it is spelled
+    /// there.
+    fn signers(
+        &self,
+        issuer_names: &[NameRef<'_>],
+        issuer_spki_der: SpkiRef<'_>,
+    ) -> Result<Vec<CandidateSigner<'_>>, OcspCheckError> {
+        let bits = issuer_spki_der.key_bits();
+        let issuer = issuer_names
+            .iter()
+            .any(|name| self.names(*name, KeyBits(bits)));
+        let signers: Vec<_> = issuer
+            .then_some(CandidateSigner::Issuer)
+            .into_iter()
+            .chain(
+                self.named(issuer)
+                    .map_err(|(i, e)| OcspCheckError::Embedded(i, e))?
+                    .into_iter()
+                    .map(CandidateSigner::Delegate),
+            )
+            .collect();
+        if signers.is_empty() {
+            return Err(OcspCheckError::ResponderId);
+        }
+        Ok(signers)
+    }
 }

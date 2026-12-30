@@ -13,9 +13,9 @@ use straumr_crypto::{
     rsa::{RsaPolicy, RsaPrivateKey},
 };
 use straumr_tls::x509::{
-    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CrlBuilder, CtLog,
-    DistinguishedName, Extension, GeneralName, KeyUsageBits, ListedSct, OcspHash,
-    OcspResponseBuilder, PolicyOid, RevocationReason, Sct, Time, Validity,
+    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CtLog,
+    DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, ListedSct, OcspCertStatus,
+    OcspHash, PolicyOid, Profile, Response, RevocationReason, Sct, Subtree, Time, Validity,
     extension::{
         authority_key_identifier, basic_constraints, certificate_policies, crl_distribution_points,
         ct_poison, extended_key_usage, inhibit_any_policy, key_usage, name_constraints,
@@ -126,43 +126,50 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let keys = &*KEYS;
     let signer = CertSigner::Ecdsa(&keys.ca);
     let ca = name("Fuzz CA").with_country("SE").with_organization("Fuzz");
-    let issue = |subject: &DistinguishedName, key, serial, extensions: &[Extension]| {
-        Certificate::issue_with_extensions(
-            &signer,
-            &ca,
-            subject,
-            &public(key),
-            &validity(),
-            serial,
-            extensions,
-        )
-        .unwrap()
-    };
     let identifier =
         |key| subject_key_identifier(&straumr_tls::x509::KeyIdentifier::of(&public(key)).unwrap());
     let ca_key = identifier(&keys.ca);
     let ca_identifier = straumr_tls::x509::KeyIdentifier::of(&public(&keys.ca)).unwrap();
-    let dns = |name: &str| GeneralName::Dns(name.into());
+    let dns = |name: &str| GeneralName::dns(name).unwrap();
 
     let signs = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
-    let ca_certificate = issue(
-        &ca,
-        &keys.ca,
-        1,
-        &[
-            basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
-            key_usage(signs).unwrap(),
-            ca_key,
-        ],
-    );
+    let ca_certificate = Issuer::self_signed(
+        signer,
+        Profile::from_extensions(
+            &ca,
+            &signer.public_key(),
+            &validity(),
+            1,
+            &[
+                basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+                // Permit direct OCSP signatures while keeping this CA unusable
+                // as a TLS client in the handshake seeds.
+                key_usage(signs | KeyUsageBits::NON_REPUDIATION).unwrap(),
+                ca_key,
+            ],
+        ),
+    )
+    .unwrap();
+    let authority = Issuer::from_certificate(&ca_certificate, signer).unwrap();
+    let issue = |subject: &DistinguishedName, key, serial, extensions: &[Extension]| {
+        authority
+            .issue(Profile::from_extensions(
+                subject,
+                &public(key),
+                &validity(),
+                serial,
+                extensions,
+            ))
+            .unwrap()
+    };
 
     let names = subject_alt_name(&[
         dns("fuzz.example"),
         dns("*.fuzz.example"),
         GeneralName::Ip([192, 0, 2, 1].into()),
         GeneralName::Ip([0x20; 16].into()),
-        GeneralName::Email("a@fuzz.example".into()),
-        GeneralName::Uri("https://fuzz.example/".into()),
+        GeneralName::email("a@fuzz.example").unwrap(),
+        GeneralName::uri("https://fuzz.example/").unwrap(),
         GeneralName::DirectoryName(ca_certificate.subject()),
     ])
     .unwrap();
@@ -196,15 +203,15 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
         key_usage(signs).unwrap(),
         name_constraints(straumr_tls::x509::ConstraintSet {
-            permitted: &straumr_tls::x509::Subtree::from_names(&[
-                dns("fuzz.example"),
-                GeneralName::Email("fuzz.example".into()),
-            ]),
-            excluded: &straumr_tls::x509::Subtree::from_names(&[
-                dns("no.fuzz.example"),
-                GeneralName::Uri(".fuzz.example".into()),
-                GeneralName::DirectoryName(ca_certificate.subject()),
-            ]),
+            permitted: &[
+                Subtree::Dns(straumr_tls::x509::DnsBase::parse("fuzz.example").unwrap()),
+                Subtree::Email(straumr_tls::x509::EmailBase::parse("fuzz.example").unwrap()),
+            ],
+            excluded: &[
+                Subtree::Dns(straumr_tls::x509::DnsBase::parse("no.fuzz.example").unwrap()),
+                Subtree::UriHost(straumr_tls::x509::UriBase::parse(".fuzz.example").unwrap()),
+                Subtree::Directory(ca_certificate.subject()),
+            ],
         })
         .unwrap(),
         certificate_policies(&[&own, &other]).unwrap(),
@@ -305,15 +312,16 @@ pub fn standalone_sct() -> Vec<u8> {
 /// and one that is known by those alone.
 pub fn requests() -> [CertificationRequest; 3] {
     let signer = CertSigner::Ecdsa(&KEYS.leaf);
-    let name = DistinguishedName::common_name("fuzz.example").with_email_address("a@fuzz.example");
+    let name = DistinguishedName::common_name("fuzz.example")
+        .with_email_address(straumr_tls::x509::Mailbox::parse("a@fuzz.example").unwrap());
     let nobody = DistinguishedName::new();
     let names = ["fuzz.example", "192.0.2.1", "2001:db8::1"];
     let all = [
         subject_alt_name(&[
-            GeneralName::Dns("fuzz.example".into()),
+            GeneralName::dns("fuzz.example").unwrap(),
             GeneralName::Ip([192, 0, 2, 1].into()),
-            GeneralName::Email("a@fuzz.example".into()),
-            GeneralName::Uri("https://fuzz.example/".into()),
+            GeneralName::email("a@fuzz.example").unwrap(),
+            GeneralName::uri("https://fuzz.example/").unwrap(),
             GeneralName::DirectoryName(CERTIFICATES.ca.subject()),
         ])
         .unwrap(),
@@ -324,24 +332,24 @@ pub fn requests() -> [CertificationRequest; 3] {
     [
         CertificationRequest::create(&signer, &name, &[]).unwrap(),
         CertificationRequest::create_with_extensions(&signer, &name, &all).unwrap(),
-        CertificationRequest::create(&signer, &nobody, &names).unwrap(),
+        CertificationRequest::create(&signer, &nobody, &GeneralName::hosts(names).unwrap())
+            .unwrap(),
     ]
 }
 
 /// A list of the CA with nobody on it, and one with several.
 pub fn crls() -> [CertificateRevocationList; 2] {
-    let issuer = CERTIFICATES.ca.subject();
+    let issuer = Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap();
     let builder = |number| {
-        CrlBuilder::new(
-            &issuer,
-            number,
-            Time::utc_checked(2029, 12, 1, 0, 0, 0).expect("valid fixture date"),
-            Time::utc_checked(2030, 2, 1, 0, 0, 0).expect("valid fixture date"),
-        )
-        .unwrap()
+        issuer
+            .crl(
+                number,
+                Time::utc_checked(2029, 12, 1, 0, 0, 0).expect("valid fixture date"),
+                Time::utc_checked(2030, 2, 1, 0, 0, 0).expect("valid fixture date"),
+            )
+            .unwrap()
     };
     let then = || Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date");
-    let signer = CertSigner::Ecdsa(&KEYS.ca);
     let mut full = builder(300.into());
     full.revoke(
         straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
@@ -358,10 +366,7 @@ pub fn crls() -> [CertificateRevocationList; 2] {
         then(),
         Some(RevocationReason::CertificateHold),
     );
-    [
-        builder(1.into()).sign(&signer).unwrap(),
-        full.sign(&signer).unwrap(),
-    ]
+    [builder(1.into()).sign().unwrap(), full.sign().unwrap()]
 }
 
 /// A name for each OCSP response about the server certificate, and its DER.
@@ -374,42 +379,37 @@ pub fn staples() -> [(&'static str, Vec<u8>); 4] {
     } = &*CERTIFICATES;
     let from = Time::utc_checked(2029, 12, 31, 0, 0, 0).expect("valid fixture date");
     let until = Some(Time::utc_checked(2030, 1, 7, 0, 0, 0).expect("valid fixture date"));
-    let good = || OcspResponseBuilder::good(leaf, ca, from, until).unwrap();
-    let revoked = OcspResponseBuilder::revoked(
-        leaf,
-        ca,
-        from,
-        None,
-        Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date"),
-        Some(RevocationReason::Superseded),
-    )
-    .unwrap()
-    // Without an end it counts for a day.
-    .responder_id_by_name();
-    let issuer = CertSigner::Ecdsa(&KEYS.ca);
-    let delegate = CertSigner::Ecdsa(&KEYS.responder);
-    let der =
-        |builder: OcspResponseBuilder, signer| builder.sign(signer).unwrap().to_der().to_vec();
+    let issuer = Issuer::from_certificate(ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap();
+    let delegate = Issuer::from_certificate(responder, CertSigner::Ecdsa(&KEYS.responder)).unwrap();
+    let good = || {
+        issuer
+            .ocsp(leaf, OcspCertStatus::Good, from, until)
+            .unwrap()
+    };
+    let revoked = issuer
+        .ocsp(
+            leaf,
+            OcspCertStatus::Revoked {
+                revocation_time: Time::utc_checked(2028, 1, 1, 0, 0, 0).unwrap(),
+                reason: Some(RevocationReason::Superseded),
+            },
+            from,
+            None,
+        )
+        .unwrap()
+        .responder_id_by_name();
+    let der = |builder: Response<'_>| builder.sign().unwrap().to_der().to_vec();
     [
-        ("good", der(good(), &issuer)),
-        ("revoked", der(revoked, &issuer)),
+        ("good", der(good())),
+        ("revoked", der(revoked)),
         (
             "nonce",
-            der(
-                good()
-                    .hash_algorithm(OcspHash::Sha256)
-                    .nonce(NONCE)
-                    .unwrap(),
-                &issuer,
-            ),
+            der(good()
+                .hash_algorithm(OcspHash::Sha256)
+                .nonce(NONCE)
+                .unwrap()),
         ),
-        (
-            "delegated",
-            der(
-                good().delegated_responder_cert(responder.to_der().to_vec()),
-                &delegate,
-            ),
-        ),
+        ("delegated", der(good().delegated(&delegate))),
     ]
 }
 

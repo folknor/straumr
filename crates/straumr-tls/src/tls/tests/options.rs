@@ -50,7 +50,7 @@ pub(super) fn small_rsa_keys() -> [RsaPrivateKey; 2] {
 
 /// Self-signed leaf for [`HOST`] over `signer`, as DER.
 pub(super) fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
-    Certificate::self_signed_general(
+    Certificate::fixture_self_hosts(
         signer,
         &DistinguishedName::common_name(HOST),
         validity,
@@ -233,7 +233,7 @@ impl CaFixture {
         let ca_key = ecdsa_key(seed);
         // Named after the seed: two fixtures are two distinct CAs.
         let ca_name = DistinguishedName::common_name(core::str::from_utf8(seed).unwrap());
-        let ca_der = Certificate::self_signed_general(
+        let ca_der = Certificate::fixture_self_hosts(
             &CertSigner::Ecdsa(&ca_key),
             &ca_name,
             &validity(),
@@ -273,17 +273,17 @@ impl CaFixture {
         serial: u64,
         validity: &Validity,
     ) -> Vec<u8> {
-        Certificate::issue_general(
+        Certificate::fixture(
             &CertSigner::Ecdsa(&self.ca_key),
-            crate::x509::Issue {
-                issuer: &self.ca_name,
-                subject: &DistinguishedName::common_name(name),
-                subject_key: key,
+            &self.ca_name,
+            crate::x509::Profile::new(
+                &DistinguishedName::common_name(name),
+                key,
                 validity,
                 serial,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &[name],
-            },
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[name]),
         )
         .unwrap()
         .to_der()
@@ -302,7 +302,7 @@ impl CaFixture {
     }
 
     pub(super) fn crl_der_revoking(&self, serial: u8) -> Vec<u8> {
-        let mut b = crate::x509::CrlBuilder::new(
+        let mut b = crate::x509::CrlFixture::new(
             &self.ca_name,
             1.into(),
             Time::utc(2030, 1, 1, 0, 0, 0),
@@ -320,15 +320,15 @@ impl CaFixture {
 
     /// An OCSP response for the certificate `leaf` signed by this CA.
     pub(super) fn ocsp(&self, leaf: &[u8], revoked: bool) -> Vec<u8> {
-        use crate::x509::OcspResponseBuilder;
+        use crate::x509::ResponseData;
         let cert = Certificate::from_der(leaf.to_vec()).unwrap();
         let issuer = Certificate::from_der(self.ca_der.clone()).unwrap();
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Some(Time::utc(2033, 1, 1, 0, 0, 0));
         let builder = if revoked {
-            OcspResponseBuilder::revoked(&cert, &issuer, from, until, from, None)
+            ResponseData::revoked(&cert, &issuer, from, until, from, None)
         } else {
-            OcspResponseBuilder::good(&cert, &issuer, from, until)
+            ResponseData::good(&cert, &issuer, from, until)
         };
         builder
             .unwrap()
@@ -484,11 +484,11 @@ impl Stapling {
         verifying_client(V13, V13, roots_of(&self.leaf)).request_stapled_crl(true)
     }
 
-    fn list(&self, serial: u8) -> crate::x509::CrlBuilder {
+    fn list(&self, serial: u8) -> crate::x509::CrlFixture {
         let from = Time::utc(2030, 1, 1, 0, 0, 0);
         let until = Time::utc(2099, 1, 1, 0, 0, 0);
         let mut list =
-            crate::x509::CrlBuilder::new(&self.ca.ca_name, 1.into(), from, until).unwrap();
+            crate::x509::CrlFixture::new(&self.ca.ca_name, 1.into(), from, until).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             from,
@@ -496,7 +496,7 @@ impl Stapling {
         );
         list
     }
-    fn signed(&self, list: crate::x509::CrlBuilder) -> Vec<u8> {
+    fn signed(&self, list: crate::x509::CrlFixture) -> Vec<u8> {
         let crl = list.sign(&CertSigner::Ecdsa(&self.ca.ca_key)).unwrap();
         crl.to_der().to_vec()
     }
@@ -506,7 +506,7 @@ impl Stapling {
     /// One that was current until some months before [`now`].
     pub(super) fn expired_crl(&self) -> Vec<u8> {
         let month = |month| Time::utc(2030, month, 1, 0, 0, 0);
-        let list = crate::x509::CrlBuilder::new(&self.ca.ca_name, 1.into(), month(1), month(2));
+        let list = crate::x509::CrlFixture::new(&self.ca.ca_name, 1.into(), month(1), month(2));
         self.signed(list.unwrap())
     }
     /// One without a nextUpdate.

@@ -13,7 +13,7 @@ use straumr_diagnostics::CertificateRejection;
 fn critical_extension_is_local_to_the_refusal() {
     use crate::x509::{CertSigner, Extension};
     let key = rsa_test_key_a();
-    let cert = Certificate::self_signed_with_extensions(
+    let cert = Certificate::fixture_self(
         &CertSigner::Rsa(&key),
         &DistinguishedName::common_name("unsupported"),
         &validity(),
@@ -78,12 +78,13 @@ fn verified_hostname_uses_the_selected_leaf() {
 
 #[test]
 fn spent_signature_budget_preserves_unknown_issuer() {
-    let cert = Certificate::self_signed(
-        &rsa_test_key_a(),
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
         &DistinguishedName::common_name("leaf"),
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
     let roots = RootCertStore::new();
@@ -112,12 +113,13 @@ fn spent_signature_budget_preserves_unknown_issuer() {
 
 #[test]
 fn signature_cache_preserves_refusal_and_budget() {
-    let cert = Certificate::self_signed(
-        &rsa_test_key_a(),
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
         &DistinguishedName::common_name("leaf"),
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
     let key = IssuerKey::new(
@@ -163,20 +165,22 @@ fn signature_cache_preserves_refusal_and_budget() {
 #[test]
 fn untrusted_self_signature_cannot_override_anchor_distrust() {
     let name = DistinguishedName::common_name("namesake");
-    let leaf = Certificate::self_signed(
-        &rsa_test_key_a(),
+    let leaf = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
         &name,
         &validity(),
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
-    let ca = Certificate::self_signed(
-        &rsa_test_key_b(),
+    let ca = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa_test_key_b()),
         &name,
         &validity(),
         2,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     let mut roots = RootCertStore::new();
@@ -222,14 +226,16 @@ impl Party {
             crate::x509::DeclaredRole::EndEntity
         })];
         extensions.extend(usage.map(|bits| key_usage(bits).unwrap()));
-        let der = Certificate::issue_with_extensions(
+        let der = Certificate::fixture(
             &CertSigner::Ecdsa(issuer.map_or(&key, |i| &i.key)),
             issuer.map_or(&name, |i| &i.name),
-            &name,
-            &AnyPublicKey::Ecdsa(key.public_key()),
-            &validity(),
-            2,
-            &extensions,
+            Ok(crate::x509::Profile::from_extensions(
+                &name,
+                &AnyPublicKey::Ecdsa(key.public_key()),
+                &validity(),
+                2,
+                &extensions,
+            )),
         )
         .unwrap()
         .to_der()
@@ -318,7 +324,7 @@ fn a_fault_is_laid_to_the_certificate_it_is_about() {
     let mute = Party::new("mute", P256, None, true, usage);
     let mute_middle = Party::new("mute middle", P256, Some(&root), true, usage);
     for (anchor, issuer, position) in [(&mute, &mute, None), (&root, &mute_middle, Some(2))] {
-        let crl = crate::x509::CrlBuilder::new(
+        let crl = crate::x509::CrlFixture::new(
             &issuer.name,
             1.into(),
             Time::utc(2025, 1, 1, 0, 0, 0),

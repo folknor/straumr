@@ -30,7 +30,7 @@ fn the_readers_agree() {
             .with_organization("Corp")
             .with_country("FR")
             .with_organizational_unit("Unit")
-            .with_email_address("a@example.com")
+            .with_email_address("a@example.com".into())
             .to_der(),
         atv(tag::UTF8_STRING, "h\u{e9}llo".as_bytes()),
         atv(tag::UTF8_STRING, b"bad\x01ctl"),
@@ -343,7 +343,7 @@ fn a_name_lists_all_of_it() {
 #[test]
 fn a_name_is_written_from_its_parts() {
     let dn = DistinguishedName::common_name("x")
-        .with_email_address("alice@example.com")
+        .with_email_address("alice@example.com".into())
         .with_organization("Corp")
         .with_country("NO")
         .with_organizational_unit("Unit");
@@ -370,7 +370,7 @@ fn a_name_is_written_from_its_parts() {
         (cn("two\nlines"), Control),
         (DistinguishedName::new().with_country("\u{d8}"), Encoding),
         (
-            DistinguishedName::new().with_email_address("a@b\u{fc}cher.example"),
+            DistinguishedName::new().with_email_address("a@b\u{fc}cher.example".into()),
             Encoding,
         ),
         (cn(""), BlankPart),
@@ -378,7 +378,7 @@ fn a_name_is_written_from_its_parts() {
         (dn.clone().with_country(""), BlankPart),
         (dn.clone().with_organization(""), BlankPart),
         (dn.clone().with_organizational_unit(" "), BlankPart),
-        (dn.with_email_address(""), BlankPart),
+        (dn.with_email_address("".into()), BlankPart),
     ] {
         // Whoever writes it for a field hears of the field.
         let named = |field| Err(Error::Malformed(Fault::Name(field, rule)));

@@ -1,7 +1,8 @@
 //! Why a certificate is refused, from the check that found it out to the
 //! public error: through branch selection and signature memoization.
 use crate::signature_registry::SignatureRefusal;
-use crate::x509::{KeyUsageBit, OcspError, UnsupportedExtension, ocsp::OcspCheckError};
+use crate::tls::OcspCheckError;
+use crate::x509::{KeyUsageBit, OcspError, UnsupportedExtension};
 use alloc::boxed::Box;
 use straumr_diagnostics::{CertificateRejection, CrlRejection};
 

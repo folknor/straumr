@@ -20,8 +20,7 @@ use straumr_tls::{
         SupportedCipherSuite, Trust,
     },
     x509::{
-        CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName,
-        KeyUsageBits,
+        CertSigner, DeclaredRole, DistinguishedName, GeneralName, Issuer, KeyUsageBits, Profile,
         extension::{basic_constraints, extended_key_usage, key_usage, subject_alt_name},
         oid,
     },
@@ -88,7 +87,7 @@ impl Keys {
 
 static P256: LazyLock<Parties> = LazyLock::new(|| Parties {
     client: issued(
-        &CertSigner::Ecdsa(&KEYS.ca),
+        &Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap(),
         true,
         Key::Ecdsa(KEYS.responder.clone()),
     ),
@@ -105,7 +104,7 @@ static RSA: LazyLock<Parties> = LazyLock::new(|| {
         .pem_format(straumr_crypto::keys::PrivateFormat::Pkcs1)
         .read_pem_as::<RsaPrivateKey>(other)
         .unwrap();
-    let ca = CertSigner::Ecdsa(&KEYS.ca);
+    let ca = Issuer::from_certificate(&CERTIFICATES.ca, CertSigner::Ecdsa(&KEYS.ca)).unwrap();
     Parties {
         client: issued(&ca, true, Key::Rsa(Box::new(other))),
         server: issued(&ca, false, Key::Rsa(Box::new(KEYS.rsa2048.clone()))),
@@ -122,15 +121,23 @@ static ML_DSA: LazyLock<Parties> = LazyLock::new(|| {
         key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     let name = CERTIFICATES.ca.subject();
+    let root = Issuer::prepare_self_signed(
+        &ca,
+        Profile::from_extensions(&name, &ca.public_key(), &validity(), 1, own),
+    )
+    .unwrap()
+    .sign_with_rng(&ca, &mut certificate_rng())
+    .unwrap();
+    let ca = Issuer::from_certificate(&root, ca).unwrap();
     Parties {
         client: issued(&ca, true, key(ParameterSet::MlDsa44, 3)),
         server: issued(&ca, false, key(ParameterSet::MlDsa65, 5)),
-        ca: signed(&ca, &name, &ca.public_key(), 1, own),
+        ca: root.to_der().to_vec(),
     }
 });
 
 /// The subject's certificate by `ca`, whose name is that of the CA of the fixtures.
-fn issued(ca: &CertSigner<'_>, client: bool, key: Key) -> Party {
+fn issued(ca: &Issuer<'_>, client: bool, key: Key) -> Party {
     let usage = if client {
         oid::ID_KP_CLIENT_AUTH
     } else {
@@ -144,37 +151,26 @@ fn issued(ca: &CertSigner<'_>, client: bool, key: Key) -> Party {
     let (name, serial) = if client {
         ("Fuzz client", 6)
     } else {
-        extensions.push(subject_alt_name(&[GeneralName::Dns(SERVER_NAME.into())]).unwrap());
+        extensions.push(subject_alt_name(&[GeneralName::dns(SERVER_NAME).unwrap()]).unwrap());
         (SERVER_NAME, 7)
     };
     let subject = DistinguishedName::common_name(name);
     Party {
-        certificate: signed(ca, &subject, &key.public(), serial, &extensions),
+        certificate: ca
+            .issue_with_rng(
+                Profile::from_extensions(&subject, &key.public(), &validity(), serial, &extensions),
+                &mut certificate_rng(),
+            )
+            .unwrap()
+            .to_der()
+            .to_vec(),
         key,
     }
 }
 
 /// ML-DSA takes randomness for each signature, which is always the same here.
-fn signed(
-    ca: &CertSigner<'_>,
-    subject: &dyn straumr_tls::x509::ToName,
-    key: &straumr_crypto::keys::AnyPublicKey,
-    serial: u64,
-    extensions: &[Extension],
-) -> Vec<u8> {
-    let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz certificates", b"fixture").unwrap();
-    let issuer = CERTIFICATES.ca.subject();
-    let prepared = Certificate::prepare(
-        ca.algorithm(),
-        &issuer,
-        subject,
-        key,
-        &validity(),
-        serial,
-        extensions,
-    );
-    let certificate = prepared.unwrap().sign_with_rng(ca, &mut rng).unwrap();
-    certificate.to_der().to_vec()
+fn certificate_rng() -> FixtureDrbg<Sha256> {
+    FixtureDrbg::<Sha256>::new(b"fuzz certificates", b"fixture").unwrap()
 }
 
 impl Party {

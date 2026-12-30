@@ -25,37 +25,44 @@ fn unknown_status(cause: Skip, count: usize) -> Fault {
 #[test]
 fn crl_revokes_leaf_serial() {
     use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     let ca_key = rsa_test_key_a();
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf_revoked = Certificate::issue(
-        &ca_key,
+    let leaf_revoked = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("revoked.example"),
-        leaf_key.public_key(),
-        &validity(),
-        42,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("revoked.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
+            &validity(),
+            42,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
-    let leaf_ok = Certificate::issue(
-        &ca_key,
+    let leaf_ok = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("ok.example"),
-        leaf_key.public_key(),
-        &validity(),
-        43,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("ok.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
+            &validity(),
+            43,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -65,7 +72,7 @@ fn crl_revokes_leaf_serial() {
     // Build a CRL that revokes serial 42.
     let signer_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&signer_key);
-    let mut b = CrlBuilder::new(
+    let mut b = CrlFixture::new(
         &ca_name,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -136,25 +143,29 @@ fn a_crl_counts_by_its_number() {
     let ca_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&ca_key);
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     let leaf = |serial: u64| {
         let name = DistinguishedName::common_name("leaf.example");
         let key = rsa_test_key_b();
-        Certificate::issue(
-            &ca_key,
+        Certificate::fixture(
+            &crate::x509::CertSigner::Rsa(&ca_key),
             &ca_name,
-            &name,
-            key.public_key(),
-            &validity(),
-            serial,
-            crate::x509::DeclaredRole::EndEntity,
+            crate::x509::Profile::new(
+                &name,
+                &straumr_crypto::keys::AnyPublicKey::Rsa((key.public_key()).clone()),
+                &validity(),
+                serial,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[]),
         )
         .unwrap()
         .to_der()
@@ -233,7 +244,7 @@ fn a_crl_counts_by_its_number() {
         &[7; 32],
     );
     let end = Time::utc(2099, 1, 1, 0, 0, 0);
-    let namesake = crate::x509::CrlBuilder::new(&ca_name, 3.into(), now, end)
+    let namesake = crate::x509::CrlFixture::new(&ca_name, 3.into(), now, end)
         .unwrap()
         .sign(&CertSigner::MlDsa(&ml))
         .unwrap();
@@ -245,7 +256,7 @@ fn a_crl_counts_by_its_number() {
         )
     );
 
-    let clean = crate::x509::CrlBuilder::new(&ca_name, 2.into(), now, now)
+    let clean = crate::x509::CrlFixture::new(&ca_name, 2.into(), now, now)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -335,25 +346,29 @@ fn a_crl_counts_by_its_number() {
 #[test]
 fn a_crl_counts_however_it_spells_its_issuer() {
     use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("leaf.example"),
-        other_key.public_key(),
-        &validity(),
-        42,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("leaf.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
+            &validity(),
+            42,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -378,7 +393,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
     ] {
         let issuer_name = DistinguishedName::common_name(issuer);
         let mut list =
-            CrlBuilder::new(&issuer_name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            CrlFixture::new(&issuer_name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             now,
@@ -398,25 +413,29 @@ fn a_crl_counts_however_it_spells_its_issuer() {
 #[test]
 fn an_undated_crl_revokes_and_never_vouches() {
     use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("leaf.example"),
-        other_key.public_key(),
-        &validity(),
-        42,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("leaf.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
+            &validity(),
+            42,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -427,7 +446,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
     let (ca, other) = (CertSigner::Rsa(&ca_key), CertSigner::Rsa(&other_key));
     let build = |serial: u8, from: &Time| {
         let mut list =
-            CrlBuilder::new(&ca_name, 1.into(), *from, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+            CrlFixture::new(&ca_name, 1.into(), *from, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
         list.revoke(
             crate::x509::SerialNumber::from_magnitude(&[serial]),
             now,
@@ -481,27 +500,31 @@ fn an_undated_crl_revokes_and_never_vouches() {
 #[test]
 fn expired_crl_fails_closed() {
     use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     let ca_key = rsa_test_key_a();
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("leaf.example"),
-        leaf_key.public_key(),
-        &validity(),
-        7,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("leaf.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
+            &validity(),
+            7,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -513,7 +536,7 @@ fn expired_crl_fails_closed() {
     // CRL window: 2024-01-01 .. 2024-12-31. We verify at `now =
     // 2026-01-01`, which is past nextUpdate ⇒ the CRL is treated as
     // not covering this point in time.
-    let mut b = CrlBuilder::new(
+    let mut b = CrlFixture::new(
         &ca_name,
         1.into(),
         Time::utc(2024, 1, 1, 0, 0, 0),
@@ -560,27 +583,31 @@ fn expired_crl_fails_closed() {
 #[test]
 fn crl_signed_by_wrong_key_fails_closed() {
     use crate::tls::pki::CrlStore;
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     let ca_key = rsa_test_key_a();
     let other_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("leaf.example"),
-        other_key.public_key(),
-        &validity(),
-        55,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("leaf.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
+            &validity(),
+            55,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -591,7 +618,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
     // true, but the signature won't verify under the CA.
     let bogus_signer_key = rsa_test_key_b();
     let bogus_signer = CertSigner::Rsa(&bogus_signer_key);
-    let mut b = CrlBuilder::new(
+    let mut b = CrlFixture::new(
         &ca_name,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -633,7 +660,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
 fn crl_issuer_without_crlsign_fails_closed() {
     use crate::tls::pki::CrlStore;
     use crate::x509::{
-        CertSigner, CrlBuilder, KeyUsageBits,
+        CertSigner, CrlFixture, KeyUsageBits,
         extension::{basic_constraints, extended_key_usage, key_usage},
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
@@ -649,7 +676,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     let int_name = DistinguishedName::common_name("crlku-int");
     let leaf_name = DistinguishedName::common_name("crlku-leaf");
 
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_self(
         &root_signer,
         &root_name,
         &validity(),
@@ -664,33 +691,37 @@ fn crl_issuer_without_crlsign_fails_closed() {
     // Intermediate CA: keyCertSign is set (so it may sign the leaf) but
     // cRLSign is deliberately omitted.
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        &int_name,
-        &int_pub,
-        &validity(),
-        2,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &int_pub,
+            &validity(),
+            2,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        &leaf_name,
-        &leaf_pub,
-        &validity(),
-        77,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &leaf_pub,
+            &validity(),
+            77,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
@@ -700,7 +731,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     // The intermediate signs a CRL that does not even list the leaf.
     // Because the intermediate lacks cRLSign, it is not a valid CRL
     // signer, and the empty list proves nothing either way.
-    let b = CrlBuilder::new(
+    let b = CrlFixture::new(
         &int_name,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -742,7 +773,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
 fn crl_with_crlsign_issuer_revokes() {
     use crate::tls::pki::CrlStore;
     use crate::x509::{
-        CertSigner, CrlBuilder, KeyUsageBits,
+        CertSigner, CrlFixture, KeyUsageBits,
         extension::{basic_constraints, extended_key_usage, key_usage},
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
@@ -758,7 +789,7 @@ fn crl_with_crlsign_issuer_revokes() {
     let int_name = DistinguishedName::common_name("crlok-int");
     let leaf_name = DistinguishedName::common_name("crlok-leaf");
 
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_self(
         &root_signer,
         &root_name,
         &validity(),
@@ -771,40 +802,44 @@ fn crl_with_crlsign_issuer_revokes() {
     .unwrap();
 
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        &int_name,
-        &int_pub,
-        &validity(),
-        2,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &int_pub,
+            &validity(),
+            2,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        &leaf_name,
-        &leaf_pub,
-        &validity(),
-        77,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &leaf_pub,
+            &validity(),
+            77,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     let mut store = RootCertStore::new();
     store.add_der(root.to_der()).unwrap();
 
-    let mut b = CrlBuilder::new(
+    let mut b = CrlFixture::new(
         &int_name,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -834,7 +869,7 @@ fn crl_with_crlsign_issuer_revokes() {
 fn crl_verification_budget_is_bounded_but_not_tight() {
     use crate::tls::pki::CrlStore;
     use crate::x509::{
-        CertSigner, CrlBuilder, KeyUsageBits,
+        CertSigner, CrlFixture, KeyUsageBits,
         extension::{basic_constraints, extended_key_usage, key_usage},
     };
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
@@ -848,7 +883,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 
     let root_name = DistinguishedName::common_name("budget-root");
     let leaf_name = DistinguishedName::common_name("budget-leaf");
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_self(
         &root_signer,
         &root_name,
         &validity(),
@@ -859,18 +894,20 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         ],
     )
     .unwrap();
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &root_signer,
         &root_name,
-        &leaf_name,
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        77,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            77,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
@@ -882,7 +919,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     // Well-formed, fresh, correctly-issuer-named CRLs signed by the WRONG
     // key: each survives every cheap filter and burns one verification.
     let junk = |serial: usize| {
-        let mut b = CrlBuilder::new(
+        let mut b = CrlFixture::new(
             &root_name,
             1.into(),
             Time::utc(2026, 1, 1, 0, 0, 0),
@@ -897,7 +934,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         b.sign(&junk_signer).unwrap().to_der().to_vec()
     };
     // The genuine one, revoking the leaf.
-    let mut real = CrlBuilder::new(
+    let mut real = CrlFixture::new(
         &root_name,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -956,7 +993,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 #[test]
 fn a_crl_is_signed_with_what_the_policy_permits() {
     use super::super::{keys::IssuerKey, search::SignatureWork};
-    use crate::x509::{CertSigner, CrlBuilder};
+    use crate::x509::{CertSigner, CrlFixture};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let mut rng = crate::test_util::drbg(b"crl-policy", b"n");
     let mut on = |curve| EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
@@ -984,7 +1021,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         (CertSigner::Ecdsa(&p521), true, true, false),
         (CertSigner::Rsa(&rsa), true, true, false),
     ] {
-        let issuer = Certificate::self_signed_general(
+        let issuer = Certificate::fixture_self_hosts(
             &signer,
             &name,
             &validity(),
@@ -994,17 +1031,17 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         );
         let issuer = issuer.unwrap();
         let issuer = Certificate::decode_checked(issuer.to_der()).unwrap();
-        let leaf = Certificate::issue_general(
+        let leaf = Certificate::fixture(
             &signer,
-            crate::x509::Issue {
-                issuer: &name,
-                subject: &DistinguishedName::common_name("crl.example"),
-                subject_key: &signer.public_key(),
-                validity: &validity(),
-                serial: 7,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &[],
-            },
+            &name,
+            crate::x509::Profile::new(
+                &DistinguishedName::common_name("crl.example"),
+                &signer.public_key(),
+                &validity(),
+                7,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[]),
         );
         let leaf = leaf.unwrap();
         let leaf = Certificate::decode_checked(leaf.to_der()).unwrap().fields;
@@ -1019,7 +1056,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         };
         for revoked in [false, true] {
             let mut list =
-                CrlBuilder::new(&name, 1.into(), since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+                CrlFixture::new(&name, 1.into(), since, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             list.revoke(
                 crate::x509::SerialNumber::from_magnitude(&[if revoked { 7 } else { 8 }]),
                 since,
@@ -1095,22 +1132,26 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL SHA-1 Test CA");
 
-    let root = Certificate::self_signed(
-        &ca_key,
+    let root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &ca_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&ca_key),
         &ca_name,
-        &DistinguishedName::common_name("sha1crl.example"),
-        leaf_key.public_key(),
-        &validity(),
-        99,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name("sha1crl.example"),
+            &straumr_crypto::keys::AnyPublicKey::Rsa((leaf_key.public_key()).clone()),
+            &validity(),
+            99,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -1133,7 +1174,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
         .unwrap();
     let entry = encode_sequence(&[serial, revoked_at].concat());
     // Build the TBS body manually so we can splice in a revoked entry
-    // (the in-tree `CrlBuilder` always uses the signer's chosen algid,
+    // (the in-tree `CrlFixture` always uses the signer's chosen algid,
     // which for `RsaPrivateKey` is SHA-256-RSA - we need SHA-1
     // here).
     let mut body = alloc::vec::Vec::new();

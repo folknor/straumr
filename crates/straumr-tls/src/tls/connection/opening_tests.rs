@@ -31,7 +31,7 @@ fn server_config(versions: &[ProtocolVersion]) -> ServerConfig {
     let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
     let signer = CertSigner::Ecdsa(&key);
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &signer,
         &name,
         &validity,

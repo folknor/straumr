@@ -3,13 +3,13 @@
 //! A `CertificationRequest` binds a subject name (and an optional `subjectAltName`,
 //! carried as an `extensionRequest` attribute) to a public key, signed
 //! by the corresponding private key. A CA turns one into a certificate with
-//! [`Certificate::issue_from_csr`](super::Certificate::issue_from_csr).
+//! [`super::Profile::from_request`].
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::cert::{check_extensions, names_from_strings, parse_general_names};
+use super::cert::{check_extensions, parse_general_names};
 use super::extension::{self, Extension, Extensions, GeneralName};
 use super::fault::{ExtensionsField, NameField};
 use super::signed::{Envelope, KeptSignature, Signed};
@@ -130,64 +130,18 @@ fn attributes(exts: &[Extension]) -> Vec<u8> {
     encode_context::<0>(&attr) // [0] IMPLICIT SET OF Attribute
 }
 
-/// A PKCS#10 request ready for the holder of the subject key to sign.
-pub struct PreparedRequest {
-    info: Vec<u8>,
-    algorithm: super::SignatureAlgorithm,
+fn request_info(subject: &Name, key: &AnyPublicKey, extensions: &[Extension]) -> Vec<u8> {
+    encode_sequence(
+        &[
+            encode_integer(&[0]),
+            subject.to_der().to_vec(),
+            key.to_spki_der(),
+            attributes(extensions),
+        ]
+        .concat(),
+    )
 }
 
-impl PreparedRequest {
-    /// Signs with the supplied source after checking the prepared algorithm.
-    /// The caller must select the correct key among keys of that algorithm.
-    pub fn sign_with_rng(
-        self,
-        signer: &crate::x509::CertSigner<'_>,
-        rng: &mut impl CryptoRng,
-    ) -> Result<CertificationRequest, Error> {
-        let signature = signer.sign_as(self.algorithm, self.tbs(), rng)?;
-        self.finish(&signature)
-    }
-
-    fn encode(
-        algorithm: super::SignatureAlgorithm,
-        subject: &Name,
-        key: &AnyPublicKey,
-        extensions: &[Extension],
-    ) -> Self {
-        let info = encode_sequence(
-            &[
-                encode_integer(&[0]),
-                subject.to_der().to_vec(),
-                key.to_spki_der(),
-                attributes(extensions),
-            ]
-            .concat(),
-        );
-        Self { info, algorithm }
-    }
-
-    /// DER CertificationRequestInfo, before hashing.
-    pub fn tbs(&self) -> &[u8] {
-        &self.info
-    }
-
-    fn assemble(self, signature: &[u8]) -> Vec<u8> {
-        encode_sequence(&crate::x509::signed::signed_fields(
-            self.info,
-            &self.algorithm.algorithm_identifier(),
-            signature,
-        ))
-    }
-
-    /// Checks the returned signature against the request's public key and algorithm.
-    pub fn finish(self, signature: &[u8]) -> Result<CertificationRequest, Error> {
-        let request = CertificationRequest::from_der(self.assemble(signature))?;
-        request.verify_self_signed()?;
-        Ok(request)
-    }
-}
-
-/// Tests can deliberately sign malformed requests.
 #[cfg(test)]
 fn sign(
     signer: &CertSigner,
@@ -195,14 +149,13 @@ fn sign(
     extensions: &[Extension],
     rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
-    let request = PreparedRequest::encode(
-        signer.algorithm(),
-        subject,
-        &signer.public_key(),
-        extensions,
-    );
-    let signature = signer.sign_with_rng(request.tbs(), rng)?;
-    Ok(request.assemble(&signature))
+    let info = request_info(subject, &signer.public_key(), extensions);
+    let signature = signer.sign_with_rng(&info, rng)?;
+    Ok(encode_sequence(&super::signed::signed_fields(
+        info,
+        &signer.algorithm_identifier(),
+        &signature,
+    )))
 }
 
 /// Proof of possession for this exact request. The issuer still decides
@@ -275,20 +228,25 @@ impl<'a> VerifiedRequest<'a> {
     }
 }
 
+#[cfg(test)]
 impl CertificationRequest {
-    /// Creates a CSR for `subject`, signed by `signer`. The request's public key
-    /// is the signer's; `dns_names`, when non-empty, are requested as a
-    /// `subjectAltName` via an `extensionRequest` attribute. As in
-    /// [`Certificate::issue_general`](super::Certificate::issue_general) both IPv4 and IPv6 become
-    /// iPAddress entries. DNS names are normalized to ASCII and may start
-    /// with `*.`. Duplicate entries are omitted.
+    pub(crate) fn request_hosts(
+        signer: &CertSigner,
+        subject: &dyn ToName,
+        names: &[&str],
+    ) -> Result<Self, Error> {
+        Self::create(signer, subject, &GeneralName::hosts(names)?)
+    }
+}
+impl CertificationRequest {
+    /// Request exactly these identities, in order.
     pub fn create(
         signer: &CertSigner,
         subject: &dyn ToName,
-        dns_names: &[&str],
+        names: &[GeneralName],
     ) -> Result<Self, Error> {
         // system source: `create_with_rng` takes another
-        Self::create_with_rng(signer, subject, dns_names, &mut OsRng)
+        Self::create_with_rng(signer, subject, names, &mut OsRng)
     }
 
     /// [`create`](Self::create) with a random source of the caller's
@@ -296,14 +254,14 @@ impl CertificationRequest {
     pub fn create_with_rng(
         signer: &CertSigner,
         subject: &dyn ToName,
-        dns_names: &[&str],
+        names: &[GeneralName],
         rng: &mut impl CryptoRng,
     ) -> Result<Self, Error> {
-        let exts = if dns_names.is_empty() {
+        super::ParseLimit::Hosts.check(names.len())?;
+        let exts = if names.is_empty() {
             Vec::new()
         } else {
-            let names = names_from_strings(dns_names, crate::x509::HostInput::Patterns)?;
-            vec![extension::subject_alt_name(&names)?]
+            vec![extension::subject_alt_name(names)?]
         };
         Self::create_with_extensions_and_rng(signer, subject, &exts, rng)
     }
@@ -313,7 +271,7 @@ impl CertificationRequest {
     /// An empty slice yields a CSR with an empty `attributes [0]` field.
     ///
     /// Not signed is what a CA would have to refuse, by the rules of
-    /// [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions):
+    /// [`super::Profile::from_extensions`]:
     /// a subject with a character that its attribute cannot hold or with nothing
     /// but white space, an extension that is there twice, more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows
     /// ([`Error::ExtensionLimit`]), and a `subjectAltName`
@@ -346,24 +304,23 @@ impl CertificationRequest {
     }
 
     /// Validates the subject and extensions as in [`Self::create_with_extensions`].
-    /// Sign [`PreparedRequest::tbs`] with the private key corresponding to
-    /// `subject_key`, using `sig_alg`, then call [`PreparedRequest::finish`].
+    /// Sign [`super::Prepared::tbs`] with the private key corresponding to
+    /// `subject_key`, using `sig_alg`, then call [`super::Prepared::finish`].
     pub fn prepare(
         sig_alg: super::SignatureAlgorithm,
         subject: &dyn ToName,
         subject_key: &AnyPublicKey,
         extensions: &[Extension],
-    ) -> Result<PreparedRequest, Error> {
+    ) -> Result<super::Prepared<Self>, Error> {
         let subject = subject.to_field(NameField::Subject)?;
         subject.check_for_signing(NameField::Subject)?;
         check_extensions(ExtensionsField::Request, extensions)?;
-        crate::x509::signer::check_issuance(sig_alg)?;
-        Ok(PreparedRequest::encode(
+        super::Prepared::new(
+            request_info(&subject, subject_key, extensions),
             sig_alg,
-            &subject,
             subject_key,
-            extensions,
-        ))
+            |fields| Self::from_der(encode_sequence(&fields)),
+        )
     }
 
     /// Reads the structure of all of a request, down to what the next paragraph lists. It is
@@ -540,9 +497,12 @@ mod tests {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("csr.example").with_organization("PC");
-        let csr =
-            CertificationRequest::create(&signer, &subject, &["csr.example", "www.csr.example"])
-                .unwrap();
+        let csr = CertificationRequest::request_hosts(
+            &signer,
+            &subject,
+            &["csr.example", "www.csr.example"],
+        )
+        .unwrap();
 
         // PEM round-trip.
         let pem = csr.to_pem();
@@ -564,7 +524,7 @@ mod tests {
     #[test]
     fn from_pem_rejects_trailing_bytes() {
         let key = ec_signer_key();
-        let csr = CertificationRequest::create(
+        let csr = CertificationRequest::request_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("x"),
             &[],
@@ -582,7 +542,7 @@ mod tests {
     #[test]
     fn csr_version_must_be_zero() {
         let key = ec_signer_key();
-        let csr = CertificationRequest::create(
+        let csr = CertificationRequest::request_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("v"),
             &[],
@@ -618,7 +578,7 @@ mod tests {
     #[test]
     fn tampered_csr_fails() {
         let key = ec_signer_key();
-        let csr = CertificationRequest::create(
+        let csr = CertificationRequest::request_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("x"),
             &[],
@@ -790,15 +750,17 @@ mod tests {
     fn issue(signer: &CertSigner, csr: &CertificationRequest) -> Result<Certificate, Error> {
         let validity = crate::test_dates::validity();
         let issuer = DistinguishedName::common_name("Issuing CA");
-        Certificate::issue_from_csr(
+        Certificate::fixture(
             signer,
             &issuer,
-            csr.verify_self_signed()?
-                .review(crate::x509::DeclaredRole::EndEntity)?
-                .authorize(|_| true)
-                .unwrap(),
-            &validity,
-            7,
+            crate::x509::Profile::from_request(
+                csr.verify_self_signed()?
+                    .review(crate::x509::DeclaredRole::EndEntity)?
+                    .authorize(|_| true)
+                    .unwrap(),
+                &validity,
+                7,
+            ),
         )
     }
 
@@ -846,7 +808,8 @@ mod tests {
             assert_eq!(issued.critical, critical);
         }
         let hosts = ["10.0.0.1", "host.example"];
-        let csr = CertificationRequest::create(&signer, &DistinguishedName::new(), &hosts).unwrap();
+        let csr = CertificationRequest::request_hosts(&signer, &DistinguishedName::new(), &hosts)
+            .unwrap();
         assert_eq!(
             csr.requested_alt_names().unwrap(),
             [GeneralName::Ip([10, 0, 0, 1].into()), dns("host.example")]
@@ -862,7 +825,8 @@ mod tests {
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("x").to_name().unwrap();
         for bad in ["", " ", "a..b", "a.*.example", "10.1", "010.0.0.1"] {
-            let refused = CertificationRequest::create(&signer, &subject, &["a.example", bad]);
+            let refused =
+                CertificationRequest::request_hosts(&signer, &subject, &["a.example", bad]);
             assert_eq!(refused, Err(Error::Malformed(Fault::HostName)), "{bad:?}");
         }
         let san = |entries: &[Vec<u8>]| Extension {
@@ -929,10 +893,10 @@ mod tests {
         let blank = Name::from_der(&blank).unwrap();
         let hosts = ["a.example"];
         assert_eq!(
-            CertificationRequest::create(&signer, &blank, &hosts),
+            CertificationRequest::request_hosts(&signer, &blank, &hosts),
             Err(NameField::Subject.breaks(NameRule::Blank))
         );
-        let names = names_from_strings(hosts, crate::x509::HostInput::Patterns).unwrap();
+        let names = GeneralName::hosts(hosts).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
         let csr = CertificationRequest::from_der(
             sign(
@@ -1101,13 +1065,13 @@ mod tests {
     fn a_subject_that_no_reader_takes_is_not_signed() {
         let key = ec_signer_key();
         let create = |subject: &DistinguishedName| {
-            CertificationRequest::create(&CertSigner::Ecdsa(&key), subject, &[])
+            CertificationRequest::request_hosts(&CertSigner::Ecdsa(&key), subject, &[])
         };
         let name = DistinguishedName::common_name;
         for subject in [
             name("two\nlines"),
             name("x").with_country("Ø"),
-            name("x").with_email_address("a@bücher.example"),
+            name("x").with_email_address("a@bücher.example".into()),
         ] {
             assert!(create(&subject).is_err(), "{subject:?}");
         }
@@ -1149,7 +1113,7 @@ mod tests {
     #[test]
     fn csr_empty_extension_requests() {
         let key = ec_signer_key();
-        let csr = CertificationRequest::create(
+        let csr = CertificationRequest::request_hosts(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("x"),
             &[],
@@ -1173,7 +1137,7 @@ mod tests {
             straumr_crypto::hash::HashId::Sha512,
         ] {
             let signer = CertSigner::RsaPss(&key, hash);
-            let csr = CertificationRequest::create(
+            let csr = CertificationRequest::request_hosts(
                 &signer,
                 &DistinguishedName::common_name("pss.example"),
                 &["pss.example"],
@@ -1202,17 +1166,19 @@ mod tests {
             let ca_signer = CertSigner::Ecdsa(&ca_key);
             let ca_name = DistinguishedName::common_name("Issuing CA");
             let validity = crate::test_dates::validity();
-            let cert = Certificate::issue_from_csr(
+            let cert = Certificate::fixture(
                 &ca_signer,
                 &ca_name,
-                csr.verify_self_signed()
-                    .unwrap()
-                    .review(crate::x509::DeclaredRole::EndEntity)
-                    .unwrap()
-                    .authorize(|_| true)
-                    .unwrap(),
-                &validity,
-                7,
+                crate::x509::Profile::from_request(
+                    csr.verify_self_signed()
+                        .unwrap()
+                        .review(crate::x509::DeclaredRole::EndEntity)
+                        .unwrap()
+                        .authorize(|_| true)
+                        .unwrap(),
+                    &validity,
+                    7,
+                ),
             )
             .unwrap();
             cert.verify_signature_with(&ca_signer.public_key()).unwrap();
@@ -1266,18 +1232,20 @@ mod tests {
         .unwrap();
         let validity = crate::test_dates::validity();
         let issuer = DistinguishedName::common_name("Issuing CA");
-        let cert = Certificate::issue_from_csr(
+        let cert = Certificate::fixture(
             &signer,
             &issuer,
-            request
-                .verify_self_signed()
-                .unwrap()
-                .review(crate::x509::DeclaredRole::EndEntity)
-                .unwrap()
-                .authorize(|_| true)
-                .unwrap(),
-            &validity,
-            7,
+            crate::x509::Profile::from_request(
+                request
+                    .verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
+                &validity,
+                7,
+            ),
         )
         .unwrap();
         assert_eq!(cert.subject_der().as_bytes(), subject);
@@ -1293,7 +1261,7 @@ mod tests {
     fn ca_issues_from_csr() {
         // EC subject requests; RSA CA would also work, but keep it all-EC here.
         let subj_key = ec_signer_key();
-        let csr = CertificationRequest::create(
+        let csr = CertificationRequest::request_hosts(
             &CertSigner::Ecdsa(&subj_key),
             &DistinguishedName::common_name("leaf.example"),
             &["leaf.example"],
@@ -1321,17 +1289,19 @@ mod tests {
                 .authorize(approves)
                 .is_none()
         );
-        let cert = Certificate::issue_from_csr(
+        let cert = Certificate::fixture(
             &ca_signer,
             &ca_name,
-            csr.verify_self_signed()
-                .unwrap()
-                .review(crate::x509::DeclaredRole::EndEntity)
-                .unwrap()
-                .authorize(approves)
-                .unwrap(),
-            &validity,
-            7,
+            crate::x509::Profile::from_request(
+                csr.verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(approves)
+                    .unwrap(),
+                &validity,
+                7,
+            ),
         )
         .unwrap();
 
@@ -1355,7 +1325,8 @@ mod tests {
         let key = ec_signer_key();
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("trail.example");
-        let csr = CertificationRequest::create(&signer, &subject, &["trail.example"]).unwrap();
+        let csr =
+            CertificationRequest::request_hosts(&signer, &subject, &["trail.example"]).unwrap();
 
         let mut der = csr.to_der().to_vec();
         // Append a stray byte; self-signature still verifies if the

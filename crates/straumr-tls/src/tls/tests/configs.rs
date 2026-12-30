@@ -555,7 +555,7 @@ fn a_server_refuses_an_unsuccessful_or_damaged_ocsp_response() {
 /// versions of the server cannot.
 #[test]
 fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
-    use crate::x509::{Certificate, OcspResponseBuilder};
+    use crate::x509::{Certificate, ResponseData};
     use straumr_crypto::der::{encode_octet_string, encode_sequence};
 
     let own = ServerIdentity::new(ecdsa(CurveId::P384));
@@ -576,7 +576,7 @@ fn an_ocsp_response_is_held_to_the_versions_that_send_it() {
     let signer = CertSigner::Ecdsa(&key);
     let cert = Certificate::from_der(self_signed(&signer, &validity())).unwrap();
     let from = crate::x509::Time::utc(2030, 1, 1, 0, 0, 0);
-    let response = OcspResponseBuilder::good(&cert, &cert, from, None)
+    let response = ResponseData::good(&cert, &cert, from, None)
         .unwrap()
         .embed(encode_sequence(&encode_octet_string(&[0; 1 << 16])))
         .sign(&signer)

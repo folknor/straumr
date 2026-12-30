@@ -24,7 +24,7 @@ use crate::tls::{
 };
 use crate::tls::{PrivateAuthentication as Auth, PrivateExchange as Exchange};
 use crate::x509::{
-    CertSigner, Certificate, DistinguishedName, Extension, OcspResponseBuilder, SignatureAlgorithm,
+    CertSigner, Certificate, DistinguishedName, Extension, ResponseData, SignatureAlgorithm,
     extension, oid,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
@@ -919,8 +919,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         let strict = matches!(policy, NoAuth | NoCurve256 | Private);
         let leaf = Party::new("leaf", if policy == NoAuth { Rsa } else { P384 });
         let certificate = cert(ca.leaf(&leaf));
-        let good =
-            || OcspResponseBuilder::good(&certificate, &cert(root.clone()), now(), None).unwrap();
+        let good = || ResponseData::good(&certificate, &cert(root.clone()), now(), None).unwrap();
         let mut cases = Vec::new();
         for kind in KINDS {
             let responder = Party::new("responder", kind);

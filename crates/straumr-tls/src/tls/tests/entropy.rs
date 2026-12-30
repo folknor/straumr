@@ -161,7 +161,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut kg).unwrap();
     let name = DistinguishedName::common_name("rng.example");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,

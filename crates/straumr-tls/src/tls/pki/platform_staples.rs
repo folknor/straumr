@@ -4,7 +4,8 @@ use super::revocation::{Pair, Staple};
 use super::search::SignatureWork;
 use super::{Judgement, Presentation};
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::{Error, OcspCertStatus, OcspCheckOptions, OcspError, ocsp::OcspCheckError};
+use crate::tls::{OcspCheckError, OcspCheckOptions};
+use crate::x509::{Error, OcspCertStatus, OcspError};
 use alloc::collections::BTreeMap;
 use straumr_diagnostics::StapleRejection;
 

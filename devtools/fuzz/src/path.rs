@@ -22,8 +22,8 @@ use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
 use straumr_tls::{
     tls::{CertificatePolicy, CertificateReason, RootCertStore},
     x509::{
-        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, KeyUsageBits,
-        PolicyOid, SerialNumber,
+        CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName, Issuer,
+        KeyUsageBits, PolicyOid, Profile, SerialNumber, Subtree,
         extension::{
             basic_constraints, certificate_policies, extended_key_usage, inhibit_any_policy,
             key_usage, name_constraints, policy_constraints, policy_mappings, subject_alt_name,
@@ -150,33 +150,41 @@ fn ladder(rungs: u8, der: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         return None;
     };
     let (leaf, authority) = (read(leaf)?, read(authority)?);
-    let extensions = authority.extensions();
-    let (mut signer, mut above) = (key_of(&anchor)?, anchor.subject());
+    let extras = |cert: &Certificate| {
+        cert.extensions()
+            .into_iter()
+            .filter(|e| {
+                e.oid != oid::SUBJECT_KEY_IDENTIFIER && e.oid != oid::AUTHORITY_KEY_IDENTIFIER
+            })
+            .collect::<Vec<_>>()
+    };
+    let extensions = extras(&authority);
+    let mut issuer = Issuer::from_certificate(&anchor, CertSigner::Ecdsa(key_of(&anchor)?)).ok()?;
     let mut made = Vec::new();
     for rung in 1..=rungs {
         let name = DistinguishedName::common_name(&format!("Rung {rung}"));
-        let cert = Certificate::issue_with_extensions(
-            &CertSigner::Ecdsa(signer),
-            &above,
-            &name,
-            &fixtures::public(&KEYS.responder),
-            &fixtures::validity(),
-            u64::from(rung),
-            &extensions,
-        );
-        made.push(cert.ok()?.to_der().to_vec());
-        (signer, above) = (&KEYS.responder, name.to_name().ok()?);
+        let cert = issuer
+            .issue(Profile::from_extensions(
+                &name,
+                &fixtures::public(&KEYS.responder),
+                &fixtures::validity(),
+                u64::from(rung),
+                &extensions,
+            ))
+            .ok()?;
+        made.push(cert.to_der().to_vec());
+        issuer = Issuer::from_certificate(&cert, CertSigner::Ecdsa(&KEYS.responder)).ok()?;
     }
-    let leaf = Certificate::issue_with_extensions(
-        &CertSigner::Ecdsa(signer),
-        &above,
-        &leaf.subject(),
-        &fixtures::public(&KEYS.leaf),
-        &fixtures::validity(),
-        99,
-        &leaf.extensions(),
-    );
-    made.push(leaf.ok()?.to_der().to_vec());
+    let leaf = issuer
+        .issue(Profile::from_extensions(
+            &leaf.subject(),
+            &fixtures::public(&KEYS.leaf),
+            &fixtures::validity(),
+            99,
+            &extras(&leaf),
+        ))
+        .ok()?;
+    made.push(leaf.to_der().to_vec());
     made.reverse();
     Some(made)
 }
@@ -234,6 +242,8 @@ fn change_extension(der: &mut Vec<u8>, rng: &mut Rng) -> bool {
     let mut changed = || {
         let (cert, by) = (read(at)?, read(by)?);
         let mut extensions = cert.extensions();
+        // The replacement issuer supplies its own identifier.
+        extensions.retain(|e| e.oid != oid::AUTHORITY_KEY_IDENTIFIER);
         if rng.below(6) == 0 && !extensions.is_empty() {
             drop(extensions.remove(rng.below(extensions.len())));
         } else {
@@ -249,16 +259,27 @@ fn change_extension(der: &mut Vec<u8>, rng: &mut Rng) -> bool {
         } else {
             cert.issuer()
         };
-        // Whoever signs in the end is found by the name.
-        let new = Certificate::issue_with_extensions(
-            &CertSigner::Ecdsa(&KEYS.ca),
-            &issuer,
-            &cert.subject(),
-            cert.decoded_key(),
-            &fixtures::validity(),
-            cert.serial_number(),
-            &extensions,
-        );
+        let signer = CertSigner::Ecdsa(&KEYS.ca);
+        let root = Issuer::self_signed(
+            signer,
+            Profile::new(
+                &issuer,
+                &signer.public_key(),
+                &fixtures::validity(),
+                1,
+                DeclaredRole::Ca { path_len: None },
+            ),
+        )
+        .ok()?;
+        let new = Issuer::from_certificate(&root, signer)
+            .ok()?
+            .issue(Profile::from_extensions(
+                &cert.subject(),
+                cert.decoded_key(),
+                &fixtures::validity(),
+                cert.serial_number(),
+                &extensions,
+            ));
         Some(new.ok()?.to_der().to_vec())
     };
     let Some(new) = changed() else {
@@ -306,17 +327,15 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
         9 => {
             let some = |rng: &mut Rng| -> Vec<_> {
                 let count = rng.below(3);
-                (0..count).map(|_| some_name(rng, true)).collect()
+                (0..count).map(|_| some_base(rng)).collect()
             };
             name_constraints(straumr_tls::x509::ConstraintSet {
-                permitted: &straumr_tls::x509::Subtree::from_names(&some(rng)),
-                excluded: &straumr_tls::x509::Subtree::from_names(&some(rng)),
+                permitted: &some(rng),
+                excluded: &some(rng),
             })
         }
         10 => {
-            let names: Vec<_> = (0..1 + rng.below(3))
-                .map(|_| some_name(rng, false))
-                .collect();
+            let names: Vec<_> = (0..1 + rng.below(3)).map(|_| some_name(rng)).collect();
             subject_alt_name(&names)
         }
         _ => match rng.below(5) {
@@ -331,27 +350,40 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
 }
 
 /// One of a few that are within each other, as a constraint or as what a certificate is for.
-fn some_name(rng: &mut Rng, constraint: bool) -> GeneralName {
-    const HOSTS: [&str; 6] = [
-        "fuzz.example",
-        "a.fuzz.example",
-        "b.a.fuzz.example",
-        "A.Fuzz.Example.",
-        "other.example",
-        "example",
-    ];
+fn some_base(rng: &mut Rng) -> Subtree {
     let host = HOSTS[rng.below(HOSTS.len())];
     let dot = if rng.below(3) == 0 { "." } else { "" };
-    match (rng.below(6), constraint) {
-        (0 | 1, true) => GeneralName::Dns(format!("{dot}{host}")),
-        (0, false) => GeneralName::Dns(format!("*.{host}")),
-        (1, false) => GeneralName::Dns(host.into()),
-        (2, true) if dot.is_empty() => GeneralName::Email(format!("a@{host}")),
-        (2, true) => GeneralName::Email(format!("{dot}{host}")),
-        (2, false) => GeneralName::Email(format!("{}@{host}", ["a", "b"][rng.below(2)])),
-        (3, true) => GeneralName::Uri(format!("{dot}{host}")),
-        (3, false) => GeneralName::Uri(format!("https://{host}/")),
-        (4, _) => GeneralName::Ip([192, 0, 2, if rng.below(2) == 0 { 1 } else { 2 }].into()),
+    match rng.below(6) {
+        0 | 1 => Subtree::Dns(straumr_tls::x509::DnsBase::parse(&format!("{dot}{host}")).unwrap()),
+        2 if dot.is_empty() => {
+            Subtree::Email(straumr_tls::x509::EmailBase::parse(&format!("a@{host}")).unwrap())
+        }
+        2 => Subtree::Email(straumr_tls::x509::EmailBase::parse(&format!("{dot}{host}")).unwrap()),
+        3 => Subtree::UriHost(straumr_tls::x509::UriBase::parse(&format!("{dot}{host}")).unwrap()),
+        kind => Subtree::try_from(&other_name(rng, kind)).unwrap(),
+    }
+}
+const HOSTS: [&str; 6] = [
+    "fuzz.example",
+    "a.fuzz.example",
+    "b.a.fuzz.example",
+    "A.Fuzz.Example.",
+    "other.example",
+    "example",
+];
+fn some_name(rng: &mut Rng) -> GeneralName {
+    let host = HOSTS[rng.below(HOSTS.len())];
+    match rng.below(6) {
+        0 => GeneralName::dns(&format!("*.{host}")).unwrap(),
+        1 => GeneralName::dns(host).unwrap(),
+        2 => GeneralName::email(&format!("{}@{host}", ["a", "b"][rng.below(2)])).unwrap(),
+        3 => GeneralName::uri(&format!("https://{host}/")).unwrap(),
+        kind => other_name(rng, kind),
+    }
+}
+fn other_name(rng: &mut Rng, kind: usize) -> GeneralName {
+    match kind {
+        4 => GeneralName::Ip([192, 0, 2, if rng.below(2) == 0 { 1 } else { 2 }].into()),
         _ => {
             let name = if rng.below(2) == 0 {
                 DistinguishedName::common_name("fuzz.example").with_organization("Fuzz")
@@ -392,18 +424,30 @@ fn server() -> Party {
 
 impl Party {
     fn issue(&self, subject: &Self, serial: u64, extensions: &[Extension]) -> Vec<u8> {
-        Certificate::issue_with_extensions(
-            &CertSigner::Ecdsa(self.key),
-            &self.name,
-            &subject.name,
-            &fixtures::public(subject.key),
-            &fixtures::validity(),
-            SerialNumber::from_magnitude(&serial.to_be_bytes()),
-            extensions,
+        let signer = CertSigner::Ecdsa(self.key);
+        let ca = Issuer::self_signed(
+            signer,
+            Profile::new(
+                &self.name,
+                &signer.public_key(),
+                &fixtures::validity(),
+                1,
+                DeclaredRole::Ca { path_len: None },
+            ),
         )
-        .unwrap()
-        .to_der()
-        .to_vec()
+        .unwrap();
+        Issuer::from_certificate(&ca, signer)
+            .unwrap()
+            .issue(Profile::from_extensions(
+                &subject.name,
+                &fixtures::public(subject.key),
+                &fixtures::validity(),
+                SerialNumber::from_magnitude(&serial.to_be_bytes()),
+                extensions,
+            ))
+            .unwrap()
+            .to_der()
+            .to_vec()
     }
 }
 
@@ -430,7 +474,7 @@ fn serving(more: &[Extension]) -> Vec<Extension> {
 }
 
 fn host() -> Extension {
-    subject_alt_name(&[GeneralName::Dns("fuzz.example".into())]).unwrap()
+    subject_alt_name(&[GeneralName::dns("fuzz.example").unwrap()]).unwrap()
 }
 
 /// The input for a root, an authority and a server with these extensions beside the usual.
@@ -465,27 +509,27 @@ fn seeds() -> Vec<Seed> {
         .unwrap()
     };
     let limits = name_constraints(straumr_tls::x509::ConstraintSet {
-        permitted: &straumr_tls::x509::Subtree::from_names(&[
-            GeneralName::Dns("fuzz.example".into()),
-            GeneralName::Email("fuzz.example".into()),
-            GeneralName::Uri(".fuzz.example".into()),
-            GeneralName::Ip([192, 0, 2, 1].into()),
+        permitted: &[
+            Subtree::Dns(straumr_tls::x509::DnsBase::parse("fuzz.example").unwrap()),
+            Subtree::Email(straumr_tls::x509::EmailBase::parse("fuzz.example").unwrap()),
+            Subtree::UriHost(straumr_tls::x509::UriBase::parse(".fuzz.example").unwrap()),
+            Subtree::Ip(straumr_tls::x509::IpSubtree::new([192, 0, 2, 1].into(), 32).unwrap()),
             directory("fuzz"),
-        ]),
-        excluded: &straumr_tls::x509::Subtree::from_names(&[
-            GeneralName::Dns("no.fuzz.example".into()),
-            GeneralName::Email("b@fuzz.example".into()),
-            GeneralName::Uri("no.fuzz.example".into()),
-            GeneralName::Ip([192, 0, 2, 2].into()),
+        ],
+        excluded: &[
+            Subtree::Dns(straumr_tls::x509::DnsBase::parse("no.fuzz.example").unwrap()),
+            Subtree::Email(straumr_tls::x509::EmailBase::parse("b@fuzz.example").unwrap()),
+            Subtree::UriHost(straumr_tls::x509::UriBase::parse("no.fuzz.example").unwrap()),
+            Subtree::Ip(straumr_tls::x509::IpSubtree::new([192, 0, 2, 2].into(), 32).unwrap()),
             directory("Other"),
-        ]),
+        ],
     })
     .unwrap();
     let names = |host: &str| {
         subject_alt_name(&[
-            GeneralName::Dns(host.into()),
-            GeneralName::Email("a@fuzz.example".into()),
-            GeneralName::Uri("https://a.fuzz.example/".into()),
+            GeneralName::dns(host).unwrap(),
+            GeneralName::email("a@fuzz.example").unwrap(),
+            GeneralName::uri("https://a.fuzz.example/").unwrap(),
             GeneralName::Ip([192, 0, 2, 1].into()),
         ])
         .unwrap()
@@ -645,9 +689,9 @@ fn seeds() -> Vec<Seed> {
     ]
 }
 
-fn directory(organization: &str) -> GeneralName {
+fn directory(organization: &str) -> Subtree {
     let name = DistinguishedName::new().with_organization(organization);
-    GeneralName::DirectoryName(name.to_name().unwrap())
+    Subtree::Directory(name.to_name().unwrap())
 }
 
 /// A server whose own certificate, by `issuer`, is the anchor. Maybe it could issue as well.

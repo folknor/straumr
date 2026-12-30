@@ -3,6 +3,7 @@ use super::*;
 use crate::signature_registry::{self, AlgorithmId, SignaturePolicy, Use, find_by_oid};
 use crate::test_util::FixtureDrbg;
 use crate::tls::{CertificatePolicy, CertificateReason, CrlStore, RootCertStore, StoreError};
+use crate::tls::{OcspCheckError, OcspCheckOptions};
 use straumr_crypto::der::{
     encode_bit_string, encode_context, encode_integer, encode_octet_string, encode_sequence,
     pem_encode,
@@ -174,11 +175,17 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
         let make = Certificate::loopback_mldsa_with_rng;
         assert!(matches!(
             make(set, &validity(), &[], &mut LastDraw(0)),
-            Err(Error::Entropy(RngError::Unavailable))
+            Err(super::IssueError::Invalid(Error::Entropy(
+                RngError::Unavailable
+            )))
         ));
-        let (cert, key) =
-            Certificate::loopback_mldsa_with_rng(set, &validity(), &["host.test"], &mut rng())
-                .unwrap();
+        let (cert, key) = Certificate::loopback_mldsa_with_rng(
+            set,
+            &validity(),
+            &[crate::tls::ReferenceName::parse("host.test").unwrap()],
+            &mut rng(),
+        )
+        .unwrap();
         cert.verify_signature_with(&AnyPublicKey::MlDsa(key.public_key().clone()))
             .unwrap();
         assert_eq!(cert.subject_alt_names(), ["host.test"]);
@@ -198,14 +205,23 @@ fn loopback_identities_are_for_a_time_that_comes() {
     let set = ParameterSet::MlDsa44;
     let never = || Validity::new(Time::from_unix(2), Time::from_unix(1));
     assert!(matches!(
-        never().and_then(|v| Certificate::loopback_server_with_rng(&v, &[], &mut Untouched)),
-        Err(Error::Malformed(Fault::ValidityOrder))
+        never()
+            .map_err(super::IssueError::from)
+            .and_then(|v| Certificate::loopback_server_with_rng(&v, &[], &mut Untouched)),
+        Err(super::IssueError::Invalid(Error::Malformed(
+            Fault::ValidityOrder
+        )))
     ));
     assert!(matches!(
-        never().and_then(|v| Certificate::loopback_mldsa_with_rng(set, &v, &[], &mut Untouched)),
-        Err(Error::Malformed(Fault::ValidityOrder))
+        never()
+            .map_err(super::IssueError::from)
+            .and_then(|v| Certificate::loopback_mldsa_with_rng(set, &v, &[], &mut Untouched)),
+        Err(super::IssueError::Invalid(Error::Malformed(
+            Fault::ValidityOrder
+        )))
     ));
-    let extras = ["host.test", "::1", "127.0.0.1"];
+    let extras = ["host.test", "::1", "127.0.0.1"]
+        .map(|name| crate::tls::ReferenceName::parse(name).unwrap());
     for names in [&[][..], &extras[..]] {
         let (ec, _) =
             Certificate::loopback_server_with_rng(&validity(), names, &mut rng()).unwrap();
@@ -240,7 +256,7 @@ fn mixed_issuance_and_revocation() {
         let ml = CertSigner::MlDsa(&private);
         let policy = SignaturePolicy::private().permit(id);
         for (issuer, subject) in [(&ml, &ec), (&ec, &ml)] {
-            let root = Certificate::self_signed_general(
+            let root = Certificate::fixture_self_hosts(
                 issuer,
                 &ca,
                 &validity(),
@@ -249,18 +265,20 @@ fn mixed_issuance_and_revocation() {
                 &[],
             )
             .unwrap();
-            let csr = CertificationRequest::create(subject, &ee, &["host.test"]).unwrap();
-            let leaf = Certificate::issue_from_csr(
+            let csr = CertificationRequest::request_hosts(subject, &ee, &["host.test"]).unwrap();
+            let leaf = Certificate::fixture(
                 issuer,
                 &ca,
-                csr.verify_self_signed()
-                    .unwrap()
-                    .review(crate::x509::DeclaredRole::EndEntity)
-                    .unwrap()
-                    .authorize(|_| true)
-                    .unwrap(),
-                &validity(),
-                2,
+                crate::x509::Profile::from_request(
+                    csr.verify_self_signed()
+                        .unwrap()
+                        .review(crate::x509::DeclaredRole::EndEntity)
+                        .unwrap()
+                        .authorize(|_| true)
+                        .unwrap(),
+                    &validity(),
+                    2,
+                ),
             )
             .unwrap();
             let mut roots = RootCertStore::new();
@@ -271,7 +289,7 @@ fn mixed_issuance_and_revocation() {
             let verifier = verifier.with_signature_policy(policy.clone()).unwrap();
             verifier.verify_server_path(&chain, &now).unwrap();
             let mut builder =
-                CrlBuilder::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
+                CrlFixture::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
             builder.revoke(crate::x509::SerialNumber::from_magnitude(&[2]), now, None);
             let crl = builder.sign(issuer).unwrap();
             crl.verify_signature_with(&issuer.public_key()).unwrap();
@@ -283,23 +301,26 @@ fn mixed_issuance_and_revocation() {
                 .unwrap_err();
             assert_eq!(error.reason(), &CertificateReason::Revoked);
             let options = OcspCheckOptions::new(&policy, &now);
-            let response = || OcspResponseBuilder::good(&leaf, &root, now, None).unwrap();
+            let response = || ResponseData::good(&leaf, &root, now, None).unwrap();
             let good = response().sign(issuer).unwrap();
             assert_eq!(
-                good.check_for_cert_with_options(&leaf, &root, &options),
+                good.check_for_cert_with_options(&leaf, &root, &options)
+                    .map(crate::tls::VerifiedStaple::into_status),
                 Ok(OcspCertStatus::Good)
             );
-            let responder = Certificate::issue_with_extensions(
+            let responder = Certificate::fixture(
                 issuer,
                 &ca,
-                &ee,
-                &subject.public_key(),
-                &validity(),
-                3,
-                &[
-                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
-                    extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-                ],
+                Ok(crate::x509::Profile::from_extensions(
+                    &ee,
+                    &subject.public_key(),
+                    &validity(),
+                    3,
+                    &[
+                        extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+                        extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                    ],
+                )),
             )
             .unwrap();
             let delegated = response()
@@ -307,13 +328,21 @@ fn mixed_issuance_and_revocation() {
                 .sign(subject)
                 .unwrap();
             assert_eq!(
-                delegated.check_for_cert_with_options(&leaf, &root, &options),
+                delegated
+                    .check_for_cert_with_options(&leaf, &root, &options)
+                    .map(crate::tls::VerifiedStaple::into_status),
                 Ok(OcspCertStatus::Good)
             );
-            assert!(delegated.check_for_cert(&leaf, &root, &now).is_err());
+            assert!(
+                delegated
+                    .check_for_cert(&leaf, &root, &now)
+                    .map(crate::tls::VerifiedStaple::into_status)
+                    .is_err()
+            );
             assert_eq!(
                 delegated
-                    .verify_signature_with_policy(&subject.public_key(), &SignaturePolicy::empty()),
+                    .verify_signature_with_policy(&subject.public_key(), &SignaturePolicy::empty())
+                    .map_err(OcspCheckError::from),
                 Err(OcspCheckError::SignaturePolicy)
             );
         }
@@ -334,14 +363,8 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         ]
     };
     let legal = Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN;
-    let root = Certificate::self_signed_with_extensions(
-        &issuer,
-        &name,
-        &validity(),
-        1,
-        &extensions(legal),
-    )
-    .unwrap();
+    let root =
+        Certificate::fixture_self(&issuer, &name, &validity(), 1, &extensions(legal)).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der()).unwrap();
     let policy = SignaturePolicy::empty().permit(AlgorithmId::MlDsa44);
@@ -358,19 +381,21 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
         let exts = extensions(legal | bits);
         let expected = Error::Malformed(Fault::MlDsaKeyUsage);
         assert_eq!(
-            Certificate::self_signed_with_extensions(&issuer, &name, &validity(), 1, &exts),
+            Certificate::fixture_self(&issuer, &name, &validity(), 1, &exts),
             Err(expected)
         );
         // The subject key governs this even when the issuer uses ECDSA.
         let public = issuer.public_key();
-        let prepared = Certificate::prepare(
+        let prepared = Certificate::fixture_tbs(
             SignatureAlgorithm::Ecdsa(straumr_crypto::hash::HashId::Sha384),
             &name,
-            &name,
-            &public,
-            &validity(),
-            1,
-            &exts,
+            Ok(crate::x509::Profile::from_extensions(
+                &name,
+                &public,
+                &validity(),
+                1,
+                &exts,
+            )),
         );
         assert_eq!(prepared.err(), Some(expected));
         let bad = Certificate::fixture_with_extensions(
@@ -417,7 +442,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
     ] {
         let extensions = core::slice::from_ref(&unreadable);
         assert_eq!(
-            Certificate::self_signed_with_extensions(&issuer, &ca, &validity(), 1, extensions),
+            Certificate::fixture_self(&issuer, &ca, &validity(), 1, extensions),
             Err(Error::Malformed(Fault::KeyUsageBits))
         );
         let root = Certificate::fixture_with_extensions(
@@ -431,9 +456,18 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
         );
         assert_eq!(root.key_usage(), Err(Error::Malformed(Fault::KeyUsageBits)));
         let public = AnyPublicKey::Ecdsa(leaf_key.public_key());
-        let leaf =
-            Certificate::issue_with_extensions(&issuer, &ca, &ee, &public, &validity(), 2, &[])
-                .unwrap();
+        let leaf = Certificate::fixture(
+            &issuer,
+            &ca,
+            Ok(crate::x509::Profile::from_extensions(
+                &ee,
+                &public,
+                &validity(),
+                2,
+                &[],
+            )),
+        )
+        .unwrap();
 
         assert_eq!(
             Certificate::from_der(root.to_der().to_vec()),
@@ -460,7 +494,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
     let public = signer.public_key();
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("leaf");
-    let root = Certificate::self_signed_general(
+    let root = Certificate::fixture_self_hosts(
         &signer,
         &ca,
         &validity(),
@@ -503,13 +537,24 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         ),
     ] {
         let alg = SignatureAlgorithm::MlDsa(set);
-        let cert = Certificate::prepare(alg, &ca, &ee, &public, &validity(), 2, &[]).unwrap();
+        let cert = Certificate::fixture_tbs(
+            alg,
+            &ca,
+            Ok(crate::x509::Profile::from_extensions(
+                &ee,
+                &public,
+                &validity(),
+                2,
+                &[],
+            )),
+        )
+        .unwrap();
         let sig = sign(cert.tbs(), change);
         let leaf = cert.finish(&sig).unwrap();
         let result = verifier.verify_server_path(&[leaf.to_der().to_vec()], &now);
         assert_eq!(result.err().map(|err| err.reason().clone()), reason);
 
-        let list = CrlBuilder::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
+        let list = CrlFixture::new(&ca, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
             .unwrap()
             .prepare(alg, &crate::x509::KeyIdentifier::from_bytes(&[1]).unwrap())
             .unwrap();
@@ -517,7 +562,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         let crl = list.finish(&sig).unwrap();
         assert_eq!(crl.verify_signature_with(&public).is_ok(), reason.is_none());
 
-        let response = OcspResponseBuilder::good(&leaf, &root, now, None)
+        let response = ResponseData::good(&leaf, &root, now, None)
             .unwrap()
             .prepare(alg)
             .unwrap();

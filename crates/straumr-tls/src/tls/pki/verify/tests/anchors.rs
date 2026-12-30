@@ -16,49 +16,59 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
     let other_ca_name = DistinguishedName::common_name("AAA Certificate Services");
 
     // The transit CA is issued by the trusted root.
-    let transit = Certificate::issue(
-        &root_key,
+    let transit = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        &transit_name,
-        other_key.public_key(),
-        &validity(),
-        2,
-        crate::x509::DeclaredRole::Ca { path_len: None },
+        crate::x509::Profile::new(
+            &transit_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     // The leaf is issued by the transit CA (signed with other_key, whose
     // public half is the transit CA's subject key).
-    let leaf = Certificate::issue(
-        &other_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&other_key),
         &transit_name,
-        &leaf_name,
-        other_key.public_key(),
-        &validity(),
-        3,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((other_key.public_key()).clone()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     // A cross-signed copy of the root: subject = root_name, but ISSUED BY a
     // different CA ("AAA Certificate Services") that is not in our store.
     // Its own signature therefore cannot anchor.
-    let cross_root = Certificate::issue(
-        &other_key,
+    let cross_root = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&other_key),
         &other_ca_name,
-        &root_name,
-        root_key.public_key(),
-        &validity(),
-        4,
-        crate::x509::DeclaredRole::Ca { path_len: None },
+        crate::x509::Profile::new(
+            &root_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((root_key.public_key()).clone()),
+            &validity(),
+            4,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
     // Trust only the SSL.com root.
-    let real_root = Certificate::self_signed(
-        &root_key,
+    let real_root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -98,29 +108,35 @@ fn ignores_expired_root_supplied_above_anchor() {
     let int_name = DistinguishedName::common_name("Intermediate");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let intermediate = Certificate::issue(
-        &root_key,
+    let intermediate = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        &int_name,
-        int_key.public_key(),
-        &validity(),
-        2,
-        crate::x509::DeclaredRole::Ca { path_len: None },
+        crate::x509::Profile::new(
+            &int_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &int_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&int_key),
         &int_name,
-        &leaf_name,
-        int_key.public_key(),
-        &validity(),
-        3,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     // An expired self-signed root with the same name + key as the anchor.
-    let expired_root = Certificate::self_signed(
-        &root_key,
+    let expired_root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
         &Validity::new(
             Time::utc(2020, 1, 1, 0, 0, 0),
@@ -129,17 +145,19 @@ fn ignores_expired_root_supplied_above_anchor() {
         .unwrap(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
 
     // Trust the (valid) root; the chain carries the expired copy above the
     // anchor link.
-    let valid_root = Certificate::self_signed(
-        &root_key,
+    let valid_root = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -186,24 +204,30 @@ fn anchors_at_trusted_intermediate() {
     let int_name = DistinguishedName::common_name("Intermediate");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let intermediate = Certificate::issue(
-        &root_key,
+    let intermediate = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&root_key),
         &root_name,
-        &int_name,
-        int_key.public_key(),
-        &validity(),
-        2,
-        crate::x509::DeclaredRole::Ca { path_len: None },
+        crate::x509::Profile::new(
+            &int_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
-    let leaf = Certificate::issue(
-        &int_key,
+    let leaf = Certificate::fixture(
+        &crate::x509::CertSigner::Rsa(&int_key),
         &int_name,
-        &leaf_name,
-        int_key.public_key(),
-        &validity(),
-        3,
-        crate::x509::DeclaredRole::EndEntity,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &straumr_crypto::keys::AnyPublicKey::Rsa((int_key.public_key()).clone()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
 
@@ -256,25 +280,21 @@ fn anchor_self_constraints_are_honoured() {
         let int_signer = CertSigner::Ecdsa(&int_key);
         let root_name = DistinguishedName::common_name("anchor-root");
         let int_name = DistinguishedName::common_name("anchor-intermediate");
-        let root = Certificate::self_signed_with_extensions(
+        let root =
+            Certificate::fixture_self(&root_signer, &root_name, &validity(), 1, root_exts).unwrap();
+        let int = Certificate::fixture(
             &root_signer,
             &root_name,
-            &validity(),
-            1,
-            root_exts,
-        )
-        .unwrap();
-        let int = Certificate::issue_with_extensions(
-            &root_signer,
-            &root_name,
-            &int_name,
-            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
-            &validity(),
-            2,
-            &[
-                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-            ],
+            Ok(crate::x509::Profile::from_extensions(
+                &int_name,
+                &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+                &validity(),
+                2,
+                &[
+                    basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                    key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                ],
+            )),
         )
         .unwrap();
         let leaf_exts = [
@@ -284,24 +304,28 @@ fn anchor_self_constraints_are_honoured() {
             subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
         ];
         let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-        let deep = Certificate::issue_with_extensions(
+        let deep = Certificate::fixture(
             &int_signer,
             &int_name,
-            &DistinguishedName::common_name("leaf.example"),
-            &leaf_pub,
-            &validity(),
-            3,
-            &leaf_exts,
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name("leaf.example"),
+                &leaf_pub,
+                &validity(),
+                3,
+                &leaf_exts,
+            )),
         )
         .unwrap();
-        let direct = Certificate::issue_with_extensions(
+        let direct = Certificate::fixture(
             &root_signer,
             &root_name,
-            &DistinguishedName::common_name("leaf.example"),
-            &leaf_pub,
-            &validity(),
-            4,
-            &leaf_exts,
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name("leaf.example"),
+                &leaf_pub,
+                &validity(),
+                4,
+                &leaf_exts,
+            )),
         )
         .unwrap();
         (root, int, deep, direct)
@@ -437,14 +461,16 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     // name with a different key (the attack), the pinned name re-keyed,
     // and a CA:TRUE "intermediate" that then issues a leaf.
     let issue = |subject: &str, key: &straumr_crypto::keys::AnyPublicKey, exts: &[Extension]| {
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &pinned_signer,
             &pinned_name,
-            &DistinguishedName::common_name(subject),
-            key,
-            &validity(),
-            7,
-            exts,
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name(subject),
+                key,
+                &validity(),
+                7,
+                exts,
+            )),
         )
         .unwrap()
     };
@@ -458,18 +484,20 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     );
-    let deep = Certificate::issue_with_extensions(
+    let deep = Certificate::fixture(
         &CertSigner::Ecdsa(&other_key),
         &DistinguishedName::common_name("sub-ca"),
-        &DistinguishedName::common_name("deep.example"),
-        &pinned_pub,
-        &validity(),
-        8,
-        &leaf_exts("deep.example"),
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("deep.example"),
+            &pinned_pub,
+            &validity(),
+            8,
+            &leaf_exts("deep.example"),
+        )),
     )
     .unwrap();
     // A new serial changes the certificate and invalidates the pin.
-    let renewed = Certificate::self_signed_with_extensions(
+    let renewed = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -479,7 +507,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     .unwrap();
 
     // Case 1: CA:FALSE + digitalSignature - the pinned end-entity cert.
-    let pinned = Certificate::self_signed_with_extensions(
+    let pinned = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -528,7 +556,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     // The pinned key re-minting itself (same subject, same key) with a
     // different SAN - e.g. another pinned service's host name - is not
     // the pin.
-    let san_swap = Certificate::self_signed_with_extensions(
+    let san_swap = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -542,7 +570,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         "a re-minted pin must not carry a SAN the anchor lacks"
     );
     // Adding a SAN on top of the pinned one is equally refused.
-    let san_extra = Certificate::self_signed_with_extensions(
+    let san_extra = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -564,7 +592,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         Fault::from(Reason::ExactAnchorRequired)
     );
     // Widening the EKU beyond the anchor's is refused.
-    let eku_wide = Certificate::self_signed_with_extensions(
+    let eku_wide = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -583,7 +611,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         "a re-minted pin must not widen the anchor's EKU"
     );
     // Renewing the same identity still requires installing the new pin.
-    let renewed_later = Certificate::self_signed_with_extensions(
+    let renewed_later = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &Validity::new(
@@ -600,7 +628,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         Fault::from(Reason::ExactAnchorRequired)
     );
     // A SAN-less anchor also rejects re-issues.
-    let pinned_nosan = Certificate::self_signed_with_extensions(
+    let pinned_nosan = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -611,7 +639,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         ],
     )
     .unwrap();
-    let renewed_nosan = Certificate::self_signed_with_extensions(
+    let renewed_nosan = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -640,7 +668,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     // the same key that drops the SAN extension would be matched by its
     // CN and so authenticate `other.example`; it must be refused.
     let cn_other = DistinguishedName::common_name("other.example");
-    let pinned_cn_other = Certificate::self_signed_with_extensions(
+    let pinned_cn_other = Certificate::fixture_self(
         &pinned_signer,
         &cn_other,
         &validity(),
@@ -648,17 +676,19 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &leaf_exts("pinned.example"),
     )
     .unwrap();
-    pinned_cn_other
-        .sans()
-        .verify_hostname(&crate::tls::ReferenceName::parse("pinned.example").unwrap())
-        .unwrap();
+    crate::tls::pki::identity::verify_hostname(
+        &pinned_cn_other.sans(),
+        &crate::tls::ReferenceName::parse("pinned.example").unwrap(),
+    )
+    .unwrap();
     assert!(
-        pinned_cn_other
-            .sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
-            .is_err()
+        crate::tls::pki::identity::verify_hostname(
+            &pinned_cn_other.sans(),
+            &crate::tls::ReferenceName::parse("other.example").unwrap()
+        )
+        .is_err()
     );
-    let san_dropped = Certificate::self_signed_with_extensions(
+    let san_dropped = Certificate::fixture_self(
         &pinned_signer,
         &cn_other,
         &validity(),
@@ -672,10 +702,11 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     .unwrap();
     // This is what makes the re-mint dangerous if it were accepted.
     assert!(
-        san_dropped
-            .sans()
-            .verify_hostname(&crate::tls::ReferenceName::parse("other.example").unwrap())
-            .is_err()
+        crate::tls::pki::identity::verify_hostname(
+            &san_dropped.sans(),
+            &crate::tls::ReferenceName::parse("other.example").unwrap()
+        )
+        .is_err()
     );
     assert_eq!(
         why(check(
@@ -693,7 +724,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         ),
         Ok(())
     );
-    let renewed_cn_other = Certificate::self_signed_with_extensions(
+    let renewed_cn_other = Certificate::fixture_self(
         &pinned_signer,
         &cn_other,
         &validity(),
@@ -710,7 +741,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     );
 
     // Case 2: CA:TRUE but keyUsage without keyCertSign - may not issue.
-    let ca_no_certsign = Certificate::self_signed_with_extensions(
+    let ca_no_certsign = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -741,8 +772,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     // `basicConstraints` or a `keyCertSign` keyUsage is a pin (OpenSSL
     // `check_ca`), while a genuine v1 root keeps the legacy CA allowance.
     let bare =
-        Certificate::self_signed_with_extensions(&pinned_signer, &pinned_name, &validity(), 3, &[])
-            .unwrap();
+        Certificate::fixture_self(&pinned_signer, &pinned_name, &validity(), 3, &[]).unwrap();
     assert_eq!(check(&bare, alloc::vec![bare.to_der().to_vec()]), Ok(()));
     assert_eq!(
         why(check(&bare, alloc::vec![victim.to_der().to_vec()])),
@@ -783,7 +813,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     );
 
     // Case 4: a proper CA anchor is unaffected.
-    let ca = Certificate::self_signed_with_extensions(
+    let ca = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -830,19 +860,21 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
         .verify(&[leaf.to_der().to_vec()])
         .map(|_| ())
     };
-    let victim = Certificate::issue_with_extensions(
+    let victim = Certificate::fixture(
         &pinned_signer,
         &pinned_name,
-        &DistinguishedName::common_name("victim.example"),
-        &other_pub,
-        &validity(),
-        7,
-        &[subject_alt_name(&[GeneralName::Dns("victim.example".into())]).unwrap()],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("victim.example"),
+            &other_pub,
+            &validity(),
+            7,
+            &[subject_alt_name(&[GeneralName::Dns("victim.example".into())]).unwrap()],
+        )),
     )
     .unwrap();
 
     // SAN-only v3 anchor: anchors itself, issues nothing.
-    let san_only = Certificate::self_signed_with_extensions(
+    let san_only = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -858,7 +890,7 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
     );
 
     // A v3 CA must assert basicConstraints even with keyCertSign.
-    let ku_ca = Certificate::self_signed_with_extensions(
+    let ku_ca = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),
@@ -870,7 +902,7 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
         why(check(&ku_ca, &victim)),
         Fault::from(Reason::ExactAnchorRequired)
     );
-    let ca = Certificate::self_signed_with_extensions(
+    let ca = Certificate::fixture_self(
         &pinned_signer,
         &pinned_name,
         &validity(),

@@ -1087,7 +1087,7 @@ impl ServerConfigBuilder {
 
 #[test]
 fn unchecked_trust_refuses_local_revocation_lists() {
-    use crate::x509::{CertSigner, CrlBuilder, DistinguishedName};
+    use crate::x509::{CertSigner, CrlFixture, DistinguishedName};
 
     let builder = || {
         ClientConfig::builder(
@@ -1098,7 +1098,7 @@ fn unchecked_trust_refuses_local_revocation_lists() {
     assert!(builder().crls(CrlStore::new()).build().is_ok());
     let key = crate::test_util::rsa_test_key_a();
     let issuer = DistinguishedName::common_name("unchecked");
-    let list = CrlBuilder::new(
+    let list = CrlFixture::new(
         &issuer,
         1.into(),
         Time::utc(2026, 1, 1, 0, 0, 0),

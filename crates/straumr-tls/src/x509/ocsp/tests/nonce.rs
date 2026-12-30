@@ -11,7 +11,7 @@ fn nonce_round_trips_through_builder_and_response() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let nonce = [0x42u8; 16];
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .nonce(&nonce)
         .unwrap()
@@ -28,7 +28,7 @@ fn nonce_round_trips_through_builder_and_response() {
 fn response_without_nonce_returns_none() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
-    let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let resp = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .sign(&signer)
         .unwrap();
@@ -50,21 +50,26 @@ fn a_revocation_counts_beside_damaged_extensions() {
     let nonce = [odd(oid::ID_PKIX_OCSP_NONCE)];
     let scts = [odd(oid::OCSP_SCT_LIST)];
     for (row, whole) in [(&[][..], &nonce[..]), (&scts[..], &[][..])] {
-        let good = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
-        let revoked = OcspResponseBuilder::revoked(&leaf, &issuer, now, None, now, None).unwrap();
+        let good = ResponseData::good(&leaf, &issuer, now, None).unwrap();
+        let revoked = ResponseData::revoked(&leaf, &issuer, now, None, now, None).unwrap();
         let [good, revoked] = [good, revoked].map(|builder| {
             OcspResponse::from_der(builder.sign_with_extensions(&signer, row, whole)).unwrap()
         });
         assert!(matches!(
-            revoked.check_for_cert(&leaf, &issuer, &now),
+            revoked
+                .check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status),
             Ok(OcspCertStatus::Revoked { .. })
         ));
         let fault = good.check_extensions().unwrap_err();
         assert_eq!(
-            good.check_for_cert(&leaf, &issuer, &now),
+            good.check_for_cert(&leaf, &issuer, &now)
+                .map(crate::tls::VerifiedStaple::into_status),
             Err(OcspCheckError::Extension(fault))
         );
-        let asked = revoked.check_for_cert_with_nonce(&leaf, &issuer, &now, b"asked");
+        let asked = revoked
+            .check_for_cert_with_nonce(&leaf, &issuer, &now, b"asked")
+            .map(crate::tls::VerifiedStaple::into_status);
         let expected = if whole.is_empty() {
             OcspCheckError::NonceMissing
         } else {
@@ -80,7 +85,7 @@ fn check_with_nonce_accepts_matching_nonce() {
     let signer = CertSigner::Rsa(&issuer_key);
     let nonce = b"client-nonce-aaaa";
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -93,6 +98,7 @@ fn check_with_nonce_accepts_matching_nonce() {
     .unwrap();
     let status = resp
         .check_for_cert_with_nonce(&leaf, &issuer, &now, nonce)
+        .map(crate::tls::VerifiedStaple::into_status)
         .unwrap();
     assert_eq!(status, OcspCertStatus::Good);
 }
@@ -102,7 +108,7 @@ fn check_with_nonce_rejects_missing_nonce() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -112,7 +118,9 @@ fn check_with_nonce_rejects_missing_nonce() {
     // No nonce embedded.
     .sign(&signer)
     .unwrap();
-    let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"expected");
+    let result = resp
+        .check_for_cert_with_nonce(&leaf, &issuer, &now, b"expected")
+        .map(crate::tls::VerifiedStaple::into_status);
     assert!(matches!(result, Err(OcspCheckError::NonceMissing)));
 }
 
@@ -121,7 +129,7 @@ fn check_with_nonce_rejects_mismatched_nonce() {
     let (issuer, leaf, issuer_key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&issuer_key);
     let now = Time::utc(2026, 1, 2, 0, 0, 0);
-    let resp = OcspResponseBuilder::good(
+    let resp = ResponseData::good(
         &leaf,
         &issuer,
         Time::utc(2026, 1, 1, 0, 0, 0),
@@ -132,7 +140,9 @@ fn check_with_nonce_rejects_mismatched_nonce() {
     .unwrap()
     .sign(&signer)
     .unwrap();
-    let result = resp.check_for_cert_with_nonce(&leaf, &issuer, &now, b"client-asked");
+    let result = resp
+        .check_for_cert_with_nonce(&leaf, &issuer, &now, b"client-asked")
+        .map(crate::tls::VerifiedStaple::into_status);
     assert!(matches!(result, Err(OcspCheckError::NonceMismatch)));
 }
 
@@ -205,7 +215,7 @@ fn request_builder_rejects_short_nonce() {
 fn nonce_limits_depend_on_direction() {
     let (issuer, leaf, _) = issuer_and_leaf();
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
-    let response = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
+    let response = ResponseData::good(&leaf, &issuer, now, None).unwrap();
     assert!(matches!(
         response.clone().nonce(&[]),
         Err(Error::Malformed(Fault::ResponseNonceLength))
@@ -219,7 +229,7 @@ fn nonce_limits_depend_on_direction() {
 fn response_builder_rejects_oversize_nonce() {
     let (issuer, leaf, _) = issuer_and_leaf();
     let too_long = [0u8; 129];
-    let r = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
+    let r = ResponseData::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()
         .nonce(&too_long);
     assert!(matches!(

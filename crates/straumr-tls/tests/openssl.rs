@@ -715,8 +715,8 @@ fn openssl_staples_for_the_whole_chain() {
     use straumr_crypto::rng::OsRng;
     use straumr_tls::tls::{Error, RootCertStore};
     use straumr_tls::x509::{
-        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspResponseBuilder,
-        Time, extension,
+        CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspCertStatus, Time,
+        extension,
     };
     let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (root_key, middle_key, leaf_key) = (key(), key(), key());
@@ -727,29 +727,33 @@ fn openssl_staples_for_the_whole_chain() {
     let leaf_name = DistinguishedName::common_name("localhost");
     let validity = straumr_test_tls::validity();
     let until = validity.not_after();
-    let root = Certificate::self_signed_general(
-        &root_signer,
-        &root_name,
-        &validity,
-        1,
-        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-        &[],
+    let root = Issuer::self_signed(
+        root_signer,
+        Profile::new(
+            &root_name,
+            &root_signer.public_key(),
+            &validity,
+            1,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        ),
     )
     .unwrap();
     let issue = |signer: &CertSigner<'_>,
-                 issuer: &DistinguishedName,
+                 issuer: &Certificate,
                  name: &DistinguishedName,
                  public: &AnyPublicKey,
                  serial,
                  extensions: &[Extension]| {
-        Certificate::issue_with_extensions(
-            signer, issuer, name, public, &validity, serial, extensions,
-        )
-        .unwrap()
+        Issuer::from_certificate(issuer, *signer)
+            .unwrap()
+            .issue(Profile::from_extensions(
+                name, public, &validity, serial, extensions,
+            ))
+            .unwrap()
     };
     let middle = issue(
         &root_signer,
-        &root_name,
+        &root,
         &middle_name,
         &middle_signer.public_key(),
         2,
@@ -759,24 +763,32 @@ fn openssl_staples_for_the_whole_chain() {
     );
     let leaf = issue(
         &middle_signer,
-        &middle_name,
+        &middle,
         &leaf_name,
         &leaf_signer.public_key(),
         3,
         &[
             extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
-            extension::subject_alt_name(&[GeneralName::Dns("localhost".into())]).unwrap(),
+            extension::subject_alt_name(&[GeneralName::dns("localhost").unwrap()]).unwrap(),
         ],
     );
     let response = |cert: &Certificate, issuer: &Certificate, signer: &CertSigner<'_>, revoked| {
         let from = Time::utc_checked(2025, 1, 1, 0, 0, 0).expect("valid fixture date");
         let until = Some(until);
-        let builder = if revoked {
-            OcspResponseBuilder::revoked(cert, issuer, from, until, from, None)
+        let status = if revoked {
+            OcspCertStatus::Revoked {
+                revocation_time: from,
+                reason: None,
+            }
         } else {
-            OcspResponseBuilder::good(cert, issuer, from, until)
+            OcspCertStatus::Good
         };
-        let signed = builder.unwrap().sign(signer).unwrap();
+        let signed = Issuer::from_certificate(issuer, *signer)
+            .unwrap()
+            .ocsp(cert, status, from, until)
+            .unwrap()
+            .sign()
+            .unwrap();
         signed.to_der().to_vec()
     };
     let scratch = straumr_test_support::Scratch::new("stapling-peer");
@@ -1093,3 +1105,5 @@ fn openssl_ed25519_identities_find_no_scheme() {
         );
     }
 }
+
+use straumr_tls::x509::{Issuer, Profile};

@@ -5,17 +5,18 @@ use super::*;
 #[test]
 fn a_key_of_another_kind_is_refused_by_the_verification() {
     use crate::signature_registry::SignatureRefusal;
-    use crate::x509::ocsp::OcspCheckError;
-    use crate::x509::{CertSigner, CrlBuilder, OcspResponseBuilder};
+    use crate::tls::OcspCheckError;
+    use crate::x509::{CertSigner, CrlFixture, ResponseData};
     let rsa = rsa_test_key_a();
     let signer = CertSigner::Rsa(&rsa);
     let name = DistinguishedName::common_name("namesake");
-    let cert = Certificate::self_signed(
-        &rsa,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&rsa),
         &name,
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
     let other = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"namesake").public_key());
@@ -38,16 +39,18 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
         Err(SignatureFault::Refused(SignatureRefusal::DisallowedKey))
     );
     let now = Time::fixture();
-    let crl = CrlBuilder::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
+    let crl = CrlFixture::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
         .unwrap()
         .sign(&signer)
         .unwrap();
-    let response = OcspResponseBuilder::good(&cert, &cert, now, None)
+    let response = ResponseData::good(&cert, &cert, now, None)
         .unwrap()
         .sign(&signer)
         .unwrap();
     assert_eq!(
-        response.verify_signature_with_policy(&signer.public_key(), &private),
+        response
+            .verify_signature_with_policy(&signer.public_key(), &private)
+            .map_err(OcspCheckError::from),
         Err(OcspCheckError::SignaturePolicy)
     );
     use straumr_crypto::keys::PssRestriction;
@@ -68,7 +71,9 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
             assert_eq!(cert.verify_signature_with_policy(&key, policy), failed);
             assert_eq!(crl.verify_signature_with_policy(&key, policy), failed);
             assert_eq!(
-                response.verify_signature_with_policy(&key, policy),
+                response
+                    .verify_signature_with_policy(&key, policy)
+                    .map_err(OcspCheckError::from),
                 Err(OcspCheckError::InvalidSignature(mismatch))
             );
         }
@@ -82,7 +87,9 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
             Err(SignatureFault::Refused(SignatureRefusal::DisallowedKey))
         );
         assert_eq!(
-            response.verify_signature_with_policy(&x25519, policy),
+            response
+                .verify_signature_with_policy(&x25519, policy)
+                .map_err(OcspCheckError::from),
             Err(OcspCheckError::KeyPolicy)
         );
     }
@@ -297,12 +304,13 @@ fn rejects_inner_outer_algid_mismatch() {
 #[test]
 fn rejects_a_key_without_a_permitted_algorithm() {
     let key = rsa_test_key_a();
-    let cert = Certificate::self_signed(
-        &key,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &DistinguishedName::common_name("rsa.example"),
         &validity(),
         1,
         crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
     )
     .unwrap();
 
@@ -358,7 +366,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     let leaf_name = DistinguishedName::common_name("rsae-leaf");
     // The root certifies its key as `rsaEncryption` (PKCS#1 v1.5
     // self-signature) but signs what it issues with PSS-SHA-384.
-    let root = Certificate::self_signed_general(
+    let root = Certificate::fixture_self_hosts(
         &CertSigner::Rsa(&ca_key),
         &ca_name,
         &validity(),
@@ -368,30 +376,30 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     )
     .unwrap();
     assert!(matches!(root.decoded_key().clone(), AnyPublicKey::Rsa(_)));
-    let int = Certificate::issue_general(
+    let int = Certificate::fixture(
         &CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha384),
-        crate::x509::Issue {
-            issuer: &ca_name,
-            subject: &int_name,
-            subject_key: &AnyPublicKey::Rsa(int_key.public_key().clone()),
-            validity: &validity(),
-            serial: 2,
-            role: crate::x509::DeclaredRole::Ca { path_len: None },
-            dns_names: &[],
-        },
+        &ca_name,
+        crate::x509::Profile::new(
+            &int_name,
+            &AnyPublicKey::Rsa(int_key.public_key().clone()),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
-    let leaf = Certificate::issue_general(
+    let leaf = Certificate::fixture(
         &CertSigner::RsaPss(&int_key, straumr_crypto::hash::HashId::Sha512),
-        crate::x509::Issue {
-            issuer: &int_name,
-            subject: &leaf_name,
-            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-            validity: &validity(),
-            serial: 3,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &["pss.example"],
-        },
+        &int_name,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&["pss.example"]),
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -468,7 +476,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let int_name = DistinguishedName::common_name("pss-int");
     let leaf_name = DistinguishedName::common_name("pss-leaf");
 
-    let root = Certificate::self_signed_general(
+    let root = Certificate::fixture_self_hosts(
         &ca_signer,
         &ca_name,
         &validity(),
@@ -484,30 +492,30 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         AnyPublicKey::RsaPss(_, r) if r == PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha256)
     ));
     assert_eq!(root.signature_algorithm_oid(), algorithm_oid::ID_RSASSA_PSS);
-    let int = Certificate::issue_general(
+    let int = Certificate::fixture(
         &ca_signer,
-        crate::x509::Issue {
-            issuer: &ca_name,
-            subject: &int_name,
-            subject_key: &int_signer.public_key(),
-            validity: &validity(),
-            serial: 2,
-            role: crate::x509::DeclaredRole::Ca { path_len: None },
-            dns_names: &[],
-        },
+        &ca_name,
+        crate::x509::Profile::new(
+            &int_name,
+            &int_signer.public_key(),
+            &validity(),
+            2,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
-    let leaf = Certificate::issue_general(
+    let leaf = Certificate::fixture(
         &int_signer,
-        crate::x509::Issue {
-            issuer: &int_name,
-            subject: &leaf_name,
-            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-            validity: &validity(),
-            serial: 3,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &["pss.example"],
-        },
+        &int_name,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&["pss.example"]),
     )
     .unwrap();
 
@@ -550,12 +558,13 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
 
     // A PSS-only namesake cannot prevent the diagnosis of an untrusted
     // self-signed leaf. Its key differs from the leaf's in both form and modulus.
-    let untrusted = Certificate::self_signed(
-        &int_key,
+    let untrusted = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&int_key),
         &ca_name,
         &validity(),
         7,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -573,17 +582,17 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     // PKCS#1 v1.5 under the PSS-restricted CA key: the leaf is signed
     // with `sha256WithRSAEncryption` by the same private key, and the
     // chain is refused (RFC 4055 §1.2).
-    let leaf_v15 = Certificate::issue_general(
+    let leaf_v15 = Certificate::fixture(
         &CertSigner::Rsa(&ca_key),
-        crate::x509::Issue {
-            issuer: &ca_name,
-            subject: &leaf_name,
-            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-            validity: &validity(),
-            serial: 4,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &["pss.example"],
-        },
+        &ca_name,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            4,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&["pss.example"]),
     )
     .unwrap();
     assert_eq!(
@@ -612,30 +621,30 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         ca_key.public_key().clone(),
         PssRestriction::for_hash(straumr_crypto::hash::HashId::Sha384),
     );
-    let leaf_direct = Certificate::issue_general(
+    let leaf_direct = Certificate::fixture(
         &ca_signer,
-        crate::x509::Issue {
-            issuer: &ca_name,
-            subject: &leaf_name,
-            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-            validity: &validity(),
-            serial: 5,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &["pss.example"],
-        },
+        &ca_name,
+        crate::x509::Profile::new(
+            &leaf_name,
+            &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            5,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&["pss.example"]),
     )
     .unwrap();
-    let root_sha384 = Certificate::issue_general(
+    let root_sha384 = Certificate::fixture(
         &ca_signer,
-        crate::x509::Issue {
-            issuer: &ca_name,
-            subject: &ca_name,
-            subject_key: &ca_sha384,
-            validity: &validity(),
-            serial: 6,
-            role: crate::x509::DeclaredRole::Ca { path_len: None },
-            dns_names: &[],
-        },
+        &ca_name,
+        crate::x509::Profile::new(
+            &ca_name,
+            &ca_sha384,
+            &validity(),
+            6,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )
+        .fixture_names(&[]),
     )
     .unwrap();
     let mut store_384 = RootCertStore::new();

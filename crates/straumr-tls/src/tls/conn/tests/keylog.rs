@@ -118,7 +118,7 @@ fn keylog_tls12_loopback_agrees() {
     )
     .unwrap();
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("kl12.example"),
         &validity,

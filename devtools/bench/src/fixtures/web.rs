@@ -28,8 +28,8 @@
 
 use super::FixtureDrbg;
 use super::{
-    Issuers, Key, LEAF_SERIAL, Manifest, REVOKED_SERIAL, VERIFY_AT, ca_key_usage, drbg, failed,
-    magnitude, time, write,
+    Issuers, Key, LEAF_SERIAL, Manifest, REVOKED_SERIAL, VERIFY_AT, drbg, failed, magnitude, time,
+    write,
 };
 use crate::common::{Failure, read_fixture};
 use std::collections::BTreeSet;
@@ -43,8 +43,8 @@ use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
-    Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
-    OcspResponseBuilder, PolicyOid, RevocationReason, Time, Validity, extension, oid,
+    Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, OcspCertStatus,
+    PolicyOid, RevocationReason, Time, Validity, extension, oid,
 };
 
 use crate::manifest::{PASSWORD, bundled_roots};
@@ -124,7 +124,6 @@ fn name(common: &str) -> DistinguishedName {
 
 /// An authority: its name, key and certificate.
 struct Authority {
-    name: DistinguishedName,
     key: Key,
     cert: Certificate,
 }
@@ -135,13 +134,18 @@ impl Authority {
         let public = key.public();
         let extensions = [
             extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
-            ca_key_usage(),
+            extension::key_usage(
+                KeyUsageBits::KEY_CERT_SIGN
+                    | KeyUsageBits::CRL_SIGN
+                    | KeyUsageBits::DIGITAL_SIGNATURE,
+            )
+            .map_err(failed("fixture usage"))?,
             extension::subject_key_identifier(
                 &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
         ];
-        let cert = key.issue(&name, &name, &public, validity, serial, &extensions)?;
-        Ok(Self { name, key, cert })
+        let cert = key.issue(None, &name, &public, validity, serial, &extensions)?;
+        Ok(Self { key, cert })
     }
 
     fn key_identifier(&self) -> Result<Extension, Failure> {
@@ -158,9 +162,18 @@ impl Authority {
         let public = key.public();
         let extensions = [
             extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(0) }),
-            ca_key_usage(),
-            extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
-                .map_err(failed("fixture extension"))?,
+            extension::key_usage(
+                KeyUsageBits::KEY_CERT_SIGN
+                    | KeyUsageBits::CRL_SIGN
+                    | KeyUsageBits::DIGITAL_SIGNATURE,
+            )
+            .map_err(failed("fixture usage"))?,
+            extension::extended_key_usage(&[
+                oid::ID_KP_SERVER_AUTH,
+                oid::ID_KP_CLIENT_AUTH,
+                oid::ID_KP_OCSP_SIGNING,
+            ])
+            .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(
                 &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
@@ -172,10 +185,15 @@ impl Authority {
         ];
         let validity =
             Validity::new(time(2023, 9, 1), time(2033, 9, 1)).map_err(failed("validity"))?;
-        let cert = self
-            .key
-            .issue(&self.name, &name, &public, &validity, serial, &extensions)?;
-        Ok(Self { name, key, cert })
+        let cert = self.key.issue(
+            Some(&self.cert),
+            &name,
+            &public,
+            &validity,
+            serial,
+            &extensions,
+        )?;
+        Ok(Self { key, cert })
     }
 
     /// A server's certificate below this one, with the ten extensions of one.
@@ -185,7 +203,7 @@ impl Authority {
             .with_organization("Example Shop International AS")
             .with_country("NO");
         let public = key.public();
-        let names: Vec<_> = names.iter().cloned().map(GeneralName::Dns).collect();
+        let names: Vec<_> = GeneralName::hosts(names).map_err(failed("names"))?;
         let extensions = [
             extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
@@ -209,7 +227,7 @@ impl Authority {
             sct_list(serial)?,
         ];
         self.key.issue(
-            &self.name,
+            Some(&self.cert),
             &subject,
             &public,
             &Validity::new(time(2026, 4, 20), time(2026, 7, 19)).map_err(failed("validity"))?,
@@ -238,7 +256,7 @@ impl Authority {
             },
         ];
         self.key.issue(
-            &self.name,
+            Some(&self.cert),
             &name("Straumr Bench OCSP Responder 41"),
             &public,
             &Validity::new(time(2026, 5, 20), time(2026, 6, 19)).map_err(failed("validity"))?,
@@ -368,28 +386,28 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
         let leaf = issuing.leaf(&leaf_key, &web_names(count), serial)?;
         n += write(dir, &format!("leaf-{names}.der"), leaf.to_der())?;
         let (since, until) = (time(2026, 5, 30), time(2026, 6, 6));
-        let good = || {
-            OcspResponseBuilder::good(&leaf, &issuing.cert, since, Some(until))
+        let issuer = Issuer::from_certificate(&issuing.cert, issuing.key.signer())
+            .map_err(failed("issuer"))?;
+        let delegate = Issuer::from_certificate(&responder, responder_key.signer())
+            .map_err(failed("responder"))?;
+        let response = |status| {
+            issuer
+                .ocsp(&leaf, status, since, Some(until))
                 .map_err(failed("OCSP response"))
         };
-        let revoked = OcspResponseBuilder::revoked(
-            &leaf,
-            &issuing.cert,
-            since,
-            Some(until),
-            time(2026, 5, 25),
-            Some(RevocationReason::Superseded),
-        )
-        .map_err(failed("OCSP response"))?;
-        let delegated = good()?.delegated_responder_cert(responder.to_der().to_vec());
-        for (what, response, key) in [
-            ("issuer", good()?, &issuing.key),
-            ("delegated", delegated, &responder_key),
-            ("revoked", revoked, &issuing.key),
+        let revoked = OcspCertStatus::Revoked {
+            revocation_time: time(2026, 5, 25),
+            reason: Some(RevocationReason::Superseded),
+        };
+        for (what, response) in [
+            ("issuer", response(OcspCertStatus::Good)?),
+            (
+                "delegated",
+                response(OcspCertStatus::Good)?.delegated(&delegate),
+            ),
+            ("revoked", response(revoked)?),
         ] {
-            let signed = response
-                .sign(&key.signer())
-                .map_err(failed("OCSP response"))?;
+            let signed = response.sign().map_err(failed("OCSP response"))?;
             n += write(dir, &format!("ocsp-{names}-{what}.der"), signed.to_der())?;
         }
     }
@@ -420,13 +438,11 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
     let good = issuing.leaf(&leaf_key, &names, LEAF_SERIAL)?;
     let revoked = issuing.leaf(&leaf_key, &names, REVOKED_SERIAL)?;
 
-    let mut list = CrlBuilder::new(
-        &issuing.name,
-        4711.into(),
-        time(2026, 5, 31),
-        time(2026, 6, 10),
-    )
-    .map_err(failed("CRL"))?;
+    let issuer =
+        Issuer::from_certificate(&issuing.cert, issuing.key.signer()).map_err(failed("issuer"))?;
+    let mut list = issuer
+        .crl(4711.into(), time(2026, 5, 31), time(2026, 6, 10))
+        .map_err(failed("CRL"))?;
     let mut seen = BTreeSet::new();
     for i in 0..CRL_ENTRIES {
         let reason = reasons.then(|| REASONS[i % REASONS.len()]);
@@ -453,7 +469,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
             reason,
         );
     }
-    let list = list.sign(&issuing.key.signer()).map_err(failed("CRL"))?;
+    let list = list.sign().map_err(failed("CRL"))?;
 
     let mut n = 0;
     n += write(dir, "root.der", root.cert.to_der())?;

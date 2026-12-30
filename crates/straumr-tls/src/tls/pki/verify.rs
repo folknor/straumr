@@ -167,7 +167,7 @@ pub(crate) struct VerifiedLeaf<'a> {
 impl VerifiedLeaf<'_> {
     /// Authenticate the service against the SANs of the selected leaf.
     pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Fault> {
-        self.leaf.san.verify_hostname(name)
+        crate::tls::pki::identity::verify_hostname(&self.leaf.san, name)
     }
 }
 
@@ -237,7 +237,7 @@ fn check_leaf_profile(
     // declared CA that bit is legitimate. Only the trust decision can
     // say whether this particular CA may authenticate as the peer, so
     // return ExactAnchor below and leave ExactAnchorRequired to the path.
-    if !ca.permits(usage, role) {
+    if !role.permits(ca, usage) {
         return Err(CertificateReason::ForbiddenKeyUsage(
             KeyUsageBit::KeyCertSign,
         ));
@@ -320,7 +320,7 @@ pub(crate) fn platform_leaf<'a>(
         return Err(at_leaf(CertificateReason::ExactAnchorRequired));
     }
     if check == NameCheck::Required {
-        leaf.parsed.fields.san.verify_hostname(name)?;
+        crate::tls::pki::identity::verify_hostname(&leaf.parsed.fields.san, name)?;
     }
     Ok(leaf)
 }
@@ -367,7 +367,7 @@ pub(crate) fn decode_peer<'a>(
     })?;
     if let PeerRole::Intermediate(..) = role {
         let status = parsed.fields.constraints.status;
-        if !status.permits(parsed.fields.usage, CaRole::Intermediate) {
+        if !CaRole::Intermediate.permits(status, parsed.fields.usage) {
             return Err(if matches!(status, CaStatus::Ca { .. }) {
                 CertificateReason::MissingKeyUsage(KeyUsageBit::KeyCertSign)
             } else {

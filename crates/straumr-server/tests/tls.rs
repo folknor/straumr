@@ -968,15 +968,19 @@ fn client_certificates_reach_the_handler() {
         ec::{CurveId, EcdsaPrivateKey},
         rng::OsRng,
     };
-    use straumr_tls::x509::{CertSigner, Certificate, DistinguishedName};
+    use straumr_tls::x509::{CertSigner, DistinguishedName};
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
-    let cert = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("client"),
-        &straumr_test_tls::validity(),
-        1,
-        straumr_tls::x509::DeclaredRole::EndEntity,
-        &["client"],
+    let cert = Issuer::self_signed(
+        CertSigner::Ecdsa(&key),
+        Profile::new(
+            &DistinguishedName::common_name("client"),
+            &CertSigner::Ecdsa(&key).public_key(),
+            &straumr_test_tls::validity(),
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts(["client"]).unwrap())
+        .unwrap(),
     )
     .unwrap();
     let chain = vec![cert.to_der().to_vec()];
@@ -1137,3 +1141,5 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+use straumr_tls::x509::{Issuer, Profile};

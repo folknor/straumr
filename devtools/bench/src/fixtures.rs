@@ -70,8 +70,8 @@ use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
-    CertSigner, Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
-    SignatureAlgorithm, Time, Validity, extension, oid,
+    CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits,
+    Profile, Time, Validity, extension, oid,
 };
 
 pub mod web;
@@ -187,39 +187,25 @@ impl Key {
     /// Issues a certificate for `subject` and its key under this one.
     fn issue(
         &self,
-        issuer: &DistinguishedName,
+        issuer: Option<&Certificate>,
         subject: &DistinguishedName,
         public: &AnyPublicKey,
         validity: &Validity,
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Failure> {
-        // `CertSigner` draws the randomness of ML-DSA signatures from the
-        // system, which would make another file on every run.
-        if let Self::MlDsa(key) = self {
-            let algorithm = SignatureAlgorithm::MlDsa(key.parameter_set());
-            let prepared = Certificate::prepare(
-                algorithm, issuer, subject, public, validity, serial, extensions,
-            )
-            .map_err(failed("certificate"))?;
-            let signature = key
-                .try_sign(
-                    &mut drbg(&format!("straumr-bench/sign/{serial}")),
-                    prepared.tbs(),
-                )
-                .map_err(failed("ML-DSA signature"))?;
-            return prepared.finish(&signature).map_err(failed("certificate"));
+        let signer = self.signer();
+        let profile = Profile::from_extensions(subject, public, validity, serial, extensions);
+        let prepared = match issuer {
+            Some(cert) => {
+                Issuer::from_certificate(cert, signer).and_then(|issuer| issuer.prepare(profile))
+            }
+            None => Issuer::prepare_self_signed(&signer, profile),
         }
-        Certificate::issue_with_extensions(
-            &self.signer(),
-            issuer,
-            subject,
-            public,
-            validity,
-            serial,
-            extensions,
-        )
-        .map_err(failed("certificate"))
+        .map_err(failed("certificate"))?;
+        prepared
+            .sign_with_rng(&signer, &mut drbg(&format!("straumr-bench/sign/{serial}")))
+            .map_err(failed("certificate"))
     }
 }
 
@@ -276,6 +262,7 @@ impl Keys {
 
 /// A CA: its name and key.
 struct Ca {
+    cert: Certificate,
     name: DistinguishedName,
     key: Key,
 }
@@ -310,7 +297,7 @@ fn leaf_extensions() -> Vec<Extension> {
         extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
         extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).expect("valid fixture extension"),
-        extension::subject_alt_name(&[GeneralName::Dns(HOST.to_owned())])
+        extension::subject_alt_name(&[GeneralName::dns(HOST).unwrap()])
             .expect("valid fixture extension"),
     ]
 }
@@ -323,8 +310,15 @@ fn root(
 ) -> Result<(Ca, Certificate), Failure> {
     let name = DistinguishedName::common_name(name);
     let extensions = ca_extensions();
-    let cert = key.issue(&name, &name, &key.public(), validity, serial, &extensions)?;
-    Ok((Ca { name, key }, cert))
+    let cert = key.issue(None, &name, &key.public(), validity, serial, &extensions)?;
+    Ok((
+        Ca {
+            name,
+            key,
+            cert: cert.clone(),
+        },
+        cert,
+    ))
 }
 
 /// Issues a CA certificate for `subject` under `issuer`.
@@ -340,14 +334,21 @@ fn intermediate(
     extensions.extend_from_slice(extra);
     let public = key.public();
     let cert = issuer.key.issue(
-        &issuer.name,
+        Some(&issuer.cert),
         &name,
         &public,
         &pki_validity(),
         serial,
         &extensions,
     )?;
-    Ok((Ca { name, key }, cert))
+    Ok((
+        Ca {
+            name,
+            key,
+            cert: cert.clone(),
+        },
+        cert,
+    ))
 }
 
 fn client_extensions() -> Vec<Extension> {
@@ -360,7 +361,7 @@ fn client_extensions() -> Vec<Extension> {
 
 fn leaf(issuer: &Ca, key: &Key, validity: &Validity, serial: u64) -> Result<Certificate, Failure> {
     issuer.key.issue(
-        &issuer.name,
+        Some(&issuer.cert),
         &DistinguishedName::common_name(HOST),
         &key.public(),
         validity,
@@ -379,16 +380,14 @@ fn magnitude(serial: u64) -> Vec<u8> {
     bytes[start..].to_vec()
 }
 
-/// A CRL `issuer` signs, current from 2026 to 2099, listing `serials` in
+/// A CRL `issuer` signs, current from 2026 to 2045, listing `serials` in
 /// order.
 fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<Vec<u8>, Failure> {
-    let mut builder = CrlBuilder::new(
-        &issuer.name,
-        number.into(),
-        time(2026, 1, 1),
-        time(2099, 1, 1),
-    )
-    .map_err(failed("CRL"))?;
+    let authority =
+        Issuer::from_certificate(&issuer.cert, issuer.key.signer()).map_err(failed("issuer"))?;
+    let mut builder = authority
+        .crl(number.into(), time(2026, 1, 1), time(2045, 1, 1))
+        .map_err(failed("CRL"))?;
     for serial in serials {
         builder.revoke(
             straumr_tls::x509::SerialNumber::from_magnitude(&magnitude(serial)),
@@ -396,7 +395,7 @@ fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<V
             None,
         );
     }
-    let crl = builder.sign(&issuer.key.signer()).map_err(failed("CRL"))?;
+    let crl = builder.sign().map_err(failed("CRL"))?;
     Ok(crl.to_der().to_vec())
 }
 
@@ -529,22 +528,23 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
     let shared = keys.draw()?;
     let shared_name = "bench alternate intermediate";
     let constrained = extension::name_constraints(straumr_tls::x509::ConstraintSet {
-        permitted: &straumr_tls::x509::Subtree::from_names(&[GeneralName::Dns(
-            "example.com".to_owned(),
-        )]),
+        permitted: &[straumr_tls::x509::Subtree::Dns(
+            straumr_tls::x509::DnsBase::parse("example.com").map_err(failed("name"))?,
+        )],
         excluded: &[],
     })
     .map_err(failed("name constraints"))?;
     let shared_public = shared.public();
-    let (int_ca, int_a_cert) = intermediate(&root_a, shared_name, shared, 3, &[constrained])?;
+    let (mut int_ca, int_a_cert) = intermediate(&root_a, shared_name, shared, 3, &[constrained])?;
     let int_b_cert = root_b.key.issue(
-        &root_b.name,
+        Some(&root_b.cert),
         &int_ca.name,
         &shared_public,
         &pki_validity(),
         4,
         &ca_extensions(),
     )?;
+    int_ca.cert = int_b_cert.clone();
     let leaf_cert = leaf(&int_ca, &keys.draw()?, &pki_validity(), LEAF_SERIAL)?;
     chain_files(
         dir,
@@ -607,7 +607,7 @@ fn tls_fixture(dir: &Path, kind: Kind) -> Result<u64, Failure> {
     let (client_ca, client_root_cert) =
         root("bench tls client root", client_root_key, &validity, 3)?;
     let client_cert = client_ca.key.issue(
-        &client_ca.name,
+        Some(&client_ca.cert),
         &DistinguishedName::common_name("bench tls client"),
         &leaf_key.public(),
         &validity,

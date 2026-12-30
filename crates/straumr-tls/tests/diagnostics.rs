@@ -81,13 +81,17 @@ fn chain() -> Vec<Vec<u8>> {
     let name = DistinguishedName::common_name("localhost");
     let key = key();
     let signer = CertSigner::Rsa(&key);
-    let cert = Certificate::self_signed_general(
-        &signer,
-        &name,
-        &valid,
-        1,
-        straumr_tls::x509::DeclaredRole::EndEntity,
-        &["localhost"],
+    let cert = Issuer::self_signed(
+        signer,
+        Profile::new(
+            &name,
+            &signer.public_key(),
+            &valid,
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+        )
+        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .unwrap(),
     );
     vec![cert.unwrap().to_der().to_vec()]
 }
@@ -272,3 +276,5 @@ fn installed_roots_report_duplicates_and_rollback() {
         (0, 0, 1)
     );
 }
+
+use straumr_tls::x509::{Issuer, Profile};

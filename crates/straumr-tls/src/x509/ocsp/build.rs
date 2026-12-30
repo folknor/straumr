@@ -1,5 +1,7 @@
 //! Issue OCSP requests and responses.
 use super::*;
+use crate::tls::pki::ocsp::check_current;
+use crate::x509::time::MissingNextUpdate;
 #[derive(Clone, Debug)]
 struct CertId {
     target: Target<Vec<u8>>,
@@ -38,36 +40,37 @@ fn nonce_extension(bytes: &[u8]) -> Extension {
 /// Builds a signed `OCSPResponse` carrying a single response for one
 /// `(issuer, leaf)` pair. The response can be signed locally or with an external key.
 #[derive(Clone)]
-pub struct OcspResponseBuilder {
+pub struct ResponseData {
     id: CertId,
     pub(super) status: OcspCertStatus,
     pub(super) this_update: Time,
     pub(super) next_update: Option<Time>,
     produced_at: Option<Time>,
     /// The issuer's own `Name` TLV, for a response signed by it.
+    #[cfg(test)]
     issuer_subject_tlv: crate::x509::EncodedName<Vec<u8>>,
     naming: ResponderNaming,
     /// The certificate that is named as the signer in place of the issuer.
+    #[cfg(test)]
     responder: Option<Vec<u8>>,
     #[cfg(test)]
     extra_certs: Vec<Vec<u8>>,
     nonce: Option<ResponseNonce<Vec<u8>>>,
 }
 
-impl core::fmt::Debug for OcspResponseBuilder {
+impl core::fmt::Debug for ResponseData {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("OcspResponseBuilder")
+        f.debug_struct("ResponseData")
             .field(
                 "nonce_bytes",
                 &self.nonce.as_ref().map(|nonce| nonce.0.len()),
             )
             .field("hash", &self.id.hash)
-            .field("delegated", &self.responder.is_some())
             .finish()
     }
 }
 
-impl OcspResponseBuilder {
+impl ResponseData {
     /// Starts a builder for a `(leaf, issuer)` pair with status `Good`.
     /// Defaults: SHA-1 CertID hashes, byKey responderID, `producedAt =
     /// this_update`.
@@ -75,6 +78,7 @@ impl OcspResponseBuilder {
     /// It is [`Error::Malformed`], here as in [`revoked`](Self::revoked), if
     /// `next_update` is not after `this_update` or that is before 1970: no check
     /// at any time would take such a status.
+    #[cfg(test)]
     pub fn good(
         leaf: &Certificate,
         issuer: &Certificate,
@@ -85,6 +89,7 @@ impl OcspResponseBuilder {
     }
 
     /// Starts a builder for a `(leaf, issuer)` pair with status `Revoked`.
+    #[cfg(test)]
     pub fn revoked(
         leaf: &Certificate,
         issuer: &Certificate,
@@ -126,14 +131,16 @@ impl OcspResponseBuilder {
             &this_update,
         )
         .map_err(|_| Error::Malformed(Fault::OcspWindow))?;
-        Ok(OcspResponseBuilder {
+        Ok(ResponseData {
             id: CertId::new(leaf, issuer),
             status,
             this_update,
             next_update,
             produced_at: None,
+            #[cfg(test)]
             issuer_subject_tlv: issuer.subject_der().owned(),
             naming: ResponderNaming::Key,
+            #[cfg(test)]
             responder: None,
             #[cfg(test)]
             extra_certs: Vec::new(),
@@ -169,6 +176,7 @@ impl OcspResponseBuilder {
     /// responder cert against the issuer and verifies the OCSP signature with
     /// the responder cert's public key. One that cannot be read fails at sign time.
     /// Calling again replaces the earlier certificate.
+    #[cfg(test)]
     pub fn delegated_responder_cert(mut self, responder_cert_der: Vec<u8>) -> Self {
         self.responder = Some(responder_cert_der);
         self
@@ -196,10 +204,11 @@ impl OcspResponseBuilder {
 
     /// Signs the response, producing a complete RFC 6960 `OCSPResponse` with
     /// `responseStatus = successful` and the BasicOCSPResponse inside.
+    #[cfg(test)]
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
         let prepared = self.prepare(signer.algorithm())?;
         // system source: prepared responses accept another RNG
-        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
     }
 
     /// The signed response with these extensions beside its status and beside all of it,
@@ -232,30 +241,51 @@ impl OcspResponseBuilder {
     }
 
     /// Begins two-phase signing for a responder key held outside the process
-    /// (TPM/HSM): builds the `tbsResponseData` and returns a [`PreparedOcsp`]
-    /// exposing the bytes to sign. The caller signs [`PreparedOcsp::tbs`] with
-    /// its external key and calls [`PreparedOcsp::finish`] to assemble the
+    /// (TPM/HSM): builds the `tbsResponseData` and returns a [`ResponseTbs`]
+    /// exposing the bytes to sign. The caller signs [`ResponseTbs::tbs`] with
+    /// its external key and calls [`ResponseTbs::finish`] to assemble the
     /// `OCSPResponse`.
     ///
     /// `sig_alg` must match the algorithm of the external signer; it is written
     /// into the `BasicOCSPResponse.signatureAlgorithm` field.
-    pub fn prepare(self, sig_alg: SignatureAlgorithm) -> Result<PreparedOcsp, Error> {
+    #[cfg(test)]
+    pub fn prepare(self, sig_alg: SignatureAlgorithm) -> Result<ResponseTbs, Error> {
         crate::x509::signer::check_issuance(sig_alg)?;
         let tbs = self.build_tbs_response_data()?;
         let certs = self.responder.into_iter();
         #[cfg(test)]
         let certs = self.extra_certs.into_iter().chain(certs);
-        Ok(PreparedOcsp {
+        Ok(ResponseTbs {
             tbs,
             algorithm: sig_alg,
             certs: certs.collect(),
         })
     }
 
-    /// Encodes the `tbsResponseData` (the signed-over portion of a
-    /// `BasicOCSPResponse`). Shared by [`sign`](Self::sign) and
-    /// [`prepare`](Self::prepare).
+    #[cfg(test)]
     pub(super) fn build_tbs_response_data(&self) -> Result<Vec<u8>, Error> {
+        // ResponderID.
+        let responder = self
+            .responder
+            .as_ref()
+            .map(|der| crate::x509::CertificateInspection::from_der(der.clone()))
+            .transpose()?;
+        let (name, key_bits) = match &responder {
+            Some(cert) => {
+                cert.validity()?;
+                cert.issuer()?;
+                cert.subject()?;
+                (cert.subject_der()?, cert.subject_public_key_bits()?)
+            }
+            None => (self.issuer_subject_tlv.borrow(), &self.id.target.key.0[..]),
+        };
+        self.encode_data(name, key_bits)
+    }
+    fn encode_data(
+        &self,
+        name: crate::x509::NameRef<'_>,
+        key_bits: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         // Compute CertID using the chosen hash algorithm.
         let cert_id = self.id.to_der();
 
@@ -299,21 +329,6 @@ impl OcspResponseBuilder {
         // responses SEQUENCE OF SingleResponse - exactly one row here.
         let responses = encode_sequence(&single_response);
 
-        // ResponderID.
-        let responder = self
-            .responder
-            .as_ref()
-            .map(|der| crate::x509::CertificateInspection::from_der(der.clone()))
-            .transpose()?;
-        let (name, key_bits) = match &responder {
-            Some(cert) => {
-                cert.validity()?;
-                cert.issuer()?;
-                cert.subject()?;
-                (cert.subject_der()?, cert.subject_public_key_bits()?)
-            }
-            None => (self.issuer_subject_tlv.borrow(), &self.id.target.key.0[..]),
-        };
         let responder_id = match self.naming {
             ResponderNaming::Key => encode_context::<2>(&encode_octet_string(&sha1(key_bits))),
             ResponderNaming::Name => encode_context::<1>(name.as_bytes()),
@@ -336,16 +351,18 @@ impl OcspResponseBuilder {
 
 /// A `tbsResponseData` awaiting an externally produced signature.
 ///
-/// Returned by [`OcspResponseBuilder::prepare`]. Sign [`tbs`](Self::tbs) with
+/// Returned by [`ResponseData::prepare`]. Sign [`tbs`](Self::tbs) with
 /// the responder's out-of-process key, then call [`finish`](Self::finish) with
 /// the resulting signature to obtain the complete [`OcspResponse`].
-pub struct PreparedOcsp {
+#[cfg(test)]
+pub struct ResponseTbs {
     pub(super) tbs: Vec<u8>,
     pub(super) algorithm: SignatureAlgorithm,
     pub(super) certs: Vec<Vec<u8>>,
 }
 
-impl PreparedOcsp {
+#[cfg(test)]
+impl ResponseTbs {
     /// Signs with the supplied source after checking the prepared algorithm.
     /// The caller must select the correct key among keys of that algorithm.
     pub fn sign_with_rng(
@@ -359,7 +376,7 @@ impl PreparedOcsp {
 
     /// The DER `tbsResponseData` bytes the external signer must sign. The
     /// signer applies the hash/padding of the algorithm passed to
-    /// [`OcspResponseBuilder::prepare`]; these bytes are unhashed.
+    /// [`ResponseData::prepare`]; these bytes are unhashed.
     pub fn tbs(&self) -> &[u8] {
         &self.tbs
     }
@@ -397,29 +414,34 @@ impl PreparedOcsp {
         signature: &[u8],
     ) -> Vec<u8> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.
-        let mut bocsp = crate::x509::signed::signed_fields(tbs, algorithm, signature);
-        if !certs.is_empty() {
-            // certs [0] EXPLICIT SEQUENCE OF Certificate.
-            let certs_seq = encode_sequence(&certs.concat());
-            bocsp.extend_from_slice(&encode_context::<0>(&certs_seq));
-        }
-        let basic = encode_sequence(&bocsp);
-
-        // ResponseBytes ::= SEQUENCE { responseType OID, response OCTET STRING }.
-        let mut rb = Vec::new();
-        rb.extend_from_slice(&encode_oid(oid::ID_PKIX_OCSP_BASIC));
-        rb.extend_from_slice(&encode_octet_string(&basic));
-        let response_bytes = encode_sequence(&rb);
-
-        // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-        let status = straumr_crypto::der::encode_enumerated(
-            straumr_crypto::der::SmallCode::new(SUCCESSFUL).expect("small status or reason"),
-        );
-        let mut out = Vec::new();
-        out.extend_from_slice(&status);
-        out.extend_from_slice(&encode_context::<0>(&response_bytes));
-        encode_sequence(&out)
+        wrap(
+            crate::x509::signed::signed_fields(tbs, algorithm, signature),
+            certs,
+        )
     }
+}
+fn wrap(mut bocsp: Vec<u8>, certs: &[Vec<u8>]) -> Vec<u8> {
+    if !certs.is_empty() {
+        // certs [0] EXPLICIT SEQUENCE OF Certificate.
+        let certs_seq = encode_sequence(&certs.concat());
+        bocsp.extend_from_slice(&encode_context::<0>(&certs_seq));
+    }
+    let basic = encode_sequence(&bocsp);
+
+    // ResponseBytes ::= SEQUENCE { responseType OID, response OCTET STRING }.
+    let mut rb = Vec::new();
+    rb.extend_from_slice(&encode_oid(oid::ID_PKIX_OCSP_BASIC));
+    rb.extend_from_slice(&encode_octet_string(&basic));
+    let response_bytes = encode_sequence(&rb);
+
+    // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
+    let status = straumr_crypto::der::encode_enumerated(
+        straumr_crypto::der::SmallCode::new(SUCCESSFUL).expect("small status or reason"),
+    );
+    let mut out = Vec::new();
+    out.extend_from_slice(&status);
+    out.extend_from_slice(&encode_context::<0>(&response_bytes));
+    encode_sequence(&out)
 }
 
 // -- OCSP request -------------------------------------------------------------
@@ -583,4 +605,108 @@ fn debug_omits_payloads() {
     };
     let text = alloc::format!("{request:?} {request:#?}");
     assert!(text.len() < 512 && !text.contains("219"));
+}
+
+use crate::x509::{IssueError, Issuer, KeyUsageBit, Prepared};
+
+/// A single response bound to the authority that certified the target.
+pub struct Response<'a> {
+    authority: &'a Issuer<'a>,
+    responder: Option<&'a Issuer<'a>>,
+    data: ResponseData,
+}
+impl Issuer<'_> {
+    pub fn ocsp(
+        &self,
+        leaf: &Certificate,
+        status: OcspCertStatus,
+        this: Time,
+        next: Option<Time>,
+    ) -> Result<Response<'_>, IssueError> {
+        let ca = self.certificate();
+        self.ca(KeyUsageBit::KeyCertSign)?;
+        if leaf.issuer_der() != ca.subject_der() {
+            return Err(IssueError::WrongIssuer);
+        }
+        leaf.verify_signature_with(ca.decoded_key())?;
+        let data = ResponseData::with_status(leaf, ca, this, next, status)?;
+        Ok(Response {
+            authority: self,
+            responder: None,
+            data,
+        })
+    }
+}
+impl<'a> Response<'a> {
+    pub fn delegated(mut self, responder: &'a Issuer<'a>) -> Self {
+        self.responder = Some(responder);
+
+        self
+    }
+    pub fn produced_at(mut self, time: Time) -> Self {
+        self.data = self.data.produced_at(time);
+        self
+    }
+    pub fn hash_algorithm(mut self, hash: OcspHash) -> Self {
+        self.data = self.data.hash_algorithm(hash);
+        self
+    }
+    pub fn responder_id_by_name(mut self) -> Self {
+        self.data = self.data.responder_id_by_name();
+        self
+    }
+    pub fn nonce(mut self, bytes: &[u8]) -> Result<Self, Error> {
+        self.data = self.data.nonce(bytes)?;
+        Ok(self)
+    }
+    pub fn sign(self) -> Result<OcspResponse, IssueError> {
+        let signer = self.responder.unwrap_or(self.authority).signer();
+        self.prepare()?
+            .sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+    }
+    pub fn prepare(self) -> Result<Prepared<OcspResponse, IssueError>, IssueError> {
+        let now = self.data.produced_at.unwrap_or(self.data.this_update);
+        self.authority.at(now)?;
+        self.authority.at(self.data.this_update)?;
+        check_current(
+            (&self.data.this_update, self.data.next_update.as_ref()),
+            MissingNextUpdate::Unbounded,
+            &now,
+        )
+        .map_err(IssueError::Responder)?;
+        if let OcspCertStatus::Revoked {
+            revocation_time, ..
+        } = self.data.status
+            && revocation_time.unix_seconds() > self.data.this_update.unix_seconds()
+        {
+            return Err(IssueError::Validity);
+        }
+        let signer = self.responder.unwrap_or(self.authority);
+        crate::tls::pki::ocsp::authorize_response(
+            self.authority.certificate(),
+            self.responder.map(Issuer::certificate),
+            &now,
+        )
+        .map_err(IssueError::Responder)?;
+        let cert = signer.certificate();
+        let tbs = self
+            .data
+            .encode_data(cert.subject_der(), cert.subject_public_key_bits())?;
+        let certs: Vec<_> = self
+            .responder
+            .into_iter()
+            .map(|issuer| issuer.certificate().to_der().to_vec())
+            .collect();
+        Ok(Prepared::new(
+            tbs,
+            signer.signer().algorithm(),
+            signer.certificate().decoded_key(),
+            move |fields| {
+                let response =
+                    OcspResponse::from_der(wrap(fields, &certs)).map_err(IssueError::Ocsp)?;
+                response.check_extensions().map_err(IssueError::Ocsp)?;
+                Ok(response)
+            },
+        )?)
+    }
 }

@@ -73,17 +73,17 @@ fn pss_signature_params_select_the_verifier() {
             SignatureAlgorithm::rsa_pss(straumr_crypto::hash::HashId::Sha512),
         ),
     ] {
-        let leaf = Certificate::issue_general(
+        let leaf = Certificate::fixture(
             &CertSigner::RsaPss(&ca_key, hash),
-            crate::x509::Issue {
-                issuer: &ca_name,
-                subject: &leaf_name,
-                subject_key: &leaf_pub,
-                validity: &validity(),
-                serial: 1,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &["pss.example"],
-            },
+            &ca_name,
+            crate::x509::Profile::new(
+                &leaf_name,
+                &leaf_pub,
+                &validity(),
+                1,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&["pss.example"]),
         )
         .unwrap();
         let alg = leaf.signature_algorithm();
@@ -133,9 +133,18 @@ fn pss_signature_params_select_the_verifier() {
         }
         // Two-phase issuance: the same identifier, an external PSS
         // signature over the named digest.
-        let prepared =
-            Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[])
-                .unwrap();
+        let prepared = Certificate::fixture_tbs(
+            alg_id,
+            &ca_name,
+            Ok(crate::x509::Profile::from_extensions(
+                &leaf_name,
+                &leaf_pub,
+                &validity(),
+                2,
+                &[],
+            )),
+        )
+        .unwrap();
         let mut rng = crate::test_util::drbg(b"cert-pss-external", b"n");
         let sig = match hash {
             straumr_crypto::hash::HashId::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(

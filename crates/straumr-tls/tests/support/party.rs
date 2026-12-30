@@ -13,7 +13,7 @@ use straumr_crypto::{
 use straumr_tls::{
     tls::{ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Trust},
     tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
-    x509::{CertSigner, Certificate, DistinguishedName, Time},
+    x509::{CertSigner, DistinguishedName, Time},
 };
 
 pub const HOST: &str = "tls.example";
@@ -60,26 +60,41 @@ impl Party {
         }
     }
 
-    fn certify(&self, subject: &Self, serial: u64, is_ca: bool, names: &[&str]) -> Vec<u8> {
-        Certificate::issue_general(
-            &self.signer(),
-            straumr_tls::x509::Issue {
-                issuer: &self.name,
-                subject: &subject.name,
-                subject_key: &subject.signer().public_key(),
-                validity: &validity(),
-                serial,
-                role: if is_ca {
-                    straumr_tls::x509::DeclaredRole::Ca { path_len: None }
-                } else {
-                    straumr_tls::x509::DeclaredRole::EndEntity
-                },
-                dns_names: names,
-            },
+    pub fn authority(&self) -> Issuer<'_> {
+        let signer = self.signer();
+        let ca = Issuer::self_signed(
+            signer,
+            Profile::new(
+                &self.name,
+                &signer.public_key(),
+                &validity(),
+                1,
+                straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            ),
         )
-        .unwrap()
-        .to_der()
-        .to_vec()
+        .unwrap();
+        Issuer::from_certificate(&ca, signer).unwrap()
+    }
+    fn certify(&self, subject: &Self, serial: u64, is_ca: bool, names: &[&str]) -> Vec<u8> {
+        self.authority()
+            .issue(
+                Profile::new(
+                    &subject.name,
+                    &subject.signer().public_key(),
+                    &validity(),
+                    serial,
+                    if is_ca {
+                        straumr_tls::x509::DeclaredRole::Ca { path_len: None }
+                    } else {
+                        straumr_tls::x509::DeclaredRole::EndEntity
+                    },
+                )
+                .with_names(&straumr_tls::x509::GeneralName::hosts(names).unwrap())
+                .unwrap(),
+            )
+            .unwrap()
+            .to_der()
+            .to_vec()
     }
 
     /// Makes an authority of `subject`.
@@ -152,3 +167,5 @@ fn flight(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
     }
     Ok(wire.len())
 }
+
+use straumr_tls::x509::{Issuer, Profile};

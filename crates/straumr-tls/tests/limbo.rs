@@ -23,9 +23,7 @@ use straumr_crypto::{
 };
 use straumr_tls::{
     tls::{CertificateReason, PathLimit, StoreError},
-    x509::{
-        CertSigner, Certificate, DistinguishedName, GeneralName, KeyUsageBits, Time, extension, oid,
-    },
+    x509::{CertSigner, DistinguishedName, GeneralName, KeyUsageBits, Time, extension, oid},
 };
 
 fn supplied() -> Vec<u8> {
@@ -174,39 +172,44 @@ impl Fixture {
         let ca = key();
         let ca = CertSigner::Ecdsa(&ca);
         let name = DistinguishedName::common_name;
-        let root = Certificate::self_signed_with_extensions(
-            &ca,
-            &name("Root"),
-            &straumr_test_tls::validity(),
-            1,
-            &[
-                extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca {
-                    path_len: None,
-                }),
-                extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
-            ],
-        );
-        let leaf = |serial, purpose, san| {
-            let leaf = Certificate::issue_with_extensions(
-                &ca,
+        let root = Issuer::self_signed(
+            ca,
+            Profile::from_extensions(
                 &name("Root"),
-                &name("Leaf"),
-                &CertSigner::Ecdsa(&key()).public_key(),
+                &ca.public_key(),
                 &straumr_test_tls::validity(),
-                serial,
+                1,
                 &[
-                    extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-                    extension::extended_key_usage(&[purpose]).unwrap(),
-                    extension::subject_alt_name(&[san]).unwrap(),
+                    extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca {
+                        path_len: None,
+                    }),
+                    extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
                 ],
-            );
+            ),
+        );
+        let root = root.unwrap();
+        let leaf = |serial, purpose, san| {
+            let leaf =
+                Issuer::from_certificate(&root, ca)
+                    .unwrap()
+                    .issue(Profile::from_extensions(
+                        &name("Leaf"),
+                        &CertSigner::Ecdsa(&key()).public_key(),
+                        &straumr_test_tls::validity(),
+                        serial,
+                        &[
+                            extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                            extension::extended_key_usage(&[purpose]).unwrap(),
+                            extension::subject_alt_name(&[san]).unwrap(),
+                        ],
+                    ));
             leaf.unwrap().to_pem()
         };
-        let host = GeneralName::Dns("example.com".into());
+        let host = GeneralName::dns("example.com").unwrap();
         Self {
-            root: root.unwrap().to_pem(),
+            root: root.to_pem(),
             server: leaf(2, oid::ID_KP_SERVER_AUTH, host),
-            client: leaf(3, oid::ID_KP_CLIENT_AUTH, GeneralName::Email(MAIL.into())),
+            client: leaf(3, oid::ID_KP_CLIENT_AUTH, GeneralName::email(MAIL).unwrap()),
         }
     }
 
@@ -927,3 +930,5 @@ fn a_row_goes_with_the_text_of_its_case() {
     }
     assert!(!reads_again(&text, &no_exceptions()));
 }
+
+use straumr_tls::x509::{Issuer, Profile};

@@ -243,7 +243,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
     let rsa_only =
         || SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
     let client_key = crate::test_util::p384_key(b"unsuitable-client-key");
-    let client_cert_der = Certificate::self_signed_general(
+    let client_cert_der = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&client_key),
         &DistinguishedName::common_name("unsuitable-client"),
         &validity(),

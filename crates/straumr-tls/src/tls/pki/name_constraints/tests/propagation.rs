@@ -41,7 +41,7 @@ fn build_propagation_chain(
 
     // Unconstrained root: these tests exercise in-chain propagation, so
     // the constraint lives on `sub1` rather than on the anchor.
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_self(
         &root_signer,
         &root_name,
         &validity(),
@@ -57,60 +57,66 @@ fn build_propagation_chain(
     // `.example.com`. It declares no SAN of its own (the constraint it
     // declares governs its subordinates, not itself).
     let sub1_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(sub1_key.public_key());
-    let sub1 = Certificate::issue_with_extensions(
+    let sub1 = Certificate::fixture(
         &root_signer,
         &root_name,
-        &sub1_name,
-        &sub1_pub,
-        &validity(),
-        2,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-            name_constraints(crate::x509::ConstraintSet {
-                permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(
-                    ".example.com".into(),
-                )]),
-                excluded: &[],
-            })
-            .unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &sub1_name,
+            &sub1_pub,
+            &validity(),
+            2,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                name_constraints(crate::x509::ConstraintSet {
+                    permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+                        ".example.com".into(),
+                    )]),
+                    excluded: &[],
+                })
+                .unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     // Sub-CA-2: a subordinate CA governed by sub1's constraint. Its own
     // SAN is `sub2_san`.
     let sub2_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(sub2_key.public_key());
-    let sub2 = Certificate::issue_with_extensions(
+    let sub2 = Certificate::fixture(
         &sub1_signer,
         &sub1_name,
-        &sub2_name,
-        &sub2_pub,
-        &validity(),
-        3,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-            subject_alt_name(&[GeneralName::Dns(sub2_san.into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &sub2_name,
+            &sub2_pub,
+            &validity(),
+            3,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(sub2_san.into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     // Leaf signed by sub2, with SAN `leaf_san`.
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &sub2_signer,
         &sub2_name,
-        &leaf_name,
-        &leaf_pub,
-        &validity(),
-        4,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-            subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &leaf_pub,
+            &validity(),
+            4,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     (root, sub1, sub2, leaf)
@@ -257,35 +263,39 @@ fn build_anchor_nc_chain(
     );
 
     let int_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key());
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        &int_name,
-        &int_pub,
-        &validity(),
-        2,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
-            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
-            subject_alt_name(&[GeneralName::Dns(int_san.into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &int_pub,
+            &validity(),
+            2,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(int_san.into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
 
     let leaf_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key());
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &int_signer,
         &int_name,
-        &leaf_name,
-        &leaf_pub,
-        &validity(),
-        3,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-            subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &leaf_name,
+            &leaf_pub,
+            &validity(),
+            3,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     (root, int, leaf)
@@ -296,7 +306,9 @@ fn build_anchor_nc_chain(
 fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -323,7 +335,9 @@ fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
 fn anchor_name_constraints_permitted_rejects_outside_leaf() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -355,7 +369,9 @@ fn anchor_name_constraints_permitted_rejects_outside_leaf() {
 fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".good.example".into())]),
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(
+            ".good.example".into(),
+        )]),
         excluded: &[],
     })
     .unwrap();
@@ -386,7 +402,7 @@ fn anchor_name_constraints_excluded_rejects_matching_leaf() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
         permitted: &[],
-        excluded: &crate::x509::Subtree::from_names(&[GeneralName::Dns(".bad.example".into())]),
+        excluded: &crate::x509::Subtree::fixture_bases(&[GeneralName::Dns(".bad.example".into())]),
     })
     .unwrap();
     let (root, int, leaf) = build_anchor_nc_chain(Some(nc), "int.good.example", "host.bad.example");
@@ -437,7 +453,7 @@ fn anchor_without_name_constraints_unaffected() {
 fn add_der_accepts_anchor_with_rfc822_constraints() {
     use crate::x509::GeneralName;
     let nc = crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
-        permitted: &crate::x509::Subtree::from_names(&[GeneralName::Email(
+        permitted: &crate::x509::Subtree::fixture_bases(&[GeneralName::Email(
             "admin@example.com".into(),
         )]),
         excluded: &[],
@@ -566,53 +582,59 @@ fn nc_self_issued_intermediate_is_skipped() {
         v.extend_from_slice(extra);
         v
     };
-    let root = Certificate::self_signed_with_extensions(
+    let root = Certificate::fixture_self(
         &root_signer,
         &root_name,
         &validity(),
         1,
         &ca_exts(&[name_constraints(crate::x509::ConstraintSet {
-            permitted: &crate::x509::Subtree::from_names(&[Dns(".corp.example".into())]),
+            permitted: &crate::x509::Subtree::fixture_bases(&[Dns(".corp.example".into())]),
             excluded: &[],
         })
         .unwrap()]),
     )
     .unwrap();
-    let int = Certificate::issue_with_extensions(
+    let int = Certificate::fixture(
         &root_signer,
         &root_name,
-        &int_name,
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
-        &validity(),
-        2,
-        &ca_exts(&[]),
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int_key.public_key()),
+            &validity(),
+            2,
+            &ca_exts(&[]),
+        )),
     )
     .unwrap();
     // Self-issued re-key of `int`, carrying a dNSName outside the
     // root's subtree.
-    let int2 = Certificate::issue_with_extensions(
+    let int2 = Certificate::fixture(
         &int_signer,
         &int_name,
-        &int_name,
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
-        &validity(),
-        3,
-        &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())]).unwrap()]),
+        Ok(crate::x509::Profile::from_extensions(
+            &int_name,
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(int2_key.public_key()),
+            &validity(),
+            3,
+            &ca_exts(&[subject_alt_name(&[Dns("rekey.other.example".into())]).unwrap()]),
+        )),
     )
     .unwrap();
-    let leaf = Certificate::issue_with_extensions(
+    let leaf = Certificate::fixture(
         &int2_signer,
         &int_name,
-        &DistinguishedName::common_name("host.corp.example"),
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        4,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-            subject_alt_name(&[Dns("host.corp.example".into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("host.corp.example"),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            4,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[Dns("host.corp.example".into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -633,19 +655,21 @@ fn nc_self_issued_intermediate_is_skipped() {
     .verify(&chain)
     .unwrap();
     // The leaf below it is still governed by the root's constraint.
-    let bad_leaf = Certificate::issue_with_extensions(
+    let bad_leaf = Certificate::fixture(
         &int2_signer,
         &int_name,
-        &DistinguishedName::common_name("host.other.example"),
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        5,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
-            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-            subject_alt_name(&[Dns("host.other.example".into())]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &DistinguishedName::common_name("host.other.example"),
+            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            5,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                subject_alt_name(&[Dns("host.other.example".into())]).unwrap(),
+            ],
+        )),
     )
     .unwrap();
     let chain = alloc::vec![
@@ -684,7 +708,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
     let new = CertSigner::Ecdsa(&new);
     let root_name = DistinguishedName::common_name("Root");
     let ca = DistinguishedName::common_name("Issuing CA");
-    let root_cert = Certificate::self_signed_with_extensions(
+    let root_cert = Certificate::fixture_self(
         &root,
         &root_name,
         &validity(),
@@ -696,21 +720,23 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root_cert.to_der()).unwrap();
-    let upper = Certificate::issue_with_extensions(
+    let upper = Certificate::fixture(
         &root,
         &root_name,
-        &ca,
-        &old.public_key(),
-        &validity(),
-        2,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
-            policy_constraints(crate::x509::extension::PolicyCounters {
-                require_explicit: Some(2),
-                inhibit_mapping: None,
-            })
-            .unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &ca,
+            &old.public_key(),
+            &validity(),
+            2,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+                policy_constraints(crate::x509::extension::PolicyCounters {
+                    require_explicit: Some(2),
+                    inhibit_mapping: None,
+                })
+                .unwrap(),
+            ],
+        )),
     )
     .unwrap();
     let issue = |serial, subject: &DistinguishedName, extra: &[crate::x509::Extension]| {
@@ -718,14 +744,16 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
             path_len: None
         })];
         exts.extend_from_slice(extra);
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &old,
             &ca,
-            subject,
-            &new.public_key(),
-            &validity(),
-            serial,
-            &exts,
+            Ok(crate::x509::Profile::from_extensions(
+                subject,
+                &new.public_key(),
+                &validity(),
+                serial,
+                &exts,
+            )),
         )
         .unwrap()
     };
@@ -745,14 +773,16 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         &policy()
     ));
     let leaf = |issuer| {
-        Certificate::issue_with_extensions(
+        Certificate::fixture(
             &new,
             issuer,
-            &DistinguishedName::common_name("host.example"),
-            &CertSigner::Ecdsa(&host).public_key(),
-            &validity(),
-            5,
-            &[basic_constraints(crate::x509::DeclaredRole::EndEntity)],
+            Ok(crate::x509::Profile::from_extensions(
+                &DistinguishedName::common_name("host.example"),
+                &CertSigner::Ecdsa(&host).public_key(),
+                &validity(),
+                5,
+                &[basic_constraints(crate::x509::DeclaredRole::EndEntity)],
+            )),
         )
         .unwrap()
         .to_der()

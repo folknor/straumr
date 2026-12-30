@@ -543,7 +543,7 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
     let mut rng = crate::test_util::drbg(b"suite-none", b"nonce");
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("suite.example"),
         &validity,

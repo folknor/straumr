@@ -9,11 +9,9 @@ use alloc::vec::Vec;
 
 use super::extension::KeyUsage;
 
-pub(crate) use build::HostInput;
-pub use build::{Issue, PreparedCertificate};
+pub(super) use build::check_extensions;
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
-pub(super) use build::{check_extensions, names_from_strings};
 pub use parse::CertificateRef;
 #[cfg(test)]
 pub(crate) use parse::STRICT_READS;

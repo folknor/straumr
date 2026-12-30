@@ -607,17 +607,17 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
     let renamed = {
         let key = ecdsa_key(b"refusal-renamed");
         let name = DistinguishedName::common_name(HOST);
-        let der = Certificate::issue_general(
+        let der = Certificate::fixture(
             &CertSigner::Ecdsa(&ends.ca.ca_key),
-            crate::x509::Issue {
-                issuer: &name,
-                subject: &name,
-                subject_key: &AnyPublicKey::Ecdsa(key.public_key()),
-                validity: &validity(),
-                serial: 6,
-                role: crate::x509::DeclaredRole::EndEntity,
-                dns_names: &[HOST],
-            },
+            &name,
+            crate::x509::Profile::new(
+                &name,
+                &AnyPublicKey::Ecdsa(key.public_key()),
+                &validity(),
+                6,
+                crate::x509::DeclaredRole::EndEntity,
+            )
+            .fixture_names(&[HOST]),
         )
         .unwrap()
         .to_der()
@@ -745,17 +745,17 @@ fn an_expired_intermediate_is_named() {
     let key = ecdsa_key(b"refusal-middle");
     let name = DistinguishedName::common_name("refusal-middle");
     let middle = |validity: &Validity| {
-        Certificate::issue_general(
+        Certificate::fixture(
             &CertSigner::Ecdsa(&root.ca_key),
-            crate::x509::Issue {
-                issuer: &root.ca_name,
-                subject: &name,
-                subject_key: &AnyPublicKey::Ecdsa(key.public_key()),
+            &root.ca_name,
+            crate::x509::Profile::new(
+                &name,
+                &AnyPublicKey::Ecdsa(key.public_key()),
                 validity,
-                serial: 2,
-                role: crate::x509::DeclaredRole::Ca { path_len: None },
-                dns_names: &[],
-            },
+                2,
+                crate::x509::DeclaredRole::Ca { path_len: None },
+            )
+            .fixture_names(&[]),
         )
         .unwrap()
         .to_der()
@@ -769,17 +769,17 @@ fn an_expired_intermediate_is_named() {
         .unwrap(),
     );
     let leaf_key = ecdsa_key(b"refusal-below");
-    let leaf = Certificate::issue_general(
+    let leaf = Certificate::fixture(
         &CertSigner::Ecdsa(&key),
-        crate::x509::Issue {
-            issuer: &name,
-            subject: &DistinguishedName::common_name(HOST),
-            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-            validity: &validity(),
-            serial: 3,
-            role: crate::x509::DeclaredRole::EndEntity,
-            dns_names: &[HOST],
-        },
+        &name,
+        crate::x509::Profile::new(
+            &DistinguishedName::common_name(HOST),
+            &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            &validity(),
+            3,
+            crate::x509::DeclaredRole::EndEntity,
+        )
+        .fixture_names(&[HOST]),
     )
     .unwrap()
     .to_der()

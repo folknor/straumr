@@ -1,9 +1,9 @@
 -- cert-issue makes the leaf of web-verify again and again, with its names, its key
 -- and its 10 extensions, and another serial number each time.
 --
--- --work issue is Certificate::issue_with_extensions, encoding and signature.
--- --work prepare is Certificate::prepare, which stops before the signature and is
--- the encoder alone. --key picks the key that signs, and with it the algorithm:
+-- --work issue is Issuer::issue, including signature verification.
+-- --work prepare is Issuer::prepare, which stops before the signature and is
+-- the grant checks and encoding. --key picks the key that signs, and with it the algorithm:
 -- ECDSA with the hash of its curve, PKCS#1 v1.5 over SHA-256 for RSA, or ML-DSA
 -- with fresh randomness.
 --

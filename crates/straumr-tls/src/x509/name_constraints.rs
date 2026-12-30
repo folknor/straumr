@@ -495,3 +495,33 @@ fn debug_omits_payloads() {
             && !text.contains("192.0.2.34")
     );
 }
+
+impl NameConstraints {
+    /// The reader retains invalid bases to enforce fail-closed matching on
+    /// a peer path. A grant must never introduce one, even through raw DER.
+    pub(super) fn valid_bases(&self) -> bool {
+        use super::names::host_base;
+        let valid_host = |base: &HostSubtree| match base {
+            HostSubtree::Exact(s) | HostSubtree::Subdomains(s) => host_base(s),
+            HostSubtree::Invalid => false,
+        };
+        [&self.permitted, &self.excluded].into_iter().all(|set| {
+            set.dns.iter().all(|base| match base {
+                DnsSubtree::Any => true,
+                DnsSubtree::Domain(s) | DnsSubtree::Subdomains(s) => host_base(s),
+                DnsSubtree::Invalid => false,
+            }) && set.uri.iter().all(valid_host)
+                && set.email.iter().all(|base| match base {
+                    EmailSubtree::Mailbox { local, domain } => {
+                        super::Mailbox::parse(&alloc::format!("{local}@{domain}")).is_ok()
+                    }
+                    EmailSubtree::Host(host) => valid_host(host),
+                })
+                && set.ip.iter().all(|network| network.check_base().is_ok())
+                && set.directory.iter().all(|name| {
+                    name.check_for_signing(super::fault::NameField::Subject)
+                        .is_ok()
+                })
+        })
+    }
+}

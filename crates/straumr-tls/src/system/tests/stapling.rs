@@ -81,7 +81,7 @@ fn system_staples_veto_a_revoked_path() {
     );
     // Without a nextUpdate it counts for a day, since a hold can be lifted.
     let endless = |from: Time| {
-        crate::x509::OcspResponseBuilder::revoked(&leaf, &pki.middle, from, None, from, None)
+        crate::x509::ResponseData::revoked(&leaf, &pki.middle, from, None, from, None)
             .unwrap()
             .sign(&CertSigner::Ecdsa(&pki.issuer))
             .unwrap()
@@ -155,17 +155,19 @@ fn revoked_by(position: crate::tls::ChainIndex, entry: crate::tls::OcspIndex) ->
 
 /// A responder of the CA that signs leaves.
 fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
-    Certificate::issue_with_extensions(
+    Certificate::fixture(
         &CertSigner::Ecdsa(&pki.issuer),
         &pki.middle.subject(),
-        &Name::common_name("responder"),
-        &CertSigner::Ecdsa(key).public_key(),
-        valid,
-        9,
-        &[
-            basic_constraints(crate::x509::DeclaredRole::EndEntity),
-            extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
-        ],
+        Ok(crate::x509::Profile::from_extensions(
+            &Name::common_name("responder"),
+            &CertSigner::Ecdsa(key).public_key(),
+            valid,
+            9,
+            &[
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+            ],
+        )),
     )
     .unwrap()
     .to_der()
@@ -176,7 +178,7 @@ fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
 /// knows what the rest would say, so a revocation cannot be hidden behind it.
 #[test]
 fn the_staples_of_a_path_share_one_allowance() {
-    use crate::x509::OcspResponseBuilder;
+    use crate::x509::ResponseData;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
     let der = |c: &Certificate| c.to_der().to_vec();
@@ -186,8 +188,8 @@ fn the_staples_of_a_path_share_one_allowance() {
     );
     let now = wall();
     let theirs = key();
-    let good = || OcspResponseBuilder::good(&leaf, &pki.middle, now, None).unwrap();
-    let signed = |builder: OcspResponseBuilder| {
+    let good = || ResponseData::good(&leaf, &pki.middle, now, None).unwrap();
+    let signed = |builder: ResponseData| {
         let signed = builder.sign(&CertSigner::Ecdsa(&theirs)).unwrap();
         signed.to_der().to_vec()
     };
@@ -266,7 +268,7 @@ fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
 /// not switch off the check.
 #[test]
 fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
-    use crate::{signature_registry::AlgorithmId, x509::OcspResponseBuilder};
+    use crate::{signature_registry::AlgorithmId, x509::ResponseData};
     use straumr_crypto::mldsa;
     use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
@@ -326,19 +328,20 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(usage).unwrap(),
         ];
-        let ca = Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &extensions)
-            .unwrap();
-        let leaf = Certificate::issue_with_extensions(
+        let ca = Certificate::fixture_self(&signer, &name, &valid, 1, &extensions).unwrap();
+        let leaf = Certificate::fixture(
             &signer,
             &name,
-            &Name::common_name("leaf"),
-            &CertSigner::Ecdsa(&pki.issuer).public_key(),
-            &valid,
-            2,
-            &[],
+            Ok(crate::x509::Profile::from_extensions(
+                &Name::common_name("leaf"),
+                &CertSigner::Ecdsa(&pki.issuer).public_key(),
+                &valid,
+                2,
+                &[],
+            )),
         )
         .unwrap();
-        let response = OcspResponseBuilder::revoked(&leaf, &ca, now, None, now, None)
+        let response = ResponseData::revoked(&leaf, &ca, now, None, now, None)
             .unwrap()
             .sign(&signer)
             .unwrap();
@@ -387,7 +390,7 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
 /// somebody who listens learns of it, also about a server that is accepted.
 #[test]
 fn a_staple_that_is_passed_over_is_told() {
-    use crate::x509::{OcspCertStatus, OcspResponseBuilder};
+    use crate::x509::{OcspCertStatus, ResponseData};
     use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
@@ -396,9 +399,9 @@ fn a_staple_that_is_passed_over_is_told() {
     let path = [der(&leaf), der(&pki.middle), der(&pki.root)];
     let now = wall();
     let revoked = |cert: &Certificate, from: Time, until: Option<Time>| {
-        OcspResponseBuilder::revoked(cert, &pki.middle, from, until, from, None).unwrap()
+        ResponseData::revoked(cert, &pki.middle, from, until, from, None).unwrap()
     };
-    let sign = |builder: OcspResponseBuilder, key: &EcdsaPrivateKey| {
+    let sign = |builder: ResponseData, key: &EcdsaPrivateKey| {
         let signed = builder.sign(&CertSigner::Ecdsa(key)).unwrap();
         signed.to_der().to_vec()
     };
@@ -406,7 +409,7 @@ fn a_staple_that_is_passed_over_is_told() {
     let expired = responder(&pki, &pki.ca, &long_past());
     let month = |month| Time::utc(2026, month, 1, 0, 0, 0);
     let unknown = OcspCertStatus::Unknown;
-    let unknown = OcspResponseBuilder::with_status(&leaf, &pki.middle, now, None, unknown).unwrap();
+    let unknown = ResponseData::with_status(&leaf, &pki.middle, now, None, unknown).unwrap();
     let cases = [
         (vec![0x30, 0], Cause::Unreadable),
         (vec![0x30, 3, 0x0a, 1, 3], Cause::Unsuccessful),
@@ -476,7 +479,7 @@ fn a_staple_that_is_passed_over_is_told() {
 /// that signed it, does not hide a revocation. Whoever may sign is another matter.
 #[test]
 fn a_revocation_counts_beside_what_has_no_part_in_it() {
-    use crate::x509::{Extension, OcspResponseBuilder};
+    use crate::x509::{Extension, ResponseData};
     use straumr_diagnostics::StapleRejection as Cause;
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
@@ -491,9 +494,9 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
     let ask =
         |revoked: bool, delegate: Option<Extension>, row: &[Extension], whole: &[Extension]| {
             let builder = if revoked {
-                OcspResponseBuilder::revoked(&leaf, &pki.middle, now, None, now, None)
+                ResponseData::revoked(&leaf, &pki.middle, now, None, now, None)
             } else {
-                OcspResponseBuilder::good(&leaf, &pki.middle, now, None)
+                ResponseData::good(&leaf, &pki.middle, now, None)
             }
             .unwrap();
             let response = match delegate {
@@ -571,7 +574,7 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
 /// certificate in it that cannot be read is another matter if somebody else signed.
 #[test]
 fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm() {
-    use crate::x509::OcspResponseBuilder;
+    use crate::x509::ResponseData;
     use straumr_crypto::der::{
         encode_bit_string, encode_context, encode_octet_string, encode_oid, encode_sequence,
     };
@@ -583,7 +586,7 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
     let now = wall();
     let revoked = || {
         let (from, at) = (now, now);
-        OcspResponseBuilder::revoked(&leaf, &pki.middle, from, None, at, None).unwrap()
+        ResponseData::revoked(&leaf, &pki.middle, from, None, at, None).unwrap()
     };
     let ask = |response: Vec<u8>| vet(&path[..1], &[Some(response)], &[&path]);
 

@@ -45,7 +45,8 @@ fn key(label: &[u8]) -> EcdsaPrivateKey {
 fn pki_names_and_loopback() {
     let (cert, k) = Certificate::loopback_server(
         &validity(),
-        &["::1", "localhost", "sæhrimnir.test", "saehrimnir.test"],
+        &["::1", "localhost", "sæhrimnir.test", "saehrimnir.test"]
+            .map(|name| ReferenceName::parse(name).unwrap()),
     )
     .unwrap();
     let mut roots = RootCertStore::new();
@@ -137,13 +138,15 @@ fn pki_ps256_and_thumbprints() {
     let signer = Ps256Signer::new(rsa).unwrap();
     let certify = |key: &CertSigner<'_>| {
         let name = Name::common_name("client");
-        Certificate::self_signed_general(
-            key,
-            &name,
-            &validity(),
-            1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
-            &[],
+        Issuer::self_signed(
+            *key,
+            Profile::new(
+                &name,
+                &key.public_key(),
+                &validity(),
+                1,
+                straumr_tls::x509::DeclaredRole::EndEntity,
+            ),
         )
         .unwrap()
     };
@@ -229,38 +232,45 @@ impl Graph {
     fn new() -> Self {
         let ca = key(b"ca");
         let issuer = key(b"issuer");
-        let root = Certificate::self_signed_with_extensions(
-            &CertSigner::Ecdsa(&ca),
-            &Name::common_name("Root"),
-            &validity(),
-            1,
-            &[
-                basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
-                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
-                subject_key_identifier(
-                    &straumr_tls::x509::KeyIdentifier::from_bytes(&[1; 20]).unwrap(),
-                ),
-            ],
+        let root = Issuer::self_signed(
+            CertSigner::Ecdsa(&ca),
+            Profile::from_extensions(
+                &Name::common_name("Root"),
+                &CertSigner::Ecdsa(&ca).public_key(),
+                &validity(),
+                1,
+                &[
+                    basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
+                    key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
+                ],
+            ),
         )
         .unwrap();
-        let leaf = Certificate::issue_with_extensions(
-            &CertSigner::Ecdsa(&issuer),
-            &Name::common_name("Issuer"),
-            &Name::common_name("unused"),
-            &CertSigner::Ecdsa(&key(b"leaf")).public_key(),
-            &validity(),
-            3,
-            &[
-                basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
-                key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
-                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
-                subject_alt_name(&[San::Dns("*.svc.example".into())]).unwrap(),
-                authority_key_identifier(
-                    &straumr_tls::x509::KeyIdentifier::from_bytes(&[2; 20]).unwrap(),
-                ),
-            ],
-        )
-        .unwrap();
+        let middle = Issuer::from_certificate(&root, CertSigner::Ecdsa(&ca))
+            .unwrap()
+            .issue(Profile::new(
+                &Name::common_name("Issuer"),
+                &CertSigner::Ecdsa(&issuer).public_key(),
+                &validity(),
+                2,
+                straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            ))
+            .unwrap();
+        let leaf = Issuer::from_certificate(&middle, CertSigner::Ecdsa(&issuer))
+            .unwrap()
+            .issue(Profile::from_extensions(
+                &Name::common_name("unused"),
+                &CertSigner::Ecdsa(&key(b"leaf")).public_key(),
+                &validity(),
+                3,
+                &[
+                    basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+                    key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                    extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                    subject_alt_name(&[San::dns("*.svc.example").unwrap()]).unwrap(),
+                ],
+            ))
+            .unwrap();
         Self {
             root,
             issuer,
@@ -269,30 +279,67 @@ impl Graph {
         }
     }
     fn intermediate(&self, ca: bool, usage: Option<Ku>, extra: Vec<Extension>) -> Certificate {
-        let mut extensions = vec![
-            basic_constraints(if ca {
-                straumr_tls::x509::DeclaredRole::Ca { path_len: None }
-            } else {
-                straumr_tls::x509::DeclaredRole::EndEntity
-            }),
-            subject_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::from_bytes(&[2; 20]).unwrap(),
-            ),
-            authority_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::from_bytes(&[1; 20]).unwrap(),
-            ),
-        ];
-        extensions.extend(usage.map(|usage| key_usage(usage).unwrap()));
+        let mut extensions = vec![basic_constraints(if ca {
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None }
+        } else {
+            straumr_tls::x509::DeclaredRole::EndEntity
+        })];
+        // Build the negative differential row by changing a valid grant
+        // and re-signing its TBS. Issuance refuses a CA without keyCertSign.
+        let forbidden = ca && usage == Some(Ku::DIGITAL_SIGNATURE);
+        extensions
+            .extend(usage.map(|usage| {
+                key_usage(if forbidden { Ku::KEY_CERT_SIGN } else { usage }).unwrap()
+            }));
         extensions.extend(extra);
-        Certificate::issue_with_extensions(
-            &CertSigner::Ecdsa(&self.ca),
-            &Name::common_name("Root"),
-            &Name::common_name("Issuer"),
-            &CertSigner::Ecdsa(&self.issuer).public_key(),
-            &validity(),
-            2,
-            &extensions,
-        )
+        // Keep pathLenConstraint absent on the malformed CA. Its presence
+        // with keyCertSign clear would be a second, independent violation.
+        let signer = CertSigner::Ecdsa(&self.ca);
+        let root = if forbidden {
+            Issuer::self_signed(
+                signer,
+                Profile::new(
+                    &self.root.subject(),
+                    &signer.public_key(),
+                    &validity(),
+                    1,
+                    straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+                ),
+            )
+            .unwrap()
+        } else {
+            self.root.clone()
+        };
+        let cert = Issuer::from_certificate(&root, signer)
+            .unwrap()
+            .issue(Profile::from_extensions(
+                &Name::common_name("Issuer"),
+                &CertSigner::Ecdsa(&self.issuer).public_key(),
+                &validity(),
+                2,
+                &extensions,
+            ))
+            .unwrap();
+        if !forbidden {
+            return cert;
+        }
+        use straumr_crypto::der::{Reader, encode_bit_string, encode_sequence};
+        let mut fields = Reader::only_sequence(cert.to_der()).unwrap();
+        let mut tbs = fields.read_element().unwrap().encoded().to_vec();
+        let algorithm = fields.read_element().unwrap().encoded();
+        let before = key_usage(Ku::KEY_CERT_SIGN).unwrap().value;
+        let offset = tbs
+            .windows(before.len())
+            .position(|bytes| bytes == before)
+            .unwrap();
+        tbs[offset..offset + before.len()]
+            .copy_from_slice(&key_usage(Ku::DIGITAL_SIGNATURE).unwrap().value);
+        let signature = CertSigner::Ecdsa(&self.ca)
+            .sign_with_rng(&tbs, &mut rng(b"negative row"))
+            .unwrap();
+        Certificate::from_der(encode_sequence(
+            &[&tbs[..], algorithm, &encode_bit_string(&signature)].concat(),
+        ))
         .unwrap()
     }
     fn roots(&self) -> RootCertStore {
@@ -398,9 +445,9 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
         Row {
             intermediate: issuing(vec![
                 name_constraints(straumr_tls::x509::ConstraintSet {
-                    permitted: &straumr_tls::x509::Subtree::from_names(&[San::Dns(
-                        "elsewhere.example".into(),
-                    )]),
+                    permitted: &[straumr_tls::x509::Subtree::Dns(
+                        straumr_tls::x509::DnsBase::parse("elsewhere.example").unwrap(),
+                    )],
                     excluded: &[],
                 })
                 .unwrap(),
@@ -520,13 +567,15 @@ fn pki_alternate_paths_and_mutations() {
         .to_vec();
     let host = &ReferenceName::parse("api.svc.example").unwrap();
     let leaf = g.leaf.to_der().to_vec();
-    let loop_ca = Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&g.issuer),
-        &Name::common_name("Issuer"),
-        &validity(),
-        5,
-        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
-        &[],
+    let loop_ca = Issuer::self_signed(
+        CertSigner::Ecdsa(&g.issuer),
+        Profile::new(
+            &Name::common_name("Issuer"),
+            &CertSigner::Ecdsa(&g.issuer).public_key(),
+            &validity(),
+            5,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        ),
     )
     .unwrap()
     .to_der()
@@ -777,3 +826,5 @@ fn survey_of_key_exchange() {
         config.require_extended_master_secret(false)
     });
 }
+
+use straumr_tls::x509::{Issuer, Profile};

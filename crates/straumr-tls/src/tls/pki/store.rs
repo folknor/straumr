@@ -163,7 +163,7 @@ impl TrustAnchor {
             spki_der: cert.spki_der().owned(),
             cert_sha256,
             authority: match (
-                cert.constraints.status.permits(cert.usage, CaRole::Anchor),
+                CaRole::Anchor.permits(cert.constraints.status, cert.usage),
                 cert.self_issued(),
             ) {
                 (true, true) => Authority::IssuerAndPin,
@@ -529,27 +529,23 @@ mod tests {
             let own_names = own.map(|name| GeneralName::Dns(name.into()));
             extensions.extend(own_names.map(|name| {
                 name_constraints(crate::x509::ConstraintSet {
-                    permitted: &crate::x509::Subtree::from_names(&[name]),
+                    permitted: &crate::x509::Subtree::fixture_bases(&[name]),
                     excluded: &[],
                 })
                 .unwrap()
             }));
-            let root = Certificate::self_signed_with_extensions(
+            let root =
+                Certificate::fixture_self(&ca, &named("root"), &valid, 1, &extensions).unwrap();
+            let between = Certificate::fixture(
                 &ca,
                 &named("root"),
-                &valid,
-                1,
-                &extensions,
-            )
-            .unwrap();
-            let between = Certificate::issue_with_extensions(
-                &ca,
-                &named("root"),
-                &named("middle"),
-                &middle.public_key(),
-                &valid,
-                2,
-                &issuing(),
+                Ok(crate::x509::Profile::from_extensions(
+                    &named("middle"),
+                    &middle.public_key(),
+                    &valid,
+                    2,
+                    &issuing(),
+                )),
             )
             .unwrap();
             let verdict = |store: &RootCertStore, host: &str, direct: bool| {
@@ -558,18 +554,20 @@ mod tests {
                 } else {
                     (&middle, "middle")
                 };
-                let leaf = Certificate::issue_with_extensions(
+                let leaf = Certificate::fixture(
                     signer,
                     &named(issuer),
-                    &named("leaf"),
-                    &leaf_key,
-                    &valid,
-                    3,
-                    &[
-                        basic_constraints(crate::x509::DeclaredRole::EndEntity),
-                        key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
-                        subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
-                    ],
+                    Ok(crate::x509::Profile::from_extensions(
+                        &named("leaf"),
+                        &leaf_key,
+                        &valid,
+                        3,
+                        &[
+                            basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                            key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
+                            subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
+                        ],
+                    )),
                 )
                 .unwrap();
                 let mut chain = alloc::vec![leaf.to_der().to_vec()];
@@ -636,7 +634,7 @@ mod tests {
             let name = DistinguishedName::common_name("root");
             let valid = crate::test_dates::validity();
             let signer = CertSigner::Ecdsa(&key);
-            Certificate::self_signed_general(
+            Certificate::fixture_self_hosts(
                 &signer,
                 &name,
                 &valid,

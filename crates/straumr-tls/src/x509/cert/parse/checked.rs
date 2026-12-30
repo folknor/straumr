@@ -335,11 +335,20 @@ impl<'a> Frame<'a> {
 }
 
 /// Check the assembled bytes before a local or external signer sees them.
-pub(in crate::x509::cert) fn check_tbs_for_signing(
+pub(in crate::x509::cert) fn check_tbs_for_signing<E>(
     tbs: &[u8],
     sig_algid: &[u8],
-) -> Result<(), Error> {
-    let algorithm = AlgorithmIdentifier::from_der(sig_algid)?;
+    inspect: impl FnOnce(
+        &SubjectAltNames<'_>,
+        bool,
+        &ExtendedKeyUsage,
+        Option<&NameConstraints>,
+    ) -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<Error>,
+{
+    let algorithm = AlgorithmIdentifier::from_der(sig_algid).map_err(Error::from)?;
     let frame = Frame::read_tbs(tbs, &algorithm)?;
     SignatureAlgorithmIdentifier::read(&algorithm)?;
     let key = read_subject_key(frame.spki)?;
@@ -356,10 +365,17 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     // extensions and the deliberate poison of a precertificate remain possible.
     for extension in contents.critical {
         if matches!(extension.kind.criticality(), Criticality::Never) {
-            return Err(ExtensionsField::Certificate.breaks(ExtensionsRule::Critical));
+            return Err(ExtensionsField::Certificate
+                .breaks(ExtensionsRule::Critical)
+                .into());
         }
     }
-    Ok(())
+    inspect(
+        &contents.san,
+        contents.ca_only,
+        &contents.eku,
+        contents.names.as_ref(),
+    )
 }
 
 /// Whoever signs certificates or CRLs is found by its subject, whatever stands in for
@@ -484,8 +500,14 @@ impl<'a> SubjectAltNames<'a> {
                 DecodedName::Directory(name) => {
                     name.check_for_signing(NameField::AltName)?;
                 }
-                DecodedName::Dns(name) if !name.can_issue() => {
-                    return Err(Error::Malformed(Fault::HostName));
+                DecodedName::Dns(name) => {
+                    crate::x509::DnsPattern::encoded(name.encoded())?;
+                }
+                DecodedName::Email(name) => {
+                    crate::x509::Mailbox::parse(name)?;
+                }
+                DecodedName::Uri(name) => {
+                    crate::x509::Uri::parse(name)?;
                 }
                 _ => {}
             }
@@ -521,7 +543,7 @@ enum Criticality {
 /// One decision for decoding, writing and processing a certificate extension.
 /// A decoder can further refuse processing for an unknown qualifier or name.
 macro_rules! registry {
-    ($out:ident, $value:ident; $($kind:ident $id:ident $critical:ident $ca:literal [$($role:ident),*] $decode:block)+) => {
+    ($out:ident, $value:ident; $($kind:ident $id:ident $critical:ident $ca:literal $decode:block)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Kind<'a> { $($kind,)+ Unknown(Oid<'a>) }
         impl<'a> Kind<'a> {
@@ -536,9 +558,6 @@ macro_rules! registry {
                 match self { $(Self::$kind => Criticality::$critical,)+ Self::Unknown(_) => Criticality::Ordinary }
             }
             pub(crate) fn write_critical(self) -> bool { matches!(self.criticality(), Criticality::Critical) }
-            pub(crate) fn permits(self, role: CaRole) -> bool {
-                match self { $(Self::$kind => [$(CaRole::$role),*].contains(&role),)+ Self::Unknown(_) => false }
-            }
             fn decode(self, $out: &mut Contents<'a>, $value: &'a [u8]) -> Result<Processing, Error> {
                 match self {
                     $(Self::$kind => { $out.ca_only |= $ca; $decode },)+
@@ -558,35 +577,35 @@ macro_rules! registry {
 
 use Processing::Understood;
 registry! { out, value;
-    Basic BASIC_CONSTRAINTS Critical false [Anchor, Intermediate, Leaf, OcspResponder] {
+    Basic BASIC_CONSTRAINTS Critical false {
         out.status = Some(parse_ca_status(value)?);
         Ok(Understood)
     }
-    Usage KEY_USAGE Critical false [Anchor, Intermediate, Leaf, OcspResponder] {
+    Usage KEY_USAGE Critical false {
         out.usage = parse_key_usage(value)?;
         Ok(Understood)
     }
-    Extended EXT_KEY_USAGE Ordinary false [Anchor, Intermediate, Leaf, OcspResponder] {
+    Extended EXT_KEY_USAGE Ordinary false {
         out.eku = parse_extended_key_usages(value)?;
         Ok(Understood)
     }
-    San SUBJECT_ALT_NAME Ordinary false [Anchor, Intermediate, Leaf, OcspResponder] {
+    San SUBJECT_ALT_NAME Ordinary false {
         out.san.decode(value)
     }
-    Names NAME_CONSTRAINTS Critical true [Anchor, Intermediate, Leaf] {
+    Names NAME_CONSTRAINTS Critical true {
         out.names = Some(parse_name_constraints(value)?);
         Ok(Understood)
     }
-    Policies CERTIFICATE_POLICIES Ordinary false [Intermediate, Leaf] {
+    Policies CERTIFICATE_POLICIES Ordinary false {
         let (oids, processing) = parse_certificate_policies(value)?;
         out.policies.oids = oids;
         Ok(processing)
     }
-    Mappings POLICY_MAPPINGS Critical true [Intermediate, Leaf] {
+    Mappings POLICY_MAPPINGS Critical true {
         out.policies.mappings = parse_policy_mappings(value)?;
         Ok(Understood)
     }
-    Constraints POLICY_CONSTRAINTS Critical false [Anchor, Intermediate, Leaf] {
+    Constraints POLICY_CONSTRAINTS Critical false {
         let constraints = parse_policy_constraints(value)?;
         let counters = constraints.counters();
         out.policies.limits.explicit = counters.require_explicit;
@@ -594,11 +613,11 @@ registry! { out, value;
         out.counters = Some(constraints);
         Ok(Understood)
     }
-    InhibitAny INHIBIT_ANY_POLICY Critical true [Anchor, Intermediate, Leaf] {
+    InhibitAny INHIBIT_ANY_POLICY Critical true {
         out.policies.limits.any = Some(parse_inhibit_any_policy(value)?);
         Ok(Understood)
     }
-    NoCheck ID_PKIX_OCSP_NOCHECK Ordinary false [OcspResponder] {
+    NoCheck ID_PKIX_OCSP_NOCHECK Ordinary false {
         out.ocsp_nocheck = value == [5, 0];
         Ok(if out.ocsp_nocheck {
             Understood
@@ -606,17 +625,17 @@ registry! { out, value;
             Processing::Unsupported
         })
     }
-    SubjectKey SUBJECT_KEY_IDENTIFIER Never false [] {
+    SubjectKey SUBJECT_KEY_IDENTIFIER Never false {
         out.ski = Some(parse_subject_key_identifier(value)?);
         Ok(Understood)
     }
-    AuthorityKey AUTHORITY_KEY_IDENTIFIER Never false [] { Ok(Understood) }
-    DistributionPoints CRL_DISTRIBUTION_POINTS Ordinary false [] { Ok(Understood) }
-    Sct SCT_LIST Ordinary false [] {
+    AuthorityKey AUTHORITY_KEY_IDENTIFIER Never false { Ok(Understood) }
+    DistributionPoints CRL_DISTRIBUTION_POINTS Ordinary false { Ok(Understood) }
+    Sct SCT_LIST Ordinary false {
         out.scts = Some(crate::x509::sct::sct_list_from_extension(value)?);
         Ok(Understood)
     }
-    Poison CT_POISON Critical false [] { Ok(Understood) }
+    Poison CT_POISON Critical false { Ok(Understood) }
 }
 
 impl Kind<'_> {

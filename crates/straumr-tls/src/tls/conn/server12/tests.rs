@@ -17,12 +17,13 @@ fn test_rsa_server_config() -> ServerConfig12 {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("test.example");
     let validity = validity();
-    let cert = Certificate::self_signed(
-        &key,
+    let cert = Certificate::fixture_self_hosts(
+        &crate::x509::CertSigner::Rsa(&key),
         &name,
         &validity,
         1,
         crate::x509::DeclaredRole::EndEntity,
+        &[],
     )
     .unwrap();
     let boxed = key.clone();
@@ -571,7 +572,7 @@ fn tls12_mtls_rejects_expired_client_cert() {
         Time::utc(2020, 12, 31, 23, 59, 59),
     )
     .unwrap();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
@@ -613,7 +614,7 @@ fn tls12_mtls_accepts_valid_client_cert() {
     let key = crate::test_util::p384_key(b"f1-valid-client");
     let name = DistinguishedName::common_name("valid-client");
     let validity = validity();
-    let cert = Certificate::self_signed_general(
+    let cert = Certificate::fixture_self_hosts(
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
