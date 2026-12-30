@@ -22,7 +22,9 @@ connection even while the reply allows a pause.
 
 For a blocking driver choose a clock that can advance while its thread
 sleeps. A current-thread Tokio clock depends on its executor and is
-rejected for blocking waits. For an async driver use the same clock
+rejected for blocking waits. Only `StopToken::wait` and `ContextInfo::wait_stop`
+of `straumr-server`, for synchronous handlers of a Tokio server, take one:
+they measure the wait by the system's clock instead. For an async driver use the same clock
 handle to create and arm a deadline. Use `Cutoff::project` to move the
 remaining budget onto a different clock.
 

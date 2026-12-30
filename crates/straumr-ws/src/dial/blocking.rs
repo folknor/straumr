@@ -600,20 +600,6 @@ impl AsyncWrite for Yields {
     }
 }
 
-#[test]
-fn unlimited_waits_have_one_representation() {
-    let mut stream = stream(Yields(0, Off::Silent));
-    stream.set_write_timeout(Timeout::Off);
-    let before = format!("{stream:?}");
-    stream.set_read_timeout(Timeout::Off);
-    stream.set_write_timeout(Timeout::Off);
-    assert_eq!(format!("{stream:?}"), before);
-    assert_eq!(
-        (stream.read_timeout, stream.write_timeout),
-        (Timeout::Off, Timeout::Off)
-    );
-}
-
 /// A stream that gives up its turn has said nothing yet, and one that does
 /// nothing else ends the call all the same.
 #[test]

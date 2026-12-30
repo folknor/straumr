@@ -697,10 +697,8 @@ impl blocking::Stream for Channel {
         left: straumr_time::Remaining,
     ) -> io::Result<usize> {
         self.start(left, left);
-        {
-            // real-time: it bounds the wait, and no budget.
-            self.tls.get_mut().slice = Some(Instant::now() + wait);
-        }
+        // real-time: it bounds the wait, and no budget.
+        self.tls.get_mut().slice = Some(Instant::now() + straumr_time::wait_step(wait));
         self.tls.read(buf)
     }
     fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {

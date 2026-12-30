@@ -599,7 +599,7 @@ impl Row {
             return Admission {
                 admission_timeout: all,
                 handshake_timeout: all,
-
+                accept_retry: straumr_server::NonZeroDuration::new(Duration::MAX).unwrap(),
                 drain_timeout: all,
                 ..usual
             };

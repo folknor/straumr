@@ -27,8 +27,8 @@ pub struct Clocks {
     /// own: that of the Tokio runtime a `web::runtime` driver is started in, and the system's
     /// everywhere else.
     ///
-    /// The blocking servers require clocks that advance independently. A current-thread
-    /// Tokio clock is rejected by blocking waits. No clock can wake a
+    /// The blocking servers require clocks that advance independently, and refuse that of a
+    /// current-thread Tokio runtime. No clock can wake a
     /// thread that waits for a socket. On one that does not
     /// [keep the system's time](straumr_time::keeps_system_time) such a thread looks up now and then:
     /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that

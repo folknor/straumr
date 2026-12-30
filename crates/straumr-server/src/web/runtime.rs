@@ -1113,7 +1113,7 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
-    /// First [`ContextInfo::connection`] number. Listeners are numbered in order.
+    /// First listener number, as in [`ContextInfo::connection`]. Listeners are numbered in order.
     pub listener: crate::ListenerId,
     /// How long an idle thread of this server remains available for reuse.
     /// It runs offloaded synchronous handlers, layers and body sources; how

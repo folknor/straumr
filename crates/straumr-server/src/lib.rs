@@ -394,7 +394,8 @@ impl TcpOptions {
 
     /// The defaults of `web::Config`, for both of its servers. A client that is
     /// gone without a word could else hold an upgraded session for as long as
-    /// nothing is sent. `TransportConfig` alone, which the callback server
+    /// nothing is sent. The user timeout stays the system's, or it would cut off a reply
+    /// whose own write timeout is longer. `TransportConfig` alone, which the callback server
     /// goes by, leaves both to the system.
     #[cfg(feature = "web")]
     pub(crate) const WEB: Self = Self {

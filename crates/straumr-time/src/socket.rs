@@ -777,15 +777,15 @@ mod tests {
     }
 
     #[test]
-    fn socket_settings_normalize_unlimited_waits() {
+    fn only_a_timeout_that_is_off_never_ends() {
         let (mut near, _far) = pair();
-        for off in [crate::Timeout::Off, crate::Timeout::After(Duration::MAX)] {
-            near.set_read_timeout(off);
-            near.set_write_timeout(off);
-            assert_eq!([near.read_timeout(), near.write_timeout()], [off; 2]);
+        for timeout in [crate::Timeout::Off, crate::Timeout::After(Duration::MAX)] {
+            near.set_read_timeout(timeout);
+            near.set_write_timeout(timeout);
+            assert_eq!([near.read_timeout(), near.write_timeout()], [timeout; 2]);
             assert_eq!(
                 end(near.read_timeout()) == Deadline::Never,
-                off == crate::Timeout::Off
+                timeout == crate::Timeout::Off
             );
         }
     }

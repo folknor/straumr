@@ -152,7 +152,7 @@ impl WriteLimit {
 /// the answer of a handler that was told of the failure, and a stream that
 /// cannot send it says so again.
 ///
-/// A time of [`straumr_time::Timeout::Off`] is no limit.
+/// A time of [`straumr_time::Remaining::Unlimited`] is no limit.
 pub trait Stream {
     /// Wait for input for as long as `wait`, a day at most. What has to be
     /// sent before there is any, by TLS for one, has until `left`.

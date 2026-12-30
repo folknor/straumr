@@ -240,6 +240,46 @@ fn a_byte_of_progress_renews_the_time() {
     ));
 }
 
+/// The answers to its PINGs go out, but none of the reply that waits for its window.
+#[test]
+fn a_client_without_a_window_buys_no_time_with_pings() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK).body(vec![7; 200_000])
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.transport.write_timeout = Duration::from_secs(10).into();
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(
+        crate::h2::conn::Config::default()
+            .try_stream_window(1_000_000)
+            .unwrap()
+            .try_connection_window(65_535)
+            .unwrap(),
+    );
+    let _stream = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
+    link.give(said(&mut client));
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(conn.engine.connection_send_window(), 0);
+    let ping = Frame::Ping {
+        ack: false,
+        payload: [7; 8],
+    };
+    for ends in [false, false, true] {
+        hand::pass(Duration::from_secs(4));
+        let before = link.wrote.len();
+        let mut wire = Vec::new();
+        frame::encode(&ping, 16_384, &mut wire).unwrap();
+        link.give(wire);
+        assert_eq!(run(&mut conn, &mut link).is_ready(), ends);
+        assert!(link.wrote.len() > before, "it is answered");
+    }
+}
+
 #[test]
 fn a_reply_can_wait_for_its_window_without_extending_the_next_reply() {
     use std::sync::atomic::{AtomicUsize, Ordering};

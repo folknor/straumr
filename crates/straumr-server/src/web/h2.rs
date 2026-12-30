@@ -677,7 +677,11 @@ struct Conn<'a> {
     flushed: bool,
     /// A write accepted reply bytes that the transport may still hold.
     buffered_reply: bool,
+    /// The client takes nothing of what the socket is offered.
     stall: Pace,
+    /// It has no window for the connection, though replies wait. Control frames go out all
+    /// the same, answers to its own PINGs among them, so what is written is no progress here.
+    starved: Pace,
     /// The last stream served of each urgency.
     turns: [Option<StreamId>; Urgency::COUNT],
     round: usize,
@@ -744,7 +748,7 @@ impl<'a> Conn<'a> {
         } else {
             limits.window_growth(straumr_http_core::h2::conn::WindowGrowth::FIXED)
         };
-        let stall = Pace::new(cfg.transport.write_timeout);
+        let [stall, starved] = [(); 2].map(|()| Pace::new(cfg.transport.write_timeout));
         Self {
             app,
             #[cfg(feature = "tokio")]
@@ -765,6 +769,7 @@ impl<'a> Conn<'a> {
             flushed: true,
             buffered_reply: false,
             stall,
+            starved,
             turns: [None; Urgency::COUNT],
             round: 0,
             eof: false,
@@ -1472,7 +1477,12 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get_mut(&number) else {
             return;
         };
-        match stream.send(&mut self.engine) {
+        let window = self.engine.connection_send_window();
+        let sent = stream.send(&mut self.engine);
+        if self.engine.connection_send_window() < window {
+            self.starved.renew();
+        }
+        match sent {
             Ok(false) => {
                 stream.refill();
                 return;
@@ -1596,11 +1606,16 @@ impl<'a> Conn<'a> {
             }
             return Turn::Again;
         }
-        self.stall.watch(!silent || starved, now);
+        if silent {
+            self.stall.renew();
+        } else {
+            self.stall.watch(true, now);
+        }
+        self.starved.watch(starved, now);
         // A client that opens its window for a moment, while there is still a reply
         // that waits, has taken nothing yet and gets no new time for that.
         if silent && !blocked {
-            self.stall.renew();
+            self.starved.renew();
         }
         let mut until = self.stall.end();
         // Once the goodbye has a deadline, a blocked control frame (even
@@ -1608,8 +1623,10 @@ impl<'a> Conn<'a> {
         if !silent && let Some(farewell) = self.farewell {
             until = until.min(farewell);
         }
+        let late = until.passed(now);
+        until = until.min(self.starved.end());
         if until.passed(now) {
-            let slow = Halt::Budget(if silent { Budget::Idle } else { Budget::Write });
+            let slow = Halt::Budget(if late { Budget::Write } else { Budget::Idle });
             return Turn::Over(self.cut_off(link, Failed::from(slow)));
         }
         end = end.min(until);

@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use straumr_base::{nothing_locked, panics::discard, wakers::wake_all};
-use straumr_time::Sleeper;
+use straumr_time::{BlockingClock, Sleeper, SystemClock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -209,15 +209,14 @@ impl StopToken {
     }
     /// Have this thread sleep for `timeout`, or less if the stop comes. Whether that is there.
     /// It goes by the monotonic one of these clocks. In a request that is what
-    /// `web::ContextInfo::wait_stop` does with the clocks of its server.
-    ///
-    /// # Panics
-    /// If the monotonic clock needs its runtime to advance.
+    /// `web::ContextInfo::wait_stop` does with the clocks of its server. A clock that needs its
+    /// runtime to advance, such as that of a current-thread Tokio server, wakes no thread, so
+    /// `timeout` is then measured by the system's.
     pub fn wait(&self, timeout: impl Into<straumr_time::Timeout>, clocks: &Clocks) -> bool {
-        let end = Deadline::after(clocks.now(), timeout);
-        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(
-            clocks.clock(),
-        )));
+        let clock = BlockingClock::new(Arc::clone(clocks.clock()))
+            .unwrap_or_else(|| BlockingClock::require(Arc::clone(SystemClock::shared())));
+        let mut sleeper = Sleeper::alone(clock);
+        let end = Deadline::after(sleeper.now(), timeout);
         let waker = sleeper.waker();
         let mut stopped = self.stopped();
         let mut cx = Context::from_waker(&waker);
@@ -365,6 +364,28 @@ mod tests {
     }
     fn waiting(source: &StopSource) -> usize {
         source.0.0.line.lock().waiting.len()
+    }
+
+    /// Synchronous handlers of a current-thread server wait with its clock.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_wait_needs_no_clock_that_wakes_threads() {
+        watched(patience(), || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let clock = straumr_time::TokioClock::from(runtime.handle().clone());
+            let clocks = Clocks {
+                monotonic: Some(Arc::new(clock)),
+                ..Clocks::default()
+            };
+            let source = StopSource::new();
+            let token = source.token();
+            assert!(!token.wait(Duration::from_millis(1), &clocks));
+            source.stop();
+            assert!(token.wait(BEYOND, &clocks));
+        });
     }
 
     #[test]

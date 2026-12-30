@@ -93,7 +93,7 @@ impl<'a> Context<'a> {
         self.driver.io.now()
     }
 
-    /// Remaining connection and shutdown budget, or MAX when unbounded.
+    /// Remaining connection and shutdown budget, `Remaining::Unlimited` if there is neither.
     pub fn remaining(&self) -> straumr_time::Remaining {
         self.driver
             .io
