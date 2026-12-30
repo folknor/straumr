@@ -68,7 +68,8 @@ pub enum Replay {
     /// connection, or no place for one ([`ErrorKind::PoolFull`]).
     ///
     /// The server may have acted on the first attempt. A repeated `DELETE` can return
-    /// 404 because the first attempt already deleted the resource. See
+    /// 404 because the first attempt already deleted the resource, and a `PUT` with a
+    /// condition 412 because the first attempt already changed it. See
     /// [`Response::lost_attempts`] for the evidence from that attempt.
     StaleConnection,
 }

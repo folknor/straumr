@@ -684,13 +684,15 @@ impl<E: Engine> Session<E> {
         let wire = &self.wire;
         self.cap.update(wire.limit(), wire.goaway(), retire);
     }
-    /// What was made ready for a request that is not the next any more is let go of. Its caller
-    /// can have given it up at any time, and another can have taken its place.
+    /// The request that something was made ready for does not begin here. What others may wait
+    /// for is let go of. This is not about one that has begun.
     fn forget(&mut self) {
         if let Some((_, wire)) = self.wire.serial() {
             wire.forget();
         }
     }
+    /// What was made ready for a request that is not the next any more is let go of. Its caller
+    /// can have given it up at any time, and another can have taken its place.
     fn tidy(&mut self) {
         if let Some(number) = self.wire.serial().and_then(|(_, wire)| wire.prepared())
             && self.cap.queued().is_none_or(|next| next.number != number)

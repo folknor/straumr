@@ -23,6 +23,20 @@ use straumr_base::{
 };
 use straumr_time::Alarm;
 
+/// The callers of one route, in the order in which they came, shared with its connections.
+///
+/// A place that comes free is offered to the first of them, and only that one is woken. The
+/// offer is no claim: the place stays free in its connection, which can expire or be evicted
+/// as if there were none. It only hides the place from the others that can wait. In the same
+/// order one caller at a time has the turn to dial.
+///
+/// Nobody can say whether a caller is still polled. A future that is kept and not polled, in
+/// a `select!` for one, must not keep the others from a connection. So an offer and a turn
+/// that are not taken within [`OFFER_TIME`] go to the next, and the caller gets its old place
+/// in the order back once it is polled again. The pump of the connection sees to the offers.
+/// The [`Attendant`], a task on the runtime of the route, sees to the turns, and polls a dial
+/// that is ready and that its caller leaves alone for that long. The callers of the blocking
+/// client are threads that wait for nothing else, so they have no attendant.
 pub(crate) struct Waiting {
     table: SchedulerLock<Table>,
     turn: Duration,

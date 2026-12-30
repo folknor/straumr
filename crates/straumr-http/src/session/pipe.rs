@@ -487,12 +487,12 @@ impl Capacity {
         if shared.leases != 0 {
             return Expiry::Leased;
         }
-        let unused = shared.idle();
-        let end = shared.idle.arm(now, timeout, unused);
+        // First, or one that goes now could take the permit for which another waits.
         if shared.over(now) {
             return Expiry::Expired;
         }
-        Expiry::At(end)
+        let unused = shared.idle();
+        Expiry::At(shared.idle.arm(now, timeout, unused))
     }
     /// Something the first time only.
     pub(super) fn close(&self, mut ending: Option<Ending>) -> Option<Closed> {

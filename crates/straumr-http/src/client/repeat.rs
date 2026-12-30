@@ -42,7 +42,8 @@ pub(super) fn redirect(
         if !retry.as_ref().is_some_and(Body::is_empty) {
             return Err(RedirectRefusal::CrossOriginBody);
         }
-        // Even for DELETE, following a redirect and stripping
+        // Idempotence permits retrying a DELETE at its original destination.
+        // It says nothing about a different destination, where stripping even
         // an application-specific field could make the action unconditional.
         if !head.method.is_safe() {
             let conditional = head.headers.keys().any(|name| {
