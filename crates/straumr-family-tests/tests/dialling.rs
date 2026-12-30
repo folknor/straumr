@@ -315,7 +315,14 @@ fn lookups_and_roots_wait_for_no_pool_of_the_runtime() {
         runtime.block_on(work).unwrap();
         for _ in 0..2 {
             let name = names.try_recv().unwrap();
-            assert_eq!(name.as_deref(), Some("straumr-offload"));
+            assert_eq!(
+                name.as_deref(),
+                Some(
+                    straumr_diagnostics::ThreadRole::Offload
+                        .thread_name()
+                        .as_ref()
+                )
+            );
         }
     });
 }

@@ -88,17 +88,11 @@ pub fn watched<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Se
 mod tests {
     use super::*;
     use crate::patience;
-    use std::{
-        cell::RefCell,
-        panic::{AssertUnwindSafe, catch_unwind, panic_any},
-    };
+    use std::{cell::RefCell, panic::panic_any};
 
     const SHORT: Duration = Duration::from_millis(50);
 
-    fn failure(test: impl FnOnce()) -> String {
-        let payload = catch_unwind(AssertUnwindSafe(test)).unwrap_err();
-        *payload.downcast::<String>().unwrap()
-    }
+    use crate::panic_text;
 
     #[test]
     fn worker_returns_its_result() {
@@ -115,7 +109,7 @@ mod tests {
     #[test]
     fn work_that_hangs_fails_the_test() {
         let (_release, gate) = mpsc::channel::<()>();
-        let said = failure(|| {
+        let said = panic_text(|| {
             watched(SHORT, move || {
                 let _released = gate.recv();
             });
@@ -138,7 +132,7 @@ mod tests {
     fn a_thread_that_hangs_behind_its_work_fails_the_test() {
         for panics in [false, true] {
             let (release, gate) = mpsc::channel::<()>();
-            let said = failure(|| {
+            let said = panic_text(|| {
                 watched(SHORT, move || {
                     LAST.set(Some(Stuck(gate)));
                     if panics {

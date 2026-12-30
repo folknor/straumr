@@ -119,12 +119,12 @@ fn shared_limit() {
     eventually("all of them to wait", || is_full(&limit));
     // This process has only this pool, with one handler still running.
     eventually("the threads to go", || {
-        straumr_test_support::ThreadRole::Worker
-            .count()
-            .is_none_or(|workers| {
+        straumr_test_support::live_threads(straumr_test_support::ThreadRole::Worker).is_none_or(
+            |workers| {
                 assert!(workers > 0, "the held worker must be visible");
                 workers <= WAITING / 2
-            })
+            },
+        )
     });
     status(&mut server.send(get("/one")), 503);
     // And does not ask for an upload that it has no room for.

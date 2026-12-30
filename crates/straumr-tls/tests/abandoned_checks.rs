@@ -203,7 +203,7 @@ fn told(result: &io::Result<()>) -> Option<AlertDescription> {
 
 /// Threads of ours, on the one system where that can be read.
 fn threads() -> Option<usize> {
-    straumr_test_support::ThreadRole::TlsJob.count()
+    straumr_test_support::live_threads(straumr_test_support::ThreadRole::TlsJob)
 }
 
 async fn refusing(ends: &Ends) -> bool {

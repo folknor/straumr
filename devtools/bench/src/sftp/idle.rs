@@ -96,10 +96,11 @@ fn open(
             .map_err(|e| format!("session {n}: {e}"))?;
         sessions.push(sftp);
     }
-    let workers = threads_named(WORKER)?;
+    let workers = threads_named(&WORKER.thread_name())?;
     if workers != count {
         return Err(format!(
-            "expected {count} {WORKER} threads, found {workers}"
+            "expected {count} {} threads, found {workers}",
+            WORKER.thread_name()
         ));
     }
     Ok(sessions)
@@ -119,7 +120,7 @@ fn idle(
     phases.open_window();
     thread::sleep(Duration::from_secs(seconds));
     let window = phases.close_window();
-    let threads = threads_named(WORKER)?;
+    let threads = threads_named(&WORKER.thread_name())?;
 
     let live = sessions.iter().filter(|s| s.is_usable()).count();
     report.put("observation_s", format!("{:.3}", window.as_secs_f64()));
@@ -235,10 +236,11 @@ fn measure(
     report: &mut Report,
     phases: &mut Phases<'_>,
 ) -> Outcome {
-    let baseline = threads_named(WORKER)?;
+    let baseline = threads_named(&WORKER.thread_name())?;
     if baseline != sessions.len() as u64 {
         return Err(format!(
-            "expected one {WORKER} thread per session, found {baseline}"
+            "expected one {} thread per session, found {baseline}",
+            WORKER.thread_name()
         ));
     }
     report.put("stderr_threads", baseline);
@@ -253,10 +255,10 @@ fn measure(
         }
     }
     let closed = opened.elapsed();
-    let mut left = threads_named(WORKER)?;
+    let mut left = threads_named(&WORKER.thread_name())?;
     while left > 0 && opened.elapsed() < limit {
         thread::sleep(Duration::from_millis(1));
-        left = threads_named(WORKER)?;
+        left = threads_named(&WORKER.thread_name())?;
     }
     let joined = opened.elapsed();
     phases.close_window();

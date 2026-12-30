@@ -11,12 +11,12 @@ publish = false
 # off: with an observer in the build, every crate gathers what it could tell.
 default = ["observer"]
 # What the diagnostics tell on one thread.
-observer = ["dep:straumr-diagnostics", "straumr-diagnostics/observer"]
+observer = ["straumr-diagnostics/observer"]
 # Tests on a runtime of Tokio, with time that stands still or runs.
 tokio = ["straumr-test-wait/tokio"]
 
 [dependencies]
-straumr-diagnostics = { workspace = true, optional = true }
+straumr-diagnostics.workspace = true
 # How a test waits. It is apart for the crates that this one is built on.
 straumr-test-wait.workspace = true
 straumr-time = { workspace = true, features = ["socket"] }

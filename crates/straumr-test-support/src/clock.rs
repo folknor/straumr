@@ -538,10 +538,7 @@ mod tests {
         assert_eq!(clock.armed().len(), 4096);
     }
 
-    fn failure(test: impl FnOnce()) -> String {
-        let payload = catch_unwind(AssertUnwindSafe(test)).unwrap_err();
-        *payload.downcast::<String>().unwrap()
-    }
+    use straumr_test_wait::panic_text;
 
     /// Blocks until a sleep is over or panics.
     fn wait(sleep: &mut Sleep) {
@@ -582,11 +579,11 @@ mod tests {
             let clock = HandClock::new();
             clock.run_out_within(SHORT, SECOND, || true);
             let mut other = clock.sleep_until(clock.time() + SECOND * 2);
-            let said = failure(|| wait(&mut other));
-            assert_eq!(failure(|| _ = clock.now()), said);
+            let said = panic_text(|| wait(&mut other));
+            assert_eq!(panic_text(|| _ = clock.now()), said);
             drop(other);
             assert_eq!(clock.sleeps(), 0);
-            let gone = failure(|| drop(clock));
+            let gone = panic_text(|| drop(clock));
             assert!(
                 gone.contains("there never was a wait with 1s left"),
                 "{gone}"
@@ -600,10 +597,10 @@ mod tests {
     fn a_clock_that_is_dropped_without_the_wait_fails_the_test() {
         let clock = HandClock::new();
         clock.run_out(SECOND, || true);
-        let said = failure(|| drop(clock));
+        let said = panic_text(|| drop(clock));
         assert!(said.contains("there never was a wait"), "{said}");
         // Not over what a test fails with already.
-        let said = failure(|| {
+        let said = panic_text(|| {
             let clock = HandClock::new();
             clock.run_out(SECOND, || true);
             let what = "itself";
@@ -618,9 +615,9 @@ mod tests {
             let clock = HandClock::new();
             clock.run_out(SECOND, || panic!("the condition"));
             let mut sleep = clock.sleep_until(clock.time() + SECOND);
-            let said = failure(|| wait(&mut sleep));
+            let said = panic_text(|| wait(&mut sleep));
             assert!(said.contains("the condition panicked"), "{said}");
-            assert!(failure(|| drop(clock)).contains("the condition panicked"));
+            assert!(panic_text(|| drop(clock)).contains("the condition panicked"));
         });
     }
 

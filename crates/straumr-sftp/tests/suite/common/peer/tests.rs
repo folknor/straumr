@@ -1,20 +1,11 @@
 //! That a server cannot fail unseen, and what counts as a failure.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use straumr_sftp::proto::init as opening;
 
 use super::*;
 use crate::common::{attrs, fields, quick, remote};
 
-/// What this panicked with. The servers in it have to end in it.
-fn failure(test: impl FnOnce()) -> String {
-    let panic = catch_unwind(AssertUnwindSafe(test)).expect_err("nobody saw the failure");
-    match panic.downcast::<String>() {
-        Ok(text) => *text,
-        Err(panic) => (*panic.downcast::<&str>().unwrap()).to_owned(),
-    }
-}
+use straumr_test_support::panic_text;
 
 #[track_caller]
 fn assert_says(said: &str, expected: &str) {
@@ -81,7 +72,7 @@ fn what_a_client_may_not_send_fails_the_test() {
         };
         match expected {
             None => talk(),
-            Some(expected) => assert_says(&failure(talk), expected),
+            Some(expected) => assert_says(&panic_text(talk), expected),
         }
     }
 }
@@ -100,7 +91,7 @@ fn a_packet_is_a_request_and_nothing_more() {
 #[test]
 fn a_server_that_fails_after_its_last_answer_fails_the_test() {
     let last = |then: fn() -> io::Result<()>| {
-        failure(move || {
+        panic_text(move || {
             let mut sftp = scripted(quick(), move |read, write| {
                 send(write, &version(&[]))?;
                 let request = expect_request(read)?;
@@ -121,14 +112,14 @@ fn a_server_that_fails_after_its_last_answer_fails_the_test() {
 /// The client only finds that there is no session.
 #[test]
 fn a_server_that_fails_while_a_client_connects_says_why() {
-    let said = failure(|| drop(scripted(quick(), |_, _| panic!("its own words"))));
+    let said = panic_text(|| drop(scripted(quick(), |_, _| panic!("its own words"))));
     assert_eq!(said, "its own words");
 }
 
 /// The client has gone before the first answer, and all that it had sent is looked at.
 #[test]
 fn what_nobody_reads_the_answer_to_is_looked_at() {
-    let said = failure(|| {
+    let said = panic_text(|| {
         let (_peer, read, mut write) = play(|read, write| {
             // Until the client has closed its other end.
             while send(write, &[0; 100])? {}
@@ -152,7 +143,7 @@ fn what_nobody_reads_the_answer_to_is_looked_at() {
 fn a_test_that_fails_does_not_wait_for_its_server() {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let begun = std::time::Instant::now();
-    let said = failure(|| {
+    let said = panic_text(|| {
         let _peer = Peer::start(move || {
             let _released = held.recv();
             Ok(())
@@ -184,7 +175,7 @@ mod on_tokio {
             };
             match expected {
                 None => talk(),
-                Some(expected) => assert_says(&failure(talk), expected),
+                Some(expected) => assert_says(&panic_text(talk), expected),
             }
         }
     }
@@ -212,7 +203,7 @@ mod on_tokio {
                 })
                 .await;
             };
-            let said = failure(|| {
+            let said = panic_text(|| {
                 if paused {
                     with_peers_paused(test);
                 } else {
@@ -225,7 +216,7 @@ mod on_tokio {
 
     #[test]
     fn an_error_of_a_server_fails_the_test() {
-        let said = failure(|| {
+        let said = panic_text(|| {
             with_peers(async |peers| {
                 peers.start(async { Ok(()) });
                 peers.start(async { Err(io::Error::other("no luck")) });
@@ -238,7 +229,7 @@ mod on_tokio {
     #[test]
     fn a_server_that_sleeps_is_waited_for() {
         const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-        let said = failure(|| {
+        let said = panic_text(|| {
             with_peers_paused(async |peers| {
                 peers.start(async {
                     straumr_test_support::paused::pass(DAY).await;

@@ -2,14 +2,13 @@
 //! that the system refuses. The process reporter's own refusal waits for its next start.
 //! Every crate with threads depends on this one, which has the event.
 use std::{
-    fmt::{self, Write},
-    io,
+    fmt, io,
     panic::{AssertUnwindSafe, catch_unwind},
     thread,
 };
 use straumr_base::panics::Contained;
 
-use crate::{ThreadRole, model::PREFIX};
+use crate::ThreadRole;
 
 /// A thread of the family, to be started under the name `straumr-<name>`.
 #[derive(Clone, Copy, Debug)]
@@ -59,10 +58,7 @@ impl NamedThread {
         self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<ThreadHandle<T>> {
-        let mut name = format!("{PREFIX}{}", self.role.name());
-        if let ThreadRole::Http(id) = self.role {
-            let _infallible = write!(name, "-{id}");
-        }
+        let name = self.role.thread_name().into_owned();
         let mut builder = thread::Builder::new().name(name);
         if let Some(bytes) = self.stack {
             builder = builder.stack_size(bytes);

@@ -7,27 +7,18 @@ use crate::common::Outcome;
 /// only: CPU time and context switches over the window come from the
 /// sidecar's window phase, not from the instrument.
 pub fn threads_named(name: &str) -> Result<u64, Failure> {
-    count_threads(|comm| comm == name)
+    count_threads(|comm| comm == name.as_bytes())
 }
 
 // Linux truncates the numeric suffix of long thread names.
 pub fn threads_with_prefix(prefix: &str) -> Result<u64, Failure> {
-    count_threads(|comm| comm.starts_with(prefix))
+    count_threads(|comm| comm.starts_with(prefix.as_bytes()))
 }
 
-fn count_threads(matches: impl Fn(&str) -> bool) -> Result<u64, Failure> {
-    let mut count = 0;
-    let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
-    for task in tasks {
-        let dir = task.map_err(|e| e.to_string())?.path();
-        let Some(comm) = task_file(&dir, "comm")? else {
-            continue; // the thread ended while we looked
-        };
-        if matches(comm.trim_end()) {
-            count += 1;
-        }
-    }
-    Ok(count)
+fn count_threads(matches: impl Fn(&[u8]) -> bool) -> Result<u64, Failure> {
+    straumr_test_support_unobserved::count_threads(matches)
+        .map(|count| count as u64)
+        .map_err(|error| error.to_string())
 }
 
 /// Resident memory of this process in KiB.

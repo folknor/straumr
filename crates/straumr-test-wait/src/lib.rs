@@ -14,7 +14,7 @@ pub mod paused;
 mod supervised;
 mod thread;
 mod woken;
-pub use guard::{Guard, Progress, guarded};
+pub use guard::{Guard, Progress, guarded, panic_text};
 #[cfg(feature = "tokio")]
 pub use look::eventually_async;
 pub use look::{PAUSE, eventually, look_until, until};

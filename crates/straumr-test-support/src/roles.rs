@@ -1,50 +1,30 @@
-//! Names are the spelling pinned by NamedThread's own tests. Each use
-//! must also observe a live thread of the role it is counting.
-#[derive(Clone, Copy)]
-pub enum ThreadRole {
-    Worker,
-    Poll,
-    TlsJob,
+use crate::ThreadRole;
+
+pub fn current_thread_is(role: ThreadRole) -> bool {
+    std::thread::current().name() == Some(role.thread_name().as_ref())
 }
 
-impl ThreadRole {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Worker => "straumr-worker",
-            Self::Poll => "straumr-poll",
-            Self::TlsJob => "straumr-tls-job",
-        }
-    }
+/// Observe a live thread before waiting for its role to disappear.
+/// Only Linux provides this count.
+pub fn live_threads(role: ThreadRole) -> Option<usize> {
+    cfg!(target_os = "linux").then(|| {
+        count_threads(|name| name == role.thread_name().as_bytes())
+            .expect("cannot count threads in /proc/self/task")
+    })
+}
 
-    pub fn current(self) -> bool {
-        std::thread::current().name() == Some(self.name())
-    }
-
-    pub fn count(self) -> Option<usize> {
-        if !cfg!(target_os = "linux") {
-            return None;
-        }
-        match self.scan() {
-            Ok(count) => Some(count),
-            Err(error) => {
-                crate::skipped(format!("thread observation unavailable: {error}"));
-                None
+/// Count Linux task names as bytes, including names truncated within a UTF-8 character.
+pub fn count_threads(matches: impl Fn(&[u8]) -> bool) -> std::io::Result<usize> {
+    let mut count = 0;
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let path = task?.path();
+        match std::fs::read(path.join("comm")) {
+            Ok(name) => {
+                count += usize::from(matches(name.strip_suffix(b"\n").unwrap_or(&name)));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => (),
+            Err(e) => return Err(e),
         }
     }
-
-    fn scan(self) -> std::io::Result<usize> {
-        let mut count = 0;
-        for task in std::fs::read_dir("/proc/self/task")? {
-            let path = task?.path();
-            match std::fs::read(path.join("comm")) {
-                Ok(name) => {
-                    count += usize::from(name.strip_suffix(b"\n") == Some(self.name().as_bytes()));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => (),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(count)
-    }
+    Ok(count)
 }

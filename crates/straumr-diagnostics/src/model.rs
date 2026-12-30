@@ -57,7 +57,13 @@ impl std::fmt::Display for ProcessStopOp {
     }
 }
 
-pub(crate) const PREFIX: &str = "straumr-";
+macro_rules! prefix {
+    () => {
+        "straumr-"
+    };
+}
+
+const PREFIX: &str = prefix!();
 
 /// Linux keeps this many bytes of a name, and `ps`, `top` and debuggers show no more.
 const SHOWN: usize = 15;
@@ -68,6 +74,17 @@ macro_rules! roles {
         #[derive(Clone,Copy,Debug,PartialEq,Eq)]
         pub enum ThreadRole { Http(crate::ConnectionId), $($role),+ }
         impl ThreadRole {
+            /// Prefix of numbered HTTP pump names.
+            pub const HTTP_PREFIX: &'static str = concat!(prefix!(), "http-");
+
+            /// The name given to the thread builder, including the HTTP connection number.
+            pub fn thread_name(self) -> std::borrow::Cow<'static, str> {
+                match self {
+                    Self::Http(id) => format!("{}{id}", Self::HTTP_PREFIX).into(),
+                    $(Self::$role => concat!(prefix!(), $name).into()),+
+                }
+            }
+
             pub const fn name(self)->&'static str {
                 match self { Self::Http(_)=>"http", $(Self::$role=>$name),+ }
             }

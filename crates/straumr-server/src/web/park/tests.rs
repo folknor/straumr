@@ -574,7 +574,8 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     static PANICS: AtomicU32 = AtomicU32::new(0);
     let clock = AskedClock::new(|| {
-        let watches = straumr_test_support::ThreadRole::Poll.current();
+        let watches =
+            straumr_test_support::current_thread_is(straumr_test_support::ThreadRole::Poll);
         let panics = || PANICS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         assert!(!watches || panics().is_err(), "test clock panic");
     });

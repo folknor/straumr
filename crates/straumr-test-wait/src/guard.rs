@@ -184,6 +184,13 @@ fn abort(why: String) {
     std::process::abort();
 }
 
+/// Return the words of a panic, failing the test if the closure returns.
+#[track_caller]
+pub fn panic_text(test: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)).unwrap_err();
+    text(&*payload).to_owned()
+}
+
 fn text(payload: &(dyn Any + Send)) -> &str {
     let text = payload.downcast_ref::<String>().map(String::as_str);
     text.or_else(|| payload.downcast_ref::<&str>().copied())
@@ -236,7 +243,6 @@ pub fn guarded(interrupt: impl FnOnce() + Send + 'static, work: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const SHORT: Duration = Duration::from_millis(50);
 
@@ -278,10 +284,8 @@ mod tests {
         std::panic::panic_any(why);
     }
 
-    fn failure(test: impl FnOnce()) -> String {
-        let payload = catch_unwind(AssertUnwindSafe(test)).unwrap_err();
-        text(&*payload).to_owned()
-    }
+    use crate::panic_text;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
     fn finished_work_disarms_the_guard() {
@@ -293,7 +297,7 @@ mod tests {
     #[test]
     fn an_interrupt_ends_the_work_and_fails_the_test() {
         let (stop, work) = mpsc::channel::<()>();
-        let said = failure(|| {
+        let said = panic_text(|| {
             let guard = Guard::with_last(cut(), move || drop(stop), never);
             assert!(work.recv().is_err());
             guard.disarm();
@@ -316,7 +320,7 @@ mod tests {
                 tells.send(why).unwrap();
                 drop(stop);
             };
-            let said = failure(|| {
+            let said = panic_text(|| {
                 let times = Times {
                     again: SHORT,
                     ..cut()
@@ -337,7 +341,7 @@ mod tests {
             work: patience(),
             ..cut()
         };
-        let said = failure(|| {
+        let said = panic_text(|| {
             let _guard = Guard::with_last(usual, move || drop(held), never);
             panic!("the work");
         });
@@ -347,7 +351,7 @@ mod tests {
 
         // Also if the interrupt is why it panics.
         let (stop, work) = mpsc::channel::<()>();
-        let said = failure(|| {
+        let said = panic_text(|| {
             let _guard = Guard::with_last(cut(), move || drop(stop), never);
             work.recv().expect("the work was cut off");
         });
@@ -371,7 +375,7 @@ mod tests {
                 drop(stop);
                 drop(stuck);
             };
-            let said = failure(|| {
+            let said = panic_text(|| {
                 let times = Times {
                     work: if runs { SHORT } else { patience() },
                     interrupt: SHORT,

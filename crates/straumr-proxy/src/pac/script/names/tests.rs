@@ -365,7 +365,12 @@ fn a_lookup_that_never_began_is_asked_for_again() {
     // Its time passes just before the first thread of a lookup looks at it.
     let passed = AtomicBool::new(false);
     let clock = HandClock::asked(move |clock| {
-        let lookup = std::thread::current().name() == Some("straumr-aside");
+        let lookup = std::thread::current().name()
+            == Some(
+                straumr_diagnostics::ThreadRole::Aside
+                    .thread_name()
+                    .as_ref(),
+            );
         if lookup && !passed.swap(true, SeqCst) {
             clock.advance(PacScriptTuning::default().dns_timeout);
         }

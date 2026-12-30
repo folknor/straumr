@@ -299,7 +299,14 @@ mod tests {
     fn a_load_has_a_thread_of_its_own() {
         let load = || {
             let name = std::thread::current().name().map(str::to_owned);
-            assert_eq!(name.as_deref(), Some("straumr-offload"));
+            assert_eq!(
+                name.as_deref(),
+                Some(
+                    straumr_diagnostics::ThreadRole::Offload
+                        .thread_name()
+                        .as_ref()
+                )
+            );
             works()
         };
         block_on(Configured::default().get(load)).unwrap();

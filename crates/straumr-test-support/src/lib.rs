@@ -19,8 +19,10 @@ fn freed_memory_evidence_unavailable() {
 
 mod clock;
 pub mod compiler;
+pub use straumr_test_wait::panic_text;
 mod roles;
-pub use roles::ThreadRole;
+pub use roles::{count_threads, current_thread_is, live_threads};
+pub use straumr_diagnostics::ThreadRole;
 mod dates;
 mod full;
 mod head;

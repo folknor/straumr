@@ -795,7 +795,12 @@ mod tests {
             let claim = runner.claim_turn(&turn).await;
             claim.run_then(move |_| name(), told).await.unwrap();
         });
-        let own = Some("straumr-lookup".to_owned());
+        let own = Some(
+            straumr_diagnostics::ThreadRole::Lookup
+                .thread_name()
+                .as_ref()
+                .to_owned(),
+        );
         assert_eq!(after.try_recv(), Ok((own.clone(), own)));
     }
 
