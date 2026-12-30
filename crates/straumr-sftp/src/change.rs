@@ -433,7 +433,7 @@ impl Entry {
         matches!(self.purpose, Purpose::DroppedFile { .. })
     }
 
-    fn history(&self) -> Option<(bool, usize)> {
+    fn history(&self) -> Option<Charge> {
         let State::Final(fate) = &self.state else {
             return None;
         };
@@ -456,10 +456,14 @@ impl Entry {
         };
         let harmless = matches!(fate, Fate::Done)
             && !matches!(self.change,Mutation::Write{progress,..} if progress.confirmed!=progress.length);
-        Some((
-            harmless,
-            size_of::<Self>() + self.change.path().storage() + extra + text,
-        ))
+        Some(Charge {
+            class: if harmless {
+                Class::Harmless
+            } else {
+                Class::Important
+            },
+            bytes: size_of::<Self>() + self.change.path().storage() + extra + text,
+        })
     }
 
     fn into_report(self) -> DroppedChange {
@@ -529,17 +533,29 @@ pub(crate) struct Changes {
 
 // Keep the newest failures first, then successes. Active entries have
 // no charge here because they cannot be evicted. Compact in original order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Important,
+    Harmless,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Charge {
+    class: Class,
+    bytes: usize,
+}
+
 fn compact<T>(
     entries: &mut VecDeque<T>,
     mut bytes: usize,
-    charge: impl Fn(&T) -> Option<(bool, usize)>,
+    charge: impl Fn(&T) -> Option<Charge>,
 ) -> u64 {
     let mut slots = MOST_KEPT;
     let mut keep = vec![true; entries.len()];
-    for harmless in [false, true] {
+    for priority in [Class::Important, Class::Harmless] {
         for (index, item) in entries.iter().enumerate().rev() {
-            if let Some((class, cost)) = charge(item)
-                && class == harmless
+            if let Some(Charge { class, bytes: cost }) = charge(item)
+                && class == priority
             {
                 if slots == 0 || cost > bytes {
                     keep[index] = false;
@@ -593,10 +609,17 @@ impl Changes {
                     Some(Outcome::Refused { message, .. }) => message.as_bytes().len(),
                     _ => 0,
                 };
-                Some((
-                    record.is_settled(),
-                    size_of_val(record) + record.path.storage() + record.temporary.storage() + text,
-                ))
+                Some(Charge {
+                    class: if record.is_settled() {
+                        Class::Harmless
+                    } else {
+                        Class::Important
+                    },
+                    bytes: size_of_val(record)
+                        + record.path.storage()
+                        + record.temporary.storage()
+                        + text,
+                })
             },
         );
     }
@@ -876,13 +899,38 @@ mod tests {
     fn history_preserves_active_and_prefers_failures_with_a_byte_limit() {
         let mut entries = VecDeque::from([
             None,
-            Some((true, 2)),
-            Some((false, 4)),
-            Some((false, 2)),
-            Some((true, 1)),
+            Some(Charge {
+                class: Class::Harmless,
+                bytes: 2,
+            }),
+            Some(Charge {
+                class: Class::Important,
+                bytes: 4,
+            }),
+            Some(Charge {
+                class: Class::Important,
+                bytes: 2,
+            }),
+            Some(Charge {
+                class: Class::Harmless,
+                bytes: 1,
+            }),
         ]);
         assert_eq!(compact(&mut entries, 4, |entry| *entry), 2);
-        assert_eq!(entries, [None, Some((false, 2)), Some((true, 1))]);
+        assert_eq!(
+            entries,
+            [
+                None,
+                Some(Charge {
+                    class: Class::Important,
+                    bytes: 2
+                }),
+                Some(Charge {
+                    class: Class::Harmless,
+                    bytes: 1
+                })
+            ]
+        );
     }
 
     #[test]
