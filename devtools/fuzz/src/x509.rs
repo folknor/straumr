@@ -580,7 +580,7 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
         Ok(&response)
     );
     let _ = (
-        response.nonce(),
+        response.check_extensions(),
         response.delegated_responder_cert(),
         response.responder_certificate_error(),
     );
@@ -605,7 +605,7 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
                 .as_ref()
                 .map(straumr_tls::x509::VerifiedStaple::status)
         );
-        assert_eq!(response.nonce(), Some(fixtures::NONCE));
+        assert_eq!(response.nonce(), Ok(Some(fixtures::NONCE)));
         marks.reached("nonce");
     }
     let Ok(staple) = checked else { return };

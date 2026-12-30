@@ -413,6 +413,43 @@ fn staple_against_direct_anchor_is_accepted() {
     );
 }
 
+/// A damaged nonce refuses a response that vouches, and a revocation beside one is told as that.
+#[test]
+fn a_damaged_nonce_hides_no_revocation() {
+    let p = pki();
+    let root = CertSigner::Rsa(&p.root_key);
+    let (from, until) = window();
+    let nonce = crate::x509::Extension {
+        oid: crate::x509::oid::ID_PKIX_OCSP_NONCE.into(),
+        critical: false,
+        value: vec![7],
+    };
+    let policy = SignaturePolicy::modern();
+    let ask = |builder: OcspResponseBuilder| {
+        let staple = builder.sign_with_extensions(&root, &[], core::slice::from_ref(&nonce));
+        let fault = OcspResponse::from_der(staple.clone())
+            .unwrap()
+            .check_extensions()
+            .unwrap_err();
+        let said = check_stapled_ocsp(&p.store, &[der(&p.leaf)], &staple, &policy, &now());
+        (said, fault)
+    };
+    let refused = |reason| {
+        Err(stapled(
+            reason,
+            crate::tls::ChainIndex(0),
+            crate::tls::OcspIndex(0),
+        ))
+    };
+    let (said, _) =
+        ask(OcspResponseBuilder::revoked(&p.leaf, &p.root, from, Some(until), from, None).unwrap());
+    assert_eq!(said, refused(Reason::Revoked));
+    let (said, fault) =
+        ask(OcspResponseBuilder::good(&p.leaf, &p.root, from, Some(until)).unwrap());
+    let unreadable = Reason::OcspResponse(OcspRefusal::Response(fault));
+    assert_eq!(said, refused(unreadable));
+}
+
 /// `[leaf, intermediate, ...]`: the in-chain intermediate is the issuer
 /// (unchanged behaviour). A staple over the root instead of the
 /// intermediate does not match the leaf and is rejected.

@@ -178,13 +178,17 @@ pub struct OcspSingleResponse {
     /// Optional `nextUpdate` - the time after which the status may not be
     /// authoritative any longer.
     pub next_update: Option<Time>,
-    sct_extension: Option<super::SctList>,
+    sct_extension: Result<Option<super::SctList>, Error>,
 }
 
 impl OcspSingleResponse {
-    /// The SCT list alongside this status, if present. Its signatures are unverified.
-    pub fn sct_list(&self) -> Option<&super::SctList> {
-        self.sct_extension.as_ref()
+    /// The SCT list alongside this status, if present, or why it cannot be read. Its
+    /// signatures are unverified.
+    pub fn sct_list(&self) -> Result<Option<&super::SctList>, Error> {
+        self.sct_extension
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|e| *e)
     }
 }
 
@@ -202,6 +206,10 @@ impl core::fmt::Debug for OcspSingleResponse {
 /// read once, all of it, when the value is made: with a fault in that, or an error of the
 /// responder in place of a response, there is none, and [`OcspError`] says why. So nobody
 /// gets a status out of a response that another reader refuses.
+///
+/// A nonce or an SCT list that is not critical has no part in the status. A fault in one is
+/// kept, see [`check_extensions`](Self::check_extensions), so that it cannot hide a revocation
+/// from a caller who passes over what cannot be read.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OcspResponse {
     signed: KeptSignature,
@@ -212,8 +220,9 @@ pub struct OcspResponse {
     responder: ResponderId<Vec<u8>>,
     produced_at: Time,
     rows: Vec<OcspSingleResponse>,
-    /// The decoded nonce supplied by the responder.
-    nonce: Option<Vec<u8>>,
+    /// The decoded nonce supplied by the responder, or why one that is not critical cannot
+    /// be read.
+    nonce: Result<Option<Vec<u8>>, Error>,
 }
 
 impl core::fmt::Debug for OcspResponse {
@@ -229,6 +238,9 @@ impl core::fmt::Debug for OcspResponse {
 #[derive(Debug, PartialEq, Eq)]
 pub enum OcspSigner {
     Issuer,
+    /// Beside a revocation, extensions of this certificate can be unreadable that have no part
+    /// in what a responder may do. Its accessors leave those out, except for
+    /// [`Certificate::extensions`].
     Delegated(Certificate),
 }
 
@@ -318,7 +330,16 @@ impl core::fmt::Display for EmbeddedIndex {
 #[derive(Clone, PartialEq, Eq)]
 struct NamedCertificate {
     index: EmbeddedIndex,
-    cert: Result<Certificate, super::cert::AdmissionError>,
+    cert: Result<Responder, super::cert::AdmissionError>,
+}
+
+/// A certificate that has all that a responder is judged by.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Responder {
+    pub(crate) cert: Certificate,
+    /// The first fault in an extension that says nothing about a responder. With one the
+    /// certificate can still revoke, and vouches for nobody.
+    pub(crate) fault: Option<Error>,
 }
 
 /// A certificate that came with a response.
@@ -326,7 +347,7 @@ struct NamedCertificate {
 pub(crate) struct Embedded<'a> {
     /// Among all that came, whether they can be read or not.
     pub(crate) index: EmbeddedIndex,
-    pub(crate) cert: &'a Result<Certificate, super::cert::AdmissionError>,
+    pub(crate) cert: &'a Result<Responder, super::cert::AdmissionError>,
 }
 
 /// The `BasicOCSPResponse` in the outermost structure, `OCSPResponse`.
@@ -372,8 +393,8 @@ struct Basic<'a> {
     responder: ResponderId<&'a [u8]>,
     produced_at: Time,
     rows: Vec<OcspSingleResponse>,
-    /// The inner OCTET STRING, checked regardless of criticality.
-    nonce: Option<&'a [u8]>,
+    /// The inner OCTET STRING. Only a critical one has to be readable.
+    nonce: Result<Option<&'a [u8]>, Error>,
 }
 
 impl<'a> Basic<'a> {
@@ -426,10 +447,13 @@ impl<'a> Basic<'a> {
             })?);
         }
         let extensions = Extensions::read_last_field(ExtensionsField::OcspResponse, data, 1)?;
-        let mut nonce = None;
+        let mut nonce = Ok(None);
         for extension in extensions.iter() {
             if extension.id == oid::ID_PKIX_OCSP_NONCE {
-                nonce = Some(read_nonce(extension.value)?);
+                nonce = read_nonce(extension.value).map(Some);
+                if extension.critical {
+                    nonce?;
+                }
             } else if extension.critical {
                 // RFC 5280 §4.2, which RFC 6960 inherits: who cannot process a critical
                 // extension has to refuse. The nonce (§4.4.1) can be processed if it can be
@@ -594,9 +618,14 @@ pub enum OcspCheckError {
     Stale,
     MaxAgeExceeded,
     NonceMissing,
-    /// The expected nonce supplied by the caller has an invalid length.
+    /// The expected nonce supplied by the caller has an invalid length, or a nonce was
+    /// expected and that of the response cannot be read.
     InvalidNonce(Error),
     NonceMismatch,
+    /// An extension without a part in the status cannot be read, see
+    /// [`OcspResponse::check_extensions`]. The status is authentic and current, and is not
+    /// revoked, which would have counted all the same.
+    Extension(OcspError),
 }
 
 impl From<crate::signature_registry::SignatureRefusal> for OcspCheckError {
@@ -659,6 +688,7 @@ impl core::fmt::Display for OcspCheckError {
             Self::NonceMissing => "missing OCSP nonce",
             Self::InvalidNonce(_) => "the OCSP nonce cannot be read",
             Self::NonceMismatch => "OCSP nonce mismatch",
+            Self::Extension(_) => "an extension of the OCSP response cannot be read",
         })
     }
 }
@@ -674,6 +704,7 @@ where
             | Self::InvalidSignature(error)
             | Self::ResponderSignature(error)
             | Self::InvalidNonce(error) => Some(error),
+            Self::Extension(error) => Some(error),
             _ => None,
         }
     }
@@ -815,7 +846,11 @@ impl OcspResponse {
     /// * a critical extension is there that this crate does not know, or any critical one
     ///   beside a single status ([`OcspError::UnsupportedExtension`] and
     ///   [`OcspError::UnsupportedSingleExtension`] say which);
-    /// * a response nonce or an embedded SCT list cannot be decoded.
+    /// * a critical nonce cannot be read.
+    ///
+    /// A nonce or an SCT list that is not critical and cannot be read is left to
+    /// [`check_extensions`](Self::check_extensions). A check of the status refuses the response
+    /// for it, unless that is revoked.
     ///
     /// Embedded certificates are collateral. Each must be framed as a SEQUENCE.
     /// Named candidates retain their admission result, so a damaged candidate
@@ -847,7 +882,7 @@ impl OcspResponse {
             responder: responder.owned(),
             produced_at,
             rows,
-            nonce: nonce.map(<[u8]>::to_vec),
+            nonce: nonce.map(|nonce| nonce.map(<[u8]>::to_vec)),
         };
         for (i, range) in certs.into_iter().enumerate() {
             let index = EmbeddedIndex(i);
@@ -858,7 +893,10 @@ impl OcspResponse {
             match read {
                 Ok(Some(cert)) => response.certs.push(NamedCertificate {
                     index,
-                    cert: cert.map(|c| c.into_certificate(&der, range.start)),
+                    cert: cert.map(|(cert, fault)| Responder {
+                        cert: cert.into_certificate(&der, range.start),
+                        fault,
+                    }),
                 }),
                 Ok(None) => {}
                 Err(error) => {
@@ -943,10 +981,22 @@ impl OcspResponse {
         self.produced_at
     }
 
-    /// The first named certificate, if readable. Only verification establishes
+    /// Fails if a nonce or an SCT list cannot be read that is not critical. No status depends on
+    /// them, so [`from_der`](Self::from_der) lets them pass.
+    pub fn check_extensions(&self) -> Result<(), OcspError> {
+        self.nonce()?;
+        for (index, row) in self.rows.iter().enumerate() {
+            row.sct_list()
+                .map_err(|error| OcspError::Row(index, error))?;
+        }
+        Ok(())
+    }
+
+    /// The first named certificate, if all of it is readable. Only verification establishes
     /// who actually signed the response. See [`VerifiedStaple::signer`].
     pub fn delegated_responder_cert(&self) -> Option<&Certificate> {
-        self.certs.first()?.cert.as_ref().ok()
+        let named = self.certs.first()?.cert.as_ref().ok()?;
+        named.fault.is_none().then_some(&named.cert)
     }
 
     /// Why the first named certificate, or a possible signer when none
@@ -954,10 +1004,11 @@ impl OcspResponse {
     pub fn responder_certificate_error(&self) -> Option<OcspCheckError> {
         self.named(false).map_or_else(Some, |named| {
             let embedded = named.first()?;
-            Some(OcspCheckError::Embedded(
-                embedded.index,
-                embedded.cert.as_ref().err()?.x509(),
-            ))
+            let error = match embedded.cert {
+                Ok(responder) => responder.fault?,
+                Err(error) => error.x509(),
+            };
+            Some(OcspCheckError::Embedded(embedded.index, error))
         })
     }
 
@@ -973,9 +1024,13 @@ impl OcspResponse {
     /// emitted by [`OcspResponseBuilder::nonce`] and by RFC 9654-conformant
     /// CAs (OpenSSL, Let's Encrypt, ...).
     ///
-    /// A missing nonce cannot satisfy a request for one.
-    pub fn nonce(&self) -> Option<&[u8]> {
-        self.nonce.as_deref()
+    /// A missing nonce cannot satisfy a request for one, and neither can one that cannot be
+    /// read, which is the error here.
+    pub fn nonce(&self) -> Result<Option<&[u8]>, Error> {
+        self.nonce
+            .as_ref()
+            .map(Option::as_deref)
+            .map_err(|error| *error)
     }
 
     /// Iterates over all matching rows in wire order for inspection.
@@ -1101,7 +1156,7 @@ fn read_single_response(
         sct_extension: extensions
             .get(oid::OCSP_SCT_LIST)
             .map(|extension| super::sct::sct_list_from_extension(extension.value))
-            .transpose()?,
+            .transpose(),
     })
 }
 

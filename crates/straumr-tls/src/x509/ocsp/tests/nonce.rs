@@ -18,7 +18,7 @@ fn nonce_round_trips_through_builder_and_response() {
         .sign(&signer)
         .unwrap();
     // The accessor returns exactly the bytes the builder embedded.
-    let got = resp.nonce().unwrap();
+    let got = resp.nonce().unwrap().unwrap();
     assert_eq!(got, nonce);
     // Signature still verifies - the nonce extension is part of tbsResponseData.
     resp.verify_signature_with(&signer.public_key()).unwrap();
@@ -32,7 +32,46 @@ fn response_without_nonce_returns_none() {
         .unwrap()
         .sign(&signer)
         .unwrap();
-    assert!(resp.nonce().is_none());
+    assert!(resp.nonce().unwrap().is_none());
+}
+
+/// What has no part in the status cannot hide a revocation. No other status counts beside it,
+/// and a nonce that was asked for has a part.
+#[test]
+fn a_revocation_counts_beside_damaged_extensions() {
+    let (issuer, leaf, key) = issuer_and_leaf();
+    let signer = CertSigner::Rsa(&key);
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
+    let odd = |id: Oid<'_>| Extension {
+        oid: id.into(),
+        critical: false,
+        value: encode_octet_string(&[]),
+    };
+    let nonce = [odd(oid::ID_PKIX_OCSP_NONCE)];
+    let scts = [odd(oid::OCSP_SCT_LIST)];
+    for (row, whole) in [(&[][..], &nonce[..]), (&scts[..], &[][..])] {
+        let good = OcspResponseBuilder::good(&leaf, &issuer, now, None).unwrap();
+        let revoked = OcspResponseBuilder::revoked(&leaf, &issuer, now, None, now, None).unwrap();
+        let [good, revoked] = [good, revoked].map(|builder| {
+            OcspResponse::from_der(builder.sign_with_extensions(&signer, row, whole)).unwrap()
+        });
+        assert!(matches!(
+            revoked.check_for_cert(&leaf, &issuer, &now),
+            Ok(OcspCertStatus::Revoked { .. })
+        ));
+        let fault = good.check_extensions().unwrap_err();
+        assert_eq!(
+            good.check_for_cert(&leaf, &issuer, &now),
+            Err(OcspCheckError::Extension(fault))
+        );
+        let asked = revoked.check_for_cert_with_nonce(&leaf, &issuer, &now, b"asked");
+        let expected = if whole.is_empty() {
+            OcspCheckError::NonceMissing
+        } else {
+            OcspCheckError::InvalidNonce(Error::Malformed(Fault::ResponseNonceLength))
+        };
+        assert_eq!(asked, Err(expected));
+    }
 }
 
 #[test]

@@ -316,7 +316,7 @@ impl<'a> Pair<'a> {
             let result = issuer_usage(&authority.key, authority.usage, signer)
                 .map_err(E::from)
                 .and_then(|()| judge(signer));
-            match result {
+            let error = match result {
                 Ok(verified) => {
                     let status = response.checked_status(
                         &self.target.serial,
@@ -324,13 +324,25 @@ impl<'a> Pair<'a> {
                         authority.spki,
                         opts,
                     )?;
-                    return Ok((verified, status));
+                    // A revocation is final. What has no part in it must not hide it from
+                    // a caller who passes over a response that he cannot use.
+                    if matches!(status, OcspCertStatus::Revoked { .. }) {
+                        return Ok((verified, status));
+                    }
+                    response
+                        .check_extensions()
+                        .map_err(OcspCheckError::Extension)?;
+                    match signer.fault() {
+                        None => return Ok((verified, status)),
+                        Some(fault) => E::from(OcspCheckError::from(fault)),
+                    }
                 }
-                Err(error) => match error.kind() {
-                    Failure::Exhausted => return Err(error),
-                    _ if matches!(failure.kind(), Failure::Responder) => {}
-                    _ => failure = error,
-                },
+                Err(error) => error,
+            };
+            match error.kind() {
+                Failure::Exhausted => return Err(error),
+                _ if matches!(failure.kind(), Failure::Responder) => {}
+                _ => failure = error,
             }
         }
         Err(failure)
@@ -400,14 +412,24 @@ fn issuer_usage(
     }
 }
 
+impl CandidateSigner<'_> {
+    /// Why the certificate of a responder that may revoke cannot vouch for anybody.
+    fn fault(self) -> Option<crate::x509::Error> {
+        match self {
+            Self::Issuer => None,
+            Self::Delegate(embedded) => embedded.cert.as_ref().ok()?.fault,
+        }
+    }
+}
+
 impl<'a> Embedded<'a> {
     pub(crate) fn checked(self, now: &Time) -> Result<&'a Certificate, OcspCheckError> {
-        let cert = self.cert.as_ref().map_err(|e| match e {
+        let responder = self.cert.as_ref().map_err(|e| match e {
             crate::x509::cert::AdmissionError::Forbidden(_) => OcspCheckError::ResponderKeyUsage,
             _ => OcspCheckError::from(e.x509()),
         })?;
-        cert.check_responder_fields(now)?;
-        Ok(cert)
+        responder.cert.check_responder_fields(now)?;
+        Ok(&responder.cert)
     }
 }
 
@@ -544,7 +566,7 @@ impl OcspResponse {
         //    as a mismatched one (the responder can ignore the request nonce
         //    and return a fresh-looking cached staple), so both fail closed.
         if let Some(expected_nonce) = opts.nonce {
-            match self.nonce() {
+            match self.nonce().map_err(OcspCheckError::InvalidNonce)? {
                 Some(got) if got == expected_nonce.0 => {}
                 Some(_) => return Err(OcspCheckError::NonceMismatch),
                 None => return Err(OcspCheckError::NonceMissing),

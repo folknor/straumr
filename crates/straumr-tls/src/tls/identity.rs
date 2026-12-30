@@ -578,13 +578,17 @@ impl ServerIdentity {
     ///
     /// One that is too large for any version of TLS is [`ConfigError::StatusTooLarge`],
     /// whatever it says. A responder error or any other failure of
-    /// [`OcspResponse::from_der`] gives [`ConfigError::StapledOcsp`]. The client still checks
+    /// [`OcspResponse::from_der`] or [`OcspResponse::check_extensions`] gives
+    /// [`ConfigError::StapledOcsp`]. The client still checks
     /// the signature, dates and status for the leaf. TLS 1.3 has less room, which is for the
     /// `build` of the server to say.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
         super::codec::extension::check_status(&der)?;
         let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
+        response
+            .check_extensions()
+            .map_err(ConfigError::StapledOcsp)?;
         self.ocsp_response = Some(response.into_der().into());
         Ok(self)
     }

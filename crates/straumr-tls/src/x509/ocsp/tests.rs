@@ -784,7 +784,7 @@ fn ext(id: Oid<'_>, critical: bool) -> Extension {
 }
 
 #[test]
-fn scts_are_checked_when_reading_the_row() {
+fn a_damaged_sct_list_is_told_apart_from_none() {
     use crate::x509::ListedSct;
 
     let mut list = ext(
@@ -793,7 +793,7 @@ fn scts_are_checked_when_reading_the_row() {
     );
     list.value = encode_octet_string(&[0, 3, 0, 1, 42]);
     let response = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
-    let entries = response.responses()[0].sct_list().unwrap();
+    let entries = response.responses()[0].sct_list().unwrap().unwrap();
     assert!(matches!(
         &entries[..],
         [ListedSct::Unsupported { version, .. }] if version.get()==42
@@ -801,13 +801,14 @@ fn scts_are_checked_when_reading_the_row() {
 
     let misplaced =
         handmade_response(&[ext(oid::SCT_LIST, false)], core::slice::from_ref(&list)).unwrap();
-    assert!(misplaced.responses()[0].sct_list().is_none());
+    assert!(misplaced.responses()[0].sct_list().unwrap().is_none());
+    assert_eq!(misplaced.check_extensions(), Ok(()));
 
     list.value = encode_octet_string(&[0, 0]);
-    assert_eq!(
-        handmade_response(core::slice::from_ref(&list), &[]),
-        Err(OcspError::Row(0, Error::Malformed(Fault::EmptySctList)))
-    );
+    let damaged = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
+    let fault = Error::Malformed(Fault::EmptySctList);
+    assert_eq!(damaged.responses()[0].sct_list(), Err(fault));
+    assert_eq!(damaged.check_extensions(), Err(OcspError::Row(0, fault)));
     list.critical = true;
     assert_eq!(
         handmade_response(&[list], &[]),
@@ -864,8 +865,8 @@ fn non_critical_and_nonce_extensions_accepted() {
     assert_eq!(nonce_ok.unwrap().responses().len(), 1);
 }
 
-/// Every response nonce has to decode, regardless of criticality.
-/// A nonce beside one status is not the response nonce.
+/// A nonce that is critical can be read, or there is no response. Of one that is not the fault
+/// is kept. A nonce beside one status is not the response nonce.
 #[test]
 fn a_nonce_is_read_where_it_counts() {
     let nonce = |critical, value: &[u8]| Extension {
@@ -885,11 +886,17 @@ fn a_nonce_is_read_where_it_counts() {
     ] {
         for critical in [false, true] {
             let response = handmade_response(&[], &[nonce(critical, &value)]);
-            assert_eq!(response.is_ok(), bytes.is_some(), "{value:02x?}");
+            assert_eq!(
+                response.is_ok(),
+                bytes.is_some() || !critical,
+                "{value:02x?}"
+            );
             match response {
                 Ok(response) => {
-                    let read = response.nonce().map(<[u8]>::len);
-                    assert_eq!(read, bytes, "{value:02x?}");
+                    let read = response.nonce().map(|nonce| nonce.unwrap().len());
+                    assert_eq!(read.ok(), bytes, "{value:02x?}");
+                    let checked = response.check_extensions();
+                    assert_eq!(checked.is_ok(), bytes.is_some(), "{value:02x?}");
                 }
                 Err(error) => assert!(matches!(error, OcspError::Invalid(_)), "{error:?}"),
             }
@@ -900,7 +907,7 @@ fn a_nonce_is_read_where_it_counts() {
                 let refused = OcspError::UnsupportedSingleExtension(0, nonce);
                 assert_eq!(beside, Err(refused));
             } else {
-                assert_eq!(beside.unwrap().nonce(), None);
+                assert_eq!(beside.unwrap().nonce(), Ok(None));
             }
         }
     }
@@ -1263,7 +1270,7 @@ fn a_response_has_a_body_if_it_is_successful_and_then_alone() {
     }
 }
 
-/// A missing row is a matching failure. A malformed nonce fails at admission.
+/// A missing row is a matching failure. Nobody signs a response with a malformed nonce here.
 #[test]
 fn what_a_check_misses_is_told_as_that() {
     let (issuer, leaf, key) = issuer_and_leaf();

@@ -119,8 +119,9 @@ fn of_check(error: &OcspCheckError) -> Result<StapleRejection, Fault> {
         | OcspCheckError::FutureThisUpdate
         | OcspCheckError::Stale
         | OcspCheckError::MaxAgeExceeded => StapleRejection::NotCurrent,
+        OcspCheckError::Extension(_)
         // No nonce is asked for.
-        OcspCheckError::NonceMissing
+        | OcspCheckError::NonceMissing
         | OcspCheckError::InvalidNonce(_)
         | OcspCheckError::NonceMismatch => StapleRejection::Unreadable,
     })

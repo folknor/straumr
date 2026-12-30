@@ -472,6 +472,101 @@ fn a_staple_that_is_passed_over_is_told() {
     );
 }
 
+/// A fault in something that has no part in the status, of the response or of the certificate
+/// that signed it, does not hide a revocation. Whoever may sign is another matter.
+#[test]
+fn a_revocation_counts_beside_what_has_no_part_in_it() {
+    use crate::x509::{Extension, OcspResponseBuilder};
+    use straumr_diagnostics::StapleRejection as Cause;
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let path = [leaf.to_der().to_vec(), pki.middle.to_der().to_vec()];
+    let now = wall();
+    let theirs = key();
+    let odd = |id: straumr_crypto::der::Oid<'_>, critical| Extension {
+        oid: id.into(),
+        critical,
+        value: straumr_crypto::der::encode_octet_string(&[]),
+    };
+    let ask =
+        |revoked: bool, delegate: Option<Extension>, row: &[Extension], whole: &[Extension]| {
+            let builder = if revoked {
+                OcspResponseBuilder::revoked(&leaf, &pki.middle, now, None, now, None)
+            } else {
+                OcspResponseBuilder::good(&leaf, &pki.middle, now, None)
+            }
+            .unwrap();
+            let response = match delegate {
+                None => builder.sign_with_extensions(&CertSigner::Ecdsa(&pki.issuer), row, whole),
+                Some(extension) => {
+                    let mut extensions = vec![
+                        basic_constraints(crate::x509::DeclaredRole::EndEntity),
+                        extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
+                    ];
+                    extensions.retain(|other| other.oid != extension.oid);
+                    extensions.push(extension);
+                    let responder = Certificate::fixture_with_extensions(
+                        &CertSigner::Ecdsa(&pki.issuer),
+                        &pki.middle.subject(),
+                        &Name::common_name("responder"),
+                        &CertSigner::Ecdsa(&theirs).public_key(),
+                        &current(),
+                        9,
+                        &extensions,
+                    );
+                    builder
+                        .delegated_responder_cert(responder.to_der().to_vec())
+                        .sign_with_extensions(&CertSigner::Ecdsa(&theirs), row, whole)
+                }
+            };
+            vet(&path[..1], &[Some(response)], &[&path])
+        };
+    let counts = |signatures| {
+        let revoked = revoked_by(crate::tls::ChainIndex(0), crate::tls::OcspIndex(0));
+        (revoked, vec![], signatures)
+    };
+    let nonce = |critical| [odd(oid::ID_PKIX_OCSP_NONCE, critical)];
+    let scts = |critical| [odd(oid::OCSP_SCT_LIST, critical)];
+    assert_eq!(ask(true, None, &[], &nonce(false)), counts(1));
+    assert_eq!(ask(true, None, &scts(false), &[]), counts(1));
+    let unreadable = |signatures| (Ok(()), vec![(0, Cause::Unreadable)], signatures);
+    assert_eq!(ask(false, None, &[], &nonce(false)), unreadable(1));
+    assert_eq!(ask(false, None, &scts(false), &[]), unreadable(1));
+    assert_eq!(ask(true, None, &[], &nonce(true)), unreadable(0));
+    assert_eq!(ask(true, None, &scts(true), &[]), unreadable(0));
+
+    let signer = |signatures| (Ok(()), vec![(0, Cause::Signer)], signatures);
+    for id in [
+        oid::SUBJECT_KEY_IDENTIFIER,
+        oid::SCT_LIST,
+        oid::SUBJECT_ALT_NAME,
+        oid::CERTIFICATE_POLICIES,
+    ] {
+        assert_eq!(
+            ask(true, Some(odd(id, false)), &[], &[]),
+            counts(2),
+            "{id:?}"
+        );
+        assert_eq!(
+            ask(false, Some(odd(id, false)), &[], &[]),
+            signer(2),
+            "{id:?}"
+        );
+        assert_eq!(
+            ask(true, Some(odd(id, true)), &[], &[]),
+            signer(0),
+            "{id:?}"
+        );
+    }
+    for id in [oid::BASIC_CONSTRAINTS, oid::KEY_USAGE, oid::EXT_KEY_USAGE] {
+        assert_eq!(
+            ask(true, Some(odd(id, false)), &[], &[]),
+            signer(0),
+            "{id:?}"
+        );
+    }
+}
+
 /// Nobody can tell what a malformed response says, though it is signed and says "revoked". A
 /// certificate in it that cannot be read is another matter if somebody else signed.
 #[test]

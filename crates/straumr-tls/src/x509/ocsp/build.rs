@@ -202,6 +202,35 @@ impl OcspResponseBuilder {
         prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
     }
 
+    /// The signed response with these extensions beside its status and beside all of it,
+    /// whatever is wrong with them.
+    #[cfg(test)]
+    pub(crate) fn sign_with_extensions(
+        self,
+        signer: &CertSigner<'_>,
+        row: &[Extension],
+        response: &[Extension],
+    ) -> Vec<u8> {
+        let with = |mut fields: Vec<u8>, extensions: &[Extension]| {
+            if !extensions.is_empty() {
+                let list = crate::x509::extension::encode_extensions(extensions);
+                fields.extend(encode_context::<1>(&list));
+            }
+            encode_sequence(&fields)
+        };
+        assert!(self.nonce.is_none());
+        let mut prepared = self.prepare(signer.algorithm()).unwrap();
+        let mut fields = Reader::only_sequence(&prepared.tbs).unwrap();
+        let mut data = fields.read_element().unwrap().encoded().to_vec();
+        data.extend_from_slice(fields.read_element().unwrap().encoded());
+        let rows = fields.read_sequence().unwrap();
+        let single = Reader::only_sequence(rows.remaining()).unwrap();
+        data.extend(encode_sequence(&with(single.remaining().to_vec(), row)));
+        prepared.tbs = with(data, response);
+        let signature = signer.sign(prepared.tbs()).unwrap();
+        prepared.assemble(&signature)
+    }
+
     /// Begins two-phase signing for a responder key held outside the process
     /// (TPM/HSM): builds the `tbsResponseData` and returns a [`PreparedOcsp`]
     /// exposing the bytes to sign. The caller signs [`PreparedOcsp::tbs`] with
@@ -340,7 +369,9 @@ impl PreparedOcsp {
     /// the [`SignatureAlgorithm`] variant). An empty one is [`Error::Malformed`].
     /// Reads back the structure without checking embedded certificates or verifying the signature.
     pub fn finish(self, signature: &[u8]) -> Result<OcspResponse, Error> {
-        OcspResponse::from_der(self.assemble(signature)).map_err(|error| match error {
+        let response = OcspResponse::from_der(self.assemble(signature))
+            .and_then(|response| response.check_extensions().map(|()| response));
+        response.map_err(|error| match error {
             OcspError::Invalid(error)
             | OcspError::Row(_, error)
             | OcspError::Embedded(_, error) => error,

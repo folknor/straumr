@@ -495,7 +495,11 @@ impl CertificateReason {
 
 impl From<OcspCheckError> for CertificateReason {
     fn from(cause: OcspCheckError) -> Self {
-        Self::OcspResponse(OcspRefusal::Check(cause))
+        Self::OcspResponse(match cause {
+            // Of the response itself, like any other part of it that cannot be read.
+            OcspCheckError::Extension(cause) => OcspRefusal::Response(cause),
+            cause => OcspRefusal::Check(cause),
+        })
     }
 }
 

@@ -474,6 +474,10 @@ to every intermediate on the accepted path as well as the leaf.
   a nonce that is marked critical. What `straumr-tls` does not know, such as an extension that is
   not critical or an unknown hash algorithm, is only checked for its framing. Of
   the certificates in it, only one that the response names as its signer is judged.
+- A nonce or an SCT list that is not critical has no part in the status, nor has an extension of
+  the responder's certificate that says nothing about its authority. If one cannot be read, a
+  revocation still counts, and any other status does not. The same goes for a path trusted by
+  the OS.
 - A delegated responder certificate is checked for issuer, validity,
   `id-kp-OCSPSigning` EKU, distrust, and CRLs (unless it carries
   `id-pkix-ocsp-nocheck`).

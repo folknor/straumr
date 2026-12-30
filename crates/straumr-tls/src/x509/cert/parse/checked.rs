@@ -268,13 +268,13 @@ impl<'a> Frame<'a> {
     /// that cannot be read.
     fn contents(
         &self,
-        faulty: impl Fn(Kind<'_>, Error) -> Result<(), Error>,
+        mut faulty: impl FnMut(ExtensionRef<'a>, Error) -> Result<(), Error>,
     ) -> Result<(Contents<'a>, CaStatus), Error> {
         let mut contents = Contents::default();
         for extension in self.extensions.iter() {
             contents
                 .extension(extension)
-                .or_else(|error| faulty(Kind::of(extension.id), error))?;
+                .or_else(|error| faulty(extension, error))?;
         }
         let status = contents.status.unwrap_or_else(|| self.version.unstated());
         if self.subject.is_empty() {
@@ -345,10 +345,11 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     let key = read_subject_key(frame.spki)?;
     // An alternative name that only this crate cannot read is no fault of the certificate, and
     // others can. `SubjectAltNames::check_for_signing` has looked at all the names beside it.
-    let (contents, _) = frame.contents(|kind, error| match (kind, error) {
-        (Kind::San, Error::UnsupportedName) => Ok(()),
-        (_, error) => Err(error),
-    })?;
+    let (contents, _) =
+        frame.contents(|extension, error| match (Kind::of(extension.id), error) {
+            (Kind::San, Error::UnsupportedName) => Ok(()),
+            (_, error) => Err(error),
+        })?;
     check_usage(contents.usage, &key).map_err(AdmissionError::x509)?;
     // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
     // A relying party's role is not an issuance profile. Private critical
@@ -618,6 +619,28 @@ registry! { out, value;
     Poison CT_POISON Critical false [] { Ok(Understood) }
 }
 
+impl Kind<'_> {
+    /// Whether it says who may sign OCSP responses, or whether that one is to be checked for
+    /// revocation itself.
+    fn authorizes_responder(self) -> bool {
+        match self {
+            Self::Basic | Self::Usage | Self::Extended | Self::NoCheck => true,
+            Self::San
+            | Self::Names
+            | Self::Policies
+            | Self::Mappings
+            | Self::Constraints
+            | Self::InhibitAny
+            | Self::SubjectKey
+            | Self::AuthorityKey
+            | Self::DistributionPoints
+            | Self::Sct
+            | Self::Poison
+            | Self::Unknown(_) => false,
+        }
+    }
+}
+
 impl<'a> Contents<'a> {
     pub(super) fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
         let kind = Kind::of(extension.id);
@@ -639,14 +662,15 @@ impl Certificate {
         #[cfg(test)]
         STRICT_READS.set(STRICT_READS.get() + 1);
         let (frame, signed) = Frame::read(der)?;
-        Self::complete(der, frame, signed)
+        Self::complete(der, frame, signed, |_, error| Err(error))
     }
     fn complete<'a>(
         der: &'a [u8],
         frame: Frame<'a>,
         signed: Signed<'a>,
+        faulty: impl FnMut(ExtensionRef<'a>, Error) -> Result<(), Error>,
     ) -> Result<CertFields<'a>, Error> {
-        let (contents, status) = frame.contents(|_, error| Err(error))?;
+        let (contents, status) = frame.contents(faulty)?;
         Ok(CertFields {
             der,
             signed: signed.input()?,
@@ -685,13 +709,18 @@ impl Certificate {
     }
 }
 
+type WithFault<'a> = (CertificateRef<'a>, Option<Error>);
+
 impl CertificateInspection {
     /// An unrelated embedded certificate is never a verification key. Inspect
     /// the name and key bits before spending work on extensions and key import.
+    ///
+    /// Beside the certificate comes the first fault in an extension that is not critical and
+    /// says nothing about a responder. It must not hide what the responder has revoked.
     pub(in crate::x509) fn candidate<'a>(
         der: &'a [u8],
         named: impl FnOnce(NameRef<'a>, &'a [u8]) -> bool,
-    ) -> Result<Option<Result<CertificateRef<'a>, AdmissionError>>, Error> {
+    ) -> Result<Option<Result<WithFault<'a>, AdmissionError>>, Error> {
         let envelope = Envelope::from_der(der)?;
         let tbs = Tbs::read(envelope.tbs)?;
         let issuer = Name::from_field(NameField::Issuer, tbs.issuer.as_bytes())?;
@@ -703,6 +732,7 @@ impl CertificateInspection {
         }
         #[cfg(test)]
         STRICT_READS.set(STRICT_READS.get() + 1);
+        let mut fault = None;
         let fields = || {
             let signed = envelope.signed()?;
             let serial = tbs.serial()?;
@@ -710,10 +740,17 @@ impl CertificateInspection {
                 return Err(Error::Malformed(Fault::SignatureAlgorithms));
             }
             let frame = Frame::finish(tbs, serial, validity, (issuer, subject), spki)?;
-            Certificate::complete(der, frame, signed)
+            Certificate::complete(der, frame, signed, |extension, error| {
+                if extension.critical || Kind::of(extension.id).authorizes_responder() {
+                    return Err(error);
+                }
+                fault.get_or_insert(error);
+                Ok(())
+            })
         };
-        Ok(Some(fields().map_err(AdmissionError::Fields).and_then(
-            |f| CertificateRef::with_key(f, CertificateUse::Inspection),
-        )))
+        let cert = fields()
+            .map_err(AdmissionError::Fields)
+            .and_then(|fields| CertificateRef::with_key(fields, CertificateUse::Inspection));
+        Ok(Some(cert.map(|cert| (cert, fault))))
     }
 }
