@@ -76,7 +76,8 @@ impl Stream {
         let now = alarm.reading();
         pace.watch(true, now);
         let end = pace.end();
-        if !end.passed(now).unwrap_or(true) {
+        // Zero asks for a single look.
+        if pace.timeout().is_zero() || !end.passed(now).unwrap_or(true) {
             match op(stream, cx) {
                 Poll::Ready(done) => {
                     alarm.disarm();
@@ -205,4 +206,10 @@ async fn a_tokio_takeover_counts_short_writes_and_vectored_writes_together() {
     assert_eq!(other.read_u8().await.unwrap(), b'b');
     stream.write_all(b"c").await.unwrap();
     assert_eq!(other.read_u8().await.unwrap(), b'c');
+    stream
+        .try_set_write_timeout(Timeout::After(Duration::ZERO))
+        .unwrap();
+    stream.write_all(b"d").await.unwrap();
+    let error = stream.write_all(b"e").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }

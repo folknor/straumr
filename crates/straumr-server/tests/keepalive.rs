@@ -189,3 +189,45 @@ async fn only_the_paused_reply_clears_the_kernel_timer() {
         .await
         .unwrap();
 }
+
+/// The system may hold the end of it for as long as the client pauses, though the server has
+/// written it all, and is done with the connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_end_of_a_paused_reply_keeps_the_kernel_timer_off() {
+    use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::Reply};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Reply::from(Response::new(FinalStatus::OK)).write_timeout(straumr_time::Timeout::Off)
+    });
+    let listener = TcpListener::loopback();
+    let mut peer = TcpStream::dial(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let serving = Server::new(app).tcp_with(listener, std::future::pending(), move |socket| {
+        let _sent = tx.send(socket2::SockRef::from(&socket).try_clone().unwrap());
+        std::future::ready(Ok(socket))
+    });
+    let check = async {
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        let socket = rx.recv().await.unwrap();
+        assert_eq!(socket.tcp_user_timeout().unwrap(), None);
+    };
+    let run = async {
+        tokio::select! {
+            ended = serving => panic!("{ended:?}"),
+            () = check => {}
+        }
+    };
+    straumr_test_support::woken_within(straumr_test_support::patience(), run)
+        .await
+        .unwrap();
+}

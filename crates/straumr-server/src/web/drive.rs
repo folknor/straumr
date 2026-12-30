@@ -1280,6 +1280,8 @@ struct Out {
     wire: Vec<u8>,
     /// A block read from a streamed reply's source.
     block: Vec<u8>,
+    /// The write timeout that TCP goes by, if not that of the server.
+    tcp: Option<Timeout>,
 }
 
 thread_local! {
@@ -1409,8 +1411,11 @@ async fn answer<W: Wire>(
     };
     let timeout = reply.write_limit(cfg);
     let ordinary = cfg.transport.write_timeout;
-    if timeout != ordinary {
+    // The system may hold the end of a reply long after its last write, so what that reply
+    // allows applies until the next one.
+    if timeout != bufs.tcp.unwrap_or(ordinary) {
         w.write_policy(timeout).map_err(Failed::wire)?;
+        bufs.tcp = Some(timeout);
     }
     let limit = &mut crate::blocking::WriteLimit::Reply(crate::pace::Pace::new(timeout));
     let rest = match plan {
@@ -1479,8 +1484,10 @@ async fn answer<W: Wire>(
             }
         }
     }
-    if timeout != ordinary {
+    // Whoever takes the connection over begins with the timeout of the server.
+    if outgoing.handoff.is_some() && timeout != ordinary {
         w.write_policy(ordinary).map_err(Failed::wire)?;
+        bufs.tcp = None;
     }
     Ok(())
 }

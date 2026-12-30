@@ -1544,13 +1544,9 @@ impl<'a> Conn<'a> {
         }
     }
 
-    fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Transfer<bool> {
-        let ordinary = self.cfg.transport.write_timeout;
-        // TCP has one timer. A long or paused reply needs it even while
-        // waiting for its source or window. Finite siblings still enforce
-        // their own deadlines on the shared output.
-        let tcp = self
-            .output_limits
+    /// The longest time that a reply on its way allows, if there is one.
+    fn longest_limit(&self) -> Option<Timeout> {
+        self.output_limits
             .iter()
             .map(|&(_, limit)| limit)
             .chain(
@@ -1560,7 +1556,14 @@ impl<'a> Conn<'a> {
                     .map(|s| s.stall.timeout()),
             )
             .max()
-            .unwrap_or(ordinary);
+    }
+
+    fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Transfer<bool> {
+        // TCP has one timer. A long or paused reply needs it even while
+        // waiting for its source or window. Finite siblings still enforce
+        // their own deadlines on the shared output. The system may hold the end of a reply
+        // long after the last flush, so without another one the timer stays as it is.
+        let tcp = self.longest_limit().unwrap_or(self.tcp_limit);
         if tcp != self.tcp_limit {
             link.wire().write_policy(tcp)?;
             self.tcp_limit = tcp;
@@ -1660,7 +1663,9 @@ impl<'a> Conn<'a> {
         // Keep a partial block across source pauses, even on a server
         // whose default differs from the current reply's allowance.
         if !silent {
-            self.stall.set_timeout(wire.unwrap_or(self.tcp_limit));
+            let limit = wire.or_else(|| self.longest_limit());
+            self.stall
+                .set_timeout(limit.unwrap_or(self.cfg.transport.write_timeout));
         }
         self.stall.watch(!silent, now);
         if let Some(limit) = waiting {

@@ -17,7 +17,8 @@ The same rule applies to socket adapters, blocking proxy tunnels and
 WebSocket dial streams. Use `Readiness::wait()` for an indefinite signer wait.
 For a media reply use `reply.write_timeout(Timeout::Off)`. Other replies
 keep the server setting. A server that owns the TCP socket clears its
-Linux or Android user timeout for the pause and restores it afterwards.
+Linux or Android user timeout for the pause. It stays cleared until the next
+reply or a takeover, as the system may still hold the end of the paused one.
 The connection lifetime, shutdown and source silence limits still apply.
 On HTTP/2 the longest live reply allowance sets the kernel timer. A finite
 reply can still time out the whole connection if the peer blocks shared output.

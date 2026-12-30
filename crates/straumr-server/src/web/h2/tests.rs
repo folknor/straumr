@@ -360,6 +360,8 @@ fn a_paused_socket_resumes_and_the_next_reply_expires_despite_one_byte() {
     assert!(run(&mut conn, &mut link).is_pending());
     link.room = Room::All;
     assert!(run(&mut conn, &mut link).is_pending());
+    // The system may still hold all of it.
+    assert_eq!(conn.tcp_limit, Timeout::Off);
     ask(&mut link);
     assert!(run(&mut conn, &mut link).is_pending());
     assert_eq!(conn.tcp_limit, Timeout::After(Duration::from_secs(10)));
