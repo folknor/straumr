@@ -55,19 +55,16 @@ fn the_readers_agree() {
     let agree = |der: &[u8]| {
         let mut a = Reader::new(der);
         let mut b = Reader::new(der);
-        let mut c = Reader::new(der);
         let d = decode(&mut a);
         let s = Name::skip(NameField::Subject, &mut b);
-        let subject = read_subject(&mut c);
         assert_eq!(d.is_ok(), s.is_ok(), "name {der:02x?}");
-        assert_eq!(subject.as_ref().err(), s.as_ref().err());
-        if let (Ok(d), Ok((common_name, emails))) = (d, subject) {
+        if let Ok(d) = d {
+            let (common_name, emails) = d.identities();
             assert_eq!(common_name.last(), last(&d, oid::COMMON_NAME).as_ref());
             assert_eq!(emails.last(), last(&d, oid::EMAIL_ADDRESS).as_ref());
             assert_eq!(Name::from_der(d.to_der()).as_ref(), Ok(&d));
             assert_eq!(d.is_empty(), d.attributes().next().is_none());
             assert_eq!(a.is_empty(), b.is_empty());
-            assert_eq!(a.is_empty(), c.is_empty());
             assert_eq!(
                 a.read_element()
                     .map(straumr_crypto::der::DerElement::encoded)
@@ -449,12 +446,12 @@ fn a_subject_is_read_with_every_address() {
         ]
         .concat(),
     );
-    let (common_name, emails) = read_subject(&mut Reader::new(&der)).unwrap();
+    let (common_name, emails) = Name::from_der(&der).unwrap().identities();
     assert_eq!(common_name, ["x", "y"]);
     assert_eq!(emails, ["a@example.com", "b@example.org"]);
     // Malformed names are refused, not read as "no addresses".
-    assert!(read_subject(&mut Reader::new(&[0x30, 0x02, 0x31, 0x00])).is_err());
-    assert!(read_subject(&mut Reader::new(&[0x04, 0x00])).is_err());
+    assert!(Name::from_der(&[0x30, 0x02, 0x31, 0x00]).is_err());
+    assert!(Name::from_der(&[0x04, 0x00]).is_err());
 }
 
 /// Builds a one-attribute `Name` (RDNSequence) DER whose single

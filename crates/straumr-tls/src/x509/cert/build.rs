@@ -572,7 +572,7 @@ impl Certificate {
     /// makes them from `role` and `dns_names`) or a thin RSA-only convenience.
     ///
     /// Here and in [`prepare`](Self::prepare), the assembled fields pass the
-    /// structural and extension checks of [`parse_der`](Self::parse_der) before
+    /// structural and extension checks of [`from_der`](Self::from_der) before
     /// signing. Issuance refuses, among other things:
     ///
     /// - The validity ends before it begins.

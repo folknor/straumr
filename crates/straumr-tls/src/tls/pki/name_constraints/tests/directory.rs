@@ -1,4 +1,16 @@
 use super::*;
+use crate::x509::Name;
+
+/// Whether `name` falls within `base`, with `indeterminate` for a value that nobody can compare.
+fn dn_in_subtree(name: &[u8], base: &[u8], indeterminate: bool) -> bool {
+    let (name, base) = (Name::from_der(name).unwrap(), Name::from_der(base).unwrap());
+    let within = name.canonical().is_within(&base.canonical());
+    within.unwrap_or(indeterminate)
+}
+
+fn name_key(der: &[u8]) -> Vec<u8> {
+    Name::from_der(der).unwrap().canonical_key()
+}
 
 /// The bits of a unique identifier are equal or not. Nothing about them is in
 /// doubt, and they are not the text of the same bytes.
@@ -325,15 +337,22 @@ fn one_name_has_one_key() {
         assert_ne!(name_key(&other), name_key(&corp));
     }
 
-    // The order within an RDN is not, and follows the encoding.
+    // The order within an RDN is not. DER sorts by the encoding, and so by how a value is written.
     let pair = |values: [(Oid<'_>, &str); 2]| {
-        let set = values.map(|(o, v)| {
+        let mut set = values.map(|(o, v)| {
             encode_sequence(&[encode_oid(o), encode_string(tag::UTF8_STRING, v)].concat())
         });
+        set.sort_unstable();
         encode_sequence(&encode_tlv(tag::SET, &set.concat()))
     };
     let (cn, org) = ((oid::COMMON_NAME, "Corp"), (oid::ORGANIZATION, "CA"));
-    assert_eq!(name_key(&pair([cn, org])), name_key(&pair([org, cn])));
+    let wide = (oid::ORGANIZATION, "  CA  ");
+    let first = |der: &[u8]| {
+        let name = Name::from_der(der).unwrap();
+        name.attributes().next().unwrap().oid() == oid::COMMON_NAME
+    };
+    assert_ne!(first(&pair([cn, org])), first(&pair([cn, wide])));
+    assert_eq!(name_key(&pair([cn, org])), name_key(&pair([cn, wide])));
     let swapped = [(oid::COMMON_NAME, "CA"), (oid::ORGANIZATION, "Corp")];
     assert_ne!(name_key(&pair([cn, org])), name_key(&pair(swapped)));
 
@@ -352,32 +371,10 @@ fn one_name_has_one_key() {
         assert_eq!(keys.iter().filter(|key| **key == mine).count(), 1);
     }
 
-    // A value whose tag number is 31 or more is one of these, and its neighbours are read.
-    let beside = |high: [u8; 4], cn| {
-        let private = encode_oid(straumr_crypto::oid!(1, 2, 3, 4));
-        let odd = encode_sequence(&[&private[..], &high].concat());
-        let common = [
-            encode_oid(oid::COMMON_NAME),
-            encode_string(tag::UTF8_STRING, cn),
-        ];
-        let common = encode_sequence(&common.concat());
-        encode_sequence(&[odd, common].map(|atv| encode_tlv(tag::SET, &atv)).concat())
-    };
-    let (one, two) = ([0x9f, 0x1f, 1, 1], [0x9f, 0x1f, 1, 2]);
-    assert_eq!(
-        name_key(&beside(one, "Corp")),
-        name_key(&beside(one, "CORP"))
-    );
-    assert_ne!(
-        name_key(&beside(one, "Corp")),
-        name_key(&beside(two, "Corp"))
-    );
-
     let lost = |s| name("US", tag::UTF8_STRING, s);
     assert_eq!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e000}")));
     assert_ne!(name_key(&lost("\u{e000}")), name_key(&lost("\u{e001}")));
     assert_ne!(name_key(&lost("\u{e000}")), name_key(&lost("")));
-    assert_eq!(name_key(&[1, 2, 3]), [1, 2, 3]);
 }
 
 /// One attribute that cannot be compared stands for one other, and not for
@@ -555,72 +552,30 @@ fn dn_in_subtree_semantics() {
     let cn = (oid::COMMON_NAME, tag::UTF8_STRING, "x");
     let full = raw_name(&[c, o, cn]);
     for fc in [false, true] {
-        assert!(super::dn_in_subtree(&full, &raw_name(&[c, o]), fc));
-        assert!(super::dn_in_subtree(&full, &raw_name(&[c]), fc));
-        assert!(super::dn_in_subtree(&full, &raw_name(&[c, o, cn]), fc));
-        assert!(super::dn_in_subtree(&full, &raw_name(&[]), fc));
-        assert!(!super::dn_in_subtree(&full, &raw_name(&[o, c]), fc));
-        assert!(!super::dn_in_subtree(&full, &raw_name(&[o]), fc));
-        assert!(!super::dn_in_subtree(
-            &raw_name(&[c]),
-            &raw_name(&[c, o]),
-            fc
-        ));
-        assert!(!super::dn_in_subtree(&raw_name(&[]), &raw_name(&[c]), fc));
+        assert!(dn_in_subtree(&full, &raw_name(&[c, o]), fc));
+        assert!(dn_in_subtree(&full, &raw_name(&[c]), fc));
+        assert!(dn_in_subtree(&full, &raw_name(&[c, o, cn]), fc));
+        assert!(dn_in_subtree(&full, &raw_name(&[]), fc));
+        assert!(!dn_in_subtree(&full, &raw_name(&[o, c]), fc));
+        assert!(!dn_in_subtree(&full, &raw_name(&[o]), fc));
+        assert!(!dn_in_subtree(&raw_name(&[c]), &raw_name(&[c, o]), fc));
+        assert!(!dn_in_subtree(&raw_name(&[]), &raw_name(&[c]), fc));
         // Normalized value comparison: string type, case, whitespace.
         let o2 = (oid::ORGANIZATION, tag::PRINTABLE_STRING, " CORP ");
-        assert!(super::dn_in_subtree(&full, &raw_name(&[c, o2]), fc));
+        assert!(dn_in_subtree(&full, &raw_name(&[c, o2]), fc));
         let o3 = (oid::ORGANIZATION, tag::UTF8_STRING, "Co rp");
-        assert!(!super::dn_in_subtree(&full, &raw_name(&[c, o3]), fc));
+        assert!(!dn_in_subtree(&full, &raw_name(&[c, o3]), fc));
         // Same value under a different attribute type: no match.
         let ou = (oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "Corp");
-        assert!(!super::dn_in_subtree(&full, &raw_name(&[c, ou]), fc));
+        assert!(!dn_in_subtree(&full, &raw_name(&[c, ou]), fc));
     }
-    // Not a Name on either side: no match for permitted, match for
-    // excluded (fail closed both ways).
-    assert!(!super::dn_in_subtree(&[0x30, 0x01], &raw_name(&[c]), false));
-    assert!(!super::dn_in_subtree(&full, &[0x04, 0x00], false));
-    assert!(super::dn_in_subtree(&[0x30, 0x01], &raw_name(&[c]), true));
-    assert!(super::dn_in_subtree(&full, &[0x04, 0x00], true));
-    // A value that does not decode as a directory string (invalid
-    // UTF-8 here) under the constrained attribute type.
-    let bad = {
-        use straumr_crypto::der::{encode_oid, encode_sequence, encode_tlv};
-        let c_rdn = encode_tlv(
-            tag::SET,
-            &encode_sequence(
-                &[
-                    encode_oid(oid::COUNTRY),
-                    encode_tlv(tag::PRINTABLE_STRING, b"US"),
-                ]
-                .concat(),
-            ),
-        );
-        let o_rdn = encode_tlv(
-            tag::SET,
-            &encode_sequence(
-                &[
-                    encode_oid(oid::ORGANIZATION),
-                    encode_tlv(tag::UTF8_STRING, &[0xff, 0xfe]),
-                ]
-                .concat(),
-            ),
-        );
-        straumr_crypto::der::encode_sequence(&[c_rdn, o_rdn].concat())
-    };
-    assert!(!super::dn_in_subtree(&bad, &raw_name(&[c, o]), false));
-    assert!(super::dn_in_subtree(&bad, &raw_name(&[c, o]), true));
-    // ...but only under the same attribute type.
-    let ou = (oid::ORGANIZATIONAL_UNIT, tag::UTF8_STRING, "Corp");
-    assert!(!super::dn_in_subtree(&bad, &raw_name(&[c, ou]), true));
 }
 
 #[test]
-fn malformed_attribute_framing_fails_in_both_readers() {
+fn malformed_attribute_framing_is_no_name() {
     use straumr_crypto::der::{encode_sequence, encode_tlv, tag};
     for set in [vec![], encode_sequence(&[]), vec![tag::SEQUENCE, 2, 6]] {
         let name = encode_sequence(&encode_tlv(tag::SET, &set));
-        assert!(crate::x509::Name::from_der(&name).is_err());
-        assert!(dn_rdns(&name).is_none());
+        assert!(Name::from_der(&name).is_err());
     }
 }

@@ -4,7 +4,7 @@ use super::NameValue;
 use alloc::{string::String, vec::Vec};
 use straumr_crypto::der::Oid;
 
-pub(crate) struct CanonicalName<'a>(Directory<'a>);
+pub(crate) struct CanonicalName<'a>(Vec<Vec<Attribute<'a>>>);
 
 impl Name {
     pub(crate) fn canonical(&self) -> CanonicalName<'_> {
@@ -18,24 +18,44 @@ impl Name {
                         Attribute {
                             oid: a.oid,
                             der: a.value_der,
-                            value: prepared(Some(a.value())),
+                            value: prepared(a.value()),
                         }
                     })
                     .collect()
             })
             .collect();
-        CanonicalName(Some(rdns))
+        CanonicalName(rdns)
     }
 
+    /// The same bytes for two names exactly if RFC 5280 §7.1 makes them one
+    /// name: the same RDNs in the same order, each with the same attributes in any
+    /// order, whatever string type, case and spacing their values are written in.
+    /// A value that cannot be compared stands for its own encoding alone.
     pub(crate) fn canonical_key(&self) -> Vec<u8> {
-        encode_key(self.to_der(), self.canonical().0)
+        use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
+        let mut key = Vec::with_capacity(self.der.len());
+        for rdn in &self.canonical().0 {
+            let mut attributes: Vec<Vec<u8>> = rdn
+                .iter()
+                .map(|attribute| {
+                    let value = match &attribute.value {
+                        Some(NameValue::Text(text)) => encode_string(tag::UTF8_STRING, text),
+                        Some(NameValue::Bits(_)) | None => attribute.der.to_vec(),
+                    };
+                    encode_sequence(&[encode_oid(attribute.oid), value].concat())
+                })
+                .collect();
+            attributes.sort_unstable();
+            key.extend_from_slice(&encode_tlv(tag::SET, &attributes.concat()));
+        }
+        encode_sequence(&key)
     }
 }
 
-fn prepared(value: Option<NameValue<'_>>) -> Option<NameValue<'_>> {
+fn prepared(value: NameValue<'_>) -> Option<NameValue<'_>> {
     match value {
-        Some(NameValue::Text(s)) => normalize_dir_string(&s).map(NameValue::Text),
-        other => other,
+        NameValue::Text(s) => normalize_dir_string(&s).map(NameValue::Text),
+        bits @ NameValue::Bits(_) => Some(bits),
     }
 }
 
@@ -58,75 +78,6 @@ pub(crate) struct Attribute<'a> {
     /// The value as encoded, the whole element.
     pub(crate) der: &'a [u8],
     pub(crate) value: Option<NameValue<'a>>,
-}
-
-pub(crate) type Directory<'a> = Option<Vec<Vec<Attribute<'a>>>>;
-
-/// Splits a DER `Name` TLV into its RDNs, each as the list of its
-/// `AttributeTypeAndValue`s, or `None` if the bytes are not a well-formed
-/// `SEQUENCE OF SET OF SEQUENCE { OID, ANY }`.
-#[cfg(test)]
-pub(crate) fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
-    use straumr_crypto::der::{Reader, tag};
-    let mut reader = Reader::new(name_der);
-    let mut out = Vec::new();
-    super::walk_attributes(
-        crate::x509::fault::NameField::Name,
-        &mut reader,
-        |seq| Ok(Reader::new(seq.read_tlv(tag::SET)?)),
-        |rdn, _, ty, der| {
-            if out.len() == rdn {
-                out.push(Vec::new());
-            }
-            // Framed already, so what fails here is a tag number that no known type has.
-            let value = straumr_crypto::der::Reader::new(der)
-                .read_element()
-                .map(straumr_crypto::der::DerElement::parts);
-            let value = value.ok().and_then(|(t, v)| NameValue::decode(ty, t, v));
-            out[rdn].push(Attribute {
-                oid: ty,
-                der,
-                value: prepared(value),
-            });
-            Ok(())
-        },
-    )
-    .ok()?;
-    reader.finish().ok()?;
-    Some(out)
-}
-
-/// The same bytes for two DER `Name`s exactly if RFC 5280 §7.1 makes them one
-/// name: the same RDNs in the same order, each with the same attributes in any
-/// order, whatever string type, case and spacing their values are written in.
-/// A value that cannot be compared stands for its own encoding alone, and so do
-/// bytes that are no `Name`.
-#[cfg(test)]
-pub(crate) fn name_key(name_der: &[u8]) -> Vec<u8> {
-    encode_key(name_der, dn_rdns(name_der))
-}
-
-fn encode_key(name_der: &[u8], directory: Directory<'_>) -> Vec<u8> {
-    use straumr_crypto::der::{encode_oid, encode_sequence, encode_string, encode_tlv, tag};
-    let Some(rdns) = directory else {
-        return name_der.to_vec();
-    };
-    let mut key = Vec::with_capacity(name_der.len());
-    for rdn in &rdns {
-        let mut attributes: Vec<Vec<u8>> = rdn
-            .iter()
-            .map(|attribute| {
-                let value = match &attribute.value {
-                    Some(NameValue::Text(text)) => encode_string(tag::UTF8_STRING, text),
-                    Some(NameValue::Bits(_)) | None => attribute.der.to_vec(),
-                };
-                encode_sequence(&[encode_oid(attribute.oid), value].concat())
-            })
-            .collect();
-        attributes.sort_unstable();
-        key.extend_from_slice(&encode_tlv(tag::SET, &attributes.concat()));
-    }
-    encode_sequence(&key)
 }
 
 /// The form in which two spellings of one value are the same string: RFC 5280
@@ -261,7 +212,7 @@ pub(crate) fn rdn_matches(
     })
 }
 
-/// True if the distinguished name `name` (a DER `Name` TLV) falls within
+/// True if the distinguished name `name` falls within
 /// the directoryName subtree `base` (likewise): RFC 5280 §4.2.1.10 - the
 /// subtree's RDN sequence is a prefix of the name's. RDNs are compared per
 /// RFC 5280 §7.1 / RFC 4518: attribute types exactly, values
@@ -273,20 +224,18 @@ pub(crate) fn rdn_matches(
 /// `x500UniqueIdentifier` are compared as they are. A different RDN order is
 /// a non-match. An empty subtree is a prefix of every name.
 ///
-/// `fail_closed` selects how bytes that cannot be decoded are treated:
-/// `true` (excluded subtrees) counts them as a match and `false` (permitted
+/// `fail_closed` selects how a value that cannot be prepared is treated:
+/// `true` (excluded subtrees) counts it as a match and `false` (permitted
 /// subtrees) as a non-match, so either way a name the validator cannot
-/// read is refused rather than admitted.
-fn in_directory(name: &Directory<'_>, base: &Directory<'_>, fail_closed: bool) -> bool {
-    match (name, base) {
-        (Some(n), Some(b)) => {
-            b.len() <= n.len() && n.iter().zip(b).all(|(x, y)| rdn_matches(x, y, fail_closed))
-        }
-        _ => fail_closed,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
-    in_directory(&dn_rdns(name), &dn_rdns(base), fail_closed)
+/// compare is refused rather than admitted.
+fn in_directory(
+    name: &[Vec<Attribute<'_>>],
+    base: &[Vec<Attribute<'_>>],
+    fail_closed: bool,
+) -> bool {
+    base.len() <= name.len()
+        && name
+            .iter()
+            .zip(base)
+            .all(|(x, y)| rdn_matches(x, y, fail_closed))
 }

@@ -237,7 +237,7 @@ PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), `keys::AnyPublicKey` r
 writes `SubjectPublicKeyInfo`, and `rng::EntropySource` is the trait for randomness of your
 own. The module `x509` has the certificates:
 
-- `x509::Certificate` supports DER/PEM parsing (`parse_der`, `from_der`,
+- `x509::Certificate` supports DER/PEM parsing (`from_der`,
   `from_pem`), CSR issuance (`issue_from_csr`), and loopback test pairs.
 - `x509::CertSigner::try_from` takes an `AnyPrivateKey` to issue with.
 

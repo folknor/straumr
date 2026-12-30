@@ -361,33 +361,10 @@ impl Name {
     }
 }
 
-#[cfg(test)]
-fn read_subject(reader: &mut Reader<'_>) -> Result<(Vec<String>, Vec<String>), Error> {
-    let field = NameField::Subject;
-    let mut common_names = Vec::new();
-    let mut emails = Vec::new();
-    walk(field, reader, |_, _, attribute| {
-        let text = || {
-            decode_directory_string(attribute.tag, attribute.contents)
-                .map_err(|fault| field.breaks(fault.in_name()))
-        };
-        match attribute.oid {
-            oid::COMMON_NAME => common_names.push(text()?),
-            oid::EMAIL_ADDRESS => emails.push(text()?),
-            _ => {}
-        }
-        Ok(())
-    })?;
-    Ok((common_names, emails))
-}
-
 /// Visit each framed attribute, retaining the original value TLV.
-/// Strict readers require DER ordering within each SET. Comparison
-/// accepts arbitrary order because an RDN is an unordered multiset.
-pub(crate) fn walk_attributes<'a>(
+fn walk_attributes<'a>(
     field: NameField,
     reader: &mut Reader<'a>,
-    read_set: impl Fn(&mut Reader<'a>) -> Result<Reader<'a>, straumr_crypto::der::Error>,
     mut visit: impl FnMut(usize, usize, Oid<'a>, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut seq = reader.read_sequence()?;
@@ -396,7 +373,7 @@ pub(crate) fn walk_attributes<'a>(
         // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF
         // AttributeTypeAndValue. Every one of them counts: dropping some would
         // make two differently named certificates look the same.
-        let mut set = read_set(&mut seq)?;
+        let mut set = seq.read_set_of()?;
         if set.is_empty() {
             return Err(field.breaks(NameRule::EmptyRdn));
         }
@@ -434,39 +411,34 @@ fn walk<'a>(
     mut f: impl FnMut(usize, usize, NameAttribute<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut unsupported = false;
-    walk_attributes(
-        field,
-        reader,
-        Reader::read_set_of,
-        |rdn, end, oid, value_der| {
-            let kind = match ValueKind::of(oid, value_der[0]) {
-                Err(NoValue::Unsupported) => {
-                    unsupported = true;
-                    return Ok(());
-                }
-                Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
-                Ok(kind) => kind,
-            };
-            let (tag, contents) = Reader::new(value_der).read_element()?.parts();
-            match kind {
-                ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
-                ValueKind::Bits if is_canonical_bit_string(contents) => {}
-                ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
+    walk_attributes(field, reader, |rdn, end, oid, value_der| {
+        let kind = match ValueKind::of(oid, value_der[0]) {
+            Err(NoValue::Unsupported) => {
+                unsupported = true;
+                return Ok(());
             }
-            f(
-                rdn,
-                end,
-                NameAttribute {
-                    oid,
-                    kind,
-                    tag,
-                    contents,
-                    value_der,
-                },
-            )?;
-            Ok(())
-        },
-    )?;
+            Err(NoValue::NotText) => return Err(field.breaks(NameRule::NotText)),
+            Ok(kind) => kind,
+        };
+        let (tag, contents) = Reader::new(value_der).read_element()?.parts();
+        match kind {
+            ValueKind::Text => check_text(tag, contents).map_err(|rule| field.breaks(rule))?,
+            ValueKind::Bits if is_canonical_bit_string(contents) => {}
+            ValueKind::Bits => return Err(field.breaks(NameRule::BitString)),
+        }
+        f(
+            rdn,
+            end,
+            NameAttribute {
+                oid,
+                kind,
+                tag,
+                contents,
+                value_der,
+            },
+        )?;
+        Ok(())
+    })?;
     if unsupported {
         return Err(Error::UnsupportedName);
     }
@@ -567,12 +539,6 @@ impl core::fmt::Debug for NameValue<'_> {
 }
 
 impl<'a> NameValue<'a> {
-    /// The value of an attribute of this type, if it can be read.
-    #[cfg(test)]
-    pub(crate) fn decode(oid: Oid<'_>, tag: u8, value: &'a [u8]) -> Option<Self> {
-        Self::read(ValueKind::of(oid, tag).ok()?, tag, value).ok()
-    }
-
     fn read(kind: ValueKind, tag: u8, value: &'a [u8]) -> Result<Self, NoString> {
         Ok(match kind {
             ValueKind::Text => Self::Text(decode_directory_string(tag, value)?),
