@@ -13,6 +13,8 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_dial::*;
+use straumr_http::ErrorKind;
 use straumr_http::*;
 use straumr_test_support::{HandClock, Peer, patience, read_head, watched};
 

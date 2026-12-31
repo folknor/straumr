@@ -287,12 +287,10 @@ mod tests {
                 handshake,
             })
         };
-        let http = Event::new(
-            straumr_http::straumr_dial::telemetry::Event::HttpTlsEstablished {
-                connection: client(5),
-                handshake,
-            },
-        );
+        let http = Event::new(straumr_dial::telemetry::Event::DialTlsEstablished {
+            connection: client(5),
+            handshake,
+        });
         let proxy = Event::new(straumr_proxy::telemetry::Event::ProxyTlsEstablished {
             route: route(5),
             handshake,
@@ -319,19 +317,15 @@ mod tests {
     fn whoever_counts_connections_learns_whose_they_are() {
         let connection = client(6);
         for event in [
-            Event::new(
-                straumr_http::straumr_dial::telemetry::Event::HttpAlternateAddress {
-                    attempt: straumr_http::straumr_dial::model::AddressAttempt {
-                        connection,
-                        race: straumr_base::ids::RaceId::next(),
-                        ordinal: straumr_http::straumr_dial::model::AddressOrdinal::new(
-                            2.try_into().unwrap(),
-                        ),
-                    },
-                    ipv6: false,
-                    staggered: false,
+            Event::new(straumr_dial::telemetry::Event::DialAlternateAddress {
+                attempt: straumr_dial::model::AddressAttempt {
+                    connection,
+                    race: straumr_base::ids::RaceId::next(),
+                    ordinal: straumr_dial::model::AddressOrdinal::new(2.try_into().unwrap()),
                 },
-            ),
+                ipv6: false,
+                staggered: false,
+            }),
             Event::new(straumr_http::telemetry::Event::HttpDecodeRejected {
                 exchange: straumr_http::model::HttpExchange {
                     connection,
@@ -350,9 +344,7 @@ mod tests {
                 connection,
                 code: straumr_http::model::H2ErrorCode(0),
             }),
-            Event::new(
-                straumr_http::straumr_dial::telemetry::Event::HttpLookupQueued { connection },
-            ),
+            Event::new(straumr_dial::telemetry::Event::DialLookupQueued { connection }),
             Event::new(straumr_http::telemetry::Event::HttpRedirect {
                 connection,
                 cross_origin: true,

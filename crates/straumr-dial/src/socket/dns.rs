@@ -21,11 +21,6 @@ impl std::fmt::Debug for DnsPool {
 }
 
 impl DnsPool {
-    /// Reserve one lookup slot without waiting. Dropping the permit returns it.
-    pub fn try_reserve(&self) -> Option<crate::offload::Place> {
-        self.0.try_take()
-    }
-
     /// Total permits, including those in use.
     pub fn capacity(&self) -> usize {
         self.0.1
@@ -66,7 +61,7 @@ impl DnsPool {
         let place = self
             .0
             .take_reporting(|| {
-                straumr_diagnostics::report!(crate::telemetry::Event::HttpLookupQueued {
+                straumr_diagnostics::report!(crate::telemetry::Event::DialLookupQueued {
                     connection
                 });
             })
@@ -367,6 +362,60 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "blocking")]
+    fn queued_lookup_timeout_has_a_local_cause() {
+        use crate::{
+            ClientPurpose, Connect, Connector, ConnectorStage, Driver, ErrorKind, OriginHost,
+            Protocol, RouteRequirement, Target, Tcp, Url,
+        };
+        use straumr_test_support::{HandClock, Wait};
+
+        const LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+        struct Queued(Arc<HandClock>);
+        impl Connector for Queued {
+            fn connect(&self, target: Target) -> Connect<'_> {
+                Box::pin(async move {
+                    let mut dial = Tcp.connect(target);
+                    // With the only permit held, plain TCP first yields in the DNS queue.
+                    assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
+                    assert!(self.0.waiting(Wait::One(LIMIT)));
+                    self.0.advance(LIMIT);
+                    dial.await
+                })
+            }
+        }
+
+        let clock = HandClock::new();
+        let pool = DnsPool::new(NonZeroUsize::MIN);
+        let _guard = pool.0.try_take().unwrap();
+        let options = DialOptions {
+            dns: pool,
+            ..DialOptions::default()
+        };
+        let target = Target {
+            origin: OriginHost::from_url(Url::parse("http://example.invalid/").unwrap()).unwrap(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: DialContext::of(ClientConnection::next(ClientPurpose::Application), options),
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), LIMIT),
+            requirement: RouteRequirement::Any,
+        };
+        let connector = Queued(clock);
+        let error = futures_lite::future::block_on(target.connect(&connector))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
+        assert_eq!(error.stage(), ConnectorStage::Resolve);
+        let cause = std::error::Error::source(&error).unwrap();
+        assert!(matches!(
+            cause.downcast_ref::<DialError>(),
+            Some(DialError::Expired(DialWait::Local))
+        ));
+        assert!(format!("{error:?}").contains("Expired(Local)"));
     }
 
     #[cfg(unix)]

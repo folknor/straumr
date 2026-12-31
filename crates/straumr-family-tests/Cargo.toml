@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dev-dependencies]
 straumr-pki.workspace = true
+straumr-dial.workspace = true
 log.workspace = true
 futures-lite.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }

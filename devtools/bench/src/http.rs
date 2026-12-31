@@ -35,9 +35,8 @@ use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use straumr_http::{
-    BlockingResponse, Config, Connect, Connector, Protocol, ProtocolPolicy, StatusCode, Target, Tcp,
-};
+use straumr_dial::{Connect, Connector, Protocol, Target, Tcp};
+use straumr_http::{BlockingResponse, Config, ProtocolPolicy, StatusCode};
 
 #[path = "generated/http.rs"]
 mod commands;

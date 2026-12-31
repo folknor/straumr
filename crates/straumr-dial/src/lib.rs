@@ -3,7 +3,12 @@
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
-pub use straumr_base::{WithCauses, entropy};
+pub use straumr_base::WithCauses;
+/// For `entropy::EntropySource`, which a `TlsPolicy` takes.
+pub use straumr_base::entropy;
+/// The schemes, authorities and status codes that stand in the contract of a connector.
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use straumr_http_core;
 /// The roots and names that a `TlsPolicy` takes, and why roots cannot be used.
 pub use straumr_pki;
 pub use straumr_tls;
@@ -68,6 +73,7 @@ driver_items! {
         TransportRoute, TunnelParts, WeakRouteId,
     };
     pub use url::Url;
+    #[doc(hidden)]
     pub use transport::held_to;
     pub use error::*;
     pub use reason::UnixPathError;

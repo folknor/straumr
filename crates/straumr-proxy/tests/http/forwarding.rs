@@ -47,7 +47,8 @@ fn forward_absolute_form_and_redirect_isolation() {
 #[test]
 fn only_prior_knowledge_keeps_plain_http_in_a_tunnel() {
     use std::io::Write;
-    use straumr_http::{Protocol, ProtocolPolicy};
+    use straumr_dial::Protocol;
+    use straumr_http::ProtocolPolicy;
     let forwarded = &["GET http://o.test/a HTTP/1.1"][..];
     // In the tunnel, HTTP/2 begins with what looks like a head.
     let tunnelled = &["CONNECT o.test:80 HTTP/1.1", "PRI * HTTP/2.0"][..];
@@ -159,7 +160,7 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
         let stage = (scheme == "https").then_some(ConnectStage::Connector);
         assert_eq!(error.connect_stage(), stage);
         assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
-        assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::Sent));
+        assert_eq!(error.dispatch(), Some(straumr_dial::Dispatch::Sent));
         assert!(error.redirected() && !error.unprocessed());
         assert!(matches!(
             own(&error),
@@ -281,7 +282,8 @@ fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
 #[test]
 fn a_forwarded_request_without_random_numbers_is_not_sent() {
     use straumr_base::entropy::{EntropyError, EntropySource};
-    use straumr_http::{Dispatch, ErrorKind, LocalKind};
+    use straumr_dial::Dispatch;
+    use straumr_http::{ErrorKind, LocalKind};
     let (addr, heads) = until_gone(|head| {
         if head.contains("proxy-authorization: Digest ") {
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()

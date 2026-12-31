@@ -20,9 +20,10 @@ use std::{
     thread::{self, Thread},
     time::Duration,
 };
+use straumr_dial::{TlsPolicy, socket::DialError};
 use straumr_proxy::{
-    ConnectError, DialError, DialStep, DialTarget, Proxy, ProxyConnector, ProxyTlsFault, Resolver,
-    Route, RouteError as Error, RouteStep, RouteTaken, SocksReply, Target, TimeLimit, TlsPolicy,
+    ConnectError, DialStep, DialTarget, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route,
+    RouteError as Error, RouteStep, RouteTaken, SocksReply, Target, TimeLimit,
     straumr_tls::tls::Trust,
 };
 use straumr_test_support::{ClosedPort, HandClock, Peer, eventually};
@@ -550,7 +551,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
         straumr_proxy::straumr_tls::tls::TlsLimit::ConsecutiveKeyUpdates,
     );
     assert!(
-        matches!(e.tls(), Some((straumr_proxy::TlsPeer::Proxy, cause)) if *cause == flood),
+        matches!(e.tls(), Some((straumr_dial::TlsPeer::Proxy, cause)) if *cause == flood),
         "{e:?}"
     );
 }

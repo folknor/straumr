@@ -115,10 +115,10 @@ impl Configured {
                     // under way and the caller never joined it. Waiting has
                     // released the lock before an observer can ask again.
                     let outcome = attempt.wait().await.inspect_err(|e| {
-                        report!(Event::HttpRootJoinRefused { kind: e.kind() });
+                        report!(Event::DialRootJoinRefused { kind: e.kind() });
                     })?;
                     if waiting {
-                        report!(Event::HttpRootJoined {
+                        report!(Event::DialRootJoined {
                             abandoned: outcome.is_none()
                         });
                     }
@@ -158,7 +158,7 @@ impl Configured {
                                     .map(|e| io::Error::from(e.clone()).kind()),
                                 Err(_) => Some(io::ErrorKind::Other),
                             };
-                            report!(Event::HttpRootLoad {
+                            report!(Event::DialRootLoad {
                                 queued: waited,
                                 retry,
                                 failure
@@ -169,7 +169,7 @@ impl Configured {
                         offload::run(place, work, settle).await
                     };
                     let outcome = attempt.await.inspect_err(|e| {
-                        report!(Event::HttpRootLoad {
+                        report!(Event::DialRootLoad {
                             queued,
                             retry,
                             failure: Some(e.kind())
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
         assert_eq!(
             events,
-            [Event::HttpRootJoinRefused {
+            [Event::DialRootJoinRefused {
                 kind: io::ErrorKind::QuotaExceeded,
             }]
         );
@@ -235,7 +235,7 @@ mod tests {
         claim.put(Arc::new(works()));
         let (result, events) = straumr_diagnostics::gather(|| block_on(next));
         result.unwrap();
-        assert_eq!(events, [Event::HttpRootJoined { abandoned: false }]);
+        assert_eq!(events, [Event::DialRootJoined { abandoned: false }]);
     }
 
     #[test]
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
         assert_eq!(
             events,
-            [Event::HttpRootLoad {
+            [Event::DialRootLoad {
                 queued: false,
                 retry: false,
                 failure: Some(io::ErrorKind::QuotaExceeded),
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
         assert_eq!(
             events,
-            [Event::HttpRootLoad {
+            [Event::DialRootLoad {
                 queued: true,
                 retry: true,
                 failure: Some(io::ErrorKind::QuotaExceeded),

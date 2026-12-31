@@ -8,15 +8,14 @@ use std::{
 };
 use straumr_base::ids::ClientConnection;
 use straumr_diagnostics::EventSubject;
+use straumr_dial::{
+    Connect, Connector, Resolve, Resolver, Target, model::HttpProtocol, socket::DialError,
+};
 use straumr_http::model::{
-    HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpProtocol,
-    HttpRetirement as Retirement,
+    HttpConnectionEnd, HttpDialStage as Stage, HttpFailure, HttpRetirement as Retirement,
 };
 use straumr_http::telemetry::Event;
-use straumr_http::{
-    Client, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Resolve, Resolver,
-    Target, socket::DialError,
-};
+use straumr_http::{Client, Config, ConnectStage, ErrorKind, Request};
 use straumr_test_support::process_events;
 use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
 use tokio::{
@@ -84,7 +83,7 @@ async fn every_address_refuses() {
     let events = process_events::drain();
     assert_eq!(events.len(), 2);
     assert!(
-        matches!((events[0].get(),events[1].get::<Event>()),(Some(straumr_dial::telemetry::Event::HttpAlternateAddress {attempt,ipv6,..}),Some(last)) if attempt.ordinal.get()==2 && attempt.connection==connection && ipv6==two.address().is_ipv6() && last==failed)
+        matches!((events[0].get(),events[1].get::<Event>()),(Some(straumr_dial::telemetry::Event::DialAlternateAddress {attempt,ipv6,..}),Some(last)) if attempt.ordinal.get()==2 && attempt.connection==connection && ipv6==two.address().is_ipv6() && last==failed)
     );
 }
 
@@ -99,8 +98,8 @@ impl Connector for Fails {
         Box::pin(async move {
             self.go.acquire().await.unwrap().forget();
             let silent = DialError::Silent(std::io::ErrorKind::TimedOut.into());
-            Err(straumr_http::ConnectError::from_dial(
-                straumr_http::ConnectorStage::Dial,
+            Err(straumr_dial::ConnectError::from_dial(
+                straumr_dial::ConnectorStage::Dial,
                 silent,
                 target.deadline.end(),
             ))

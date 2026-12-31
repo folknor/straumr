@@ -10,31 +10,94 @@ use crate::{
     TlsSetupError,
     socket::{DialWait, InvalidAddress},
 };
+/// What failed on this host, whatever the peer and the network did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalKind {
+    /// The system gave no random numbers.
     Random,
+    /// A socket or a name lookup, as the [`DialError`] has it that is the source, or that of the
+    /// proxy's error.
     Socket,
+    /// Something that cannot happen did. A bug in the connector, which no waiting repairs.
     Invariant,
+    /// A connector for proxies has used up what it has: places for logins or for lookups of a
+    /// route, or the count of a Digest nonce. Neither the proxy nor its settings are at fault.
     ProxyCapacity,
+    /// What makes the logins for a proxy failed by itself. The proxy has refused nothing.
     LoginProvider,
 }
+/// What happened to a connection, by whose failure it was. No request had begun on it, but that
+/// alone does not make a dial worth another try. A client maps every kind to its own, so that one
+/// that is added here has to be decided about there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
+    /// This host failed.
     Local(LocalKind),
+    /// The route or the settings cannot be used, or the connector gave a stream that does not
+    /// fit the [`Target`](crate::Target).
     Invalid,
+    /// The lookup or the dial failed, and it is not known that a socket or a lookup of this
+    /// host's was at fault.
     Connect,
+    /// The TLS policy for the origin or the proxy gave no session. It is built before each dial,
+    /// so this one was not made.
     TlsSetup,
+    /// The certificate of the origin was refused here. [`ConnectError::tls`] has the reason.
     OriginCertificate,
+    /// TLS with the origin failed otherwise.
     OriginTls,
+    /// The certificate of an `https` proxy was refused here.
     ProxyCertificate,
+    /// TLS with the proxy failed otherwise.
     ProxyTls,
+    /// The proxy failed in another way than those here.
     Proxy,
+    /// The proxy asks for a login, and there is none for it.
     ProxyAuthenticationRequired,
+    /// The login for the proxy was refused: by the proxy, by whoever makes the login, or here,
+    /// because one of them had refused it earlier. The source says which of the three.
     ProxyAuthenticationRejected,
+    /// A renewed proxy Digest nonce was also stale. The password may still work.
     ProxyDigestRenewalExhausted,
+    /// The proxy answered `CONNECT` with this status.
     ProxyRefused(StatusCode),
+    /// The SOCKS proxy refused the connection. Its reply is in the source.
     Socks,
+    /// No connection was ready in time.
     ConnectTimeout,
+}
+/// That a proxy got no login that it takes. The same password does no better the next time, and
+/// sent again and again it can lock the account. So ask for this before any retry, also after a
+/// timeout, and give the error to whoever has the password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginRefusal {
+    /// The proxy asks for a login, and there is none for it.
+    Required,
+    /// The login was refused: by the proxy, by whoever makes the login, or here, because one of
+    /// them had refused it earlier.
+    Rejected,
+}
+impl ErrorKind {
+    /// Whether it is about a login that the proxy does not take.
+    pub fn login_refusal(self) -> Option<LoginRefusal> {
+        match self {
+            Self::ProxyAuthenticationRequired => Some(LoginRefusal::Required),
+            Self::ProxyAuthenticationRejected => Some(LoginRefusal::Rejected),
+            Self::Local(_)
+            | Self::Invalid
+            | Self::Connect
+            | Self::TlsSetup
+            | Self::OriginCertificate
+            | Self::OriginTls
+            | Self::ProxyCertificate
+            | Self::ProxyTls
+            | Self::Proxy
+            | Self::ProxyDigestRenewalExhausted
+            | Self::ProxyRefused(_)
+            | Self::Socks
+            | Self::ConnectTimeout => None,
+        }
+    }
 }
 impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -164,7 +227,7 @@ impl Known {
         }
     }
 }
-/// Only the client has a pool. Its waits cannot be reported by a connector.
+/// Where a connector was. A client can also wait for a place in its pool, which no connector reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectorStage {
     Resolve,
@@ -309,7 +372,11 @@ impl ConnectReason {
         }
     }
 }
-/// No call evidence can cross this boundary, even from an application connector.
+/// Why a connector gave no connection, with the cause as the `source()`. It says nothing of a
+/// request, and a client takes no such claim from it.
+///
+/// `Debug` prints the cause if it is known to quote nobody, and otherwise at most its
+/// [`io::ErrorKind`].
 #[derive(Clone)]
 pub struct ConnectError {
     reason: Held<ConnectReason>,
@@ -331,6 +398,11 @@ impl ConnectError {
     }
     pub fn kind(&self) -> ErrorKind {
         self.reason().kind()
+    }
+    /// Whether the proxy did not take the login. A connector that was refused as the time ran
+    /// out says this and not the timeout.
+    pub fn login_refusal(&self) -> Option<LoginRefusal> {
+        self.kind().login_refusal()
     }
     pub fn at_stage(mut self, stage: ConnectorStage) -> Self {
         self.stage = stage;
@@ -400,6 +472,16 @@ impl ConnectError {
 
     pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
         self.known()?.tls()
+    }
+
+    /// What was said of the cause beside the kind, where that is no TLS error. A client that
+    /// makes an error of its own of this keeps it apart from what the kind alone says.
+    #[doc(hidden)]
+    pub fn told(&self) -> Option<ConnectFailure> {
+        match self.known()? {
+            Known::Told(told) => Some(*told),
+            Known::Tls(..) => None,
+        }
     }
 
     /// Keep the classification when attaching this failure to a higher-level error.

@@ -6,6 +6,7 @@ use straumr_diagnostics::{
     Level::{Debug, Error},
     Metadata as Meta,
 };
+use straumr_dial::model::HttpProtocol;
 #[test]
 fn task_termination_has_three_distinct_levels() {
     assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);

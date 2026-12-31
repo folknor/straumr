@@ -155,8 +155,6 @@ fn settings_tables() {
     assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));
     let readme = include_str!("../../README.md");
     assert!(readme.contains(&format!("default {} lookups", dial.dns.capacity())));
-    assert!(readme.contains(&format!("and {} loads", crate::socket::LOADS)));
-    assert!(readme.contains(&format!("all {} loads hang", crate::socket::LOADS)));
 }
 
 #[test]

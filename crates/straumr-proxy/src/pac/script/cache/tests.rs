@@ -495,7 +495,8 @@ fn a_failure_in_a_hurry_is_not_kept() {
     }
     use crate::{SettingsProgramFailure as Program, WpadFailure};
     use std::io::{Error as Io, ErrorKind as Kind};
-    use straumr_http::{ConnectError as Connection, ConnectReason, Error as Http, Reason};
+    use straumr_dial::{ConnectError as Connection, ConnectReason};
+    use straumr_http::{Error as Http, Reason};
     let http = |error| Cause::Fetch(Fetch::Http(error));
     let domain = |cause| Cause::Discovery(WpadFailure::Domain { file: None, cause });
     let lease = |why| Cause::Discovery(WpadFailure::Lease(why));
@@ -533,7 +534,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (lease(Program::ReadOutput(Some(short()))), Says::Here),
         (lease(Program::ReadOutput(None)), Says::Here),
         (
-            http(Connection::setup(straumr_http::TlsSetupError::TlsDisabled).into()),
+            http(Connection::setup(straumr_dial::TlsSetupError::TlsDisabled).into()),
             Says::Here,
         ),
         (
@@ -543,7 +544,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (
             http(
                 Connection::from_tls(
-                    straumr_http::TlsPeer::Origin,
+                    straumr_dial::TlsPeer::Origin,
                     Io::other(straumr_tls::tls::Error::Certificate(
                         straumr_pki::CertificateReason::Expired.into(),
                     )),

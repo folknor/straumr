@@ -13,6 +13,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+straumr-dial.workspace = true
 futures-lite.workspace = true
 straumr-http = { workspace = true, features = ["h2", "tokio"] }
 straumr-http-core.workspace = true

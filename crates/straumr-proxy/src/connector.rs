@@ -396,7 +396,8 @@ impl ProxyConnector {
     /// to initialize both eagerly. To read it again, keeping what is known of the proxies:
     ///
     /// ```no_run
-    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::{straumr_pki::SystemTrust, tls::Trust}};
+    /// use straumr_proxy::straumr_dial::TlsPolicy;
+    /// use straumr_proxy::{ProxyConnector, straumr_tls::{straumr_pki::SystemTrust, tls::Trust}};
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let trust = TlsPolicy::with_trust(Trust::system(&SystemTrust::new()?));

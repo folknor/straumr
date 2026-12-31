@@ -9,7 +9,9 @@ use std::{
     thread,
     time::{Duration, SystemTime},
 };
+use straumr_dial::*;
 use straumr_http::*;
+use straumr_http::{ErrorKind, LocalKind};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
 use straumr_test_support::{HandClock, Peer, patience, read_head};
@@ -566,7 +568,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
     }
 
     let client = BlockingClient::try_new(Config {
-        dial: straumr_http::DialOptions {
+        dial: straumr_dial::DialOptions {
             resolver: Some(Arc::new(Missing)),
             ..Default::default()
         },
@@ -633,7 +635,7 @@ fn a_resolver_says_whose_failure_it_was() {
         ),
     ] {
         let client = BlockingClient::try_new(Config {
-            dial: straumr_http::DialOptions {
+            dial: straumr_dial::DialOptions {
                 resolver: Some(Arc::new(Fixed(answer))),
                 ..Default::default()
             },

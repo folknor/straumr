@@ -8,10 +8,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_http::{
-    BlockingClient, Clock, Config, ConnectStage, Connector, Direct, ErrorKind, Request, Resolve,
-    Sleep, SystemClock, TlsPolicy,
+use straumr_dial::{
+    Connector, Direct, Resolve, TlsPolicy,
     socket::{DialContext, DialOptions, DialWait, DialWaitObserver, DnsPool},
+};
+use straumr_http::{
+    BlockingClient, Clock, Config, ConnectStage, ErrorKind, Request, Sleep, SystemClock,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_ws as ws;
@@ -26,7 +28,7 @@ const DELAY: Duration = Duration::from_secs(3 * 3600);
 /// there would be no time between them.
 #[derive(Default)]
 struct Known(Mutex<Vec<String>>);
-impl straumr_http::Resolver for Known {
+impl straumr_dial::Resolver for Known {
     fn resolve(&self, host: &str, port: u16) -> Resolve {
         self.0.lock().unwrap().push(host.to_owned());
         // Repeated addresses are coalesced before scheduling the race.
@@ -131,7 +133,7 @@ fn peer(count: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>, Served) {
 #[test]
 fn resolver_endpoints_change_only_the_local_dial() {
     struct Endpoint(SocketAddr);
-    impl straumr_http::Resolver for Endpoint {
+    impl straumr_dial::Resolver for Endpoint {
         fn resolve(&self, _: &str, _: u16) -> Resolve {
             let address = self.0;
             Box::pin(async move { Ok(vec![address]) })
@@ -205,7 +207,7 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
             } else {
                 let mut config = Config {
                     connector,
-                    dial: straumr_http::DialOptions {
+                    dial: straumr_dial::DialOptions {
                         resolver: Some(Arc::<Known>::clone(&known)),
                         ..Default::default()
                     },
@@ -328,7 +330,7 @@ fn every_connector_waits_for_the_clients_pool() {
             .with_timeout(straumr_base::time::Timeout::After(short));
         let request = ws::ClientHandshake::template();
         let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
-        let stage = ws::Stage::Transport(straumr_http::ConnectorStage::Resolve);
+        let stage = ws::Stage::Transport(straumr_dial::ConnectorStage::Resolve);
         assert!(
             error.reason.timeout_stage() == Some(stage),
             "{}: {error:?}",
@@ -352,7 +354,7 @@ fn every_connector_waits_for_the_clients_pool() {
         assert!(
             matches!(
                 error.connector(),
-                Some(straumr_http::ConnectReason::Timeout {
+                Some(straumr_dial::ConnectReason::Timeout {
                     waiting: Some(DialWait::Local),
                     ..
                 })

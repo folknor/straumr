@@ -188,10 +188,10 @@ pub use server::{
     write_refusal,
 };
 pub use server::{ServerHandshake, ServerOpening};
+/// The connections, for the connector, the TLS policy and the resolver that a [`Dialer`] takes and the
+/// errors that it returns.
 #[cfg(feature = "dial")]
 pub use straumr_dial;
-#[cfg(feature = "dial")]
-pub use straumr_dial::{Connector, Direct, TlsPolicy};
 pub use upgrade::{Upgrade, WrongUpgradeState};
 pub use url::{Destination, Endpoint, Scheme, Transport, WsUrl};
 

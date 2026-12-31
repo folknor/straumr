@@ -5,7 +5,8 @@ use crate::common::{Failure, Outcome};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use straumr_http::{BlockingClient, Config, Connector, Request, StatusCode};
+use straumr_dial::Connector;
+use straumr_http::{BlockingClient, Config, Request, StatusCode};
 use straumr_proxy::{
     Dial, Dialling, Looking, Lookup, Network, Proxy, Route, SystemNetwork, WithCauses,
 };

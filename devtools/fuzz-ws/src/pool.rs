@@ -22,14 +22,12 @@ use std::{
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
+use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
 use straumr_fuzz_engine::{
     Marks, Seed, Target as Fuzzed,
     wire::{Answer, End, Wire},
 };
-use straumr_http::{
-    Client, Config, Connect, Connector, ErrorKind, IdlePool, NonZeroDuration, Protocol, Replay,
-    Request, Target, Transport,
-};
+use straumr_http::{Client, Config, ErrorKind, IdlePool, NonZeroDuration, Replay, Request};
 
 use crate::line::{Input, Said, Time, Virtual, ms};
 
@@ -342,7 +340,7 @@ async fn get(client: &Client, n: usize) -> Got {
             .map(|error| {
                 assert_eq!(
                     error.unprocessed(),
-                    error.dispatch() == Some(straumr_http::Dispatch::NotSent)
+                    error.dispatch() == Some(straumr_dial::Dispatch::NotSent)
                 );
                 (error.kind(), error.unprocessed())
             })

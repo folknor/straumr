@@ -17,6 +17,7 @@ use futures_lite::io::{AsyncRead, AsyncWrite};
 use straumr_dial::{
     Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
 };
+use straumr_dial::{Connector, Direct, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_support::{HandClock, Peer, patience, read_head};
 use straumr_test_tls::ServerCertificate;
@@ -25,8 +26,7 @@ use straumr_tls::{
     tls::{Connection, ProtocolVersion, ServerConfig, ServerPolicy},
 };
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, Direct, ServerHandshake,
-    TlsPolicy, blocking, tokio as ws,
+    AcceptPolicy, ClientHandshake, DialError, Dialer, ServerHandshake, blocking, tokio as ws,
 };
 
 const DIAL_TIME: Duration = Duration::from_secs(10);

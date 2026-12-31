@@ -5,7 +5,7 @@ use straumr_base::time::Timeout;
 #[test]
 fn a_keepalive_of_any_length_works() {
     let cfg = Config {
-        dial: straumr_http::DialOptions {
+        dial: straumr_dial::DialOptions {
             keepalive: Timeout::After(Duration::from_secs(40_000)),
             ..Default::default()
         },

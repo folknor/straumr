@@ -4,7 +4,8 @@ pub use crate::model::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
 #[cfg(test)]
 use crate::socket::DialError;
 use crate::{
-    ConnectError, ConnectLimit, ConnectReason, ConnectorStage, DialKind, Dispatch, TlsFailure,
+    ConnectError, ConnectLimit, ConnectReason, ConnectorStage, DialKind, Dispatch, LoginRefusal,
+    TlsFailure,
 };
 use crate::{StatusCode, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
@@ -118,7 +119,8 @@ pub enum ErrorKind {
     ProxyDigestRenewalExhausted,
     /// The proxy answered `CONNECT` with this status.
     ProxyRefused(StatusCode),
-    /// The SOCKS proxy refused the connection.
+    /// The SOCKS proxy refused the connection. Its reply is in the source, a
+    /// `straumr_proxy::HandshakeError::Socks` below the error of that connector.
     Socks,
     /// No connection was ready within the connect timeout.
     ConnectTimeout,
@@ -534,6 +536,25 @@ impl Error {
     pub fn dial(&self) -> Option<DialKind> {
         match self.connector()? {
             ConnectReason::Dial(d) => Some(d.kind()),
+            _ => None,
+        }
+    }
+    /// Whether the proxy did not take the login, also if the total timeout ended the request at
+    /// the same time: [`kind`](Self::kind) is [`ErrorKind::TotalTimeout`] then, with the refusal
+    /// behind it. Do not send the same login again if so. It can lock the account.
+    ///
+    /// It is `None` if the time ran out before the answer of the proxy was read, which nobody can
+    /// know better. A connector of straumr-proxy that is shared by all clients and kept between
+    /// them remembers what was refused, and does not send it a second time.
+    pub fn login_refusal(&self) -> Option<LoginRefusal> {
+        match self.kind() {
+            ErrorKind::ProxyAuthenticationRequired => Some(LoginRefusal::Required),
+            ErrorKind::ProxyAuthenticationRejected => Some(LoginRefusal::Rejected),
+            // What is behind the total timeout is an error of this very request.
+            ErrorKind::TotalTimeout => {
+                let behind = self.source.as_ref()?.error().downcast_ref::<Self>()?;
+                behind.login_refusal()
+            }
             _ => None,
         }
     }

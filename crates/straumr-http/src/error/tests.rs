@@ -535,6 +535,33 @@ fn a_dial_is_named_by_whose_failure_it_was() {
     }
 }
 
+/// What a connector's error says by its kind alone is not told of an error made around it.
+#[test]
+fn an_error_around_a_connectors_keeps_its_own_diagnostic() {
+    let failed = |reason| Error::forwarded(ConnectError::new(reason));
+    let refused = || io::Error::other("gone");
+    for (error, alone, around) in [
+        (
+            failed(ConnectReason::Proxy),
+            HttpFailure::Proxy,
+            HttpFailure::Request,
+        ),
+        (
+            failed(ConnectReason::Random),
+            HttpFailure::Local(None),
+            HttpFailure::Request,
+        ),
+        (
+            Error::from_tls(TlsPeer::Proxy, refused()),
+            HttpFailure::ProxyTls(straumr_tls::failure_cause(&refused())),
+            HttpFailure::ProxyTls(straumr_tls::failure_cause(&refused())),
+        ),
+    ] {
+        assert_eq!(error.diagnostic(), alone);
+        assert_eq!(Error::cut_short(Some(&error)).diagnostic(), around);
+    }
+}
+
 /// Whoever attached it finds it in `source()`.
 #[test]
 fn foreign_text_is_in_no_debug_and_no_display() {

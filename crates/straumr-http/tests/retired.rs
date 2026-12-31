@@ -14,14 +14,14 @@ use std::{
     time::Duration,
 };
 use straumr_base::time::Timeout;
+use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
 use straumr_http::model::{
     HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
     HttpRetirement as Retirement,
 };
 use straumr_http::telemetry::Event;
 use straumr_http::{
-    BlockingClient, BlockingResponse, Config, Connect, Connector, ErrorKind, NonZeroDuration,
-    Protocol, ProtocolPolicy, Request, Target, Transport,
+    BlockingClient, BlockingResponse, Config, ErrorKind, NonZeroDuration, ProtocolPolicy, Request,
 };
 use straumr_test_support::{Peer, patience, read_head};
 

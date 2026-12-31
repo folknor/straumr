@@ -15,10 +15,11 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_dial::TlsPolicy;
 use straumr_dial::{Connector, ConnectorStage, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
 use straumr_proxy::{
     ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
-    Proxy, ProxyConnector, Resolver, Route, RouteError as Error, Target, TlsPolicy,
+    Proxy, ProxyConnector, Resolver, Route, RouteError as Error, Target,
     straumr_tls::{
         TlsStream,
         tls::{

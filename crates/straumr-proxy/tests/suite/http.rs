@@ -17,9 +17,10 @@ mod clocks;
 mod pac;
 
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
+use straumr_dial::TlsPolicy;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
-    ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, TlsPolicy, straumr_tls,
+    ConnectError, HttpConnector, ProxyConfig, ProxyConnector, Resolver, straumr_tls,
 };
 use support::*;
 
@@ -159,7 +160,7 @@ fn origin_certificates_and_address_overrides() {
         let io = match source {
             Some(straumr_proxy::ConnectFailure::OriginTls { source: io, .. }) => io,
             Some(straumr_proxy::ConnectFailure::OriginTlsSetup(setup)) => {
-                let straumr_http::TlsSetupError::Roots(roots) = setup.as_ref() else {
+                let straumr_dial::TlsSetupError::Roots(roots) = setup.as_ref() else {
                     panic!("{setup:?}")
                 };
                 return (std::io::Error::from(roots.clone()).kind(), false);
@@ -184,7 +185,7 @@ fn origin_certificates_and_address_overrides() {
     match TlsPolicy::configured() {
         Ok(_) => untrusting.push(TlsPolicy::default()),
         Err(missing) => {
-            assert!(matches!(missing, straumr_http::TlsSetupError::Roots(_)));
+            assert!(matches!(missing, straumr_dial::TlsSetupError::Roots(_)));
             assert_eq!(
                 std::io::Error::from(missing).kind(),
                 std::io::ErrorKind::NotFound
@@ -198,7 +199,7 @@ fn origin_certificates_and_address_overrides() {
         let error = refused(trust);
         assert_eq!(error.kind(), straumr_http::ErrorKind::OriginCertificate);
         let (peer, tls) = error.tls().unwrap();
-        assert_eq!(peer, straumr_proxy::TlsPeer::Origin);
+        assert_eq!(peer, straumr_dial::TlsPeer::Origin);
         assert_eq!(
             tls.certificate().unwrap().alert(),
             straumr_tls::tls::AlertDescription::UnknownCa
@@ -261,7 +262,7 @@ fn http2_is_negotiated_with_the_origin() {
     .unwrap();
     let url = format!("https://localhost:{}/", https.port());
     match c.send(Request::get(&url).unwrap()) {
-        Ok(r) => assert_eq!(r.protocol, straumr_http::Protocol::Http1),
+        Ok(r) => assert_eq!(r.protocol, straumr_dial::Protocol::Http1),
         Err(e) => panic!("{e}"),
     }
     let _ = straumr_tls::tls::ProtocolVersion::TLSv1_3;
@@ -445,7 +446,8 @@ fn one_connection_serves_every_path_without_a_script() {
 #[test]
 #[ignore = "requires public Internet and trusted roots"]
 fn public_https_through_local_tunnels() {
-    use straumr_http::{Protocol, ProtocolPolicy};
+    use straumr_dial::Protocol;
+    use straumr_http::ProtocolPolicy;
     let (addr, log) = proxy(Rules::default());
     for scheme in ["http", "socks5h"] {
         for (url, policy, protocol) in [
@@ -562,10 +564,11 @@ process.stdin.on('end',()=>process.exit(0))
 /// The same trouble has the same name whether there is a proxy in between or not.
 #[test]
 fn a_dial_that_fails_is_named_as_without_a_proxy() {
-    use straumr_http::{ConnectStage, Direct, ErrorKind};
+    use straumr_dial::Direct;
+    use straumr_http::{ConnectStage, ErrorKind};
     let closed = straumr_test_support::ClosedPort::new();
     let url = format!("http://{}/", closed.address());
-    let through = |route: Option<String>| -> Arc<dyn straumr_http::Connector> {
+    let through = |route: Option<String>| -> Arc<dyn straumr_dial::Connector> {
         match route {
             None => Arc::new(Direct::default()),
             Some(route) => Arc::new(HttpConnector::new(ProxyConnector::new(explicit(&route)))),
@@ -622,7 +625,7 @@ fn plain_http_never_runs_out_of_time_in_tls() {
 /// a proxy too, and never of the proxy's own.
 #[test]
 fn a_response_has_the_handshake_of_its_origin() {
-    use straumr_http::Direct;
+    use straumr_dial::Direct;
     let (plain, _) = http_origin();
     let plain = plain.address();
     let (secure, _, trust) = https_origin();
@@ -635,7 +638,7 @@ fn a_response_has_the_handshake_of_its_origin() {
     let routes = ProxyConnector::new(explicit(&format!("https://localhost:{}", outer.port())))
         .with_proxy_tls(proxy_trust)
         .with_origin_tls(trust.clone());
-    let connectors: [Arc<dyn straumr_http::Connector>; 2] = [
+    let connectors: [Arc<dyn straumr_dial::Connector>; 2] = [
         Arc::new(Direct(trust)),
         Arc::new(HttpConnector::new(routes)),
     ];

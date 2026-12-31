@@ -44,7 +44,7 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
         #[cfg(feature = "dial")]
         crate::DialError,
     );
-    // The dialler includes the high-level HTTP client (HTTP core and TLS).
+    // The dialler includes the connections (HTTP core and TLS).
     // TLS itself visits crypto and time. Visit each family once.
     #[cfg(feature = "dial")]
     let known = known.or_else(|| straumr_dial::known(error));

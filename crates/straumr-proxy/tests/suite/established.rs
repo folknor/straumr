@@ -17,12 +17,13 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{EventSubject, Level};
+use straumr_dial::TlsPolicy;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::model::{ProxyRoute, ProxyRouteFailure, ProxyScheme};
 use straumr_proxy::telemetry::Event;
 use straumr_proxy::{
     Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream, Proxy,
-    ProxyConnector, Resolver, Route, RouteError as Error, RouteStep, Target, TlsPolicy,
+    ProxyConnector, Resolver, Route, RouteError as Error, RouteStep, Target,
     straumr_tls::{
         TlsStream,
         tls::{ClientAuth, ClientPolicy, Connection, ProtocolVersion, ServerConfig},
@@ -221,7 +222,7 @@ fn the_proxy_and_the_origin_are_told_apart() {
     assert_eq!(told.len(), 2);
     let (
         Some(Event::ProxyTlsEstablished { route, handshake }),
-        Some(straumr_dial::telemetry::Event::HttpTlsEstablished {
+        Some(straumr_dial::telemetry::Event::DialTlsEstablished {
             connection,
             handshake: inner,
         }),
@@ -304,7 +305,7 @@ impl Network for Net {
             flight: 0,
         };
         ask.clone()
-            .trying(straumr_proxy::Coverage::All, async move {
+            .trying(straumr_dial::socket::Coverage::All, async move {
                 Ok(NetworkStream::new(stream))
             })
     }

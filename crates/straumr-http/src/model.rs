@@ -2,7 +2,8 @@
 use straumr_base::ids::*;
 use straumr_tls::model::TlsCause;
 
-pub use straumr_dial::model::{HttpProtocol, SocketFailure, SocketOperation};
+use straumr_dial::model::SocketFailure;
+
 /// How a client connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpConnectionEnd {

@@ -4,9 +4,10 @@
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
 use straumr_diagnostics::{EventSubject, Level};
-use straumr_http::model::HttpProtocol;
+use straumr_dial::model::HttpProtocol;
+use straumr_dial::{Direct, TlsPolicy, TlsStream};
 use straumr_http::telemetry::Event;
-use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
+use straumr_http::{BlockingClient, Config, ProtocolPolicy, Request};
 use straumr_pki::RootCertStore;
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
@@ -120,10 +121,10 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
         let established: Vec<_> = dials
             .iter()
             .copied()
-            .filter(|event| matches!(event, Dial::HttpTlsEstablished { .. }))
+            .filter(|event| matches!(event, Dial::DialTlsEstablished { .. }))
             .collect();
         let [
-            event @ Dial::HttpTlsEstablished {
+            event @ Dial::DialTlsEstablished {
                 connection,
                 handshake,
             },
@@ -178,7 +179,7 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
     assert!(
         dials
             .iter()
-            .all(|event| !matches!(event, Dial::HttpTlsEstablished { .. }))
+            .all(|event| !matches!(event, Dial::DialTlsEstablished { .. }))
     );
     assert!(
         events

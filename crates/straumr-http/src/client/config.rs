@@ -406,6 +406,11 @@ impl std::ops::Deref for Settings {
     }
 }
 
+/// Whom a client connects through that names no connector.
+pub(super) fn direct() -> Direct {
+    Direct::default()
+}
+
 impl Default for Config {
     fn default() -> Self {
         use crate::limits as defaults;
@@ -433,7 +438,7 @@ impl Default for Config {
             }),
             max_connections_per_host: ConnectionsPerHost::new(defaults::PER_HOST).unwrap(),
             addresses: AddressPins::default(),
-            connector: Arc::new(Direct::default()),
+            connector: Arc::new(direct()),
             redirects: Redirect::default(),
             replay: Replay::default(),
             scheme_policy: SchemePolicy::default(),
@@ -447,13 +452,14 @@ impl Default for Config {
 
 #[cfg(feature = "blocking")]
 impl Config {
-    /// The script fetch uses a single external cutoff through redirects and decoding.
-    /// Spell out every field here so that a new setting requires a decision.
+    /// For the fetch of a PAC script by straumr-proxy, which gives the request a cutoff of its
+    /// own, on `clock`. It names every field, so that whoever adds one decides here whether its
+    /// default will do. The caller cannot: some fields exist only with `h2`.
     #[doc(hidden)]
     pub fn pac_script(
         connector: Arc<dyn Connector>,
         clock: Arc<dyn Clock>,
-        resolver: Option<Arc<dyn Resolver>>,
+        resolver: Option<Arc<dyn straumr_dial::Resolver>>,
         redirects: NonZeroUsize,
         decoded_limit: DecodedBytes,
     ) -> Self {
@@ -462,10 +468,13 @@ impl Config {
             limits: usual.limits,
             clock: Some(clock),
             protocol: ProtocolPolicy::Http1,
+            // The cutoff is the only limit, also when it is long or off.
             connect_timeout: Timeout::Off,
             head_timeout: Timeout::Off,
             idle_timeout: Timeout::Off,
             total_timeout: Timeout::Off,
+            // This and the options of the dial end no request that could go on: one lets a body
+            // begin, and the others find out that the host of the server is gone.
             continue_timeout: usual.continue_timeout,
             dial: DialOptions {
                 resolver,
@@ -473,6 +482,7 @@ impl Config {
                 attempt_delay: usual.dial.attempt_delay,
                 keepalive: usual.dial.keepalive,
             },
+            // Without effect under `ProtocolPolicy::Http1`.
             #[cfg(feature = "h2")]
             ping_interval: Timeout::Off,
             #[cfg(feature = "h2")]
@@ -487,6 +497,7 @@ impl Config {
             wire_limit: usual.wire_limit,
             decode: true,
             decoded_limit,
+            // HTTP asks for none, and whoever answers a search learns nothing from it.
             user_agent: None,
         }
     }

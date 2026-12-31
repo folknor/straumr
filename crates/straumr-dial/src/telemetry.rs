@@ -35,24 +35,24 @@ impl ConnectFailure {
 }
 straumr_diagnostics::events! {Event {
     /// One rejected port, including the last if this address was given up.
-    HttpPortRejected {
+    DialPortRejected {
         attempt: AddressAttempt,
         port_attempt: PortAttempt,
         failure: SocketFailure,
         retry: bool,
     } => Meta::client(Debug, attempt.connection),
     /// A dial has begun to try another address of its host, beside the first or after it.
-    HttpAlternateAddress {
+    DialAlternateAddress {
         attempt: AddressAttempt,
         ipv6: bool,
         /// The delay expired while an earlier attempt was still pending.
         staggered: bool,
     } => Meta::client(Debug, attempt.connection),
-    /// A host lookup has to wait, since as many as the client permits are under way.
-    HttpLookupQueued {
+    /// A host lookup has to wait, since as many as its [`DnsPool`](crate::socket::DnsPool) permits are under way.
+    DialLookupQueued {
         connection: ClientConnection,
     } => Meta::client(Debug, connection),
-    /// A dial for the HTTP client or a WebSocket got a connection in time on which TLS with the
+    /// A dial, as for the HTTP client or a WebSocket, got a connection in time on which TLS with the
     /// origin is set up, directly or through a proxy. Once for each dial, and not again when the
     /// connection is used again. It need not come to a request: what is done with the connection
     /// after that can still fail, or nobody may want it any more. With TLS 1.3 the origin can still
@@ -62,22 +62,22 @@ straumr_diagnostics::events! {Event {
     /// [purpose](ClientConnection::purpose) of the connection tells it from the origins of the
     /// application. TLS with a proxy on the way is told as
     /// `ProxyTlsEstablished`, and TLS that failed not here.
-    HttpTlsEstablished {
+    DialTlsEstablished {
         connection: ClientConnection,
         handshake: straumr_tls::tls::Negotiated,
     } => Meta::client(Debug, connection); handshake,
-    /// A configured HTTP trust load. Queueing is reported after settlement so a
+    /// A load of the configured roots of a policy. Queueing is reported after settlement so a
     /// synchronous observer can use the same policy. No source paths are exposed.
-    HttpRootLoad {
+    DialRootLoad {
         queued: bool,
         retry: bool,
         failure: Option<std::io::ErrorKind>,
     } => Meta::new(Debug, None),
     /// A caller joined an unfinished trust load, possibly one abandoned by its leader.
-    HttpRootJoined { abandoned: bool, } => Meta::new(Debug,None),
-    /// A caller found the waiting list of an unfinished trust load full, so its request failed.
+    DialRootJoined { abandoned: bool, } => Meta::new(Debug,None),
+    /// A caller found the waiting list of an unfinished trust load full, so its connection failed.
     /// The load goes on for those who wait.
-    HttpRootJoinRefused {
+    DialRootJoinRefused {
         kind: std::io::ErrorKind,
     } => Meta::new(Warn, None),
 }}

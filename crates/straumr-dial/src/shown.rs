@@ -35,7 +35,6 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
         .or_else(|| {
             straumr_base::plain!(error;
                 crate::ConnectError,
-
                 crate::InvalidOrigin,
                 crate::TransportFailure,
                 http::header::InvalidHeaderName,
@@ -54,7 +53,7 @@ mod tests {
     const MARKER: &str = "hunter2";
 
     #[test]
-    fn socket_setup_uses_the_http_list_for_its_cause() {
+    fn socket_setup_uses_the_list_of_this_crate_for_its_cause() {
         let cause = io::Error::other(crate::InvalidOrigin::Credentials);
         let error = straumr_host::sockets::Stage::Nonblocking
             .check::<()>(Err(cause))

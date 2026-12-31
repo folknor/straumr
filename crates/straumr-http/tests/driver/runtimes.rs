@@ -90,7 +90,7 @@ fn tokio_socket_belongs_to_the_runtime_of_its_connection() {
         .build()
         .unwrap();
     let client = Client::try_tokio(Config {
-        dial: straumr_http::DialOptions {
+        dial: straumr_dial::DialOptions {
             resolver: Some(Arc::new(Slow(([127, 0, 0, 1], port).into()))),
             ..Default::default()
         },

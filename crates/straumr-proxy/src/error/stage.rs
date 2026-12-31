@@ -124,6 +124,15 @@ impl HandshakeError {
             Provider | Entropy | Internal => io::ErrorKind::Other,
         }
     }
+    /// Whether the proxy did not take the login, whichever of the variants says how. Do not send
+    /// the same one again if so. It can lock the account.
+    pub fn login_refusal(&self) -> Option<straumr_dial::LoginRefusal> {
+        match self.assess().1 {
+            HandshakeFault::Required => Some(straumr_dial::LoginRefusal::Required),
+            HandshakeFault::Rejected => Some(straumr_dial::LoginRefusal::Rejected),
+            _ => None,
+        }
+    }
     pub(crate) fn assess(&self) -> (Assessment, HandshakeFault) {
         use HandshakeFault as Fault;
         use Retry::{Final, Unreachable};

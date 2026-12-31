@@ -114,9 +114,10 @@ For a Tokio-only client, disable default features and enable
 Add `h2` for HTTP/2. For a blocking HTTP/1.1 client with the usual trust settings,
 disable defaults and select `blocking`, `webpki-roots` and `public-suffix`.
 Either driver includes the pooled client, builders, JSON, forms, multipart,
-decompression and `resume`. The connectors, socket and TLS APIs are available
-separately in `straumr-dial`, also exported as `straumr_http::straumr_dial`. The sans-IO protocol
-engines live in `straumr-http-core`.
+decompression and `resume`. The connectors, sockets, lookups and the TLS policy are those of
+`straumr-dial`, which this crate exports whole: `straumr_http::straumr_dial` has `Connector`,
+`Direct`, `Unix`, `TlsPolicy`, `DialOptions` and the rest, and needs no dependency of its own. The
+sans-IO protocol engines live in `straumr-http-core`.
 
 ## Configuration and TLS
 
@@ -290,7 +291,7 @@ a `DecodeError`, while `Reason::Text` gives the first invalid UTF-8 offset.
 the encoding and length fields. `BodyCoding::Untouched` explains why the
 client passed encoded bytes through.
 
-A resolver reports `socket::LookupError`. Return `Missing` or an empty list only
+A resolver reports `straumr_dial::socket::LookupError`. Return `Missing` or an empty list only
 for a name known to have no address. Use `Unknown` for an inconclusive lookup
 (including a resolver timeout), `Local` for a failure on this host, and
 `TooMany` for an oversized answer. Dials and PAC accept at most 64 addresses
@@ -309,7 +310,9 @@ distinguishes transport loss, TLS failure, a missed ping and a GOAWAY.
 No error kind implies that a request is safe to retry. Check
 `Error::unprocessed()` (true only when it is certain nobody acted on the HTTP
 request) and `Error::dispatch()` (`NotSent`, `MaybeSent`, `Sent`) to decide
-whether to retry. `Error::lost_attempts()` has the failures behind which the client
+whether to retry. Ask `Error::login_refusal()` as well: a proxy that refused a password refuses it
+again, and can lock the account. It tells of that also where the total timeout ran out at the same
+time. `Error::lost_attempts()` has the failures behind which the client
 itself went on.
 
 Errors produced by this crate omit URLs, header values, and bodies, and `Debug`

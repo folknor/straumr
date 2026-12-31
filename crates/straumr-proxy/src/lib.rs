@@ -28,7 +28,11 @@ pub use routing::{
 mod resolver;
 mod route;
 mod secret;
-pub(crate) use straumr_dial::socket;
+/// The connections, for the [`TlsPolicy`] and the errors that this crate takes and returns, the
+/// [`Driver`](straumr_dial::Driver) of a [`Dial`] and the connector contract of `HttpConnector`.
+pub use straumr_dial;
+use straumr_dial::{TlsPolicy, socket, socket::DialError, tls};
+mod socks;
 mod system;
 mod target;
 #[cfg(test)]
@@ -37,7 +41,6 @@ mod tuning;
 mod unclaimed;
 mod util;
 mod work;
-pub(crate) use straumr_dial::tls;
 
 pub use crate::auth::LoginVerdict;
 pub use crate::auth::{
@@ -48,8 +51,8 @@ pub use crate::auth::{
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
 pub use crate::bypass::{Bypass, BypassProblem, Dialect, SkippedBypass};
 pub use crate::connector::network::{
-    Coverage, Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream,
-    StreamKind, SystemNetwork,
+    Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream, StreamKind,
+    SystemNetwork,
 };
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
@@ -82,7 +85,6 @@ pub use crate::system::{
     DesktopIssue, DesktopRoot, Discovery, Origin, SystemRules, SystemSettings,
 };
 pub use crate::target::{OtherScheme, Target, TargetScheme};
-pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 /// What an [`HandshakeError::Socks`] says, by the version of the protocol.
 pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
 pub use straumr_base::WithCauses;
@@ -93,16 +95,10 @@ pub use straumr_base::time::{
     Clock, Cutoff, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout, WallClock,
 };
 pub use straumr_crypto;
-/// Which sockets a [`Dial`] is for.
-pub use straumr_dial::Driver;
 /// The clock of the system, for whatever takes a [`Clock`] or a [`WallClock`].
 pub use straumr_host::SystemClock;
 /// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
 pub use straumr_host::TimedSocket;
-mod socks;
-pub use straumr_dial;
-/// Whose failure an [`RouteError::Dial`] is.
-pub use straumr_dial::socket::DialError;
 pub use straumr_tls;
 pub use url::Url;
 

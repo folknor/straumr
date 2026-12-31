@@ -16,7 +16,8 @@ use super::{Bench, Driver, Files, Wire, get};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use std::time::Instant;
 use straumr_bench::figure::field;
-use straumr_http::{Config, Dispatch, Replay};
+use straumr_dial::Dispatch;
+use straumr_http::{Config, Replay};
 
 /// Attempts at one request before the run has failed.
 const ATTEMPTS: u32 = 16;

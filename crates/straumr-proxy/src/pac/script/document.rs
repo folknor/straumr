@@ -138,7 +138,8 @@ pub(super) fn fetch(
             declared: false,
         });
     }
-    // Use the original cutoff on the same clock through the last body byte.
+    // Give send_within the original cutoff and the client the same clock Arc. Restarting the
+    // time left would add any delay before the request starts.
     let config = Config::pac_script(
         Arc::new(DocumentConnector(straumr_dial::Direct(tls.clone()))),
         Arc::clone(budget.clock()),
@@ -191,7 +192,8 @@ mod tests {
     #[test]
     fn only_a_bare_failure_without_an_answer_is_unreachable() {
         use std::io::ErrorKind::*;
-        use straumr_http::{Error as Http, Reason, socket::DialError};
+        use straumr_dial::socket::DialError;
+        use straumr_http::{Error as Http, Reason};
         const FAILED: &str = "failed";
         let verdict = |failure: FetchFailure| match &failure.into() {
             Loaded::Unreachable(why) => {
@@ -229,7 +231,7 @@ mod tests {
         assert_eq!(verdict(judge(ResponseFailure::Silent(late))), "late");
 
         let dial = |source| {
-            Http::from(straumr_http::ConnectError::from_dial(
+            Http::from(straumr_dial::ConnectError::from_dial(
                 straumr_dial::ConnectorStage::Dial,
                 source,
                 straumr_base::time::Deadline::Never,

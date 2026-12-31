@@ -1530,6 +1530,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-dial",
  "straumr-host",
  "straumr-http",
  "straumr-http-core",
@@ -1598,6 +1599,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-dial",
  "straumr-host",
  "straumr-http",
  "straumr-http-core",
@@ -1903,6 +1905,7 @@ version = "0.0.0"
 dependencies = [
  "futures-lite",
  "straumr-base",
+ "straumr-dial",
  "straumr-fuzz-engine",
  "straumr-host",
  "straumr-http",

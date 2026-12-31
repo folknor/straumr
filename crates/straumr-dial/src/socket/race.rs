@@ -124,7 +124,7 @@ pub(super) async fn race<T>(
                 started += 1;
                 let first = started == 1;
                 if !first {
-                    straumr_diagnostics::report!(crate::telemetry::Event::HttpAlternateAddress {
+                    straumr_diagnostics::report!(crate::telemetry::Event::DialAlternateAddress {
                         attempt: at,
                         ipv6: addr.is_ipv6(),
                         staggered

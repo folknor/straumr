@@ -54,7 +54,7 @@ impl Two {
                 let left = ask.cutoff().left();
                 let left = left.spend(Duration::from_millis(millis));
                 ask.clone()
-                    .trying(straumr_proxy::Coverage::All, async move {
+                    .trying(straumr_dial::socket::Coverage::All, async move {
                         std::future::poll_fn(|_| match ask.cutoff().left() > left {
                             true => Poll::Pending,
                             false => Poll::Ready(()),
@@ -74,7 +74,7 @@ impl Two {
                 Does::MuteLater(millis) => later(ask, millis, mute()),
                 Does::Silent => ask
                     .clone()
-                    .trying(straumr_proxy::Coverage::All, async move {
+                    .trying(straumr_dial::socket::Coverage::All, async move {
                         std::future::pending().await
                     }),
                 Does::OpenLater(millis) => later(ask, millis, Peer::new(OPEN)),
@@ -105,7 +105,7 @@ impl Two {
                     Dialling::local(async move {
                         drop(waits.await);
                         hand.slip(Duration::from_millis(1100));
-                        Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                        Err(DialError::Expired(straumr_dial::socket::DialWait::Local))
                     })
                 }
                 Does::OpenSlipping(millis) => {
@@ -120,9 +120,9 @@ impl Two {
                 Does::Hang => {
                     let hand = Arc::clone(&hand);
                     ask.clone()
-                        .trying(straumr_proxy::Coverage::All, async move {
+                        .trying(straumr_dial::socket::Coverage::All, async move {
                             hand.slip(Duration::from_secs(60));
-                            Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                            Err(DialError::Expired(straumr_dial::socket::DialWait::Local))
                         })
                 }
             }
@@ -226,7 +226,8 @@ fn a_proxy_that_does_not_answer_for_a_target_goes_behind_for_it() {
 /// nothing by being there.
 #[test]
 fn a_tunnel_is_one_also_where_others_forward() {
-    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Driver, OriginHost, Protocol};
+    use straumr_http::Cutoff;
     let tunnels = |url: &str| {
         let proxy = Proxy::parse(url).unwrap();
         Route::Proxy(proxy.with_header("X-Only", "connect").unwrap())
@@ -266,14 +267,14 @@ fn a_tunnel_is_one_also_where_others_forward() {
         }
         let connector = HttpConnector::new(connector.with_network(network)).forward_http();
         let connect = || {
-            connector.connect(straumr_http::Target {
+            connector.connect(straumr_dial::Target {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
                 preferred_protocol: Protocol::Http1,
-                context: straumr_http::DialContext::new(Default::default()),
+                context: straumr_dial::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(two.clock.handle(), Duration::from_secs(8)),
-                requirement: straumr_http::RouteRequirement::Any,
+                requirement: straumr_dial::RouteRequirement::Any,
             })
         };
         let mut first = connect();
@@ -571,7 +572,7 @@ fn a_wait_here_after_a_refusal_ends_the_search() {
         two.clock.slip(Duration::from_millis(1400));
         if dialled_late {
             let dial = two.queued.lock().unwrap()[0]
-                .trying(straumr_proxy::Coverage::All, std::future::pending());
+                .trying(straumr_dial::socket::Coverage::All, std::future::pending());
             assert!(block_on(poll_once(dial)).is_none());
         }
         two.clock.advance(Duration::from_millis(100));
@@ -848,19 +849,19 @@ fn no_address_is_tried_too_late() {
     let fake = Fake::new(move |ask| {
         let count = Arc::clone(&count);
         ask.clone()
-            .trying(straumr_proxy::Coverage::Partial, async move {
+            .trying(straumr_dial::socket::Coverage::Partial, async move {
                 std::future::poll_fn(|_| match ask.cutoff().expired() {
                     true => Poll::Ready(()),
                     false => Poll::Pending,
                 })
                 .await;
                 assert!(matches!(
-                    ask.trying(straumr_proxy::Coverage::All, std::future::pending())
+                    ask.trying(straumr_dial::socket::Coverage::All, std::future::pending())
                         .await,
-                    Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                    Err(DialError::Expired(straumr_dial::socket::DialWait::Local))
                 ));
                 count.fetch_add(1, SeqCst);
-                Err(DialError::Expired(straumr_http::socket::DialWait::Local))
+                Err(DialError::Expired(straumr_dial::socket::DialWait::Local))
             })
     });
     let routes = HTTP.map(|p| Route::Proxy(Proxy::parse(p).unwrap()));

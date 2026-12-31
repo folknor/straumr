@@ -71,7 +71,7 @@ enum Out {
 
 /// The stream error of an opening, whatever is around it.
 fn broken(error: &(dyn std::error::Error + 'static)) -> Out {
-    use straumr_ws::straumr_dial::straumr_tls::tls::Error as Tls;
+    use straumr_dial::straumr_tls::tls::Error as Tls;
     let mut next = Some(error);
     let mut kind = None;
     while let Some(error) = next {

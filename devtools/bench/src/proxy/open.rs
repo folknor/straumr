@@ -12,7 +12,7 @@
 //!   long before it tries the second address, or the default if the setting does
 //!   not get there.
 //!
-//! The connectors: `http` is `straumr_http::Direct`, which takes all three, and
+//! The connectors: `http` is `straumr_http::straumr_dial::Direct`, which takes all three, and
 //! so shows what a connector that does can reach. `direct` is `HttpConnector`
 //! with a direct route, and `connect` the same through a proxy.
 //!
@@ -35,9 +35,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
-use straumr_http::socket::DnsPool;
-use straumr_http::{BlockingClient, Config, DialOptions, Direct, Resolve};
-use straumr_proxy::{HttpConnector, ProxyConnector, Resolver, TlsPolicy};
+use straumr_dial::TlsPolicy;
+use straumr_dial::socket::DnsPool;
+use straumr_dial::{DialOptions, Direct, Resolve};
+use straumr_http::{BlockingClient, Config};
+use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
 
 /// Opens at once in a round of `dns`.
 const LANES: u16 = 64;
@@ -51,7 +53,7 @@ const WARMUP: u64 = 2;
 
 /// A resolver that has the answer.
 struct Known(Arc<AtomicU64>);
-impl straumr_http::Resolver for Known {
+impl straumr_dial::Resolver for Known {
     fn resolve(&self, _: &str, port: u16) -> Resolve {
         self.0.fetch_add(1, Relaxed);
         Box::pin(async move { Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]) })
@@ -113,7 +115,7 @@ impl Lab {
             Some(routes) => config(HttpConnector::new(ProxyConnector::new(routes))),
             None => config(Direct(TlsPolicy::default())),
         };
-        let resolver: Option<Arc<dyn straumr_http::Resolver>> = match &*self.setting {
+        let resolver: Option<Arc<dyn straumr_dial::Resolver>> = match &*self.setting {
             "resolver" => Some(Arc::new(Known(Arc::clone(&self.asked)))),
             _ => None,
         };

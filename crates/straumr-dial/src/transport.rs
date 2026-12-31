@@ -75,11 +75,6 @@ pub type Connect<'a> = Pin<Box<dyn Future<Output = ConnectResult<Transport>> + S
 /// to the deadline. A connector around another one calls that one's
 /// [`connect`](Self::connect) with the target it was given.
 pub trait Connector: Send + Sync {
-    #[doc(hidden)]
-    fn concrete_type(&self) -> &'static str {
-        std::any::type_name::<Self>()
-    }
-
     /// Validate settings independent of the target without blocking.
     fn check(&self) -> ConnectResult<()> {
         Ok(())
@@ -233,7 +228,7 @@ impl Target {
             return Err(error);
         }
         if let Some(info) = transport.origin_handshake() {
-            straumr_diagnostics::report!(crate::telemetry::Event::HttpTlsEstablished {
+            straumr_diagnostics::report!(crate::telemetry::Event::DialTlsEstablished {
                 connection,
                 handshake: info.negotiated,
             });
@@ -276,7 +271,9 @@ impl Target {
             .map_err(|e| self.dial_failed(e))
     }
 
-    /// Attribute a local failure to the deadline if it spoiled an unfinished race.
+    /// The error for a [dial](DialContext::dial) that a connector made by itself with the
+    /// context and the deadline of this target. A local failure that the race still had when
+    /// the time was over is a timeout: another address was open, and could have answered.
     pub fn dial_failed(&self, error: socket::DialError) -> ConnectError {
         let (stage, end) = (ConnectorStage::Dial, self.deadline.end());
         if matches!(error, socket::DialError::Local(_)) && self.deadline.expired() {

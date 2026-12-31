@@ -6,6 +6,8 @@ use std::{
     process::{Child, Stdio},
     time::Duration,
 };
+use straumr_dial::*;
+use straumr_http::ErrorKind;
 use straumr_http::*;
 
 struct Peer {

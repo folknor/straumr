@@ -33,10 +33,10 @@ fn system(url: &str, failure: PacFailure) -> Resolver {
 #[test]
 fn resolver_failure_does_not_bypass_a_system_script() {
     use std::sync::atomic::AtomicUsize;
-    use straumr_http::socket::LookupError;
+    use straumr_dial::socket::LookupError;
     struct Recovering(AtomicUsize, std::net::SocketAddr);
-    impl straumr_http::Resolver for Recovering {
-        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+    impl straumr_dial::Resolver for Recovering {
+        fn resolve(&self, host: &str, _: u16) -> straumr_dial::Resolve {
             assert_eq!(host, "pac.example");
             let answer = match self.0.fetch_add(1, SeqCst) {
                 0 => Err(LookupError::Unknown(std::io::ErrorKind::Other.into())),
@@ -62,7 +62,7 @@ fn resolver_failure_does_not_bypass_a_system_script() {
         .pac_failure(PacFailure::NextSource)
         .build();
     let target = Target::parse("https://outside.example/").unwrap();
-    use straumr_http::{DialKind, socket::InvalidAddress};
+    use straumr_dial::{DialKind, socket::InvalidAddress};
     for (kind, timeout) in [
         (DialKind::UnknownName, false),
         (DialKind::UnknownName, true),
@@ -83,10 +83,10 @@ fn resolver_failure_does_not_bypass_a_system_script() {
 #[test]
 fn a_search_for_a_name_that_does_not_exist_goes_on() {
     use std::sync::Mutex;
-    use straumr_http::socket::LookupError;
+    use straumr_dial::socket::LookupError;
     struct Names(Mutex<Vec<String>>, fn(std::io::Error) -> LookupError);
-    impl straumr_http::Resolver for Names {
-        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+    impl straumr_dial::Resolver for Names {
+        fn resolve(&self, host: &str, _: u16) -> straumr_dial::Resolve {
             self.0.lock().unwrap().push(host.into());
             let answer = Err((self.1)(std::io::ErrorKind::NotFound.into()));
             Box::pin(async move { answer })
@@ -105,7 +105,7 @@ fn a_search_for_a_name_that_does_not_exist_goes_on() {
             rules.proxies.https = straumr_proxy::ProxySlot::from(proxy);
         }
         let mut tuning = straumr_proxy::PacTuning::default();
-        let resolver: Arc<dyn straumr_http::Resolver> = Arc::<Names>::clone(names);
+        let resolver: Arc<dyn straumr_dial::Resolver> = Arc::<Names>::clone(names);
         tuning.script.inputs = straumr_proxy::PacInputs::default()
             .hostname(|_| Ok(Some("pc.office.corp.example.com".into())))
             .fetch_resolver(resolver);
@@ -225,14 +225,14 @@ fn scripts_that_cannot_be_had() {
         assert_eq!(failure.redirected(), redirected);
         // It is the server of the script, and not the origin of any request.
         let (peer, cause) = error.tls().unwrap();
-        assert_eq!(peer, straumr_proxy::TlsPeer::PacServer);
+        assert_eq!(peer, straumr_dial::TlsPeer::PacServer);
         assert!(cause.certificate().is_some());
         no_place(&error, https.port());
         // The request that needed the script has it as a failure of the proxy.
         let c = client(ProxyConnector::new(system(&url, PacFailure::NextSource)));
         let error = c.send(Request::get("https://a.x/").unwrap()).err().unwrap();
         assert_eq!(error.kind(), straumr_http::ErrorKind::Proxy);
-        assert_eq!(error.tls().unwrap().0, straumr_proxy::TlsPeer::PacServer);
+        assert_eq!(error.tls().unwrap().0, straumr_dial::TlsPeer::PacServer);
     }
 }
 /// The policy is for the server that was named and for the one that a redirect names. What
@@ -246,7 +246,7 @@ fn a_script_from_a_server_that_the_application_trusts() {
     let count = Arc::clone(&fetches);
     let server = serve(move |s| {
         let server = straumr_tls::tls::Connection::server(&config);
-        if let Ok(mut s) = straumr_proxy::TlsStream::new(s, server) {
+        if let Ok(mut s) = straumr_dial::TlsStream::new(s, server) {
             head_so_far(&mut s);
             count.fetch_add(1, SeqCst);
             let reply = ok("function FindProxyForURL() { return 'PROXY secure:1'; }");
@@ -287,7 +287,7 @@ fn a_policy_that_fails_is_asked_again() {
     use std::sync::atomic::AtomicUsize;
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
-    let policy = straumr_proxy::TlsPolicy::custom(move |name, _| {
+    let policy = straumr_dial::TlsPolicy::custom(move |name, _| {
         assert_eq!(name.to_string(), "localhost");
         count.fetch_add(1, SeqCst);
         Err(std::io::ErrorKind::NotFound.into())
@@ -316,7 +316,7 @@ fn settings_are_shared_whoever_is_trusted() {
             Ok(None)
         }))
         .build();
-    let other = one.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+    let other = one.with_pac_tls(straumr_dial::TlsPolicy::disabled());
     for expected in 1..=3 {
         for resolver in [&other, &one] {
             assert!(resolver.settings().unwrap().is_none());

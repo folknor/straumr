@@ -526,6 +526,34 @@ mod tests {
     }
 
     #[test]
+    fn every_layer_tells_of_a_login_that_was_refused() {
+        use straumr_dial::LoginRefusal::{Rejected, Required};
+        for (error, refusal) in [
+            (Error::AuthenticationRequired, Some(Required)),
+            (
+                Error::AuthenticationRejected { remembered: false },
+                Some(Rejected),
+            ),
+            (
+                Error::AuthenticationRejected { remembered: true },
+                Some(Rejected),
+            ),
+            (Error::HeaderRejected, Some(Rejected)),
+            (Error::ExchangeRejected, Some(Rejected)),
+            (Error::DigestRenewalExhausted { remembered: false }, None),
+            (Error::LoginCapacity, None),
+            (Error::Closed, None),
+        ] {
+            assert_eq!(error.login_refusal(), refusal);
+            let error = failed(error);
+            assert_eq!(error.login_refusal(), refusal);
+            let error = connector_error(error, Deadline::Never);
+            assert_eq!(error.login_refusal(), refusal);
+            assert_eq!(straumr_http::Error::from(error).login_refusal(), refusal);
+        }
+    }
+
+    #[test]
     fn only_plain_http_is_pooled_by_path() {
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::pac_script("")));
         let ask = |connector: &HttpConnector, url: &str| {

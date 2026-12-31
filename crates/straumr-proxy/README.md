@@ -6,13 +6,14 @@ independently audited and never will be. We do rudimentary fuzzing with
 fuzzers in this repository.
 
 Pure-Rust proxy discovery, `NO_PROXY` matching, and tunneling: HTTP `CONNECT`,
-SOCKS4/4a/5/5h, and TLS to `https` proxies, with an `HttpConnector` adapter for
-`straumr-http` and a sans-IO `Handshake`.
+SOCKS4/4a/5/5h, and TLS to `https` proxies, with an `HttpConnector` for
+`straumr-http` and `straumr-ws` and a sans-IO `Handshake`.
 
 ## Quick start
 
 The connector implements `straumr_proxy::straumr_dial::Connector` for both
-HTTP and WebSocket clients. Only `pac` brings in `straumr-http` to fetch scripts.
+HTTP and WebSocket clients. The `TlsPolicy` that it takes is in the same place. Only `pac`
+brings in `straumr-http`, to fetch scripts.
 The proxy handshake and connector need only HTTP/1.1. Enable `h2` on `straumr-http` for HTTP/2 to the origin.
 
 With `straumr-http` (using the default `http-connector` feature):
@@ -104,7 +105,7 @@ locally resolving SOCKS 5 tunnel can try (four by default).
 
 | Feature | Default | What it enables |
 | --- | --- | --- |
-| `http-connector` | yes | `HttpConnector` adapter for `straumr-dial` |
+| `http-connector` | yes | `HttpConnector`, the `Connector` for HTTP and WebSocket clients |
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
 | `native-roots` | no | Root certificates installed on Unix; elsewhere only `SSL_CERT_FILE` / `SSL_CERT_DIR` |

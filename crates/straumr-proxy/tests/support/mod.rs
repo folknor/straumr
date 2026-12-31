@@ -11,12 +11,10 @@ use std::{
     time::Duration,
 };
 use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
-use straumr_proxy::{
-    TlsPolicy,
-    straumr_tls::{
-        TlsStream,
-        tls::{Connection, ServerConfig, ServerPolicy},
-    },
+use straumr_dial::TlsPolicy;
+use straumr_proxy::straumr_tls::{
+    TlsStream,
+    tls::{Connection, ServerConfig, ServerPolicy},
 };
 pub use straumr_test_support::head_so_far;
 use straumr_test_support::{Peer, Server};

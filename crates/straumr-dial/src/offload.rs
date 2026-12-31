@@ -246,6 +246,7 @@ impl Places {
     }
 
     /// A place, if one is free.
+    #[cfg(test)]
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<Place> {
         let mut queue = self.0.lock();
         queue.free = queue.free.checked_sub(1)?;

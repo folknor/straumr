@@ -6,7 +6,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     thread,
 };
-use straumr_http::{Connector, Direct, TlsPolicy};
+use straumr_dial::{Connector, Direct, TlsPolicy};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_support::{Peer, patience};
 

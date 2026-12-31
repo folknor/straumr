@@ -93,7 +93,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
             .map_err(|error| error.to_string())?,
         idle_timeout: straumr_base::time::Timeout::After(beyond),
         total_timeout: straumr_base::time::Timeout::After(TOTAL),
-        dial: straumr_http::DialOptions {
+        dial: straumr_dial::DialOptions {
             keepalive: straumr_base::time::Timeout::Off,
             ..Default::default()
         },

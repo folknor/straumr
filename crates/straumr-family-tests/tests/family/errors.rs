@@ -5,10 +5,10 @@ use std::{
     io,
     sync::{Arc, Mutex},
 };
-use straumr_http::{
-    BlockingClient, Config, ConnectError, ConnectReason, ConnectStage, Direct, Dispatch, Error,
-    ErrorKind, Request, TlsPeer, TlsPolicy, socket::DialError,
+use straumr_dial::{
+    ConnectError, ConnectReason, Direct, Dispatch, TlsPeer, TlsPolicy, socket::DialError,
 };
+use straumr_http::{BlockingClient, Config, ConnectStage, Error, ErrorKind, Request};
 use straumr_http_core::HttpRule;
 use straumr_pki::{CertificateReason, RootCertStore};
 use straumr_server::tls::{Acceptor, Identity};
@@ -34,7 +34,7 @@ fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
 }
 
 /// The failure of a request, and that of a WebSocket to the same place.
-fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
+fn failures(connector: &Arc<dyn straumr_dial::Connector>, http: &str) -> (Error, ws::DialError) {
     let client = BlockingClient::try_new(Config {
         connector: Arc::clone(connector),
         total_timeout: straumr_base::time::Timeout::After(patience()),
@@ -132,7 +132,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "http dial",
             Box::new(Error::from(ConnectError::from_dial(
-                straumr_http::ConnectorStage::Dial,
+                straumr_dial::ConnectorStage::Dial,
                 DialError::Unreachable(make()),
                 straumr_http::Deadline::Never,
             ))),

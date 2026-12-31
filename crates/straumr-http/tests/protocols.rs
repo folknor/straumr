@@ -11,6 +11,7 @@ use std::{
     },
     thread,
 };
+use straumr_dial::*;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
 use straumr_test_support::{Peer, next_head as head, patience};

@@ -212,6 +212,13 @@ impl ConnectError {
             _ => None,
         }
     }
+    /// Whether the proxy did not take the login: see [`HandshakeError::login_refusal`](crate::HandshakeError::login_refusal).
+    pub fn login_refusal(&self) -> Option<straumr_dial::LoginRefusal> {
+        match self.route_error()? {
+            RouteError::Handshake(e) => e.login_refusal(),
+            _ => None,
+        }
+    }
     /// The selected route, including when TLS with the origin failed over it.
     pub fn route(&self) -> Option<&RouteTaken> {
         match self.error() {

@@ -6,6 +6,8 @@ use std::{
     sync::Arc,
     thread,
 };
+use straumr_dial::*;
+use straumr_http::ErrorKind;
 use straumr_http::*;
 use straumr_pki::RootCertStore;
 use straumr_test_support::{Peer, patience, read_head};

@@ -119,7 +119,7 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
                         kind: e.kind(),
                         cleanup: None,
                     });
-                    straumr_diagnostics::report!(crate::telemetry::Event::HttpPortRejected {
+                    straumr_diagnostics::report!(crate::telemetry::Event::DialPortRejected {
                         attempt: at,
                         port_attempt: crate::model::PortAttempt::new(
                             std::num::NonZeroUsize::new(super::tuning::PORT_TRIES.get() - left)
@@ -476,7 +476,7 @@ mod tests {
             for (index, event) in events.iter().enumerate() {
                 assert_eq!(
                     *event,
-                    crate::telemetry::Event::HttpPortRejected {
+                    crate::telemetry::Event::DialPortRejected {
                         attempt: at,
                         port_attempt: crate::model::PortAttempt::new(
                             std::num::NonZeroUsize::new(index + 1).unwrap()

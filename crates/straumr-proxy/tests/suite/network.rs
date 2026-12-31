@@ -22,11 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
+use straumr_dial::socket::DialError;
 use straumr_http::{BlockingClient, Config, ConnectStage, ErrorKind, Request};
 use straumr_proxy::{
-    Dial, DialError, DialStep, DialTarget, Dialling, Found, HttpConnector, Looking, Lookup,
-    Network, NetworkStream, Proxy, ProxyConnector, Resolver, Route, RouteError as Error,
-    RouteTaken, SystemNetwork, Target,
+    Dial, DialStep, DialTarget, Dialling, Found, HttpConnector, Looking, Lookup, Network,
+    NetworkStream, Proxy, ProxyConnector, Resolver, Route, RouteError as Error, RouteTaken,
+    SystemNetwork, Target,
 };
 use straumr_test_support::HandClock;
 
@@ -219,7 +220,7 @@ fn failures_of_the_network_have_their_stage() {
     let lookup = Fake::with(
         move |_| {
             Looking::local(async move {
-                Err(straumr_http::socket::LookupError::Unknown(
+                Err(straumr_dial::socket::LookupError::Unknown(
                     io::ErrorKind::ConnectionRefused.into(),
                 )
                 .into())
@@ -298,7 +299,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
             never().await
         })
     };
-    use straumr_proxy::Coverage;
+    use straumr_dial::socket::Coverage;
     let silent: Wait = |ask| ask.trying(Coverage::All, never());
     let local: Wait = |_| Dialling::local(never());
     let partial: Wait = |ask| ask.trying(Coverage::Partial, never());
@@ -415,7 +416,7 @@ fn silence_until_the_clients_deadline_counts() {
             }
             let asked = asked.clone();
             ask.clone()
-                .trying(straumr_proxy::Coverage::All, async move {
+                .trying(straumr_dial::socket::Coverage::All, async move {
                     asked.send(()).unwrap();
                     std::future::pending().await
                 })
@@ -449,8 +450,8 @@ fn silence_until_the_clients_deadline_counts() {
 fn time_that_is_left_has_not_run_out() {
     let fake = Fake::new(|ask| {
         ask.trying(
-            straumr_proxy::Coverage::All,
-            fails(DialError::Expired(straumr_http::socket::DialWait::Local)),
+            straumr_dial::socket::Coverage::All,
+            fails(DialError::Expired(straumr_dial::socket::DialWait::Local)),
         )
     });
     let c = through(&["http://a.test", "http://b.test"], &fake);
@@ -617,11 +618,11 @@ fn nothing_held_back_is_sent_too_late() {
 /// route, and whether this proxy is remembered as down.
 #[test]
 fn the_clients_resolver_says_whose_failure_a_lookup_is() {
-    use straumr_http::socket::LookupError;
+    use straumr_dial::socket::LookupError;
     type Answer = fn() -> Result<Vec<std::net::SocketAddr>, LookupError>;
     struct Says(Answer, Arc<Mutex<Vec<String>>>);
-    impl straumr_http::Resolver for Says {
-        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+    impl straumr_dial::Resolver for Says {
+        fn resolve(&self, host: &str, _: u16) -> straumr_dial::Resolve {
             self.1.lock().unwrap().push(host.to_owned());
             let answer = if host == "a.test" {
                 (self.0)()
@@ -662,7 +663,7 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
         let log = Arc::default();
         let c = BlockingClient::try_new(Config {
             connector: Arc::new(HttpConnector::new(ProxyConnector::new(routes))),
-            dial: straumr_http::DialOptions {
+            dial: straumr_dial::DialOptions {
                 resolver: Some(Arc::new(Says(answer, Arc::clone(&log)))),
                 ..Default::default()
             },
@@ -710,6 +711,6 @@ fn a_request_can_be_passed_on_to_the_system() {
     assert!(matches!(
         why(block_on(c.connect(&origin()))),
         Error::Dial {
-            source,..} if matches!(source.error(),DialError::Invalid(straumr_http::socket::InvalidAddress::Missing))
+            source,..} if matches!(source.error(),DialError::Invalid(straumr_dial::socket::InvalidAddress::Missing))
     ));
 }

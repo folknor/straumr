@@ -58,9 +58,9 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
         attempt_delay,
         keepalive,
     } = dial;
-    assert_eq!(connector.concrete_type(), std::any::type_name::<Direct>());
+    let _: fn() -> Direct = super::super::config::direct;
+    assert!(connector.allows_loopback_bypass());
     assert!(dns.shares_with(&crate::socket::DnsPool::default()));
-    assert_eq!(dns.capacity(), crate::socket::DEFAULT_LOOKUPS);
     assert_eq!(protocol, ProtocolPolicy::default());
     assert_eq!(redirects, Redirect::default());
     assert_eq!(replay, Replay::default());

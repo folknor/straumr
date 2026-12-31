@@ -48,9 +48,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
+use straumr_dial::{Connect, Connector, Direct, Duplex, Protocol, Target, TlsPolicy};
 use straumr_http::{
-    BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
-    ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy,
+    BlockingClient, BlockingResponse, Client, Config, ProtocolPolicy, Request, Response, StatusCode,
 };
 use straumr_pki::RootCertStore;
 use straumr_tls::{
@@ -560,7 +560,7 @@ struct Dialer {
 }
 
 impl Connector for Dialer {
-    fn check(&self) -> straumr_http::ConnectResult<()> {
+    fn check(&self) -> straumr_dial::ConnectResult<()> {
         self.direct.check()
     }
 

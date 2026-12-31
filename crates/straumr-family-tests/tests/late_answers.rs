@@ -14,7 +14,8 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_http::{Body, Client, Config, Method, ProtocolPolicy, Request, TlsPolicy};
+use straumr_dial::TlsPolicy;
+use straumr_http::{Body, Client, Config, Method, ProtocolPolicy, Request};
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_test_support::{HandClock, Peer, eventually, patience, read_head, watched};
 use straumr_test_tls::ServerCertificate;
@@ -96,9 +97,9 @@ impl straumr_proxy::Network for Network {
     }
     fn connect(&self, ask: straumr_proxy::Dial) -> straumr_proxy::Dialling {
         let (address, output) = (self.0, Arc::clone(&self.1));
-        ask.trying(straumr_proxy::Coverage::All, async move {
+        ask.trying(straumr_dial::socket::Coverage::All, async move {
             let socket = TcpStream::connect(address).await;
-            let socket = socket.map_err(straumr_http::socket::DialError::Unreachable)?;
+            let socket = socket.map_err(straumr_dial::socket::DialError::Unreachable)?;
             Ok(straumr_proxy::NetworkStream::new(Near(socket, output)))
         })
     }

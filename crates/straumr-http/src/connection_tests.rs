@@ -1,6 +1,7 @@
+//! What the client makes of a connector and of what it reports.
 use crate::*;
 use futures_lite::future;
-use socket::{DialError, DialWait, DnsPool};
+use socket::{DialError, DialWait};
 use std::{sync::Arc, task::Poll, time::Duration};
 fn run(connector: &dyn Connector, target: Target) -> ConnectResult<Transport> {
     future::block_on(target.connect(connector))
@@ -116,40 +117,93 @@ fn construction_checks_policy_before_loading_roots() {
     let error = BlockingClient::try_new(config).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::TlsSetup);
 }
+/// Whoever has the password has to hear of it, or sends the refused one again.
+#[test]
+fn a_refused_login_is_told_also_when_the_total_time_is_over() {
+    const TOTAL: Duration = Duration::from_secs(1);
+    struct Refusing(Arc<straumr_test_support::HandClock>, Duration, bool);
+    impl Connector for Refusing {
+        fn connect(&self, _: Target) -> Connect<'_> {
+            Box::pin(async move {
+                self.0.advance(self.1);
+                Err(ConnectError::new(if self.2 {
+                    ConnectReason::AuthenticationRejected
+                } else {
+                    ConnectReason::AuthenticationRequired
+                }))
+            })
+        }
+    }
+    for (took, late) in [(Duration::ZERO, false), (TOTAL, true)] {
+        for (rejected, refusal, kind) in [
+            (
+                true,
+                LoginRefusal::Rejected,
+                ErrorKind::ProxyAuthenticationRejected,
+            ),
+            (
+                false,
+                LoginRefusal::Required,
+                ErrorKind::ProxyAuthenticationRequired,
+            ),
+        ] {
+            let clock = straumr_test_support::HandClock::new();
+            let client = BlockingClient::try_new(Config {
+                clock: Some(clock.handle()),
+                connector: Arc::new(Refusing(clock, took, rejected)),
+                total_timeout: TOTAL.into(),
+                ..Config::default()
+            })
+            .unwrap();
+            let request = Request::get("http://example.invalid/").unwrap();
+            let error = client.send(request).err().unwrap();
+            assert_eq!(
+                error.kind(),
+                if late { ErrorKind::TotalTimeout } else { kind }
+            );
+            assert_eq!(error.login_refusal(), Some(refusal));
+            assert!(error.unprocessed());
+            // As a program for 0.0.2 finds it.
+            let behind = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<crate::Error>());
+            assert_eq!(behind.map(crate::Error::kind), late.then_some(kind));
+        }
+    }
+    for reason in [ConnectReason::Proxy, ConnectReason::DigestRenewalExhausted] {
+        assert_eq!(Error::from(ConnectError::new(reason)).login_refusal(), None);
+    }
+    let total = Error::new(crate::Reason::TotalTimeout { waiting: None });
+    assert_eq!(total.login_refusal(), None);
+}
+
+/// The connector says that the time went by in the queue of lookups, and the client keeps it.
 #[test]
 fn queued_lookup_timeout_has_a_local_cause() {
-    use crate::{
-        BlockingClient, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Target, Tcp,
-    };
-    use straumr_test_support::{HandClock, patience, watched};
-
-    const LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
-    struct Queued(Arc<HandClock>);
+    const LIMIT: Duration = Duration::from_millis(100);
+    struct Queued(Arc<straumr_test_support::HandClock>);
     impl Connector for Queued {
         fn connect(&self, target: Target) -> Connect<'_> {
             Box::pin(async move {
-                let mut dial = Tcp.connect(target);
-                // With the only permit held, plain TCP first yields in the DNS queue.
-                assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
-                assert!(self.0.waiting(straumr_test_support::Wait::One(LIMIT)));
                 self.0.advance(LIMIT);
-                dial.await
+                Err(ConnectError::from_dial(
+                    ConnectorStage::Resolve,
+                    DialError::Expired(DialWait::Local),
+                    target.deadline.end(),
+                ))
             })
         }
     }
 
-    let clock = HandClock::new();
-    let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
-    let _guard = pool.try_reserve().unwrap();
-    let mut config = Config::default();
-    config.dial.dns = pool;
-    config.clock = Some(clock.handle());
-    config.connector = Arc::new(Queued(clock));
-    config.connect_timeout =
-        straumr_base::time::Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap());
-    let client = BlockingClient::try_new(config).unwrap();
+    let clock = straumr_test_support::HandClock::new();
+    let client = BlockingClient::try_new(Config {
+        clock: Some(clock.handle()),
+        connector: Arc::new(Queued(clock)),
+        connect_timeout: Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap()),
+        ..Config::default()
+    })
+    .unwrap();
     let request = Request::get("http://example.invalid/").unwrap();
-    let error = watched(patience(), move || client.send(request).err().unwrap());
+    let error = client.send(request).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
     assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
     let cause = std::error::Error::source(&error).unwrap();

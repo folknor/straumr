@@ -1,3 +1,4 @@
+//! What a connector reports, in the words of the client.
 use super::*;
 impl From<ConnectorStage> for ConnectStage {
     fn from(stage: ConnectorStage) -> Self {
@@ -69,10 +70,12 @@ impl From<ConnectError> for Error {
 }
 impl Error {
     pub(super) fn from_connector(e: ConnectError, stage: Option<ConnectStage>) -> Self {
-        let known = Some(Contained::new(Arc::new(match e.tls() {
-            Some((peer, t)) => Known::Tls(peer, t.clone()),
-            None => Known::Told(e.diagnostic().into()),
-        })));
+        // Only what the connector said beside the kind. An error made around this one keeps it.
+        let known = match e.tls() {
+            Some((peer, t)) => Some(Known::Tls(peer, t.clone())),
+            None => e.told().map(|told| Known::Told(told.into())),
+        };
+        let known = known.map(|known| Contained::new(Arc::new(known)));
         let source = e
             .shared_source()
             .map(|(error, plain)| Cause { error, plain });

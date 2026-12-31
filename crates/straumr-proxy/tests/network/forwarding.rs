@@ -1,13 +1,13 @@
 use super::*;
 
-use straumr_http::{ForwardRequest, PreparedForward, TransportRoute};
+use straumr_dial::{ForwardRequest, PreparedForward, TransportRoute};
 
 /// What a driver asks a connection that forwards for the next request, one for `http://o.test/`.
 fn request(route: &mut TransportRoute, clock: &Arc<HandClock>) -> Box<dyn ForwardRequest> {
     let TransportRoute::Forward(proxy) = route else {
         panic!("it leads to the origin");
     };
-    let origin = straumr_http::OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap();
+    let origin = straumr_dial::OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap();
     let deadline = straumr_http::Cutoff::after(clock.handle(), Duration::from_secs(10));
     proxy.request(&origin, &deadline)
 }
@@ -16,7 +16,7 @@ fn has_turn(request: &mut Box<dyn ForwardRequest>) -> bool {
     let mut cx = Context::from_waker(Waker::noop());
     request.poll_ready(&mut cx).is_ready()
 }
-fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_http::ConnectResult<PreparedForward> {
+fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_dial::ConnectResult<PreparedForward> {
     assert!(has_turn(&mut request));
     request.authorize(&straumr_http::Method::GET, "http://o.test/")
 }
@@ -70,7 +70,8 @@ fn a_forwarded_refusal_without_a_socket() {
 #[test]
 fn a_login_that_cannot_be_made_gives_up_its_turn() {
     use straumr_base::entropy::EntropySource;
-    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol, TransportParts};
+    use straumr_dial::{Connector, Driver, OriginHost, Protocol, TransportParts};
+    use straumr_http::Cutoff;
     let (fake, _) =
         Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
     let source = Arc::new(support::Halting::default());
@@ -98,14 +99,14 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     assert_eq!(fake.dialled().len(), 1);
 
     let connect = || {
-        connector.connect(straumr_http::Target {
+        connector.connect(straumr_dial::Target {
             origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
             address: None,
             preferred_protocol: Protocol::Http1,
-            context: straumr_http::DialContext::new(Default::default()),
+            context: straumr_dial::DialContext::new(Default::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
-            requirement: straumr_http::RouteRequirement::Any,
+            requirement: straumr_dial::RouteRequirement::Any,
         })
     };
     let TransportParts { mut route, io, .. } = block_on(poll_once(connect()))
@@ -143,7 +144,8 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
 /// A refusal on another connection can stop an already authorized head.
 #[test]
 fn a_failure_before_writing_is_reported_once() {
-    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_http::Cutoff;
     use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
     let (fake, _) = Fake::peers(|| Peer::new(OPEN));
     let clock = HandClock::new();
@@ -159,14 +161,14 @@ fn a_failure_before_writing_is_reported_once() {
     });
     let connector = HttpConnector::new(routes).forward_http();
     let connect = || {
-        block_on(connector.connect(straumr_http::Target {
+        block_on(connector.connect(straumr_dial::Target {
             origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
             address: None,
             preferred_protocol: Protocol::Http1,
-            context: straumr_http::DialContext::new(Default::default()),
+            context: straumr_dial::DialContext::new(Default::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
-            requirement: straumr_http::RouteRequirement::Any,
+            requirement: straumr_dial::RouteRequirement::Any,
         }))
         .unwrap()
     };
@@ -204,7 +206,8 @@ fn a_failure_before_writing_is_reported_once() {
 /// becomes of the write, and whoever still holds the connection.
 #[test]
 fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
-    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Driver, OriginHost, Protocol};
+    use straumr_http::Cutoff;
     #[derive(Clone, Copy, Debug)]
     enum Write {
         Takes(usize),
@@ -267,14 +270,14 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
             .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
         let connector = HttpConnector::new(routes).forward_http();
         let connect = || {
-            connector.connect(straumr_http::Target {
+            connector.connect(straumr_dial::Target {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
                 preferred_protocol: Protocol::Http1,
-                context: straumr_http::DialContext::new(Default::default()),
+                context: straumr_dial::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
-                requirement: straumr_http::RouteRequirement::Any,
+                requirement: straumr_dial::RouteRequirement::Any,
             })
         };
         let opened = block_on(poll_once(connect()))
@@ -318,7 +321,8 @@ fn a_login_is_in_doubt_once_the_stream_can_have_taken_it() {
 /// An answer that proves nothing of the password leaves the next one in doubt as ever.
 #[test]
 fn each_request_of_a_connection_has_a_doubt_of_its_own() {
-    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_http::Cutoff;
     let (fake, _) = Fake::peers(|| Peer::new(OPEN));
     let clock = HandClock::new();
     let route = Route::Proxy(Proxy::parse("http://u:p@proxy.test").unwrap());
@@ -326,14 +330,14 @@ fn each_request_of_a_connection_has_a_doubt_of_its_own() {
         .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
     let connector = HttpConnector::new(routes).forward_http();
     let connect = || {
-        connector.connect(straumr_http::Target {
+        connector.connect(straumr_dial::Target {
             origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
             address: None,
             preferred_protocol: Protocol::Http1,
-            context: straumr_http::DialContext::new(Default::default()),
+            context: straumr_dial::DialContext::new(Default::default()),
             driver: Driver::Blocking,
             deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
-            requirement: straumr_http::RouteRequirement::Any,
+            requirement: straumr_dial::RouteRequirement::Any,
         })
     };
     let opened = block_on(poll_once(connect()))
@@ -470,7 +474,8 @@ fn both_routes_remember_a_rejected_basic_login() {
 
 #[test]
 fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
-    use straumr_http::{Connector, Cutoff, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_dial::{Connector, Dispatch, Driver, OriginHost, Protocol};
+    use straumr_http::Cutoff;
     use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED as REQUIRED};
     use straumr_proxy::model::{ForwardDispatch, ForwardLogin};
     use straumr_proxy::telemetry::Event;
@@ -483,14 +488,14 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
             connector = connector.refusals_as_responses();
         }
         let connect = || {
-            block_on(connector.connect(straumr_http::Target {
+            block_on(connector.connect(straumr_dial::Target {
                 origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
                 address: None,
                 preferred_protocol: Protocol::Http1,
-                context: straumr_http::DialContext::new(Default::default()),
+                context: straumr_dial::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
-                requirement: straumr_http::RouteRequirement::Any,
+                requirement: straumr_dial::RouteRequirement::Any,
             }))
             .unwrap()
             .into_parts()

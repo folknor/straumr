@@ -175,8 +175,8 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Timeout::Off` disables heartbeats). |
 | `blocking::Config::worker_idle_timeout` | 10 s | How long an idle connection worker remains available for reuse. |
-| `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
-| `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
+| `web::blocking::Server<web::App>::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
+| `web::runtime::Server<web::App>::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
 
 A Tokio takeover inherits the same per-block write budget. An outstanding
@@ -196,7 +196,7 @@ These intervals control how often the server checks or retries something.
 | `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
 | `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
 | `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
-| `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
+| `web::blocking::Server<web::App>::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
 and an abort or the end of the drain time does the same with a handler in `blocking::Context::wait`. A read that has to look for a stop hears of it only at the next
@@ -215,7 +215,7 @@ These are the sizes and counts.
 | `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
 | `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
 | `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting exists with the feature `h2` alone. |
-| `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
+| `web::blocking::Server<web::App>::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
 | `web::Workers::new` | 256 (what a reply gets that no app has yet) | The same for the bodies of replies that share it. |
 | `web::multipart::Limits::parts` | 64 | Parts of one form. |
@@ -557,10 +557,10 @@ try again every tenth of a second, and the write fails with `BrokenPipe`:
 - On Tokio `straumr_host::UnixStream` (enable `straumr-host` with
   `features = ["tokio-socket"]`; also re-exported as `straumr_ws::tokio::UnixStream` and
   `straumr_server::web::runtime::UnixStream`).
-- On async-io `straumr_http::socket::AsyncIoUnixStream`, for a connector of your own on the
+- On async-io `straumr_http::straumr_dial::socket::AsyncIoUnixStream`, for a connector of your own on the
   blocking driver.
 
-The connector `straumr_http::Unix` does this by itself, on both drivers and for
+The connector `straumr_http::straumr_dial::Unix` does this by itself, on both drivers and for
 `straumr-ws` as well, and so do the Unix listeners of `straumr-server`. The HTTP client then still
 [waits a moment for an answer](#an-answer-after-a-failed-write).
 
@@ -599,9 +599,11 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   error alone, as `{error}`, can include escaped SSH and SFTP messages.
 - **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
   payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless you have vouched for it
-  with `straumr_http::ConnectError::with_plain_source`. `source()` keeps the original error. The
+  with `straumr_http::straumr_dial::ConnectError::with_plain_source`. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
+  - A proxy that did not take the login: `login_refusal()` of the errors of `straumr-http`, `straumr-dial`, `straumr-proxy` and `straumr-ws`. Ask it before any
+    retry, also after a timeout: it sees a refusal that came as the total timeout ran out.
   - `straumr-dial` gives a `ConnectError` with `reason()`, `kind()`, `stage()`, `tls()` and the original `source()`.
     For a SOCKS refusal the version and reply code are in `straumr_proxy::HandshakeError::Socks` in the cause chain.
   - `straumr-http`: `error.reason()`, `error.kind()`, `error.connector()`, `error.dial()`, `origin()`, `connect_stage()`, `stream()`,
@@ -1047,7 +1049,7 @@ use straumr_http::straumr_dial::{ClientPurpose, telemetry::Event as DialEvent};
 fn version(event: &Event) -> Option<u16> {
     let connection = event.client_connection()?;
     match event.get::<DialEvent>()? {
-        DialEvent::HttpTlsEstablished { handshake, .. }
+        DialEvent::DialTlsEstablished { handshake, .. }
             if connection.purpose == ClientPurpose::Application =>
         {
             Some(handshake.version().as_u16())
@@ -1199,7 +1201,7 @@ Some events say what no error does:
   said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
-- `straumr_dial::telemetry::Event::HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
+- `straumr_dial::telemetry::Event::DialTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
   origin is set up, also through a proxy. `handshake` has the cipher suite and the group of the key exchange, and whether
   there was a HelloRetryRequest. The suite settles the version of TLS, which `version()` gives. It
   comes once for each such dial, and not for a connection that is used again. The connection can still come to
@@ -1222,7 +1224,7 @@ Some events say what no error does:
 - `HttpReplay`: the client is about to make a request again under `Replay::StaleConnection`.
   `failure` is the kind of failure of the first attempt. The response, or the error if the
   second attempt fails too, has that failure in `lost_attempts()`.
-- `straumr_dial::telemetry::Event::HttpLookupQueued`: a host lookup waits because as many as `dial.dns` permits are
+- `straumr_dial::telemetry::Event::DialLookupQueued`: a host lookup waits because as many as `dial.dns` permits are
   under way.
 - `ProxyMarkedDown`, `ProxyAnsweredAgain`, `ProxySilentForTarget` and `ProxyFailedOver`: what
   [failover](proxy-discovery.md#failover-between-routes) does. An HTTP client that got through does

@@ -4,7 +4,8 @@ use std::{
     thread,
     time::Instant,
 };
-use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
+use straumr_dial::{Protocol, TlsPolicy};
+use straumr_http::{self as http, Body, Method, Request};
 use straumr_pki::RootCertStore;
 use straumr_server::{
     BodyLimit, Response,

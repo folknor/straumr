@@ -11,7 +11,8 @@ use std::{
     },
 };
 use straumr_base::entropy::{EntropyError, EntropySource, entropy_source};
-use straumr_http::{Body, Dispatch, Multipart, Request};
+use straumr_dial::Dispatch;
+use straumr_http::{Body, Multipart, Request};
 use straumr_pki::RootCertStore;
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};

@@ -8,6 +8,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_dial::*;
 use straumr_http::*;
 use straumr_test_support::{HandClock, Peer, eventually, patience, read_head};
 use straumr_test_tls::ServerCertificate;

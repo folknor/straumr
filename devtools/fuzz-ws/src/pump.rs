@@ -17,10 +17,10 @@ use std::{
 
 use futures_lite::future;
 use straumr_base::time::{Clock, Sleep};
+use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
 use straumr_fuzz_engine::{Marks, Seed, wire::Way, wire::Wire};
 use straumr_http::{
-    Body, Client, ClientLimits, Config, Connect, Connector, ErrorKind, Method, Protocol,
-    ProtocolPolicy, Request, Target, Transport,
+    Body, Client, ClientLimits, Config, ErrorKind, Method, ProtocolPolicy, Request,
 };
 
 use crate::line::{

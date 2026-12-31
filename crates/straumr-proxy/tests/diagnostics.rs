@@ -246,7 +246,7 @@ fn run_failures_before_and_after_route_attempts() {
     shortages_of_a_script(&target, all);
     #[cfg(all(unix, not(target_os = "macos")))]
     helpers_without_an_answer(&target, all);
-    let policy = straumr_proxy::TlsPolicy::custom(|_, _| Err(std::io::Error::other("private")));
+    let policy = straumr_dial::TlsPolicy::custom(|_, _| Err(std::io::Error::other("private")));
     let c = client(HttpConnector::new(
         ProxyConnector::new(Resolver::direct()).with_origin_tls(policy),
     ));
@@ -522,9 +522,8 @@ fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
 fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     use futures_lite::future::{block_on, poll_once};
     use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
-    use straumr_proxy::{
-        Dial, DialError, Dialling, Found, Looking, Lookup, Network, NetworkStream,
-    };
+    use straumr_dial::socket::DialError;
+    use straumr_proxy::{Dial, Dialling, Found, Looking, Lookup, Network, NetworkStream};
     use straumr_test_support::HandClock;
     const OPEN: u8 = 0;
     const GONE: u8 = 1;
@@ -580,7 +579,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
             let does = self.0[usize::from(ask.host() == "b.test")].load(SeqCst);
             self.0[2].fetch_add(1, SeqCst);
             ask.clone()
-                .trying(straumr_proxy::Coverage::All, async move {
+                .trying(straumr_dial::socket::Coverage::All, async move {
                     match does {
                         GONE => Err(DialError::Unreachable(
                             std::io::ErrorKind::ConnectionRefused.into(),

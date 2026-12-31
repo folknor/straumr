@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
-use straumr_http::{Config, Direct, Resolve, Resolver, TlsPolicy};
+use straumr_dial::{Direct, Resolve, Resolver, TlsPolicy};
+use straumr_http::Config;
 use straumr_pki::RootCertStore;
 use straumr_tls::tls::{ClientPolicy, Trust};
 

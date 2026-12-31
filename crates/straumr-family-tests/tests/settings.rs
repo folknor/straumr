@@ -102,7 +102,7 @@ fn guide_websocket() {
         AcceptPolicy, ClientHandshake, Connection, Dialer, Keepalive, Limits, OPENING_TIMEOUT,
         blocking, tokio,
     };
-    let dial = straumr_http::socket::DialOptions::default();
+    let dial = straumr_dial::socket::DialOptions::default();
     let keep = Keepalive::default();
     assert_eq!(keep.ping_interval(), Timeout::Off);
     assert_eq!(keep.idle_timeout(), Timeout::Off);
@@ -285,7 +285,7 @@ const DISCOVERY: &str = include_str!("../../../docs/proxy-discovery.md");
 
 #[test]
 fn guide_proxy() {
-    use straumr_http::socket::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
+    use straumr_dial::socket::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
     use straumr_proxy::{PacTuning, ProxyConnector, ResolverBuilder};
 
     let builder = straumr_proxy::Resolver::builder();

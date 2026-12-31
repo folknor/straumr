@@ -6,9 +6,8 @@
 #![cfg(target_os = "linux")]
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
-use straumr_http::{
-    BlockingClient, Client, Config, ConnectStage, ErrorKind, LocalKind, Request, socket,
-};
+use straumr_dial::socket;
+use straumr_http::{BlockingClient, Client, Config, ConnectStage, ErrorKind, LocalKind, Request};
 use straumr_proxy::{
     DialStep, DialTarget, HttpConnector, Proxy, ProxyConnector, Resolver, Route,
     RouteError as Error, Target,

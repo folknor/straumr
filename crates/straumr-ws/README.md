@@ -11,7 +11,7 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 ## Features
 
 The handshake uses HTTP/1.1. With `dial`, `straumr_ws::straumr_dial` supplies
-the connector and TLS policy. A WebSocket always asks for an origin stream
+`Connector`, `Direct`, `TlsPolicy` and the rest of opening a connection. A WebSocket always asks for an origin stream
 speaking HTTP/1.1, even when another client enables HTTP/2. The HTTP client
 is not a dependency.
 
@@ -43,7 +43,7 @@ wildcard checks depend on that implementation.
 sources are enabled on `straumr-pki` in your dependency graph (on non-Unix
 systems `native-roots` requires `SSL_CERT_FILE` or `SSL_CERT_DIR`). Without
 usable roots, `wss://` fails before dialling with `DialError::TlsSetup` unless
-you pass a custom policy via `Dialer::with_connector`.
+you pass a custom policy via `Dialer::with_connector` or `Dialer::with_direct_tls`.
 
 To dial `wss://` with the bundled Mozilla roots:
 

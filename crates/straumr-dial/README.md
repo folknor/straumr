@@ -3,13 +3,19 @@
 **Security review** - We have made no attempt at formal verification
 (machine-checked proofs in Lean, for example). The code has never been
 independently audited and never will be. We do rudimentary fuzzing with
-fuzzers in this repository.
+fuzzers in this repository. None of them is for this crate: what a peer sends
+is read by `straumr-tls` and `straumr-http-core`, which have theirs. Those of the HTTP
+client and of the WebSocket connect through it, over streams in memory and
+without its sockets, lookups or TLS.
 
-Shared connectors, address racing and TLS for HTTP, WebSocket and proxy clients.
+The way from an origin to a connected and secured transport: name lookup, the race
+between addresses, the TLS policy, and the connectors that HTTP, WebSocket and proxy
+clients share. It knows no requests, responses, bodies, pools or retries.
 
-Use the client of your protocol for normal connections. `straumr-http`,
-`straumr-proxy` and `straumr-ws` (with `dial`) export this crate as `straumr_dial`.
-They take the same `Connector` and `TlsPolicy`.
+Most programs need no dependency on it. `straumr-http`, `straumr-proxy` and
+`straumr-ws` (with `dial`) export it whole as `straumr_dial`, and take the same
+`Connector` and `TlsPolicy`. It is for a connector of your own, and for a client of
+another protocol that begins with HTTP.
 
 ## Opening a connection
 
@@ -58,10 +64,20 @@ reports lookup waits, address attempts, trust loads and established TLS.
 
 ## Features
 
-- `blocking` (default) and `tokio` select socket drivers. Enable at least one
-  to use the connector API.
+- `blocking` (default) and `tokio` select socket drivers. Without one of them there
+  are only the types of events.
 - `h2` permits an HTTP/2 offer. The caller selects the preferred protocol.
   HTTP/1.1 remains the only offer for WebSocket upgrades.
 - `webpki-roots` and `public-suffix` are on by default. `native-roots` and
-  `system-trust` are optional. Supply explicit trust when no usable roots
-  are configured.
+  `system-trust` are optional. Without a root source every TLS connection with the
+  default policy fails before it is dialled. Give `TlsPolicy::with_trust` the trust then.
+
+## Guides
+
+- [TLS trust](https://github.com/folknor/straumr/blob/main/docs/tls-trust.md)
+- [Timeouts and errors](https://github.com/folknor/straumr/blob/main/docs/timeouts-and-errors.md)
+- [Security](https://github.com/folknor/straumr/blob/main/docs/security.md)
+
+## License
+
+Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).

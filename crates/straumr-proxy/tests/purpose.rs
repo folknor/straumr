@@ -19,11 +19,12 @@ use std::{
 use straumr_base::ids::{ClientConnection, ClientPurpose};
 use straumr_diagnostics::Event;
 use straumr_diagnostics::EventSubject;
+use straumr_dial::TlsPolicy;
 use straumr_http::model::HttpFailure;
 use straumr_http::telemetry::Event as Http;
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
-    HttpConnector, ProxyConnector, Resolver, Route, SettingsSource, Target, TlsPolicy,
+    HttpConnector, ProxyConnector, Resolver, Route, SettingsSource, Target,
     straumr_tls::{
         TlsStream,
         tls::{ClientPolicy, Connection, ProtocolVersion, ServerConfig},
@@ -136,7 +137,7 @@ fn each_handshake_says_whose_it_is() {
     let settled = |version| {
         let mut found = events.iter().filter_map(|event| {
             match event.get::<straumr_dial::telemetry::Event>()? {
-                straumr_dial::telemetry::Event::HttpTlsEstablished {
+                straumr_dial::telemetry::Event::DialTlsEstablished {
                     connection,
                     handshake,
                 } if handshake.version().as_u16() == version => {

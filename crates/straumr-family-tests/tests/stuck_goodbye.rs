@@ -11,7 +11,8 @@ use std::{
     },
     task::{Context, Poll},
 };
-use straumr_http::{Client, Config, ProtocolPolicy, Request, TlsPolicy};
+use straumr_dial::TlsPolicy;
+use straumr_http::{Client, Config, ProtocolPolicy, Request};
 use straumr_test_support::{Supervised, with_peers};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::{
@@ -81,8 +82,8 @@ struct Connector {
     /// That of the first connection.
     ended: Arc<AtomicBool>,
 }
-impl straumr_http::Connector for Connector {
-    fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
+impl straumr_dial::Connector for Connector {
+    fn connect(&self, _: straumr_dial::Target) -> straumr_dial::Connect<'_> {
         Box::pin(async {
             let first = self.dials.fetch_add(1, SeqCst) == 0;
             let policy = TlsPolicy::with_trust(Trust::dangerously_accept_invalid_certificates());
@@ -98,7 +99,7 @@ impl straumr_http::Connector for Connector {
                 TlsStream::new_async(far, server())
             );
             let (near, far) = (near.unwrap(), far.unwrap());
-            let near: Box<dyn straumr_http::Duplex> = if self.proxied {
+            let near: Box<dyn straumr_dial::Duplex> = if self.proxied {
                 let (near, far) = straumr_test_support::join_woken!(
                     policy.connect(near, "localhost", &[]),
                     TlsStream::new_async(far, server())
@@ -112,9 +113,9 @@ impl straumr_http::Connector for Connector {
                 Box::new(near)
             };
             room.full.store(first, SeqCst);
-            Ok(straumr_http::Transport::origin(
+            Ok(straumr_dial::Transport::origin(
                 near,
-                straumr_http::Protocol::Http1,
+                straumr_dial::Protocol::Http1,
             ))
         })
     }

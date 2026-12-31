@@ -1,6 +1,7 @@
 use super::*;
 use std::io::{self, Read, Write};
-use straumr_http::{ErrorKind, TlsPeer};
+use straumr_dial::TlsPeer;
+use straumr_http::ErrorKind;
 use straumr_proxy::{
     Exchange, LoginError, LoginProvider, LoginScheme, Proxy, ProxyTlsFault, RouteError as Error,
 };

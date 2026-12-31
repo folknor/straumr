@@ -267,7 +267,8 @@ impl Resolver {
     /// whatever a [`ProxyConnector`](crate::ProxyConnector) says of proxies and origins:
     ///
     /// ```
-    /// use straumr_proxy::{ProxyConnector, Resolver, TlsPolicy};
+    /// use straumr_proxy::straumr_dial::TlsPolicy;
+    /// use straumr_proxy::{ProxyConnector, Resolver};
     /// # fn corporate() -> TlsPolicy { TlsPolicy::default() }
     /// let resolver = Resolver::pac_url("https://pac.corp.example/proxy.pac")
     ///     .with_pac_tls(corporate());

@@ -63,7 +63,7 @@ fn test_deadline_at_each_stage() {
         // the dial before the handshake waits.
         (
             &secure,
-            Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone()))),
+            Dialer::new().with_connector(Arc::new(straumr_dial::Direct(policy.clone()))),
             Stage::Transport(straumr_dial::ConnectorStage::Tls),
         ),
         (

@@ -182,7 +182,7 @@ fn test_a_dialled_read_sends_what_is_stuck() {
         let scheme = if secure { "wss" } else { "ws" };
         let url = format!("{scheme}://localhost:{}/", server.address().port());
         let dialer = Dialer::new()
-            .with_connector(Arc::new(straumr_ws::Direct(policy.clone())))
+            .with_connector(Arc::new(straumr_dial::Direct(policy.clone())))
             .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
         ws.get_mut()

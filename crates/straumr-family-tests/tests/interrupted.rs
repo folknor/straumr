@@ -416,12 +416,12 @@ async fn proxies_go_on() {
 }
 
 struct Connector(
-    straumr_http::Protocol,
+    straumr_dial::Protocol,
     Arc<dyn Fn() -> Cut<DuplexStream> + Send + Sync>,
 );
-impl straumr_http::Connector for Connector {
-    fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
-        let transport = straumr_http::Transport::origin(Lite((self.1)()), self.0);
+impl straumr_dial::Connector for Connector {
+    fn connect(&self, _: straumr_dial::Target) -> straumr_dial::Connect<'_> {
+        let transport = straumr_dial::Transport::origin(Lite((self.1)()), self.0);
         Box::pin(async { Ok(transport) })
     }
 }
@@ -430,7 +430,8 @@ impl straumr_http::Connector for Connector {
 /// that another one gets any.
 #[tokio::test]
 async fn http_goes_on() {
-    use straumr_http::{Client, Config, ErrorKind, Protocol, ProtocolPolicy, Request};
+    use straumr_dial::Protocol;
+    use straumr_http::{Client, Config, ErrorKind, ProtocolPolicy, Request};
     let client = |protocol, clock: &Arc<HandClock>, open| {
         Client::try_tokio(Config {
             clock: Some(clock.handle()),
@@ -547,11 +548,11 @@ struct Layered {
     peers: Supervised,
     stray: std::sync::Mutex<Option<Stray>>,
 }
-impl straumr_http::Connector for Layered {
-    fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
+impl straumr_dial::Connector for Layered {
+    fn connect(&self, _: straumr_dial::Target) -> straumr_dial::Connect<'_> {
         Box::pin(async {
             let (near, far) = tokio::io::duplex(1 << 16);
-            let mut near: Box<dyn straumr_http::Duplex> = Box::new(Held {
+            let mut near: Box<dyn straumr_dial::Duplex> = Box::new(Held {
                 io: Lite(Cut {
                     io: near,
                     calls: Arc::default(),
@@ -578,9 +579,9 @@ impl straumr_http::Connector for Layered {
             }
             self.peers
                 .start(answers_twice(far, self.stray.lock().unwrap().take()));
-            Ok(straumr_http::Transport::origin(
+            Ok(straumr_dial::Transport::origin(
                 near,
-                straumr_http::Protocol::Http1,
+                straumr_dial::Protocol::Http1,
             ))
         })
     }
@@ -674,7 +675,7 @@ async fn a_stray_response_behind_a_read_that_was_put_off_answers_nothing() {
                     Ok(response) => panic!("{layers} {bare}: {:?}", response.text().await),
                     Err(error) => error,
                 };
-                assert_eq!(refused.dispatch(), Some(straumr_http::Dispatch::NotSent));
+                assert_eq!(refused.dispatch(), Some(straumr_dial::Dispatch::NotSent));
                 let third = client.send(request()).await.unwrap();
                 assert_eq!(third.text().await.unwrap(), "ok");
                 drop(client);

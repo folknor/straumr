@@ -622,7 +622,7 @@ pub enum Last {
 }
 
 pub fn alert() -> io::Error {
-    use straumr_ws::straumr_dial::straumr_tls::tls::{AlertDescription, Error};
+    use straumr_dial::straumr_tls::tls::{AlertDescription, Error};
     let alert = Error::AlertReceived(AlertDescription::AccessDenied);
     io::Error::new(io::ErrorKind::InvalidData, alert)
 }

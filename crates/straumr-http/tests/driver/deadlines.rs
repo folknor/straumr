@@ -60,7 +60,7 @@ fn patient(protocol: Protocol, timeout: Timeout, clock: &Arc<Recorder>) -> Confi
         idle_timeout: timeout,
         total_timeout: timeout,
         continue_timeout: timeout,
-        dial: straumr_http::DialOptions {
+        dial: straumr_dial::DialOptions {
             keepalive: Timeout::Off,
             ..Default::default()
         },

@@ -107,7 +107,7 @@ impl Network for Way {
         let of = Arc::clone(&self.0);
         of.dials.fetch_add(1, SeqCst);
         ask.clone()
-            .trying(straumr_proxy::Coverage::All, async move {
+            .trying(straumr_dial::socket::Coverage::All, async move {
                 std::future::poll_fn(|cx| of.there.poll(cx)).await;
                 (of.meanwhile)();
                 let reply = of.reply;

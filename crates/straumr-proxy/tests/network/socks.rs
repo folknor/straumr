@@ -140,7 +140,7 @@ fn an_answer_is_news_on_every_connection() {
                 1 => {
                     let there = Arc::clone(&open_now);
                     ask.clone()
-                        .trying(straumr_proxy::Coverage::All, async move {
+                        .trying(straumr_dial::socket::Coverage::All, async move {
                             std::future::poll_fn(|_| match there.load(SeqCst) {
                                 true => Poll::Ready(()),
                                 false => Poll::Pending,
@@ -235,7 +235,7 @@ fn a_socks_refusal_survives_another_route_opening() {
             let socks = ask.host() == "a.test";
             let retry = socks && count.fetch_add(1, SeqCst) > 0;
             ask.clone()
-                .trying(straumr_proxy::Coverage::All, async move {
+                .trying(straumr_dial::socket::Coverage::All, async move {
                     if retry {
                         return std::future::pending().await;
                     }

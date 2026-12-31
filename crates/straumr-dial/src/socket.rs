@@ -25,9 +25,7 @@ pub use options::{DialContext, DialOptions};
 #[cfg(feature = "blocking")]
 pub use reactor::{AsyncIoStream, SharedSocket};
 use tuning::{ANSWERS, LIVE, STARTS};
-pub use tuning::{
-    DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_LOOKUPS, DEFAULT_TCP_KEEPALIVE, LOADS,
-};
+pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
 #[cfg(all(unix, feature = "blocking"))]
 pub use unix::AsyncIoUnixStream;
 

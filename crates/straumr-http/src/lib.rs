@@ -6,6 +6,8 @@
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
+/// The connections: the connector and the options of a `Config`, the TLS policy, and what an
+/// `Error` says of them. A connector of your own is written against this.
 pub use straumr_dial;
 pub use straumr_tls;
 
@@ -55,18 +57,19 @@ mod testing;
 mod tuning;
 driver_items! {
     pub use straumr_base::ids::{ClientConnection,ClientPurpose};
-    pub use straumr_dial::{
-        socket, tls, DialContext, DialOptions, Driver, Resolve, Resolver,
-        ConnectError, ConnectLimit, ConnectReason, ConnectResult, ConnectorStage,
-        DialFailure, DialKind, Dispatch, TlsFailure, UnixPathError,
+    use straumr_dial::{
+        socket, tls, DialContext, DialOptions, Driver,
+        ConnectError, ConnectLimit, ConnectReason, ConnectorStage,
+        DialKind, Dispatch, LoginRefusal, TlsFailure,
     };
     #[cfg(feature = "blocking")]
     use straumr_dial::offload;
     use straumr_dial::held_to;
-    pub use shown::SafeDebug;
-    #[doc(hidden)]
-    pub use shown::known;
-    pub use tls::{TlsPeer, TlsPolicy, TlsSetupError, TlsSession, TlsStream};
+    use shown::known;
+    #[cfg(test)]
+    use straumr_dial::{ConnectResult, Hop, TlsPeer, TlsSetupError};
+    #[cfg(all(test, feature = "blocking"))]
+    use straumr_dial::{Connect, TlsPolicy};
     #[cfg(feature = "blocking")]
     pub use straumr_host::SystemClock;
     pub use straumr_base::time::{Timeout, Reading, Remaining, TimeBase, TimeSource, Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
@@ -107,14 +110,10 @@ driver_items! {
     use http::header::*;
     use std::io;
     pub use http::{self, HeaderMap, Method, StatusCode};
-    #[cfg(unix)]
-    pub use straumr_dial::Unix;
-    pub use straumr_dial::{
-        Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
-        Hop, InvalidOrigin, Negotiation, OriginHost, OriginPlan, OriginSession, PreparedForward,
-        Protocol, RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, Routing,
-        Security, Target, Tcp, TlsOffer, Transport, TransportFailure, TransportParts,
-        TransportRoute, TunnelParts, WeakRouteId,
+    use straumr_dial::{
+        Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
+        InvalidOrigin, OriginHost, PreparedForward, Protocol, RouteId, RouteRequirement,
+        Security, Target, Tcp, Transport, TransportRoute, WeakRouteId,
     };
     pub use url::Url;
     pub use error::{

@@ -18,7 +18,7 @@ use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::{Clock, Cutoff};
 use straumr_dial::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
-    Protocol, Resolver, Target, TlsPeer, TunnelParts,
+    Protocol, Resolver, Target, TlsPeer, TlsPolicy, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -125,7 +125,7 @@ fn dialer_debug_hides_override() {
         .with_connector(Arc::new(Direct::default()));
     let direct = dialer
         .clone()
-        .with_direct_tls(crate::TlsPolicy::default())
+        .with_direct_tls(TlsPolicy::default())
         .unwrap();
     assert!(format!("{direct:?}").contains("custom_connector: false"));
     let text = format!("{dialer:?} {dialer:#?}");
@@ -191,6 +191,30 @@ where
     }
 }
 
+/// The connector is asked once more when the deadline is over, and what it says then counts.
+#[test]
+fn a_refused_login_is_told_also_when_the_time_is_over() {
+    use straumr_dial::{Connect, ConnectReason, LoginRefusal};
+    struct Refusing(Arc<straumr_test_support::HandClock>);
+    impl Connector for Refusing {
+        fn connect(&self, _: Target) -> Connect<'_> {
+            Box::pin(async move {
+                self.0.advance(Dialer::DEFAULT_TIMEOUT);
+                Err(ConnectError::new(ConnectReason::AuthenticationRejected))
+            })
+        }
+    }
+    let clock = straumr_test_support::HandClock::new();
+    let dialer = Dialer::new()
+        .with_clock(clock.handle())
+        .with_connector(Arc::new(Refusing(clock)));
+    let options = crate::ClientHandshake::template();
+    let failure = crate::blocking::dial("ws://a.test/", &options, &dialer).err();
+    let reason = failure.unwrap().reason;
+    assert_eq!(reason.login_refusal(), Some(LoginRefusal::Rejected));
+    assert_eq!(DialError::UpgradeTimeout.login_refusal(), None);
+}
+
 #[test]
 fn upgrade_io_keeps_foreign_payloads_contained() {
     use straumr_test_support::hostile::Payload;
@@ -254,7 +278,7 @@ impl Dialer {
 
     /// Draws the opening nonce and the connection's masking keys from `source` instead of
     /// the system's [`OsRng`]. TLS has a source of its own:
-    /// [`TlsPolicy::with_entropy`](crate::TlsPolicy::with_entropy).
+    /// [`TlsPolicy::with_entropy`].
     #[must_use]
     pub fn with_entropy(mut self, source: Arc<dyn EntropySource>) -> Self {
         self.entropy = source;
@@ -288,7 +312,7 @@ impl Dialer {
     /// Configure a direct route and require usable static TLS settings at
     /// startup. A per-host factory is checked for conflicting settings and
     /// runs only on a TLS request. Cleartext URLs remain usable.
-    pub fn with_direct_tls(mut self, policy: crate::TlsPolicy) -> Result<Self, DialError> {
+    pub fn with_direct_tls(mut self, policy: TlsPolicy) -> Result<Self, DialError> {
         policy
             .check_required()
             .map_err(|e| DialError::TlsSetup(ConnectError::setup(e)))?;
@@ -324,7 +348,8 @@ impl Dialer {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use straumr_ws::{Dialer, Direct};
+    /// use straumr_ws::straumr_dial::Direct;
+    /// use straumr_ws::Dialer;
     ///
     /// let dialer = Dialer::new().with_connector(Arc::new(Direct::default()));
     /// # let _ = dialer;
@@ -695,6 +720,21 @@ impl DialError {
         match self {
             Self::UpgradeTimeout => Some(Stage::Upgrade),
             Self::ConnectorTimeout(error) => Some(Stage::Transport(error.stage())),
+            _ => None,
+        }
+    }
+
+    /// Whether a proxy did not take the login, also if the time ran out as it said so. Do not
+    /// send the same one again if so: that can lock the account.
+    #[must_use]
+    pub fn login_refusal(&self) -> Option<straumr_dial::LoginRefusal> {
+        match self {
+            Self::Connect(e)
+            | Self::Certificate(e)
+            | Self::Tls(e)
+            | Self::TlsSetup(e)
+            | Self::Connector(e)
+            | Self::ConnectorTimeout(e) => e.login_refusal(),
             _ => None,
         }
     }

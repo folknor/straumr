@@ -351,7 +351,7 @@ fn trust_for_scripts_matters_only_where_they_are_fetched() {
                 .contains(&Ignored(straumr_proxy::ConfigOption::PacTls))
         };
         assert!(!ignored(&resolver), "{case}");
-        let resolver = resolver.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+        let resolver = resolver.with_pac_tls(straumr_dial::TlsPolicy::disabled());
         assert_eq!(ignored(&resolver), native || !fetches, "{case}");
     }
 }
@@ -368,7 +368,7 @@ fn a_script_that_is_not_fetched_goes_on() {
     };
     let one = Resolver::pac_script(text);
     assert_eq!(port(&one), 1);
-    let other = one.with_pac_tls(straumr_proxy::TlsPolicy::disabled());
+    let other = one.with_pac_tls(straumr_dial::TlsPolicy::disabled());
     assert_eq!(port(&other), 2);
 }
 
