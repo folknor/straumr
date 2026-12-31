@@ -33,6 +33,12 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-server**: A connection whose time is up while no head has begun ends without a `Failure`, also by `connection_timeout`.
 - **straumr-host**, **straumr-tls**, **straumr-ws**, **straumr-proxy**: On Unix a blocking read of a connection that the system has given up is the end of
   the stream, with `ConnectionAborted`. It passed for a timeout to go on from.
+- **straumr-host**: `after_read` and `after_write` say what an error of a blocking stream lets its caller do. They replace
+  `is_recalled` and `is_news_of_loss`. `conclude` makes an error final, and `poll_stream` does that with a deferral too.
+- **straumr-tls**: A read past lost output that the transport recalls ends the input no more, and `read_immediate` returns
+  a recall before it sends anything. Both have it as `Needs::Recalled`.
+- **straumr-ws**: The opening tells of a recall also behind its deadline or a failed write. A wait of a transport that fails ends the
+  connection, whatever the kind of its error. A deferral that a dialled stream returns to a poll does too.
 - **straumr-host**, **straumr-http**, **straumr-ws**: Blocking code refuses a clock that only its Tokio runtime can move.
 - **straumr-ws**: Dials that are cut off say whose limit it was: `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
 
@@ -80,6 +86,10 @@ compiler comes first. After that each crate has what replaces what, and what els
   no shorter. One with a weak `etag` is compressed and keeps it. A stream gives what it has when its writer flushes or its source pauses. A 304 has the `Vary` of its 200.
 - **straumr-server**, **straumr-ws**: A malformed WebSocket opening gets the status that every HTTP server here gives it, such as 505, 501 or 414, where it
   was 400 or 431.
+- **straumr-ws**: A `Host` with an empty port, port zero or several dots at its end is refused with 400 (`RequestRefusal::InvalidHost`) under every policy.
+  An empty port was a 403, and the others were let through unless `with_hosts` had a list.
+- **straumr-ws**: `WsUrl::parse` refuses port zero, and `Destination::new`, `write_request` and `with_hosts` take no other hosts than `WsUrl` does.
+  A host such as `xn--a`, which only a connector cannot take, is refused when it is dialled and no longer when the URL is parsed.
 - **straumr-server**: `App::request_timeout` answers with a 500 where nothing can interrupt the work: in `App::call_blocking`, and in an app that another
   one calls on a blocking server.
 - **straumr-server**: An upload that finds no thread is a 503 and a `Refusal`, and no `Failure`. A malformed form is a 400 whatever its length.
@@ -98,6 +108,9 @@ compiler comes first. After that each crate has what replaces what, and what els
 - **straumr-proxy**: A Mac without a proxy, and a KDE section without a mode, count as having no settings. They were unreadable, and nothing
   could connect. Desktop helpers get the module paths of GIO, without which `gsettings` answers with its defaults on NixOS.
 - **straumr-proxy**: Plain HTTP that is forwarded uses its connection to the proxy again. It dialled for each request.
+- **straumr-proxy**: A lookup that finds no place at any of its steps is `ErrorKind::Local` with `LocalKind::ProxyCapacity` under an HTTP
+  client. It was `ErrorKind::Proxy` unless the lookup itself had found none. A failure that came through the shared read of the system settings
+  has the kind that it has without that. The diagnostics call a name with too many addresses a failure of this host and not a wrong setting.
 
 **Events**
 
@@ -177,7 +190,7 @@ take these from their new places. What only reckons with time needs `straumr-bas
 |---|---|---|
 | `Deadline`, `NonZeroDuration`, `Backoff`, `MAX_WAIT`, `wait_step`, `Clock`, `WallClock`, `Sleep`, `Cutoff`, `CutoffSource`, `Alarm`, `now`, `unix`, `same_time`, `keeps_system_time` | `straumr_base::time` | none |
 | `SystemClock`, `Timer`, `TimerWait`, `Sleeper`, `Alone`, `Watched` | `straumr_host` | none |
-| `Bound`, `BoundedIo`, `Operation`, `TransportWaits`, `Until`, `Watch`, `Way`, `Step`, `Exchanged`, `exchange`, `without_waiting`, `recalled`, `is_recalled`, `ask`, `Asked`, `come_again`, `apart`, `over`, `ended_by`, `lasting`, `poll_again`, `poll_stream`, `LAST_ANSWER_TIME`, `ask_past_loss`, `read_past_loss`, `read_until_loss`, `say_loss`, `waits_past_loss`, `news_of_loss`, `is_news_of_loss` | `straumr_host` | `stream`. They needed none |
+| `Bound`, `BoundedIo`, `Operation`, `TransportWaits`, `Until`, `Watch`, `Way`, `Step`, `Exchanged`, `exchange`, `without_waiting`, `recalled`, `ask`, `Asked`, `come_again`, `apart`, `over`, `ended_by`, `lasting`, `poll_again`, `poll_stream`, `LAST_ANSWER_TIME`, `ask_past_loss`, `read_past_loss`, `read_until_loss`, `say_loss`, `waits_past_loss`, `news_of_loss` | `straumr_host` | `stream`. They needed none |
 | `TimedSocket`, `Socket` | `straumr_host` | `socket`, which turns `stream` on, and no longer `tcp` |
 | `TokioClock` | `straumr_host` | `tokio` |
 | `UnixStream` for Tokio | `straumr_host` | `tokio-socket`. It was there with `tokio` and `socket` |
@@ -220,7 +233,8 @@ These have changed as well:
 | Signatures as `&[u8]` | `Signature` |
 | Names of algorithms in several enums | `signature::SignatureAlgorithm`. Fit it to a key with `with_key` or `with_signer` |
 | `sign_prehash(&[u8])`, `verify_prehash(&[u8], ..)` | `Prehash<D>` |
-| HMAC output as an array | `MacTag`, whose `verify` compares in constant time |
+| HMAC output as an array | `MacTag`, which is wiped on drop. `verify` compares in constant time, `into_secret` keeps the guard and `into_public` gives a plain array |
+| `Hmac::verify(expected)` | `finalize().verify(expected)` |
 | `AeadKey::aes_256_gcm(..)` and the like | `AeadAlgorithm::import_key`, or `derive_key` to have it filled |
 | `ChaCha20` with a nonce in bytes and a `u32` | `Nonce96` and `BlockCounter` |
 | `RsaPrivateKey::from_crt_components` with eight numbers | `PrivateComponents`, `SuppliedCrt` and an `RsaPolicy` |
@@ -232,6 +246,9 @@ These have changed as well:
 - Reading an RSA private key is about three times as fast, and signing with one RSA-2048 key on 8 or 16 threads 4 to 8% faster.
 - Memory is wiped by a fill that the compiler cannot leave out, once and not twice. In 0.0.2 the wiping made sending WebSocket messages of 1 MiB almost three times as slow. More
   secrets are wiped where they lie.
+- `Digest` has `finalize_secret` and `digest_secret` for a digest that is a secret, and `finalize_into` for a place of your own.
+- `prepared()` of `mldsa::PublicKey` and `AnyPublicKey` is new. A key that verifies many ML-DSA signatures keeps its expanded matrix with it, 16 to 56 KiB, where
+  each verification expands it again. ML-DSA samples several polynomials at once on CPUs with AVX2 or AVX-512, as ML-KEM did.
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
 ### straumr-pki
@@ -270,6 +287,8 @@ These have changed as well:
 | `PlatformError::operation()`, a `PlatformOperation` | `PlatformError` is an enum: `Call` with a `PlatformCall` and the code, `Input` and `Answer` |
 | `check_for_cert` returning the status | A `VerifiedStaple`, with `require_good` |
 | `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
+| `RootCertStore::native`, `add_native_roots`, `add_native_roots_reporting` | `RootPlan::from_env().load(&mut store)`, whose report has the `outcome()` |
+| `RootCertStore::add_native_roots_from(file, dirs)` | `RootPlan::with_overrides(file, dirs).load(&mut store)` |
 | `CrlStore::add` | It returns a `Result` |
 | Roots failing with an `io::Error` | With a `RootsError`, whose `report()` has the details |
 | `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
@@ -295,7 +314,14 @@ These have changed as well:
 | `ConfigError` for a chain, a store or a limit | `IdentityError`, `EmptyRoots`, `InvalidRecordSizeLimit` and `InvalidCertificateMessageLimit` |
 | `KeyLogStatus` with `stopped`, `write_error` | `failure`, a `KeyLogFailure`. Files are opened with a `KeyLogMode` |
 | `Awaited` with the fields `input` and `signer` | An enum: `Ready`, `Waiting`, `Failed` |
+| `crls`, `certificate_verifier`, `verification_time`, `request_stapled_crl` of a client's builder | The same on `RootTrust::new(roots)?`, which goes where a `Trust` does |
+| `crls`, `certificate_verifier`, `verification_time` of a server's builder | The same on `ClientAuth` |
+| `certificate_verifier` beside `Trust::dangerously_accept_invalid_certificates()` | `SoleVerifier::dangerously_trust(verifier)` as the trust |
+| `ConfigError::ClientAuthRequired`, `CrlsWithUncheckedTrust`, `PlatformConflict::AdditionalVerifier`, `Crls`, `VerificationTime` and `Tls13StapledCrl` | Gone: nothing of that can be written down |
 
+- **`to_builder().trust(..)` and `client_auth(..)` replace CRLs, verifier and fixed time as well**, which outlived them on the builder. To exchange the roots alone, use `with_roots` on a clone of `config.trust().as_roots()` or of `config.client_auth()`.
+- `Trust::system` with a clock that has no date: the handshake fails with `Error::NoVerificationTime` on Windows and macOS too, before the certificate is looked at. It was `VerifierUnavailable` there.
+- `TlsPolicy::with_trust` takes CRLs, a verifier and a fixed time with the trust, without a factory.
 - An idle `TlsStream` holds 2 to 3 KB on the heap, where it kept up to 70 KB.
 - Received data is wiped from memory once it is read. `docs/security.md` says where that ends.
 - `ClientConfig::with_alpn`, `with_runtime` and `ServerConfig::with_alpn` give a variant of a configuration and build nothing.
@@ -320,7 +346,13 @@ These have changed as well:
 | `InvalidHead` and the rejections of `UsageError` | `FieldRule` and `FieldFailure`, with the place of the field |
 | `Request::header(name, impl AsRef<[u8]>)` | `impl HeaderInput`, so that an `http::HeaderValue` keeps its mark as sensitive |
 | `h2::hpack::FIELD_OVERHEAD` | `FIELD_OVERHEAD`, which does not need the feature `h2` |
+| `Span::get` returning no bytes for a span of another head | `None` |
+| `ChunkedDecoder::decode` with an `HttpRule` | A `ParseError`: `Peer` with the rule, or `ShortInput` if the caller has lost bytes that it was to keep |
+| `web::conditional::EntityTag` of straumr-server | `EntityTag`, which can own its bytes and be written into a header, and `StrongTag` for one without `W/`. `StrongTag::for_coding` makes one for a version of a resource in a content coding |
 
+- `grammar::WebAuthority` is new: a host and port that can be opened. It replaces `OwnedAuthority`, `Host::is_web_host`, `HostPort::empty_port` and
+  `HostPort::parse`. `Authority` still takes what can only be passed on, such as `example.com:`.
+- `grammar::Origin::parse` no longer trims white space. Trim the value of a field that you read from the wire yourself.
 - The HTTP/2 engine holds request bodies to `Limits::max_body`, 1 MiB by default, and ends one that is over it with `Event::BodyTooLarge`. It left that to its driver.
 - `Config::try_max_output` bounds field sections as well as data. `Event::Writable` tells when one that got `SendError::OutputFull` can be sent.
 - The adaptive window could stop growing for good. It goes by half a window in a round trip now, and updates go out after a third of a window.
@@ -346,6 +378,7 @@ These have changed as well:
 | `SocksReply`, `Socks4Reply` and `Socks5Reply` of `straumr_http` | `straumr_proxy` alone |
 | The events `HttpAlternateAddress`, `HttpLookupQueued` and `HttpTlsEstablished` of straumr-diagnostics | `straumr_dial::telemetry::Event`, and they begin with `Dial`. The other events of the client are in `straumr_http::telemetry::Event` |
 
+- `OriginHost::from_parts` takes, and `OriginHost::authority` returns, a `WebAuthority` of straumr-http-core.
 - A connector fails with a `straumr_dial::ConnectError`. Its `kind()` is a `straumr_dial::ErrorKind`, which knows nothing of requests, and its `diagnostic()` a
   `ConnectFailure`. The HTTP client makes its own `ErrorKind` and `HttpFailure` of them, and keeps the cause.
 - The feature `h2` permits an offer of HTTP/2, and the caller chooses the protocol for each connection. `RouteRequirement::Http1` is for a client that can speak
@@ -407,6 +440,8 @@ These have changed as well:
 | `headers::bearer` as text, `Basic` with public fields | `Bearer` and `Basic`, with `matches`, `password_matches` and `expose`. `headers::require_bearer` does the whole check |
 | `headers::session(..)`, `sse::event(..)`, `files::embedded(..)` | `SessionCookie::new(..)?.encode(..)`, `sse::Event::new(..)`, `files::Embedded::new(..)?.serve(..)` |
 | `Directory::serve` with the media type as text | `files::ContentType::new(..)?` |
+| `files::Asset::etag` as text | A `StrongTag` of straumr-http-core, as in `StrongTag::parse(b"\"v1\"")`, also in a constant. An `Asset` is no longer `Copy` |
+| `conditional::Selected::tag` as an `EntityTag` | A reference to one |
 | `Part::data()` as a `Vec` | A `&[u8]` |
 | `FailureCause::Malformed`, `OverLimit`, and the same of `BodyError` | `Peer`, with the `HttpRule` |
 | `ContentError` as a struct | An enum by format, with the `position()` in JSON |
@@ -449,6 +484,7 @@ These have changed as well:
 - `Error::interruption()` says why a blocking call came back early and what to call next. After an interrupted `send` that had queued its message that is `flush`.
 - `feed` queues a message and `send` flushes it as well, in both drivers. They take a `Message`, a `PreparedMessage` or a fragment.
 - After `split`, a `flush` or `send` whose flush the receiving half finishes is done with that. It could begin another one again and again over a stream that puts flushes off.
+- `OriginPolicy::permits` and `permits_at` take the values as they are. White space around the Host or the Origin is no part of either.
 - An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
 - The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
 - After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.
@@ -461,7 +497,7 @@ These have changed as well:
 | `Error` | `ConfigError` and `InvalidInput` for settings, `LookupError`, `HandshakeError`, `RouteError`, and `ConnectFailure` for how the whole attempt ended |
 | `ConnectError::error()` as an `Error` | A `ConnectFailure`. A failed route has a `RouteError` |
 | `Error::Timeout` | `RouteError::Timeout`, with the step and whose limit it was, `LookupTimeout` and `BeforeNextRoute` |
-| `Error::NotReady` of `drive` | `Ok(Progress::NotReady(error))`, also if the stream put the call off |
+| `Error::NotReady` of `drive` | `Ok(Progress::NotReady(suspended))`, also if the stream put the call off. `Suspended` says why it stopped |
 | `Limits::new(a, b, c)` | `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })` |
 | `SystemSettings` as a struct | `SystemRules`. `SystemSettings` is `Configured` or `Unreadable` |
 | `SystemSettings::auto_detect` as a flag | `SystemRules::discovery`, a `Discovery` |
@@ -500,7 +536,13 @@ These have changed as well:
 | `Handle` | `FileHandle` and `DirHandle` |
 | Fields of `Failure` for the process | `failure.process`, a `ProcessReport` |
 | `Error::TimedOut` with a text | `limit`, an `Expired`, and the `failure` |
+| `download_file(remote, "file", ..)`, `upload_file("file", ..)` | `&LocalPath::resolve("file")?`, or `LocalPath::under(base, "file")?` |
+| `tokio::local_file_at_rest(path)` as an `io::Result` | It takes a `&LocalPath` and cannot fail |
 
+- A local path means the same in a transfer and in the SSH settings. One that cannot name a file, such as `file/.`, is `Error::InvalidLocalPath` before anything is sent, or
+  `SettingFault::NotAFile`. `HostKeyPolicy::AcceptNew` took `known_hosts("new/")`, which `ssh` cannot write. On Windows a transfer no longer takes a drive-relative path,
+  a name with a dot or a space at its end, or a device. `Error::LocalFile` has the absolute path.
+- `SshConfig::working_directory` is the directory of `ssh` and of relative `PATH` entries.
 - `Error::metadata` gives what a log may have without paths and the words of `ssh`. `close_with_report` has the exit of the process. Every failure is reported before its caller has the error.
 - All places for child processes in use is `Error::WorkerCapacity`. A wrong setting has no session and no `SftpEnded` on Tokio either.
 - The built-in askpass answers for the host that `ssh` asks about, also with `HostKeyAlias`, `HostName` or an IPv6 address in another form. What OpenSSH 10.7 says is understood.

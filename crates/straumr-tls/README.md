@@ -97,11 +97,12 @@ make a `tls::ServerIdentity` of it first. For tests,
 `ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::configured`
 for the roots of the enabled features, `Trust::roots` for a store of yours, `Trust::system`,
 or `Trust::platform_verifier`. A store without a certificate is refused
-(`tls::EmptyRoots`). A `certificate_verifier` can only add restrictions.
+(`tls::EmptyRoots`). `tls::RootTrust` is for a store with more beside it: CRLs, a fixed time, or a
+`certificate_verifier`, which can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
-- With `native-roots` or `system-trust`, `RootCertStore::native()?` loads the installed Unix root bundle (or
-  `SSL_CERT_FILE` / `SSL_CERT_DIR`).
+- With `native-roots` or `system-trust`, `RootPlan::from_env().load(&mut store).outcome()?` adds the installed
+  Unix roots (or those of `SSL_CERT_FILE` / `SSL_CERT_DIR`) to a store.
 - `RootCertStore::configured()?` combines `webpki-roots` and `native-roots`
   as enabled. Selecting `system-trust` alone adds no roots to this store. It fails if
   none yields a usable root, and also if installed roots are asked for and cannot

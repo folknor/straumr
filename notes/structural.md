@@ -20,22 +20,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## STR-003 - Tags and other secret outputs
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**`MacTag` is not wiped.** It holds `D::Output` bare. Whether it is a public tag or a derived key is left
-to whoever remembers `into_secret()`. `Hmac::verify` wraps the computed tag before comparing, while
-`MacTag::verify` leaves it. In TLS, `Secret::hmac` calls `into_bytes()` and rewraps a plain array,
-although `into_secret()` exists.
-
-**Digest output is the same question one level down.** `Digest::Output` is `[u8; N]` with a doc comment
-asking callers to wrap secret ones.
-
-Do: hold `Zeroizing<D::Output>` inside `MacTag`, so that secret is the default and `into_public()` is the
-marked way out. That also removes the choice between two `verify` functions. For `Digest`, add
-`digest_secret` and `finalize_secret`, which write into guarded storage.
-
 ## STR-004 - Nonces and sequence numbers: one sealer that counts
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -94,53 +78,6 @@ to write as `DrbgInput`. Give it a constructor whose name says what is promised.
 
 `Salt` is a type, while `password`, `ikm` and `info` are `&[u8]`. `Password` exists, but in
 `keys::pbes2`. It belongs in `kdf`.
-
-## STR-012 - Untie AES from GCM
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`aes::Backend::Hardware { isa, plan: gcm::Plan }` puts GCM's choice of tier into every AES key. So:
-
-- `aes/mod.rs` imports `gcm::Plan`, and `gcm/mod.rs` imports `aes::AesKey`.
-- `aes::selected_plan` answers `aes_gcm_accelerated`, and `gcm::Plan::kernels` names the AES kernel.
-- `Ghash::new` asks the AES key which carry-less multiplier to use.
-- A CBC key for PBES2 probes for AVX-512 and VAES, and stores a GCM tier that it never uses.
-
-The comment on `Plan` gives the reason: the choice must hold "even when the key is later wrapped under a
-different test capability mask". That can happen only in `gcm_keeps_key_tier`. Production code took its
-shape from a test of the test harness.
-
-Target:
-
-```text
-cipher/
-  aead.rs            Aead, AeadKey, AeadAlgorithm, Sealer, Opener
-  open_guard.rs      Direction, Progress, Rollback (now below the tests of aead.rs)
-  aes/               key schedules and the block permutation, no knowledge of modes
-  gcm/
-    engine.rs        enum Engine { TwoPass { aes, ghash }, Fused { tier, table } }, chosen once
-    fused/{x86,arm}.rs
-    ghash/
-  cbc.rs             with padding, see D5
-  chacha20/  poly1305/  chacha20poly1305.rs
-```
-
-`Gcm::new(key)` chooses the engine. `seal` and `open` match on it once, so `fused_bulk`, `seal_fused` and
-`open_fused` need not return an `Option` for "no such engine", and the double `tag_mask` goes.
-`Plan`, `Tier` in `Ghash` and `selected_plan` become one enum.
-
-## STR-013 - Move the observation of kernels out of the kernels
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Over 40% of `cipher/gcm/fused_x86.rs` is not the kernel: `Completions`, the thread-locals, `slot`,
-`completed`, `GcmBlocks`, `gcm_at_every_level` and four tests that stand at the top level instead of in
-`mod tests`. `completed` runs inside the kernel, between the last store and the arming of the rollback,
-and needs a comment that it must not panic.
-
-Put them in `gcm/observe.rs`. Better, count in `entry!`, which already reports entries through
-`levels::entered` in tests. If an entry also reported the length it was given, `GcmBlocks` could be a
-general `KernelRuns` for every primitive, and the kernels would contain no test code.
 
 ## STR-014 - One layout for kernels
 
@@ -254,40 +191,19 @@ The RSA test keys have two owners, `test_support::pem::RSA_2048` and `rsa_test_k
   last two test one round that nothing else uses. The key schedules and FIPS vectors cover the
   permutation, so I would delete them. If something needs a single round, I did not find it.
 
-## STR-019 - ML-DSA does not use the Keccak batches
+## STR-019 - Trust anchors do not prepare their ML-DSA keys
 
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
+*Paths relative to `crates/straumr-pki/src/`.*
 
-`hash::batches::plan` and `KeccakXn` run four or eight SHAKE streams at once. Only `mlkem/sampling.rs` uses
-them. `mldsa/sample.rs` absorbs and squeezes one stream at a time in `matrix`, `noise` and `masks`.
+`AnyPublicKey::prepared()` of `straumr-crypto` expands the matrix of an ML-DSA key once and keeps it with the
+key. Without it each verification expands it again, which on a CPU without AVX2 is one SHAKE128 stream after
+another, 56 of them for ML-DSA-87. Nothing calls it yet. The key to call it for is the one that a
+`TrustAnchor` holds (`TrustAnchor::new` in `pki/store.rs`): it verifies the certificates of every peer below
+that root. The signature memo saves only the verdict on a certificate that was seen before. `IssuerKey::new`
+is the wrong place, since it also takes keys that are used once.
 
-ML-DSA expands k x l matrix entries, 30 for ML-DSA-65 and 56 for ML-DSA-87, at two sites
-(`mldsa/mod.rs` and `mldsa/sign.rs`). Each is a one-block input, the case that `KeccakXn` handles.
-`gen_matrix_batched` in ML-KEM is close to what is needed. This helps only CPUs with AVX2 or more and does
-nothing for Sandy Bridge.
-
-The API should improve first: `Batch::Eight` and `Batch::Four` make each caller match on the CPU and call
-`first_chunk_mut::<LANES8>()`. A `shake128_each(inputs, |stream, block| ..)` would hide the widths, and the
-`x86_64` conditions in `sampling.rs` with them.
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-`hash::batches::plan` and `KeccakXn` run four or eight SHAKE streams at once. `mlkem/sampling.rs` uses
-them. `mldsa/sample.rs` does not, and its three samplers have the shape they were built for:
-
-- `matrix`: k·l independent SHAKE128 streams over 34 bytes, 56 of them for ML-DSA-87. They run for key
-  preparation and again **for every verification**.
-- `noise`: k+l independent SHAKE256 streams over 66 bytes.
-- `masks`: l independent SHAKE256 streams over 66 bytes, for every signing attempt.
-
-All inputs fit the single-block absorb that `KeccakXn` requires, and squeezing block by block is what it
-offers. This touches no formula. The scalar path remains for the baseline CPU, which has neither AVX2
-nor AVX-512, so the gain is on newer machines only. The module header of `keccak_batch.rs` ("for
-ML-KEM") and the `keccak_x4` description in `lib.rs` would need the wider wording.
-
-A related point: `PublicKey` keeps no matrix, while `PrivateKey` keeps it. A CA or trust-anchor key that
-verifies often expands it each time. An optional prepared form would be the counterpart to
-`Prepared`.
+To decide: an anchor that is prepared as it is added holds 16, 30 or 56 KiB more, whether or not a chain ever
+ends at it. That is nothing for a private store with one root, and 5 MiB for a hundred of ML-DSA-87.
 
 ## STR-020 - Portable GHASH is slow
 
@@ -304,7 +220,7 @@ bitwise version would remain as the oracle.
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
 
-`clmul_x86.rs` works in the POLYVAL form, `gf_mul_x86.rs` in the older shifted form, and `Engine::Clmul`
+`clmul_x86.rs` works in the POLYVAL form, `gf_mul_x86.rs` in the older shifted form, and `Hash::Clmul` of `gcm/engine.rs`
 stores `h` beside the table for the second. The header of `gf_mul_x86.rs` names the benchmark that would
 decide whether it can go. A one-block call of `ghash_chunk::<Xmm>` with the last table entry would do. That
 benchmark is worth running: a file, a kernel, an entry point and a stored secret depend on it.
@@ -413,13 +329,6 @@ gain is tiny beside the exponentiation.
 **Attribution of work.** `BoxedMontModulus::new` builds the IFMA form of every modulus on capable
 CPUs, including one for each Miller-Rabin candidate. Those do use it, for the ladder but not for the
 squarings after it, which are portable.
-
-## STR-040 - `EcdsaSignature::halves` gives public numbers as secret bytes
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-**`EcdsaSignature::halves`** returns public numbers as `SecretBytes`. It is harmless, and blurs what
-that type says.
 
 ## STR-041 - `HashId` has no comparison in constants
 
@@ -616,7 +525,7 @@ it all. What has to be cut:
 1. `pki` returns its own refusal type, and `CertificateError` with its alert is built in `straumr-tls`.
 2. `SignatureScheme` and `find_by_tls_scheme` stay in TLS, as a table over `AlgorithmId`.
 3. `IssuerPolicy::resolve` gets its own error in place of `ConfigError`.
-4. `NameCheck` moves down, as the `NameRule` of CON-043.
+4. `NameCheck` moves down. This has happened: it is in `straumr-pki`, with `ExpectedName`.
 
 What this buys: the direction of dependencies is checked by the compiler, a certificate tool does not compile two
 handshake engines, and the proxy no longer depends on a TLS crate for a list of suffixes. If a crate is too much
@@ -696,25 +605,18 @@ policy forbids. In that phase `Outcome::Holds` "cannot happen" and is a `debug_a
 `find_path(..) -> Result<Path, Findings>` and `explain(findings) -> Fault`, where the second cannot return an
 accept by its type.
 
-## STR-074 - `roots.rs` is four modules
+## STR-074 - `RootsError` can contradict the report it carries
 
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
+*Paths relative to `crates/straumr-pki/src/`.*
 
-It has: the fingerprint types, the limits Mozilla imposes (`imposed_names`), PEM loading, the bundled roots, and
-*all* report and error types of the installed roots with their `Debug`, `Display` and `Error`. The code that fills
-those reports is in `roots/native/`. That split is why 42 lines name the `system-trust` feature.
+`RootsError` (`roots/error.rs`) has a variant of its own, `NoSource`, and three of the installed roots, each behind the
+features of those. So every method has a gate per variant, and `NativeRoots::outcome()` returns a type with a `NoSource`
+that it can never give. `Stopped { reason, report }` can hold another reason than the report has, and
+`Unusable { reason, report }` a report that is usable.
 
-*Proposal.* `fingerprint.rs`, `bundle.rs` (webpki, `imposed_names`), `pem.rs`, and `installed/` with its reports,
-the whole module gated once. `native.rs` starts with four items before its `use` lines, and `transaction.rs` calls
-back into `load_with`, which calls `transaction::run`. Merging the budget, the reader and the transaction by
-responsibility would remove both.
-
-`RootCertStore` has inherent `impl` blocks in `store.rs` and `roots.rs`. The store therefore *knows* its sources
-(`mozilla`, `native`, `configured`, `add_native_roots*`). Turn it around: a source loads *into* a store
-(`MozillaRoots::load`, `RootPlan::load`), and the store knows only certificates and grants.
-
-`Origin(fn(CertSha256) -> Option<NameConstraints>)` is a function pointer with two values. Make it
-`enum Origin { Operator, Bundle }`.
+*Proposal.* An `InstalledRootsError` in `roots/installed/` that owns a failed report, is made by `outcome()` alone and
+derives its reason from the report. `RootsError` is then `NoSource` or `Installed(InstalledRootsError)`, with one gate.
+`straumr-family-tests/tests/family/errors.rs` builds two of the variants by hand and has to get them from a load that fails.
 
 ## STR-075 - The platform code: good seam, too many gates
 
@@ -1085,8 +987,8 @@ announces, and the counter of an open stream.
   may return a moment that the formatter cannot show, which is only documented, and `web/files.rs` filters against
   `MAX_SECONDS` by hand. `DelaySeconds` should be a `Duration`, and the moment a `UnixSeconds` in `straumr_base::calendar`.
 - `set_report_trailers(bool)`, `set_report_informational(bool)`.
-- `Span` has public fields and is shared by every head. A span of one head used on another gives other bytes or an
-  empty slice.
+- `Span` has public fields and is shared by every head. A span of one head used on another gives other bytes, or `None`
+  if it lies outside.
 - `ResponseContext` has `From<Method>`, which quietly means "no proxy". For an absolute-form request that ignores
   `Proxy-Connection: close`, as its documentation has to explain. An explicit constructor would make the caller say it.
 
@@ -1192,16 +1094,6 @@ If they stay as offers to others, fine. Pipelining and leniency I would remove.
   `adversarial/upgrade.rs`, `client/tests.rs`, `write.rs` and `connection_control.rs`. Names such as
   `test_reserved_names_0_4_are_refused_in_any_case` record a release. `alloc.rs` and `redaction.rs` test h2 as well. Directories
   by subject (head, body, expect, upgrade, persistence, forwarding), with the technique in the file name, would show gaps.
-
-## STR-126 - Silent fallbacks where an invariant of the parser would be broken
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-**Silent fallbacks where an invariant would be broken.** `Buffer::unread`, `from`, `range` return `&[]` for a bad range and
-`consume` clamps; `ParsedRequest` uses `input.get(..len).unwrap_or(input)`; `ResponseScanner::advance` uses
-`msg.get(..visible).unwrap_or(msg)`, which on an error would show the scanner *more* than the fold rewriter allows. All
-are unreachable today. In a parser whose worst bug is a wrong accept, they should panic or return an error. `Span::text`
-does.
 
 ## STR-128 - Names used twice and redundant checks in the HTTP core
 
@@ -1884,22 +1776,6 @@ is the problem, stated. Outside the scope, `crates/straumr-http/src/resume.rs` a
 Proposal: `MediaType` in http-core with `kind()`, `subtype()`, `suffix()`, `parameters()` and constants for
 the well-known ones. `Embedded` and `Directory` take one, `worth_compressing` takes `&MediaType`, and the
 parser in `media.rs` moves there.
-
-## STR-214 - Entity tags and their strength
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`Asset::etag` is a `&'static str`. `Embedded` parses it and then stores the string **and** the parsed tag
-side by side, and `files::Meta` carries both on (`tag`, `parsed`). `Publication::tag` formats a string,
-which `Directory::find` parses again, with a failure path that cannot happen. `EntityTag` borrows and
-cannot be written out, which is why.
-
-Also, the check for a strong tag in `Embedded::new` is
-`parse(..).filter(|_| !asset.etag.starts_with("W/"))`, although `EntityTag::strong` exists for exactly
-this and the client uses it.
-
-Proposal: an owned `ETag` that can be formatted, and a separate `StrongETag`. `Asset` takes the strong one,
-and `AssetError::InvalidStrongTag` goes.
 
 ## STR-215 - The wall clock as a loose argument
 
@@ -2688,10 +2564,9 @@ Each is fine alone. Together they are what makes the blocking stack hard to foll
   `straumr-http/src/socket/unix.rs`. They share `Look` and the reason. Both belong in the socket crate.
 - **`sockets.rs`** is a `#[doc(hidden)] pub mod` that "can change with every release", used by the
   server. That is a crate boundary drawn with a comment.
-- **`waits.rs`** has 860 lines and at least five jobs: the busy-loop detector `Vain`, the
-  thread-local scopes, the public vocabulary of bounds, `TransportWaits`, and four marker errors
-  with their predicates. The files under `waits/` (`plan`, `scope`, `exchange`) are cut well. The
-  marker errors belong with `over.rs` as one module `verdict` (BUG-139).
+- **`waits.rs`** has several jobs: the busy-loop detector `Vain`, the
+  thread-local scopes, the public vocabulary of bounds, and `TransportWaits`. The files under
+  `waits/` (`plan`, `scope`, `exchange`) are cut well.
 - **`tuning.rs`** gathers constants that are then re-declared as `pub const` in `lib.rs`,
   `sockets.rs`, `loss.rs` and `system.rs`, so each exists twice to have a doc comment. Declare
   each where it is explained.
@@ -2854,14 +2729,6 @@ over five module comments. `Guard` and `Progress` have separate watchdog threads
 One `Watchdog` with `on_late(Interrupt | Abort)` and optional phases would hold both.
 `stuck.rs` defines local `guarded` and `arrived` that shadow the kit's names with other signatures.
 Rename them.
-
-## STR-340 - `signals.rs` declares system calls by hand
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-**`signals.rs`** declares `signal`, `pthread_self` and `pthread_kill` by hand with a literal signal
-number and `c_ulong` for the thread, and limits itself to two architectures for that. The workspace
-has `libc` as a dependency already, which would remove the guess about the types.
 
 ## STR-341 - Every user of the test kit runs `rustc` for one test
 

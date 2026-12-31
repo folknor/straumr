@@ -763,6 +763,23 @@ class Checks(unittest.TestCase):
                 ("fn serve(app: crate::web::App) {}", 1),
                 ("pub mod web;", 0),
             ]),
+            (["http-core-no-range-fallback"], [
+                ("self.data.get(self.pos..self.filled).unwrap_or(&[])", 1), ("input.get(..len).unwrap_or(input)", 1),
+                ("self.data.get_mut(filled..).unwrap_or(&mut [])", 1), ("b.get(at..at + f(g(1))).unwrap_or_default()", 1),
+                ("head.get(self.start as usize..self.end as usize)\n    .unwrap_or(&[])", 1),
+                ("msg.get(from..msg.len().min(limit)).unwrap_or_else(|| &[])", 1), ("b.get(..n).map_or(0, <[u8]>::len)", 1),
+                ("&self.data[self.pos..self.filled]", 0), ("b.get(..4)?", 0), ("b.get(..4).ok_or(Error::Short)?", 0),
+                ("fields.get(at + 1).unwrap_or(last)", 0), ("b.get(0).copied().unwrap_or(0) + c[1..].len()", 0),
+            ]),
+            (["secret-digest-rewrap"], [
+                ("let nt = Zeroizing::new(Md4::digest(&utf16(password)));", 1), ("Zeroizing::from(D::digest(key))", 1),
+                ("Zeroizing::new(self.inner.finalize())", 1), ("Zeroizing::new(crate::hash::sha3_512(&input[..]))", 1),
+                ("Zeroizing::new(sha256(key))", 1), ("Zeroizing::new(\n    hasher.chain(b).finalize(),\n)", 1),
+                ("Zeroizing::new(mac.finalize().into_public())", 1), ("Zeroizing::<[u8; 32]>::new(Sha256::digest(k))", 1),
+                ("let g = Sha3_512::digest_secret(&input[..]);", 0), ("hasher.finalize_secret()", 0),
+                ("Zeroizing::new(crate::util::hex((*digest).as_ref()))", 0),
+                ("let k = Zeroizing::new([0; 32]);\nlet d = Sha256::digest(b);", 0), ("Zeroizing::new(D::zeroed_output())", 0),
+            ]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
                 ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),

@@ -61,9 +61,9 @@ straumr-crypto, CPU instructions and constant time:
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm,tls13-chacha20 --mask none,haswell,sandybridge`, `brokkr bench digest --algo sha256,sha512 --mask none,sandybridge` and `brokkr bench mlkem --mask none,sandybridge`, the wall and the kernel_NAME lines. Kernels for AVX-512 need a host that has it.
 - [ ] `src/cipher/wide_x86.rs`: loads and stores of 1, 2 or 4 blocks for each vector.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
-- [ ] `src/cipher/gcm/fused_x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
+- [ ] `src/cipher/gcm/fused/x86.rs`: AES-CTR and GHASH in one pass, on raw pointers.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384`, the wall and kernel_gcm. The form with 4 blocks for each vector needs AVX-512.
-- [ ] `src/cipher/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
+- [ ] `src/cipher/gcm/ghash/clmul_x86.rs`: GHASH with carryless multiplication, on raw
   pointers. For these three: slices or fixed arrays instead of pointers, if the speed
   holds in the benches.
   Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask none,alderlake,sandybridge --record-bytes 256,16384` (wall), where it runs inside the GCM kernel; by itself it has no bench.
@@ -520,7 +520,7 @@ or public API. Not checked against the code.
 - [ ] TLS: `TlsConnector::agent` returns `Result`. New `TlsStream::try_map_transport`,
   `TlsCause::Closed` and `Time::unix_seconds`. `ServerIdentityAges` holds `i128`.
 - [ ] Crypto: `Pkcs1Capacity` and `PssCapacity` in place of misleading length errors.
-- [ ] Time: `deferred()`, `is_deferred()` and `Exchanged::Deferred`.
+- [ ] Host: `deferred()`, `after_read`, `after_write`, `conclude` and `Exchanged::Deferred`.
 - [ ] Diagnostics: `ProcessReportsDropped` and `ProxyPasswordBackoffSkipped`.
 - [ ] HTTP: `ErrorKind::ProxyDigestRenewalExhausted`. HTTP core:
   `ClientConn::send_request_with_proxy_authorization`, and streamed body writers

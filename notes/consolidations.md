@@ -28,7 +28,8 @@ are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a s
 
 | Primitive | Decided |
 |---|---|
-| AES, GHASH, GCM | At key expansion, stored in `aes::Backend` |
+| AES | At key expansion, stored in `aes::Backend` |
+| GHASH, GCM | When the GCM key is made, stored in `gcm::engine::Engine` |
 | ChaCha20, Poly1305 | Features at key creation, the kernel per call by length |
 | SHA-1, SHA-256, SHA-512 | At every compression call (`ShaIsa::get`, `Avx::get`, `x86_backend`) |
 | Keccak batches | At every `plan` |
@@ -47,7 +48,7 @@ are left out and does not name this one.
 **What it is called.** There are five vocabularies for the same thing:
 
 1. The labels of `kernels()`, such as `fused-xmm` and `avx2-8way`.
-2. `levels::Kernel` constants, such as `GCM_XMM`, which exist only in tests.
+2. `levels::Kernel` constants, such as `GCM_XMM_SEAL`, which exist only in tests and under `straumr_probe`.
 3. The free text given to `report_kernel`, such as "Xmm tier vs portable" and "neon 2x4-wide".
 4. The enum of each dispatcher (`Tier`, `Kernel` twice, `X86Backend`, `Backend` four times, `Batch`).
 5. The strings that the Lua benches expect.
@@ -125,20 +126,6 @@ and counters), each with an empty twin for other builds, as `ct::reveal` already
   that prints the table for the script to compare would survive a reformat.
 - **Non-x86 levels** repeat five x86 names as empty rows in a second `profiles!`. Adding a level that
   the benches use means editing both, and only the script notices.
-
-## CON-016 - How many primes may an RSA key have?
-
-*Hunter `crypto-public-key`; paths relative to `crates/straumr-crypto/src/`, and `tls:` is `crates/straumr-tls/src/`.*
-
-- `rsa/codec.rs::from_pkcs1_der_with_policy` checks twice: `policy.max_primes < 2` before anything is
-  read, and `other_primes.len() + 2 >= policy.max_primes` in the loop.
-- `rsa/key.rs::from_crt_components` checks `2 + others.len() > max_primes`.
-- `RsaPrivateKey::assemble`, which says "every private key is made here", does **not** check it.
-
-They agree. A third importer that goes straight to `assemble` would skip the limit silently. The
-early checks bound work and should stay, but as calls to one `RsaPolicy::check_prime_count(observed)`,
-with `assemble` as the chokepoint. For that `CheckedPublicParts` has to keep the policy it was
-checked under, or become a `CheckedParts` that includes the factors.
 
 ## CON-022 - What is it called when a bounded search runs out?
 
@@ -238,50 +225,6 @@ makes the CRL order right, and `verify_cert_against_issuer` hides it inside.
 permit. `Identity::checked` uses the first and does not ask the policy, so an endpoint whose policy permits SHA-1 cannot
 present a chain that it would accept from a peer. The documentation of `Identity` says that it "is held to what the
 policy permits the *peer*". Possibly wanted, but then the exception should be stated there.
-
-## CON-043 - "What is this server to be judged as, and can it be judged at all?"
-
-*Hunter `tls-trust`; paths relative to `crates/straumr-tls/src/`, and `tests/` is that of the crate.*
-
-The facts are: role, name, whether the name counts, time. They leave the engine as `PeerRole::Server(ServerEvidence
-{ name: Option, check, verification, stapled, time: Option })` and are unwrapped by:
-
-| Site | Name missing | Time missing | Not a server |
-|---|---|---|---|
-| `Connection::client` (`tls/connection/mod.rs`) | `MissingServerName` | - | - |
-| `server_verdict` (`tls/conn/peer/evaluate.rs`) | `MissingServerName` | `NoVerificationTime` | - |
-| `PeerCertificates::verify_with` (`tls/config/evidence.rs`) | same | same | branches |
-| `Platform::verify`, `Opaque` arm (`tls/trust.rs`) | same, then wrapped | not looked at | `InappropriateState` |
-| `Server::of` (`system/machine.rs`) | same, then wrapped | same, then wrapped | `InappropriateState` |
-
-They disagree in what a caller sees. Without a clock, the built-in verification fails with
-`Error::NoVerificationTime`. Under `SystemTrust` on Windows and macOS the same configuration fault goes through
-`From<Error> for VerifierError` and arrives as `Error::VerifierUnavailable` with the real error as its source.
-So the same program matches different variants on Linux and on Windows. The test
-`without_a_clock_no_certificate_is_blamed` fixes that behaviour for verifiers of the caller's, where it is
-reasonable. For the system's own verifier it is an accident of using the same trait.
-
-*Cause.* `VerificationPlan` (`trust.rs`) is a proper enum, and `server_verdict` never matches it. It asks
-`roots()`, `verifier()`, `names()` and `established()`, which flatten it to options. The crate's own platform
-adapter (`struct Platform`) then has to implement the public `CertificateVerifier` trait and recover the facts
-from `PeerCertificates`.
-
-*Owner.* One `match` in `server_verdict`:
-
-```rust
-match &common.verification {
-    Builtin { rules, name, extra } => ..,
-    System  { machine, rules, name } => ..,   // no trait, no Option
-    Opaque  { verifier, name } => ..,
-    Unchecked { extra } => ..,
-}
-```
-
-over a `ServerQuestion { entries, name: NameRule, time: &Time, judgement }` made once. With
-`NameRule { Match(&ReferenceName), Exempt(&ReferenceName) }`, the pair (`name`, `NameCheck`) and
-`ServerIdentityCheck` (which spells "no name" both as `PathOnly` and as `Named(_, Exempt)`) go away. So does the
-unused `_issuers` parameter of `VerificationPlan::compile`. `ServerAuth` and `VerificationPlan` have the same
-three cases, each with its own `roots()` and names accessor. After this only one is needed, plus the compiled rules.
 
 ## CON-044 - "Does this link between two certificates count?"
 
@@ -694,31 +637,6 @@ Owner: build one `Response` and let http-core serialize it, with an entry point 
 `fields::Size`, `SWITCH` ordering tricks and several `expect`s. Also, "advertise WebSocket" follows from `status == 426` (`fields::required`), not from the
 cause, so any caller of `write_refusal(426)` gets it. That should be a property of the refusal.
 
-## CON-137 - What is a valid authority for an opening?
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-"Not an empty port" is asked in `grammar::opening_host`, `Authorities::parse`, `Authorities::allows` and `Origin::parse`; `WsUrl::read` normalizes it away. "A usable web host"
-(`Host::is_web_host`) is asked only by `WsUrl::read` (and by `crates/straumr-http`'s endpoint). So:
-
-- `WsUrl::parse("ws://a../")` is refused, but `Destination::new("a..", "/")` and `AcceptPolicy::with_hosts(&["a.."])` accept it.
-- A received `Host: a:` is a syntax error by this crate's own reading (`ConfigError::InvalidHost` on the client), but reaches the policy as a "validated opening request" and becomes
-  `PolicyRefusal::Host`, 403 "not one of this server's names", even with no allowlist. The first line of `Authorities::allows` is a syntax check that lives in a policy.
-
-Owner: an `OpeningAuthority` type in http-core's `grammar/authority.rs`. `ServerHandshake`, `Destination`, `Authorities` and `WsUrl` hold it. `Authorities::allows` then only
-compares, `ServerHandshake::authority` needs no re-parse with `expect`, and an empty port is `InvalidHost`, 400.
-
-Next to it, `http_core::grammar::Origin::parse` trims whitespace, and each strict caller compensates: `OriginPolicy::allow` with `str::trim` (Unicode whitespace, not OWS), `ClientRequest::with_origin` with `is_visible`,
-`ServerHandshake::numbered` with `is_visible`. `OriginPolicy::permits`, which is public, does not, and trims the Host in addition. Make the parser strict, and let whoever reads from a wire trim.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`WsUrl::parse` accepts hosts that `OriginHost::from_parts` refuses, such as `xn--a`. `UrlError::Connector` exists only to report the disagreement, and `connector_rejection_is_specific_to_dial` pins it. The two also see different paths: the connector, and so a PAC script, gets `/y` where the wire says `/x/%2e%2e/y` (`connector_receives_normalized_http_components`). For a tunnel the connector needs scheme, host and port. Give `Target` an endpoint made of those, and the second parser and the error variant go.
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**`Destination::new` accepts hosts that `WsUrl` refuses** (this entry).
-
 ## CON-138 - Is a frame header legal? Decoder and encoder each have the rules
 
 *Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -850,24 +768,6 @@ watcher would call the same.
   thing, and `Runtime` stores `dates` and `resolver` beside the `tuning.inputs` they
   came from. `probe` is read from the tuning instead.
 
-## CON-175 - What does a local path mean?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `local::Place::new`: relative to the current directory. On Unix it joins without
-  `std::path::absolute`, to keep `file/.`. An empty path is `NotFound`.
-- `ssh/resolution.rs`, `Paths::resolve`: `std::path::absolute`, then adds a slash back for `/.`. An
-  empty path reaches `absolute` and becomes `Unresolved`. A Windows drive-relative path is refused.
-- `LocalPath::under`: joins and checks `is_absolute`. An empty path is `InvalidInput`.
-- `local::Gate::of`: `std::path::absolute` as the key.
-
-The `/.` rule is implemented twice in two ways. On Windows, `Place::new` takes a drive-relative path
-that both others refuse. The reason for the separation (templates and transfers resolve at different
-times) concerns the base directory and not the rule. One `Anchored` path type with
-`resolve(base, name)`, used by all four, would settle it. `LocalPath` is also only half a type: the
-transfer methods take `impl AsRef<Path>`, so what it proves is dropped at the call and `Place::new`
-resolves again.
-
 ## CON-179 - Which step of setting up a socket failed?
 
 *Hunter `foundation`; paths relative to `crates/`.*
@@ -929,20 +829,6 @@ What is missing in the kit is a long-lived child with stdin, bounded output and 
 peers and the bench, with one policy for caps and kills. If a descendant keeps a pipe open,
 `supervise` currently fails with "waited for the end of child stdout". It should name the descendant
 as the likely cause.
-
-## CON-189 - "What does an SFTP server say?"
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-The version reply is spelled out in `sftp_contract.rs`, `interrupted.rs`, `sftp_peer.rs`'s test,
-`straumr-sftp/tests/diagnostics.rs`, shell scripts, and several unit tests. Copies of nine fixed
-protocol bytes are harmless. The framing decision is not: `straumr-sftp`'s `Seen::parse` accepts
-messages up to `MAX_PACKET` (256 KiB), and `sftp_peer.rs` accepts up to 1 MiB with bare numbers for
-the kinds. A client that sends more than the protocol limit fails one suite and passes the other.
-
-The cause is a dependency edge. `sftp_peer` is a `[[bin]]`, and `straumr-family-tests` has only
-`[dev-dependencies]`, which a binary cannot use. The crate is unpublished, so they can be normal
-dependencies, and the peer can use `straumr_sftp::proto`.
 
 ## CON-191 - Which variables of the environment name a proxy?
 

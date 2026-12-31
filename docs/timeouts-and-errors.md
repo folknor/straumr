@@ -344,8 +344,8 @@ are unavailable. This includes `WebSocket::from_upgraded`.
   the blocking and Tokio drivers accept ordinary peer departure, including a TLS peer that leaves
   without `close_notify`. Until both Closes are through, TLS truncation is an error.
 - When a blocking server stops, one read of a session that took over ends early.
-  `Error::is_timeout` holds for that too, and `straumr_host::is_recalled` on the `io::Error`
-  tells it from the silence of the peer.
+  `Error::is_timeout` holds for that too. The `cause` of `Error::interruption` tells it from the
+  silence of the peer, and so does `straumr_host::after_read` for whoever reads the stream itself.
 - On the **Tokio driver**, there is no background task: `recv` drives automatic
   Pongs, Close echoes, and `Keepalive` timers. Split the socket (`split`) so a
   slow send does not stall `recv`. The write timeout is judged by whichever half
@@ -481,7 +481,7 @@ blocking local readers/writers still keep to real time), and `straumr-server`
 via `TransportConfig::clocks` (`Clocks { monotonic, wall }`, where `wall`
 supplies the HTTP `Date` header) and `Acceptor::accept_with_clock`. Certificates are judged by
 the `WallClock` of the TLS configuration (`clock` of its builders, and
-`TlsPolicy::with_clock` in `straumr-http`). A server does not pass its own on to its
+`TlsPolicy::with_clock` in `straumr-http`), unless the trust fixes a `verification_time`. A server does not pass its own on to its
 acceptor, so give both the same one.
 
 Some waits go by the system's clock whatever is configured, since they are about the
@@ -525,7 +525,7 @@ Wrap the socket in `straumr_host::TimedSocket` (enable `straumr-host` with
   every OS. On reads, it checks for input after the deadline passes before
   reporting `WouldBlock`.
 - If a full turn of attempts in a row is interrupted, also before the deadline,
-  `straumr_host::is_deferred` identifies the resulting `Other` error. Return control
+  the call returns an `Other` error, which `straumr_host::after_read` and `after_write` call `Deferred`. Return control
   and retry on a later turn. Signals that only interrupt the wait for the peer, such as those of
   a profiler, do not count, however many there are. The blocking WebSocket dial stream does the same for
   repeated yields. Use `Error::interruption()` to resume a WebSocket operation. The
@@ -805,7 +805,9 @@ connection ends with all that is open on it.
 On a blocking stream, a write, flush, or close can be repeated only after
 `WouldBlock`; a read can be repeated after `WouldBlock` or `TimedOut`, except that
 on Unix a `TimedOut` with a code of the system is a dead connection. Any
-other error ends that direction. Whenever a timeout ends a stream (for example,
+other error ends that direction, except those with a mark of ours: a call that was put off
+can be made again later, and so can a read that was given up to tell of lost output.
+`straumr_host::after_read` and `straumr_host::after_write` decide all of this for a given error. Whenever a timeout ends a stream (for example,
 an OS-reported timeout on a dead connection, a polled stream returning
 `TimedOut`, or a write timeout on `TlsStream`), `straumr_host::over` wraps it as
 `io::ErrorKind::ConnectionAborted` with the original timeout in `source()`
@@ -848,13 +850,13 @@ How each crate separates its own time limits from a broken connection:
   An attempt can continue alongside another route after its share runs out.
   `ConnectFailure::LookupTimeout` and `ConnectFailure::BeforeNextRoute` distinguish
   a lookup timeout from running out of time between attempts.
-  When driving a blocking handshake yourself, `Ok(Progress::NotReady(error))`
-  means you can call `drive` again with the same stream and handshake.
-  It covers `WouldBlock`, a read that returned `TimedOut` (on Unix not one with a code of the
-  system, which is a dead connection), and a read, write or flush that the
-  stream has put off (`straumr_host::is_deferred`), as a `TimedSocket` does after a full turn of
-  interruptions. After the last of these, call `drive` on a later turn and not at once. A write or
-  flush that returns `TimedOut` ends the handshake.
+  When driving a blocking handshake yourself, `Ok(Progress::NotReady(suspended))`
+  means you can call `drive` again with the same stream and handshake. `Suspended` says why it
+  stopped: `Input` for a read that found nothing in its time, `Room` for a write or flush that found
+  no room, `Deferred` if the stream has put the call off, as a `TimedSocket` does after a full turn of
+  interruptions, and `Recalled` or `NewsOfLoss` if it ended a read for another reason.
+  After `Deferred`, call `drive` on a later turn and not at once. A write or
+  flush that returns `TimedOut` ends the handshake, and so does a dead connection.
 - **`straumr-sftp`** reports `Error::TimedOut { limit, failure }` with
   `Expired::Connect(timeout)`, `Expired::Deadline` or `Expired::Idle(timeout)`.
   `limit.duration()` returns the configured time or `None` for an overall

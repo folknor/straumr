@@ -21,24 +21,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## BUG-035 - Trust settings that the chosen kind of trust cannot use are ignored without a word
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`verification_time` in `config.rs` means nothing under unchecked trust without a verifier of the caller's own, nor on a
-server that asks for no client certificates, and neither says so. `ServerConfig::clock` says it returns "the clock that
-the certificates of clients are checked by", which is not true if a time is pinned. `ServerConfig::builder`'s
-documentation says "asks for no client certificates", while the settings that need them can still be set and are refused
-at `build`.
-
-Too deep for a wave: `Common` holds `crls`, `verification_time` and `certificate_verifier` for both roles and every kind of
-trust, and which of them mean anything is checked afterwards, by `PlatformConflict`, `ConfigError::ClientAuthRequired`
-and `ConfigError::CrlsWithUncheckedTrust`. Proposal: `Trust::Builtin { roots, names, crls, time, extra }`,
-`Trust::Platform { verifier, names }`, `Trust::Unchecked { extra }` and
-`ClientAuth { roots, demand, limit, crls, time, extra }`, so that the conflicts cannot be expressed. `clock` and
-`verification_time` are one axis as well: `enum JudgedAt { Clock(Arc<dyn WallClock>), Pinned(Time) }`. The acceptor's
-certificate aging wants the wall clock and should ask for that by name.
-
 ## BUG-062 - The body pipeline carries typed errors through `io::Error`
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -61,32 +43,17 @@ login is configured and nothing was sent. `ForwardExchange` in `straumr-http/src
 an untouched head again while it keeps the state of the upload and the accounting. The decision itself has one owner,
 `Attempt::recheck` in `straumr-proxy/src/auth/attempt.rs`.
 
-## BUG-125 - Whose fault a proxy error is has eight classifications and no owner
+## BUG-125 - A proxy lookup that gets no thread is told to HTTP clients as a failure of the proxy
 
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
+*Paths relative to `crates/`.*
 
-Too deep for a wave. Eight sites classify `Error` independently: `Error::unreachable`, `Error::failure`, `Error::step`,
-`Error::io_kind`, `http::http_error`, `http::connector_error` with `stage`, `report::route_failure_cause` and
-`report::SelectionFailure::new`. Each is exhaustive, so a new variant is noticed, but nothing holds the answers together. The
-disagreements that the hunt listed are settled one by one. Owner: `error`, with one table,
-`fn nature(&self) -> Nature { blame, step, next_route }` and `Blame::{Caller, Here, Proxy, Origin, Network, Time}`, from which
-the others are derived. With STR-275 the tables also get short.
-
-## BUG-139 - What an I/O error allows the caller to do has no single owner
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-Too deep for a wave. The answer is spread over an `ErrorKind` and private payloads, each with a free function to find it:
-`ended_by`, `is_deferred`, `is_recalled`, `is_news_of_loss`, `Operation::cut`, `terminal_timeout`, `lasting`. Every driver picks
-the ones that its author remembered: `straumr-host/src/over.rs`, `straumr-tls/src/stream/blocking.rs`,
-`straumr-proxy/src/drive.rs`, `straumr-ws/src/error.rs`, `blocking.rs` and `driver/mod.rs`, `straumr-server/src/time.rs` and
-`tls/stream.rs`, `straumr-http/src/error.rs` and `socket/unix.rs`. The kind of a read timeout differs by stream as well:
-`TimedSocket` says `WouldBlock`, the dialled WebSocket stream and the taken-over `Stream` of the server say `TimedOut`. The case
-that ended a proxy handshake which could go on is fixed.
-
-Owner: `straumr-host`, as `pub fn verdict(error: &io::Error, during: Way) -> Verdict<'_>` with `Verdict::{AskAgainNow,
-NotNow(NotNow), LaterTurn, Recalled, NewsOfLoss, Final { ended_by }}`, matched without a wildcard, so that a new marker fails to
-compile in every driver that has not thought about it.
+`LookupError::SettingsThread`, `ScriptFailure::WorkerStart`, and `WorkerFailure::Start` and `Stopped` wherever they are nested are
+failures of this host. `LookupError::cause` in `straumr-proxy/src/error/discovery.rs` gives them the cause of the step that they were in,
+and so `map_error` in `straumr-proxy/src/http.rs` makes them `ErrorKind::Proxy`. `docs/proxy-discovery.md` says that a failure of this
+side is `ErrorKind::Local`, and names these as the exception. No `LocalKind` fits. Wanted: one for work that got no thread or lost it, in
+`straumr-dial/src/error.rs` and `straumr-http/src/error.rs`, a `ConnectReason` for it, a variant of `Says` that these return beside
+`Says::Full`, and a cause of its own in `ProxyLookupFailure`. `Says::Here` as a whole must not become `Local`: a PAC server whose
+name could not be looked up says that too.
 
 ## BUG-141 - Errors that may be shown in full are listed by hand
 

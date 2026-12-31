@@ -22,11 +22,11 @@ straumr-http-core: RetryAfter::parse
 straumr-http-core: EntityTag::parse
 
 = resume: tag
-straumr-http-core: EntityTag::strong
+straumr-http-core: StrongTag::parse
 straumr-http: download download_sized
 
 = changed_head: fields
-straumr-http-core: validate_field Authority::parse OwnedAuthority::parse RequestPath::parse PathAndQuery::parse check_target_chars OwnedRequestHead::build
+straumr-http-core: validate_field Authority::parse RequestPath::parse PathAndQuery::parse check_target_chars OwnedRequestHead::build
 
 = built_head: request
 straumr-http-core: upgrade_get upgrade_field upgrade_tokens OwnedResponseHead::build parse_decimal
@@ -46,7 +46,7 @@ straumr-http-core: h2/hpack/huffman.rs::decode
 straumr-http-core: PriorityParams::parse PriorityParams::try_parse
 
 = not: what the application says of its own request or reply, checked before it is sent
-straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse HostPort::parse HostPort::checked Origin::parse Scheme::parse WebScheme::parse
+straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse WebAuthority::parse_owned Scheme::parse WebScheme::parse
 straumr-http: Request::get Request::new probe upload
 straumr-dial: OriginHost::from_parts known_addresses known_host
 straumr-http/src/client/config.rs
@@ -214,6 +214,7 @@ straumr-ws: server/acceptor.rs::accept ServerHandshake::from_head ServerHandshak
 straumr-ws: ServerHandshake::from_request accept_key
 
 = origin_policy: permitted
+straumr-http-core: Origin::parse WebAuthority::parse
 straumr-ws: OriginPolicy::allow
 
 = openings: opened
@@ -226,6 +227,7 @@ straumr-ws: WebSocket::read_into dial/blocking.rs::dial
 straumr-ws: Session::receive_into WebSocket::from_upgraded
 
 = url: url
+straumr-http-core: WebAuthority::from_url_authority
 straumr-ws: WsUrl::parse
 
 = not: the same as connect_with or accept_with, with settings or a time of its own
@@ -304,7 +306,6 @@ straumr-tls/src/tls/config.rs
 straumr-tls/src/tls/config/
 straumr-tls/src/tls/identity.rs
 straumr-tls/src/tls/keylog.rs
-straumr-pki/src/roots.rs
 straumr-pki/src/roots/
 
 = not: gives a chain to the verifier of the system, and reads what that says in its own types
@@ -411,7 +412,7 @@ straumr-crypto/src/mldsa/
 straumr-crypto/src/mlkem/
 
 = not: arithmetic over bytes of any content, with no format to get wrong. The vectors and the differential tests of the crate have it at each level of the CPU, and the handshakes get to it
-straumr-crypto: last_nonzero hkdf_expand pbkdf2 SecureDrbg::new Hmac::verify MacTag::verify Aead::open ChaCha20Poly1305::try_decrypt Gcm::try_decrypt EcPublicKey::verify Fitting::verify Ps256Verifier::verify RsaPublicKey::verify_pkcs1v15 DigestPss::sign_with_salt PssSpec::sign_with_salt PssSpec::verify PssSpec::verify_any_salt
+straumr-crypto: last_nonzero hkdf_expand pbkdf2 SecureDrbg::new MacTag::verify Aead::open ChaCha20Poly1305::try_decrypt Gcm::try_decrypt EcPublicKey::verify Fitting::verify Ps256Verifier::verify RsaPublicKey::verify_pkcs1v15 DigestPss::sign_with_salt PssSpec::sign_with_salt PssSpec::verify PssSpec::verify_any_salt
 straumr-crypto/src/
 
 # What the others share

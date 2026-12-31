@@ -21,12 +21,34 @@ certificates are types of `straumr-pki`, which `straumr-tls` exports as `straumr
 they take no dependency of your own. (The one that verifies nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
 `tls::EmptyRoots`, whatever it distrusts. To change the trust of a configuration that
 you have, give another one to `trust(...)` on its `to_builder()`, which replaces it whole.
-A `certificate_verifier` runs after built-in checks and can only refuse more.
+
+What goes with the built-in checks is set on a `tls::RootTrust`, which is what `Trust::roots` makes
+when nothing is set:
+
+| `RootTrust::new(store)?` with | Effect |
+| --- | --- |
+| `crls(store)` | [Revocation lists](#crls-and-private-crl-stapling) of yours |
+| `certificate_verifier(verifier)` | Runs after the built-in checks and can only refuse more |
+| `request_stapled_crl(true)` | Asks a TLS 1.3 server of this crate for a CRL |
+| `verification_time(time)` | Checks as of that instant. No clock is asked then, nor one that a driver sets |
+
+It converts into a `Trust` wherever one is taken. To change some of it later, start from
+`config.trust().as_roots()`. `with_roots(store)?` on a clone exchanges the roots, along with the
+distrust list, which is a part of the store, and keeps everything else. A new `RootTrust` or
+`Trust::roots` has nothing of what the old one had, so do not exchange roots that way.
+
+The other kinds of trust have no use for these settings and no place for them. `as_roots()` is
+`None` for them, and for `Trust::system` on Windows and macOS. Elsewhere `Trust::system` is
+trust in the installed roots, and `as_roots()` gives those. If a program must have its CRLs, let it
+fail on `None` rather than go on without them.
+
+The `clock` of the builders and `TlsPolicy::with_clock` say what the date is, for every kind of
+trust that needs one.
 
 | Source | Feature | Platforms | Notes |
 | --- | --- | --- | --- |
 | Bundled Mozilla roots (`RootCertStore::mozilla()`) | `webpki-roots` | All | Compiled in from `webpki-root-certs`. Consistent across machines; ignores local enterprise CAs and OS distrust lists. |
-| Installed OS files (`RootCertStore::native()`) | `native-roots` (or `system-trust`) | Unix; elsewhere only via env vars | Reads the first readable Unix CA bundle and `c_rehash`-named hashed directories, plus `SSL_CERT_FILE` / `SSL_CERT_DIR`. Does not read the Windows certificate store or macOS keychains. |
+| Installed OS files (`RootPlan::from_env()`) | `native-roots` (or `system-trust`) | Unix; elsewhere only via env vars | Reads the first readable Unix CA bundle and `c_rehash`-named hashed directories, plus `SSL_CERT_FILE` / `SSL_CERT_DIR`. Does not read the Windows certificate store or macOS keychains. |
 | OS verifier (`SystemTrust::new()`) | `system-trust` | All | Uses CryptoAPI on Windows, Security.framework on macOS, and the built-in verifier over the installed root bundle elsewhere. |
 | Private CAs and pins (`RootCertStore::new()`) | None | All | Starts empty. Add DER/PEM roots or exact leaf pins with `add_der` / `add_pem`, or all in one PEM text with `add_all_pem`, and optional distrust entries with `distrust_spki_sha256` / `distrust_cert_sha256`. |
 
@@ -48,8 +70,8 @@ last in `PemRoots::relaxed`.
 
 ### `native-roots`
 
-`RootCertStore::native()` and `add_native_roots()` load roots from Unix bundle files
-and hash directories:
+`RootPlan::from_env().load(&mut store)` adds roots from Unix bundle files
+and hash directories to a store:
 
 1. `SSL_CERT_FILE`, or else the first readable bundle file from the standard
    Linux, BSD, and macOS paths (such as `/etc/ssl/certs/ca-certificates.crt` or
@@ -58,8 +80,8 @@ and hash directories:
    standard hashed directories, reading only `c_rehash`-named files
    (`5ad8a5d6.0`).
 
-Use `straumr_pki::RootPlan::from_env()` to capture the locations at startup or
-`RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
+`straumr_pki::RootPlan::from_env()` captures the locations, at startup for instance.
+Use `RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
 `files()` and `directories()` before loading. Use `without_bundle()` for a
 directories-only installation or `without_directories()` for a bundle alone.
 Call `relative_to(base)` with an absolute directory to pin relative locations.
@@ -73,7 +95,7 @@ provides the failed load's details when available. `stopped()` identifies the
 cause of a rollback. `summary()` counts all failures and `skipped()` samples
 the first 64. Treat paths in `sources()` and `skipped()` as private.
 
-`RootCertStore::native`, `add_native_roots` and `SystemTrust::new` return
+`report.outcome()`, `RootCertStore::configured` and `SystemTrust::new` return
 `RootsError` on failure. With `SystemTrust::with_extra_roots`, match
 `SystemTrustError::Roots` for an installed source failure and
 `SystemTrustError::Extra` for a rejected input. The latter identifies the
@@ -81,7 +103,7 @@ zero-based position in the original input, including duplicates.
 
 Duplicates across sources are added once. Unparseable or unsupported entries
 (such as OpenSSL `TRUSTED CERTIFICATE` blocks) are skipped and listed by
-`add_native_roots_reporting()`. An unreadable path named explicitly by
+`skipped()` of the report. An unreadable path named explicitly by
 `SSL_CERT_FILE` or `SSL_CERT_DIR` aborts loading.
 
 An explicitly selected directory with no hash names adds one
@@ -110,13 +132,13 @@ directories.
 Platform caveats:
 
 - **Windows and other non-Unix targets** have no built-in file locations.
-  `native()` fails unless `SSL_CERT_FILE` or `SSL_CERT_DIR` names a readable
+  The load fails unless `SSL_CERT_FILE` or `SSL_CERT_DIR` names a readable
   source.
 - **macOS** uses the Unix search above, which includes `/etc/ssl/cert.pem`. Roots
   added to or distrusted in a keychain are not seen.
 - **Setuid / raised-privilege programs:** unlike OpenSSL, `native-roots` honours
   `SSL_CERT_FILE` and `SSL_CERT_DIR` even under raised privileges. Pass explicit
-  paths with `RootCertStore::add_native_roots_from` instead. With both a file and a list of
+  paths with `RootPlan::with_overrides` instead. With both a file and a list of
   directories, which can be empty, it reads those and nothing else, on every platform.
   `SystemTrust` reads the two variables too
   on every target except Windows and macOS.
@@ -139,12 +161,12 @@ fn config() -> Result<ClientTarget, Box<dyn std::error::Error>> {
 ```
 
 On Windows and macOS, `SystemTrust` asks the OS. Elsewhere it loads the same files as
-`native()`, including environment overrides, and requires at least one usable root
+`RootPlan::from_env()`, including environment overrides, and requires at least one usable root
 from those files even when you supply extra roots. `skipped()` gives a sample of what was left out,
 the first 64 sources and certificates, and `skipped_count()` the total. There are none where the OS is
 asked. To select files independently
 of the environment, load them into a
-`RootCertStore` with `add_native_roots_from` and pass that to `Trust::roots`.
+`RootCertStore` with `RootPlan::with_overrides` and pass that to `Trust::roots`.
 
 In `straumr-http`, `straumr-proxy`, and `straumr-ws` (with `dial`), pass the
 same `Trust` to `TlsPolicy::with_trust(trust)`. In `straumr-proxy`,
@@ -164,8 +186,8 @@ are enforced, on every platform (see
 
 ### Private roots, pins, and client authentication
 
-- **Private CAs:** start from `RootCertStore::new()` (or extend `mozilla()` /
-  `native()?`) and call `add_der` or `add_pem`, which take one certificate, or
+- **Private CAs:** start from `RootCertStore::new()` (or extend `mozilla()` or
+  a store with the installed roots) and call `add_der` or `add_pem`, which take one certificate, or
   `add_all_pem` for every certificate in a PEM text. The last leaves out what
   cannot be an anchor, says what and why, and fails if nothing is left. An issuing v3 anchor must carry
   CA basic constraints and, if `keyUsage` is present, `keyCertSign`. An issuing
@@ -204,7 +226,10 @@ are enforced, on every platform (see
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
   certificates from `request.info().tls` or `Context::tls()`. Without a certificate in
   `roots` it is `tls::EmptyRoots`, also where clients may stay anonymous.
-  `Acceptor::replace` installs newer CRLs or other roots while the server runs. They count
+  CRLs, a verifier of yours and a fixed time of verification are set on the `ClientAuth` too. For
+  newer CRLs or other roots, change a clone of `config.client_auth()` with `crls(...)` or
+  `with_roots(...)?`, which keep the rest, and give the new configuration to
+  `Acceptor::replace` while the server runs. They count
   for handshakes that start later: existing TLS connections are not checked again or closed.
 - **Opt-outs for testing or aliases:** `dangerously_accept_invalid_hostnames()`,
   called on a `Trust` from any source, skips only the
@@ -213,7 +238,11 @@ are enforced, on every platform (see
   into SNI. `Trust::dangerously_accept_invalid_certificates()` disables peer
   verification altogether (the policy still checks the leaf key and handshake
   signature), and the exemption of names adds nothing to it. Settings that let a user
-  choose both have to decide which one is meant. `ClientPolicy::private()` forbids both opt-outs.
+  choose both have to decide which one is meant. `SoleVerifier::dangerously_trust(verifier)`
+  turns the same checks off and leaves the server to a verifier of yours alone. That one has to check
+  everything, the name included, for which it is told of no exemption, and any
+  `IssuerPolicy` of yours: the one of the `ClientPolicy` is not applied. `ClientPolicy::private()`
+  forbids all of these opt-outs.
 
 ### Key logs
 
@@ -257,7 +286,7 @@ Bind it to a `ReferenceName` with `with_server_name` to get the `ClientTarget` t
 Both `ClientConfig::with_alpn` and `ServerConfig::with_alpn` reuse the compiled policy. `with_alpn` holds the list to the rules of `build()`.
 `ClientConfig::with_runtime` replaces the requirement of the extended master secret, the source of
 randomness and the clock, for a driver that imposes its own on a configuration made by
-somebody else. Everything else is changed with `to_builder()` and built anew.
+somebody else. A `verification_time` that the trust fixes is no clock and stays. Everything else is changed with `to_builder()` and built anew.
 
 A `TlsPolicy` and its clones share one compiled configuration for all destinations. A setting that is
 changed on one of them gives that one a configuration of its own. The factory of `TlsPolicy::custom` is
@@ -270,8 +299,8 @@ Cargo unifies features across the whole dependency graph. Enabling
 `webpki-roots` or `native-roots` on `straumr-pki`, or on *any* crate that forwards them to it,
 adds that source to `RootCertStore::configured()`, which is what the default
 `TlsPolicy` uses in `straumr-http`, `straumr-proxy`, and `straumr-ws`. If you
-want a fixed trust store regardless of other dependencies, construct it with
-`RootCertStore::mozilla()`, `RootCertStore::native()`, or `RootCertStore::new()`
+want a fixed trust store regardless of other dependencies, take
+`RootCertStore::mozilla()`, or fill a `RootCertStore::new()` with a `RootPlan` or roots of your own,
 and pass it to `Trust::roots`, for `ClientConfig::builder` or `TlsPolicy::with_trust`.
 
 | Crate | Default features | Trust-related features |
@@ -623,11 +652,11 @@ still share the signature budget with path validation.
 - Use `issuer.crl(number, this_update, next_update)` to start a complete list.
   The issuer needs `cRLSign`. The application allocates the number from its
   persistent sequence. The list carries the issuer's key identifier.
-- **Beside unchecked trust:** `ConfigError::CrlsWithUncheckedTrust` refuses a nonempty `CrlStore` together
-  with `Trust::dangerously_accept_invalid_certificates()`, under which nobody would look at it.
+- **Where they go:** a client gives its `CrlStore` to `RootTrust::crls`, and a server to
+  `ClientAuth::crls`. No other trust would look at it.
 - **Private CRL stapling:** in TLS 1.3, two `straumr-tls` peers can staple a
   CRL to the leaf using a private extension. Enable `request_stapled_crl(true)`
-  on `ClientConfigBuilder`, and give the server a `ServerIdentity` with
+  on `RootTrust` or `SoleVerifier`, and give the server a `ServerIdentity` with
   `stapled_crl(der)?`. That rejects a CRL that a `CrlStore` does not admit or that lacks a
   `nextUpdate`. A client cannot refuse a staple as a `CrlStore` refuses what you configure. One that
   can be read names its issuer even without a valid number or with unreadable signature parameters. It
@@ -730,19 +759,18 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   limits, and stapled OCSP responses that vouch for their certificates (a stale
   or unverifiable one refuses). A path that breaks one of these rules is refused even
   if the OS tolerates it, and that is final as well.
-- **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):** when
-  using Windows/macOS `SystemTrust` or a custom `platform_verifier`, you cannot
-  also supply a nonempty CRL store, a pinned `verification_time`, a
-  second `certificate_verifier`, `request_stapled_crl(true)` when TLS 1.3 is
-  offered, or a certificate policy narrower than `public()` (`private()`,
-  `no_256_bit_authentication()`, or a higher `min_rsa_bits`). A custom
+- **Disallowed combinations (`ConfigError::PlatformVerifierConflict`):**
+  Windows/macOS `SystemTrust` and a custom `platform_verifier` cannot be held to
+  a certificate policy narrower than `public()` (`private()`,
+  `no_256_bit_authentication()`, or a higher `min_rsa_bits`). They have no place for
+  CRLs, a second verifier, a fixed time or a request for a stapled CRL. A custom
   `platform_verifier` also conflicts with a restricting `IssuerPolicy`, because
   it does not report its accepted path.
-- **Before the OS is asked:** the leaf is refused if it cannot be read, has a key outside the
-  policy, or does not have the profile or the name. After that a missing time is
-  `Error::NoVerificationTime` as the cause of `Error::VerifierUnavailable`, and so is, as a
-  `PlatformError`, a clock that is not between 1970 and the end of 9999. The limits on the chain
-  come last.
+- **Before the OS is asked:** the time comes first. Without one it is
+  `Error::NoVerificationTime`, as with the built-in verifier, and a clock that is not between
+  1970 and the end of 9999 is `Error::VerifierUnavailable` with a `PlatformError`. Then
+  the leaf is refused if it cannot be read, has a key outside the
+  policy, or does not have the profile or the name. The limits on the chain come last.
 - **Refusals vs. unavailable verifiers:** certificate faults report
   `Error::Certificate` (with `reason()`, `alert()`, and optional `position()`;
   platform-specific faults without a common reason use
@@ -781,7 +809,7 @@ many threads are busy with what, and every refusal.
 ### Custom checks with `CertificatePolicy`
 
 To add application-specific certificate checks beside built-in verification,
-implement `CertificateVerifier` and pass it to `certificate_verifier(...)`,
+implement `CertificateVerifier` and pass it to `certificate_verifier(...)` of `RootTrust` or `ClientAuth`,
 calling `PeerCertificates::verify_with(&policy)`. That re-evaluates the chain and its staples at
 the handshake's verification time against your `CertificatePolicy`, and can only
 refuse a peer that passed the preceding checks. The returned `VerifiedPath`

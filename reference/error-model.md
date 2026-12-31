@@ -85,11 +85,11 @@ return `straumr_host::deferred()`, also with time left. A wait that is cut short
 end, however often. The blocking WebSocket dial stream does
 the same for repeated yields, and the blocking WebSocket for a stream of the caller's that is
 always interrupted, whether it reads, writes, flushes or ends its output. How many make a turn is
-one number for all of them, `straumr_host::Budget::LIMIT`. This is an `Other` error recognized by
-`is_deferred`. Blocking TLS passes it through. Return control and resume on a later turn, since
+one number for all of them, `straumr_host::Budget::LIMIT`. This is an `Other` error with a mark. Blocking TLS passes it through. Return control and resume on a later turn, since
 retrying in place could run forever. The opening of a WebSocket owns its stream and has nothing to
 resume. A deferral ends it at once, with no look for a last answer of the server: as a timeout if its
 deadline has passed by then, and otherwise with `Resume::RestartOpening` and `InterruptionCause::Deferred`.
+If the opening was looking for the reason of a failed write, that failure is told in place of the deferral.
 No empty read or lack of room was observed. An exchange whose last look and retry are both
 inconclusive returns `Exchanged::Deferred`. Neither carries a timeout mark.
 
@@ -102,8 +102,19 @@ again. `TlsStream` does the same with what its transport says to a write, a flus
 close, and there `transport_error` finds it. A read that can be made again gives
 `WouldBlock` or `TimedOut`. Only on Unix is a `TimedOut` with a code of the system final for a read
 as well: the timeout of a socket is `WouldBlock` there, so the connection is dead, and the next read
-would pass that off as an ordinary end. `straumr_host::blocking_retry` decides it for the blocking
-drivers. An answer to one call alone
+would pass that off as an ordinary end.
+
+What an error lets the caller of a blocking stream do is decided in one place, `straumr_host::after_read`
+for a read and `after_write` for a write, a flush or the end of the output. Every driver matches their
+answers without a wildcard, and nobody asks for a kind or a mark by itself: a recall has the kind of a
+timeout, and news of a loss that of a stream that is not ready. The answer of a layer is given once. A
+layer that hands a suspended call on hands on the very error, with its mark. And a failure that is final to one
+interface stays final in the next: a polled stream that returns a deferral, a wait of an `exchange` that fails,
+or a block of ureq that is given up must not reach a blocking driver as leave to go on.
+`straumr_host::conclude` takes that leave from an error. The `blocking::Stream` of straumr-server has a
+contract of its own, in which a `TimedOut` ends a read too.
+
+An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
 
 `Interrupted` says nothing: not that anything moved, nor that there is no input or no room. It
@@ -190,14 +201,17 @@ an end marks nothing, since nothing can have ended by it.
 A transport can also end a read for a reason that has nothing to do with the peer, as that same
 stream does once when its server stops. It says `straumr_host::recalled`, a `TimedOut` with a mark
 of its own, and says it before it looks for input, or a peer that never stops sending could keep
-it back. So nobody may take it for silence. The blocking WebSocket returns it to its caller from
+it back. So nobody may take it for silence, nor end the input over it after output was lost, nor send
+anything before the caller has heard. The opening of a WebSocket tells of it before its own deadline and before a
+failed write, though it has nothing to resume. Only a server that has refused a client already returns the refusal. The
+blocking WebSocket returns it to its caller from
 wherever it was reading, without a word to its timers, and finds what is due with its next read.
 
 Polled code makes an interrupted call again too, but only so often in one poll. Then it wakes its
 task and gives `Pending`, or a stream that is always interrupted would keep the timers of
 that thread from running. The TLS and HTTP drivers and the openings of WebSockets count that
 themselves. `straumr_host::poll_again` does it with the first interruption, and `poll_stream` in
-addition what is said below of timeouts. Such a `Pending` is a yield, and whoever concludes something from
+addition makes every other error final. Such a `Pending` is a yield, and whoever concludes something from
 a stream that has nothing keeps the two apart. `TlsStream` does not report lost output after a yield
 alone, as it does once there is nothing more to read, and an HTTP/1.1 connection sends its next request only after a read
 that found nothing, or what lay there already would pass for the answer. It waits for such a read without a limit
@@ -330,7 +344,8 @@ work with the configuration it was given, such as the ureq connector. So roots t
 certificate are refused where they are handed over, and not by the first peer, whom that would
 blame. Whoever has settings and no roots yet can have the settings checked, and gets no
 configuration. What is left for
-`Connection::client` is a missing server name and a failure of the entropy source, and
+`Connection::client` is a failure of the entropy source, since a missing server name is refused where the
+configuration is bound to its server (`ConfigError::NameRequired`), and
 `Connection::server` cannot fail.
 
 An alert is all that a peer says, and nobody guesses the reason behind it. Whoever finds
@@ -358,7 +373,8 @@ reason, its position in the chain and its alert are settled where the fault is f
 A signature that does not verify is one reason. The `x509::Error` behind it has what the verification
 found, also that the signature could not be decoded, where the algorithm tells that apart. That holds for certificates, for OCSP responses and for the
 certificates of their responders. A system or another verifier may give no cause.
-Positions are evidence from one attempted path. A verifier that could not check gives
+Positions are evidence from one attempted path. Without a time nothing can be judged, by this crate or by the system, and both give
+`NoVerificationTime` before they look at the certificate. A verifier that could not check gives
 `VerifierUnavailable`, which is no certificate error and is sent as `internal_error`. The
 alert alone does not tell the two apart: a refusal that chose a closure alert is sent as
 `internal_error` too, and stays a refusal.
@@ -414,7 +430,8 @@ In straumr-http-core that is an `OverLimit`, for both versions of HTTP. It is ma
 that were in effect, and has the setting (`LimitKind`), its number and the status of a refusal. Its text
 for the peer has neither the setting nor the number. `HttpRule` and `Rejection` pass it on, and the
 server keeps it apart from `Malformed`. What the caller did is no limit of
-the peer's: a slice with too few places for the fields is `ParseError::FewSlots`. A setting that is out of
+the peer's: a slice with too few places for the fields is `ParseError::FewSlots`, and input
+without the bytes that a decoder told the caller to keep is `ParseError::ShortInput`. A setting that is out of
 range is refused with an `InvalidLimit` and never changed in silence.
 A few are fixed, and a server can lower the number of streams.
 In straumr-tls it is `tls::Error::Limit`, and `TlsLimit` names the bound. What a peer did to reach one of ours need not be

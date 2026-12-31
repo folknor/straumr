@@ -481,7 +481,7 @@ name = "crypto-token-kernels-import-no-intrinsics"
 pattern = '\b(?:core|std)\s*::\s*arch\b'
 except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused_x86.rs", "crates/straumr-crypto/src/cipher/gcm/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
+paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused/x86.rs", "crates/straumr-crypto/src/cipher/gcm/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
 region = "code"
 message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 
@@ -640,6 +640,19 @@ region = "code"
 test_code = "skip"
 message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on drop"
 
+# A digest or a tag that is secret is written into its guard. Wrapped once it is there, it has
+# been in a plain array that nothing wipes. This finds the direct form only: a value that goes
+# through a variable or a function first is not seen.
+[[textlint]]
+name = "secret-digest-rewrap"
+pattern = '\bZeroizing(?:::<[^()]*>)?::(?:new|from)\((?:[^();]|\([^()]*\))*?\b(?:digest|finalize|into_public|sha[13]\w*|sha256|sha384|sha512)\('
+require_live_paths = true
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-proxy/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "use digest_secret, finalize_secret or into_secret, which never hold the secret in a plain array"
+
 [[textlint]]
 name = "bignum-limbs-owner"
 pattern = '\bVec(?:::)?<(?:Limb|u64)>|\bvec!\[\s*0(?:_?u64|\s+as\s+Limb)?\s*;'
@@ -735,7 +748,7 @@ message = "take the trust from test_trust in crates/straumr-test-support/src/mac
 # Feature unification can make configured read the installed roots too.
 [[textlint]]
 name = "test-trust-owner-roots"
-pattern = '\bRootCertStore::(?:native|configured)\b|\badd_native_roots(?:_reporting)?\('
+pattern = '\bRootCertStore::configured(?:_loader)?\b|\bRootPlan::from_env\b'
 require_live_paths = true
 paths = ["crates/**/*.rs"]
 region = "code"
@@ -1890,6 +1903,19 @@ region = "string"
 test_code = "skip"
 message = "use CONTINUE_EXPECTATION or is_continue of straumr_http_core::fields"
 
+# A range that is not in the bytes is a bug of ours in the parsers. Read as no bytes, as all
+# of them or as a default it becomes a message that nobody sent. An index panics there. What a
+# peer can cause is checked and named with an error. A cut to a length is a `min`.
+[[textlint]]
+name = "http-core-no-range-fallback"
+pattern = '\.get(?:_mut)?\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\.\.(?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*\.(?:unwrap_or|map_or)\w*\('
+require_live_paths = true
+paths = ["crates/straumr-http-core/src/**/*.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "index the range, or return an error if a peer or a caller can cause it"
+
 # A request line and a field line are put together from parts in one place, so what is
 # between the parts cannot differ. A line that is constant is written out where it is sent.
 # The handshake of straumr-ws takes names and values from the application, and the writers
@@ -2239,7 +2265,7 @@ require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-pki/src/roots/**/*.rs","crates/straumr-pki/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
 region = "code"
 test_code = "skip"
-message = "keep native locations in roots/native, OSStatus codes in system/macos/decision.rs and budgets in limits.rs"
+message = "keep native locations in roots/installed, OSStatus codes in system/macos/decision.rs and budgets in limits.rs"
 
 [[textlint]]
 name = "crypto-kernel-tuning-owner"
