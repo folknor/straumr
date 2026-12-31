@@ -152,8 +152,7 @@ impl Names {
                 Entry::Failed(at) => (at, pause),
                 Entry::Asked(_) => return false,
             };
-            now.saturating_duration_since(*at)
-                .is_none_or(|age| straumr_base::time::Timeout::After(age) >= lasts)
+            !crate::work::is_fresh(*at, now, lasts)
         });
         let old: Vec<_> = old.map(|(host, _)| host.clone()).collect();
         for host in old {

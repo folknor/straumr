@@ -178,7 +178,10 @@ unsafe extern "system" fn completed(
     }
 }
 
-/// An asynchronous session. WinHTTP keeps its PAC cache there.
+/// An asynchronous session. WinHTTP keeps its PAC cache there, and another session is the way
+/// to be rid of that. The service that it can share with the whole machine looks again by itself
+/// when the address of the machine changes. `WinHttpResetAutoProxy` would reset that for everybody,
+/// and does nothing when it is called twice in half a minute, so it is not used.
 pub(crate) struct Session {
     handle: Handle,
 }

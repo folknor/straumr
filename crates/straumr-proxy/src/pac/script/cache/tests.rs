@@ -49,6 +49,7 @@ fn discovery_clock_is_called_outside_the_script_cache_lock() {
         crate::PacTuning::default(),
         HelperEnvironment::process(),
         TlsPolicy::default(),
+        NetworkChanges::default(),
     ));
     place.set(Arc::downgrade(&cache)).unwrap();
     let _entry = cache.entry(&Source::Detect).unwrap();
@@ -93,11 +94,10 @@ fn a_foreign_error_is_dropped_without_the_lock() {
         let discovery = source.discovery();
         let load = move |_: &Cutoff| Judged {
             generation: Default::default(),
-            retention: Retention::Keep,
             discovery,
             loaded,
         };
-        block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
+        block_on(cache.join(&entry, &Runner::Caller, &mut time, load)).unwrap();
     };
     // By its age.
     fill(&Source::Detect, failure());
@@ -140,11 +140,12 @@ fn script_cache_distinguishes_sources_and_bounds_entries() {
         let mut time = Allowance::new(Arc::clone(&cache.runtime.clock), timeout);
         let entry = cache.entry(&key).unwrap();
         block_on(
-            entry.join(&Runner::Caller, &mut time, move |_: &Cutoff| Judged {
-                generation: Default::default(),
-                retention: Retention::Keep,
-                discovery: crate::PacDiscovery::Named,
-                loaded: Loaded::failed(Cause::Fetch(Fetch::Location)),
+            cache.join(&entry, &Runner::Caller, &mut time, move |_: &Cutoff| {
+                Judged {
+                    generation: Default::default(),
+                    discovery: crate::PacDiscovery::Named,
+                    loaded: Loaded::failed(Cause::Fetch(Fetch::Location)),
+                }
             }),
         )
         .unwrap();
@@ -455,6 +456,7 @@ fn cache(clock: Arc<dyn straumr_base::time::Clock>) -> Cache {
         crate::PacTuning::default(),
         HelperEnvironment::process(),
         TlsPolicy::default(),
+        NetworkChanges::default(),
     )
 }
 fn within(time: Duration) -> (Cutoff, Runtime) {
@@ -478,14 +480,17 @@ fn a_failure_in_a_hurry_is_not_kept() {
     for (budget, kept) in [(Budget::Shortened, false), (Budget::Whole, true)] {
         let entry = cache.entry(&source).unwrap();
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
+        if budget == Budget::Shortened {
+            spend_a_second(&clock, &mut time);
+        }
+        assert_eq!(time.available(), budget);
         let discovery = source.discovery();
         let load = move |_: &Cutoff| Judged {
             generation: Default::default(),
             discovery,
-            retention: Says::Time.retention(budget),
             loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)),
         };
-        block_on(entry.join(&Runner::Caller, &mut time, load)).unwrap();
+        block_on(cache.join(&entry, &Runner::Caller, &mut time, load)).unwrap();
         drop(entry);
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         assert_eq!(time.available(), Budget::Whole);
@@ -567,15 +572,23 @@ fn a_failure_in_a_hurry_is_not_kept() {
     ] {
         assert_eq!(why.says(), says, "{why:?}");
         let failed = Loaded::failed(why);
+        let kept = |budget| {
+            let said = failed.says().unwrap();
+            said.lasts(budget, Timeout::Off) == Timeout::Off
+        };
+        assert_eq!(kept(Budget::Shortened), says == Says::Source);
         assert_eq!(
-            failed.retention(Budget::Shortened) == Retention::Keep,
-            says == Says::Source
-        );
-        assert_eq!(
-            failed.retention(Budget::Whole) == Retention::Keep,
+            kept(Budget::Whole),
             matches!(says, Says::Source | Says::Time)
         );
     }
+}
+/// As the read of the settings does it.
+fn spend_a_second(clock: &Arc<HandClock>, time: &mut Allowance) {
+    let other = Arc::new(Flight::default());
+    let pass = Arc::clone(clock);
+    let work = move |_: &Cutoff| pass.advance(Duration::from_secs(1));
+    block_on(other.join(&Runner::Caller, time, work)).unwrap();
 }
 
 /// A caller that had spent most of its time starts the load, and one with all of its
@@ -599,18 +612,11 @@ fn a_shared_load_is_judged_by_the_time_of_who_began_it() {
         let source = Source::Location(crate::ScriptLocation::from(
             format!("http://{}/silent", server.address()).as_str(),
         ));
-        let spent = |time: &mut Allowance| {
-            // As the read of the settings does it.
-            let other = Arc::new(Flight::default());
-            let pass = Arc::clone(&clock);
-            let work = move |_: &Cutoff| pass.advance(Duration::from_secs(1));
-            block_on(other.join(&Runner::Caller, time, work)).unwrap();
-        };
         let ask = |whole: bool| {
             let (cache, source, target) = (Arc::clone(&cache), source.clone(), target.clone());
             let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
             if !whole {
-                spent(&mut time);
+                spend_a_second(&clock, &mut time);
             }
             thread::spawn(move || {
                 let pool = Runner::apart();
@@ -771,41 +777,114 @@ fn a_network_change_detaches_pending_and_completed_loads() {
         Source::Location("http://proxy.test/script".into()),
     ] {
         let old = cache.entry(&source).unwrap();
-        cache.invalidate();
+        cache.network.advance();
         let fresh = cache.entry(&source).unwrap();
         assert!(!Arc::ptr_eq(&old, &fresh));
         for flight in [&fresh, &old] {
             let mut time = Allowance::new(clock.handle(), Timeout::Off);
             let discovery = source.discovery();
-            block_on(flight.join(&Runner::Caller, &mut time, move |_| Judged {
-                generation: Default::default(),
-                discovery,
-                loaded: Loaded::Absent,
-                retention: Retention::Keep,
-            }))
+            block_on(
+                cache.join(flight, &Runner::Caller, &mut time, move |_| Judged {
+                    generation: Default::default(),
+                    discovery,
+                    loaded: Loaded::Absent,
+                }),
+            )
             .unwrap();
         }
         assert!(Arc::ptr_eq(&fresh, &cache.entry(&source).unwrap()));
-        cache.invalidate();
+        cache.network.advance();
         assert!(!Arc::ptr_eq(&fresh, &cache.entry(&source).unwrap()));
     }
+}
+
+/// A script has a thread, and its cache may never be asked again. One that was made for another
+/// TLS policy has the same network.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn a_network_change_ends_the_scripts_of_every_policy_at_once() {
+    let resolver = crate::Resolver::pac_url("http://pac.test/");
+    let other = resolver.with_pac_tls(TlsPolicy::default());
+    let engines = [&resolver, &other].map(|r| r.engine().unwrap());
+    assert!(!Arc::ptr_eq(engines[0], engines[1]));
+    let fill = || {
+        engines.map(|engine| {
+            engine.searched(None);
+            engine.scripts.entries.lock().len()
+        })
+    };
+    for changes in [&resolver, &other] {
+        assert_eq!(fill(), [1, 1]);
+        changes.network_changed();
+        assert!(engines.iter().all(|e| e.scripts.entries.lock().is_empty()));
+    }
+    // What is of this network stays.
+    assert_eq!(fill(), [1, 1]);
+    for engine in engines {
+        engine.retire();
+    }
+    assert!(engines.iter().all(|e| e.scripts.entries.lock().len() == 1));
+}
+
+/// The entry is gone by then, and with it all that is known of the load but by this thread.
+#[test]
+fn a_load_does_not_begin_itself_on_another_network() {
+    let clock = HandClock::new();
+    let cache = Arc::new(cache(clock.handle()));
+    let entry = cache.entry(&Source::Detect).unwrap();
+    let own = Arc::clone(&cache);
+    let time = Allowance::new(clock.handle(), SCRIPT_TIME);
+    let mut nested = time.clone();
+    let absent = || Judged {
+        generation: Default::default(),
+        discovery: crate::PacDiscovery::Wpad(None),
+        loaded: Loaded::Absent,
+    };
+    let load = move |_: &Cutoff| {
+        own.network.advance();
+        own.retire();
+        let again = own.entry(&Source::Detect).unwrap();
+        let refused = own.join(&again, &Runner::Caller, &mut nested, move |_| absent());
+        assert!(matches!(block_on(refused), Err(NotRun::NoPlace)));
+        // Another script is another matter.
+        let other = own
+            .entry(&Source::Location("http://other.test/".into()))
+            .unwrap();
+        let loads = own.join(&other, &Runner::Caller, &mut nested, move |_| absent());
+        assert!(block_on(loads).is_ok());
+        absent()
+    };
+    assert!(block_on(cache.join(&entry, &Runner::Caller, &mut time.clone(), load)).is_ok());
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn portable_runtime_inputs_survive_cache_replacement() {
-    let mut tuning = crate::PacTuning::default();
+    let mut tuning = crate::PacTuning {
+        script_ttl: Timeout::Off,
+        ..Default::default()
+    };
+    tuning.script.dns_ttl = Timeout::Off;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
     tuning.script.inputs = crate::PacInputs::default()
         .dates(|| 946684800000, |_| 0)
-        .dns(|_| Ok(vec!["192.0.2.7".parse().unwrap()]))
+        .dns(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec!["192.0.2.7".parse().unwrap()])
+        })
         .probe(|peer| Ok(peer.is_ipv4().then_some("192.0.2.9".parse().unwrap())));
     let resolver=crate::Resolver::builder().pac_tuning(tuning).pac_script(
         "function FindProxyForURL(u,h){ if (new Date().getUTCFullYear()===2000 && dnsResolve(h)==='192.0.2.7' && myIpAddress()==='192.0.2.9') return 'DIRECT'; throw 1; }"
     );
     let target = Target::parse("http://private.test").unwrap();
-    for _ in 0..2 {
-        assert_eq!(resolver.lookup(&target).unwrap(), [crate::Route::Direct]);
-        resolver.invalidate_network();
+    // The names are of the network too.
+    for networks in 1..=2 {
+        for _ in 0..2 {
+            assert_eq!(resolver.lookup(&target).unwrap(), [crate::Route::Direct]);
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), networks);
+        }
+        resolver.network_changed();
     }
 }
 

@@ -9,6 +9,7 @@ use crate::{
     error::RouteResult as Result,
     forward::{Forward, Mode},
     logins::{Key, Logins, Permit},
+    network_change::{NetworkChanges, PerNetwork},
     socket::Driver,
     unclaimed::Unclaimed,
     work::grant::Helped,
@@ -128,15 +129,21 @@ type Connected<T> = std::result::Result<T, ConnectError>;
 struct Shared {
     clock: Arc<dyn Clock>,
     logins: Logins,
-    down: DownList,
+    down: PerNetwork<DownList>,
 }
 impl Shared {
-    fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
+    fn new(clock: Arc<dyn Clock>, network: NetworkChanges) -> Arc<Self> {
         Arc::new(Self {
             logins: Logins::new(Arc::clone(&clock)),
-            down: DownList::new(Arc::clone(&clock)),
+            down: PerNetwork::new(network),
             clock,
         })
+    }
+    /// What is known of proxies on this network. Whoever tries some has the same list from
+    /// before the first until the last is over, so nothing that was seen on one network is
+    /// held against a proxy, or forgiven it, on the next.
+    fn down(&self) -> DownList {
+        self.down.get(|| DownList::new(Arc::clone(&self.clock)))
     }
 }
 
@@ -144,7 +151,7 @@ impl Shared {
 ///
 /// Make one and share it between clients and between reconnects. It remembers which
 /// logins were refused until [`Self::clear_refusal`] or [`Self::clear_refusals`],
-/// and which proxies are down.
+/// and which proxies are down, until [`Resolver::network_changed`].
 /// Clones have that memory in common. With one made anew for each attempt, a wrong
 /// password goes out every time, which can lock the account.
 ///
@@ -449,6 +456,7 @@ impl ProxyConnector {
     }
 
     fn on(resolver: Resolver, lists: Arc<dyn Clock>, clock: Option<Arc<dyn Clock>>) -> Self {
+        let shared = Shared::new(lists, resolver.network().clone());
         Self {
             clock,
             resolver,
@@ -471,7 +479,7 @@ impl ProxyConnector {
             provider: None,
             observer: None,
             network: Arc::new(SystemNetwork),
-            shared: Shared::new(lists),
+            shared,
             overrides: Overrides::default(),
         }
     }
@@ -484,7 +492,10 @@ impl ProxyConnector {
     pub fn with_network(mut self, network: Arc<dyn Network>) -> Self {
         self.overrides.network = true;
         self.network = network;
-        self.shared = Shared::new(Arc::clone(&self.shared.clock));
+        self.shared = Shared::new(
+            Arc::clone(&self.shared.clock),
+            self.resolver.network().clone(),
+        );
         self
     }
     /// Supplies entropy for tunnel and forwarding Digest authentication.
@@ -673,7 +684,7 @@ impl ProxyConnector {
     ) -> Connected<()> {
         let routes = self.find(target, &end, limit, None).await?;
         let asked = Self::asked(target, address).map_err(ConnectError::lookup)?;
-        let (_, order) = self.ordered(&asked, &routes, mode, end.left());
+        let (_, _, order) = self.ordered(&asked, &routes, mode, end.left());
         search::check(order, |choice, p| {
             // With no block to explain, a tunnel check need not call a
             // stateful provider that would otherwise see only the dial.
@@ -695,15 +706,15 @@ impl ProxyConnector {
         routes: &'a [Route],
         mode: Mode,
         left: straumr_base::time::Remaining,
-    ) -> (Reader, Vec<Candidate<'a>>) {
-        let down = &self.shared.down;
+    ) -> (DownList, Reader, Vec<Candidate<'a>>) {
+        let down = self.shared.down();
         let reader = self.reader(left, routes);
         let ordered = down.has_winners(asked, reader);
         let mut order = Candidate::list(routes, mode, |_, p, choice| {
             ordered && choice.tunnels(self, p)
         });
         down.order(asked, &mut order, reader);
-        (reader, order)
+        (down, reader, order)
     }
 
     /// `left` is for all of `routes`.
@@ -880,8 +891,8 @@ impl ProxyConnector {
     ) -> Connected<F::Opened> {
         let asked = Self::asked(target, address)
             .map_err(|e| SelectionFailure::Lookup(e).report(Some(means.context.connection())))?;
-        let (reader, order) = self.ordered(&asked, routes, plan.mode, plan.end.left());
-        let search = Search::<F>::new(self, &asked, &means, &plan, reader, order);
+        let (down, reader, order) = self.ordered(&asked, routes, plan.mode, plan.end.left());
+        let search = Search::<F>::new(self, &asked, &means, &plan, (down, reader), order);
         search.run().await
     }
 
@@ -1052,6 +1063,56 @@ mod tests {
         assert_eq!(heard.load(SeqCst), 1);
     }
 
+    /// What was seen before the change is held against a proxy, or forgiven it, only for those
+    /// who began before it.
+    #[test]
+    fn a_network_change_begins_the_memory_of_proxies_anew() {
+        let proxy = Proxy::parse("p.test").unwrap();
+        let resolver = Resolver::direct();
+        let connector = ProxyConnector::new(resolver.clone()).with_network(Arc::new(SystemNetwork));
+        let reader = connector.reader(connector.timeout.budget(), &[Route::Direct]);
+        let before = connector.shared.down();
+        assert!(before.failed(&proxy, reader));
+        assert!(connector.clone().shared.down().holds(&proxy));
+        resolver.network_changed();
+        let after = connector.shared.down();
+        assert!(before.holds(&proxy) && !after.holds(&proxy));
+        assert!(after.failed(&proxy, reader));
+        before.answered(&proxy);
+        assert!(!before.holds(&proxy) && after.holds(&proxy));
+        assert!(connector.shared.down().holds(&proxy));
+    }
+
+    /// The second proxy is dialled after the change and belongs to the same search.
+    #[test]
+    fn a_search_keeps_its_memory_across_a_network_change() {
+        use network::{Dial, Dialling, Looking, Lookup};
+        struct Changes(Resolver);
+        impl Network for Changes {
+            fn lookup(&self, _: Lookup) -> Looking {
+                panic!("an address needs no lookup")
+            }
+            fn connect(&self, _: Dial) -> Dialling {
+                self.0.network_changed();
+                let refused = std::io::ErrorKind::ConnectionRefused.into();
+                Dialling::local(async move {
+                    Err(straumr_dial::socket::DialError::Unreachable(refused))
+                })
+            }
+        }
+        let proxies = ["10.0.0.1", "10.0.0.2"].map(|p| Proxy::parse(p).unwrap());
+        let resolver = Resolver::routes(proxies.iter().cloned().map(Route::Proxy).collect());
+        let connector =
+            ProxyConnector::new(resolver.clone()).with_network(Arc::new(Changes(resolver)));
+        let before = connector.shared.down();
+        let target = Target::parse("http://o.example/").unwrap();
+        assert!(future::block_on(connector.connect(&target)).is_err());
+        let after = connector.shared.down();
+        for proxy in &proxies {
+            assert!(before.holds(proxy) && !after.holds(proxy));
+        }
+    }
+
     #[test]
     fn check_observes_the_lookup_deadline() {
         let connector = ProxyConnector::new(Resolver::direct())
@@ -1080,7 +1141,7 @@ mod tests {
         let c = ProxyConnector::new_with_clock(Resolver::routes(routes.clone()), clock.handle());
         let reader = c.reader(c.timeout.budget(), &routes);
         c.shared
-            .down
+            .down()
             .opened(&target, &winner, [(&first, ())].into_iter(), reader);
         let http = crate::HttpConnector::new(c.clone()).forward_http();
         let mut request = straumr_dial::Target {
@@ -1298,7 +1359,7 @@ mod tests {
                 failed.error,
                 Error::Handshake(H::Unsupported(crate::Incompatibility::Ipv6ThroughSocks4))
             ));
-            assert!(!connector.shared.down.holds(&proxy));
+            assert!(!connector.shared.down().holds(&proxy));
         }
     }
 
@@ -1370,7 +1431,7 @@ mod tests {
             // The next route would have been tried if there was time for it.
             let retried = |e: ConnectError| e.route().is_none() && e.others().len() == 1;
             let untried = opened.err().is_some_and(retried) && tried == 0;
-            assert!(!untried || !c.shared.down.holds(&proxy), "{at}");
+            assert!(!untried || !c.shared.down().holds(&proxy), "{at}");
             untried
         });
         assert!(untried, "the time never ended between the two addresses");

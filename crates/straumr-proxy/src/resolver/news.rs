@@ -3,6 +3,7 @@ use super::Snapshot;
 use crate::model::{
     ProxyBypassList, ProxySettingsFailure as Failure, ProxySettingsNews, ProxySettingsOrigin,
 };
+use crate::network_change::NetworkCount;
 use crate::telemetry::Event;
 use crate::tuning::news::{CAUSES, QUEUED};
 use crate::{LookupError as Error, SystemSettings};
@@ -26,8 +27,11 @@ struct Known {
     /// The ways in which reading them has failed since then.
     failures: Vec<(ProxySettingsOrigin, Failure)>,
     reads: u64,
-    /// Up to this read the results are there for everybody.
+    /// Up to this read a logger that hears of it can ask for the settings without waiting for
+    /// that one: its result is there, or a change of the network has put another read in its place.
     published: u64,
+    /// The last one that settings were read on.
+    network: NetworkCount,
     /// Each with its read.
     queue: Inbox,
 }
@@ -71,21 +75,34 @@ fn summary(settings: Option<&Snapshot>) -> crate::model::ProxySettingsState {
 }
 
 impl News {
-    /// By whoever has the turn to read, before anybody else can read again. Nothing is
+    /// By whoever has the turn to read, before anybody else can read again on this network.
+    /// Nothing is
     /// reported here: that can take long or ask for these settings, as when a logger uses
     /// this resolver. The number is for [`Self::deliver`], once the result is there.
+    ///
+    /// A read that a change of the network has overtaken can end after those that came later. It
+    /// has no number then: what it found is no news, and that it is over says nothing of theirs.
+    /// What happened during it is told all the same.
     pub(super) fn read(
         &self,
+        network: NetworkCount,
         events: &straumr_diagnostics::PendingEvents,
         result: Result<Option<&Snapshot>, &Error>,
-    ) -> u64 {
+    ) -> Option<u64> {
         let mut known = self.known.lock();
         let known = &mut *known;
-        known.reads += 1;
+        let overtaken = network < known.network;
+        if !overtaken {
+            known.network = network;
+            known.reads += 1;
+        }
         let read = known.reads;
         // A helper can fail on every read even when the settings never change.
         for event in events.iter() {
             known.queue.0.push((read, event.clone()));
+        }
+        if overtaken {
+            return None;
         }
         let settings = match result {
             Ok(settings) => settings,
@@ -94,14 +111,14 @@ impl News {
                 if !known.failures.contains(&failure) {
                     if known.failures.len() == CAUSES {
                         known.queue.0.omit(straumr_diagnostics::Level::Warn);
-                        return read;
+                        return Some(read);
                     }
                     known.failures.push(failure);
                     let (origin, cause) = failure;
                     let event = Event::ProxySettingsReadFailed { origin, cause };
                     known.queue.0.push((read, Report::new(event)));
                 }
-                return read;
+                return Some(read);
             }
         };
         let failed = !std::mem::take(&mut known.failures).is_empty();
@@ -111,7 +128,7 @@ impl News {
             None => ProxySettingsNews::First,
             Some(_) if !same => ProxySettingsNews::Changed,
             Some(_) if failed => ProxySettingsNews::Recovered,
-            Some(_) => return read,
+            Some(_) => return Some(read),
         };
         let event = Event::ProxySettingsRead {
             news,
@@ -119,7 +136,7 @@ impl News {
         };
         known.queue.0.push((read, Report::new(event)));
         if same {
-            return read;
+            return Some(read);
         }
         if let Some(new) = settings.and_then(|s| s.settings.rules().ok())
             && !new.bypass.skipped().is_empty()
@@ -134,14 +151,15 @@ impl News {
             }
         }
         known.settings = Some(settings.map(|s| Arc::clone(&s.settings)));
-        read
+        Some(read)
     }
 
     /// The result of this read is there. Report what there is up to it, or leave that to
-    /// whoever is at it. Nobody reports what comes of a read that is not over: a logger that
-    /// asks for the settings would wait for that one.
-    pub(super) fn deliver(&self, read: u64) {
-        {
+    /// whoever is at it. Nobody reports what comes of a read that a logger could come to wait for
+    /// when it asks for the settings: one that is not over, unless a change of the network has put
+    /// another in its place.
+    pub(super) fn deliver(&self, read: Option<u64>) {
+        if let Some(read) = read {
             let mut known = self.known.lock();
             known.published = known.published.max(read);
         }
@@ -203,7 +221,7 @@ mod tests {
             Default::default(),
         );
         for _ in 0..2 {
-            news.read(&Default::default(), Ok(Some(&s)));
+            news.read(Default::default(), &Default::default(), Ok(Some(&s)));
         }
         let known = news.known.lock();
         assert_eq!(known.queue.0.entries().len(), 1);
@@ -265,18 +283,22 @@ mod tests {
     fn a_stalled_reporter_keeps_bounded_news() {
         let news = News::default();
         let turn = news.reporting.try_lock().unwrap();
-        let mut last = 0;
+        let mut last = None;
         for _ in 0..1000 {
-            let failure = news.read(&Default::default(), Err(&Error::MissingEngine));
+            let failure = news.read(
+                Default::default(),
+                &Default::default(),
+                Err(&Error::MissingEngine),
+            );
             news.deliver(failure);
-            last = news.read(&Default::default(), Ok(None));
+            last = news.read(Default::default(), &Default::default(), Ok(None));
             news.deliver(last);
         }
         {
             let known = news.known.lock();
             assert_eq!(known.queue.0.entries().len(), QUEUED);
             assert_eq!(known.queue.0.omitted(), 2000 - QUEUED);
-            assert_eq!(known.reads, last);
+            assert_eq!(Some(known.reads), last);
         }
         drop(turn);
         news.deliver(last);
@@ -288,23 +310,66 @@ mod tests {
     fn a_read_that_is_not_over_is_not_told_of() {
         let news = News::default();
         let waiting = || news.known.lock().queue.0.entries().len();
-        let first = news.read(&Default::default(), Ok(None));
+        let first = news.read(Default::default(), &Default::default(), Ok(None));
         assert_eq!(waiting(), 1);
-        let second = news.read(&Default::default(), Err(&Error::MissingEngine));
+        let second = news.read(
+            Default::default(),
+            &Default::default(),
+            Err(&Error::MissingEngine),
+        );
         news.deliver(first);
         assert_eq!(waiting(), 1);
         // The one after it is over sooner, and takes it along.
-        let third = news.read(&Default::default(), Ok(None));
+        let third = news.read(Default::default(), &Default::default(), Ok(None));
         news.deliver(third);
         assert_eq!(waiting(), 0);
         news.deliver(second);
         // Somebody else is at it.
         let reporting = news.reporting.try_lock();
-        let fourth = news.read(&Default::default(), Err(&Error::MissingEngine));
+        let fourth = news.read(
+            Default::default(),
+            &Default::default(),
+            Err(&Error::MissingEngine),
+        );
         news.deliver(fourth);
         assert_eq!(waiting(), 1);
         drop(reporting);
         news.deliver(fourth);
         assert_eq!(waiting(), 0);
+    }
+
+    /// It ends last and says what was so on the network before.
+    #[test]
+    fn a_read_that_was_overtaken_is_no_news() {
+        let news = News::default();
+        let changes = crate::network_change::NetworkChanges::default();
+        let before = changes.count();
+        changes.advance();
+        let ((), of_reader) = straumr_diagnostics::gather(|| {
+            straumr_diagnostics::report!(Event::ProxySettingsReadFailed {
+                origin: Origin::Application.into(),
+                cause: Failure::ReaderCapacity,
+            });
+        });
+        let latest = news.read(changes.count(), &Default::default(), Ok(None));
+        for result in [Err(&Error::MissingEngine), Ok(None)] {
+            let late = news.read(before, &of_reader, result);
+            assert_eq!(late, None);
+            // The later one has no result yet, and nobody is told of it.
+            news.deliver(late);
+        }
+        {
+            let known = news.known.lock();
+            assert_eq!((known.published, known.queue.0.entries().len()), (0, 3));
+            assert!(known.failures.is_empty() && known.settings == Some(None));
+        }
+        news.deliver(latest);
+        let is_empty = || news.known.lock().queue.0.entries().is_empty();
+        assert!(is_empty());
+        // Nobody may come after it to tell what happened during it.
+        let late = news.read(before, &of_reader, Ok(None));
+        assert!(!is_empty());
+        news.deliver(late);
+        assert!(is_empty());
     }
 }

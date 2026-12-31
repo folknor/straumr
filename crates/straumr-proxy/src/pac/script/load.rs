@@ -1,10 +1,8 @@
-//! Interpret a source and decide which failures can be cached.
+//! Interpret a source and say what a failure to load it says.
 use super::{Runtime, Shared};
 use crate::{
-    LookupError as Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy,
-    pac::PortableSource as Source,
-    system::HelperEnvironment,
-    work::{Budget, Retention},
+    LookupError as Error, PacFailureCause as Cause, ScriptFailure, TlsPolicy, error::Says,
+    pac::PortableSource as Source, system::HelperEnvironment,
 };
 use std::sync::Arc;
 use straumr_base::time::Cutoff;
@@ -14,7 +12,6 @@ pub(super) mod discovery;
 pub(super) struct Judged {
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(super) generation: crate::pac::Generation,
-    pub(super) retention: Retention,
     pub(super) discovery: crate::PacDiscovery,
     pub(super) loaded: Loaded,
 }
@@ -34,10 +31,14 @@ impl Loaded {
         Self::Failed(Arc::new(why))
     }
 
-    pub(super) fn retention(&self, budget: Budget) -> Retention {
+    /// What it says that there is no script. A search that came to none and a server that
+    /// cannot be reached are found out about the network, however little time there was.
+    pub(super) fn says(&self) -> Option<Says> {
         match self {
-            Self::Failed(why) => why.says().retention(budget),
-            _ => Retention::Keep,
+            Self::Script(_) => None,
+            #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+            Self::Absent | Self::Unreachable(_) => Some(Says::Source),
+            Self::Failed(why) => Some(why.says()),
         }
     }
 }
@@ -64,7 +65,6 @@ pub(super) fn load_source(
     Judged {
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         generation: Default::default(),
-        retention: Retention::Keep,
         discovery: source.discovery(),
         loaded,
     }

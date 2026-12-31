@@ -18,6 +18,7 @@ mod http;
 mod input;
 mod locks;
 mod logins;
+mod network_change;
 mod pac;
 mod proxy;
 mod routing;

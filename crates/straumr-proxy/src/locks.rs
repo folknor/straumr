@@ -32,6 +32,10 @@ straumr_base::lock_classes! {
     Waiting: WaitingLock under [Term];
     /// The settings that were read last.
     Settings: SettingsLock under [];
+    /// What there is one of for each network. Nothing of others runs while it is held.
+    PerNetwork: PerNetworkLock under [];
+    /// The engines that a change of the network is told to.
+    Engines: EnginesLock under [];
     /// What there is to tell of the settings.
     News: NewsLock under [];
     /// The scripts that are kept.

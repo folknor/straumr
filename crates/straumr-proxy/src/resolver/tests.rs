@@ -1,7 +1,6 @@
 use super::*;
 use crate::Origin;
 use std::sync::Mutex;
-#[cfg(test)]
 use std::time::Duration;
 
 fn show(result: Result<Vec<Route>>) -> String {
@@ -264,6 +263,8 @@ fn environment_validation_and_loopback_defaults() {
 
 #[test]
 fn a_short_deadline_is_only_shared_with_the_current_readers() {
+    let ttl = straumr_base::time::Timeout::Off;
+    let once = straumr_base::time::Timeout::After(Duration::ZERO);
     for error in [
         Error::LookupCapacity,
         Error::SettingsThread(std::io::ErrorKind::WouldBlock.into()),
@@ -275,12 +276,12 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
     ] {
         let nested = Error::SystemRead(error.into());
         for budget in [Budget::Shortened, Budget::Whole] {
-            assert_eq!(nested.says().retention(budget), Retention::Retry);
+            assert_eq!(nested.says().lasts(budget, ttl), once);
         }
     }
     let late = Error::MacOsSettings(crate::NativeSettingsFailure::Deadline);
-    assert_eq!(late.says().retention(Budget::Shortened), Retention::Retry);
-    assert_eq!(late.says().retention(Budget::Whole), Retention::Keep);
+    assert_eq!(late.says().lasts(Budget::Shortened, ttl), once);
+    assert_eq!(late.says().lasts(Budget::Whole, ttl), ttl);
     let start = || crate::WorkerFailure::Start(std::io::Error::other("thread"));
     for here in [
         Error::KdeSettings {
@@ -292,7 +293,7 @@ fn a_short_deadline_is_only_shared_with_the_current_readers() {
             crate::NativePacFailure::Worker(start()),
         )),
     ] {
-        assert_eq!(here.says().retention(Budget::Whole), Retention::Retry);
+        assert_eq!(here.says().lasts(Budget::Whole, ttl), once);
     }
 }
 
@@ -447,6 +448,68 @@ fn system_read_failure_is_shared_and_expires() {
     clock.advance(crate::tuning::SETTINGS_FAILURE_TTL);
     assert!(resolver.settings().unwrap().is_none());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// Settings that were to be kept for good, or whose read has not ended, are read again. What
+/// comes of the read before is for those who waited for it.
+#[test]
+fn settings_are_read_again_on_another_network() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    let (began, begun) = std::sync::mpsc::channel();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let resolver = Resolver::builder()
+        .environment([("", ""); 0])
+        .refresh(straumr_base::time::Timeout::Off)
+        .settings(SettingsSource::reader(move |_| {
+            let read = 1 + count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if read == 1 {
+                began.send(()).unwrap();
+                hold.lock().unwrap().recv().unwrap();
+            }
+            let mut rules = crate::SystemRules::new(Origin::Application);
+            rules.proxies.http = Proxy::parse(&format!("p:{read}")).unwrap().into();
+            Ok(Some(rules.into()))
+        }))
+        .build();
+    let target = Target::parse("http://far.x/").unwrap();
+    let ask = || show(resolver.lookup(&target));
+    std::thread::scope(|scope| {
+        // Gone if this fails, so that the first read ends too.
+        let release = release;
+        let first = scope.spawn(ask);
+        begun.recv().unwrap();
+        resolver.network_changed();
+        assert_eq!(ask(), "http://p:2");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), "http://p:1");
+    });
+    assert_eq!(ask(), "http://p:2");
+    // A clone is the same resolver.
+    resolver.clone().network_changed();
+    assert_eq!([ask(), ask()], ["http://p:3", "http://p:3"]);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// It would read them inside of itself, and again there.
+#[test]
+fn a_reader_does_not_begin_itself_on_another_network() {
+    let own = Arc::new(std::sync::OnceLock::<std::sync::Weak<Inner>>::new());
+    let place = Arc::clone(&own);
+    let begun = std::sync::atomic::AtomicBool::new(false);
+    let resolver = Resolver::builder()
+        .environment([("", ""); 0])
+        .settings(SettingsSource::reader(move |_| {
+            assert!(!begun.swap(true, std::sync::atomic::Ordering::SeqCst));
+            let own = Resolver(place.get().unwrap().upgrade().unwrap());
+            own.network_changed();
+            assert!(matches!(own.settings(), Err(Error::LookupCapacity)));
+            Ok(None)
+        }))
+        .build();
+    own.set(Arc::downgrade(&resolver.0)).unwrap();
+    assert!(resolver.settings().unwrap().is_none());
 }
 
 /// Such a clock cannot wake a thread that waits for a program or a script.

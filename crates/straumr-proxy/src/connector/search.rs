@@ -22,7 +22,7 @@ use crate::telemetry::Event;
 use crate::{
     ConnectError, FailedRoute, Proxy, Route, RouteError as Error, Target,
     connector::network::Means,
-    down::{Mark, Reader},
+    down::{DownList, Mark, Reader},
     route::Way,
 };
 use std::{
@@ -157,6 +157,8 @@ pub(super) struct Search<'a, F: Service> {
     target: &'a Target,
     means: &'a Means,
     plan: &'a Plan,
+    /// Of the network that this began on, also if there is another one before the end.
+    down: DownList,
     reader: Reader,
     policy: Policy<'a>,
     running: Vec<Running<'a, F>>,
@@ -169,7 +171,7 @@ impl<'a, F: Service> Search<'a, F> {
         target: &'a Target,
         means: &'a Means,
         plan: &'a Plan,
-        reader: Reader,
+        (down, reader): (DownList, Reader),
         order: Vec<Candidate<'a>>,
     ) -> Self {
         Self {
@@ -177,6 +179,7 @@ impl<'a, F: Service> Search<'a, F> {
             target,
             means,
             plan,
+            down,
             reader,
             policy: Policy::new(order),
             running: Vec::new(),
@@ -278,7 +281,7 @@ impl<'a, F: Service> Search<'a, F> {
                 self.give_up(others);
                 let seen = Arc::new(AttemptProgress::new(
                     Arc::clone(&attempt),
-                    self.connector.shared.down.clone(),
+                    self.down.clone(),
                     proxy.clone(),
                     place,
                     target,
@@ -328,8 +331,7 @@ impl<'a, F: Service> Search<'a, F> {
             let slower = self.unanswered.iter();
             let slower = slower.filter(|(.., waited)| *waited > took);
             let slower = slower.map(|(proxy, place, _)| (*proxy, *place));
-            let down = &self.connector.shared.down;
-            for silent in down.opened(self.target, proxy, slower, self.reader) {
+            for silent in self.down.opened(self.target, proxy, slower, self.reader) {
                 report!(Event::ProxySilentForTarget {
                     route: silent,
                     opened_by: place,

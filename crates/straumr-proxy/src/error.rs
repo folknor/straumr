@@ -88,11 +88,19 @@ pub(crate) enum Says {
     Full,
 }
 impl Says {
-    pub(crate) fn retention(self, budget: crate::work::Budget) -> crate::work::Retention {
-        use crate::work::{Budget, Retention::*};
+    /// How long such a failure is kept, where one that says something is kept for `ttl`. One
+    /// that says nothing is for those who shared the work, and the next one tries again.
+    pub(crate) fn lasts(
+        self,
+        budget: crate::work::Budget,
+        ttl: straumr_base::time::Timeout,
+    ) -> straumr_base::time::Timeout {
+        use crate::work::Budget;
         match (self, budget) {
-            (Self::Source, _) | (Self::Time, Budget::Whole) => Keep,
-            (Self::Here | Self::Full, _) | (Self::Time, Budget::Shortened) => Retry,
+            (Self::Source, _) | (Self::Time, Budget::Whole) => ttl,
+            (Self::Here | Self::Full, _) | (Self::Time, Budget::Shortened) => {
+                straumr_base::time::Timeout::After(std::time::Duration::ZERO)
+            }
         }
     }
     fn is_full(self) -> bool {

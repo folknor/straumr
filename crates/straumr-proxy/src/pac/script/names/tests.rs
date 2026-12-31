@@ -658,8 +658,6 @@ impl Told {
 }
 const FOR_NOW: Found = Err(Unresolved::Unknown);
 
-/// It is asked for again after a pause, and the script loaded once more if it was loaded
-/// without knowing. In between nobody asks, and each load and call says what it lacked.
 #[test]
 fn localhost_names_need_no_dns_budget() {
     let mut runtime = quick(|_| panic!("unexpected system lookup"));
@@ -675,6 +673,8 @@ fn localhost_names_need_no_dns_budget() {
     assert!(causes(&answer).is_empty());
 }
 
+/// It is asked for again after a pause, and the script loaded once more if it was loaded
+/// without knowing. In between nobody asks, and each load and call says what it lacked.
 #[test]
 fn a_name_that_nobody_can_say_anything_about_is_asked_for_after_a_pause() {
     let lacks = |loading| (loading, Shortage::NameUnavailable);

@@ -73,7 +73,6 @@ pub(in crate::pac::script) fn search(
         }
         return Judged {
             generation,
-            retention: super::Retention::Keep,
             discovery: crate::PacDiscovery::Wpad(candidate),
             loaded,
         };
@@ -81,7 +80,6 @@ pub(in crate::pac::script) fn search(
     // Every candidate is judged, so the time does not matter any more.
     Judged {
         generation,
-        retention: super::Retention::Keep,
         discovery: crate::PacDiscovery::Wpad(None),
         loaded: Loaded::Absent,
     }

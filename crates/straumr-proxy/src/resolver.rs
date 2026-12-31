@@ -5,13 +5,18 @@ use crate::{
     Bypass, Dialect, LookupError as Error, LookupResult as Result, ManualProxies, PacSource, Proxy,
     ProxySlot, Route, RouteSlot, SystemSettings, Target,
     auth::ConfiguredLogins,
+    network_change::NetworkChanges,
     pac::{Backend, Engine, Pac, ScriptKind, Source},
     secret::SecretText,
     system::HelperEnvironment,
-    work::{Allowance, Flight, Runner},
+    work::{Allowance, Errand, Flight, Runner},
 };
 use futures_lite::future::block_on;
-use std::{ffi::OsString, fmt, sync::Arc};
+use std::{
+    ffi::OsString,
+    fmt,
+    sync::{Arc, Weak},
+};
 use straumr_base::time::Cutoff;
 
 use crate::tuning::VARIABLE_BYTES;
@@ -144,7 +149,7 @@ mod plan;
 use plan::{Live, Plan, Settings, Snapshot, Stage, System};
 mod store;
 #[cfg(test)]
-use crate::work::{Budget, Retention};
+use crate::work::Budget;
 use store::{SettingsRead, SettingsReader};
 mod inspection;
 mod news;
@@ -178,6 +183,17 @@ struct Selection {
     plan: Plan,
     callers: crate::work::Callers,
     apart: Runner,
+    network: NetworkChanges,
+    /// Each that was made for this, to be told of a change of the network.
+    engines: crate::locks::EnginesLock<Vec<Weak<Engine>>>,
+}
+impl Selection {
+    /// Before anybody can use it. One that a change does not find here has nothing yet.
+    fn register(&self, engine: &Arc<Engine>) {
+        let mut engines = self.engines.lock();
+        engines.retain(|engine| engine.strong_count() != 0);
+        engines.push(Arc::downgrade(engine));
+    }
 }
 
 /// Chooses routes. Clones share caches.
@@ -213,14 +229,43 @@ impl Resolver {
     fn plain(plan: Plan) -> Self {
         Options::default().build(plan)
     }
-    /// Forget portable scripts, their DNS results, failed loads and negative
-    /// discovery answers across clones, including entries with infinite TTL.
-    /// Call on a network change. Existing callers can finish on their old
-    /// flights. Native engines and desktop settings have independent caches.
-    #[cfg(all(feature = "pac", not(target_os = "macos")))]
-    pub fn invalidate_network(&self) {
-        if let Some(engine) = &self.0.engine {
-            engine.invalidate();
+    pub(crate) fn network(&self) -> &NetworkChanges {
+        &self.0.network
+    }
+    #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]
+    pub(crate) fn engine(&self) -> Option<&Arc<Engine>> {
+        self.0.engine.as_ref()
+    }
+
+    /// Say that the network is another one, as when a VPN goes up or a laptop has moved. Nothing
+    /// here watches for that, so without this call what was found out holds until it is too old,
+    /// and for good where a lifetime is [`Timeout::Off`](straumr_base::time::Timeout::Off).
+    ///
+    /// From then on the settings of the system are read again, scripts are searched for, fetched
+    /// and loaded again and ask for their names again, failures of all this are forgotten, and so
+    /// is which proxies did not answer. On Windows WinHTTP gets a new session, without what it had
+    /// kept in this process. This is for every clone, for what
+    /// `with_pac_tls` makes, and for each [`ProxyConnector`](crate::ProxyConnector) with one of
+    /// them. It is there on every platform and with any features, and does nothing where nothing
+    /// is kept. Nothing is read before the next lookup.
+    ///
+    /// A lookup under way can finish with settings or a script that it already had, and what it
+    /// does after that can be on the new network. Work that began before the call is for those who
+    /// had joined it, and is not kept. So a [`SettingsSource::reader`] can be called while an
+    /// earlier call of it has not returned.
+    ///
+    /// Refused logins stay refused, settings that were given stay as they are, and open connections
+    /// keep their route. Do not hold a lock that a logger or an error of your own takes when it is
+    /// dropped.
+    pub fn network_changed(&self) {
+        self.0.network.advance();
+        // Not told with the lock held: what an engine drops can be the application's.
+        let engines: Vec<_> = {
+            let engines = self.0.engines.lock();
+            engines.iter().filter_map(Weak::upgrade).collect()
+        };
+        for engine in engines {
+            engine.retire();
         }
     }
 
@@ -307,7 +352,10 @@ impl Resolver {
         let selection = Arc::clone(&self.0.selection);
         let engine = if selection.plan.web() {
             let clock = Arc::clone(&selection.clock);
-            Some(Arc::new(selection.options.engine(clock, policy)))
+            let engine = selection.options.engine(clock, policy, &selection.network);
+            let engine = Arc::new(engine);
+            selection.register(&engine);
+            Some(engine)
         } else {
             self.0.engine.clone()
         };
@@ -509,31 +557,40 @@ impl Options {
         }
         let system = || straumr_dial::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
+        let network = NetworkChanges::default();
         let engine = plan.runs().then(|| {
             Arc::new(self.engine(
                 #[cfg(feature = "pac")]
                 Arc::clone(&clock),
                 #[cfg(feature = "pac")]
                 crate::TlsPolicy::default(),
+                &network,
             ))
         });
+        let selection = Selection {
+            plan,
+            callers: Default::default(),
+            apart: Runner::apart(),
+            clock,
+            options: self,
+            network,
+            engines: Default::default(),
+        };
+        if let Some(engine) = &engine {
+            selection.register(engine);
+        }
         Resolver(Arc::new(Inner {
             engine,
             #[cfg(feature = "pac")]
             pac_tls: false,
-            selection: Arc::new(Selection {
-                plan,
-                callers: Default::default(),
-                apart: Runner::apart(),
-                clock,
-                options: self,
-            }),
+            selection: Arc::new(selection),
         }))
     }
     fn engine(
         &self,
         #[cfg(feature = "pac")] clock: Arc<dyn straumr_base::time::Clock>,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
+        network: &NetworkChanges,
     ) -> Engine {
         Engine::new(
             self.lookup_timeout(),
@@ -545,6 +602,7 @@ impl Options {
             #[cfg(feature = "pac")]
             tls,
             &self.helpers,
+            network,
         )
     }
 }
@@ -571,11 +629,13 @@ impl From<crate::SystemRules> for SettingsSource {
 impl SettingsSource {
     /// Concurrent callers share a read. Honour the supplied cutoff on the
     /// resolver clock, passing it on unchanged so spent time stays spent.
+    /// After [`Resolver::network_changed`] nobody joins a read that began before it, so two can
+    /// run at once.
     ///
     /// The reader can call [`SystemSettings::read`], another resolver or an HTTP client of
     /// straumr-http. The events of straumr-diagnostics that come of it on the reader's own
     /// thread, and on those that such a call starts, are reported once the result is there
-    /// for everybody. A logger that asks the resolver then does not wait for itself. If the
+    /// for everybody, or once nobody can come to wait for it since the network has changed. A logger that asks the resolver then does not wait for itself. If the
     /// reader panics they are lost. Threads of your own, those of the other crates, and
     /// connections of an HTTP client that were open before report at once.
     pub fn reader(
@@ -787,7 +847,10 @@ impl ResolverBuilder {
         };
         let live = |reader| Settings::Live {
             reader: Arc::new(reader),
-            read: Default::default(),
+            read: crate::locks::SettingsLock::new(Arc::new(SettingsRead::new(
+                Errand::new(),
+                Default::default(),
+            ))),
             news: Arc::default(),
         };
         let source = match source {

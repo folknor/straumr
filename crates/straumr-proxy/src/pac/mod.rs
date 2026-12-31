@@ -556,7 +556,7 @@ impl Program {
 
 pub(crate) struct Engine {
     #[cfg(windows)]
-    session: std::sync::OnceLock<crate::system::winhttp::Session>,
+    session: crate::network_change::PerNetwork<Arc<crate::system::winhttp::Session>>,
     #[cfg(windows)]
     timeout: straumr_base::time::Timeout,
     #[cfg(windows)]
@@ -572,28 +572,39 @@ impl Engine {
         #[cfg(feature = "pac")] tuning: crate::PacTuning,
         #[cfg(feature = "pac")] tls: crate::TlsPolicy,
         helpers: &HelperEnvironment,
+        network: &crate::network_change::NetworkChanges,
     ) -> Self {
-        let _ = (timeout, auto_logon, helpers);
+        let _ = (timeout, auto_logon, helpers, network);
         #[cfg(all(feature = "pac", target_os = "macos"))]
         let _ = (clock, tuning, tls);
         Self {
             #[cfg(windows)]
-            session: std::sync::OnceLock::new(),
+            session: crate::network_change::PerNetwork::new(network.clone()),
             #[cfg(windows)]
             timeout,
             #[cfg(windows)]
             auto_logon,
             #[cfg(all(feature = "pac", not(target_os = "macos")))]
-            scripts: script::cache::Cache::new(clock, tuning, helpers.clone(), tls),
+            scripts: script::cache::Cache::new(
+                clock,
+                tuning,
+                helpers.clone(),
+                tls,
+                network.clone(),
+            ),
         }
     }
     #[cfg(all(test, feature = "pac", not(any(windows, target_os = "macos"))))]
     pub fn searched(&self, failure: Option<crate::PacFailureCause>) {
         self.scripts.searched(failure);
     }
-    #[cfg(all(feature = "pac", not(target_os = "macos")))]
-    pub(crate) fn invalidate(&self) {
-        self.scripts.invalidate();
+    /// Lets go of what is of an earlier network, and is used no more in any case. CFNetwork keeps
+    /// what it does on its own account.
+    pub(crate) fn retire(&self) {
+        #[cfg(windows)]
+        self.session.retire();
+        #[cfg(all(feature = "pac", not(target_os = "macos")))]
+        self.scripts.retire();
     }
 
     pub async fn evaluate(
@@ -621,16 +632,9 @@ impl Engine {
                 let asked = asked.clone();
                 let (this, target) = (Arc::clone(self), target.clone());
                 let ask = move |_: &mut (), budget: &straumr_base::time::Cutoff| {
-                    let session = match this.session.get() {
-                        Some(session) => session,
-                        None => {
-                            // Only success is kept. Of several first callers one
-                            // session wins, and the others are closed here.
-                            let opened =
-                                crate::system::winhttp::Session::new(this.timeout, &asked)?;
-                            this.session.get_or_init(|| opened)
-                        }
-                    };
+                    let session = this.session.open(|| {
+                        crate::system::winhttp::Session::new(this.timeout, &asked).map(Arc::new)
+                    })?;
                     session.evaluate(&asked, &target, this.auto_logon, budget)
                 };
                 time.admit(runner, runner.claim())

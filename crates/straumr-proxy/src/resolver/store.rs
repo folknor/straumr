@@ -1,14 +1,9 @@
 //! Refresh, admission and ordered delivery for live settings.
 use super::*;
-pub(super) type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
-pub(super) type SettingsRead = Flight<Reading>;
+use crate::work::Standing;
 
-use crate::work::Retention;
-pub(super) struct Reading {
-    retention: Retention,
-    result: std::result::Result<Option<Arc<Snapshot>>, Arc<Error>>,
-    ttl: straumr_base::time::Timeout,
-}
+pub(super) type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
+pub(super) type SettingsRead = Flight<std::result::Result<Option<Arc<Snapshot>>, Arc<Error>>>;
 
 impl Resolver {
     pub(super) async fn settings_with(
@@ -31,52 +26,46 @@ impl Resolver {
         let entry = {
             let now = straumr_base::time::now(self.0.clock.as_ref());
             let mut read = read.lock();
-            if read.done().is_some_and(|(at, reading)| {
-                reading.retention == Retention::Retry
-                    || now
-                        .saturating_duration_since(at)
-                        .is_none_or(|age| reading.ttl <= straumr_base::time::Timeout::After(age))
-            }) {
-                expired = Some(std::mem::take(&mut *read));
+            let network = self.0.network.count();
+            if matches!(read.standing(now, network), Standing::Over) {
+                let next = Arc::new(read.successor(network));
+                expired = Some(std::mem::replace(&mut *read, next));
             }
             Arc::clone(&read)
         };
         drop(expired);
-        let budget = time.available();
         let refresh = self.0.options.refresh();
-        let failure_ttl = self.0.options.failure_ttl();
+        let failure_ttl = refresh.min(self.0.options.failure_ttl());
         let (seen, told) = (Arc::clone(news), Arc::clone(news));
         let failure = self.0.options.failure.unwrap_or_default();
         let work = move |end: &Cutoff| {
-            let (result, events) = straumr_diagnostics::gather(|| {
+            straumr_diagnostics::gather(|| {
                 reader
                     .read(end)
                     .map(|s| s.map(|s| Snapshot::new(s, failure)))
                     .map_err(Arc::new)
-            });
-            let (retention, ttl) = match &result {
-                Ok(_) => (Retention::Keep, refresh),
-                Err(error) => (error.says().retention(budget), refresh.min(failure_ttl)),
-            };
-            (
-                Reading {
-                    result,
-                    retention,
-                    ttl,
-                },
-                events,
-            )
+            })
         };
         // They go out in the order of the reads, with what there is to say of the result.
-        let keep = move |reading: &Reading, events| {
-            let result = reading.result.as_ref();
-            seen.read(&events, result.map(|s| s.as_deref()).map_err(|e| &**e))
-        };
-        let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
-        match &read
+        let network = entry.network();
+        let read = entry.join_then(
+            runner,
+            time,
+            work,
+            move |result, budget| match result {
+                Ok(_) => refresh,
+                Err(error) => error.says().lasts(budget, failure_ttl),
+            },
+            move |result, events| {
+                let result = result.as_ref();
+                let result = result.map(|s| s.as_deref()).map_err(|e| &**e);
+                seen.read(network, &events, result)
+            },
+            move |read| told.deliver(read),
+        );
+        match read
             .await
             .map_err(|e| e.into_error(Error::SettingsThread))?
-            .result
         {
             Ok(settings) => Ok(settings.clone()),
             Err(error) => Err(Error::SystemRead(Arc::clone(error))),

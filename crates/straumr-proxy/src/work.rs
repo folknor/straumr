@@ -2,6 +2,7 @@
 //! have, and how callers share one result.
 use crate::{
     locks::{Admission, Outcome, OwnedLock},
+    network_change::NetworkCount,
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
     work::board::Board,
 };
@@ -74,10 +75,16 @@ pub(crate) enum Budget {
     Whole,
     Shortened,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Retention {
-    Keep,
-    Retry,
+
+/// Whether what was there `at` that time can still be used. Without a lifetime it is not used
+/// again, not even at once. A time that cannot be compared says nothing of the age.
+pub(crate) fn is_fresh(
+    at: straumr_base::time::Reading,
+    now: straumr_base::time::Reading,
+    lasts: Timeout,
+) -> bool {
+    now.saturating_duration_since(at)
+        .is_some_and(|age| Timeout::After(age) < lasts)
 }
 
 impl Allowance {
@@ -472,7 +479,44 @@ async fn on_a_thread<A: Send + 'static>(
 struct Done<T> {
     started: straumr_base::time::Reading,
     at: straumr_base::time::Reading,
+    /// How long the value is of use to those who come later.
+    lasts: Timeout,
     value: T,
+}
+
+/// What a flight is there for. That which takes the place of another one has the same, since
+/// whoever does the work of the first can do nothing but the same for the second.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Errand {
+    owner: u64,
+    script: Option<crate::pac::PortableSource>,
+}
+impl Errand {
+    /// Of an owner that is like no other.
+    pub(crate) fn new() -> Self {
+        static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self {
+            owner: OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            script: None,
+        }
+    }
+    /// To get this script for the same owner.
+    #[cfg(all(feature = "pac", any(test, not(target_os = "macos"))))]
+    pub(crate) fn script(&self, source: &crate::pac::PortableSource) -> Self {
+        Self {
+            owner: self.owner,
+            script: Some(source.clone()),
+        }
+    }
+}
+
+/// What a flight is to somebody who comes now.
+pub(crate) enum Standing {
+    /// There is no result yet.
+    Pending,
+    Fresh,
+    /// The result is too old, or it was begun on another network, whether there is one or not.
+    Over,
 }
 
 /// Work with one result for every caller that joins, such as reading the
@@ -482,7 +526,14 @@ struct Done<T> {
 /// Work that has begun is finished and its result kept, also when every caller
 /// has given up. Ending it with the last caller would mean that callers with
 /// less time than the work takes never get a result, however often they ask.
+///
+/// How long the result is of use is kept with it, so that nobody who holds a flight has a rule of
+/// its own for that. Neither has a flight that is over a way back: its holder puts another one in
+/// its place, and those who had joined it go on with it.
 pub(crate) struct Flight<T> {
+    errand: Errand,
+    /// Of when this was made, which is before its work begins.
+    network: NetworkCount,
     done: OnceLock<Done<T>>,
     /// If the work ends without a result, because it was dropped or panicked,
     /// the next caller has it run.
@@ -490,35 +541,65 @@ pub(crate) struct Flight<T> {
 }
 
 thread_local! {
-    /// The flights whose work this thread is in the middle of, by address.
-    static AT_WORK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// What this thread is in the middle of doing for flights.
+    static AT_WORK: RefCell<Vec<Errand>> = const { RefCell::new(Vec::new()) };
 }
 
 /// This thread does the work of a flight for as long as this is there.
 struct AtWork;
 impl AtWork {
     fn on<T>(flight: &Flight<T>) -> Self {
-        AT_WORK.with_borrow_mut(|flights| flights.push(flight.address()));
+        AT_WORK.with_borrow_mut(|flights| flights.push(flight.errand.clone()));
         Self
     }
 }
 impl Drop for AtWork {
     fn drop(&mut self) {
-        AT_WORK.with_borrow_mut(Vec::pop);
+        drop(AT_WORK.with_borrow_mut(Vec::pop));
     }
 }
 
 impl<T> Flight<T> {
-    fn address(&self) -> usize {
-        std::ptr::from_ref(self).addr()
+    pub(crate) fn new(errand: Errand, network: NetworkCount) -> Self {
+        Self {
+            errand,
+            network,
+            done: OnceLock::new(),
+            turn: Turn::default(),
+        }
     }
 
-    /// Whether whoever polls does so from within the work of this flight, which could not
-    /// end before that. A reader of settings whose own request asks for them is one. One that
+    /// The one that takes the place of this.
+    pub(crate) fn successor(&self, network: NetworkCount) -> Self {
+        Self::new(self.errand.clone(), network)
+    }
+
+    pub(crate) fn network(&self) -> NetworkCount {
+        self.network
+    }
+
+    pub(crate) fn standing(
+        &self,
+        now: straumr_base::time::Reading,
+        network: NetworkCount,
+    ) -> Standing {
+        if self.network != network {
+            return Standing::Over;
+        }
+        match self.done.get() {
+            None => Standing::Pending,
+            Some(done) if is_fresh(done.at, now, done.lasts) => Standing::Fresh,
+            Some(_) => Standing::Over,
+        }
+    }
+
+    /// Whether whoever polls does so from within this very work, for this flight or for one that
+    /// it has replaced. It would wait for itself, or begin the same again in itself. A reader of
+    /// settings whose own request asks for them is one. One that
     /// waits for another thread which asks is not seen, and has the alarm of [`Allowance::admit`].
     fn asks_itself(&self) -> bool {
         AT_WORK
-            .try_with(|flights| flights.borrow().contains(&self.address()))
+            .try_with(|flights| flights.borrow().contains(&self.errand))
             .unwrap_or(false)
     }
 
@@ -532,8 +613,11 @@ impl<T> Flight<T> {
         if self.done.get().is_some() {
             return Some(Ok(None));
         }
+        if self.asks_itself() {
+            return Some(Err(NotRun::NoPlace));
+        }
         if self.turn.0.get(free).is_none() {
-            return self.asks_itself().then_some(Err(NotRun::NoPlace));
+            return None;
         }
         if runner.saturated(free) {
             return Some(Err(NotRun::NoPlace));
@@ -544,22 +628,22 @@ impl<T> Flight<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> Default for Flight<T> {
     fn default() -> Self {
-        Self {
-            done: OnceLock::new(),
-            turn: Turn::default(),
-        }
+        Self::new(Errand::new(), NetworkCount::default())
     }
 }
 
 impl<T: Send + Sync + 'static> Flight<T> {
     /// The result and when it was there.
+    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
     pub(crate) fn done(&self) -> Option<(straumr_base::time::Reading, &T)> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
-    #[cfg(any(test, all(feature = "pac", not(target_os = "macos"))))]
+    /// For a result that is kept for good.
+    #[cfg(test)]
     pub(crate) async fn join(
         self: &Arc<Self>,
         runner: &Runner,
@@ -567,12 +651,16 @@ impl<T: Send + Sync + 'static> Flight<T> {
         work: impl FnOnce(&Cutoff) -> T + Send + 'static,
     ) -> Result<&T, NotRun> {
         let work = |budget: &Cutoff| (work(budget), ());
-        self.join_then(runner, time, work, |_, ()| (), |()| ())
+        let lasts = |_: &T, _| Timeout::Off;
+        self.join_then(runner, time, work, lasts, |_, ()| (), |()| ())
             .await
     }
 
     /// As `join`, with `after` for what follows on the work once its result is there for
     /// everybody, as in [`Claim::run_then`].
+    ///
+    /// `lasts` says how long the result is kept, by what it is and by the time that whoever has
+    /// the work run had for it.
     ///
     /// `keep` is for what has to be known of the result before anybody can do the work again.
     /// It gets what came with that, and `after` gets what it returns. Nothing of the
@@ -585,6 +673,7 @@ impl<T: Send + Sync + 'static> Flight<T> {
         runner: &Runner,
         time: &mut Allowance,
         work: impl FnOnce(&Cutoff) -> (T, M) + Send + 'static,
+        lasts: impl FnOnce(&T, Budget) -> Timeout + Send + 'static,
         keep: impl FnOnce(&T, M) -> A + Send + 'static,
         after: impl FnOnce(A) + Send + 'static,
     ) -> Result<&T, NotRun> {
@@ -605,17 +694,23 @@ impl<T: Send + Sync + 'static> Flight<T> {
         if let Some(claim) = claim {
             let (this, own) = (Arc::clone(self), time.clone());
             let fill = move |_: &mut Held<()>| {
+                // The clock is the application's too, and could ask for what is begun here.
+                let _working = AtWork::on(&this);
                 let started = straumr_base::time::now(own.clock.as_ref());
-                let working = AtWork::on(&this);
                 let (value, more) = work(&own.budget());
-                drop(working);
+                let lasts = lasts(&value, own.available());
                 let at = straumr_base::time::now(own.clock.as_ref());
                 // From here to `after` no clock is asked, which can panic: what is kept would
                 // not be told.
                 let more = keep(&value, more);
                 // Only the holder of the claim gets here, and only once. The end of the claim
                 // wakes everybody.
-                drop(this.done.set(Done { started, at, value }));
+                drop(this.done.set(Done {
+                    started,
+                    at,
+                    lasts,
+                    value,
+                }));
                 more
             };
             claim.run_then(fill, after).await.map_err(NotRun::Thread)?;
@@ -785,6 +880,7 @@ mod tests {
             &Runner::Caller,
             &mut time,
             |_| (2, ()),
+            |_, _| Timeout::Off,
             |_, ()| (),
             move |()| after.store(true, SeqCst),
         ));
@@ -970,7 +1066,15 @@ mod tests {
             };
             let keep = move |value: &u8, ()| kept.lock().unwrap().push(*value);
             let mut time = time.clone();
-            *block_on(flight.join_then(&Runner::Caller, &mut time, work, keep, |()| ())).unwrap()
+            *block_on(flight.join_then(
+                &Runner::Caller,
+                &mut time,
+                work,
+                |_, _| Timeout::Off,
+                keep,
+                |()| (),
+            ))
+            .unwrap()
         };
         let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(1, true)));
         assert!(lost.is_err());
@@ -1090,6 +1194,75 @@ mod tests {
                 assert!(*block_on(flight.join(&outer, &mut later, |_| false)).unwrap());
             });
         }
+    }
+
+    /// The one that took the place of the flight has a free turn, and would run the same work
+    /// inside of itself.
+    #[test]
+    fn work_does_not_begin_again_in_itself_for_a_successor() {
+        let time = Allowance::new(HandClock::new().handle(), Timeout::Off);
+        let network = crate::network_change::NetworkChanges::default();
+        let flight = Arc::new(Flight::new(Errand::new(), network.count()));
+        let (own, mut nested) = (Arc::clone(&flight), time.clone());
+        let now = straumr_base::time::now(time.clock.as_ref());
+        let work = move |_: &Cutoff| {
+            network.advance();
+            assert!(matches!(own.standing(now, network.count()), Standing::Over));
+            let next = Arc::new(own.successor(network.count()));
+            assert!(matches!(
+                next.standing(now, network.count()),
+                Standing::Pending
+            ));
+            let refused = block_on(next.join(&Runner::Caller, &mut nested, |_| false));
+            matches!(refused, Err(NotRun::NoPlace))
+        };
+        assert!(*block_on(flight.join(&Runner::Caller, &mut time.clone(), work)).unwrap());
+    }
+
+    /// It is read right after the work, while others wait for the result.
+    #[test]
+    fn a_clock_that_asks_for_the_result_is_refused() {
+        type Own = (Arc<Flight<bool>>, Allowance);
+        let own = Arc::new(std::sync::OnceLock::<Own>::new());
+        let (place, begun) = (Arc::clone(&own), Arc::new(AtomicBool::new(false)));
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let (working, count) = (Arc::clone(&begun), Arc::clone(&refusals));
+        let clock = HandClock::asked(move |_| {
+            // Not the readings before the claim is taken, nor those of the nested question.
+            let Some((flight, time)) = place.get() else {
+                return;
+            };
+            if working.swap(false, SeqCst) {
+                let mut time = time.clone();
+                let asked = block_on(flight.join(&Runner::Caller, &mut time, |_| false));
+                assert!(matches!(asked, Err(NotRun::NoPlace)));
+                count.fetch_add(1, SeqCst);
+            }
+        });
+        let still = HandClock::new();
+        let nested = Allowance::new(still.handle(), Timeout::Off);
+        let flight = Arc::new(Flight::default());
+        assert!(own.set((Arc::clone(&flight), nested)).is_ok());
+        let mut time = Allowance::new(clock.handle(), Timeout::Off);
+        let work = move |_: &Cutoff| {
+            begun.store(true, SeqCst);
+            true
+        };
+        assert!(*block_on(flight.join(&Runner::Caller, &mut time, work)).unwrap());
+        assert_eq!(refusals.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_result_is_fresh_for_less_than_its_lifetime() {
+        let clock = HandClock::new();
+        let at = clock.time();
+        let second = Duration::from_secs(1);
+        assert!(!is_fresh(at, at, Duration::ZERO.into()));
+        assert!(is_fresh(at, at, second.into()) && is_fresh(at, at + second, Timeout::Off));
+        assert!(!is_fresh(at, at + second, second.into()));
+        // Nobody knows how old it is.
+        let other = HandClock::new().time();
+        assert!(!is_fresh(other, at, Timeout::Off));
     }
 
     /// Work that a caller runs on its own thread takes no place meanwhile, and
