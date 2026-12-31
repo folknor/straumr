@@ -459,6 +459,30 @@ fn a_trickle_cannot_keep_a_parked_queue_alive() {
     rig.finish();
 }
 
+/// Messages that are small beside a block, to a peer that needs most of its time for each. It has
+/// taken all that there was every time, and owes nothing for that.
+#[test]
+fn a_queue_that_was_sent_leaves_the_next_one_all_of_its_time() {
+    let clock = HandClock::new();
+    let rig = Rig::timed(clock.handle(), BLOCK, SHORT);
+    for _ in 0..4 {
+        {
+            let mut state = rig.outbox.lock();
+            state.queue.resize(100, 1);
+            state.next_block();
+        }
+        let end = Deadline::At(clock.time() + SHORT);
+        assert_eq!(rig.outbox.date(), end);
+        clock.slip(SHORT * 3 / 4);
+        // Nor does what it has taken of one count for longer than that lasts.
+        rig.outbox.lock().sent(99, clock.time()).unwrap();
+        assert_eq!(rig.outbox.date(), end);
+        rig.outbox.lock().sent(1, clock.time()).unwrap();
+        assert!(rig.outbox.lock().pace.since().is_none());
+    }
+    rig.finish();
+}
+
 #[test]
 fn a_wait_for_room_renews_only_after_a_block() {
     let now = straumr_time::Reading::system();

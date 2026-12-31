@@ -138,8 +138,10 @@ pub enum HeadErrors {
 #[derive(Clone, Copy)]
 pub(crate) enum HeadFailure {
     Parse(HttpRule),
-    /// No failure if the place is lost by then: the server waited no longer.
-    Timeout,
+    /// It has begun and did not come in time. No failure if the place is lost by then: the
+    /// server waited no longer. A connection that is over its time without a head is none of
+    /// these. It is idle, and that it ends is ordinary.
+    Stalled,
 }
 
 /// Which protocols a driver can actually serve.
@@ -169,16 +171,13 @@ impl HeadErrors {
     }
 
     pub(crate) fn response(self, conn: &mut ServerConn, failure: HeadFailure) -> Option<Response> {
-        use HeadFailure::{Parse, Timeout};
+        use HeadFailure::{Parse, Stalled};
         use HttpRule::{
             Http2Preface, UnexpectedEof, UnsupportedTransferEncoding, UnsupportedVersion,
         };
         let response = match (self, failure) {
-            (_, Timeout) if matches!(conn.progress(), Progress::Idle | Progress::Closed) => {
-                return None;
-            }
-            (Self::Detailed, Timeout) => Response::new(crate::FinalStatus::REQUEST_TIMEOUT),
-            (Self::Empty, Timeout | Parse(UnexpectedEof | Http2Preface)) => return None,
+            (Self::Detailed, Stalled) => Response::new(crate::FinalStatus::REQUEST_TIMEOUT),
+            (Self::Empty, Stalled | Parse(UnexpectedEof | Http2Preface)) => return None,
             (Self::Empty, Parse(UnsupportedVersion | UnsupportedTransferEncoding)) => {
                 Response::new(crate::FinalStatus::BAD_REQUEST)
             }
@@ -270,6 +269,7 @@ pub(crate) enum Head<'a> {
     Read(crate::time::Wait),
     Call(RequestHead<'a>),
     Again,
+    /// The input has ended, or the time of an idle connection.
     Close,
     Failed(HeadFailure),
 }
@@ -420,7 +420,7 @@ impl Exchange {
                         self.life.resume();
                     }
                     if let Err(error) = read {
-                        match Self::after_read(error)? {
+                        match Self::after_read(error, conn)? {
                             None => return Ok(Turn::Close),
                             Some(error) => break Err(error),
                         }
@@ -454,7 +454,7 @@ impl Exchange {
             return Ok(Turn::Close);
         }
         if let Err(failure) = head {
-            if matches!(failure, HeadFailure::Timeout) {
+            if matches!(failure, HeadFailure::Stalled) {
                 life.alive()?;
             }
             report(failure.failed());
@@ -466,12 +466,15 @@ impl Exchange {
         })
     }
 
-    /// A cut-short read still owes the peer a goodbye. Only a phase timeout
-    /// may turn into an HTTP answer.
-    pub fn after_read(error: Failed) -> Result<Option<HeadFailure>, Failed> {
+    /// A cut-short read still owes the peer a goodbye, and so does an idle connection whose
+    /// time is up. Only a phase timeout may turn into an HTTP answer, and only if a head has
+    /// begun, whichever budget covered the wait.
+    pub fn after_read(error: Failed, conn: &ServerConn) -> Result<Option<HeadFailure>, Failed> {
         match error.error {
             Halt::CalledBack => Ok(None),
-            Halt::Budget(Budget::Head | Budget::Idle) => Ok(Some(HeadFailure::Timeout)),
+            Halt::Budget(Budget::Head | Budget::Idle) => {
+                Ok((conn.progress() != Progress::Idle).then_some(HeadFailure::Stalled))
+            }
             Halt::Budget(_) | Halt::Lost(_) | Halt::Over(_) => Err(error),
         }
     }
@@ -510,16 +513,23 @@ impl Exchange {
                 .head_timeouts
                 .wait(true, self.since, Some(self.life.time()));
         }
+        let begun = conn.progress() != Progress::Idle;
         let event = conn.poll();
-        // What is malformed is that however late it is found.
-        if event.is_ok()
-            && self
-                .wait
-                .0
-                .passed(self.life.time())
-                .expect("one server clock")
+        // What is malformed is that however late it is found, and so is the end of the input.
+        if matches!(
+            event,
+            Ok(ServerEvent::Request(_) | ServerEvent::NeedInput | ServerEvent::RequestEnd)
+        ) && self
+            .wait
+            .0
+            .passed(self.life.time())
+            .expect("one server clock")
         {
-            return Ok(Head::Failed(HeadFailure::Timeout));
+            return Ok(if begun {
+                Head::Failed(HeadFailure::Stalled)
+            } else {
+                Head::Close
+            });
         }
         Ok(match event {
             Ok(ServerEvent::Request(head)) => Head::Call(head),
@@ -1377,7 +1387,7 @@ fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
     use crate::{Cancelled, Phase};
     for (head, phase, report) in [
         (Ok(()), Phase::Handler, false),
-        (Err(HeadFailure::Timeout), Phase::Response, false),
+        (Err(HeadFailure::Stalled), Phase::Response, false),
         (
             Err(HeadFailure::Parse(HttpRule::ObsFold)),
             Phase::Response,

@@ -182,6 +182,7 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
         slot: Some(Arc::new(Slot::register(endpoint, reading_head, system()))),
         read_end: Deadline::Never,
         write_end: Deadline::Never,
+        pace: None,
         slice: None,
         probe: None,
         restless: false,
@@ -293,7 +294,13 @@ fn a_read_goes_on_after_its_time_but_a_record_does_not() {
         }
     };
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!(crate::exchange::Exchange::after_read(crate::failure::Failed::wire(error)).is_err());
+    assert!(
+        crate::exchange::Exchange::after_read(
+            crate::failure::Failed::wire(error),
+            &crate::ServerConn::new()
+        )
+        .is_err()
+    );
 }
 
 /// The slice of a read ends by the system's time, and the read itself by that of a clock
@@ -674,4 +681,42 @@ fn a_stop_is_not_taken_for_the_end_of_the_peer() {
             assert_eq!(result, expected, "{probe:?}");
         }
     }
+}
+
+/// A record begins in one block and ends in the next. The time of that begins as the first is
+/// out, and what has gone of it then counts towards the one after.
+#[test]
+fn each_block_of_a_record_has_its_own_time() {
+    let block = crate::BLOCK;
+    let clock = straumr_test_support::HandClock::new();
+    let (mut stream, _client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
+    let wire = stream.channel.tls.get_mut();
+    wire.clock = clock.handle();
+    let after = |time| Deadline::At(clock.time() + time);
+    let mut pace = Pace::new(Timeout::After(DRAIN));
+    pace.watch(true, clock.time());
+    wire.write_end = pace.end();
+    wire.pace = Some((pace, Deadline::Never));
+    let first = after(DRAIN);
+    wire.write_all(&[7; 200]).unwrap();
+    assert_eq!(wire.write_end, first);
+    clock.slip(DRAIN * 3 / 4);
+    wire.write_all(&vec![7; block]).unwrap();
+    let second = after(DRAIN);
+    assert_eq!(wire.write_end, second);
+    // Of this one 200 bytes are out already, so a piece that is one byte short changes nothing.
+    clock.slip(DRAIN / 2);
+    wire.write_all(&vec![7; block - 201]).unwrap();
+    assert_eq!(wire.write_end, second);
+    clock.slip(DRAIN / 2);
+    let late = wire.write(&[7]).unwrap_err();
+    assert_eq!(late.kind(), ErrorKind::TimedOut);
+    // Whatever the pace says, the connection has its own end.
+    let mut pace = Pace::new(Timeout::Off);
+    pace.watch(true, clock.time());
+    let end = after(DRAIN);
+    wire.write_end = end;
+    wire.pace = Some((pace, end));
+    wire.write_all(&vec![7; block]).unwrap();
+    assert_eq!(wire.write_end, end);
 }

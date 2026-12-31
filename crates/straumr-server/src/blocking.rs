@@ -139,6 +139,20 @@ impl WriteLimit {
             }
         }
     }
+    /// Have `write` count for itself what has moved. None if there is one end for all of it.
+    pub(crate) fn lend<T>(
+        &mut self,
+        write: impl FnOnce(&mut crate::pace::Paced) -> T,
+    ) -> Option<T> {
+        let Self::Reply(pace) = self else {
+            return None;
+        };
+        let lent = std::mem::replace(pace, crate::pace::Pace::new(straumr_time::Timeout::Off));
+        let mut lent = crate::pace::Paced(lent);
+        let done = write(&mut lent);
+        *pace = lent.0;
+        Some(done)
+    }
     pub(crate) fn moved(&mut self, n: usize) {
         if let Self::Reply(pace) = self {
             pace.moved(n);
@@ -191,6 +205,17 @@ pub trait Stream {
     #[doc(hidden)]
     fn steps(&self) -> bool {
         false
+    }
+    /// Whether [`write_paced`](Self::write_paced) is there for the driver.
+    #[doc(hidden)]
+    fn paces(&self) -> bool {
+        false
+    }
+    /// A write that lasts for longer than one block has the time of each block for that, and
+    /// counts what has moved. [`end_at`](Self::end_at) says when it has to end in any case.
+    #[doc(hidden)]
+    fn write_paced(&mut self, _data: &[u8], _pace: &mut crate::pace::Paced) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 

@@ -335,3 +335,61 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
     assert!(served.await.is_err());
     assert_eq!(told.try_iter().collect::<Vec<_>>(), ["dropped"]);
 }
+
+/// The end of the drain cuts off what still goes on. A session that has returned by then has not
+/// failed, although the clock says that the drain is over by the time that anybody asks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_that_ends_well_as_the_drain_does_has_not_failed() {
+    let clock = straumr_test_support::HandClock::new();
+    for well in [true, false] {
+        let (called, mut begun) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let time = std::sync::Arc::clone(&clock);
+        let mut app = App::default();
+        app.route(
+            straumr_server::Method::GET,
+            "/up",
+            BodyLimit(0),
+            move |_| {
+                let (called, time) = (called.clone(), std::sync::Arc::clone(&time));
+                async move {
+                    Reply::takeover_tokio(demo(), move |up| async move {
+                        called.send(()).unwrap();
+                        up.info.stop.stopped().await;
+                        time.advance(SHORT);
+                        if well {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("its own"))
+                        }
+                    })
+                }
+            },
+        );
+        let (tx, events) = std::sync::mpsc::sync_channel(8);
+        let mut server = Server::new(app).with_events(tx);
+        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
+        server.config.transport.clocks.monotonic = Some(clock.handle());
+        let listener = TcpListener::loopback();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::dial(addr).await.unwrap();
+        let wire = format!("{UPGRADE}\r\n");
+        peer.write_all(wire.as_bytes()).await.unwrap();
+        let stop = async { begun.recv().await.unwrap() };
+        woken_within(patience(), server.tcp(listener, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let failures: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                straumr_server::ListenerEvent::Failure { phase, cause, .. } => Some((phase, cause)),
+                _ => None,
+            })
+            .collect();
+        let own = (
+            straumr_server::Phase::Upgrade,
+            straumr_server::FailureCause::Application,
+        );
+        assert_eq!(failures, if well { vec![] } else { vec![own] });
+    }
+}

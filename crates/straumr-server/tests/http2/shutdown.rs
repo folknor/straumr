@@ -213,8 +213,8 @@ fn a_quiet_client_is_dismissed_in_time() {
             });
             clock.advance(MOMENT);
             client.dismissed();
-            let told = failures(&server.finish());
-            assert_eq!(told, [(Phase::Head, FailureCause::Timeout)]);
+            // It was idle, which is nobody's failure.
+            assert_eq!(failures(&server.finish()), [], "{at:?} {asks}");
         }
     });
 }
@@ -380,8 +380,7 @@ fn an_abort_is_told_of_those_with_a_request_alone() {
     assert_eq!(told, [(Phase::Handler, forced)]);
 }
 
-/// A goodbye that takes too long is no failure, and that the client was late with
-/// a request is told once.
+/// Neither a goodbye that takes too long is a failure, nor that a client has no other request.
 #[test]
 fn the_time_of_a_connection_hides_no_goodbye() {
     everywhere(|at| {
@@ -405,8 +404,7 @@ fn the_time_of_a_connection_hides_no_goodbye() {
             }
             clock.advance(MOMENT / 3);
             if !says_so {
-                let late = (Phase::Head, FailureCause::Timeout);
-                assert_eq!(failures(&[server.event()]), [late], "{at:?}");
+                client.probed();
             }
             // It does not answer the PING.
             clock.advance(MOMENT * 3);

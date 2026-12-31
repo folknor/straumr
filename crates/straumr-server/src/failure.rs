@@ -722,7 +722,7 @@ impl crate::exchange::HeadFailure {
                 FailureCause::from(*e),
                 io::Error::new(io::ErrorKind::InvalidData, *e),
             ),
-            Self::Timeout => Failed::from(Halt::Budget(Budget::Head)),
+            Self::Stalled => Failed::from(Halt::Budget(Budget::Head)),
         }
     }
 }

@@ -316,7 +316,9 @@ pub struct HeadTimeouts {
     /// Budget to receive a complete head. For the first it starts when the
     /// server is ready to read it, on every driver: the connection has its
     /// slot and any handshake is done. Neither counts against the peer here,
-    /// see [`Admission`]. For each later head it starts once reading begins.
+    /// see [`Admission`]. For each later head it starts once reading begins. A head that has
+    /// begun and is late is a failure. A connection that has sent nothing of one is idle, and
+    /// is closed without a word.
     pub head: Timeout,
     /// Separate budget for the first byte between requests. With `None`,
     /// the head budget also covers the wait for that byte. An empty line, as

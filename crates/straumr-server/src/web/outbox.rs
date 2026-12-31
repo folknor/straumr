@@ -612,7 +612,8 @@ impl State {
         self.queue.drain(..n);
         let full = self.pace.moved(n);
         if self.queue.is_empty() {
-            self.pace.watch(false, now);
+            // The peer has taken all that there was. It owes nothing for the next queue.
+            self.pace.renew();
         } else if full {
             self.next_block();
         } else if self.pace.end().passed(now).unwrap_or(true) {

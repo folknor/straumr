@@ -90,6 +90,11 @@ impl Pace {
     }
 }
 
+/// The pace of a reply, lent to a stream that sends more than there is room for in one call. Only
+/// that sees a block leave in the middle of a call, and with it the time for the next begin.
+#[doc(hidden)]
+pub struct Paced(pub(crate) Pace);
+
 /// When a read of an upload has to end, and which of its two times that is.
 pub(crate) fn first(progress: Deadline, total: Deadline) -> (Deadline, UploadLimit) {
     if progress < total {

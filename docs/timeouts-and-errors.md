@@ -770,12 +770,12 @@ client has not read by then can be lost:
   that is later. `drain_timeout` ends it all at a stop.
 - if another peer needs the place, or no request came in time: `linger_timeout` from
   when the connection became idle. One that has been idle for longer, or has
-  confirmed its last reply, is closed at once. That no request came in time is
-  reported as a timeout all the same, unless the server has stopped or the place is
-  wanted by the time that it is noticed. Then the connection ends for that reason.
+  confirmed its last reply, is closed at once. That no request came in time is no
+  failure, and nothing is reported.
 
 If a field block is late (`HeadTimeouts::head`) while requests are open, the server reports
-the timeout and takes no more requests, as at a stop. The client can send nothing else before it
+the timeout and takes no more requests, as at a stop, unless the server has stopped or the
+place is wanted by the time that it is noticed. The client can send nothing else before it
 has finished that block, neither the rest of a body nor room for a reply. So the open
 requests go on under their own times, such as `upload_timeout` and `write_timeout`. Once
 the last of them is done and the system has its reply, the client has at most `linger_timeout`
@@ -825,8 +825,12 @@ How each crate separates its own time limits from a broken connection:
   `Cancelled::ConnectionDeadline` marks `connection_timeout`.
   The server sends `408 Request Timeout` only for its own head and body budgets,
   never for an OS timeout on a dead socket, nor for a timeout that a stream of
-  yours returns, whichever connection it came from. On HTTP/2 a client that sends no
-  request in time gets a `GOAWAY` instead.
+  yours returns, whichever connection it came from. On HTTP/2 a client that is late with a
+  head gets a `GOAWAY` instead. A connection whose time is up while no head has begun was
+  idle, also before its first request and whether `HeadTimeouts::idle` or
+  `HeadTimeouts::head` covered that wait. It ends without an answer, and that is no failure
+  on either version: only a head that has begun and does not come in time is reported,
+  as a timeout in `Phase::Head`.
 - **`straumr-proxy`** reports an attempt timeout as
   `RouteError::Timeout { step, limit, waiting }`. A dial records what it was waiting
   for. An earlier caller deadline gives `TimeLimit::Caller`. The connector's own

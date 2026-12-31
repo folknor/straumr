@@ -329,7 +329,8 @@ impl Handshake {
 }
 // One outer timer includes queueing, handshake, exchanges and any upgrade.
 // A connection timeout aborts the operation even while a handler is pending.
-// What is `settled` by then stays so, however late the clock is looked at.
+// What is `settled` by then stays so, however late the clock is looked at. The end of a
+// drain takes nothing back either: it cuts off what still goes on, and this is done.
 //
 // The task is the caller's to drop. By value it would be in the future of this twice.
 async fn bounded<T>(
@@ -344,8 +345,8 @@ async fn bounded<T>(
         return Err(Unfinished::Over(life.limits().expire()));
     };
     let done = done.map_err(Unfinished::Failed)?;
-    if !settled(&done) {
-        life.alive().map_err(Unfinished::Over)?;
+    if !settled(&done) && end.passed(life.time()).unwrap_or(true) {
+        return Err(Unfinished::Over(life.limits().expire()));
     }
     Ok(done)
 }

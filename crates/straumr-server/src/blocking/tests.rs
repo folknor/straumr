@@ -122,6 +122,76 @@ fn partial_writes_and_flush_share_the_block_budget() {
     }
 }
 
+/// A stream such as TLS sends each record whole. The peer takes a block in just the time that there
+/// is for one, behind a head that is none, so that every record reaches into the next block.
+#[test]
+fn a_record_that_goes_whole_has_the_time_of_every_block_in_it() {
+    struct Records(Script<'static>, Vec<usize>);
+    impl Stream for Records {
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            wait: Duration,
+            l: Remaining,
+        ) -> io::Result<usize> {
+            self.0.read_within(buf, wait, l)
+        }
+        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
+            panic!("it has a pace")
+        }
+        fn paces(&self) -> bool {
+            true
+        }
+        fn write_paced(
+            &mut self,
+            data: &[u8],
+            crate::pace::Paced(pace): &mut crate::pace::Paced,
+        ) -> io::Result<usize> {
+            let n = data.len().min(crate::BLOCK);
+            for _ in 0..n {
+                hand::pass(Duration::from_micros(1));
+                if pace.moved(1) {
+                    pace.watch(true, clock());
+                } else if pace.end().passed(clock()).unwrap() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            self.1.push(n);
+            Ok(n)
+        }
+        fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+            self.0.flush_within(left)
+        }
+        fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+            self.0.finish_writing(left)
+        }
+    }
+    let large = |_: &RequestHead<'_>, _: &Context<'_>| -> Answer {
+        Decision::Respond(Response::new(crate::FinalStatus::OK).body(vec![7; 4 * crate::BLOCK]))
+    };
+    let block = crate::BLOCK as u64;
+    // Whoever is slower than that is cut off.
+    for (micros, enough) in [(block, true), (block - 2, false)] {
+        hand::reset();
+        let config = Config {
+            transport: crate::TransportConfig {
+                write_timeout: straumr_time::Timeout::After(Duration::from_micros(micros)),
+                clocks: clocks(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let mut stream = Records(Script::new(GET), Vec::new());
+        let served = driver(config, clock()).drive(&mut stream, &large);
+        if enough {
+            served.unwrap();
+            assert_eq!(stream.1[1..], [crate::BLOCK; 4]);
+        } else {
+            assert_eq!(served.unwrap_err().cause, crate::FailureCause::Timeout);
+        }
+    }
+}
+
 /// Drips share one budget, which the time before the connection is served
 /// does not touch. That time counts against the connection's own.
 #[test]
@@ -347,7 +417,7 @@ fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
         let response = Response::new(crate::FinalStatus::NO_CONTENT);
         conn.respond(&response, &mut Vec::new()).unwrap();
         assert_eq!(exchange.finish(&conn, false, begun.into()), None);
-        let expired = matches!(exchange.poll(&mut conn), Ok(Head::Failed(_)));
+        let expired = matches!(exchange.poll(&mut conn), Ok(Head::Close));
         assert_eq!(expired, !begun);
     }
 }
@@ -803,7 +873,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         // What the client has sent is judged for itself, and no time is.
         for (failure, told) in [
             (HeadFailure::Parse(crate::HttpRule::ObsFold), true),
-            (HeadFailure::Timeout, false),
+            (HeadFailure::Stalled, false),
         ] {
             hand::reset();
             let (tx, failures) = sync_channel(4);

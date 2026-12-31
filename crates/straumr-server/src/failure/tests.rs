@@ -104,15 +104,20 @@ fn a_half_close_differs_from_a_lost_socket() {
 #[test]
 fn only_this_head_wait_can_authorize_a_timeout_reply() {
     use crate::exchange::{Exchange, HeadFailure};
+    let idle = crate::ServerConn::new();
+    let mut begun = crate::ServerConn::new();
+    assert_eq!(begun.feed(b"G"), 1);
     for budget in [Budget::Idle, Budget::Head] {
         let timeout = || Failed::from(Halt::Budget(budget));
         assert!(matches!(
-            Exchange::after_read(timeout()),
-            Ok(Some(HeadFailure::Timeout))
+            Exchange::after_read(timeout(), &begun),
+            Ok(Some(HeadFailure::Stalled))
         ));
+        // Nothing has begun, whichever budget that was.
+        assert!(matches!(Exchange::after_read(timeout(), &idle), Ok(None)));
         let replay = Failed::wire(timeout().into_error());
         assert_eq!(replay.cause, FailureCause::Timeout);
-        assert!(Exchange::after_read(replay).is_err());
+        assert!(Exchange::after_read(replay, &idle).is_err());
     }
     for halt in [
         Halt::Over(Cancelled::ConnectionDeadline),
@@ -124,10 +129,10 @@ fn only_this_head_wait_can_authorize_a_timeout_reply() {
     ] {
         let replay = Failed::wire(halt.into_error());
         assert!(!matches!(replay.cause, FailureCause::Cancelled(_)));
-        assert!(Exchange::after_read(replay).is_err());
+        assert!(Exchange::after_read(replay, &begun).is_err());
     }
     assert!(matches!(
-        Exchange::after_read(Failed::from(Halt::CalledBack)),
+        Exchange::after_read(Failed::from(Halt::CalledBack), &begun),
         Ok(None)
     ));
 }
@@ -143,14 +148,14 @@ fn sharing_keeps_the_decision_private() {
     ] {
         let record = Failed::from(halt).record();
         let other = Failed::wire(record.told());
-        assert!(Exchange::after_read(other).is_err());
+        assert!(Exchange::after_read(other, &crate::ServerConn::new()).is_err());
         let restored = record.restore();
         match restored.error {
             Halt::Over(Cancelled::Forced) => {
                 assert_eq!(restored.cause, FailureCause::Cancelled(Cancelled::Forced));
             }
             Halt::Budget(Budget::Head) | Halt::CalledBack => {
-                assert!(Exchange::after_read(restored).is_ok());
+                assert!(Exchange::after_read(restored, &crate::ServerConn::new()).is_ok());
             }
             _ => panic!("sharing changed the outcome"),
         }
@@ -436,7 +441,10 @@ fn a_shared_error_says_what_happened() {
     assert!(late.departure().is_none());
     // What is behind the end of a stream is not what ended this wait.
     let expired = over(crate::time::expired());
-    assert!(crate::exchange::Exchange::after_read(Failed::wire(expired)).is_err());
+    assert!(
+        crate::exchange::Exchange::after_read(Failed::wire(expired), &crate::ServerConn::new())
+            .is_err()
+    );
     let deadline = Failed::wire(over(Cancelled::ConnectionDeadline.into()));
     assert_eq!(deadline.cause, FailureCause::Timeout);
 

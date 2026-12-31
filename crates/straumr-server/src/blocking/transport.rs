@@ -259,6 +259,12 @@ impl Conn {
     ) -> Transfer<()> {
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
+                if stream.paces()
+                    && let Some(wrote) = self.output_paced(stream, limit, data)?
+                {
+                    data = &data[wrote..];
+                    continue;
+                }
                 let n = self.attempt(
                     Wait(limit.end(self.now()), Budget::Write),
                     MAX_WAIT,
@@ -286,6 +292,31 @@ impl Conn {
         )?;
         limit.pause(self.now());
         Ok(())
+    }
+
+    /// One write to a stream that knows itself when each block has left. None if this is no reply,
+    /// which has one end for all of it.
+    fn output_paced(
+        &self,
+        stream: &mut impl Stream,
+        limit: &mut crate::blocking::WriteLimit,
+        data: &[u8],
+    ) -> Transfer<Option<usize>> {
+        self.left(Wait(limit.end(self.now()), Budget::Write))?;
+        let Some(wrote) = limit.lend(|pace| {
+            // The stream keeps to the pace, and this to the end of the connection.
+            let end = Wait(Deadline::Never, Budget::Write);
+            self.attempt(end, MAX_WAIT, None, |_, end| {
+                stream.end_at(self.clock(), end);
+                stream.write_paced(data, pace)
+            })
+        }) else {
+            return Ok(None);
+        };
+        match wrote? {
+            0 => Err(io::ErrorKind::WriteZero.into()),
+            n => Ok(Some(n)),
+        }
     }
 
     /// One write, which on a clock that cannot wake it comes back now and then. What was not
@@ -424,6 +455,12 @@ impl Stream for &Transport {
     }
     fn steps(&self) -> bool {
         self.with(|s| s.steps())
+    }
+    fn paces(&self) -> bool {
+        self.with(|s| s.paces())
+    }
+    fn write_paced(&mut self, data: &[u8], pace: &mut crate::pace::Paced) -> io::Result<usize> {
+        self.with(|s| s.write_paced(data, pace))
     }
 }
 

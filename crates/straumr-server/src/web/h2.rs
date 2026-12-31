@@ -1810,9 +1810,13 @@ impl<'a> Conn<'a> {
         if self.stopped {
             return;
         }
+        let begun = self.block().is_some();
         self.dismiss(now);
-        self.whose
-            .failure(Phase::Head, HeadFailure::Timeout.failed());
+        // One that has asked for nothing was idle, which is no failure.
+        if begun {
+            self.whose
+                .failure(Phase::Head, HeadFailure::Stalled.failed());
+        }
     }
     /// The client takes none of a reply. Its other requests go on.
     fn give_up(&mut self, number: StreamId) {

@@ -7,6 +7,7 @@ use crate::{
         listener::Slot,
         taken::{Attempt, ReadNow, Taken},
     },
+    pace::{Pace, Paced},
     time::{Budget, Deadline, Halt, Transfer, attempt, left, retry_in_steps},
 };
 use rustix::event::{PollFd, PollFlags, poll};
@@ -41,6 +42,9 @@ struct Wire {
     slot: Option<Arc<Slot>>,
     read_end: Deadline,
     write_end: Deadline,
+    /// For a reply: the pace that its blocks keep to, and when it has to end whatever that says.
+    /// It moves `write_end` on as blocks leave, also in the middle of a record.
+    pace: Option<(Pace, Deadline)>,
     /// When a read comes back to its driver, by the time of the system: that wants to look at
     /// something else, on a clock that stands still too.
     slice: Option<Instant>,
@@ -294,6 +298,25 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.put(buf)?;
+        if let Some((pace, end)) = &mut self.pace {
+            if pace.moved(n) {
+                pace.watch(true, straumr_time::now(self.clock.as_ref()));
+            }
+            self.write_end = pace.end().earlier(*end).expect("one connection clock");
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(feature = "web")]
+        if let Some(outbox) = &self.outbox {
+            return outbox.check().map_err(|e| outbox.reported(e));
+        }
+        Ok(())
+    }
+}
+impl Wire {
+    fn put(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.restless {
             self.remaining().map_err(|e| self.bridge(e))?;
             return at_once(|| self.send(buf));
@@ -320,13 +343,6 @@ impl Write for Wire {
             Self::given_up,
             || self.send(buf),
         )
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        #[cfg(feature = "web")]
-        if let Some(outbox) = &self.outbox {
-            return outbox.check().map_err(|e| outbox.reported(e));
-        }
-        Ok(())
     }
 }
 
@@ -453,6 +469,7 @@ impl Channel {
             slot,
             read_end: end,
             write_end: end,
+            pace: None,
             slice: None,
             probe: None,
             restless: false,
@@ -686,6 +703,12 @@ impl blocking::Stream for Stream {
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
         self.channel.end_at(clock, end);
     }
+    fn paces(&self) -> bool {
+        self.channel.paces()
+    }
+    fn write_paced(&mut self, data: &[u8], pace: &mut Paced) -> io::Result<usize> {
+        self.channel.write_paced(data, pace)
+    }
 }
 
 impl blocking::Stream for Channel {
@@ -703,6 +726,25 @@ impl blocking::Stream for Channel {
     fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
         self.start(straumr_time::Remaining::For(Duration::ZERO), left);
         self.tls.write(data)
+    }
+    fn paces(&self) -> bool {
+        true
+    }
+    fn write_paced(&mut self, data: &[u8], pace: &mut Paced) -> io::Result<usize> {
+        let end = self.end;
+        self.start(
+            straumr_time::Remaining::For(Duration::ZERO),
+            straumr_time::Remaining::Unlimited,
+        );
+        let own = std::mem::replace(&mut pace.0, Pace::new(straumr_time::Timeout::Off));
+        let wire = self.tls.get_mut();
+        wire.write_end = own.end().earlier(end).expect("one connection clock");
+        wire.pace = Some((own, end));
+        let wrote = self.tls.write(data);
+        if let Some((own, _)) = self.tls.get_mut().pace.take() {
+            pace.0 = own;
+        }
+        wrote
     }
     fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
         self.start(straumr_time::Remaining::For(Duration::ZERO), left);
