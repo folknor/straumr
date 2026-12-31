@@ -317,6 +317,29 @@ impl Client {
     fn post(&mut self, path: &str) -> StreamId {
         self.ask(Method::POST, path, &[], false)
     }
+    /// The bytes of a GET that is not sent yet, all but the last, that one, and its stream.
+    fn head_without_end(&mut self, path: &str) -> (Vec<u8>, u8, StreamId) {
+        let parts = RequestParts {
+            target: conn::RequestTarget::origin(
+                Method::GET,
+                self.scheme,
+                Authority::parse("localhost").unwrap(),
+                OriginForm::parse(path).unwrap(),
+            )
+            .unwrap(),
+            fields: &[],
+            marks: RequestMarks::default(),
+        };
+        let stream = self
+            .conn
+            .send_request(&parts, conn::AfterHeaders::End)
+            .unwrap();
+        self.got.insert(stream.value(), Got::default());
+        let mut head = self.conn.output().to_vec();
+        self.conn.consume_output(head.len());
+        let last = head.pop().unwrap();
+        (head, last, stream)
+    }
     fn flush(&mut self) -> io::Result<()> {
         while !self.conn.output().is_empty() {
             let n = self.io.write(self.conn.output())?;
@@ -715,31 +738,13 @@ fn a_late_head_ends_no_other_request() {
         let mut client = server.client();
         let call = client.post("/collect");
         client.send(call, b"he", false);
-        let parts = RequestParts {
-            target: conn::RequestTarget::origin(
-                Method::GET,
-                client.scheme,
-                Authority::parse("localhost").unwrap(),
-                OriginForm::parse("/").unwrap(),
-            )
-            .unwrap(),
-            fields: &[],
-            marks: RequestMarks::default(),
-        };
-        let late = client
-            .conn
-            .send_request(&parts, conn::AfterHeaders::End)
-            .unwrap();
-        client.got.insert(late.value(), Got::default());
-        let head = client.conn.output().to_vec();
-        client.conn.consume_output(head.len());
-        let (last, begun) = head.split_last().unwrap();
-        client.io.write_all(begun).unwrap();
+        let (begun, last, late) = client.head_without_end("/");
+        client.io.write_all(&begun).unwrap();
         client.io.flush().unwrap();
         let event = server.event();
         assert_eq!(failures(&[event]), [(Phase::Head, FailureCause::Timeout)]);
 
-        client.io.write_all(&[*last]).unwrap();
+        client.io.write_all(&[last]).unwrap();
         client.io.flush().unwrap();
         let cause = client.wait(late).reset.unwrap();
         assert!(matches!(cause, ResetCause::Peer(ErrorCode::REFUSED_STREAM)));

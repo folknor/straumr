@@ -1713,9 +1713,10 @@ impl<'a> Conn<'a> {
         link.wire().life().excuse(excused);
         Turn::Wait(end)
     }
-    /// It is between two requests. It is no failure if the time of the connection is up then.
+    /// Nothing is asked of the server, and no head has begun, be it the first or another. It is no
+    /// failure if the time of the connection is up then.
     fn is_idle(&self) -> bool {
-        self.served && self.idle.is_some() && self.head.is_none()
+        self.idle.is_some() && self.head.is_none()
     }
     /// A request has work under way, or the system has not taken all replies.
     fn busy_now(&self) -> bool {

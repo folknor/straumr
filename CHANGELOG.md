@@ -297,6 +297,12 @@ breaking: raise the requirements on all straumr crates together.
   `NoPlace::TimerStopped` and `ServerRefusal::PlaceTimerStopped`. It was reported as a thread that could not be started.
 - **straumr-server**: **Breaking change**: The entity tags of `files::Directory` are strong, so that a client can resume a download with `If-Range`, `resume::download` of straumr-http among them. Files must be replaced and not edited
   in place, also under another name. `App::compress` leaves such replies alone, which concerns those of `open_release`: deploy compressed siblings.
+- **straumr-server**: A connection whose `connection_timeout` is up while no head has begun ends without a `Failure`, on every driver and both versions of HTTP. It was
+  `Cancelled::ConnectionDeadline`. One that has begun a head, or has a request under way, still is.
+- **straumr-server**: The time of `write_timeout` begins anew once the client has taken everything there was. A stream of small events could use it up over many of them.
+- **straumr-server**: `files::Directory` refuses a hidden name also if it is written with characters that some file systems ignore, or with one that they take for a dot: `%E2%80%8C.git`
+  opened `.git` on HFS+, and in directories of Linux that fold case.
+- **straumr-server**: With compression on, a 304 has the `Vary: Accept-Encoding` that its 200 has.
 - **straumr-server**: A response head over 256 KiB on HTTP/2 is reported as a failure of the application and not of the server. Trailers behind a head that fills the output wait for room. They could reset the stream.
 - **straumr-proxy**: **Breaking change**: An IPv4 address and its IPv4-mapped IPv6 form are the same host in a `ProxyAddress` and a `Target`. A password that a proxy had refused could go out to it again under the other spelling. What is dialled,
   sent and shown keeps its spelling.

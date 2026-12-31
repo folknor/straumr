@@ -229,8 +229,9 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
             assert!(stream.output.starts_with(b"HTTP/1.1 408 "));
             assert!(stream.finished);
         } else {
-            assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
-            assert!(stream.attempts.is_empty());
+            // It has asked for nothing, and that is no failure.
+            result.unwrap();
+            assert!(stream.attempts.is_empty() && stream.output.is_empty());
         }
     }
 }
@@ -891,13 +892,86 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             assert_eq!(failures.try_recv().is_ok(), told, "{fate:?}");
         }
     }
-    // Without a call it is late, and that is told of the connection.
-    hand::reset();
-    let slot = register(&EventSink::default());
-    let driver = Driver::attached(config.clone(), clock(), &slot);
-    let ended = driver.drive(&mut Called(slot, None, |_| Ok(0)), &reject);
-    let over = crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline);
-    assert_eq!(ended.unwrap_err().cause, over);
+    // Nor has one that is late without a call. Nobody looks at what comes when the time is up.
+    let silent: Read = |_| Err(io::ErrorKind::WouldBlock.into());
+    for read in [silent, part, |_| Ok(0)] {
+        hand::reset();
+        let slot = register(&EventSink::default());
+        let driver = Driver::attached(config.clone(), clock(), &slot);
+        let ended = driver.drive(&mut Called(slot, None, read), &reject);
+        assert!(ended.is_ok(), "{ended:?}");
+    }
+}
+
+/// Whoever answers, a connection that is idle when its time is up ends in the ordinary way, also if it
+/// has never been anything else.
+#[test]
+fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
+    let half = [GET, b"GET / HT"].concat();
+    for (input, begun) in [
+        (&b""[..], false),
+        (b"\r\n", false),
+        (b"GET / HT", true),
+        (GET, false),
+        (&half, true),
+    ] {
+        /// Whoever has said all that it says stays silent until the time is up.
+        struct Silent<'a>(&'a [u8]);
+        impl Stream for Silent<'_> {
+            fn read_within(
+                &mut self,
+                buf: &mut [u8],
+                wait: Duration,
+                _: Remaining,
+            ) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    hand::pass(wait);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.read(buf)
+            }
+            fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
+                Ok(())
+            }
+            fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let transport = crate::TransportConfig {
+            connection_timeout: straumr_time::Timeout::After(ms(10)),
+            clocks: clocks(),
+            ..Default::default()
+        };
+        let over = crate::FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+        hand::reset();
+        let mut config = Config {
+            transport: transport.clone(),
+            ..Config::default()
+        };
+        config.exchange.keep_alive = true;
+        let ended = driver(config, clock()).drive(&mut Silent(input), &|_, _| -> Answer {
+            Decision::Respond(Response::new(crate::FinalStatus::NO_CONTENT))
+        });
+        let cause = ended.err().map(|e| e.cause);
+        assert_eq!(cause, begun.then_some(over), "{input:?}");
+        #[cfg(feature = "web")]
+        {
+            hand::reset();
+            let config = crate::web::Config {
+                transport,
+                ..Default::default()
+            };
+            let app = crate::web::App::default();
+            let (info, resources) = Default::default();
+            let ended =
+                crate::web::serve_connection(Silent(input), &app, config, info, resources);
+            let cause = ended.err().map(|e| e.cause);
+            assert_eq!(cause, begun.then_some(over), "{input:?}");
+        }
+    }
 }
 
 #[test]

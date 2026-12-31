@@ -82,13 +82,9 @@ fn a_stop_of_the_callers_ends_a_connection_that_waits_for_a_head() {
             let (ended, told) = serve_own(&app, source.token(), stream);
             assert!(output.borrow().is_empty(), "{late}");
             assert!(told.is_empty(), "{late} {told:?}");
-            // As without a stop: the end of the connection's time may have caused it.
-            let cause = if late == 2000 {
-                FailureCause::Cancelled(Cancelled::ConnectionDeadline)
-            } else {
-                FailureCause::Transport
-            };
-            let expected = failed.then_some(cause);
+            // As without a stop: the end of the connection's time may have caused it, and that
+            // is no failure before a head has begun.
+            let expected = (failed && late != 2000).then_some(FailureCause::Transport);
             assert_eq!(ended.map(|ended| ended.cause), expected, "{late}");
         }
     }

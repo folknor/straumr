@@ -448,9 +448,20 @@ async fn a_client_that_takes_each_event_has_the_time_anew_for_the_next() {
 
 /// The time of the connection is up while nothing is asked of it, or while a head is on its way.
 #[tokio::test]
-async fn a_connection_that_expires_between_two_requests_has_not_failed() {
+async fn a_connection_that_expires_while_nothing_is_asked_has_not_failed() {
     use crate::FailureCause;
     use crate::h2::conn::{ClientConn, Config as Http2Config};
+    let silent = ClientConn::new(Http2Config::default()).output().to_vec();
+    assert!(silent.starts_with(straumr_http_core::H2_PREFACE));
+    // All but the last byte of the first head.
+    let mut first = ClientConn::new(Http2Config::default());
+    first
+        .send_request(
+            &h2::tests::parts(crate::Method::GET),
+            straumr_http_core::h2::conn::AfterHeaders::End,
+        )
+        .unwrap();
+    let first = first.output()[..first.output().len() - 1].to_vec();
     let preface = |headers: bool| {
         let mut client = ClientConn::new(Http2Config::default());
         client
@@ -477,7 +488,11 @@ async fn a_connection_that_expires_between_two_requests_has_not_failed() {
     let half = [&request[..], b"GET / HT"].concat();
     for (input, begun) in [
         // Nothing has ever been asked of it.
-        (Vec::new(), true),
+        (Vec::new(), false),
+        (b"\r\n".to_vec(), false),
+        (silent, false),
+        (b"GET / HT".to_vec(), true),
+        (first, true),
         (request, false),
         (half, true),
         (preface(false), false),
@@ -501,6 +516,59 @@ async fn a_connection_that_expires_between_two_requests_has_not_failed() {
         let cause = ended.err().map(|failed| failed.cause);
         let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
         assert_eq!(cause, begun.then_some(over), "{input:?}");
+    }
+}
+
+/// Two of them look at the clock, the read and whoever has the time of the whole connection. It does
+/// not matter which of their looks is the first that finds it up.
+#[tokio::test]
+async fn an_idle_connection_has_not_failed_whoever_finds_its_time_up() {
+    use crate::h2::conn::{ClientConn, Config as Http2Config};
+    let silent = ClientConn::new(Http2Config::default()).output().to_vec();
+    for input in [
+        &b""[..],
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        &silent,
+    ] {
+        // The first look is that from which its time runs.
+        for late in 1..80 {
+            // The first poll is to find the input, which it does not once the turn of the task is up.
+            tokio::task::yield_now().await;
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let answered = Arc::new(AtomicBool::new(input.is_empty() || input == silent));
+            let known = Arc::clone(&answered);
+            // Not before the reply is out: it would be cut off otherwise.
+            let clock = straumr_test_support::SkewedClock::new(move || {
+                let counts = known.load(Ordering::SeqCst);
+                let n = asked.fetch_add(usize::from(counts), Ordering::SeqCst);
+                Duration::from_secs(if counts && n >= late { 7200 } else { 0 })
+            });
+            let mut cfg = Config::default();
+            cfg.transport.clocks.monotonic = Some(clock.handle());
+            cfg.exchange.head_timeouts = crate::HeadTimeouts {
+                head: straumr_time::Timeout::Off,
+                idle: None,
+            };
+            cfg.http2 = Some(crate::web::Http2::default().with_prior_knowledge(true));
+            cfg.transport.connection_timeout =
+                straumr_time::Timeout::After(Duration::from_secs(3600));
+            let (stream, mut peer) = tokio::io::duplex(1 << 16);
+            peer.write_all(input).await.unwrap();
+            let app = App::default();
+            let info = ContextInfo::default();
+            let served = serve_connection(stream, &app, cfg, info, Default::default());
+            let mut served = std::pin::pin!(served);
+            let mut ended = None;
+            for _ in 0..200 {
+                ended = poll_once(served.as_mut()).await;
+                if ended.is_some() {
+                    break;
+                }
+                answered.store(true, Ordering::SeqCst);
+            }
+            let ended = ended.expect("its time is up");
+            assert!(ended.is_ok(), "{late} {input:?} {:?}", ended.err());
+        }
     }
 }
 

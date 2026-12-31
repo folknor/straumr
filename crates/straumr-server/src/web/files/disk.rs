@@ -271,7 +271,9 @@ impl Directory {
     /// those that start with a dot or end with a dot or a space, that
     /// have a colon, a slash, a backslash or a control character in them,
     /// the device names of Windows, and those of the form it gives its
-    /// short ones, such as `REPORT~1.PDF`.
+    /// short ones, such as `REPORT~1.PDF`. Characters that a file system may ignore, such as a
+    /// zero-width joiner, do not count for this, and an ellipsis or another character that
+    /// stands for dots counts as a dot at the start.
     ///
     /// `mime` is that of this file, so one directory can have files of several types. Make
     /// the [`ContentType`]s at setup.

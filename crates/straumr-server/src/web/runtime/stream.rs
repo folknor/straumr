@@ -405,6 +405,80 @@ async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
     clock.advance(9 * second);
     fill(&mut stream);
 }
+/// Over TLS it is the socket below that tells, for a reply as for a takeover.
+#[cfg(all(
+    test,
+    feature = "tls",
+    any(target_os = "linux", target_os = "android")
+))]
+#[tokio::test]
+async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
+    use crate::tls::{Acceptor, AsyncStream, Identity};
+    use std::{task::Waker, time::Duration};
+    use straumr_test_support::Connection;
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let clock = straumr_test_support::HandClock::new();
+    let second = Duration::from_secs(1);
+    let mut cfg = crate::TransportConfig::default();
+    cfg.clocks.monotonic = Some(clock.handle());
+    cfg.write_timeout = straumr_time::Timeout::After(10 * second);
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let Connection { near, far, .. } = Connection::tcp();
+    let [near, far] = [near, far].map(|socket| {
+        socket.set_nonblocking(true).unwrap();
+        TcpStream::from_std(socket).unwrap()
+    });
+    let acceptor = Acceptor::new(identity).unwrap();
+    let client = straumr_tls::tls::Connection::client(&client).unwrap();
+    let opening = straumr_tls::TlsStream::new_async(far, client);
+    let (near, far) = straumr_test_support::join_woken!(acceptor.accept_async(near), opening);
+    // What it reads from here on is not looked into.
+    let mut far = far.unwrap().into_inner();
+    let mut stream = Stream::new(near.unwrap().0).taken(&cfg, None);
+    let has_left = |stream: &Stream| {
+        let inner: &dyn Any = &*stream.0;
+        let tls: &AsyncStream = inner.downcast_ref().unwrap();
+        let of_reply = Below::of(None).has_left(tls);
+        assert_eq!(of_reply, has_left(inner, None));
+        of_reply
+    };
+    let end = |stream: &mut Stream| stream.1.as_mut().unwrap().pace.from(clock.time());
+    let after = |time| crate::time::Deadline::after(clock.time(), time);
+
+    stream.write_all(&[1; 100]).await.unwrap();
+    stream.flush().await.unwrap();
+    while within(&stream).unwrap().try_write(&[1; 1 << 12]).is_ok() {}
+    assert!(!has_left(&stream));
+    let mut cx = Context::from_waker(Waker::noop());
+    // TLS takes it, and then it waits there.
+    let _taken = Pin::new(&mut stream).poll_write(&mut cx, &[1; 100]);
+    assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+    clock.advance(6 * second);
+    let mut block = vec![0; 1 << 16];
+    let takes = async {
+        loop {
+            assert!(far.read(&mut block).await.unwrap() > 0);
+        }
+    };
+    tokio::select! {
+        flushed = stream.flush() => flushed.unwrap(),
+        () = takes => {}
+    }
+    assert_eq!(end(&mut stream), after(4 * second));
+    while !has_left(&stream) {
+        assert!(far.read(&mut block).await.unwrap() > 0);
+    }
+    clock.advance(100 * second);
+    stream.write_all(&[1; 100]).await.unwrap();
+    assert_eq!(end(&mut stream), after(10 * second));
+}
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 fn endpoint_has_room(stream: &Stream) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};

@@ -1011,7 +1011,8 @@ async fn total_deadline_preempts_the_first_read() {
     )
     .await
     .unwrap();
-    assert!(matches!(result,Err(e) if e.error.kind()==io::ErrorKind::TimedOut));
+    // It was idle, and has not failed.
+    assert!(matches!(result, Ok(None)));
 }
 
 /// Nobody else moves the time of a paused runtime, so an hour on it is over at once, and one of
@@ -1061,8 +1062,7 @@ fn both_entries_go_by_the_clock_of_their_runtime() {
                         ContextInfo::default(),
                         Default::default(),
                     );
-                    let error = served.await.err().unwrap();
-                    assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
+                    assert!(matches!(served.await, Ok(None)));
                 }
                 assert!(start.elapsed() >= HOUR, "listens={listens}");
             });

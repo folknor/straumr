@@ -70,12 +70,20 @@ either, and is dropped if the connection's time or the drain time ends first, or
 with `OnDisconnect::EndRequest` if its client leaves.
 
 ```rust,no_run
-use std::{io, net::TcpListener};
+use std::{fs, io, net::TcpListener, sync::atomic::{AtomicU64, Ordering}};
 use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server, headers}};
 
 fn upload(req: Request) -> io::Result<Response> {
-    let mut file = std::fs::File::create("upload")?;
-    let size = io::copy(&mut req.body().blocking(), &mut file)?;
+    // Each has a name of its own until it is whole, so one that breaks off replaces nothing.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let part = format!("upload.{}.part", NEXT.fetch_add(1, Ordering::Relaxed));
+    let received = fs::File::create(&part)
+        .and_then(|mut file| io::copy(&mut req.body().blocking(), &mut file))
+        .and_then(|size| fs::rename(&part, "upload").map(|()| size));
+    if received.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    let size = received?;
     Ok(Response::text(straumr_server::FinalStatus::OK, &format!("{size} bytes\n")))
 }
 
@@ -402,8 +410,9 @@ order. An empty list (the `ServerConfig` default) offers only `http/1.1`. A
 nonempty list must include `http/1.1`.
 
 Both versions use the same routes, middleware and handlers. Set `Config::http2`
-to `None` to disable HTTP/2, or change its `limits`, such as the number of
-concurrent requests per connection. Behind a proxy that speaks cleartext
+to `None` to disable HTTP/2, or change its limits with the `try_*` setters of
+`Http2`, such as `try_max_concurrent_streams` for the requests that one
+connection may have open. Behind a proxy that speaks cleartext
 HTTP/2 to the server, turn on `Http2::prior_knowledge`. For a stream of your
 own, `web::runtime::serve_connection` can speak HTTP/2 (over TLS, after
 `Acceptor::accept_http2`), and `web::serve_connection` speaks only HTTP/1.1.

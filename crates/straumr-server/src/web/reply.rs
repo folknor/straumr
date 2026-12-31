@@ -477,7 +477,8 @@ impl Reply {
         }
     }
     /// Override the transport write timeout for this reply alone.
-    /// The allowance renews every 16 KiB. On HTTP/2 the shortest allowance
+    /// The allowance renews every 16 KiB, and with the next bytes once the client has taken all there
+    /// was, as [`TransportConfig::write_timeout`](crate::TransportConfig::write_timeout) says. On HTTP/2 the shortest allowance
     /// waiting for shared output applies. The kernel timer accommodates the
     /// longest outstanding reply, including an indefinite pause.
     /// Connection lifetime and shutdown still apply.

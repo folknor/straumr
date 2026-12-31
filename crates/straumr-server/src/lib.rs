@@ -175,7 +175,8 @@ pub struct TransportConfig {
     /// handlers and upgrades. Application code on a thread cannot be
     /// interrupted. It finds out when it next uses the connection. If that is
     /// the connection's own thread, the slot stays taken until it returns.
-    /// A connection that waits for its next request then is closed, and has not failed.
+    /// A connection that waits for a request then, the first or another, is closed and has not failed,
+    /// unless the head of one has begun.
     pub connection_timeout: Timeout,
     /// Time between two looks of a blocking read for what cannot end its wait,
     /// capped at one day: a stop of your own on a connection that you drive

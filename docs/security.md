@@ -253,7 +253,8 @@ defaults for the others.
   server's advertised limit allows, whichever is lower.
 - **Received body data** that the application has not read is bounded by the
   flow-control windows: on the server 256 KiB per request (`stream_window`) and
-  1 MiB per connection (`connection_window`). The client starts with 64 KiB and
+  1 MiB per connection (`connection_window`). With `Http2::adaptive_window`, which is off by
+  default, each can grow to 16 MiB on a fast connection. The client starts with 64 KiB and
   8 MiB (`ClientLimits::h2_stream_window` and `h2_connection_window`) and can
   raise each to 16 MiB on a fast connection. Across 256 live HTTP/2 connections
   (the default client limit), that permits 4 GiB of unread flow-controlled data
@@ -441,7 +442,8 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `gethostname` on the BSDs
   (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
-  connection parking (`src/web/park/kqueue.rs`) and Windows `NtOpenFile` to open
+  connection parking (`src/web/park/kqueue.rs`), an `ioctl` on Linux and Android that asks
+  TCP how much it has yet to send (`src/blocking/endpoint.rs`), and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).
 

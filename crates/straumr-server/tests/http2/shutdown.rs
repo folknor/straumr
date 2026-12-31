@@ -415,6 +415,84 @@ fn the_time_of_a_connection_hides_no_goodbye() {
     });
 }
 
+/// It ends like one whose idle time is up, on either version. One whose next head has begun has
+/// failed.
+#[test]
+fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    everywhere(|at| {
+        for (http2, asked, begun) in [
+            (false, false, false),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            // Nothing tells when such a client has shaken hands.
+            if at.1 && !http2 && !asked {
+                continue;
+            }
+            let clock = HandClock::new();
+            let server = start_with(at, app(), |setup| {
+                setup.config.exchange.head_timeouts = straumr_server::HeadTimeouts {
+                    head: straumr_time::Timeout::Off,
+                    idle: None,
+                };
+                setup.config.transport.connection_timeout = straumr_time::Timeout::After(MOMENT);
+                setup.config.transport.clocks.monotonic = Some(clock.handle());
+            });
+            let mut stream = if http2 {
+                let mut client = server.client();
+                client.flush().unwrap();
+                client.until(|client| client.conn.settings_acked());
+                if asked {
+                    let first = client.get("/");
+                    client.wait(first);
+                }
+                if begun {
+                    support::until_open(&server.stats, 1, 1);
+                    let next = client.head_without_end("/").0;
+                    client.io.write_all(&next).unwrap();
+                    client.io.flush().unwrap();
+                }
+                client.io
+            } else {
+                let mut stream = server.stream(&[b"http/1.1"]);
+                if asked {
+                    stream.write_all(GET).unwrap();
+                    let mut got = Vec::new();
+                    while !got.ends_with(b"localhost") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        got.push(byte[0]);
+                    }
+                }
+                if begun {
+                    support::until_open(&server.stats, 1, 1);
+                    stream.write_all(b"GET / HT").unwrap();
+                    stream.flush().unwrap();
+                }
+                stream
+            };
+            if asked {
+                support::until_open(&server.stats, 1, u32::from(!begun));
+            } else {
+                eventually("the wait for a request", || {
+                    clock.waiting(straumr_test_support::Wait::Each(MOMENT))
+                });
+            }
+            clock.advance(MOMENT);
+            let _rest = until_over(&mut *stream);
+            server.emptied();
+            let told = failures(&server.finish());
+            let over = FailureCause::Cancelled(Cancelled::ConnectionDeadline);
+            let expected = begun.then_some((Phase::Connection, over));
+            assert_eq!(told, Vec::from_iter(expected), "{at:?} {http2} {asked}");
+        }
+    });
+}
+
 /// What the client did wrong is told, and that it does not leave after that is no second failure.
 #[test]
 fn a_connection_that_has_failed_does_not_fail_again_as_it_closes() {

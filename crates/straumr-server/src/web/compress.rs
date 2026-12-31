@@ -237,7 +237,8 @@ impl Reply {
     /// Pending [trailers](Self::trailers) may carry validators or digests,
     /// so a reply with trailers already attached stays as it is.
     /// All others vary by `accept-encoding`, and a
-    /// client that accepts nothing on offer gets a 406.
+    /// client that accepts nothing on offer gets a 406. A 304 gets the same `vary` by the same
+    /// rules, going by the headers that it has itself, and is otherwise left alone.
     ///
     /// A body that is too short or not
     /// [worth it](Compression::worth_compressing) is sent as it is, but not to a
@@ -257,7 +258,9 @@ impl Reply {
 
     pub(super) fn compress_for(mut self, accepts: Preferences, options: &Compression) -> Self {
         let r = self.response();
-        if r.status() != 200
+        // A 304 has the `vary` that its 200 would have, and nothing to compress.
+        let unchanged = r.status() == 304;
+        if !(r.status() == 200 || unchanged)
             || straumr_http_core::ContentCoding::is_coded(r.header_list("content-encoding"))
         {
             return self;
@@ -297,6 +300,9 @@ impl Reply {
             return self;
         }
         self = self.vary();
+        if unchanged {
+            return self;
+        }
         if accepts.accept(ContentCoding::Identity)
             && (self.length().is_some_and(|n| n < options.min_length)
                 || media_type.is_some_and(|kind| !(options.worth_compressing)(&kind)))
@@ -389,6 +395,37 @@ mod tests {
             assert!(reply.response().header_value("content-encoding").is_none());
         }
     }
+    /// RFC 9110, section 15.4.5: whatever the client accepts, and only where the 200 has it.
+    #[test]
+    fn a_304_varies_as_its_200_does() {
+        for offer in ["gzip", "identity", "*;q=0"] {
+            let mut conn = ServerConn::new();
+            let wire = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {offer}\r\n\r\n");
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            let ServerEvent::Request(head) = conn.poll().unwrap() else {
+                panic!("request")
+            };
+            for (field, value, varies) in [
+                ("etag", "W/\"a\"", true),
+                ("etag", "\"a\"", false),
+                ("cache-control", "no-transform", false),
+                ("content-encoding", "br", false),
+            ] {
+                let vary = |status, body: &[u8]| {
+                    let response = crate::Response::new(status).header(field, value);
+                    let reply = Reply::from(response.body(body.to_vec())).compress(&head);
+                    let vary = reply.response().header_list("vary").next().is_some();
+                    (vary, reply)
+                };
+                let (of_200, _) = vary(crate::FinalStatus::OK, &[1; 512]);
+                let (of_304, reply) = vary(crate::FinalStatus::NOT_MODIFIED, b"");
+                assert_eq!((of_200, of_304), (varies, varies), "{offer} {field}: {value}");
+                assert_eq!(reply.response().status(), 304);
+                assert!(reply.response().header_value("content-encoding") != Some(b"gzip"));
+            }
+        }
+    }
+
     #[test]
     fn compression_refusal_keeps_the_request_to_close() {
         let mut conn = ServerConn::new();

@@ -153,7 +153,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 
 | Setting | Default | What it counts |
 | --- | --- | --- |
-| `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. A connection that is idle between two requests then is closed without a `Failure`. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
+| `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. A connection that waits for a request then, its first or another, is closed without a `Failure`, unless the head of one has begun. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
 | `TransportConfig::write_timeout` | 10 s | Time waiting for the peer per 16 KiB of output or final partial block. The count spans partial writes and flushes. It begins anew once the peer has taken everything there was, as with an event stream that is quiet. What that is taken from: that TCP has sent it all on Linux and Android, that the socket has room again elsewhere, and a flush for a stream that you drive yourself. Time producing the body is excluded. `web::Reply::write_timeout` overrides it for one reply. HTTP/2 measures stream and connection windows separately from the socket. Only DATA counts towards window progress. The shortest waiting reply allowance governs a shared resource. Interim responses also obey the upload deadline. |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
 | `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | 60 s, 90 s | TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `keepalive: Timeout::Off` leaves keepalive to the OS. For finite writes the server rounds the larger of the floor and the write timeout up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off the write timeout clears the user timeout. |
@@ -828,10 +828,11 @@ How each crate separates its own time limits from a broken connection:
   never for an OS timeout on a dead socket, nor for a timeout that a stream of
   yours returns, whichever connection it came from. On HTTP/2 a client that is late with a
   head gets a `GOAWAY` instead. A connection whose time is up while no head has begun was
-  idle, also before its first request and whether `HeadTimeouts::idle` or
-  `HeadTimeouts::head` covered that wait. It ends without an answer, and that is no failure
-  on either version: only a head that has begun and does not come in time is reported,
-  as a timeout in `Phase::Head`.
+  idle, also before its first request and whether `HeadTimeouts::idle`,
+  `HeadTimeouts::head` or `connection_timeout` ended that wait. It ends without an answer, and that is no failure
+  on either version. Only a head that has begun and does not come in time is reported,
+  as a timeout in `Phase::Head`, or as `Cancelled::ConnectionDeadline` if the time of the connection
+  was up first.
 - **`straumr-proxy`** reports an attempt timeout as
   `RouteError::Timeout { step, limit, waiting }`. A dial records what it was waiting
   for. An earlier caller deadline gives `TimeLimit::Caller`. The connector's own
@@ -1336,11 +1337,13 @@ with the end of the connection, so if that fails it is a `Failure` in `Phase::Re
 
 Every `ListenerEvent` emitted by `straumr-server` (`Listening`, `Rejected`, `AcceptFailed`,
 `AcceptRetry`, `Recovered`, `Failure`, `Panicked`, `LingerLimit`, `Refused`, `PollWaitFailed`,
-`PollWaitFatal`, `PollRegistrationFailed`, `Evicted`, `Stopping`, `Drained`, `TaskPanicked`) is also
+`PollWaitFatal`, `PollPanicked`, `PollRegistrationFailed`, `PollRemovalFailed`, `HandlerSampling`,
+`NoThread`, `Evicted`, `Stopping`, `Drained`, `TaskPanicked`) is also
 reported in redacted form to `straumr-diagnostics` (`ServerListening`, one for each listener,
 `ServerRejected`, `ServerAcceptFailed`, `ServerAcceptRetry`, `ServerRecovered`, `ServerFailed`,
 `ServerPanicked`, `ServerLingerLimit`, `ServerRefused`, `ServerPollWaitFailed`,
-`ServerPollWaitFatal`, `ServerPollRegistrationFailed`, `ServerEvicted`, `ServerStopping`,
+`ServerPollWaitFatal`, `ServerPollPanicked`, `ServerPollRegistrationFailed`,
+`ServerPollRemovalFailed`, `ServerHandlerSampling`, `ServerNoThread`, `ServerEvicted`, `ServerStopping`,
 `ServerDrained`, `ServerTaskPanicked`). An `Evicted` has the connections that were chosen at once, and
 there is a `ServerEvicted` for each of them. `ServerNoThread` identifies the pool by server once per streak.
 `ThreadStartFailed` still reports individual failed starts. Use `straumr-diagnostics` for unified

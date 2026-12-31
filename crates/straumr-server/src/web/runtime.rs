@@ -779,6 +779,15 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(ended) = life.result() {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
+    // Its time was up before anything was done, and it has asked for nothing by then.
+    if phase == Phase::Setup
+        && matches!(
+            served,
+            Err(Unfinished::Over(crate::Cancelled::ConnectionDeadline))
+        )
+    {
+        return Ok(None);
+    }
     served
         .map(|up| up.map(|(stream, state, _)| (stream, state)))
         .or_else(|unfinished| match life.interrupted(unfinished) {

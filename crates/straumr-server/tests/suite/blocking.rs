@@ -734,6 +734,53 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     }
 }
 
+/// It has not failed if its time is up while nothing is asked of it, and has if a head has begun.
+#[test]
+fn the_time_of_a_connection_is_up_while_nothing_is_asked() {
+    let total = Duration::from_secs(5);
+    for (asked, begun) in [(false, false), (true, false), (true, true)] {
+        let clock = HandClock::new();
+        let mut config = Config::default();
+        config.exchange.keep_alive = true;
+        config.transport.connection_timeout = straumr_time::Timeout::After(total);
+        config.transport.clocks.monotonic = Some(clock.handle());
+        let (tx, events) = mpsc::sync_channel(8);
+        let server = Server::bind("127.0.0.1:0", config)
+            .unwrap()
+            .with_events(tx);
+        let addr = server.local_addr().unwrap();
+        let stop = server.shutdown_handle();
+        let serve = move || server.serve(echo).unwrap().survivors;
+        let server = support::Running::on_thread(addr, stop, serve);
+        let stats = server.stop.stats();
+        let mut client = connect(addr);
+        support::until_open(&stats, 1, 0);
+        if asked {
+            client.write_all(GET).unwrap();
+            assert!(read_head(&mut client).starts_with("HTTP/1.1 "));
+            support::until_open(&stats, 1, 1);
+        }
+        if begun {
+            client.write_all(b"GET / HT").unwrap();
+            support::until_open(&stats, 1, 0);
+        }
+        clock.advance(total);
+        support::until_over(&mut client);
+        support::until_open(&stats, 0, 0);
+        server.finish();
+        let told = support::without_the_end(events);
+        assert_eq!(told.len(), usize::from(begun), "{asked} {told:?}");
+        for event in told {
+            let straumr_server::ListenerEvent::Failure { phase, cause, .. } = event else {
+                panic!("{event:?}")
+            };
+            let over = straumr_server::Cancelled::ConnectionDeadline;
+            let over = straumr_server::FailureCause::Cancelled(over);
+            assert_eq!((phase, cause), (Phase::Connection, over));
+        }
+    }
+}
+
 #[test]
 fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
     use std::sync::Mutex;

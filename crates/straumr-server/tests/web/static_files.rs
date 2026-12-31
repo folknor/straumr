@@ -494,6 +494,40 @@ fn short_names_and_what_is_no_file_are_not_found() {
     }
 }
 
+/// Some file systems open `.git` by these names. Here each is a file of its own, which has to be
+/// refused all the same, and such a character elsewhere is part of a name.
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn no_other_spelling_opens_a_hidden_name() {
+    let root = straumr_test_support::Scratch::new("ignorable");
+    let dir = files::Directory::open(root.path()).unwrap();
+    for (name, encoded, expected) in [
+        ("\u{200C}.git", "%E2%80%8C.git", 404),
+        ("\u{200C}.git", "%E2%80%8C%2Egit", 404),
+        ("\u{FEFF}\u{202E}.git", "%EF%BB%BF%E2%80%AE.git", 404),
+        ("\u{206A}.git", "%E2%81%AA.git", 404),
+        ("\u{AD}.git", "%C2%AD.git", 404),
+        ("\u{E0100}.git", "%F3%A0%84%80.git", 404),
+        ("\u{2024}git", "%E2%80%A4git", 404),
+        ("\u{200D}\u{FF0E}git", "%E2%80%8D%EF%BC%8Egit", 404),
+        ("GIT\u{200B}~1", "GIT%E2%80%8B~1", 404),
+        ("a.\u{200B}", "a.%E2%80%8B", 404),
+        ("\u{200D}", "%E2%80%8D", 404),
+        ("a\u{200D}.txt", "a%E2%80%8D.txt", 200),
+        ("\u{2764}\u{FE0F}.txt", "%E2%9D%A4%EF%B8%8F.txt", 200),
+        ("wait\u{2026}.txt", "wait%E2%80%A6.txt", 200),
+    ] {
+        std::fs::write(root.path().join(name), b"x").unwrap();
+        let reply = dir.serve(&head("").view(), RawPath::new(encoded), text(), NOW);
+        assert_eq!(reply.response().status(), expected, "{encoded}");
+    }
+    std::fs::create_dir(root.path().join("\u{200C}.dir")).unwrap();
+    std::fs::write(root.path().join("\u{200C}.dir/item"), b"x").unwrap();
+    let path = RawPath::new("%E2%80%8C.dir/item");
+    let reply = dir.serve(&head("").view(), path, text(), NOW);
+    assert_eq!(reply.response().status(), 404);
+}
+
 #[cfg(all(feature = "files", unix))]
 #[test]
 fn web_contract_file_names_at_the_filesystem_limit() {

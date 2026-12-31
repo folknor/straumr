@@ -415,19 +415,19 @@ impl Exchange {
                     if since.is_some_and(|since| self.life.idle(since) == Claim::Lost) {
                         return Ok(Turn::Close);
                     }
-                    // Whoever cuts it off from outside goes by this.
+                    // Whoever cuts it off from outside goes by this. One that has asked for nothing
+                    // yet is as idle as one between two requests.
                     #[cfg(feature = "web")]
-                    self.life.excuse(since.is_some());
+                    self.life.excuse(conn.progress() == Progress::Idle);
                     let read = io.read(conn, d, cap).await;
                     #[cfg(feature = "web")]
                     self.life.excuse(false);
                     if Self::resumed(since, &read, conn) {
                         self.life.resume();
                     }
-                    // Nor is there a failure if the time of the whole connection is up between two
-                    // requests.
-                    if since.is_some()
-                        && conn.progress() == Progress::Idle
+                    // Nor is there a failure if the time of the whole connection is up while no head
+                    // has begun.
+                    if conn.progress() == Progress::Idle
                         && matches!(&read, Err(failed) if failed.is_deadline())
                     {
                         return Ok(Turn::Close);
@@ -479,11 +479,14 @@ impl Exchange {
         })
     }
 
-    /// How a connection is closed that has nothing to answer. If all of its time is up behind a
-    /// request there is none left for a goodbye, and that is no failure either.
+    /// How a connection is closed that has nothing to answer. If all of its time is up
+    /// there is none left for a goodbye, and that is no failure either.
     fn farewell(&self) -> Goodbye {
         let over = self.life.budget().err() == Some(crate::Cancelled::ConnectionDeadline);
-        let purpose = if over && self.since.is_some() {
+        let purpose = if over {
+            // Whoever has the time of the whole connection may find it up only behind this.
+            #[cfg(feature = "web")]
+            self.life.excuse(true);
             crate::goodbye::Purpose::ExcusedCleanup
         } else {
             crate::goodbye::Purpose::Cleanup
@@ -500,7 +503,6 @@ impl Exchange {
     pub fn after_read(error: Failed, conn: &ServerConn) -> Result<Option<HeadFailure>, Failed> {
         match error.error {
             Halt::CalledBack => Ok(None),
-
             Halt::Budget(Budget::Head | Budget::Idle) => {
                 Ok((conn.progress() != Progress::Idle).then_some(HeadFailure::Stalled))
             }

@@ -44,10 +44,37 @@ fn is_short_name(seg: &str) -> bool {
         && !extension.contains('.')
 }
 
-/// Whether a decoded segment may name a file.
+/// What some file systems leave out when they compare names, so that `.git` with one of these in
+/// front opens `.git`. HFS+ does it with some of the format characters, and the directories
+/// of Linux that fold case (ext4, F2FS, tmpfs) with all that Unicode calls
+/// `Default_Ignorable_Code_Point`. This is the latter, which has the former in it.
+fn is_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Whether a name begins with a dot, or with one of the characters whose compatibility
+/// decomposition does. ZFS compares names in that form if it is told to (`normalization=formKD`).
+/// No other normalisation, and no folding of case, makes a dot of anything else.
+fn is_hidden(seg: &str) -> bool {
+    seg.starts_with([
+        '.', '\u{2024}', '\u{2025}', '\u{2026}', '\u{FE19}', '\u{FE30}', '\u{FE52}', '\u{FF0E}',
+    ])
+}
+
+/// Whether a decoded segment may name a file. It is judged by what is left for a file system that
+/// ignores some characters. That refuses all that would be refused with them.
 fn safe_segment(seg: &str) -> bool {
+    let seg: &str = &seg
+        .chars()
+        .filter(|c| !is_ignorable(*c))
+        .collect::<String>();
     !seg.is_empty()
-        && !seg.starts_with('.')
+        && !is_hidden(seg)
         && !seg.contains([':', '\\', '/', '\0'])
         && !seg.ends_with(['.', ' '])
         && !is_device_name(seg)

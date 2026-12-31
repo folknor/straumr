@@ -153,6 +153,56 @@ fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
 
 #[test]
 fn takeover_waits_accumulate_until_all_is_taken_and_exclude_the_application() {
+    waits_accumulate(|accepted, peer, _, cfg| {
+        let link = link(accepted, cfg);
+        let Transport::Plain(socket) = &link.stream else {
+            unreachable!("just made")
+        };
+        let socket = socket.clone();
+        (link, socket, peer)
+    });
+}
+/// It is the socket below that tells what the client has taken.
+#[cfg(feature = "tls")]
+#[test]
+fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
+    use crate::tls::{Acceptor, Identity};
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
+    waits_accumulate(|accepted, peer, clock, cfg| {
+        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_pem(&identity.certificate_pem()).unwrap();
+        let client = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
+            .server_name("localhost")
+            .build()
+            .unwrap();
+        let security = Security::Tls(Acceptor::new(identity).unwrap());
+        let socket = endpoint::Endpoint::Tcp(Arc::new(accepted), security);
+        let connecting = std::thread::spawn(move || {
+            let client = Connection::client(&client).unwrap();
+            straumr_tls::TlsStream::new(peer, client).unwrap()
+        });
+        let slot = Arc::new(Slot::register(socket.clone(), false, clock.handle()));
+        let life = crate::life::Life::attached(&cfg.transport, clock.time(), &slot);
+        let link = Socket::open(&slot, crate::Admission::default(), life, cfg);
+        let link = link.map_err(Failed::into_error).unwrap();
+        // What it reads from here on is not looked into.
+        (link, socket, connecting.join().unwrap().into_inner())
+    });
+}
+/// `open` makes the link of a session of an accepted socket, its client and a clock.
+fn waits_accumulate(
+    open: impl FnOnce(
+        std::net::TcpStream,
+        straumr_test_support::Peer,
+        &Arc<HandClock>,
+        &Config,
+    ) -> (
+        Socket<Transport>,
+        endpoint::Endpoint,
+        straumr_test_support::Peer,
+    ),
+) {
     use straumr_time::Timeout;
     let clock = HandClock::new();
     let mut cfg = Config::default();
@@ -160,21 +210,18 @@ fn takeover_waits_accumulate_until_all_is_taken_and_exclude_the_application() {
     let second = Duration::from_secs(1);
     cfg.transport.write_timeout = Timeout::After(10 * second);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = straumr_test_support::Peer::connect(
+    let peer = straumr_test_support::Peer::connect(
         listener.local_addr().unwrap(),
         straumr_test_support::patience(),
     );
     let accepted = listener.accept().unwrap().0;
     accepted.set_nonblocking(true).unwrap();
+    let (link, socket, mut peer) = open(accepted, peer, &clock, &cfg);
     let mut stream = Stream::new(
-        link(accepted, &cfg),
+        link,
         crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
     );
     // It is behind by all that the system holds. The calls below find room all the same.
-    let Transport::Plain(socket) = &stream.link.stream else {
-        unreachable!("just made")
-    };
-    let socket = socket.clone();
     let fill = || {
         let mut sent = 0;
         while let Some(n) = socket.try_write(&[1; 1 << 16]).unwrap() {

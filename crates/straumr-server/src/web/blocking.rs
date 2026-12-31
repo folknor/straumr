@@ -29,12 +29,20 @@
 //! 503.
 //!
 //! ```no_run
-//! use std::{io, net::TcpListener, time::Duration};
+//! use std::{fs, io, net::TcpListener, sync::atomic::{AtomicU64, Ordering}, time::Duration};
 //! use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server}};
 //!
 //! fn store(req: Request) -> io::Result<Response> {
-//!     let mut file = std::fs::File::create("upload")?;
-//!     io::copy(&mut req.body().blocking(), &mut file)?;
+//!     // Each has a name of its own until it is whole, so one that breaks off replaces nothing.
+//!     static NEXT: AtomicU64 = AtomicU64::new(0);
+//!     let part = format!("upload.{}.part", NEXT.fetch_add(1, Ordering::Relaxed));
+//!     let received = fs::File::create(&part)
+//!         .and_then(|mut file| io::copy(&mut req.body().blocking(), &mut file))
+//!         .and_then(|_size| fs::rename(&part, "upload"));
+//!     if received.is_err() {
+//!         let _ = fs::remove_file(&part);
+//!     }
+//!     received?;
 //!     Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //! }
 //!
