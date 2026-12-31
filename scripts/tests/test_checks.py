@@ -742,6 +742,13 @@ class Checks(unittest.TestCase):
                 ("pub use ::straumr_dial::socket::DialError;", 1), ("pub use straumr_dial as dial;", 1),
                 ("pub use straumr_dial;", 0), ("use straumr_dial::Direct;", 0), ("pub(crate) use straumr_dial::tls;", 0),
             ]),
+            (["server-application-boundary"], [
+                ("use crate::web::App;", 1),
+                ("use super::{web as framework};", 1),
+                ("use crate::router::Router;", 1),
+                ("fn serve(app: crate::web::App) {}", 1),
+                ("pub mod web;", 0),
+            ]),
             (["one-way-off"], [
                 ("pub timeout: Option<Duration>", 1),
                 ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),

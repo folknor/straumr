@@ -376,7 +376,6 @@ These have changed as well:
 
 - `HttpProtocol` (also `Protocol`), `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
   A `match` needs an arm for the rest. An offer of `h2` to `TlsPolicy::client` in a build without the feature is `TlsSetupError::Http2Disabled`.
-- Remove `connector` and `high-level-client` from feature lists. Either driver includes the client.
 - `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
 - If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and
   `ProxyCapacity`. A `ReaderService` sets the limits on readers.

@@ -1118,7 +1118,13 @@ fn app(row: &Row, calls: &Calls) -> App {
         panic!("{}", PANIC)
     });
     // There is room for a request in the content of these.
-    for path in ["/early", "/exact", "/fail-early", "/panic-early", "/swapped"] {
+    for path in [
+        "/early",
+        "/exact",
+        "/fail-early",
+        "/panic-early",
+        "/swapped",
+    ] {
         let calls = Arc::clone(calls);
         let route = app.blocking_route(Method::POST, path, BodyLimit(64), move |req| {
             calls.fetch_add(1, Ordering::SeqCst);

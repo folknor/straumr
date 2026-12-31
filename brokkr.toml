@@ -164,37 +164,69 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 # and the server, and what they say of an error. What is skipped has none of its code and comes no
 # nearer to a connection. A new module is not skipped, and a new test binary is to be named if it
 # speaks to a peer.
+#
+# Cargo applies every --test selector even when -p narrows a run to one crate.
+# Keep each list with its owner. The server shares conformance with the core
+# and diagnostics with the client.
 [[check]]
-name = "http1"
+name = "http1-core"
+packages = ["straumr-http-core"]
+no_default_features = true
+features = ["straumr-http-core/client"]
 required_tests = [
     { binary = "straumr-http-core", test = "server::tests::a_preface_is_refused_even_without_the_http2_engine" },
-    { binary = "straumr-dial", test = "tls::tests::h2_is_refused_before_the_tls_factory_sees_the_offer" },
-    { binary = "straumr-server", test = "tls::only_http11_can_be_negotiated_without_h2" },
 ]
-packages = ["straumr-http-core", "straumr-dial", "straumr-http", "straumr-server"]
+lib_tests = true
+tests = ["adversarial", "conformance", "redaction", "rfc_cases", "smuggling"]
+skip = ["date::", "forward::", "grammar::", "memchr::", "out::", "wire::", "write::"]
+parallel = { budget = 32 }
+
+[[check]]
+name = "http1-dial"
+packages = ["straumr-dial"]
+no_default_features = true
+# Keep the features that the client enables on dial and the core.
+features = [
+    "straumr-http-core/client",
+    "straumr-dial/blocking", "straumr-dial/tokio",
+    "straumr-dial/webpki-roots", "straumr-dial/public-suffix",
+]
+required_tests = [
+    { binary = "straumr-dial", test = "tls::tests::h2_is_refused_before_the_tls_factory_sees_the_offer" },
+]
+lib_tests = true
+skip = ["offload::", "socket::", "tls::roots::"]
+parallel = { budget = 32 }
+
+[[check]]
+name = "http1-client"
+packages = ["straumr-http"]
 no_default_features = true
 features = [
-    "straumr-http-core/client", "straumr-http/blocking", "straumr-http/tokio",
+    "straumr-http/blocking", "straumr-http/tokio",
     "straumr-http/webpki-roots", "straumr-http/public-suffix",
+]
+lib_tests = true
+tests = ["diagnostics", "dials", "driver", "goodbye", "protocols", "replay", "tls_errors"]
+skip = ["body::", "decode::", "resume::", "scheduler::"]
+parallel = { budget = 32 }
+
+[[check]]
+name = "http1-server"
+packages = ["straumr-server"]
+no_default_features = true
+features = [
+    "straumr-http-core/client",
     # The table of tests/conformance.rs needs the last two.
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls", "straumr-server/stub",
     "straumr-server/compression",
 ]
-lib_tests = true
-tests = [
-    # straumr-http-core, and two of these names in straumr-server too
-    "adversarial", "conformance", "redaction", "rfc_cases", "smuggling",
-    # straumr-http
-    "diagnostics", "dials", "driver", "goodbye", "protocols", "replay", "tls_errors",
-    # straumr-server
-    "in_process", "last_answers", "runtime", "suite", "tls",
+required_tests = [
+    { binary = "straumr-server", test = "tls::only_http11_can_be_negotiated_without_h2" },
 ]
+lib_tests = true
+tests = ["conformance", "diagnostics", "in_process", "last_answers", "runtime", "suite", "tls"]
 skip = [
-    # straumr-http-core
-    "date::", "forward::", "grammar::", "memchr::", "out::", "wire::", "write::",
-    # straumr-http
-    "body::", "decode::", "offload::", "resume::", "scheduler::", "socket::", "tls::roots::",
-    # straumr-server
     "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "streaming::park::",
 ]
 parallel = { budget = 32 }
