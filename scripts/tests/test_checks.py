@@ -375,7 +375,7 @@ class Checks(unittest.TestCase):
             matrix.side_effect = None
             archive.return_value.returncode = 0
             release.main()
-            self.assertEqual(archive.call_args.args[0][-2:], ["--archives", "abc"])
+            self.assertEqual(archive.call_args.args[0], ["brokkr", "run", "release-archives", "abc"])
             with self.assertRaisesRegex(SystemExit, "HEAD changed"):
                 release.archives_for("def")
             archive.return_value.returncode = 1

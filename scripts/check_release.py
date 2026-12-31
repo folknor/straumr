@@ -258,8 +258,7 @@ def main():
     # library checks have passed, and bind both phases to the same commit.
     commit = run("git", "rev-parse", "HEAD").decode().strip()
     check_library_features.main()
-    result = subprocess.run(["brokkr", "lock", "run", "--", sys.executable, "-IB",
-                             str(Path(__file__).resolve()), "--archives", commit], cwd=ROOT)
+    result = subprocess.run(["brokkr", "run", "release-archives", commit], cwd=ROOT)
     if result.returncode:
         sys.exit(f"archive check exited with {result.returncode}")
 

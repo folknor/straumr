@@ -97,8 +97,10 @@ out of the packages. A normal or build dependency cannot use this exception.
    crate's source. Success, an extra diagnostic or a stale entry fails the check.
    Defaults and the build without features must always work.
 
-   After `library features ok`, the archive phase takes the lock and checks that
-   the commit is still the same. It runs Cargo offline with the lockfile
+   After `library features ok`, the script passes the original commit to
+   `brokkr run release-archives`. This project command holds the lock and can
+   compile under the rustc guard. The archive phase checks that the commit
+   is still the same. It runs Cargo offline with the lockfile
    frozen, so have the dependencies cached first. It selects the publishable
    workspace members and runs `cargo package` twice. Cargo verifies each crate on
    this host, once with defaults and once with all features, against the other

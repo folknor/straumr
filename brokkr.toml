@@ -2056,6 +2056,9 @@ region = "code"
 test_code = "skip"
 message = "declare the constant in crates/straumr-ws/src/tuning.rs"
 
+[program.release-archives]
+command = ["python3", "-IB", "scripts/check_release.py", "--archives"]
+
 [program.autobahn-suite]
 command = ["python3", "crates/straumr-ws/autobahn/all.py"]
 
