@@ -42,10 +42,9 @@ impl<P: Process + Send + 'static> Desk<P> {
             };
             mail = self.mail.lock();
             mail.telling = false;
-            if mail.refused.is_some() {
-                mail.untold.omit(1);
-            } else {
-                mail.refused = Some(error.kind());
+            // It has a place of its own, which the last refusal takes.
+            if mail.refused.replace(error.kind()).is_some() {
+                mail.untold.omit(straumr_diagnostics::Level::Warn);
             }
             mail.again = Some(now + self.policy.reporter_retry);
         }

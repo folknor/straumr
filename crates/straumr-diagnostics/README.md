@@ -29,9 +29,10 @@ severity, subject, client connection and judgement without a downcast.
 `event.fact::<straumr_tls::tls::Negotiated>()` finds the handshake agreement
 in client, proxy and server reports.
 
-A bounded queue keeps the accepted reports in order. It refuses new reports
-while full and reports how many were omitted since the previous notification
-with `ReportsOmitted`. The source identifies the queue.
+Reports that wait in a bounded queue stay in order. When it is full, a warning or an
+error takes the place of the latest among the least severe reports, unless all are more severe,
+and a debug report is dropped. `ReportsOmitted` says how many of each level a queue
+has dropped since it last said so. The `source` identifies the queue.
 
 ## Usage
 

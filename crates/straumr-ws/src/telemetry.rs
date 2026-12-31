@@ -28,7 +28,7 @@ straumr_diagnostics::events! {Event {
     ///
     /// Events of a WebSocket have the number of its connection: the one that the client dialled
     /// or the HTTP server accepted, or a new one if nobody gave it one. The connection says it
-    /// too. Overflow is counted separately in `ReportsOmitted`.
+    /// too. Those that find no room in a turn are counted in `ReportsOmitted`.
     WsCloseTimeout {
         /// Connection that owns the WebSocket.
         connection: ConnectionId,

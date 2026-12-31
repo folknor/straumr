@@ -9,9 +9,10 @@ breaking: raise the requirements on all straumr crates together.
 - Each crate now defines its own `telemetry::Event`. Observers receive a borrowed
   `straumr_diagnostics::EventRef`. Use `get::<straumr_tls::telemetry::Event>()` for
   a typed copy, or `retain()` for an owned event. TLS reports carry the original
-  certificate facts and handshake agreement. Full report queues keep the accepted
-  prefix and count new refusals in `ReportsOmitted`, whose `level` is `Debug` if only
-  debug reports of a WebSocket were lost. Thread and child process
+  certificate facts and handshake agreement. A full report queue keeps the
+  most severe and the last warning or error, and `ReportsOmitted` counts what it dropped by level. It
+  takes the place of `ProcessReportsDropped` and `WsReportsOmitted`. `ProcessOwner::Helper` has the
+  name of the program in place of the proxy's query. Thread and child process
   supervision moved to **straumr-host**, and the types of the numbers in events
   to `straumr_base::ids`.
 

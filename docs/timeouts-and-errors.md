@@ -1078,13 +1078,18 @@ sense of are a `ProxySettingsRead` at warning level. Each affected connection re
 even when the underlying resource emitted a separate warning. Proxy and server invariant
 failures are errors. A proxy being marked down always warns.
 
-Each bounded queue keeps accepted reports in order and drops incoming reports
-while full. `event.get::<straumr_diagnostics::ReportsOmitted>()` gives the queue
-in `source` and the number lost since its previous notification in `count`.
-Counts saturate at `usize::MAX`. The internal queues report when they deliver
-again. The listener channel reports each refusal immediately. The sources are
+Reports that have to wait do so in bounded queues, in order. A queue that is full keeps the most
+severe: a debug report that finds no room is dropped, and a warning or an error takes the place of the latest among the
+least severe reports there, unless all of them are more severe. So the first failures stay, and the
+last one is there as well unless more severe ones have taken all the room. An error that finds
+only warnings leaves the last of them, if there is another one to drop.
+`event.get::<straumr_diagnostics::ReportsOmitted>()` says what was dropped: the queue is its `source`,
+and `debug`, `warnings` and `errors` count what that queue has lost of each level since it last said so.
+The counts stop at `usize::MAX`. It comes when the queue delivers again, and is a warning unless all that was
+lost was at debug, since a peer can cause any number of those. The sources are
 `gather` for a batch of up to 256, `resolver` for settings reads, `websocket`
-for a Tokio turn, `process` for the reaper and `listener` for the server channel.
+for a Tokio turn and `process` for the reaper. The channel for the events of a server is the application's
+own and has [an event of its own](#server-events-straumr-server).
 
 The log adapter prints `Event::line()`, at most 512 bytes with the subject first when
 known. An observer gets the complete event.
@@ -1168,9 +1173,8 @@ Every event of a WebSocket has the number of its connection, which `straumr_ws::
 as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
 connection (`req.info().connection.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
 WebSocket go on under the number that the server's have. `None` there, and every opening on a stream of your own,
-gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
-connections, and sends one `ReportsOmitted` for the rest. That is a warning only if one of those was,
-since a peer can cause any number of the others. From the other sources it always is one.
+gives a new number. The Tokio driver keeps up to 64 reports of a turn, including those of nested
+connections, and sends one `ReportsOmitted` for those that it had to drop.
 `WsEntropyUnavailable` identifies a failed mask refill on a live connection.
 
 Some events say what no error does:
@@ -1191,8 +1195,8 @@ Some events say what no error does:
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
 - `HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
-  origin is set up, also through a proxy. `handshake` has the version, the cipher suite and the group in the
-  numbers of TLS, and whether there was a HelloRetryRequest. It
+  origin is set up, also through a proxy. `handshake` has the cipher suite and the group of the key exchange, and whether
+  there was a HelloRetryRequest. The suite settles the version of TLS, which `version()` gives. It
   comes once for each such dial, and not for a connection that is used again. The connection can still come to
   nothing after that. The server of a PAC script is told like this too, with the purpose `PacScript`.
 - `ProxyTlsEstablished`: the same for TLS with an `https` proxy, with the `route`. It comes for each handshake that was
@@ -1228,7 +1232,7 @@ Some events say what no error does:
 - `ProxyLoginExhausted`: a login can make no further answer for its proxy, which has not
   refused it.
 - `ProxyHelperMissing` and `ProxyHelperFailed`: `gsettings` or `nmcli` was not found, or ended
-  with that exit `code`, and counts as having nothing to say about what was asked (`query`).
+  with that exit `code`, and counts as having nothing to say about what was asked (`helper.query`).
 - `ProxyPacShortage`: a PAC script in Boa had to do without something, such as a name that was not
   looked up in time, and can have given [other routes](proxy-discovery.md#names-that-a-script-asks-for)
   for it.
@@ -1270,9 +1274,8 @@ Some events say what no error does:
 - `ProcessCapacity`, at `Warn`: no `ssh` and no settings helper was started, since as many processes as the
   `limit` are there or are still waited for after a kill. It comes for each refusal. The error of whoever
   wanted one is `Error::WorkerCapacity` in straumr-sftp and `WorkerFailure::Capacity` in straumr-proxy.
-- `ReportsOmitted` at `Warn` counts those omissions and earlier refusals to
-  start the reporter. The latest refusal comes as `ThreadStartFailed`. Refusals take no
-  queue space. Counts saturate and start over when the reporter takes them.
+- `ReportsOmitted` from `process` counts the reports for which there was no room, and refusals of the system to
+  start the thread that tells them. The latest of those comes as `ThreadStartFailed` and takes no room.
 - `ServerPathLockUnavailable`: a Unix socket was bound, or is about to be removed, without
   the lock that keeps two servers from doing so at the same moment. `WouldBlock` means that
   somebody has held the lock for too long, any other kind that there is none to be had in that
@@ -1287,7 +1290,9 @@ Every server listener accepts a bounded `mpsc::SyncSender<ListenerEvent>` via
 those of the web layer inside `web::Resources`, and returns the connection-ending `ConnectionError` directly, never both).
 Sending is non-blocking (`try_send`): a slow or dropped receiver loses events
 without blocking the server, and `dropped_events()` (on `ServerStats` or `EventSink`) counts every
-event that found no room or no receiver. Each full-channel refusal sends a `ReportsOmitted` warning with the server as its subject. A
+event that found no room or no receiver. That a channel is full is told to the diagnostics as
+`ServerEventsDropped`, at `Warn` and with the `server`: for the first event that is lost so, and then each time that
+their number, the `total`, has doubled. A
 receiver that is gone is not told of, since dropping it was the application's doing.
 
 Give each server a channel of its own. Events about a connection have its `id`, which no other
@@ -1358,7 +1363,7 @@ comes once the server has done the TLS handshake of a connection in time, before
 a handshake of the application's own, in the hook of `tcp_with` or with `Acceptor::accept`. Your code finds the same in
 `tls::Info::handshake`. `ServerRequestTimeout` comes from
 the layer of `App::request_timeout`, with the numbers of the server, the listener and the connection on which the request came,
-also if a layer has put another request in its place. A request made in the process has no server. `ReportsOmitted` is above, and
+also if a layer has put another request in its place. A request made in the process has no server. `ServerEventsDropped` is above, and
 `ServerIdentityAges` [below](#a-certificate-that-ages). `ServerPathLockUnavailable` and
 `ServerSocketCleanupFailed` are about a path, and `EntropyUnavailable` can come before there is a
 server.

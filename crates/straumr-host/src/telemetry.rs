@@ -14,7 +14,7 @@ straumr_diagnostics::events! {Event {
     ///
     /// This comes from a thread for what is found out about killed processes, as some
     /// [`ProcessStopFailed`](Self::ProcessStopFailed) do. At most 256 reports wait for it, including delayed reap failures.
-    /// Overflow is counted in `ReportsOmitted`.
+    /// Those that find no room are counted in `ReportsOmitted`.
     ProcessOutlivesKill {
         /// The kill was refused with this error, if any.
         refused: Option<std::io::ErrorKind>,

@@ -30,7 +30,8 @@ pub fn told_after<T>(work: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Up to 256 reports and a count of excess reports.
+/// Up to 256 reports, and after them the number of those that had no room. The most severe are
+/// kept, and the last warning or error among them.
 /// Forward before publishing a result and deliver any remainder after releasing resources.
 #[must_use]
 #[derive(Default, Debug)]
@@ -78,13 +79,7 @@ mod held {
     pub(super) struct Batch(crate::queue::Queue<Event>);
     impl Batch {
         pub(super) fn push(&mut self, event: Event) {
-            if let Some(loss) = event.get::<crate::ReportsOmitted>()
-                && loss.source == "gather"
-            {
-                self.0.omit(loss.count);
-            } else {
-                self.0.push(event);
-            }
+            self.0.push_on(event);
         }
         fn finish(self) -> PendingEvents {
             let (events, loss) = self.0.finish();
@@ -299,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_overflow_preserves_the_prefix_and_counts_every_loss() {
+    fn nested_overflow_keeps_the_last_failure_and_counts_every_loss() {
         let events = outer(|| {
             for _ in 0..1000 {
                 crate::report!(Two);
@@ -313,14 +308,15 @@ mod tests {
             assert!(inner.forward().is_empty());
         });
         assert_eq!(events.len(), 257);
-        assert!(events[..256].iter().all(|event| *event == Two));
+        assert!(events[..255].iter().all(|event| *event == Two));
+        assert_eq!(events[255], One);
         assert_eq!(
             events[256],
             crate::ReportsOmitted {
                 source: "gather",
-                subject: None,
-                count: 1745,
-                level: crate::Level::Warn,
+                debug: 1745,
+                warnings: 0,
+                errors: 0,
             }
         );
     }

@@ -93,7 +93,7 @@ impl News {
                 let failure = error.settings_summary();
                 if !known.failures.contains(&failure) {
                     if known.failures.len() == CAUSES {
-                        known.queue.0.omit(1);
+                        known.queue.0.omit(straumr_diagnostics::Level::Warn);
                         return read;
                     }
                     known.failures.push(failure);

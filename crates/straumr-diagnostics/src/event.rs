@@ -7,8 +7,8 @@ use straumr_base::ids::*;
 /// gives wrong results. Warnings call for operator attention to host resources, configuration or
 /// data loss, and one of them says that a server has recovered from what another had warned of, so
 /// that whoever hears of the one hears of the other. Routine activity and peer-triggered failures
-/// stay at debug, including transport timeouts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// stay at debug, including transport timeouts. The more severe is the greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Debug,
     Warn,

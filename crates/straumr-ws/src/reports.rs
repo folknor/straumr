@@ -124,6 +124,17 @@ mod deferred {
         ];
     }
 
+    impl straumr_diagnostics::queue::Queued for Notice {
+        fn level(&self) -> straumr_diagnostics::Level {
+            match *self {
+                Self::Connected(id, report) => report.event(id).level(),
+                Self::EntropyUnavailable => {
+                    straumr_crypto::telemetry::Event::EntropyUnavailable.level()
+                }
+            }
+        }
+    }
+
     type Pending = straumr_diagnostics::queue::Inline<Notice, KEPT>;
 
     thread_local! {
@@ -134,12 +145,7 @@ mod deferred {
         PENDING.with_borrow_mut(|pending| {
             let Some(pending) = pending else { return false };
             // budget: fixed: at most KEPT notices in fixed thread-local storage.
-            pending.push(notice, |notice| match *notice {
-                Notice::Connected(id, report) => report.event(id).level(),
-                Notice::EntropyUnavailable => {
-                    straumr_crypto::telemetry::Event::EntropyUnavailable.level()
-                }
-            });
+            pending.push(notice);
             true
         })
     }
@@ -239,44 +245,48 @@ mod deferred {
         assert!(!count(Notice::EntropyUnavailable));
     }
 
+    /// A peer can cause any number of debug reports. They make no warning, and take no warning's
+    /// place.
     #[cfg(test)]
     #[test]
     fn a_turn_bounds_callbacks_and_counts_excess_reports() {
-        use straumr_diagnostics::Level;
-        for (warns, level) in [(false, Level::Debug), (true, Level::Warn)] {
-            excess_reports(warns, level);
-        }
-    }
-
-    #[cfg(test)]
-    fn excess_reports(warns: bool, level: straumr_diagnostics::Level) {
-        let ids: [_; KEPT] = std::array::from_fn(|_| ConnectionId::next());
-        let (_, events) = straumr_diagnostics::gather(|| {
-            let outer = Reports::begin();
-            for id in ids
+        const EXCESS: usize = 1000;
+        for warns in [false, true] {
+            let ids: [_; KEPT] = std::array::from_fn(|_| ConnectionId::next());
+            let last = ConnectionId::next();
+            let (_, events) = straumr_diagnostics::gather(|| {
+                let outer = Reports::begin();
+                if warns {
+                    Report::EntropyUnavailable.send(last);
+                }
+                for id in ids
+                    .into_iter()
+                    .chain((0..EXCESS).map(|_| ConnectionId::next()))
+                {
+                    Report::PongSuppressed.send(id);
+                }
+                if warns {
+                    Report::EntropyUnavailable.send(last);
+                }
+                outer.finish();
+            });
+            let warning = || warns.then(|| Report::EntropyUnavailable.event(last));
+            let calm = ids[..KEPT - 2 * usize::from(warns)].iter();
+            let kept = warning()
                 .into_iter()
-                .chain((0..1000).map(|_| ConnectionId::next()))
-            {
-                Report::PongSuppressed.send(id);
-            }
-            if warns {
-                Report::EntropyUnavailable.send(ConnectionId::next());
-            }
-            outer.finish();
-        });
-        assert_eq!(events.len(), KEPT + 1);
-        for (index, event) in events[..KEPT].iter().enumerate() {
-            let id = ids[index];
-            assert_eq!(*event, Report::PongSuppressed.event(id));
-        }
-        assert_eq!(
-            events[KEPT],
-            straumr_diagnostics::ReportsOmitted {
+                .chain(calm.map(|id| Report::PongSuppressed.event(*id)))
+                .chain(warning());
+            assert_eq!(events.len(), KEPT + 1);
+            let same = events.iter().zip(kept).filter(|(told, kept)| *told == kept);
+            assert_eq!(same.count(), KEPT);
+            let loss = straumr_diagnostics::ReportsOmitted {
                 source: "websocket",
-                subject: None,
-                count: 1000 + usize::from(warns),
-                level,
-            }
-        );
+                debug: EXCESS + 2 * usize::from(warns),
+                warnings: 0,
+                errors: 0,
+            };
+            assert_eq!(events[KEPT], loss);
+            assert_eq!(events[KEPT].level(), straumr_diagnostics::Level::Debug);
+        }
     }
 }

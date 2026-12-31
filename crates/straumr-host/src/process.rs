@@ -850,16 +850,16 @@ mod tests {
             told[2],
             straumr_diagnostics::ReportsOmitted {
                 source: "process",
-                subject: None,
-                count: PRODUCTION.capacity,
-                level: straumr_diagnostics::Level::Warn,
+                debug: 0,
+                warnings: PRODUCTION.capacity,
+                errors: 0,
             }
         );
     }
 
     #[test]
     #[cfg(feature = "observer")]
-    fn what_finds_no_thread_is_told_later_and_the_oldest_stays() {
+    fn what_finds_no_thread_is_told_later_and_the_first_and_last_stay() {
         static DESK: Desk<Script> = Desk::new(Policy {
             capacity: 4,
             reporter_retry: Duration::from_secs(2),
@@ -909,9 +909,9 @@ mod tests {
             told[2],
             straumr_diagnostics::ReportsOmitted {
                 source: "process",
-                subject: None,
-                count: 3,
-                level: straumr_diagnostics::Level::Warn,
+                debug: 0,
+                warnings: 3,
+                errors: 0,
             }
         );
         assert!(matches!(
@@ -921,7 +921,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(told[3..], [late(0), late(1), late(2)]);
+        assert_eq!(told[3..], [late(0), late(1), late(DESK.policy.capacity + 1)]);
         assert!(!DESK.mail.lock().telling);
     }
 
