@@ -191,7 +191,9 @@ mod policy {
         /// Chains besides: RSA PKCS#1 and ECDSA with SHA-512, and P-521, each hash
         /// with each curve. RSA keys have 2048 bits at least.
         ///
-        /// ECDSA with SHA-512 is permitted only in chains.
+        /// ECDSA with SHA-512 is permitted only in chains. As a proof, one number in a
+        /// ClientHello for both versions of TLS would ask for P-521 in TLS 1.3 and for any
+        /// curve in TLS 1.2.
         pub fn modern() -> Self {
             use AlgorithmId as Id;
             let mut policy = Self::empty();
@@ -308,8 +310,8 @@ mod policy {
             floor.max(self.min_rsa_bits)..=Self::MAX_RSA_BITS
         }
 
-        /// Permit this algorithm for chains and, where supported, proofs of possession. ECDSA with any curve permits
-        /// its hash with each of them, as the pairs do together.
+        /// Permit this algorithm for chains and, where supported, proofs of possession. ECDSA
+        /// with any curve permits its hash with each of them, as the pairs do together.
         pub fn permit(mut self, id: AlgorithmId) -> Self {
             self.insert(id, Use::Proof);
             self.insert(id, Use::Chain);

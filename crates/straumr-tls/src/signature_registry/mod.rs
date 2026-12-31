@@ -1,4 +1,8 @@
 //! Signature schemes offered and accepted by TLS.
+//!
+//! What a [`SignatureScheme`] stands for depends on the version, and is answered in one place,
+//! [`find_by_tls_scheme`], for what is offered and what is checked alike. The algorithms and the
+//! policies for them are in [`straumr_pki::signature_registry`].
 #![deny(clippy::wildcard_enum_match_arm)]
 pub(crate) use straumr_pki::signature_registry::*;
 mod scheme;

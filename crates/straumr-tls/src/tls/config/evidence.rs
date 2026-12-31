@@ -265,6 +265,20 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// For a server the name and verification time must both be available.
     /// A refusal retains the judgement of this handshake.
+    ///
+    /// ```
+    /// use straumr_tls::straumr_pki::CertificatePolicy;
+    /// use straumr_tls::tls::{CertificateVerifier, PeerCertificates, VerifierError};
+    ///
+    /// struct OwnRoots(CertificatePolicy);
+    ///
+    /// impl CertificateVerifier for OwnRoots {
+    ///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
+    ///         peer.verify_with(&self.0)?;
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ```
     pub fn verify_with(
         &self,
         policy: &crate::tls::CertificatePolicy,

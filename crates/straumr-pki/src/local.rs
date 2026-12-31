@@ -228,6 +228,8 @@ pub struct LocalChain {
 }
 use crate::x509::{KeyUsageBit, cert::certifies};
 type Allowed = for<'a> fn(straumr_crypto::der::Oid<'a>) -> bool;
+// Check the algorithm identifiers even for links that ShownChain cannot
+// verify. An omitted issuer does not hide the algorithm of its signature.
 fn eligible_member(
     allowed: Allowed,
     cert: &crate::x509::CertificateInspection,

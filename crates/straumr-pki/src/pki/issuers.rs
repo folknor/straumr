@@ -95,7 +95,10 @@ impl ChainRules {
 /// or macOS decides, the path it chose is judged after its verdict, and there is
 /// no other.
 ///
-/// Applies to client and server paths in a [`CertificatePolicy`](super::CertificatePolicy).
+/// Part of a [`CertificatePolicy`](super::CertificatePolicy), and in straumr-tls of a
+/// `ClientPolicy` and a `ServerPolicy`, where it holds for the certificates of clients as
+/// well. It trusts nobody by itself. With certificate verification off there is no path, and
+/// it is not applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuerPolicy(P256);
 

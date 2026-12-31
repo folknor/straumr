@@ -1,7 +1,13 @@
+//! The TLS 1.2 schemes that a certificate chain of our own asks of a peer.
+
 use super::codec::SignatureScheme;
 use alloc::vec::Vec;
 use straumr_pki::local::ShownChain;
-pub fn schemes(chain: &ShownChain) -> Option<Vec<SignatureScheme>> {
+
+/// The schemes that a TLS 1.2 server has to list for the signatures on these
+/// certificates (RFC 5246 §7.4.4). `None` if one cannot be read as a whole or named:
+/// its outer algorithm alone could name one that it does not have inside.
+pub(crate) fn schemes(chain: &ShownChain) -> Option<Vec<SignatureScheme>> {
     let mut needed = chain.signatures(crate::signature_registry::tls12_names)?;
     needed.sort_unstable_by_key(|scheme| scheme.codepoint());
     needed.dedup();
