@@ -60,6 +60,16 @@ pub struct RsaPolicy {
 // all RSA keys, and max_primes < 2 denies private key parsing but allows
 // public verification. Preserve these fail-closed policy intersections.
 impl RsaPolicy {
+    fn check_prime_count(&self, observed: usize) -> Result<(), Error> {
+        if observed > self.max_primes {
+            return Err(Error::PrimeCount {
+                observed,
+                max: self.max_primes,
+            });
+        }
+        Ok(())
+    }
+
     /// The sizes that [`RsaPrivateKey::try_generate`] makes, 2048 to 8192 bits.
     /// `max_exponent_bits` and `max_primes` are those of [`DEFAULT`](Self::DEFAULT) and
     /// say nothing of a generated key, which has two primes.

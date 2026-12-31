@@ -98,16 +98,11 @@ impl RsaPrivateKey {
         let exponent_bits = e_der.bit_len();
         let e_der = e_der.body();
         super::key::check_public_sizes(modulus_bits, exponent_bits, policy)?;
+        policy.check_prime_count(2)?;
         // Every private component is at most `n` (RFC 8017 §3.2), so its
         // minimal DER body is never longer than `n`'s. Bounding the raw
         // lengths up front keeps an oversized blob from reaching any
         // bignum arithmetic (see `validate_private_components`).
-        if policy.max_primes < 2 {
-            return Err(super::Error::PrimeCount {
-                observed: 2,
-                max: policy.max_primes,
-            });
-        }
         let n_len = n_der.len();
         fn bounded<'a>(
             s: &mut crate::der::Reader<'a>,
@@ -140,12 +135,7 @@ impl RsaPrivateKey {
         if multi {
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
-                if other_primes.len() + 2 >= policy.max_primes {
-                    return Err(super::Error::PrimeCount {
-                        observed: other_primes.len() + 3,
-                        max: policy.max_primes,
-                    });
-                }
+                policy.check_prime_count(other_primes.len() + 3)?;
                 let mut info = infos.read_sequence()?;
                 let r = crate::bignum::SecretInt::from_be_bytes(bounded(&mut info, n_len)?);
                 crt.others.push(super::ExtraCrt {

@@ -147,6 +147,31 @@ fn policy_bounds_primes_and_exponent() {
             max: 2
         })
     );
+    // The generated path skips both importers. Assembly must enforce the same limit.
+    let assemble = |policy| {
+        RsaPrivateKey::assemble(
+            CheckedPublicParts::new(tp.n.clone(), tp.e.clone(), policy).unwrap(),
+            tp.d.clone().into_secret(),
+            Factors {
+                p: tp.p.clone().into_secret(),
+                q: tp.q.clone().into_secret(),
+                others: vec![tp.r.clone().into_secret()],
+            },
+            CrtInput::Generated,
+        )
+    };
+    assert_eq!(
+        assemble(&two).err(),
+        Some(Error::PrimeCount {
+            observed: 3,
+            max: 2
+        })
+    );
+    let three = RsaPolicy {
+        max_primes: 3,
+        ..two
+    };
+    assert_eq!(*assemble(&three).unwrap().to_pkcs1_der(), *der);
     let pk = rsa_test_key_a().public_key().clone();
     let narrow = RsaPolicy {
         max_exponent_bits: 16,

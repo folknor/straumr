@@ -57,19 +57,23 @@ fn rejects_public_exponent_above_256_bits() {
             max: 256
         })
     ));
-    // Through the unchecked constructor + encoder, then back through
-    // the SPKI and PKCS#1 parsers.
-    let unchecked = RsaPublicKey::from_checked_components(CheckedPublicParts {
-        n: n.clone(),
-        e: big_e,
-    });
+    // Encode under a wider policy, then parse both forms under the default.
+    let wide = RsaPublicKey::try_new_with_policy(
+        n.clone(),
+        big_e,
+        &RsaPolicy {
+            max_exponent_bits: 2000,
+            ..RsaPolicy::DEFAULT
+        },
+    )
+    .unwrap();
     assert!(
         crate::keys::AnyPublicKey::from_spki_der(
-            &crate::keys::AnyPublicKey::Rsa(unchecked.clone()).to_spki_der()
+            &crate::keys::AnyPublicKey::Rsa(wide.clone()).to_spki_der()
         )
         .is_err()
     );
-    assert!(RsaPublicKey::from_pkcs1_der(&unchecked.to_pkcs1_der()).is_err());
+    assert!(RsaPublicKey::from_pkcs1_der(&wide.to_pkcs1_der()).is_err());
     // A 256-bit odd e is the boundary and still accepted.
     let mut e_bytes = vec![0u8; 32];
     e_bytes[0] = 0x80;

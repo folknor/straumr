@@ -373,6 +373,15 @@ impl<C: CurveParams<L>, const L: usize> Signature<C, L> {
         })
     }
 
+    /// Public signature components, each as wide as the order.
+    pub(super) fn halves(&self) -> [Vec<u8>; 2] {
+        [self.r(), self.s()].map(|scalar| {
+            let mut bytes = vec![0; C::N_BITS.div_ceil(8)];
+            scalar.value().write_low_be_bytes(&mut bytes);
+            bytes
+        })
+    }
+
     pub(super) fn r(&self) -> &Scalar<C, L> {
         &self.r
     }

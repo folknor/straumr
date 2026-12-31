@@ -246,8 +246,8 @@ impl EcdsaSignature {
     }
 
     /// Both halves, big-endian and as wide as the order.
-    fn halves(&self) -> [SecretBytes; 2] {
-        on_curve!(with SignatureOn(&self.0), |sig| [sig.r().to_be_bytes(), sig.s().to_be_bytes()])
+    fn halves(&self) -> [Vec<u8>; 2] {
+        on_curve!(with SignatureOn(&self.0), |sig| sig.halves())
     }
 }
 
@@ -255,18 +255,20 @@ impl EcdsaSignature {
 impl EcdsaSignature {
     /// The fixed-width big-endian encoding of the first component.
     pub fn r_bytes(&self) -> Vec<u8> {
-        self.halves()[0].to_vec()
+        let [r, _] = self.halves();
+        r
     }
 
     /// The fixed-width big-endian encoding of the second component.
     pub fn s_bytes(&self) -> Vec<u8> {
-        self.halves()[1].to_vec()
+        let [_, s] = self.halves();
+        s
     }
 
     /// The fixed `r ‖ s` encoding, with each half as wide as the curve order.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.r_bytes();
-        out.extend_from_slice(&self.s_bytes());
+        let [mut out, s] = self.halves();
+        out.extend_from_slice(&s);
         out
     }
 }
