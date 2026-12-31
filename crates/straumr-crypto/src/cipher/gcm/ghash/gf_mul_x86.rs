@@ -11,7 +11,7 @@ use core::arch::x86_64::*;
 
 cpu::entry! { WideXmm => @GF_MUL_X86_GF_MUL
     /// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
-    pub(super) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
+    pub(in crate::cipher::gcm) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
 }
 
 /// Byte-reverses a 128-bit value. GCM blocks are big-endian; the reflected

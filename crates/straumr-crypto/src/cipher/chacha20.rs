@@ -17,7 +17,7 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use super::{CounterOverflow, Nonce96, aead::Progress, chacha20poly1305::OneTimeKey};
+use super::{CounterOverflow, Nonce96, chacha20poly1305::OneTimeKey, open_guard::Progress};
 
 /// A payload cursor. The extra bit represents exhaustion after block u32::MAX.
 /// Only one_time_key constructs the reserved zero position.

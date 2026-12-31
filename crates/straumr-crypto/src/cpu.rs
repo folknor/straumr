@@ -368,6 +368,11 @@ macro_rules! tokens {
         /// kernel, `... => body;` a token-passing one, with the token as its
         /// first argument. A generic entry lists its parameters twice, as
         /// declared and as passed on: `fn name{S: Schedule}[S](args)`.
+        ///
+        /// `@ID` before the function names the kernel for tests, and `@ID{work}`
+        /// also says how much this call is given, in terms of its arguments.
+        /// Builds that are looked into count the calls that returned
+        /// (`levels::returned`), so a kernel need not count for itself.
         macro_rules! entry {
             $(($Token => $d($d body:tt)*) => {
                 $crate::cpu::emit_entry! { $Token [$($feature)+] $d($d body)* }
@@ -384,18 +389,32 @@ macro_rules! tokens {
     };
 }
 
+/// The identity under which an entry counts: its constant if it declares one, so
+/// that none is without a use, and otherwise the same path without a name.
+#[cfg(any(test, straumr_probe))]
+macro_rules! kernel_of_entry {
+    ($name:ident $id:ident) => {
+        $crate::cpu::levels::Kernel::$id
+    };
+    ($name:ident) => {
+        $crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name)))
+    };
+}
+#[cfg(any(test, straumr_probe))]
+pub(crate) use kernel_of_entry;
+
 /// The expansion of [`entry!`]. It does not compile if the features it is given
 /// are more than the token proves, whoever gives them.
 macro_rules! emit_entry {
     (
         $Token:ident [$($feature:tt)+]
-        $(@$id:ident)?
+        $(@$id:ident $({$work:expr})?)?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? = $kernel:path;
     ) => {
         $(
-            #[cfg(test)]
+            #[cfg(any(test, straumr_probe))]
             impl $crate::cpu::levels::Kernel {
                 pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
             }
@@ -415,22 +434,28 @@ macro_rules! emit_entry {
             fn enter $(<$($generics)*>)? ($($arg: $ty),*) $(-> $ret)? {
                 $kernel($($arg),*)
             }
-            #[cfg(test)]
-            $crate::cpu::levels::entered($crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name))));
+            #[cfg(any(test, straumr_probe))]
+            let given = $crate::cpu::levels::Runs::once()$($(.of($work))?)?;
             // SAFETY: the token exists only where the CPU has every feature
             // of its row, which are the features of `enter`.
-            unsafe { enter $(::<$($passed)*>)? ($($arg),*) }
+            let result = unsafe { enter $(::<$($passed)*>)? ($($arg),*) };
+            #[cfg(any(test, straumr_probe))]
+            $crate::cpu::levels::returned(
+                $crate::cpu::kernel_of_entry!($name $($id)?),
+                given,
+            );
+            result
         }
     };
     (
         $Token:ident [$($feature:tt)+]
-        $(@$id:ident)?
+        $(@$id:ident $({$work:expr})?)?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $body:path;
     ) => {
         $(
-            #[cfg(test)]
+            #[cfg(any(test, straumr_probe))]
             impl $crate::cpu::levels::Kernel {
                 pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
             }
@@ -452,10 +477,16 @@ macro_rules! emit_entry {
             ) $(-> $ret)? {
                 $body(isa, $($arg),*)
             }
-            #[cfg(test)]
-            $crate::cpu::levels::entered($crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name))));
+            #[cfg(any(test, straumr_probe))]
+            let given = $crate::cpu::levels::Runs::once()$($(.of($work))?)?;
             // SAFETY: as above.
-            unsafe { enter $(::<$($passed)*>)? (isa, $($arg),*) }
+            let result = unsafe { enter $(::<$($passed)*>)? (isa, $($arg),*) };
+            #[cfg(any(test, straumr_probe))]
+            $crate::cpu::levels::returned(
+                $crate::cpu::kernel_of_entry!($name $($id)?),
+                given,
+            );
+            result
         }
     };
 }

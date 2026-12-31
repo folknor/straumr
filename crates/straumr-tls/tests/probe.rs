@@ -41,7 +41,7 @@ enum Record {
 /// One full record of application data in each version, under AES-128-GCM. Each
 /// of its two operations goes through `observe` once, and nothing else that the
 /// connection does with the cipher.
-fn full_records_arrive(observe: impl Fn(Record, &mut dyn FnMut())) {
+fn full_records_arrive(mut observe: impl FnMut(Record, &mut dyn FnMut())) {
     let ca = Party::p256("records-ca");
     let server = server(
         ServerPolicy::public(),

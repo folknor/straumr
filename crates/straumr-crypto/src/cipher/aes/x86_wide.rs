@@ -1,4 +1,5 @@
-//! Forward AES rounds for fused GCM on the tier captured at key expansion.
+//! Forward AES rounds on the vectors of any tier, for kernels that interleave
+//! them with other work.
 
 use super::Schedule;
 use crate::cipher::wide_x86::{G, Lanes};

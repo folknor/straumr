@@ -156,18 +156,6 @@ Bench: COVERED - `brokkr bench server-reply --protocol h2 --reply stream,buffere
 
 The entries from here on are from the hygiene hunt and the design hunt of 2026-12-29. They too are from reading, nobody has measured them, and no bench has been chosen for them yet.
 
-## PERF-188 - GCM computes its tag mask twice where no fused kernel runs
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-One concrete cost is visible in `open_fused`. It computes `tag_mask` before `fused_bulk` can return `None`. The fallback then calls `tag`, which computes it again. This is a redundant AES operation in the source on the software GHASH route, including AES-only x86. Choose the route first or pass one mask to both continuations. No timing claim.
-
-*Second design hunt, scope `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Portable AES-GCM opens compute `E_K(J0)` twice.** `Gcm::open_fused` computes `tag_mask` before
-`fused_bulk` says that there is no engine, and then `decrypt_j0` calls `Gcm::tag`, which computes it
-again. The order is deliberate for the fused path. Choosing the engine first (a finding of its own) removes the waste.
-
 ## PERF-189 - The transcript of a handshake is kept and hashed again for each use
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

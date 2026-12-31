@@ -105,15 +105,27 @@ fn aes_gcm() {
     {
         ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM,
+            crate::cpu::levels::Kernel::GCM_XMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Kernel::GCM_YMM,
+            crate::cpu::levels::Kernel::GCM_YMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Kernel::GCM_YMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ICELAKE,
-            crate::cpu::levels::Kernel::GCM_ZMM,
+            crate::cpu::levels::Kernel::GCM_ZMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::ICELAKE,
+            crate::cpu::levels::Kernel::GCM_ZMM_OPEN,
         );
     }
     #[cfg(not(target_arch = "x86_64"))]

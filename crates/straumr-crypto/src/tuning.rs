@@ -1,7 +1,7 @@
 //! Throughput choices. Compare digest, chacha20poly1305 and tls-bulk
 //! with the corresponding CPU masks. Changes here must preserve every
 //! backend's output. Structural widths stay with the code they schedule:
-//! wide_x86::G (vectors per group), gcm::fused_x86::LAG (groups between
+//! wide_x86::G (vectors per group), gcm::fused::x86::LAG (groups between
 //! AES and GHASH), and the 128-byte Poly1305 SIMD groups.
 
 #[cfg(any(

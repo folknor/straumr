@@ -50,7 +50,7 @@ pub mod mlkem;
 #[cfg(straumr_probe)]
 pub mod probe;
 #[cfg(all(straumr_bench, straumr_probe))]
-compile_error!("the probe counts inside the kernels that a benchmark measures");
+compile_error!("the probe counts at the entry of the kernels that a benchmark measures");
 pub mod rng;
 pub mod rsa;
 mod secret;
@@ -124,8 +124,9 @@ mod wycheproof;
 ///
 /// Primitives: `aes`, `ghash`, `gcm`, `chacha20`, `poly1305`,
 /// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384),
-/// `sha512_one_block`, `keccak_widest` (the widest available ML-KEM SHAKE
-/// kernel, which needs a full batch of independent inputs), `montgomery`
+/// `sha512_one_block`, `keccak_widest` (the widest available kernel for the
+/// independent SHAKE streams of ML-KEM and ML-DSA; fewer streams can take a
+/// narrower one), `montgomery`
 /// (exponentiation modulo an RSA-2048 prime) and `x25519`. Each label comes
 /// from the decision that its dispatch makes.
 #[must_use]

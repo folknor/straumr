@@ -17,7 +17,6 @@ mod soft;
 mod x86;
 #[cfg(target_arch = "x86_64")]
 pub(super) mod x86_wide;
-use super::gcm::Plan;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::AesNi as AesIsa;
 #[cfg(target_arch = "aarch64")]
@@ -29,39 +28,32 @@ use x86 as hardware;
 
 /// Where a key's rounds run, with the proof that they can.
 #[derive(Clone, Copy)]
-enum Backend {
+pub(super) enum Backend {
     Software,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    Hardware {
-        isa: AesIsa,
-        plan: Plan,
-    },
-}
-
-// Pins the wide tier here for GHASH and fused GCM.
-fn detect_backend() -> Backend {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(isa) = AesIsa::get() {
-        return Backend::Hardware {
-            isa,
-            plan: Plan::hardware(isa),
-        };
-    }
-    Backend::Software
+    Hardware(AesIsa),
 }
 
 impl Backend {
-    fn plan(self) -> Plan {
-        match self {
-            Self::Software => Plan::Software,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Self::Hardware { plan, .. } => plan,
+    /// What a key expanded now gets.
+    pub(super) fn detect() -> Self {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(isa) = AesIsa::get() {
+            return Self::Hardware(isa);
         }
+        Self::Software
     }
 }
 
-pub(super) fn selected_plan() -> Plan {
-    detect_backend().plan()
+/// The name of the kernel for a key expanded now.
+pub(super) fn selected_kernel() -> &'static str {
+    match Backend::detect() {
+        Backend::Software => "soft",
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware(_) => "aesni",
+        #[cfg(target_arch = "aarch64")]
+        Backend::Hardware(_) => "armv8-aes",
+    }
 }
 
 mod sealed {
@@ -91,7 +83,7 @@ macro_rules! schedule {
 
         impl $name {
             pub(crate) fn new(key: &straumr_base::wipe::Zeroizing<[u8; $bytes]>) -> Self {
-                Self::expand(key, detect_backend())
+                Self::expand(key, Backend::detect())
             }
 
             #[cfg(test)]
@@ -143,9 +135,8 @@ macro_rules! with_schedule {
 pub(super) use with_schedule;
 
 impl AesKey {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub(super) fn plan(&self) -> Plan {
-        with_schedule!(self, |s| s.backend.plan())
+    pub(super) fn backend(&self) -> Backend {
+        with_schedule!(self, |s| s.backend)
     }
 
     #[inline]
@@ -201,7 +192,7 @@ fn crypt_block<S: Schedule, D: Transform>(backend: Backend, s: &S, block: &mut [
             }
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Backend::Hardware { isa, .. } => {
+        Backend::Hardware(isa) => {
             if D::INVERSE {
                 hardware::decrypt_block(isa, s, block);
             } else {
@@ -216,7 +207,7 @@ fn crypt_blocks<S: Schedule, D: Transform>(backend: Backend, s: &S, blocks: &mut
     match backend {
         Backend::Software => soft::crypt_blocks::<S, D>(s, blocks),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Backend::Hardware { isa, .. } => {
+        Backend::Hardware(isa) => {
             if D::INVERSE {
                 hardware::decrypt_blocks(isa, s, blocks);
             } else {
@@ -232,7 +223,7 @@ fn crypt_blocks<S: Schedule, D: Transform>(backend: Backend, s: &S, blocks: &mut
 #[inline]
 fn sub_word(backend: Backend, w: [u8; 4]) -> [u8; 4] {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Backend::Hardware { isa, .. } = backend {
+    if let Backend::Hardware(isa) = backend {
         return hardware::sub_word(isa, w);
     }
     let _ = backend;
@@ -304,7 +295,7 @@ impl AesRounds {
     #[inline]
     pub(crate) fn detect() -> Self {
         AesRounds {
-            backend: detect_backend(),
+            backend: Backend::detect(),
         }
     }
 
@@ -314,7 +305,7 @@ impl AesRounds {
         match self.backend {
             Backend::Software => soft::aes_round_soft(state, round_key),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Backend::Hardware { isa, .. } => hardware::aes_round(isa, state, round_key),
+            Backend::Hardware(isa) => hardware::aes_round(isa, state, round_key),
         }
     }
 }
@@ -329,7 +320,7 @@ mod tests {
     #[test]
     fn hardware_wipes_round_keys() {
         crate::cpu::levels::at_every_level("aes wipes", || {
-            if matches!(detect_backend(), Backend::Software) {
+            if matches!(Backend::detect(), Backend::Software) {
                 return;
             }
             let cipher = AesKey::from(Aes256::new(&straumr_base::wipe::Zeroizing::new([0u8; 32])));
@@ -550,7 +541,7 @@ mod tests {
     /// every byte value in every lane.
     #[test]
     fn sub_word_backends_agree() {
-        let hw = detect_backend();
+        let hw = Backend::detect();
         for x in 0u32..256 {
             for lane in 0..4 {
                 let w = (0x9e37_79b9u32.rotate_left(x) & !(0xff << (8 * lane)) | x << (8 * lane))

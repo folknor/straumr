@@ -54,7 +54,11 @@ fn authenticated() {
         })
         .expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM,
+            crate::cpu::levels::Kernel::GCM_XMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::WESTMERE,

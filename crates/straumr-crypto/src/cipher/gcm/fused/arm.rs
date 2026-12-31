@@ -1,17 +1,19 @@
 //! Stitched AES-CTR and GHASH on Arm.
 
-use super::GcmCounter;
-use crate::cipher::aead::Operation;
 use crate::cipher::{
     aes::{Schedule, arm::rk},
-    gcm::ghash::pmull_arm::{HTable, clmul_halves, ghash_group8, load_rev, reduce},
+    gcm::{
+        GcmCounter,
+        ghash::pmull_arm::{HTable, clmul_halves, ghash_group8, load_rev, reduce},
+    },
+    open_guard::Operation,
 };
 use crate::cpu;
 use core::arch::aarch64::*;
 
-cpu::entry! { ArmAes => @FUSED_ARM_CTR_GHASH_FUSED
+cpu::entry! { ArmAes => @FUSED_ARM_CTR_GHASH_FUSED{8 * groups.len()}
     /// CTR and GHASH over whole eight-block groups of `groups`, in one pass.
-    pub(super) fn ctr_ghash_fused{S: Schedule, D: Operation}[S, D](
+    pub(in crate::cipher::gcm) fn ctr_ghash_fused{S: Schedule, D: Operation}[S, D](
         round_keys: &S,
         ctr: GcmCounter,
         hpow: &HTable,

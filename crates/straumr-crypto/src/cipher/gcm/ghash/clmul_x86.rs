@@ -260,7 +260,7 @@ cpu::entry! { WideXmm => @CLMUL_X86_GHASH_TABLE
 
 /// The entry point of one tier, into which the generic body inlines.
 macro_rules! tier_entries {
-    ($m:ident, $V:ident, $Token:ident, $gcm:ident, $ghash:ident) => {
+    ($m:ident, $V:ident, $Token:ident, $seal:ident, $open:ident, $ghash:ident) => {
         mod $m {
             use super::*;
 
@@ -276,7 +276,12 @@ for_each_tier!(tier_entries);
 
 /// GHASH of the whole blocks of `data` into the accumulator `x`.
 #[inline]
-pub(super) fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[[u8; 16]]) -> u128 {
+pub(in crate::cipher::gcm) fn hash_blocks(
+    t: Tier,
+    htab: &HTable,
+    x: u128,
+    data: &[[u8; 16]],
+) -> u128 {
     match t {
         Tier::Xmm(isa) => xmm::ghash(isa, htab, x, data),
         Tier::Ymm(isa) => ymm::ghash(isa, htab, x, data),

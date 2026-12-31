@@ -1,22 +1,11 @@
-//! GHASH with one backend and one set of powers for the lifetime of a key.
-use crate::cipher::aes::AesKey;
-#[cfg(target_arch = "x86_64")]
-use crate::cipher::wide_x86::Tier;
-#[cfg(target_arch = "x86_64")]
-use alloc::boxed::Box;
-use straumr_base::wipe::Zeroize;
-
+//! The GHASH kernels. Which of them a key uses is for `engine` to say.
 #[cfg(target_arch = "x86_64")]
 pub(super) mod clmul_x86;
 #[cfg(target_arch = "x86_64")]
-mod gf_mul_x86;
+pub(super) mod gf_mul_x86;
 #[cfg(target_arch = "aarch64")]
 pub(super) mod pmull_arm;
 pub(super) mod soft;
-#[cfg(target_arch = "x86_64")]
-use clmul_x86 as hw;
-#[cfg(target_arch = "aarch64")]
-use pmull_arm as hw;
 
 /// Loads up to 16 bytes as a big-endian block, zero-padded on the right.
 #[inline]
@@ -26,124 +15,12 @@ pub(super) fn load_block(chunk: &[u8]) -> u128 {
     u128::from_be_bytes(b)
 }
 
-// Keep the variants private. A hardware table and its tier can only
-// originate from an AES key expanded on that backend.
-#[derive(Clone)]
-pub(super) struct Ghash(Engine);
-
-#[derive(Clone)]
-enum Engine {
-    Soft(u128),
-    #[cfg(target_arch = "x86_64")]
-    Clmul {
-        h: u128,
-        tier: Tier,
-        table: Box<hw::HTable>,
-    },
-    #[cfg(target_arch = "aarch64")]
-    Pmull {
-        isa: crate::cpu::ArmAes,
-        table: hw::HTable,
-    },
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Accumulator(pub(super) u128);
-
-impl Ghash {
-    pub(super) fn new(cipher: &AesKey) -> Self {
-        let mut block = [0; 16];
-        cipher.encrypt_block(&mut block);
-        let h = straumr_base::wipe::Zeroizing::new(u128::from_be_bytes(block));
-        block.zeroize();
-        #[cfg(target_arch = "x86_64")]
-        if let super::Plan::Clmul(tier) = cipher.plan() {
-            let table = Box::new(hw::ghash_table(tier.xmm(), *h));
-            return Self(Engine::Clmul { h: *h, tier, table });
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let super::Plan::Pmull(isa) = cipher.plan() {
-            let table = hw::ghash_table(isa, *h);
-            return Self(Engine::Pmull { isa, table });
-        }
-        Self(Engine::Soft(*h))
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn clmul(&self) -> Option<(Tier, &hw::HTable)> {
-        match &self.0 {
-            Engine::Clmul { tier, table, .. } => Some((*tier, table)),
-            Engine::Soft(_) => None,
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    pub(super) fn pmull(&self) -> Option<(crate::cpu::ArmAes, &hw::HTable)> {
-        match &self.0 {
-            Engine::Pmull { isa, table } => Some((*isa, table)),
-            Engine::Soft(_) => None,
-        }
-    }
-
-    /// Ends a field. Two fields each get their own zero padding.
-    pub(super) fn padded_field(&self, acc: Accumulator, data: &[u8]) -> Accumulator {
-        let (blocks, tail) = data.as_chunks::<16>();
-        let acc = self.blocks(acc, blocks);
-        if tail.is_empty() {
-            acc
-        } else {
-            Accumulator(self.mul_h(acc.0 ^ load_block(tail)))
-        }
-    }
-
-    fn blocks(&self, acc: Accumulator, blocks: &[[u8; 16]]) -> Accumulator {
-        if blocks.is_empty() {
-            return acc;
-        }
-        let x = acc.0;
-        Accumulator(match &self.0 {
-            Engine::Soft(h) => blocks
-                .iter()
-                .fold(x, |x, b| soft::gf_mul(x ^ load_block(b), *h)),
-            #[cfg(target_arch = "x86_64")]
-            Engine::Clmul { tier, table, .. } => hw::hash_blocks(*tier, table, x, blocks),
-            #[cfg(target_arch = "aarch64")]
-            Engine::Pmull { isa, table } => hw::ghash_blocks(*isa, x, table, blocks),
-        })
-    }
-
-    #[inline]
-    pub(super) fn mul_h(&self, x: u128) -> u128 {
-        match &self.0 {
-            Engine::Soft(h) => soft::gf_mul(x, *h),
-            #[cfg(target_arch = "x86_64")]
-            Engine::Clmul { h, tier, .. } => gf_mul_x86::gf_mul(tier.xmm(), x, *h),
-            #[cfg(target_arch = "aarch64")]
-            Engine::Pmull { isa, table } => hw::gf_mul(*isa, x, table.ascending()[0]),
-        }
-    }
-}
-
-crate::secret_type!(drop Ghash, |self| {
-        // Both H and its precomputed powers are key material.
-        match &mut self.0 {
-            Engine::Soft(h) => h.zeroize(),
-            #[cfg(target_arch = "x86_64")]
-            Engine::Clmul { h, table, .. } => {
-                h.zeroize();
-                table.zeroize();
-            }
-            #[cfg(target_arch = "aarch64")]
-            Engine::Pmull { table, .. } => table.zeroize(),
-        }
-});
-
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod tests {
     #[cfg(target_arch = "x86_64")]
     use super::gf_mul_x86::gf_mul as gf_mul_hw;
     #[cfg(target_arch = "aarch64")]
-    use super::hw::gf_mul as gf_mul_hw;
+    use super::pmull_arm::gf_mul as gf_mul_hw;
     use super::soft::gf_mul;
     #[cfg(target_arch = "aarch64")]
     use crate::cpu::ArmAes as Isa;
@@ -177,30 +54,6 @@ mod tests {
             let y = ((next() as u128) << 64) | next() as u128;
             let hw = gf_mul_hw(isa, x, y);
             assert_eq!(hw, gf_mul(x, y), "rand x={x:032x} y={y:032x}");
-        }
-    }
-
-    /// The bulk kernels load the powers of H into vectors of their own, which
-    /// the wipe in `Ghash`'s `Drop` does not reach. The Arm kernel loads all
-    /// eight whatever the length, the x86 ones have eight slots or more.
-    #[test]
-    fn bulk_kernel_wipes_its_powers() {
-        use crate::cipher::{Aes128, AesKey};
-        let key = AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new([7; 16])));
-        let ghash = super::Ghash::new(&key);
-        if !crate::cpu::report_kernel(
-            "ghash",
-            &"carryless-multiply kernel wipes its powers",
-            !matches!(ghash.0, super::Engine::Soft(_)),
-        ) {
-            return;
-        }
-        for blocks in [1usize, 4, 8, 13] {
-            let data = std::vec![0x5a_u8; 16 * blocks];
-            let wiped = crate::cpu::count_wiped(|| {
-                ghash.padded_field(super::Accumulator::default(), &data);
-            });
-            assert!(wiped >= 8, "{blocks} blocks: only {wiped} vectors wiped");
         }
     }
 

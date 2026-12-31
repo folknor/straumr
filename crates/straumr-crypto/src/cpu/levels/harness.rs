@@ -1,12 +1,8 @@
 use super::super::{Features, host};
-use super::{LEVELS, Level, cap, with_only};
+use super::{Kernel, LEVELS, Level, Runs, cap, during, with_only};
 use core::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::vec::Vec;
-
-/// Exact wrapper path. Entry declarations define the constants used by suites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Kernel(pub(crate) &'static str);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl Level {
@@ -21,7 +17,7 @@ impl Level {
 struct Trace {
     /// Every distinct question put to the detector, with its answer.
     answers: Vec<(Features, bool)>,
-    entered: BTreeSet<Kernel>,
+    entered: BTreeMap<Kernel, Runs>,
 }
 
 std::thread_local! {
@@ -35,17 +31,6 @@ pub(super) fn answered(needed: Features, yes: bool) {
             && !t.answers.contains(&(needed, yes))
         {
             t.answers.push((needed, yes));
-        }
-    });
-}
-
-/// Notes that a kernel is about to run. `entry!` calls this before the
-/// kernel's first store: an AEAD open must not unwind between that and
-/// arming its rollback.
-pub(crate) fn entered(kernel: Kernel) {
-    TRACE.with_borrow_mut(|t| {
-        if let Some(t) = t {
-            t.entered.insert(kernel);
         }
     });
 }
@@ -77,9 +62,9 @@ fn kernel_evidence_distinguishes_eligibility_from_entry() {
 
 impl Coverage {
     /// Fails unless the suite entered this exact wrapper if the host has
-    /// all of that level. A suite that passes without reaching a kernel
-    /// is no evidence about it. The kernel is noted before it runs, so
-    /// the suite must give it enough input to do its work.
+    /// all of that level, and it returned. A suite that passes without
+    /// reaching a kernel is no evidence about it. A call with nothing to do
+    /// counts too, so the suite must give it enough input.
     #[track_caller]
     pub(crate) fn expect(&self, required: Level, entry: Kernel) -> &Self {
         let level = required.name;
@@ -91,7 +76,7 @@ impl Coverage {
             .unwrap_or_else(|| panic!("no capability level {level:?}"));
         let can_run = features.is_none_or(|mask| host().contains(mask));
         let entered = &self.runs[*run].entered;
-        let reached = entered.contains(&entry);
+        let reached = entered.contains_key(&entry);
         std::eprintln!(
             "{}: {kernel} at {level} with {:?}: {}",
             self.what,
@@ -100,8 +85,9 @@ impl Coverage {
         );
         assert!(
             !can_run || reached,
-            "{}: {level} did not reach {kernel}, only {entered:?}",
+            "{}: {level} did not reach {kernel}, only {:?}",
             self.what,
+            entered.keys(),
         );
         self
     }
@@ -150,8 +136,9 @@ pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
         super::report_level(what, *level, has);
         TRACE.set(Some(Trace::default()));
         let stop = StopTracing;
-        with_only(level.features, &suite);
-        let trace = TRACE.take().expect("set above");
+        let ((), entered) = during(|| with_only(level.features, &suite));
+        let mut trace = TRACE.take().expect("set above");
+        trace.entered = entered;
         drop(stop);
         levels.push((*level, runs.len()));
         runs.push(trace);
@@ -245,7 +232,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
 #[should_panic(expected = "host did not reach simd::blocks")]
 fn a_partial_module_name_does_not_prove_coverage() {
     let ran = at_every_level("harness: path", || {
-        entered(Kernel("cipher::other_simd::blocks"));
+        super::returned(Kernel("cipher::other_simd::blocks"), Runs::once());
     });
     ran.expect(super::HOST, Kernel("cipher::other_simd::blocks"))
         .expect(super::HOST, Kernel("simd::blocks"));

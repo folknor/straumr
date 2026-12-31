@@ -8,6 +8,7 @@ mod chacha20poly1305;
 mod gcm;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
+mod open_guard;
 mod poly1305;
 #[cfg(target_arch = "x86_64")]
 mod wide_x86;
@@ -26,12 +27,12 @@ pub use gcm::{GcmBlocks, gcm_at_every_level};
 pub use aead::{Aead, AeadAlgorithm, AeadKey, KeyLengthError};
 
 /// Whether AES-GCM with a key expanded now would run on the CPU's AES and
-/// carry-less multiply instructions, asked of the dispatcher that picks each
-/// key's backend. Without them it is many times slower than
+/// carry-less multiply instructions, asked of the function that picks the
+/// engine of each GCM key. Without them it is many times slower than
 /// ChaCha20-Poly1305, which a caller with a choice between the two wants to
 /// know. It promises no speed and no particular kernel.
 pub fn aes_gcm_accelerated() -> bool {
-    aes::selected_plan().accelerated()
+    gcm::accelerated()
 }
 
 /// The symmetric kernels this process dispatches to for long messages, as
@@ -39,13 +40,13 @@ pub fn aes_gcm_accelerated() -> bool {
 /// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own
 /// probe, so it cannot drift from what the dispatch selects.
 pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 6] {
-    let [aes, ghash, gcm] = aes::selected_plan().kernels();
+    let [ghash, gcm] = gcm::selected_kernels();
     #[cfg(target_arch = "x86_64")]
     let stitched = poly1305::Backend::detect().stitching().is_some();
     #[cfg(not(target_arch = "x86_64"))]
     let stitched = false;
     [
-        aes,
+        ("aes", aes::selected_kernel()),
         ghash,
         gcm,
         ("chacha20", chacha20::selected_kernel(usize::MAX)),

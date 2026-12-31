@@ -388,12 +388,13 @@ impl From<__m128i> for Xmm {
 /// Vectors in flight per group.
 pub(super) const G: usize = 8;
 
-/// Invokes `$entries!(module, vector, token)` for each tier.
+/// Invokes `$entries!` for each tier with its module, vector and token, and the
+/// identities of its kernels: sealing, opening and GHASH.
 macro_rules! for_each_tier {
     ($entries:ident) => {
-        $entries!(xmm, Xmm, WideXmm, GCM_XMM, GHASH_XMM);
-        $entries!(ymm, Ymm, WideYmm, GCM_YMM, GHASH_YMM);
-        $entries!(zmm, Zmm, WideZmm, GCM_ZMM, GHASH_ZMM);
+        $entries!(xmm, Xmm, WideXmm, GCM_XMM_SEAL, GCM_XMM_OPEN, GHASH_XMM);
+        $entries!(ymm, Ymm, WideYmm, GCM_YMM_SEAL, GCM_YMM_OPEN, GHASH_YMM);
+        $entries!(zmm, Zmm, WideZmm, GCM_ZMM_SEAL, GCM_ZMM_OPEN, GHASH_ZMM);
     };
 }
 pub(super) use for_each_tier;

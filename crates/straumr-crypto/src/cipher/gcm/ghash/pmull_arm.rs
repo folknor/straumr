@@ -4,15 +4,15 @@ use core::arch::aarch64::*;
 
 cpu::entry! { ArmAes =>
     /// The key table for hash subkey `h`.
-    pub(super) fn ghash_table(h: u128) -> HTable = ghash_table_kernel;
+    pub(in crate::cipher::gcm) fn ghash_table(h: u128) -> HTable = ghash_table_kernel;
 }
 cpu::entry! { ArmAes =>
     /// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
-    pub(super) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
+    pub(in crate::cipher::gcm) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
 }
 cpu::entry! { ArmAes =>
     /// GHASH of the whole blocks of `blocks` into the accumulator `x`.
-    pub(super) fn ghash_blocks(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 = ghash_blocks_kernel;
+    pub(in crate::cipher::gcm) fn ghash_blocks(x: u128, hpow: &HTable, blocks: &[[u8; 16]]) -> u128 = ghash_blocks_kernel;
 }
 
 /// The eight powers H through H^8 in GCM order.

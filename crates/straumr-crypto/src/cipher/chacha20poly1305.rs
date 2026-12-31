@@ -12,10 +12,10 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::aead::{Direction, Open, Progress, Seal};
 use super::chacha20::{self, BlockCounter, ChaCha20};
 #[cfg(target_arch = "x86_64")]
 use super::chacha20::{Interleave, PASS_BLOCKS, PASS_BYTES, simd512::xor_pass};
+use super::open_guard::{Direction, Open, Progress, Seal};
 #[cfg(target_arch = "x86_64")]
 use super::poly1305::ifma::Stitch;
 use super::poly1305::{Backend, Poly1305};
@@ -273,10 +273,10 @@ cpu::entry! { Avx512Ifma => @CHACHA20POLY1305_STITCHED_LOOP
     /// IFMA steps one after the other in one loop, relying on out-of-order
     /// overlap, measured slower than two passes: 0.710 / 0.660.)
     ///
-    /// Invariant the open's [`Rollback`](super::aead::Rollback) rests on: nothing here
+    /// Invariant the open's [`Rollback`](super::open_guard::Rollback) rests on: nothing here
     /// can unwind after the first store. The aligned state already has its
     /// powers, and the validated message cap bounds all counters.
-    fn stitched_loop{D: super::aead::Operation}[D](
+    fn stitched_loop{D: super::open_guard::Operation}[D](
         cipher: &ChaCha20,
         stitch: &mut Stitch<'_>,
         nonce: Nonce96,
@@ -286,7 +286,7 @@ cpu::entry! { Avx512Ifma => @CHACHA20POLY1305_STITCHED_LOOP
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn stitched_body<D: super::aead::Operation>(
+fn stitched_body<D: super::open_guard::Operation>(
     isa: Avx512Ifma,
     cipher: &ChaCha20,
     stitch: &mut Stitch<'_>,
@@ -459,6 +459,43 @@ only one tip for the future, sunscreen would be it.",
                 assert_eq!(buf, pt, "round trip len={len}");
             }
         }
+    }
+
+    /// A panic while the stitched prefix of an open is plaintext that nothing
+    /// vouches for puts the ciphertext back.
+    #[test]
+    fn an_unwinding_open_restores_its_prefix() {
+        let ran = crate::cpu::levels::at_every_level("chacha20poly1305 unwinding", || {
+            let aead = ChaCha20Poly1305::new(&Zeroizing::new([7; 32]));
+            let nonce = Nonce96([5; 12]);
+            #[cfg(target_arch = "x86_64")]
+            let passes = usize::from(aead.backend.stitching().is_some());
+            #[cfg(not(target_arch = "x86_64"))]
+            let passes = 0;
+            let ciphertext: [u8; 1025] = core::array::from_fn(|i| i as u8);
+            let mut buffer = ciphertext;
+            let reached = core::cell::Cell::new(false);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut mac = aead.mac_with_aad(aead.cipher.one_time_key(nonce), b"");
+                let restore = |prefix: &mut [u8]| {
+                    aead.cipher
+                        .apply_keystream(nonce, BlockCounter::PAYLOAD, prefix);
+                };
+                let progress = aead.stitched(&mut mac, nonce, &mut buffer, Open(restore));
+                assert_eq!(progress.tail.len(), 1025 - 1024 * passes);
+                reached.set(true);
+                panic!("between the kernel and the verdict");
+            }));
+            assert!(unwound.is_err() && reached.get());
+            assert!(buffer == ciphertext);
+        });
+        #[cfg(target_arch = "x86_64")]
+        ran.expect(
+            crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+            crate::cpu::levels::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ran;
     }
 
     /// The shared length guard accepts exactly `MAX_PLAINTEXT_LEN`. One

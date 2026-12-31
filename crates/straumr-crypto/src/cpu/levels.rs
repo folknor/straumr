@@ -210,7 +210,7 @@ pub(super) fn answer(host: Features, needed: Features) -> bool {
 }
 
 /// Runs `f` on this thread as if the CPU were the given level.
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn with_level<R>(level: Level, f: impl FnOnce() -> R) -> R {
     with_only(level.features, f)
 }
@@ -230,6 +230,13 @@ fn report_level(what: &str, level: Level, effective: Features) {
 /// is checked against the CPU as it is entered, and has to be asked about.
 #[cfg(any(test, straumr_probe))]
 mod probe;
+
+#[cfg(any(test, straumr_probe))]
+mod runs;
+#[cfg(any(test, all(straumr_probe, target_arch = "x86_64")))]
+pub(crate) use runs::during;
+#[cfg(any(test, straumr_probe))]
+pub(crate) use runs::{Kernel, Runs, returned};
 
 #[cfg(test)]
 pub(crate) use harness::*;

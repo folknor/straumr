@@ -10,19 +10,24 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-#[cfg(target_arch = "aarch64")]
-mod fused_arm;
-#[cfg(target_arch = "x86_64")]
-mod fused_x86;
+mod engine;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use super::aead::{Direction, Open, Progress, Seal};
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use super::aes::with_schedule;
-use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey};
+mod fused;
 mod ghash;
+#[cfg(all(any(test, straumr_probe), target_arch = "x86_64"))]
+mod observe;
+use super::open_guard::{Open, Progress, Seal};
+use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey};
+use engine::{Accumulator, Engine};
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
-pub use fused_x86::{GcmBlocks, gcm_at_every_level};
-use ghash::{Accumulator, Ghash};
+pub use observe::{GcmBlocks, gcm_at_every_level};
+
+/// Whether a key made now would run on the CPU's instructions for both halves.
+pub(super) fn accelerated() -> bool {
+    engine::accelerator(super::aes::Backend::detect()).is_some()
+}
+
+pub(super) use engine::selected_kernels;
 
 #[derive(Clone, Copy)]
 struct Initial(u128);
@@ -35,61 +40,6 @@ struct Mask(straumr_base::wipe::Zeroizing<u128>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LengthBlock(u128);
-
-#[cfg(target_arch = "x86_64")]
-use super::wide_x86::Tier;
-
-/// Chosen once at key expansion, even when the key is later wrapped
-/// under a different test capability mask.
-#[derive(Clone, Copy)]
-pub(super) enum Plan {
-    Software,
-    #[cfg(target_arch = "x86_64")]
-    AesOnly,
-    #[cfg(target_arch = "x86_64")]
-    Clmul(Tier),
-    #[cfg(target_arch = "aarch64")]
-    Pmull(crate::cpu::ArmAes),
-}
-impl Plan {
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn hardware(_: crate::cpu::AesNi) -> Self {
-        Tier::get().map_or(Self::AesOnly, Self::Clmul)
-    }
-    #[cfg(target_arch = "aarch64")]
-    pub(super) fn hardware(isa: crate::cpu::ArmAes) -> Self {
-        Self::Pmull(isa)
-    }
-
-    pub(super) fn accelerated(self) -> bool {
-        match self {
-            Self::Software => false,
-            #[cfg(target_arch = "x86_64")]
-            Self::AesOnly => false,
-            #[cfg(target_arch = "x86_64")]
-            Self::Clmul(_) => true,
-            #[cfg(target_arch = "aarch64")]
-            Self::Pmull(_) => true,
-        }
-    }
-
-    pub(super) fn kernels(self) -> [(&'static str, &'static str); 3] {
-        let (aes, ghash, gcm) = match self {
-            Self::Software => ("soft", "soft", "two-pass"),
-            #[cfg(target_arch = "x86_64")]
-            Self::AesOnly => ("aesni", "soft", "two-pass"),
-            #[cfg(target_arch = "x86_64")]
-            Self::Clmul(Tier::Xmm(_)) => ("aesni", "clmul-xmm", "fused-xmm"),
-            #[cfg(target_arch = "x86_64")]
-            Self::Clmul(Tier::Ymm(_)) => ("aesni", "vpclmul-ymm", "fused-ymm"),
-            #[cfg(target_arch = "x86_64")]
-            Self::Clmul(Tier::Zmm(_)) => ("aesni", "vpclmul-zmm", "fused-zmm"),
-            #[cfg(target_arch = "aarch64")]
-            Self::Pmull(_) => ("armv8-aes", "pmull", "fused-pmull"),
-        };
-        [("aes", aes), ("ghash", ghash), ("gcm", gcm)]
-    }
-}
 
 /// A GCM counter block whose low word advances without carrying into the nonce.
 #[derive(Clone, Copy)]
@@ -110,18 +60,18 @@ pub(crate) enum VectorError {
     Operation(AeadError),
 }
 
-/// AES-GCM with a fixed AES schedule and its derived hash key.
+/// AES-GCM with a fixed AES schedule and its derived hash key, on the engine
+/// that was chosen when it was made.
 #[derive(Clone)]
 pub struct Gcm {
-    cipher: AesKey,
-    ghash: Ghash,
+    engine: Engine,
 }
 
 impl Gcm {
     pub fn new(cipher: impl Into<AesKey>) -> Self {
-        let cipher = cipher.into();
-        let ghash = Ghash::new(&cipher);
-        Self { cipher, ghash }
+        Self {
+            engine: Engine::new(cipher.into()),
+        }
     }
 
     fn j0_96(nonce: Nonce96) -> Initial {
@@ -138,8 +88,8 @@ impl Gcm {
             Self::j0_96(Nonce96(bytes))
         } else {
             // J0 = GHASH_H(IV padded ‖ 0⁶⁴ ‖ [len(IV)]₆₄).
-            let x = self.ghash.padded_field(Accumulator::default(), nonce);
-            Initial(self.ghash.mul_h(x.0 ^ (nonce.len() as u128 * 8)))
+            let x = self.engine.padded_field(Accumulator::default(), nonce);
+            Initial(self.engine.mul_h(x.0 ^ (nonce.len() as u128 * 8)))
         }
     }
 
@@ -151,156 +101,9 @@ impl Gcm {
         tail: &[u8],
         lengths: LengthBlock,
     ) -> [u8; 16] {
-        let x = self.ghash.padded_field(x, tail);
-        let digest = self.ghash.mul_h(x.0 ^ lengths.0);
+        let x = self.engine.padded_field(x, tail);
+        let digest = self.engine.mul_h(x.0 ^ lengths.0);
         (*mask.0 ^ digest).to_be_bytes()
-    }
-
-    /// XORs the GCTR keystream (counter increments only its low 32 bits) into
-    /// `buf`, starting from `counter`.
-    ///
-    /// Keystream blocks are generated a window at a time and permuted with the
-    /// batched [`encrypt_blocks`](AesKey::encrypt_blocks), so a
-    /// hardware AES backend pipelines them; the per-block counter sequence is
-    /// identical to the scalar form.
-    fn gctr(&self, mut counter: GcmCounter, buf: &mut [u8]) {
-        use straumr_base::wipe::Zeroize;
-        const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS.count();
-        let mut ks = [[0u8; 16]; crate::tuning::GCTR_BLOCKS.count()];
-        for chunk in buf.chunks_mut(WINDOW) {
-            let window = &mut ks[..chunk.len().div_ceil(16)];
-            for block in &mut *window {
-                *block = counter.0.to_be_bytes();
-                counter = counter.advance(1);
-            }
-            self.cipher.encrypt_blocks(window);
-            for (byte, key) in chunk.iter_mut().zip(window.as_flattened()) {
-                *byte ^= *key;
-            }
-            window.as_flattened_mut().zeroize();
-        }
-        counter.0.zeroize();
-    }
-
-    /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
-    fn tag(&self, j0: Initial, lengths: LengthBlock, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        self.finish_tag(
-            &self.tag_mask(j0),
-            self.ghash.padded_field(Accumulator::default(), aad),
-            ct,
-            lengths,
-        )
-    }
-
-    /// Single-pass AES-CTR ⊕ GHASH ("stitched") implementation of the GCM
-    /// bulk work, used when both a hardware AES schedule and the carryless
-    /// multiplier are available. Interleaving the two dependency chains in one
-    /// loop lets the CPU's AES units and carryless multiplier run
-    /// concurrently, where the generic path makes two serial passes over the
-    /// buffer.
-    ///
-    /// Only returns `None` before writing anything. The prefix comprises
-    /// whole blocks, and any opening prefix is guarded before returning.
-    ///
-    /// Invariant the open's [`Rollback`](super::aead::Rollback) rests on: nothing
-    /// here can unwind from the kernel's first store until this returns. The
-    /// only indices are bounded by the fixed schedule and whole groups.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn fused_bulk<'a, D: Direction<'a>>(
-        &self,
-        ctr0: GcmCounter,
-        aad: &[u8],
-        buffer: &'a mut [u8],
-        direction: D,
-    ) -> Option<(Accumulator, Progress<'a, D::Prefix, GcmCounter>)> {
-        #[cfg(target_arch = "x86_64")]
-        let (x, progress) = {
-            let (tier, table) = self.ghash.clmul()?;
-            let x = self.ghash.padded_field(Accumulator::default(), aad);
-            let (bulk, tail) = buffer.as_chunks_mut::<16>();
-            let next = ctr0.advance(bulk.len());
-            let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt::<_, D>(
-                tier, s, ctr0, table, x.0, bulk
-            ));
-            let prefix = direction.completed(bulk.as_flattened_mut());
-            (Accumulator(x), Progress { prefix, tail, next })
-        };
-        #[cfg(target_arch = "aarch64")]
-        let (x, progress) = {
-            let (isa, table) = self.ghash.pmull()?;
-            let x = self.ghash.padded_field(Accumulator::default(), aad);
-            let (bulk, tail) = buffer.as_chunks_mut::<128>();
-            let next = ctr0.advance(bulk.len() * 8);
-            let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused::<_, D>(
-                isa, s, ctr0, table, x.0, bulk
-            ));
-            let prefix = direction.completed(bulk.as_flattened_mut());
-            (Accumulator(x), Progress { prefix, tail, next })
-        };
-        Some((x, progress))
-    }
-
-    /// The tag mask `E_K(J0)`. With the tag it gives the GHASH of the message,
-    /// an equation in `H`, so its buffer is wiped like other keystream.
-    fn tag_mask(&self, j0: Initial) -> Mask {
-        let mut ej0 = j0.0.to_be_bytes();
-        self.cipher.encrypt_block(&mut ej0);
-        let mask = Mask(straumr_base::wipe::Zeroizing::new(u128::from_be_bytes(ej0)));
-        straumr_base::wipe::Zeroize::zeroize(&mut ej0);
-        mask
-    }
-
-    /// Fused seal: the stitched bulk, then the tail (aarch64: < 8 blocks;
-    /// x86_64: the final partial block, if any) by generic windowed CTR and
-    /// aggregated GHASH. `None` means no fused backend.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn seal_fused(
-        &self,
-        j0: Initial,
-        lengths: LengthBlock,
-        aad: &[u8],
-        buffer: &mut [u8],
-    ) -> Option<[u8; 16]> {
-        let ctr0 = j0.payload();
-        let (x, Progress { tail, next, .. }) = self.fused_bulk(ctr0, aad, buffer, Seal)?;
-        self.gctr(next, tail);
-        Some(self.finish_tag(&self.tag_mask(j0), x, tail, lengths))
-    }
-
-    /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
-    /// holds unauthenticated plaintext before the verdict: it is guarded by
-    /// a [`Rollback`](super::aead::Rollback) armed the moment the kernel returns,
-    /// which a mismatch or an unwind fires and only a matching tag commits.
-    /// Everything else that could reach code with checks of its own -
-    /// `E_K(J0)` - runs before the kernel, and the tail stays ciphertext
-    /// until the tag matched. `None` means no fused backend, buffer
-    /// untouched.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn open_fused(
-        &self,
-        lengths: LengthBlock,
-        j0: Initial,
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag: &AeadTag,
-    ) -> Option<Result<(), AeadError>> {
-        let mask = self.tag_mask(j0);
-        let ctr0 = j0.payload();
-        let restore = |b: &mut [u8]| self.gctr(ctr0, b);
-        let (
-            x,
-            Progress {
-                prefix: rollback,
-                tail,
-                next,
-            },
-        ) = self.fused_bulk(ctr0, aad, buffer, Open(restore))?;
-        let expected = self.finish_tag(&mask, x, tail, lengths);
-        if let Err(mismatch) = rollback.verify(tag, &expected) {
-            return Some(Err(mismatch.into()));
-        }
-        self.gctr(next, tail);
-        Some(Ok(()))
     }
 
     /// NIST SP 800-38D §5.2.1.1 limits AAD and IV to 2^64 − 1 bits.
@@ -364,12 +167,11 @@ impl Gcm {
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadLengthError> {
         let lengths = Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(tag) = self.seal_fused(j0, lengths, aad, buffer) {
-            return Ok(AeadTag(tag));
-        }
-        self.gctr(j0.payload(), buffer);
-        Ok(AeadTag(self.tag(j0, lengths, aad, buffer)))
+        let mask = self.engine.mask(j0);
+        let x = self.engine.padded_field(Accumulator::default(), aad);
+        let (x, Progress { tail, next, .. }) = self.engine.bulk(j0.payload(), x, buffer, Seal);
+        self.engine.gctr(next, tail);
+        Ok(AeadTag(self.finish_tag(&mask, x, tail, lengths)))
     }
 
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
@@ -428,19 +230,32 @@ impl Gcm {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         let lengths = Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(verdict) = self.open_fused(lengths, j0, aad, buffer, tag) {
-            return verdict;
-        }
-        // GHASH is computed over the ciphertext, which is still in `buffer`.
-        let expected = self.tag(j0, lengths, aad, buffer);
-        tag.verify(&expected)?;
-        self.gctr(j0.payload(), buffer);
+        // The bulk may decrypt while it hashes, and then holds unauthenticated
+        // plaintext before the verdict. It is guarded by a `Rollback` that is
+        // armed the moment the kernel returns, which a mismatch or an unwind
+        // fires and only a matching tag commits. The mask and the associated
+        // data come before the kernel, and the tail stays ciphertext until the
+        // tag matched.
+        let mask = self.engine.mask(j0);
+        let counter = j0.payload();
+        let x = self.engine.padded_field(Accumulator::default(), aad);
+        let restore = |bulk: &mut [u8]| self.engine.gctr(counter, bulk);
+        let (
+            x,
+            Progress {
+                prefix: rollback,
+                tail,
+                next,
+            },
+        ) = self.engine.bulk(counter, x, buffer, Open(restore));
+        let expected = self.finish_tag(&mask, x, tail, lengths);
+        rollback.verify(tag, &expected)?;
+        self.engine.gctr(next, tail);
         Ok(())
     }
 }
 
-crate::secret_type!(Gcm, cipher, ghash);
+crate::secret_type!(Gcm, engine);
 
 #[cfg(test)]
 mod tests {
@@ -619,11 +434,15 @@ mod tests {
             if matches!(len, 0 | 127 | 128 | 129) {
                 let mut partial = pt.clone();
                 let ctr = Gcm::j0_96(Nonce96(*nonce)).payload();
-                let done = fused
-                    .fused_bulk(ctr, aad, &mut partial, Seal)
-                    .map(|(_, progress)| len - progress.tail.len());
-                assert_eq!(done, fused.ghash.pmull().map(|_| len / 128 * 128));
-                let done = done.unwrap_or(0);
+                let x = fused.engine.padded_field(Accumulator::default(), aad);
+                let (_, progress) = fused.engine.bulk(ctr, x, &mut partial, Seal);
+                let done = len - progress.tail.len();
+                let whole = if fused.engine.accelerated() {
+                    len / 128 * 128
+                } else {
+                    0
+                };
+                assert_eq!(done, whole);
                 assert_eq!(partial[..done], b[..done]);
                 assert_eq!(partial[done..], pt[done..]);
             }
@@ -662,40 +481,41 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use crate::cipher::wide_x86::{Stream, Tier};
 
-    /// The level changes between expansion, mode construction and use.
-    /// Only the selection at expansion may affect the keyed context.
-    #[cfg(target_arch = "x86_64")]
+    /// A panic while the bulk of an open is plaintext that nothing vouches for
+    /// puts the ciphertext back, through the kernels that the engine has.
     #[test]
-    fn gcm_keeps_key_tier() {
-        use crate::cpu::levels::with_level;
-        for level in [
-            crate::cpu::levels::Level::PORTABLE,
+    fn an_unwinding_open_restores_its_bulk() {
+        let ran = crate::cpu::levels::at_every_level("gcm unwinding", || {
+            let gcm = gcm128("feffe9928665731c6d6a8f9467308308");
+            let blocks = if gcm.engine.accelerated() { 8 } else { 0 };
+            let ciphertext: [u8; 129] = core::array::from_fn(|i| i as u8);
+            let counter = Gcm::j0_96(Nonce96([5; 12])).payload();
+            let mut buffer = ciphertext;
+            let reached = core::cell::Cell::new(false);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let restore = |bulk: &mut [u8]| gcm.engine.gctr(counter, bulk);
+                let start = Accumulator::default();
+                let (_, progress) = gcm.engine.bulk(counter, start, &mut buffer, Open(restore));
+                assert_eq!(progress.tail.len(), 129 - 16 * blocks);
+                assert_eq!(progress.next.0, counter.advance(blocks).0);
+                reached.set(true);
+                panic!("between the kernel and the verdict");
+            }));
+            assert!(unwound.is_err() && reached.get());
+            assert_eq!(buffer, ciphertext);
+        });
+        #[cfg(target_arch = "x86_64")]
+        ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Level::HOST,
-        ] {
-            let (tier, key) = with_level(level, || {
-                (
-                    Tier::get(),
-                    Aes256::new(&straumr_base::wipe::Zeroizing::new([42; 32])),
-                )
-            });
-            let gcm = with_level(crate::cpu::levels::Level::PORTABLE, || Gcm::new(key));
-            assert_eq!(
-                match gcm.cipher.plan() {
-                    Plan::Clmul(t) => Some(t),
-                    _ => None,
-                },
-                tier
-            );
-            assert_eq!(gcm.ghash.clmul().map(|(t, _)| t), tier);
-            let mut data = [0; 128];
-            let result = gcm.fused_bulk(GcmCounter(2), &[], &mut data, Seal);
-            assert_eq!(
-                result.map(|(_, progress)| progress.tail.len()),
-                tier.map(|_| 0)
-            );
-        }
+            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
+        );
+        #[cfg(target_arch = "aarch64")]
+        ran.expect(
+            crate::cpu::levels::Level::ARMV8_CRYPTO,
+            crate::cpu::levels::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
+        );
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = ran;
     }
 
     /// The stitched GCM kernel of every tier against a from-scratch
@@ -736,14 +556,17 @@ mod tests {
                             .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
                         macro_rules! run_kernel {
                             ($op:ty) => {
-                                with_schedule!(aes, |rk| fused_x86::gcm_crypt::<_, $op>(
-                                    t,
-                                    rk,
-                                    super::GcmCounter(ctr),
-                                    &table,
-                                    x0,
-                                    buf.as_chunks_mut().0,
-                                ))
+                                crate::cipher::aes::with_schedule!(
+                                    aes,
+                                    |rk| fused::x86::gcm_crypt::<_, $op>(
+                                        t,
+                                        rk,
+                                        super::GcmCounter(ctr),
+                                        &table,
+                                        x0,
+                                        buf.as_chunks_mut().0,
+                                    )
+                                )
                             };
                         }
                         let x = if encrypt {
@@ -835,15 +658,27 @@ mod tests {
         });
         ran.expect(
             crate::cpu::levels::Level::WESTMERE,
-            crate::cpu::levels::Kernel::GCM_XMM,
+            crate::cpu::levels::Kernel::GCM_XMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ALDERLAKE,
-            crate::cpu::levels::Kernel::GCM_YMM,
+            crate::cpu::levels::Kernel::GCM_YMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Kernel::GCM_YMM_OPEN,
         )
         .expect(
             crate::cpu::levels::Level::ICELAKE,
-            crate::cpu::levels::Kernel::GCM_ZMM,
+            crate::cpu::levels::Kernel::GCM_ZMM_SEAL,
+        )
+        .expect(
+            crate::cpu::levels::Level::ICELAKE,
+            crate::cpu::levels::Kernel::GCM_ZMM_OPEN,
         )
         // The associated data and the tails.
         .expect(
