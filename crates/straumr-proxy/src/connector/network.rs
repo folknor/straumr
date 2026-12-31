@@ -138,7 +138,7 @@ pub enum StreamKind {
     BlockingSocket,
 }
 
-pub use straumr_dial::socket::Coverage;
+use straumr_dial::socket::Coverage;
 
 /// Validated addresses in preference order. There is always a first address.
 #[derive(Clone, Debug)]
