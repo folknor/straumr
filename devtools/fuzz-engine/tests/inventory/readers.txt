@@ -47,7 +47,8 @@ straumr-http-core: PriorityParams::parse PriorityParams::try_parse
 
 = not: what the application says of its own request or reply, checked before it is sent
 straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse HostPort::parse HostPort::checked Origin::parse Scheme::parse WebScheme::parse
-straumr-http: Request::get Request::new probe upload OriginHost::from_parts known_addresses known_host
+straumr-http: Request::get Request::new probe upload
+straumr-dial: OriginHost::from_parts known_addresses known_host
 straumr-http/src/client/config.rs
 straumr-http/src/body.rs
 
@@ -67,8 +68,8 @@ straumr-http/src/resume.rs
 straumr-http: retry_after
 
 = not: gives the bytes of a socket to the session of straumr-tls
-straumr-http: TlsSession::open
-straumr-http/src/socket/
+straumr-dial: TlsSession::open
+straumr-dial/src/socket/
 
 # The server
 

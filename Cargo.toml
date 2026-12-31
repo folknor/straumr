@@ -53,6 +53,7 @@ straumr-crypto = { version = "=0.0.2", path = "crates/straumr-crypto" }
 straumr-diagnostics = { version = "=0.0.2", path = "crates/straumr-diagnostics" }
 straumr-fuzz-engine = { path = "devtools/fuzz-engine" }
 straumr-host = { version = "=0.0.2", path = "crates/straumr-host" }
+straumr-dial = { version = "=0.0.2", path = "crates/straumr-dial", default-features = false }
 straumr-http = { version = "=0.0.2", path = "crates/straumr-http", default-features = false }
 straumr-http-core = { version = "=0.0.2", path = "crates/straumr-http-core", default-features = false }
 straumr-pki = { version = "=0.0.2", path = "crates/straumr-pki", default-features = false }

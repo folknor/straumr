@@ -1,4 +1,4 @@
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 //! The process observer runs in a child test.
 
 use std::{

@@ -519,15 +519,13 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         ConnectReason::Proxy,
         ConnectReason::Tls(TlsFailure::new(TlsPeer::Proxy, &io::Error::other("setup"))),
         ConnectReason::Refused(StatusCode::BAD_GATEWAY),
-        ConnectReason::Socks(straumr_http::model::SocksReply::V5(
-            straumr_http::model::Socks5Reply::decode(1).unwrap_err(),
-        )),
+        ConnectReason::Socks,
         ConnectReason::AuthenticationRequired,
         ConnectReason::AuthenticationRejected,
         ConnectReason::Random,
     ] {
         let failure = ConnectError::new(reason);
-        let kind = failure.kind();
+        let kind = ErrorKind::from(failure.kind());
         let staged = matches!(
             kind,
             ErrorKind::ProxyAuthenticationRequired

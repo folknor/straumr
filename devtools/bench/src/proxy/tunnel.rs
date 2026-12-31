@@ -2,7 +2,7 @@
 //! async|blocking|tokio --direction down|up --chunk BYTES --chunks N`: that many
 //! bytes through one open connection, offered or asked for a chunk at a time.
 //!
-//! * `socket`: TCP without straumr-proxy: `straumr_http::socket::Socket`,
+//! * `socket`: TCP without straumr-proxy: `straumr_proxy::straumr_dial::socket::Socket`,
 //!   `TimedSocket` or tokio's `TcpStream`, whichever a caller of that interface
 //!   would have in its place. `direct` and `connect` are a `Tunnel` or a
 //!   `BlockingTunnel` around such a socket, without and with a proxy.
@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use straumr_bench::figure::field;
-use straumr_http::socket::{DialContext, DialOptions, DialWaitObserver};
+use straumr_proxy::straumr_dial::socket::{DialContext, DialOptions, DialWaitObserver};
 use straumr_proxy::{
     Cutoff, Dial, Dialling, Driver, Found, Looking, Lookup, Network, NetworkStream, ProxyConnector,
     Resolver, Route, SystemClock, Target, TimedSocket, WithCauses,
@@ -266,7 +266,7 @@ impl Way {
         if self.is_bare() {
             let end = Cutoff::after(Arc::new(SystemClock), crate::process::Step::Drain.limit());
             let context = DialContext::new(DialOptions::default());
-            let list = straumr_http::socket::Addresses::try_from(vec![self.address])
+            let list = straumr_proxy::straumr_dial::socket::Addresses::try_from(vec![self.address])
                 .map_err(|e| WithCauses(&e).to_string())?;
             let observer = DialWaitObserver::default();
             let socket = context.dial(list, Driver::Blocking, &end, &observer).await;

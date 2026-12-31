@@ -1,5 +1,5 @@
 #![cfg(feature = "h2")]
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 //! What is told of TLS that is set up.
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};
@@ -15,13 +15,22 @@ use straumr_tls::tls::{
     Connection, NamedGroup, ProtocolVersion, ServerConfig, ServerPolicy, Trust,
 };
 
-fn told() -> Vec<Event> {
+use straumr_dial::telemetry::Event as Dial;
+fn told(dials: &mut Vec<Dial>) -> Vec<Event> {
     process_events::drain()
         .iter()
         // The untrusted handshake also reports its rejected TLS path.
         .filter(|e| {
             e.get::<straumr_tls::telemetry::Event>().is_none()
                 && e.get::<straumr_pki::telemetry::Event>().is_none()
+        })
+        .filter(|e| {
+            if let Some(event) = e.get::<Dial>() {
+                dials.push(event);
+                false
+            } else {
+                true
+            }
         })
         .map(|e| e.get().unwrap_or_else(|| panic!("{e:?}")))
         .collect()
@@ -95,7 +104,8 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
         (retry().tls13_only(), 0x0304, true),
     ] {
         two_requests(policy, true);
-        let mut events = told();
+        let mut dials = Vec::new();
+        let mut events = told(&mut dials);
         // The server has hung up, which the client finds in a thread of its own.
         let start = std::time::Instant::now();
         let retired = loop {
@@ -105,15 +115,15 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
             }
             assert!(start.elapsed() < patience(), "{events:?}");
             thread::yield_now();
-            events.extend(told());
+            events.extend(told(&mut dials));
         };
-        let established: Vec<_> = events
+        let established: Vec<_> = dials
             .iter()
             .copied()
-            .filter(|event| matches!(event, Event::HttpTlsEstablished { .. }))
+            .filter(|event| matches!(event, Dial::HttpTlsEstablished { .. }))
             .collect();
         let [
-            event @ Event::HttpTlsEstablished {
+            event @ Dial::HttpTlsEstablished {
                 connection,
                 handshake,
             },
@@ -163,11 +173,12 @@ fn run_a_connection_tells_once_what_its_tls_has_settled() {
     assert_eq!(numbers.len(), 3);
 
     two_requests(ServerPolicy::public(), false);
-    let events = told();
+    let mut dials = Vec::new();
+    let events = told(&mut dials);
     assert!(
-        events
+        dials
             .iter()
-            .all(|event| !matches!(event, Event::HttpTlsEstablished { .. }))
+            .all(|event| !matches!(event, Dial::HttpTlsEstablished { .. }))
     );
     assert!(
         events

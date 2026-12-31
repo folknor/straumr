@@ -216,7 +216,7 @@ impl<T> Drop for Waiting<'_, T> {
 
 /// How many pieces of work can run at a time. Whoever finds no place free gets one in the order
 /// of asking.
-pub(crate) struct Places(PlacesLock<Queue>, pub(crate) usize);
+pub struct Places(PlacesLock<Queue>, pub(crate) usize);
 
 struct Queue {
     free: usize,
@@ -226,14 +226,14 @@ struct Queue {
 }
 
 /// The right to run. Dropped, it is the next one's.
-pub(crate) struct Place(Option<Arc<Places>>);
+pub struct Place(Option<Arc<Places>>);
 
 impl Places {
     pub(crate) fn new(count: usize) -> Arc<Self> {
         Self::bounded(count, WAITERS)
     }
 
-    pub(crate) fn bounded(count: usize, limit: usize) -> Arc<Self> {
+    pub fn bounded(count: usize, limit: usize) -> Arc<Self> {
         Arc::new(Self(
             PlacesLock::new(Queue {
                 free: count,
@@ -246,7 +246,6 @@ impl Places {
     }
 
     /// A place, if one is free.
-    #[cfg(test)]
     pub(crate) fn try_take(self: &Arc<Self>) -> Option<Place> {
         let mut queue = self.0.lock();
         queue.free = queue.free.checked_sub(1)?;
@@ -258,10 +257,7 @@ impl Places {
         self.take_reporting(|| {}).await
     }
 
-    pub(crate) async fn take_reporting(
-        self: &Arc<Self>,
-        queued: impl FnOnce(),
-    ) -> io::Result<Place> {
+    pub async fn take_reporting(self: &Arc<Self>, queued: impl FnOnce()) -> io::Result<Place> {
         struct Registration<'a>(&'a Places, RegistrationId);
         impl Drop for Registration<'_> {
             fn drop(&mut self) {

@@ -28,17 +28,17 @@ impl Mode {
     #[cfg(feature = "http-connector")]
     pub fn for_request(
         enabled: bool,
-        request: &straumr_http::Target,
+        request: &straumr_dial::Target,
         target: &crate::Target,
     ) -> Self {
         if enabled
-            && request.requirement == straumr_http::RouteRequirement::Any
+            && request.requirement != straumr_dial::RouteRequirement::Tunnel
             && matches!(
                 target.scheme(),
                 crate::TargetScheme::Web(straumr_http_core::WebScheme::Http)
             )
             && request.address.is_none()
-            && request.preferred_protocol == straumr_http::Protocol::Http1
+            && request.preferred_protocol == straumr_dial::Protocol::Http1
         {
             Self::Forward
         } else {
@@ -251,9 +251,9 @@ impl Forwarded {
         self,
         status: straumr_http_core::Status,
         fields: &[&[u8]],
-        asked: straumr_http::Dispatch,
+        asked: straumr_dial::Dispatch,
     ) -> Assessment {
-        use straumr_http::Dispatch;
+        use straumr_dial::Dispatch;
         use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED as REQUIRED;
         // A proxy that did not wait for the whole request says nothing about the
         // login in it.
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn a_header_refusal_never_blocks_a_password() {
         use crate::model::{ForwardDispatch, ForwardLogin};
-        use straumr_http::Dispatch;
+        use straumr_dial::Dispatch;
         use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
         let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("u:p@p")
@@ -422,7 +422,7 @@ mod tests {
                     .response(
                         straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
                         &[b"Basic, NTLM !"],
-                        straumr_http::Dispatch::Sent
+                        straumr_dial::Dispatch::Sent
                     )
                     .result(),
                 Err(Error::AuthenticationRequired)
@@ -433,7 +433,7 @@ mod tests {
                     .response(
                         straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
                         &[b"NTLM !", b"Basic"],
-                        straumr_http::Dispatch::Sent
+                        straumr_dial::Dispatch::Sent
                     )
                     .result(),
                 Err(Error::Invalid(crate::HandshakeInput::BasicCredentials))
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_challenge_checks_the_digest_username_without_spending_a_count() {
-        use straumr_http::Dispatch;
+        use straumr_dial::Dispatch;
         use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
 
         for hashed in [false, true] {
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn a_concurrent_digest_challenge_stops_prepared_basic_heads() {
         use crate::{Handshake, Limits, Target};
-        use straumr_http::Dispatch;
+        use straumr_dial::Dispatch;
         use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
         let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("http://u:p@p").unwrap();

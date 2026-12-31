@@ -1,5 +1,5 @@
 //! Which version of HTTP a client asks for, and speaks, under each policy.
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 #[cfg(feature = "h2")]
 use std::{io::Read, num::NonZeroUsize};
 use std::{

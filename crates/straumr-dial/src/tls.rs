@@ -21,7 +21,6 @@ use straumr_tls::tls::{
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
 /// proxy, and inside of it that with the origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TlsPeer {
     Origin,
     Proxy,
@@ -143,9 +142,9 @@ impl TlsPolicy {
     /// [limit](straumr_tls::VerifierLimit) on decisions that nobody waits for.
     ///
     /// ```
-    /// use straumr_http::tls::TlsPolicy;
-    /// use straumr_http::straumr_pki::RootCertStore;
-    /// use straumr_http::straumr_tls::tls::{ConfigError, Trust};
+    /// use straumr_dial::tls::TlsPolicy;
+    /// use straumr_dial::straumr_pki::RootCertStore;
+    /// use straumr_dial::straumr_tls::tls::{ConfigError, Trust};
     /// fn private(root: &str) -> Result<TlsPolicy, Box<dyn std::error::Error>> {
     ///     let mut roots = RootCertStore::new();
     ///     roots.add_pem(root)?;

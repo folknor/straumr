@@ -200,11 +200,15 @@ impl Transport {
         // HTTP needs no origin authentication. A connector can still supply
         // it. For HTTPS, TLS to a proxy alone cannot vouch for the origin.
         let valid = match &self.route {
-            TransportRoute::Forward(_) => http && requirement == RouteRequirement::Any,
+            TransportRoute::Forward(_) => http && requirement != RouteRequirement::Tunnel,
             TransportRoute::Origin(protocol) => {
                 // ProtocolPolicy permits custom connectors to settle on either
                 // version. An upgrade needs the exact protocol it asked for.
-                let protocol_ok = requirement == RouteRequirement::Any || *protocol == preferred;
+                let protocol_ok = match requirement {
+                    RouteRequirement::Any => true,
+                    RouteRequirement::Tunnel => *protocol == preferred,
+                    RouteRequirement::Http1 => *protocol == Protocol::Http1,
+                };
                 let secure = matches!(
                     self.security,
                     Security::Origin(_) | Security::Hop(Hop::Opaque)

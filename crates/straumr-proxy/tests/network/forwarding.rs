@@ -70,9 +70,7 @@ fn a_forwarded_refusal_without_a_socket() {
 #[test]
 fn a_login_that_cannot_be_made_gives_up_its_turn() {
     use straumr_base::entropy::EntropySource;
-    use straumr_http::{
-        Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, TransportParts,
-    };
+    use straumr_http::{Connector, Cutoff, Driver, OriginHost, Protocol, TransportParts};
     let (fake, _) =
         Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
     let source = Arc::new(support::Halting::default());
@@ -122,7 +120,10 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     assert!(fake.dialled().is_empty());
 
     let error = authorize(turn).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Local(LocalKind::Random));
+    assert_eq!(
+        error.kind(),
+        straumr_dial::ErrorKind::Local(straumr_dial::LocalKind::Random)
+    );
     assert!(matches!(
         own(&error),
         straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Entropy(_))
@@ -185,7 +186,10 @@ fn a_failure_before_writing_is_reported_once() {
     let error = refused
         .response(PROXY_AUTHENTICATION_REQUIRED, &[], Dispatch::Sent)
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRejected);
+    assert_eq!(
+        error.kind(),
+        straumr_dial::ErrorKind::ProxyAuthenticationRejected
+    );
     let error = ready.before_write().unwrap_err();
     assert!(matches!(
         own(&error),
@@ -509,7 +513,10 @@ fn forwarded_digest_exhaustion_is_lifted_by_an_outstanding_success() {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ProxyDigestRenewalExhausted);
+            assert_eq!(
+                error.kind(),
+                straumr_dial::ErrorKind::ProxyDigestRenewalExhausted
+            );
             assert!(matches!(
                 own(&error),
                 straumr_proxy::RouteError::Handshake(

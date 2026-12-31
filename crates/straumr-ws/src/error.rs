@@ -47,7 +47,7 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
     // The dialler includes the high-level HTTP client (HTTP core and TLS).
     // TLS itself visits crypto and time. Visit each family once.
     #[cfg(feature = "dial")]
-    let known = known.or_else(|| straumr_http::known(error));
+    let known = known.or_else(|| straumr_dial::known(error));
     #[cfg(not(feature = "dial"))]
     let known = known.or_else(|| straumr_http_core::known(error));
     #[cfg(all(feature = "tls", not(feature = "dial")))]

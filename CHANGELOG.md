@@ -226,7 +226,7 @@ These have changed as well:
 ### straumr-pki
 
 **New: everything that reads, judges or finds certificates.** It was part of **straumr-tls**, which exports it whole as
-`straumr_tls::straumr_pki`, as **straumr-http** does with `straumr_http::straumr_pki` and **straumr-server** with
+`straumr_tls::straumr_pki`, as **straumr-http** does with `straumr_http::straumr_dial::straumr_pki` and **straumr-server** with
 `straumr_server::tls::straumr_pki`. Change the paths. Your manifest stays as it is: the root features and `public-suffix` have the same names,
 defaults and effects in **straumr-tls**. Depend on `straumr-pki` itself to check or issue certificates without TLS.
 
@@ -317,6 +317,14 @@ These have changed as well:
 - A request over `max_concurrent_streams` costs a control frame and no reset until the client has acknowledged the first `SETTINGS`.
 - HPACK decodes Huffman strings of ASCII in 60 to 75% of the time.
 
+### straumr-dial
+
+- The shared connectors, sockets, TLS policy and connection events moved here.
+  HTTP, proxy and WebSocket (with `dial`) export `straumr_dial`. The connector's
+  `ConnectError::kind` returns `straumr_dial::ErrorKind`. Its diagnostic is a `ConnectFailure`.
+  For `ErrorKind::Socks` the proxy's source carries `straumr_proxy::SocksReply`.
+- `h2` permits an HTTP/2 offer. The caller chooses the protocol for each connection.
+
 ### straumr-http
 
 | Before | Now |
@@ -340,7 +348,7 @@ These have changed as well:
 
 - `HttpProtocol` (also `Protocol`), `ProtocolPolicy`, `Reason`, `WireFailure`, `Driver` and `Socket` are `#[non_exhaustive]`, since features add variants to them.
   A `match` needs an arm for the rest. An offer of `h2` to `TlsPolicy::client` in a build without the feature is `TlsSetupError::Http2Disabled`.
-- The feature `connector` has the dials, routes and TLS without the pooled client. `high-level-client` turns it on.
+- Remove `connector` and `high-level-client` from feature lists. Either driver includes the client.
 - `Response::coding` says whether the body was decoded, and if not why. `Error::ran_out`, `connection_loss` and `ErrorKind::party` say more about a failure.
 - If the reader of a request body gets no place or no thread, or a login provider of a proxy fails, that is `ErrorKind::Local`, with the new `LocalKind::ReaderAdmission`, `ReaderThread`, `LoginProvider` and
   `ProxyCapacity`. A `ReaderService` sets the limits on readers.
@@ -410,7 +418,7 @@ These have changed as well:
 - An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
 - The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
 - After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.
-- The feature `dial` brings in the feature `connector` of **straumr-http** alone.
+- The feature `dial` uses **straumr-dial**. `DialError::Io` carries an `UpgradeIo` with `truncated()` and `tls()`.
 
 ### straumr-proxy
 

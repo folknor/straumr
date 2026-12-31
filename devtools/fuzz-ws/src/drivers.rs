@@ -194,14 +194,19 @@ struct Local {
 }
 
 impl straumr_ws::Connector for Local {
-    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
+    fn connect(
+        &self,
+        target: straumr_ws::straumr_dial::Target,
+    ) -> straumr_ws::straumr_dial::Connect<'_> {
         assert!(target.origin.dial_host().eq_ignore_ascii_case(&self.host));
         let line = self.line.clone();
         Box::pin(async move {
             let protocol = target.preferred_protocol;
             Ok(match line {
-                Some(line) if !self.opens => straumr_http::Transport::origin(line, protocol),
-                line => straumr_http::Transport::origin(
+                Some(line) if !self.opens => {
+                    straumr_ws::straumr_dial::Transport::origin(line, protocol)
+                }
+                line => straumr_ws::straumr_dial::Transport::origin(
                     Peer {
                         request: Vec::new(),
                         reply: io::Cursor::new(Vec::new()),
@@ -323,7 +328,7 @@ pub fn refused(url: &str) {
         return;
     }
     let given = endpoint.host;
-    let Ok(parsed) = straumr_http::Url::parse(&format!("http://{authority}/")) else {
+    let Ok(parsed) = straumr_ws::straumr_dial::Url::parse(&format!("http://{authority}/")) else {
         return;
     };
     let host = Authority::parse(parsed.host_str().unwrap()).map(|a| a.endpoint().host);

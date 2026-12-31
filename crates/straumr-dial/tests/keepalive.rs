@@ -7,7 +7,7 @@
 
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
-use straumr_http::{
+use straumr_dial::{
     Cutoff,
     socket::{DialContext, DialOptions, DialWaitObserver, Driver},
 };

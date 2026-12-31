@@ -43,6 +43,16 @@ def http1_errors(pkg, inventory):
     yield from feature_errors(pkg, inventory, features, "h2")
 
 
+def dial_errors(pkg, inventory):
+    # Even a combination of optional drivers and trust features must stay
+    # independent. PAC is the only consumer that fetches a document.
+    if pkg["name"] in {"straumr-dial", "straumr-ws", "straumr-proxy"}:
+        features = set(pkg["features"])
+        if pkg["name"] == "straumr-proxy":
+            features.discard("pac")
+        yield from feature_errors(pkg, inventory, features, "straumr-http")
+
+
 def fixture_errors(pkg, inventory):
     # Among the fixtures is a platform verifier that accepts whatever it is shown. Cargo unites the
     # features of a build, so no published crate may bring them into that of an application.
@@ -65,7 +75,9 @@ def feature_errors(pkg, inventory, features, forbidden):
         if (name, feature) in seen:
             continue
         seen.add((name, feature))
-        if forbidden != "tokio" and feature == forbidden:
+        if forbidden == "straumr-http" and name == forbidden and feature is None:
+            yield f"{pkg['name']}: depends on straumr-http outside PAC"
+        if forbidden not in ("tokio", "straumr-http") and feature == forbidden:
             yield f"{pkg['name']}: enables {name}/{feature} without being asked for it"
         current = inventory[name]
         entries = list(current["features"].get(feature, []))
@@ -505,6 +517,7 @@ def main():
         if name in published_names:
             errors.extend(tokio_errors(inventory[name], inventory))
             errors.extend(http1_errors(inventory[name], inventory))
+            errors.extend(dial_errors(inventory[name], inventory))
             errors.extend(fixture_errors(inventory[name], inventory))
             names.update(own)
         normal = set()

@@ -60,7 +60,7 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
     } = dial;
     assert_eq!(connector.concrete_type(), std::any::type_name::<Direct>());
     assert!(dns.shares_with(&crate::socket::DnsPool::default()));
-    assert_eq!(dns.capacity(), crate::socket::tuning::DEFAULT_LOOKUPS);
+    assert_eq!(dns.capacity(), crate::socket::DEFAULT_LOOKUPS);
     assert_eq!(protocol, ProtocolPolicy::default());
     assert_eq!(redirects, Redirect::default());
     assert_eq!(replay, Replay::default());

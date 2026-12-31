@@ -506,7 +506,7 @@ impl Options {
         if !plan.helpers() {
             self.helpers.discard();
         }
-        let system = || straumr_http::Driver::Blocking.clock();
+        let system = || straumr_dial::Driver::Blocking.clock();
         let clock = self.clock.clone().unwrap_or_else(system);
         let engine = plan.runs().then(|| {
             Arc::new(self.engine(

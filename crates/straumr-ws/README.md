@@ -10,7 +10,10 @@ WebSocket (RFC 6455) for clients and servers in pure Rust: a sans-IO engine
 
 ## Features
 
-The handshake uses HTTP/1.1. Even `dial` leaves HTTP/2 off in its dependencies.
+The handshake uses HTTP/1.1. With `dial`, `straumr_ws::straumr_dial` supplies
+the connector and TLS policy. A WebSocket always asks for an origin stream
+speaking HTTP/1.1, even when another client enables HTTP/2. The HTTP client
+is not a dependency.
 
 | Feature | What it adds |
 | --- | --- |

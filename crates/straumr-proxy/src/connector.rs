@@ -13,6 +13,7 @@ use crate::{
     unclaimed::Unclaimed,
     work::grant::Helped,
 };
+use crate::{Socks5Reply, SocksReply};
 use futures_lite::future;
 #[cfg(test)]
 use std::time::Duration;
@@ -22,8 +23,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 use straumr_base::time::{Clock, Cutoff};
-use straumr_http::model::{Socks5Reply, SocksReply};
-use straumr_http::{DialContext, DialOptions};
+use straumr_dial::{DialContext, DialOptions};
 
 pub(crate) mod network;
 use network::Means;
@@ -454,11 +454,11 @@ impl ProxyConnector {
             entropy: Arc::new(straumr_base::entropy::OsRng),
             // Let the proxy report its own timeout before the HTTP client does.
             timeout: straumr_base::time::Timeout::After(
-                straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
+                straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT
                     .saturating_sub(crate::tuning::CONNECT_MARGIN),
             ),
             keepalive: straumr_base::time::Timeout::After(
-                straumr_http::socket::DEFAULT_TCP_KEEPALIVE,
+                straumr_dial::socket::DEFAULT_TCP_KEEPALIVE,
             ),
             limits: Limits::default(),
             down_ttl: straumr_base::time::Timeout::After(crate::tuning::health::DOWN_TTL),
@@ -507,7 +507,7 @@ impl ProxyConnector {
     }
     /// Idle time before TCP probes the peer, 60 seconds by default.
     /// [`straumr_base::time::Timeout::Off`] leaves it to the system. Any other time is rounded and
-    /// capped as in `Config::dial.keepalive` of straumr-http.
+    /// capped as in `DialOptions::keepalive` of straumr-dial.
     /// An HTTP client's own setting takes precedence.
     ///
     /// ```
@@ -1066,7 +1066,7 @@ mod tests {
     #[cfg(feature = "http-connector")]
     #[test]
     fn check_and_dial_agree_on_which_refusals_count() {
-        use straumr_http::{OriginHost, Protocol, RouteRequirement};
+        use straumr_dial::{OriginHost, Protocol, RouteRequirement};
         let clock = straumr_test_support::HandClock::new();
         let first = Proxy::parse("u:p@first.test").unwrap();
         let winner = Proxy::parse("u:p@winner.test").unwrap();
@@ -1082,7 +1082,7 @@ mod tests {
             .down
             .opened(&target, &winner, [(&first, ())].into_iter(), reader);
         let http = crate::HttpConnector::new(c.clone()).forward_http();
-        let mut request = straumr_http::Target {
+        let mut request = straumr_dial::Target {
             origin: OriginHost::from_url("http://o.example/".parse().unwrap()).unwrap(),
             address: None,
             preferred_protocol: Protocol::Http1,

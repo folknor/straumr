@@ -15,12 +15,12 @@ use crate::body::budget::{BodyBudget, BodyFailure};
 use crate::limits::{CHUNK, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
+    held_to,
     scheduler::{
         Claim, Stamp, Waiter, Waiting,
         slots::{Slot, Slots},
     },
     session::{self, Entry, Home, Reservation},
-    transport::held_to,
 };
 use dial::{Dialed, Dialing};
 #[cfg(feature = "blocking")]
@@ -138,11 +138,10 @@ impl BlockingClient {
     pub fn try_new(config: Config) -> Result<Self> {
         Client::new(config, Driver::Blocking).map(Self)
     }
-    /// As [`Self::try_new`], for the fetch of a PAC script by straumr-proxy, which the diagnostics are
-    /// to tell from the application's own requests.
+    /// As [`Self::try_new`], attributing connections to this purpose in diagnostics.
     #[doc(hidden)]
-    pub fn for_pac_script(config: Config) -> Result<Self> {
-        Client::for_purpose(config, Driver::Blocking, ClientPurpose::PacScript).map(Self)
+    pub fn for_purpose(config: Config, purpose: ClientPurpose) -> Result<Self> {
+        Client::for_purpose(config, Driver::Blocking, purpose).map(Self)
     }
     pub fn send(&self, r: impl Into<resume::Outgoing>) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)
@@ -181,7 +180,10 @@ fn every_client_purpose_checks_the_connector() {
         ..Config::default()
     };
     assert_eq!(
-        BlockingClient::for_pac_script(cfg()).err().unwrap().kind(),
+        BlockingClient::for_purpose(cfg(), ClientPurpose::PacScript)
+            .err()
+            .unwrap()
+            .kind(),
         ErrorKind::Invalid
     );
     assert_eq!(

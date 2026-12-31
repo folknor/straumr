@@ -16,7 +16,7 @@ mod reactor;
 pub(crate) mod tuning;
 #[cfg(all(unix, feature = "blocking"))]
 mod unix;
-#[cfg(all(unix, feature = "connector"))]
+#[cfg(unix)]
 pub(crate) use connect::{connect_unix, unix_address};
 pub use failure::{
     Coverage, DialError, DialWait, DialWaitObserver, InvalidAddress, ResolutionError,
@@ -25,7 +25,9 @@ pub use options::{DialContext, DialOptions};
 #[cfg(feature = "blocking")]
 pub use reactor::{AsyncIoStream, SharedSocket};
 use tuning::{ANSWERS, LIVE, STARTS};
-pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
+pub use tuning::{
+    DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_LOOKUPS, DEFAULT_TCP_KEEPALIVE, LOADS,
+};
 #[cfg(all(unix, feature = "blocking"))]
 pub use unix::AsyncIoUnixStream;
 

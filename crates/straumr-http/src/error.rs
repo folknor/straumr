@@ -1,30 +1,26 @@
-#[cfg(feature = "high-level-client")]
 use crate::goaway::{self, PeerGoAway};
 use crate::model::HttpFailure;
-use crate::model::SocksReply;
 pub use crate::model::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
-use crate::{StatusCode, socket::DialError, tls::TlsPeer};
+#[cfg(test)]
+use crate::socket::DialError;
+use crate::{
+    ConnectError, ConnectLimit, ConnectReason, ConnectorStage, DialKind, Dispatch, TlsFailure,
+};
+use crate::{StatusCode, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::time::Deadline;
 use straumr_base::{Shown, panics::Contained};
-#[cfg(feature = "high-level-client")]
 use straumr_base::{StreamId, ids::ClientConnection};
 #[cfg(feature = "h2")]
 use straumr_http_core::h2;
 use straumr_tls::model::TlsCause;
 use straumr_tls::tls;
 
-#[cfg(feature = "high-level-client")]
 mod client;
-#[cfg(feature = "high-level-client")]
 use client::CallRecord;
-#[cfg(feature = "high-level-client")]
 pub use client::RequestBodyFailure;
-#[cfg(feature = "high-level-client")]
 mod wire;
-#[cfg(feature = "high-level-client")]
 pub(crate) use client::{Evidence, InvariantSite, Phase, Unbuilt};
-#[cfg(feature = "high-level-client")]
 pub use wire::WireFailure;
 
 /// Which places a request found none free of. Each is a setting, except that the
@@ -123,7 +119,7 @@ pub enum ErrorKind {
     /// The proxy answered `CONNECT` with this status.
     ProxyRefused(StatusCode),
     /// The SOCKS proxy refused the connection.
-    Socks(SocksReply),
+    Socks,
     /// No connection was ready within the connect timeout.
     ConnectTimeout,
     /// Neither side moved a byte of a body for the idle timeout.
@@ -227,7 +223,7 @@ impl ErrorKind {
             | Self::ProxyAuthenticationRejected
             | Self::ProxyDigestRenewalExhausted
             | Self::ProxyRefused(_)
-            | Self::Socks(_) => Party::Proxy,
+            | Self::Socks => Party::Proxy,
             Self::ConnectTimeout
             | Self::TotalTimeout
             | Self::HeadTimeout
@@ -285,7 +281,7 @@ impl ErrorKind {
             | Self::ProxyDigestRenewalExhausted
             | Self::ProxyAuthenticationRejected
             | Self::ProxyRefused(_)
-            | Self::Socks(_) => (Fallback(F::Proxy), Some(Io::Other)),
+            | Self::Socks => (Fallback(F::Proxy), Some(Io::Other)),
             Self::Connect | Self::Transport | Self::Io => (Transport, None),
             Self::ConnectionClosed => (Transport, Some(Io::ConnectionAborted)),
             Self::Protocol => (Fallback(F::Protocol), Some(Io::InvalidData)),
@@ -312,84 +308,21 @@ fn tls_event(peer: TlsPeer, cause: TlsCause) -> HttpFailure {
 }
 
 mod connect;
-pub use connect::*;
-/// The HTTP classification of a failure reported by a particular TLS stream.
-pub struct TlsFailure {
-    kind: ErrorKind,
-    detail: Held<Known>,
-}
-
-impl TlsFailure {
-    /// Capture both classification and diagnostic before wrapping the stream error.
-    pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
-        let tls = straumr_tls::StreamFailure::of(error).tls();
-        let certificate = tls.is_some_and(|e| e.certificate().is_some());
-        let kind = match (peer, certificate) {
-            (TlsPeer::Origin, true) => ErrorKind::OriginCertificate,
-            (TlsPeer::Origin, false) => ErrorKind::OriginTls,
-            (TlsPeer::Proxy, true) => ErrorKind::ProxyCertificate,
-            (TlsPeer::Proxy, false) => ErrorKind::ProxyTls,
-            // To find a proxy is a part of using one.
-            (TlsPeer::PacServer, _) => ErrorKind::Proxy,
-        };
-        let detail = match tls {
-            Some(error) => Known::Tls(peer, error.clone()),
-            None => Known::Told(tls_event(peer, straumr_tls::failure_cause(error))),
-        };
-        Self {
-            kind,
-            detail: Contained::new(Arc::new(detail)),
-        }
-    }
-
-    fn attach(self, source: Arc<dyn StdError + Send + Sync>, plain: bool) -> Error {
-        let detail = self.detail.clone();
-        let mut failure = Error::caused(
-            Reason::StreamTls(Contained::new(Arc::new(self))),
-            source,
-            plain,
-        );
-        failure.known = Some(detail);
-        failure
-    }
-}
-
-/// How much of a request the transport took, in the order of progress. It says
-/// nothing about what the peer did with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Dispatch {
-    /// No byte of the HTTP request was written or can still be written. Others
-    /// may have been before it: a TLS handshake, or a `CONNECT` and a login at
-    /// a proxy.
-    NotSent,
-    /// A partial write, a possible pending write, or uncertain progress.
-    MaybeSent,
-    /// The transport accepted the complete request, including its framing.
-    Sent,
-}
 
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Reason {
     Build(crate::BuildError),
     Context(crate::ContextError),
-    #[cfg(feature = "high-level-client")]
     Admission(crate::AdmissionRule),
-    #[cfg(feature = "high-level-client")]
     Reserved(crate::ReservedHeader),
-    #[cfg(feature = "high-level-client")]
     Setting(crate::InvalidSetting),
-    #[cfg(feature = "high-level-client")]
     Decode(crate::DecodeError),
-    #[cfg(feature = "high-level-client")]
     Text(crate::TextError),
-    #[cfg(feature = "high-level-client")]
     Json(crate::InvalidJson),
-    #[cfg(feature = "high-level-client")]
     Resume(crate::ResumeError),
 
     Connector(Held<ConnectReason>),
-    #[cfg(feature = "high-level-client")]
     AcquisitionTimeout(Deadline),
     Limit(LimitKind),
     PoolFull(PoolLimit),
@@ -406,33 +339,23 @@ pub enum Reason {
     UploadCutShort,
     Io,
     StreamTls(Held<TlsFailure>),
-    #[cfg(feature = "high-level-client")]
     BodyLength(crate::BodyMismatch),
-    #[cfg(feature = "high-level-client")]
     Reader(Held<io::Error>),
-    #[cfg(feature = "high-level-client")]
     Wire(Arc<WireFailure>),
 }
 impl Reason {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Build(_) | Self::Context(_) => ErrorKind::Invalid,
-            #[cfg(feature = "high-level-client")]
             Self::Admission(_) | Self::Reserved(_) | Self::Setting(_) => ErrorKind::Invalid,
-            #[cfg(feature = "high-level-client")]
             Self::Decode(crate::DecodeError::Window { .. }) => {
                 ErrorKind::Limit(LimitKind::DecoderWindow)
             }
-            #[cfg(feature = "high-level-client")]
             Self::Decode(_) => ErrorKind::Decode,
-            #[cfg(feature = "high-level-client")]
             Self::Text(_) => ErrorKind::Text,
-            #[cfg(feature = "high-level-client")]
             Self::Json(_) => ErrorKind::Json,
-            #[cfg(feature = "high-level-client")]
             Self::Resume(_) => ErrorKind::Resume,
-            Self::Connector(c) => c.kind(),
-            #[cfg(feature = "high-level-client")]
+            Self::Connector(c) => c.kind().into(),
             Self::AcquisitionTimeout(_) => ErrorKind::ConnectTimeout,
             Self::Limit(k) => ErrorKind::Limit(*k),
             Self::PoolFull(k) => ErrorKind::PoolFull(*k),
@@ -446,14 +369,11 @@ impl Reason {
             Self::ConnectionClosed => ErrorKind::ConnectionClosed,
             Self::UploadCutShort => ErrorKind::UploadCutShort,
             Self::Io => ErrorKind::Io,
-            Self::StreamTls(e) => e.kind,
-            #[cfg(feature = "high-level-client")]
+            Self::StreamTls(e) => e.kind().into(),
             Self::BodyLength(_) | Self::Reader(_) => ErrorKind::RequestBody,
-            #[cfg(feature = "high-level-client")]
             Self::Wire(e) => e.kind(),
         }
     }
-    #[cfg(feature = "high-level-client")]
     fn limit(&self) -> Option<ConnectLimit> {
         match self {
             Self::Connector(c) => match &***c {
@@ -491,7 +411,6 @@ impl Cause {
 
 /// What is known of the cause beside its type.
 enum Known {
-    #[cfg(feature = "high-level-client")]
     Construction(crate::ConstructionError),
     /// Identified by the owner of the TLS stream.
     Tls(TlsPeer, tls::Error),
@@ -515,7 +434,6 @@ pub struct Error {
     connect_stage: Option<ConnectStage>,
     // Attached only for the current call. A foreign connector's context
     // cannot supply a stream, origin or lost attempts to this one.
-    #[cfg(feature = "high-level-client")]
     call: Option<Box<CallRecord>>,
     provenance: Provenance,
 }
@@ -528,7 +446,6 @@ impl Error {
             source: None,
             known: None,
             connect_stage: None,
-            #[cfg(feature = "high-level-client")]
             call: None,
             provenance: Provenance::Ordinary,
         }
@@ -555,29 +472,28 @@ impl Error {
     /// another connection.
     pub fn from_tls(peer: TlsPeer, error: impl Into<Arc<io::Error>>) -> Self {
         let error: Arc<io::Error> = error.into();
-        TlsFailure::new(peer, &error).attach(error, false)
+        let tls = TlsFailure::new(peer, &error);
+        let detail = match tls.tls() {
+            Some((peer, t)) => Known::Tls(peer, t.clone()),
+            None => Known::Told(tls.diagnostic().into()),
+        };
+        let mut failure = Self::caused(
+            Reason::StreamTls(Contained::new(Arc::new(tls))),
+            error,
+            false,
+        );
+        failure.known = Some(Contained::new(Arc::new(detail)));
+        failure
     }
 
     pub fn reason(&self) -> &Reason {
         &self.failure
     }
-    #[cfg(feature = "high-level-client")]
     pub(crate) fn invalid(why: crate::BuildError) -> Self {
         Self::new(Reason::Build(why))
     }
-    #[cfg(feature = "high-level-client")]
     pub(crate) fn context(why: crate::ContextError) -> Self {
         Self::new(Reason::Context(why))
-    }
-
-    /// What the stream of a [`Transport`](crate::Transport) reported while an
-    /// answer was waited for, by its
-    /// [`tls_peer`](crate::Transport::tls_peer). An end where none may be is
-    /// [`ErrorKind::Truncated`], an error of TLS is that of its peer, and
-    /// anything else is [`ErrorKind::Transport`]. For a driver of another protocol
-    /// over the connectors here.
-    pub fn from_stream(peer: Option<TlsPeer>, error: impl Into<Arc<io::Error>>) -> Self {
-        Self::broken(peer, true, error)
     }
 
     /// The connection failed under a request. A read that finds an end where none
@@ -603,7 +519,6 @@ impl Error {
         broken
     }
 
-    #[cfg(feature = "high-level-client")]
     pub(crate) fn timeout(stage: ConnectStage, end: Deadline) -> Self {
         Self {
             connect_stage: Some(stage),
@@ -629,7 +544,6 @@ impl Error {
             || matches!(self.connector(), Some(ConnectReason::Dial(d)) if d.kind() == DialKind::UnknownName && d.io_kind() == io::ErrorKind::TimedOut)
     }
     /// Where the request was when it ran out of time, unless the error knows.
-    #[cfg(feature = "high-level-client")]
     pub(crate) fn timed_out_in(mut self, stage: Option<ConnectStage>) -> Self {
         if matches!(
             self.kind(),
@@ -662,7 +576,7 @@ impl Error {
             }
 
             if let Some(ConnectReason::Dial(dial)) = self.connector() {
-                return dial.diagnostic();
+                return dial.diagnostic().into();
             }
             if let Some(Known::Told(told)) = self.known() {
                 return *told;
@@ -705,7 +619,6 @@ impl Error {
         match self.known()? {
             Known::Tls(peer, error) => Some((*peer, error)),
             Known::Told(_) => None,
-            #[cfg(feature = "high-level-client")]
             Known::Construction(_) => None,
         }
     }
@@ -725,12 +638,10 @@ impl fmt::Debug for Error {
         if let Some(tls) = &self.tls() {
             out.field("tls", tls);
         }
-        #[cfg(feature = "high-level-client")]
         if let Some(call) = &self.call {
             let evidence = &call.evidence;
             out.field("evidence", evidence);
         }
-        #[cfg(feature = "high-level-client")]
         if let Some(lost) = self.call.as_ref().and_then(|call| call.lost.as_ref()) {
             let attempts = lost.iter().take(4).map(Error::kind);
             out.field(
@@ -790,9 +701,7 @@ impl fmt::Display for ErrorKind {
                     status.as_u16()
                 );
             }
-            Self::Socks(reply) => {
-                return write!(f, "the proxy refused the connection ({reply})");
-            }
+            Self::Socks => "the SOCKS proxy refused the connection",
             Self::ConnectTimeout => "no connection was ready within the connect timeout",
             Self::IdleTimeout => "no body data moved within the idle timeout",
             Self::TotalTimeout => "the request did not end within the total timeout",
@@ -839,12 +748,7 @@ impl fmt::Display for Error {
             ) => write!(f, ", {stage}"),
             _ => Ok(()),
         }?;
-        #[cfg(not(feature = "high-level-client"))]
-        {
-            Ok(())
-        }
         // Where the kind says that the connection ended, which can have come of it.
-        #[cfg(feature = "high-level-client")]
         match (self.kind().connection_loss(), self.goaway()) {
             (
                 Some(ConnectionLoss::Transport | ConnectionLoss::Tls | ConnectionLoss::Ping),
@@ -864,27 +768,17 @@ where
 {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self.reason() {
-            #[cfg(feature = "high-level-client")]
             Reason::Wire(e) => Some(e.cause()),
-            #[cfg(feature = "high-level-client")]
             Reason::BodyLength(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Reader(e) => Some(&***e),
             Reason::Build(e) => Some(e),
             Reason::Context(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Admission(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Reserved(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Setting(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Decode(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Text(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Json(e) => Some(e),
-            #[cfg(feature = "high-level-client")]
             Reason::Resume(e) => Some(e),
             _ => Some(self.source.as_ref()?.error()),
         }
@@ -954,5 +848,5 @@ impl From<io::Error> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg(all(test, feature = "high-level-client"))]
+#[cfg(test)]
 mod tests;

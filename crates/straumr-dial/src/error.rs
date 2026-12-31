@@ -1,0 +1,489 @@
+use crate::model::ConnectFailure;
+use crate::{StatusCode, socket::DialError, tls::TlsPeer};
+use std::{error::Error as StdError, fmt, io, sync::Arc};
+use straumr_base::time::Deadline;
+use straumr_base::{Shown, panics::Contained};
+use straumr_tls::model::TlsCause;
+use straumr_tls::tls;
+
+use crate::{
+    TlsSetupError,
+    socket::{DialWait, InvalidAddress},
+};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    Random,
+    Socket,
+    Invariant,
+    ProxyCapacity,
+    LoginProvider,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Local(LocalKind),
+    Invalid,
+    Connect,
+    TlsSetup,
+    OriginCertificate,
+    OriginTls,
+    ProxyCertificate,
+    ProxyTls,
+    Proxy,
+    ProxyAuthenticationRequired,
+    ProxyAuthenticationRejected,
+    ProxyDigestRenewalExhausted,
+    ProxyRefused(StatusCode),
+    Socks,
+    ConnectTimeout,
+}
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "the route or connection settings cannot be used",
+            Self::Local(LocalKind::Random) => "the system gave no random numbers",
+            Self::Local(LocalKind::Socket) => "this host could not set up a connection",
+            Self::Local(LocalKind::LoginProvider) => "what makes the logins for the proxy failed",
+            Self::Local(LocalKind::ProxyCapacity) => {
+                "the connector for proxies has used up its capacity"
+            }
+            Self::Local(LocalKind::Invariant) => "the connector broke an invariant of its own",
+            Self::TlsSetup => "the TLS policy cannot be used",
+            Self::Connect => "no connection could be made",
+            Self::OriginCertificate => "the certificate of the origin was refused",
+            Self::OriginTls => "TLS with the origin failed",
+            Self::ProxyCertificate => "the certificate of the proxy was refused",
+            Self::ProxyTls => "TLS with the proxy failed",
+            Self::Proxy => "the proxy failed",
+            Self::ProxyAuthenticationRequired => "the proxy requires a login",
+            Self::ProxyDigestRenewalExhausted => "proxy Digest nonce renewal exhausted",
+            Self::ProxyAuthenticationRejected => "the login for the proxy was refused",
+            Self::ProxyRefused(status) => {
+                return write!(
+                    f,
+                    "the proxy refused the tunnel with status {}",
+                    status.as_u16()
+                );
+            }
+            Self::Socks => "the SOCKS proxy refused the connection",
+            Self::ConnectTimeout => "no connection was ready within the connect timeout",
+        })
+    }
+}
+fn tls_event(peer: TlsPeer, cause: TlsCause) -> ConnectFailure {
+    match peer {
+        TlsPeer::Origin => ConnectFailure::OriginTls(cause),
+        TlsPeer::Proxy => ConnectFailure::ProxyTls(cause),
+        TlsPeer::PacServer => ConnectFailure::PacTls(cause),
+    }
+}
+/// The classification of a failure reported by a particular TLS stream.
+pub struct TlsFailure {
+    kind: ErrorKind,
+    detail: Held<Known>,
+}
+
+impl TlsFailure {
+    /// Capture both classification and diagnostic before wrapping the stream error.
+    pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
+        let tls = straumr_tls::StreamFailure::of(error).tls();
+        let certificate = tls.is_some_and(|e| e.certificate().is_some());
+        let kind = match (peer, certificate) {
+            (TlsPeer::Origin, true) => ErrorKind::OriginCertificate,
+            (TlsPeer::Origin, false) => ErrorKind::OriginTls,
+            (TlsPeer::Proxy, true) => ErrorKind::ProxyCertificate,
+            (TlsPeer::Proxy, false) => ErrorKind::ProxyTls,
+            // To find a proxy is a part of using one.
+            (TlsPeer::PacServer, _) => ErrorKind::Proxy,
+        };
+        let detail = match tls {
+            Some(error) => Known::Tls(peer, error.clone()),
+            None => Known::Told(tls_event(peer, straumr_tls::failure_cause(error))),
+        };
+        Self {
+            kind,
+            detail: Contained::new(Arc::new(detail)),
+        }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+    pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
+        self.detail.tls()
+    }
+    pub fn diagnostic(&self) -> ConnectFailure {
+        self.detail.diagnostic()
+    }
+}
+/// How much of a request the transport took, in the order of progress. It says
+/// nothing about what the peer did with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dispatch {
+    /// No byte of the HTTP request was written or can still be written. Others
+    /// may have been before it: a TLS handshake, or a `CONNECT` and a login at
+    /// a proxy.
+    NotSent,
+    /// A partial write, a possible pending write, or uncertain progress.
+    MaybeSent,
+    /// The transport accepted the complete request, including its framing.
+    Sent,
+}
+type Held<T> = Contained<Arc<T>>;
+
+#[derive(Clone)]
+struct Cause {
+    error: Held<dyn StdError + Send + Sync>,
+    /// Whoever attached it says that its `Debug` quotes nobody.
+    plain: bool,
+}
+impl Cause {
+    fn error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+        &**self.error
+    }
+}
+
+/// What is known of the cause beside its type.
+enum Known {
+    /// Identified by the owner of the TLS stream.
+    Tls(TlsPeer, tls::Error),
+    /// A diagnostic reported by the connector.
+    Told(ConnectFailure),
+}
+
+impl Known {
+    fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
+        match self {
+            Self::Tls(peer, e) => Some((*peer, e)),
+            Self::Told(_) => None,
+        }
+    }
+    fn diagnostic(&self) -> ConnectFailure {
+        match self {
+            Self::Tls(peer, e) => tls_event(*peer, TlsCause::Tls(e.diagnostic())),
+            Self::Told(f) => *f,
+        }
+    }
+}
+/// Only the client has a pool. Its waits cannot be reported by a connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorStage {
+    Resolve,
+    Dial,
+    Tls,
+    Connector,
+}
+impl std::fmt::Display for ConnectorStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Resolve => "looking up the host",
+            Self::Dial => "connecting",
+            Self::Tls => "setting up TLS",
+            Self::Connector => "in the connector",
+        })
+    }
+}
+
+pub type ConnectResult<T> = std::result::Result<T, ConnectError>;
+
+/// Whose time was spent. Only the connector's own limit applies to other callers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConnectLimit {
+    Connector,
+    Deadline(Deadline),
+    /// A share of the caller's remaining time.
+    Share,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialKind {
+    Local,
+    Invalid(InvalidAddress),
+    NoRoute,
+    Unreachable,
+    UnknownName,
+    Silent,
+    Retired,
+}
+/// Details retained even when a proxy has its own error as the source.
+#[derive(Debug, Clone, Copy)]
+pub struct DialFailure {
+    kind: DialKind,
+    io_kind: io::ErrorKind,
+    diagnostic: ConnectFailure,
+}
+impl DialFailure {
+    pub fn kind(&self) -> DialKind {
+        self.kind
+    }
+    pub fn io_kind(&self) -> io::ErrorKind {
+        self.io_kind
+    }
+    pub fn diagnostic(&self) -> ConnectFailure {
+        self.diagnostic
+    }
+}
+
+/// The failures of a connector, including a proxy forwarding a request.
+pub enum ConnectReason {
+    InvalidRoute,
+    UnsupportedScheme,
+    InvalidSettings,
+    Dial(DialFailure),
+    Setup(Arc<TlsSetupError>),
+    Tls(TlsFailure),
+    Timeout {
+        limit: ConnectLimit,
+        waiting: Option<DialWait>,
+    },
+    Random,
+    Socket,
+    Invariant,
+    Capacity,
+    LoginProvider,
+    Proxy,
+    AuthenticationRequired,
+    AuthenticationRejected,
+    DigestRenewalExhausted,
+    Refused(StatusCode),
+    Socks,
+    /// Another failure opening a connection.
+    Other,
+}
+impl ConnectReason {
+    pub fn dial(error: &DialError, limit: ConnectLimit) -> Self {
+        let kind = match error {
+            DialError::Local(_) => DialKind::Local,
+            DialError::NoRoute(_) => DialKind::NoRoute,
+            DialError::Unreachable(_) => DialKind::Unreachable,
+            DialError::UnknownName(_) => DialKind::UnknownName,
+            DialError::Silent(_) => DialKind::Silent,
+            DialError::Retired => DialKind::Retired,
+            DialError::Invalid(e) => DialKind::Invalid(*e),
+            DialError::Expired(wait) => {
+                return Self::Timeout {
+                    limit,
+                    waiting: Some(*wait),
+                };
+            }
+        };
+        Self::Dial(DialFailure {
+            kind,
+            io_kind: error.io_kind(),
+            diagnostic: error.diagnostic(),
+        })
+    }
+    pub fn kind(&self) -> ErrorKind {
+        use ErrorKind as K;
+        match self {
+            // The answer of a resolver is over a limit of this host, and nobody set it.
+            Self::Dial(DialFailure {
+                kind: DialKind::Invalid(InvalidAddress::TooMany),
+                ..
+            }) => K::Local(LocalKind::Socket),
+            Self::InvalidRoute
+            | Self::InvalidSettings
+            | Self::UnsupportedScheme
+            | Self::Dial(DialFailure {
+                kind: DialKind::Invalid(_),
+                ..
+            }) => K::Invalid,
+            Self::Dial(DialFailure {
+                kind: DialKind::Local,
+                ..
+            })
+            | Self::Socket => K::Local(LocalKind::Socket),
+            Self::Dial(_) | Self::Other => K::Connect,
+            Self::Setup(_) => K::TlsSetup,
+            Self::Tls(tls) => tls.kind,
+            Self::Timeout { .. } => K::ConnectTimeout,
+            Self::Random => K::Local(LocalKind::Random),
+            Self::Invariant => K::Local(LocalKind::Invariant),
+            Self::Capacity => K::Local(LocalKind::ProxyCapacity),
+            Self::LoginProvider => K::Local(LocalKind::LoginProvider),
+            Self::Proxy => K::Proxy,
+            Self::AuthenticationRequired => K::ProxyAuthenticationRequired,
+            Self::AuthenticationRejected => K::ProxyAuthenticationRejected,
+            Self::DigestRenewalExhausted => K::ProxyDigestRenewalExhausted,
+            Self::Refused(s) => K::ProxyRefused(*s),
+            Self::Socks => K::Socks,
+        }
+    }
+}
+/// No call evidence can cross this boundary, even from an application connector.
+#[derive(Clone)]
+pub struct ConnectError {
+    reason: Held<ConnectReason>,
+    stage: ConnectorStage,
+    source: Option<Cause>,
+    detail: Option<Held<Known>>,
+}
+impl ConnectError {
+    pub fn new(reason: ConnectReason) -> Self {
+        Self {
+            stage: ConnectorStage::Connector,
+            reason: Contained::new(Arc::new(reason)),
+            source: None,
+            detail: None,
+        }
+    }
+    pub fn reason(&self) -> &ConnectReason {
+        &self.reason
+    }
+    pub fn kind(&self) -> ErrorKind {
+        self.reason().kind()
+    }
+    pub fn at_stage(mut self, stage: ConnectorStage) -> Self {
+        self.stage = stage;
+        self
+    }
+    pub fn stage(&self) -> ConnectorStage {
+        self.stage
+    }
+    pub fn timeout(stage: ConnectorStage, limit: ConnectLimit) -> Self {
+        Self::new(ConnectReason::Timeout {
+            limit,
+            waiting: None,
+        })
+        .at_stage(stage)
+    }
+    pub fn setup(error: TlsSetupError) -> Self {
+        Self::new(ConnectReason::Setup(Arc::new(error))).at_stage(ConnectorStage::Tls)
+    }
+    pub fn from_tls(peer: TlsPeer, error: io::Error) -> Self {
+        Self::new(ConnectReason::Tls(TlsFailure::new(peer, &error))).with_source(error)
+    }
+    pub fn from_dial(stage: ConnectorStage, error: DialError, end: Deadline) -> Self {
+        let reason = ConnectReason::dial(&error, ConnectLimit::Deadline(end));
+        Self::new(reason).at_stage(stage).with_source(error)
+    }
+    /// The time ran out for a dial that a failure of this host had spoiled before. Another
+    /// address was still open, so this is a timeout and no answer to whoever waits for the same
+    /// dial with time left. The diagnostics hear of the failure.
+    pub(crate) fn spoiled_dial(stage: ConnectorStage, error: DialError, end: Deadline) -> Self {
+        let mut late = Self::new(ConnectReason::Timeout {
+            limit: ConnectLimit::Deadline(end),
+            waiting: Some(DialWait::Local),
+        });
+        let told = Known::Told(error.diagnostic());
+        late.detail = Some(Contained::new(Arc::new(told)));
+        late.at_stage(stage).with_source(error)
+    }
+    pub fn with_source(mut self, error: impl StdError + Send + Sync + 'static) -> Self {
+        self.source = Some(Cause {
+            error: Contained::new(Arc::new(error)),
+            plain: false,
+        });
+        self
+    }
+    /// The connector vouches that Debug quotes no foreign text.
+    pub fn with_plain_source(self, error: impl StdError + Send + Sync + 'static) -> Self {
+        let mut e = self.with_source(error);
+        if let Some(source) = &mut e.source {
+            source.plain = true;
+        }
+        e
+    }
+    /// TLS of a PAC server can be behind a proxy failure.
+    pub fn pac_tls(mut self, error: tls::Error) -> Self {
+        self.detail = Some(Contained::new(Arc::new(Known::Tls(
+            TlsPeer::PacServer,
+            error,
+        ))));
+        self
+    }
+    fn known(&self) -> Option<&Known> {
+        match self.reason() {
+            ConnectReason::Tls(t) => Some(&t.detail),
+            _ => Some(self.detail.as_ref()?),
+        }
+    }
+
+    pub fn tls(&self) -> Option<(TlsPeer, &tls::Error)> {
+        self.known()?.tls()
+    }
+
+    /// Keep the classification when attaching this failure to a higher-level error.
+    #[doc(hidden)]
+    pub fn into_reason(self) -> Contained<Arc<ConnectReason>> {
+        self.reason
+    }
+    /// The guarded source and whether its owner vouches for its Debug output.
+    #[doc(hidden)]
+    pub fn shared_source(&self) -> Option<(Contained<Arc<dyn StdError + Send + Sync>>, bool)> {
+        if let Some(c) = &self.source {
+            return Some((c.error.clone(), c.plain));
+        }
+        if let ConnectReason::Setup(t) = self.reason() {
+            let source: Arc<dyn StdError + Send + Sync> = Arc::<TlsSetupError>::clone(t);
+            return Some((Contained::new(source), false));
+        }
+        None
+    }
+    pub fn diagnostic(&self) -> ConnectFailure {
+        use ConnectFailure as F;
+        if let ConnectReason::Setup(_) = self.reason() {
+            return F::TlsSetup;
+        }
+        if let Some(detail) = self.known() {
+            return detail.diagnostic();
+        }
+        if let ConnectReason::Dial(d) = self.reason() {
+            return d.diagnostic();
+        }
+        let io = self
+            .source()
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
+        match self.kind() {
+            ErrorKind::Invalid => F::Invalid,
+            ErrorKind::Local(_) => F::Local(io),
+            ErrorKind::Connect => F::Transport(io),
+            ErrorKind::ConnectTimeout => F::Timeout,
+            ErrorKind::TlsSetup => F::TlsSetup,
+            ErrorKind::OriginCertificate | ErrorKind::OriginTls => F::OriginTls(TlsCause::Unknown),
+            ErrorKind::ProxyCertificate | ErrorKind::ProxyTls => F::ProxyTls(TlsCause::Unknown),
+            ErrorKind::Proxy
+            | ErrorKind::ProxyAuthenticationRequired
+            | ErrorKind::ProxyAuthenticationRejected
+            | ErrorKind::ProxyDigestRenewalExhausted
+            | ErrorKind::ProxyRefused(_)
+            | ErrorKind::Socks => F::Proxy,
+        }
+    }
+}
+impl fmt::Debug for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("ConnectError");
+        out.field("kind", &self.kind()).field("stage", &self.stage);
+        if let Some(tls) = self.tls() {
+            out.field("tls", &tls);
+        }
+        if let Some(error) = self.source() {
+            if self.source.as_ref().is_some_and(|cause| cause.plain) {
+                out.field("source", &error);
+            } else {
+                out.field("source", &Shown::new(error, crate::known));
+            }
+        }
+        out.finish_non_exhaustive()
+    }
+}
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, {}", self.kind(), self.stage)
+    }
+}
+impl StdError for ConnectError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        if let Some(c) = &self.source {
+            return Some(c.error());
+        }
+        if let ConnectReason::Setup(e) = self.reason() {
+            return Some(&**e);
+        }
+        None
+    }
+}

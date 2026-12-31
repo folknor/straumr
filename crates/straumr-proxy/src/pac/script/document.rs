@@ -6,7 +6,7 @@ use crate::{
 };
 use std::sync::Arc;
 use straumr_base::time::Cutoff;
-use straumr_base::time::Timeout;
+
 // File reads retain their permit even if the lookup gives up.
 static FILE_READS: straumr_base::Capacity = straumr_base::Capacity::new(limits::fetch::READERS);
 
@@ -48,9 +48,9 @@ pub(super) enum FetchFailure {
 }
 /// The direct driver prepares TLS before dialing each secure hop. Defer
 /// policy checks until then so a plain file or HTTP URL needs no trust roots.
-struct DocumentConnector(straumr_http::Direct);
-impl straumr_http::Connector for DocumentConnector {
-    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
+struct DocumentConnector(straumr_dial::Direct);
+impl straumr_dial::Connector for DocumentConnector {
+    fn connect(&self, target: straumr_dial::Target) -> straumr_dial::Connect<'_> {
         self.0.connect(target)
     }
 }
@@ -89,7 +89,7 @@ fn judge(error: impl Into<ResponseFailure>) -> FetchFailure {
     // A server that answered said where to go on.
     let unreachable = !error.ran_out()
         && !error.redirected()
-        && (silent || matches!(error.dial(), Some(straumr_http::DialKind::Unreachable)));
+        && (silent || matches!(error.dial(), Some(straumr_dial::DialKind::Unreachable)));
     let error = error.without_origin();
     if unreachable {
         FetchFailure::Unreachable(error)
@@ -125,8 +125,7 @@ pub(super) fn fetch(
 ) -> Result<Document, FetchFailure> {
     use FetchFailure::Failed;
     use straumr_http::{
-        BlockingClient, Config, DecodedBytes, ErrorKind, LimitKind, ProtocolPolicy, Redirect,
-        Replay, Request, SchemePolicy, http::header,
+        BlockingClient, Config, DecodedBytes, ErrorKind, LimitKind, Request, http::header,
     };
     if budget.expired() {
         return Err(Failed(PacFetchFailure::Deadline));
@@ -139,36 +138,16 @@ pub(super) fn fetch(
             declared: false,
         });
     }
-    let mut usual = Config::default();
-    usual.dial.resolver = runtime.tuning.inputs.fetch.clone();
-    // Give send_within the original cutoff and the client the same clock Arc.
-    // Restarting the time left would add any delay before the request starts.
-    //
-    // Whoever adds a field to the configuration decides here whether its default will do. The
-    // compiler cannot ask for it: the pings of HTTP/2 are fields only if some crate of the build
-    // turns that on, and with `ProtocolPolicy::Http1` they have no effect.
-    let client = BlockingClient::for_pac_script(Config {
-        connector: Arc::new(DocumentConnector(straumr_http::Direct(tls.clone()))),
-        clock: Some(Arc::clone(budget.clock())),
-        // The budget is the only limit, also when it is long or off.
-        connect_timeout: Timeout::Off,
-        head_timeout: Timeout::Off,
-        idle_timeout: Timeout::Off,
-        total_timeout: Timeout::Off,
-        redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap()),
-        decoded_limit: DecodedBytes(limits::SCRIPT_BYTES as u64),
-        idle_pool: None,
-        protocol: ProtocolPolicy::Http1,
-        replay: Replay::Never,
-        scheme_policy: SchemePolicy::Any,
-        decode: true,
-        // HTTP asks for none, and whoever answers a search learns nothing from it.
-        user_agent: None,
-        // Among the rest are `continue_timeout` and `dial`. They end no request that could go on:
-        // one lets a body begin, and the other finds out that the host of the server is gone.
-        ..usual
-    })
-    .map_err(judge)?;
+    // Use the original cutoff on the same clock through the last body byte.
+    let config = Config::pac_script(
+        Arc::new(DocumentConnector(straumr_dial::Direct(tls.clone()))),
+        Arc::clone(budget.clock()),
+        runtime.tuning.inputs.fetch.clone(),
+        std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap(),
+        DecodedBytes(limits::SCRIPT_BYTES as u64),
+    );
+    let client = BlockingClient::for_purpose(config, straumr_http::ClientPurpose::PacScript)
+        .map_err(judge)?;
     let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;
     let response = client.send_within(request, budget).map_err(judge)?;
     // It says where to go on, and the client does not go there.
@@ -251,7 +230,7 @@ mod tests {
 
         let dial = |source| {
             Http::from(straumr_http::ConnectError::from_dial(
-                straumr_http::ConnectorStage::Dial,
+                straumr_dial::ConnectorStage::Dial,
                 source,
                 straumr_base::time::Deadline::Never,
             ))

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_http::{Connect, Protocol, Target, TlsPeer, Transport};
+use straumr_dial::{Connect, Protocol, Target, TlsPeer, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_test_support::{ClosedPort, Peer, Server, patience, read_head};
 use straumr_test_tls::ServerCertificate;
@@ -288,7 +288,7 @@ fn test_ws_and_wss_through_a_connect_proxy() {
     let gone = ClosedPort::new();
     let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &dialer, |e| {
-        let refused = straumr_http::ErrorKind::ProxyRefused(straumr_http::StatusCode::BAD_GATEWAY);
+        let refused = straumr_dial::ErrorKind::ProxyRefused(straumr_dial::StatusCode::BAD_GATEWAY);
         assert!(
             matches!(e, DialError::Connector(e) if e.kind() == refused),
             "{e:?}"
@@ -390,14 +390,14 @@ fn test_bad_switch_and_broken_streams() {
             let DialError::Io(_, e) = e else {
                 panic!("{e:?}")
             };
-            assert_eq!(e.kind(), straumr_http::ErrorKind::Truncated);
+            assert!(e.truncated());
         },
     );
     let gone = ClosedPort::new();
     let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &Dialer::new(), |e| {
         assert!(
-            matches!(e, DialError::Connect(error) if error.stage()==straumr_http::ConnectorStage::Dial),
+            matches!(e, DialError::Connect(error) if error.stage()==straumr_dial::ConnectorStage::Dial),
             "{e:?}"
         );
     });
@@ -405,7 +405,7 @@ fn test_bad_switch_and_broken_streams() {
     let dialer = through(gone.address(), TlsPolicy::default());
     fails("ws://a.test/", &request(), &dialer, |e| {
         assert!(
-            matches!(e, DialError::Connect(error) if error.stage()==straumr_http::ConnectorStage::Dial),
+            matches!(e, DialError::Connect(error) if error.stage()==straumr_dial::ConnectorStage::Dial),
             "{e:?}"
         );
     });
@@ -423,7 +423,7 @@ fn test_untrusted_certificates_are_refused() {
     ] {
         let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
         fails(url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls);
+            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_dial::ConnectorStage::Tls);
             assert!(untrusted, "{url} {e:?}");
         });
     }
@@ -431,7 +431,7 @@ fn test_untrusted_certificates_are_refused() {
     fails(&named, &request(), &through(proxy.address(), other), |e| {
         // The same refusal as without the proxy.
         assert!(
-            matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls),
+            matches!(e, DialError::Certificate(error) if error.stage()==straumr_dial::ConnectorStage::Tls),
             "{e:?}"
         );
         assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
@@ -632,7 +632,7 @@ fn test_system_trust_refuses_a_private_server() {
         )));
         let url = format!("wss://localhost:{}/", server.address().port());
         fails(&url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls);
+            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_dial::ConnectorStage::Tls);
             assert!(untrusted, "{e:?}");
         });
     });

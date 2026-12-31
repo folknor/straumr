@@ -602,6 +602,8 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   with `straumr_http::ConnectError::with_plain_source`. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
+  - `straumr-dial` gives a `ConnectError` with `reason()`, `kind()`, `stage()`, `tls()` and the original `source()`.
+    For a SOCKS refusal the version and reply code are in `straumr_proxy::HandshakeError::Socks` in the cause chain.
   - `straumr-http`: `error.reason()`, `error.kind()`, `error.connector()`, `error.dial()`, `origin()`, `connect_stage()`, `stream()`,
     `tls()`, `peer_goaway()`, `lost_attempts()`. `peer_goaway()` has the latest HTTP/2
     `GOAWAY` known when the request was done with its connection, whatever the failure
@@ -1039,13 +1041,13 @@ connections, or the versions of TLS that your origins speak:
 
 ```rust
 use straumr_diagnostics::Event;
-use straumr_http::{ClientPurpose, telemetry::Event as HttpEvent};
+use straumr_http::straumr_dial::{ClientPurpose, telemetry::Event as DialEvent};
 
 /// The version of TLS with an origin of this application.
 fn version(event: &Event) -> Option<u16> {
     let connection = event.client_connection()?;
-    match event.get::<HttpEvent>()? {
-        HttpEvent::HttpTlsEstablished { handshake, .. }
+    match event.get::<DialEvent>()? {
+        DialEvent::HttpTlsEstablished { handshake, .. }
             if connection.purpose == ClientPurpose::Application =>
         {
             Some(handshake.version().as_u16())
@@ -1197,7 +1199,7 @@ Some events say what no error does:
   said one, and the `cause`. It comes once, however many requests waited for that dial. Each of the others has a
   `HttpDialFailureReused`, with the same number. A dial that is given up, as when the time of its only
   request is over, can end without an event.
-- `HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
+- `straumr_dial::telemetry::Event::HttpTlsEstablished`: a dial of the client or of a WebSocket got a connection in time on which TLS with the
   origin is set up, also through a proxy. `handshake` has the cipher suite and the group of the key exchange, and whether
   there was a HelloRetryRequest. The suite settles the version of TLS, which `version()` gives. It
   comes once for each such dial, and not for a connection that is used again. The connection can still come to
@@ -1220,7 +1222,7 @@ Some events say what no error does:
 - `HttpReplay`: the client is about to make a request again under `Replay::StaleConnection`.
   `failure` is the kind of failure of the first attempt. The response, or the error if the
   second attempt fails too, has that failure in `lost_attempts()`.
-- `HttpLookupQueued`: a host lookup waits because as many as `dial.dns` permits are
+- `straumr_dial::telemetry::Event::HttpLookupQueued`: a host lookup waits because as many as `dial.dns` permits are
   under way.
 - `ProxyMarkedDown`, `ProxyAnsweredAgain`, `ProxySilentForTarget` and `ProxyFailedOver`: what
   [failover](proxy-discovery.md#failover-between-routes) does. An HTTP client that got through does

@@ -1,7 +1,7 @@
+use crate::SocksReply;
 use std::{fmt, io, sync::Arc};
+use straumr_dial::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_host::tcp::exhausted;
-use straumr_http::model::SocksReply;
-use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 
 impl ScriptFailure {
@@ -44,9 +44,9 @@ impl PacFailureCause {
                 if matches!(
                     error.dial(),
                     Some(
-                        straumr_http::DialKind::UnknownName
-                            | straumr_http::DialKind::NoRoute
-                            | straumr_http::DialKind::Invalid(_)
+                        straumr_dial::DialKind::UnknownName
+                            | straumr_dial::DialKind::NoRoute
+                            | straumr_dial::DialKind::Invalid(_)
                     )
                 ) =>
             {
@@ -644,13 +644,13 @@ pub enum RouteError {
         /// Whose limit it was.
         limit: TimeLimit,
         /// The last observed wait when a lookup or socket attempt was interrupted.
-        waiting: Option<straumr_http::socket::DialWait>,
+        waiting: Option<straumr_dial::socket::DialWait>,
     },
     /// The TLS policy for an `https://` proxy could not build a session: its
     /// roots failed to load, or its factory or the session setup failed. A
     /// setting that cannot be used, so the dial it was for is not made and
     /// no route behind this one is tried.
-    ProxyTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
+    ProxyTlsSetup(std::sync::Arc<straumr_dial::TlsSetupError>),
     /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
     /// handshake, or while the tunnel was asked for. Only a
     /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.

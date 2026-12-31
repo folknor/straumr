@@ -12,7 +12,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
-use straumr_http::{
+use straumr_dial::{
     Connector, Cutoff, Driver, ErrorKind, OriginHost, Protocol, Transport, TransportRoute,
 };
 use straumr_proxy::{
@@ -350,22 +350,22 @@ fn an_attempt_stays_in_its_runtime() {
     assert!(parked.run().unwrap().is_ok());
 }
 
-type Forwarding<'a> = Task<'a, straumr_http::ConnectResult<Transport>>;
+type Forwarding<'a> = Task<'a, straumr_dial::ConnectResult<Transport>>;
 fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwarding<'a> {
-    Task::new(connector.connect(straumr_http::Target {
+    Task::new(connector.connect(straumr_dial::Target {
         origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
         address: None,
         preferred_protocol: Protocol::Http1,
-        context: straumr_http::DialContext::new(Default::default()),
+        context: straumr_dial::DialContext::new(Default::default()),
         driver: Driver::Blocking,
         deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
-        requirement: straumr_http::RouteRequirement::Any,
+        requirement: straumr_dial::RouteRequirement::Any,
     }))
 }
-type Forward = Box<dyn straumr_http::ForwardRequest>;
+type Forward = Box<dyn straumr_dial::ForwardRequest>;
 /// What a connection has for its next request, which has so much time.
 fn asked(
-    done: Option<straumr_http::ConnectResult<Transport>>,
+    done: Option<straumr_dial::ConnectResult<Transport>>,
     clock: &Arc<HandClock>,
     time: straumr_base::time::Timeout,
 ) -> Forward {
@@ -416,7 +416,7 @@ fn a_forwarding_connection_has_no_turn_before_its_request() {
     let mut third = forwarding(&connector, &proxied.clock);
     assert!(tunnel.run().is_none() && third.run().is_none());
     assert_eq!(proxied.asked(), (4, 0));
-    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
+    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let mut prepared = get(turn).unwrap();
     assert!(prepared.header.is_some());
     prepared.exchange.before_write().unwrap();
@@ -475,7 +475,7 @@ fn a_turn_that_comes_too_late_is_not_taken() {
     assert!(late.run().is_none());
     clock.advance(SECOND);
     drop(first);
-    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
+    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let error = get(late.run().expect("it waits")).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
     assert!(get(ready(next).run().expect("the turn is lost")).is_ok());
@@ -494,11 +494,11 @@ fn a_refusal_reaches_connections_that_wait_with_their_request() {
     let turn = ready(one).run().unwrap();
     let mut waiting = ready(other);
     assert!(waiting.run().is_none());
-    let get = |request: Forward| request.authorize(&straumr_http::Method::GET, "http://o.test/");
+    let get = |request: Forward| request.authorize(&straumr_dial::Method::GET, "http://o.test/");
     let refused = get(turn).unwrap().exchange.response(
         straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
         &[b"Basic realm=p"],
-        straumr_http::Dispatch::Sent,
+        straumr_dial::Dispatch::Sent,
     );
     assert_eq!(
         refused.unwrap_err().kind(),

@@ -120,8 +120,7 @@ impl OriginHost {
     pub fn routing_origin(&self) -> RouteOrigin<'_> {
         RouteOrigin(self)
     }
-    #[cfg(feature = "high-level-client")]
-    pub(crate) fn route_path(&self) -> RoutePath {
+    pub fn route_path(&self) -> RoutePath {
         let mut url = self.url().clone();
         url.set_query(None);
         RoutePath(url)
@@ -131,7 +130,7 @@ impl OriginHost {
     pub fn scheme(&self) -> Scheme {
         self.0.borrow_dependent().scheme
     }
-    pub(crate) fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.0.borrow_dependent().port
     }
     pub fn url(&self) -> &Url {
@@ -244,8 +243,8 @@ pub trait Router: Send + Sync {
 /// A selected route can only dial, never initiate another lookup.
 #[derive(Clone)]
 pub struct Routed {
-    pub(crate) route: RouteId,
-    pub(crate) connector: Arc<dyn Connector>,
+    route: RouteId,
+    connector: Arc<dyn Connector>,
 }
 struct Selected(Arc<dyn Connector>);
 impl Connector for Selected {
@@ -258,6 +257,9 @@ impl Connector for Selected {
     }
 }
 impl Routed {
+    pub fn into_parts(self) -> (RouteId, Arc<dyn Connector>) {
+        (self.route, self.connector)
+    }
     pub fn new(route: RouteId, connector: Arc<dyn Connector>) -> Self {
         Self {
             route,

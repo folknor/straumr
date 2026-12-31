@@ -1,4 +1,5 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
+use crate::SocksReply;
 use crate::{
     HandshakeError as Error, HandshakeResult as Result, Proxy, Target,
     auth::{LoginVerdict, News},
@@ -6,7 +7,6 @@ use crate::{
     secret::SecretBuf,
 };
 use std::net::IpAddr;
-use straumr_http::model::SocksReply;
 use url::Host;
 
 pub(super) struct Socks4 {

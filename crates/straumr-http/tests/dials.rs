@@ -1,4 +1,4 @@
-#![cfg(all(feature = "high-level-client", feature = "tokio"))]
+#![cfg(feature = "tokio")]
 //! What is told of the dials of a pool, and by which number the caller finds it.
 
 use std::{
@@ -81,9 +81,10 @@ async fn every_address_refuses() {
         failed.subject(),
         Some(EventSubject::Connection(connection.id))
     );
-    let events = told();
+    let events = process_events::drain();
+    assert_eq!(events.len(), 2);
     assert!(
-        matches!(events.as_slice(),[Event::HttpAlternateAddress {attempt,ipv6,..},last] if attempt.ordinal.get()==2 && attempt.connection==connection && *ipv6==two.address().is_ipv6() && *last==failed)
+        matches!((events[0].get(),events[1].get::<Event>()),(Some(straumr_dial::telemetry::Event::HttpAlternateAddress {attempt,ipv6,..}),Some(last)) if attempt.ordinal.get()==2 && attempt.connection==connection && ipv6==two.address().is_ipv6() && last==failed)
     );
 }
 

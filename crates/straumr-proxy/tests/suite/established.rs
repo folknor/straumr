@@ -221,7 +221,7 @@ fn the_proxy_and_the_origin_are_told_apart() {
     assert_eq!(told.len(), 2);
     let (
         Some(Event::ProxyTlsEstablished { route, handshake }),
-        Some(straumr_http::telemetry::Event::HttpTlsEstablished {
+        Some(straumr_dial::telemetry::Event::HttpTlsEstablished {
             connection,
             handshake: inner,
         }),

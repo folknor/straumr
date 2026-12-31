@@ -15,20 +15,20 @@ all-features = true
 
 [features]
 default = ["public-suffix"]
-public-suffix = ["straumr-tls?/public-suffix", "straumr-http?/public-suffix"]
+public-suffix = ["straumr-tls?/public-suffix", "straumr-dial?/public-suffix"]
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
-tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-host/tokio-socket", "straumr-http?/tokio"]
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:sync_wrapper", "straumr-host/tokio-socket", "straumr-dial?/tokio"]
 # The blocking functions with a deadline take a `TlsStream` too. Everything else takes one
 # without this. Only this and `dial` bring in straumr-tls.
 tls = ["dep:straumr-tls"]
-# Open connections from a URL, with the sockets and TLS of straumr-http.
-dial = ["tls", "dep:straumr-http", "dep:futures-lite"]
+# Open connections from a URL, with the sockets and TLS of straumr-dial.
+dial = ["tls", "dep:straumr-dial", "dep:futures-lite"]
 # Whom `dial` trusts by default.
-webpki-roots = ["straumr-http?/webpki-roots"]
-native-roots = ["straumr-http?/native-roots"]
+webpki-roots = ["straumr-dial?/webpki-roots"]
+native-roots = ["straumr-dial?/native-roots"]
 # `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` and `Dialer::with_connector`.
-system-trust = ["straumr-http?/system-trust"]
+system-trust = ["straumr-dial?/system-trust"]
 
 [dependencies]
 straumr-base = { workspace = true, features = ["entropy"] }
@@ -37,7 +37,7 @@ straumr-tls = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-host = { workspace = true, features = ["socket"] }
 straumr-http-core = { workspace = true, features = ["client"] }
-straumr-http = { workspace = true, optional = true, features = ["blocking", "connector"] }
+straumr-dial = { workspace = true, optional = true, features = ["blocking"] }
 futures-lite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 futures-core = { workspace = true, optional = true }
@@ -64,7 +64,7 @@ required-features = ["tls"]
 [dev-dependencies]
 straumr-pki.workspace = true
 # Test rejection of a connector that returns an HTTP/2 transport.
-straumr-http = { workspace = true, features = ["h2"] }
+straumr-dial = { workspace = true, features = ["h2"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support = { workspace = true, features = ["tokio"] }
 straumr-test-tls.workspace = true

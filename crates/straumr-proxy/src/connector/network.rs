@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_base::time::Cutoff;
-use straumr_http::{
+use straumr_dial::{
     DialContext, Driver,
     socket::{DialWait, DialWaitObserver, ResolutionError, Socket},
 };
@@ -118,7 +118,7 @@ pub enum Found {
     Addresses(Vec<std::net::IpAddr>),
     /// Complete local TCP endpoints in preference order, as supplied by
     /// the HTTP resolver. SOCKS destinations still use the requested port.
-    Endpoints(straumr_http::socket::Addresses),
+    Endpoints(straumr_dial::socket::Addresses),
     /// [`Network::connect`] goes by the name. Not for a lookup that
     /// [needs an address](Lookup::purpose), which fails with this.
     ByName,
@@ -138,11 +138,11 @@ pub enum StreamKind {
     BlockingSocket,
 }
 
-pub use straumr_http::socket::Coverage;
+pub use straumr_dial::socket::Coverage;
 
 /// Validated addresses in preference order. There is always a first address.
 #[derive(Clone, Debug)]
-pub(crate) struct Addresses(pub(super) straumr_http::socket::Addresses);
+pub(crate) struct Addresses(pub(super) straumr_dial::socket::Addresses);
 impl Addresses {
     pub(crate) fn new(
         mut addresses: Vec<SocketAddr>,
@@ -153,7 +153,7 @@ impl Addresses {
                 address.set_port(port);
             }
         }
-        Ok(Self(straumr_http::socket::Addresses::try_from(addresses)?))
+        Ok(Self(straumr_dial::socket::Addresses::try_from(addresses)?))
     }
     pub fn as_slice(&self) -> &[SocketAddr] {
         &self.0
@@ -548,7 +548,7 @@ impl Network for SystemNetwork {
             let Some(Addresses(addresses)) = ask.addresses else {
                 // Whoever wanted to go by the name has to.
                 return Err(DialError::Invalid(
-                    straumr_http::socket::InvalidAddress::Missing,
+                    straumr_dial::socket::InvalidAddress::Missing,
                 ));
             };
             let Means {
@@ -698,8 +698,8 @@ mod tests {
     #[test]
     fn a_deferred_lookup_does_not_start_after_its_cutoff() {
         struct Unexpected;
-        impl straumr_http::Resolver for Unexpected {
-            fn resolve(&self, _: &str, _: u16) -> straumr_http::Resolve {
+        impl straumr_dial::Resolver for Unexpected {
+            fn resolve(&self, _: &str, _: u16) -> straumr_dial::Resolve {
                 panic!("lookup started after the cutoff")
             }
         }
@@ -711,7 +711,7 @@ mod tests {
             DialTarget::Proxy,
             ("proxy.test", 80),
             LookupPurpose::Dial,
-            DialContext::new(straumr_http::DialOptions {
+            DialContext::new(straumr_dial::DialOptions {
                 resolver: Some(Arc::new(Unexpected)),
                 ..Default::default()
             }),

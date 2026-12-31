@@ -1,0 +1,62 @@
+[package]
+name = "straumr-dial"
+description = "Connectors, address racing and TLS for HTTP, WebSocket and proxy clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["http", "http2", "client", "tls", "tokio"]
+categories = ["web-programming::http-client", "network-programming"]
+exclude = ["/tests"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+h2 = []
+default = ["blocking", "webpki-roots", "public-suffix"]
+public-suffix = ["straumr-tls/public-suffix"]
+webpki-roots = ["straumr-tls/webpki-roots"]
+native-roots = ["straumr-tls/native-roots"]
+system-trust = ["straumr-tls/system-trust"]
+blocking = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/socket", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:socket2", "dep:rustix"]
+tokio = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/tokio-socket", "dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+
+[dependencies]
+straumr-pki.workspace = true
+straumr-base = { workspace = true, features = ["entropy"] }
+straumr-diagnostics.workspace = true
+straumr-host.workspace = true
+straumr-tls = { workspace = true, features = ["futures-io"] }
+straumr-http-core = { workspace = true, optional = true }
+async-io = { workspace = true, optional = true }
+async-net = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time", "net", "io-util"] }
+tokio-util = { workspace = true, optional = true, features = ["compat"] }
+http.workspace = true
+url.workspace = true
+self_cell.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[dev-dependencies]
+straumr-crypto.workspace = true
+straumr-diagnostics = { workspace = true, features = ["observer"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
+async-channel.workspace = true
+straumr-test-support = { workspace = true, features = ["tokio"] }
+straumr-test-tls.workspace = true
+straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["net", "process"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[lints]
+workspace = true

@@ -27,7 +27,7 @@ impl Driver {
 }
 
 #[cfg(feature = "tokio")]
-pub(crate) fn runtime_clock(runtime: &tokio::runtime::Handle) -> Option<Arc<dyn Clock>> {
+pub fn runtime_clock(runtime: &tokio::runtime::Handle) -> Option<Arc<dyn Clock>> {
     Some(Arc::new(
         straumr_host::TokioClock::try_new(runtime.clone()).ok()?,
     ))

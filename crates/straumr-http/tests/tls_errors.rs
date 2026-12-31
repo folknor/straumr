@@ -1,5 +1,5 @@
 //! What a failure is called over real TLS, beside the same one without it.
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener},

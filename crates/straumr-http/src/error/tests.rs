@@ -293,8 +293,8 @@ fn a_tls_failure_is_named_by_its_owner() {
                 ConnectError::new(ConnectReason::Tls(crate::TlsFailure::new(peer, &source)))
                     .with_plain_source(io::Error::from(io::ErrorKind::Other));
             let error = Error::from_tls(peer, source);
-            assert_eq!(wrapped.kind(), error.kind());
-            assert_eq!(wrapped.diagnostic(), error.diagnostic());
+            assert_eq!(ErrorKind::from(wrapped.kind()), error.kind());
+            assert_eq!(HttpFailure::from(wrapped.diagnostic()), error.diagnostic());
             assert_eq!(wrapped.tls(), error.tls());
             assert_eq!(error.kind(), kind[usize::from(refused)]);
             assert_eq!(error.tls(), Some((peer, &cause)));
@@ -540,7 +540,7 @@ fn a_dial_is_named_by_whose_failure_it_was() {
 fn foreign_text_is_in_no_debug_and_no_display() {
     const MARKER: &str = "hunter2";
     let foreign = || io::Error::other(MARKER);
-    let nested = |error| Error::from_stream(None, error);
+    let nested = |error| Error::broken(None, true, error);
     for error in [
         nested(foreign()),
         Error::from_tls(TlsPeer::Origin, foreign()),

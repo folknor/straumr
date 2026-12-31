@@ -3,7 +3,7 @@ use super::{Admitted, Forward, Forwarded};
 use crate::telemetry::Event;
 use crate::{
     ConnectError, HandshakeError as Error, ProxyConnector, RouteStep, Target, TimeLimit,
-    http::{connector_error, http_error},
+    http::{connector_error, unstaged_error},
     route::Way,
 };
 use std::{
@@ -14,9 +14,9 @@ use std::{
 use straumr_base::time::Cutoff;
 use straumr_base::time::Deadline;
 use straumr_diagnostics::report;
-use straumr_http::{
-    ConnectError as HttpError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
-    PreparedForward,
+use straumr_dial::{
+    ConnectError as ConnectionError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest,
+    OriginHost, PreparedForward,
 };
 /// What a forwarded request is reported with.
 #[derive(Clone)]
@@ -35,8 +35,8 @@ impl Call {
         self.routes.report(&self.target, result)
     }
 
-    fn ended(&self) -> HttpError {
-        http_error(
+    fn ended(&self) -> ConnectionError {
+        unstaged_error(
             self.way
                 .clone()
                 .failed(Error::Misuse(crate::Misuse::NotReady)),
@@ -120,7 +120,7 @@ impl ForwardRequest for Ready {
         self: Box<Self>,
         method: &http::Method,
         uri: &str,
-    ) -> straumr_http::ConnectResult<PreparedForward> {
+    ) -> straumr_dial::ConnectResult<PreparedForward> {
         let Self { turn, limit, call } = *self;
         let admitted = match turn {
             Turn::InvalidTarget(error) => {
@@ -134,7 +134,7 @@ impl ForwardRequest for Ready {
         let admitted = call.report(admitted);
         let login = admitted.map_err(|e| connector_error(e, limit))?;
         let authorized = login.authorize(method, uri, call.routes.entropy.as_ref());
-        let (header, login) = call.report(authorized).map_err(http_error)?;
+        let (header, login) = call.report(authorized).map_err(unstaged_error)?;
         Ok(PreparedForward {
             header,
             exchange: Box::new(Prepared {
@@ -145,13 +145,13 @@ impl ForwardRequest for Ready {
     }
 }
 impl ForwardExchange for Prepared {
-    fn before_write(&mut self) -> straumr_http::ConnectResult<()> {
+    fn before_write(&mut self) -> straumr_dial::ConnectResult<()> {
         let call = &self.call;
         let login = self.login.as_mut().ok_or_else(|| call.ended())?;
         if let Err(error) = login.before_write() {
             // End the turn before the observer can ask for the same login.
             drop(self.login.take());
-            return call.report(Err(error)).map_err(http_error);
+            return call.report(Err(error)).map_err(unstaged_error);
         }
         Ok(())
     }
@@ -160,7 +160,7 @@ impl ForwardExchange for Prepared {
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
-    ) -> straumr_http::ConnectResult<()> {
+    ) -> straumr_dial::ConnectResult<()> {
         let Self { login, call } = *self;
         let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.
@@ -177,7 +177,7 @@ impl ForwardExchange for Prepared {
         if call.refusals {
             Ok(())
         } else {
-            result.map_err(http_error)
+            result.map_err(unstaged_error)
         }
     }
 }
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn an_invalid_request_target_is_never_reported_against_the_connection() {
-        use straumr_http::{Connector, DialContext, Driver, Protocol, RouteRequirement};
+        use straumr_dial::{Connector, DialContext, Driver, Protocol, RouteRequirement};
 
         let routes = ProxyConnector::new(crate::Resolver::direct())
             .on_failure(|_, _| panic!("no target to report"));
@@ -214,7 +214,7 @@ mod tests {
         let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
         let clock = straumr_test_support::HandClock::new();
         let deadline = Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off);
-        let fresh = futures_lite::future::block_on(connector.connect(straumr_http::Target {
+        let fresh = futures_lite::future::block_on(connector.connect(straumr_dial::Target {
             origin: origin.clone(),
             address: None,
             preferred_protocol: Protocol::Http1,
@@ -228,7 +228,7 @@ mod tests {
         assert!(request.poll_ready(&mut cx).is_ready());
         let reused = request.authorize(&http::Method::GET, &url);
         for error in [fresh.err().unwrap(), reused.err().unwrap()] {
-            assert_eq!(error.kind(), straumr_http::ErrorKind::Invalid);
+            assert_eq!(error.kind(), straumr_dial::ErrorKind::Invalid);
             let source = std::error::Error::source(&error).unwrap();
             let failure = source.downcast_ref::<ConnectError>().unwrap();
             assert!(matches!(

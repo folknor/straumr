@@ -3,13 +3,13 @@ use std::collections::HashMap;
 
 /// Keeps what it was asked for and hands out an HTTP/2 stream.
 #[derive(Default)]
-struct Wrong(Arc<Mutex<HashMap<String, straumr_http::RouteRequirement>>>);
+struct Wrong(Arc<Mutex<HashMap<String, straumr_dial::RouteRequirement>>>);
 impl Connector for Wrong {
     fn connect(&self, target: Target) -> Connect<'_> {
         let asked = target.origin.url().to_string();
         self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {
-            let transport = straumr_http::Tcp.connect(target).await?;
+            let transport = straumr_dial::Tcp.connect(target).await?;
             let transport = Transport::origin(transport.into_parts().io, Protocol::Http2);
             Ok::<Transport, _>(transport)
         })
@@ -23,7 +23,7 @@ fn test_connector_contract() {
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     fails(&format!("ws://{addr}/a?b"), &request(), &dialer, |e| {
-        let protocol = straumr_http::ErrorKind::Invalid;
+        let protocol = straumr_dial::ErrorKind::Invalid;
         assert!(
             matches!(e, DialError::Connector(e) if e.kind() == protocol),
             "{e:?}"
@@ -32,7 +32,7 @@ fn test_connector_contract() {
     let asked = asked.lock().unwrap();
     assert_eq!(
         asked.get(&format!("http://{addr}/a?b")),
-        Some(&straumr_http::RouteRequirement::Tunnel)
+        Some(&straumr_dial::RouteRequirement::Tunnel)
     );
 }
 

@@ -884,6 +884,7 @@ impl Line {
                 (Protocol::Http2, code) => crate::model::HttpRetiredProtocol::Http2 {
                     last_goaway: code.map(crate::model::H2ErrorCode),
                 },
+                _ => unreachable!("only supported protocols are launched"),
             },
             requests: closed.requests,
             end,

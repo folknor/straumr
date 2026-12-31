@@ -44,10 +44,10 @@ impl fmt::Debug for Tunnel {
 }
 impl Inner {
     #[cfg(feature = "http-connector")]
-    pub(crate) fn hop(&self) -> straumr_http::Hop {
+    pub(crate) fn hop(&self) -> straumr_dial::Hop {
         match self {
-            Self::Plain(_) => straumr_http::Hop::Plain,
-            Self::Tls(_) => straumr_http::Hop::ProxyTls,
+            Self::Plain(_) => straumr_dial::Hop::Plain,
+            Self::Tls(_) => straumr_dial::Hop::ProxyTls,
         }
     }
 
@@ -79,7 +79,7 @@ impl Leave for Tunnel {
 }
 impl Tunnel {
     #[cfg(feature = "http-connector")]
-    pub(crate) fn hop(&self) -> straumr_http::Hop {
+    pub(crate) fn hop(&self) -> straumr_dial::Hop {
         self.inner.hop()
     }
     #[cfg(feature = "http-connector")]
@@ -373,7 +373,7 @@ fn a_blocking_close_without_room_goes_on_later() {
                 route: RouteTaken::Direct,
                 #[cfg(feature = "http-connector")]
                 place: crate::model::ProxyRoute {
-                    connection: straumr_http::DialContext::new(Default::default()).connection(),
+                    connection: straumr_dial::DialContext::new(Default::default()).connection(),
                     position: crate::model::RoutePosition::new(0, 1).unwrap(),
                     proxy: None,
                 },

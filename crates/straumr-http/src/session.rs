@@ -79,7 +79,7 @@ use crate::goaway::PeerGoAway;
 use straumr_base::{StreamId, time::Reading};
 use straumr_host::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
-use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
+use crate::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
 mod http1;
 #[cfg(feature = "h2")]
@@ -1457,6 +1457,9 @@ pub(super) fn spawn(
         }
         TransportRoute::Origin(Protocol::Http1) => None,
         TransportRoute::Forward(proxy) => Some(proxy),
+        TransportRoute::Origin(_) => {
+            return Err(ConnectError::new(ConnectReason::InvalidRoute).into());
+        }
     };
     let wire = http1::H1Engine::new(&cfg, forward);
     launch(slot, wire, laid, cfg, home, clock, single)

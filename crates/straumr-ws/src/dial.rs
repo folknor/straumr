@@ -1,5 +1,5 @@
 //! Opening connections from a URL (feature `dial`). Sockets, TLS and proxies
-//! are those of `straumr-http`; this adds the deadline and the upgrade.
+//! are those of `straumr-dial`; this adds the deadline and the upgrade.
 
 use std::{
     fmt,
@@ -16,13 +16,13 @@ use straumr_base::time::Timeout;
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::{Clock, Cutoff};
-use straumr_host::poll_stream;
-use straumr_http::{
+use straumr_dial::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
-    Error as HttpError, Protocol, Resolver, Target, TlsPeer, TunnelParts,
+    Protocol, Resolver, Target, TlsPeer, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
+use straumr_host::poll_stream;
 
 use crate::{
     ClientOpening, Refusal,
@@ -135,11 +135,75 @@ fn dialer_debug_hides_override() {
 
 #[test]
 fn upgrade_io_names_the_failed_operation() {
-    let error = HttpError::from_stream(None, std::io::Error::other("peer"));
+    let error = UpgradeIo::from_stream(None, std::io::Error::other("peer"));
     let failure = DialError::Io(crate::IoOperation::Read, error);
     assert_eq!(failure.to_string(), "reading the WebSocket stream failed");
 }
 
+/// A stream failure while waiting for the WebSocket upgrade.
+pub struct UpgradeIo {
+    peer: Option<TlsPeer>,
+    error: straumr_base::panics::Contained<io::Error>,
+}
+impl UpgradeIo {
+    fn from_stream(peer: Option<TlsPeer>, error: io::Error) -> Self {
+        Self {
+            peer,
+            error: straumr_base::panics::Contained::new(error),
+        }
+    }
+    /// The TLS failure and the peer of the stream that reported it.
+    pub fn tls(&self) -> Option<(TlsPeer, &TlsError)> {
+        Some((
+            self.peer?,
+            straumr_tls::StreamFailure::of(&self.error).tls()?,
+        ))
+    }
+    /// Whether the stream ended before the upgrade completed.
+    pub fn truncated(&self) -> bool {
+        self.error.kind() == io::ErrorKind::UnexpectedEof
+            || matches!(
+                straumr_tls::StreamFailure::of(&self.error),
+                straumr_tls::StreamFailure::Truncated(_)
+            )
+    }
+}
+impl fmt::Debug for UpgradeIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        straumr_dial::SafeDebug(&self.error).fmt(f)
+    }
+}
+impl fmt::Display for UpgradeIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.truncated() {
+            "the stream ended during the upgrade"
+        } else {
+            "the upgrade stream failed"
+        })
+    }
+}
+impl std::error::Error for UpgradeIo
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+
+#[test]
+fn upgrade_io_keeps_foreign_payloads_contained() {
+    use straumr_test_support::hostile::Payload;
+    for depth in 0..4 {
+        let error = UpgradeIo::from_stream(None, io::Error::other(Payload::depth(depth)));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert!(source.get_ref().unwrap().is::<Payload>());
+        drop(error);
+    }
+}
 impl Default for Dialer {
     fn default() -> Self {
         Self::new()
@@ -240,7 +304,7 @@ impl Dialer {
     ///
     /// The connector is asked for an `http` or `https` URL in place of `ws`
     /// or `wss`, and for a tunnel
-    /// ([`RouteRequirement::Tunnel`](straumr_http::RouteRequirement::Tunnel)).
+    /// ([`RouteRequirement::Tunnel`](straumr_dial::RouteRequirement::Tunnel)).
     ///
     /// Make a connector once, and give clones of its `Arc` to every dialer and every
     /// reconnect. That of `straumr-proxy` remembers which logins a proxy has refused and
@@ -274,7 +338,7 @@ impl Dialer {
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
     /// [`straumr_base::time::Timeout::Off`] leaves the setting of the system as it is. Any other time is
-    /// rounded and capped as in [`DialOptions::keepalive`](straumr_http::DialOptions::keepalive).
+    /// rounded and capped as in [`DialOptions::keepalive`](straumr_dial::DialOptions::keepalive).
     ///
     /// # Examples
     ///
@@ -298,7 +362,7 @@ impl Dialer {
     ///
     /// ```
     /// use std::{net::SocketAddr, sync::Arc};
-    /// use straumr_http::{Resolve, Resolver};
+    /// use straumr_ws::straumr_dial::{Resolve, Resolver};
     ///
     /// struct Fixed(SocketAddr);
     /// impl Resolver for Fixed {
@@ -325,7 +389,7 @@ impl Dialer {
     ///
     /// ```
     /// use std::num::NonZeroUsize;
-    /// use straumr_http::socket::DnsPool;
+    /// use straumr_ws::straumr_dial::socket::DnsPool;
     ///
     /// let own = DnsPool::new(NonZeroUsize::MIN);
     /// let dialer = straumr_ws::Dialer::new().with_dns_pool(own);
@@ -416,7 +480,7 @@ impl Dialer {
             context,
             driver,
             deadline,
-            requirement: straumr_http::RouteRequirement::Tunnel,
+            requirement: straumr_dial::RouteRequirement::Tunnel,
         };
         Ok(Opening { target, client })
     }
@@ -488,15 +552,22 @@ impl Dialer {
 /// where a timeout was.
 impl From<ConnectError> for DialError {
     fn from(error: ConnectError) -> Self {
-        use straumr_http::{ErrorKind as K, Party};
+        use straumr_dial::ErrorKind as K;
         match error.kind() {
             K::ConnectTimeout => Self::ConnectorTimeout(error),
             K::TlsSetup => Self::TlsSetup(error),
             K::OriginCertificate => Self::Certificate(error),
             K::OriginTls => Self::Tls(error),
-            K::Connect => Self::Connect(error),
-            kind if kind.party() == Party::Host => Self::Connect(error),
-            _ => Self::Connector(error),
+            K::Connect | K::Local(_) => Self::Connect(error),
+            K::Invalid
+            | K::Proxy
+            | K::ProxyCertificate
+            | K::ProxyTls
+            | K::ProxyAuthenticationRequired
+            | K::ProxyAuthenticationRejected
+            | K::ProxyDigestRenewalExhausted
+            | K::ProxyRefused(_)
+            | K::Socks => Self::Connector(error),
         }
     }
 }
@@ -520,13 +591,13 @@ fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> Di
         | AnswerError::Stopped(operation, crate::driver::HandBack(e, _)) => {
             if let Some(owner) = peer
                 && matches!(
-                    straumr_http::straumr_tls::StreamFailure::of(&e),
-                    straumr_http::straumr_tls::StreamFailure::Tls(_)
+                    straumr_dial::straumr_tls::StreamFailure::of(&e),
+                    straumr_dial::straumr_tls::StreamFailure::Tls(_)
                 )
             {
                 return ConnectError::from_tls(owner, e).into();
             }
-            DialError::Io(operation, HttpError::from_stream(peer, e))
+            DialError::Io(operation, UpgradeIo::from_stream(peer, e))
         }
         AnswerError::Refused(r) => DialError::Refused(r),
         AnswerError::Response(e) => DialError::Response(e),
@@ -610,7 +681,7 @@ pub enum DialError {
     /// [`crate::ClientHandshake::max_response_head`] or has too many fields.
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
-    Io(crate::IoOperation, HttpError),
+    Io(crate::IoOperation, UpgradeIo),
     /// The deadline passed during the HTTP upgrade.
     UpgradeTimeout,
     /// The connector timed out before handing over the stream.
@@ -759,8 +830,8 @@ pub(crate) mod tokio;
 #[cfg(test)]
 mod tests;
 
-fn connector_origin(url: &WsUrl) -> Result<straumr_http::OriginHost, crate::UrlError> {
-    straumr_http::OriginHost::from_parts(
+fn connector_origin(url: &WsUrl) -> Result<straumr_dial::OriginHost, crate::UrlError> {
+    straumr_dial::OriginHost::from_parts(
         url.scheme().transport().into(),
         url.authority(),
         url.target(),

@@ -6,7 +6,7 @@ independently audited and never will be. We do rudimentary fuzzing with
 fuzzers in this repository.
 
 Pure-Rust pooled HTTP/1.1 and HTTP/2 client built on `straumr-http-core` and
-`straumr-tls`, with blocking and optional Tokio drivers.
+`straumr-dial`, with blocking and optional Tokio drivers.
 
 The default client speaks HTTP/1.1 over plain TCP or authenticated TLS. Set
 `Config::protocol` to `ProtocolPolicy::NegotiateHttp2OverTls` to offer HTTP/2 to
@@ -102,20 +102,20 @@ async fn fetch() -> straumr_http::Result<()> {
 | Feature | Default | What it enables |
 | --- | --- | --- |
 | `h2` | yes | HTTP/2 policies, ALPN, connection engine and stream errors |
-| `blocking` | yes | Blocking driver. With `high-level-client`, adds `BlockingClient`, `BlockingResponse`, and `Body::reader` |
-| `connector` | yes | Origin plans, routing, connection errors and transport adapters. Requires `blocking` or `tokio`. Enabled by `high-level-client` |
-| `high-level-client` | yes | Pooled client, request/response builders, JSON/form/multipart, decompression, and `resume`. Requires `blocking` or `tokio` |
+| `blocking` | yes | Blocking driver. Adds `BlockingClient`, `BlockingResponse`, and `Body::reader` |
 | `webpki-roots` | yes | Bundled Mozilla root certificates |
 | `public-suffix` | yes | Wildcard certificates do not match names directly under a public suffix (such as `co.uk`) |
-| `tokio` | no | Tokio driver. With `high-level-client`, adds `Client::try_tokio`, and `Body::tokio` |
+| `tokio` | no | Tokio driver. Adds `Client::try_tokio`, and `Body::tokio` |
 | `native-roots` | no | System root bundle and certificate directories on Unix (elsewhere, only `SSL_CERT_FILE` / `SSL_CERT_DIR`; does not read the Windows certificate store) |
 | `system-trust` | no | `straumr_tls::tls::Trust::system`, for `TlsPolicy::with_trust` (OS verification on Windows and macOS, installed root bundle elsewhere) |
 
 For a Tokio-only client, disable default features and enable
-`high-level-client`, `tokio`, `public-suffix`, and the root feature(s) you need.
+`tokio`, `public-suffix`, and the root feature(s) you need.
 Add `h2` for HTTP/2. For a blocking HTTP/1.1 client with the usual trust settings,
-disable defaults and select `blocking`, `high-level-client`, `webpki-roots` and `public-suffix`.
-Either driver alone exposes the socket and TLS APIs. The sans-IO protocol
+disable defaults and select `blocking`, `webpki-roots` and `public-suffix`.
+Either driver includes the pooled client, builders, JSON, forms, multipart,
+decompression and `resume`. The connectors, socket and TLS APIs are available
+separately in `straumr-dial`, also exported as `straumr_http::straumr_dial`. The sans-IO protocol
 engines live in `straumr-http-core`.
 
 ## Configuration and TLS
@@ -148,7 +148,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
 - **TLS roots and policy**: Enabled root features combine across the dependency
   graph. Without any root source, the default `TlsPolicy` fails every TLS
   connection with `ErrorKind::TlsSetup` before dialing. For a fixed trust store,
-  build a `RootCertStore` of `straumr_http::straumr_pki` and set `Config::connector` to
+  build a `RootCertStore` of `straumr_http::straumr_dial::straumr_pki` and set `Config::connector` to
   `Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?)))`. Use
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
   another `straumr_tls::tls::Trust`, or `TlsPolicy::custom` for further control.

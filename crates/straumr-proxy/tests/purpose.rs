@@ -134,10 +134,9 @@ fn each_handshake_says_whose_it_is() {
 
     let events = told(3, is_end);
     let settled = |version| {
-        let mut found = events
-            .iter()
-            .filter_map(|event| match event.get::<Http>()? {
-                Http::HttpTlsEstablished {
+        let mut found = events.iter().filter_map(|event| {
+            match event.get::<straumr_dial::telemetry::Event>()? {
+                straumr_dial::telemetry::Event::HttpTlsEstablished {
                     connection,
                     handshake,
                 } if handshake.version().as_u16() == version => {
@@ -145,7 +144,8 @@ fn each_handshake_says_whose_it_is() {
                     Some(connection)
                 }
                 _ => None,
-            });
+            }
+        });
         let one = found.next().unwrap();
         assert_eq!(found.next(), None);
         one

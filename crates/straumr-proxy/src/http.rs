@@ -1,4 +1,4 @@
-//! Routing and authentication for the HTTP client.
+//! Routing and authentication for HTTP and WebSocket connectors.
 use crate::model::ProxyOriginTlsFailure;
 use crate::telemetry::Event;
 use crate::{
@@ -17,8 +17,8 @@ use crate::{
 use straumr_base::time::Cutoff;
 use straumr_base::time::Deadline;
 use straumr_diagnostics::report;
-use straumr_http::{
-    Connect, ConnectError as HttpError, ConnectLimit, ConnectReason as Reason, Connector,
+use straumr_dial::{
+    Connect, ConnectError as ConnectionError, ConnectLimit, ConnectReason as Reason, Connector,
     ConnectorStage, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
     WeakRouteId,
 };
@@ -78,7 +78,7 @@ struct OnRoutes {
     left: straumr_base::time::Remaining,
 }
 impl Connector for OnRoutes {
-    fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
+    fn connect(&self, target: straumr_dial::Target) -> Connect<'_> {
         let given = Some((&*self.routes, self.left));
         Box::pin(self.connector.open(target, given))
     }
@@ -175,7 +175,7 @@ impl HttpConnector {
     }
     /// Check remembered refusals for this dial, including forwarding eligibility,
     /// the address override and the request deadline. Discovery runs again on dial.
-    pub async fn check_route(&self, request: &straumr_http::Target) -> Result<(), ConnectError> {
+    pub async fn check_route(&self, request: &straumr_dial::Target) -> Result<(), ConnectError> {
         let target = Target::from_url(request.origin.url()).map_err(ConnectError::lookup)?;
         let (end, limit) = self.routes.within(&request.deadline);
         let mode = Mode::for_request(self.forward, request, &target);
@@ -187,9 +187,9 @@ impl HttpConnector {
     /// `given`: the routes, if they were looked up before, and the time that this left.
     async fn open(
         &self,
-        request: straumr_http::Target,
+        request: straumr_dial::Target,
         given: Option<(&[Route], straumr_base::time::Remaining)>,
-    ) -> straumr_http::ConnectResult<Transport> {
+    ) -> straumr_dial::ConnectResult<Transport> {
         let end = request.deadline.end();
         let failed = |error| connector_error(error, end);
         let target =
@@ -202,7 +202,7 @@ impl HttpConnector {
         let opened = self.transport(&request, &target, given, cutoff, limit);
         self.routes.report(&target, opened.await).map_err(failed)
     }
-    async fn find(&self, target: Target, deadline: &Cutoff) -> straumr_http::ConnectResult<Routed> {
+    async fn find(&self, target: Target, deadline: &Cutoff) -> straumr_dial::ConnectResult<Routed> {
         let (own, end, limit) = self.routes.lookup_budget(deadline);
         let found = self.routes.find(&target, &end, limit, None).await;
         let found = self.routes.report(&target, found);
@@ -217,7 +217,7 @@ impl HttpConnector {
     }
     async fn transport(
         &self,
-        request: &straumr_http::Target,
+        request: &straumr_dial::Target,
         target: &Target,
         given: Option<&[Route]>,
         end: Cutoff,
@@ -331,13 +331,13 @@ impl HttpConnector {
 impl Connector for HttpConnector {
     /// The TLS policy for origins, and that for proxies if the [`Resolver`](crate::Resolver)
     /// was given an `https` one. Nothing is looked up.
-    fn check(&self) -> straumr_http::ConnectResult<()> {
+    fn check(&self) -> straumr_dial::ConnectResult<()> {
         let checked = self.routes.check_policies();
-        checked.map_err(|e| http_error(ConnectError::before(e)))
+        checked.map_err(|e| unstaged_error(ConnectError::before(e)))
     }
     /// Of a script, for plain HTTP alone: it does not see the path of a request with TLS. The
     /// requests that it gives the same list of proxies share their connections.
-    fn router(&self, origin: straumr_http::RouteOrigin<'_>) -> Option<&dyn straumr_http::Router> {
+    fn router(&self, origin: straumr_dial::RouteOrigin<'_>) -> Option<&dyn straumr_dial::Router> {
         self.routes
             .resolver()
             .path_dependent(&origin.url())
@@ -345,12 +345,12 @@ impl Connector for HttpConnector {
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.
-    fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
+    fn connect(&self, target: straumr_dial::Target) -> Connect<'_> {
         Box::pin(self.open(target, None))
     }
 }
-impl straumr_http::Router for HttpConnector {
-    fn route<'a>(&'a self, path: &'a straumr_http::RoutePath, deadline: &'a Cutoff) -> Routing<'a> {
+impl straumr_dial::Router for HttpConnector {
+    fn route<'a>(&'a self, path: &'a straumr_dial::RoutePath, deadline: &'a Cutoff) -> Routing<'a> {
         let url = path.url();
         // The client polls this only where it knows no connection for the path, which is
         // seldom, and the lookup is a future of some kilobytes. So nothing is made before that.
@@ -363,7 +363,7 @@ impl straumr_http::Router for HttpConnector {
 }
 /// A failure while opening the connection, before any request on it, with the
 /// stage it was in. `end` is that of the client.
-pub(crate) fn connector_error(error: ConnectError, end: Deadline) -> HttpError {
+pub(crate) fn connector_error(error: ConnectError, end: Deadline) -> ConnectionError {
     let stage = stage(error.error());
     map_error(error, Some(end)).at_stage(stage)
 }
@@ -381,10 +381,10 @@ fn stage(error: &Failure) -> ConnectorStage {
     }
 }
 /// A failure on the forward path, where the HTTP client owns the request.
-pub(crate) fn http_error(error: ConnectError) -> HttpError {
+pub(crate) fn unstaged_error(error: ConnectError) -> ConnectionError {
     map_error(error, None)
 }
-fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
+fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
     let timeout = |limit: TimeLimit, waiting| Reason::Timeout {
         waiting,
         limit: match limit {
@@ -401,7 +401,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
         | Failure::OriginTimeout { limit, .. } => timeout(*limit, None),
         Failure::ProxyTlsSetup(e) | Failure::OriginTlsSetup(e) => Reason::Setup(Arc::clone(e)),
         Failure::OriginTls { source, .. } => {
-            Reason::Tls(straumr_http::TlsFailure::new(TlsPeer::Origin, source))
+            Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Origin, source))
         }
         Failure::Lookup(e) => match e {
             LookupError::LookupCapacity => Reason::Capacity,
@@ -428,7 +428,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
             RouteError::Dial { source, .. } => Reason::dial(source.error(), ConnectLimit::Share),
             RouteError::ProxyTlsSetup(e) => Reason::Setup(Arc::clone(e)),
             RouteError::ProxyTls { source, .. } => {
-                Reason::Tls(straumr_http::TlsFailure::new(TlsPeer::Proxy, source))
+                Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Proxy, source))
             }
             RouteError::Timeout { limit, waiting, .. } => timeout(*limit, *waiting),
             RouteError::Handshake(e) => {
@@ -441,7 +441,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
                     Fault::Required => Reason::AuthenticationRequired,
                     Fault::Rejected => Reason::AuthenticationRejected,
                     Fault::Refused(status) => Reason::Refused(status.into()),
-                    Fault::Socks(reply) => Reason::Socks(reply),
+                    Fault::Socks(_) => Reason::Socks,
                     Fault::Provider => Reason::LoginProvider,
                     Fault::Capacity => Reason::Capacity,
                     Fault::Io(_) | Fault::Closed | Fault::Protocol | Fault::UnsupportedLogin => {
@@ -454,7 +454,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
     let pac = error
         .tls()
         .and_then(|(peer, e)| (peer == TlsPeer::PacServer).then(|| e.clone()));
-    let mut failure = HttpError::new(kind).with_plain_source(error);
+    let mut failure = ConnectionError::new(kind).with_plain_source(error);
     if let Some(e) = pac {
         failure = failure.pac_tls(e);
     }
@@ -465,7 +465,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> HttpError {
 mod tests {
     use super::*;
     use crate::HandshakeError as Error;
-    use straumr_http::{ErrorKind, LocalKind};
+    use straumr_dial::{ErrorKind, LocalKind};
     fn failed(error: impl Into<RouteError>) -> ConnectError {
         ConnectError::before(Failure::Route(crate::FailedRoute {
             route: crate::RouteTaken::Direct,
@@ -478,17 +478,17 @@ mod tests {
         let challenge = failed(Error::Unsupported(
             crate::Incompatibility::NtlmWithoutUnicode,
         ));
-        assert_eq!(http_error(challenge).kind(), ErrorKind::Proxy);
+        assert_eq!(unstaged_error(challenge).kind(), ErrorKind::Proxy);
         let settings = ConnectError::lookup(LookupError::Unsupported(
             crate::UnsupportedFeature::SocksHeaders,
         ));
-        assert_eq!(http_error(settings).kind(), ErrorKind::Invalid);
+        assert_eq!(unstaged_error(settings).kind(), ErrorKind::Invalid);
     }
 
     #[test]
     fn local_login_and_lookup_failures_keep_the_connection_as_their_source() {
         use std::error::Error as _;
-        use straumr_http::model::HttpFailure;
+        use straumr_dial::model::ConnectFailure;
 
         use std::io;
         let provider = Error::LoginProvider(Box::new(Failure::OriginTls {
@@ -508,9 +508,9 @@ mod tests {
             ),
         ] {
             let reader = error.error().io_kind();
-            let failure = http_error(error);
+            let failure = unstaged_error(error);
             assert_eq!(failure.kind(), ErrorKind::Local(kind));
-            assert_eq!(failure.diagnostic(), HttpFailure::Local(None));
+            assert_eq!(failure.diagnostic(), ConnectFailure::Local(None));
             assert!(failure.source().unwrap().is::<ConnectError>());
             assert!(failure.tls().is_none());
             assert!(!format!("{failure:?}").contains("private"));
@@ -520,16 +520,16 @@ mod tests {
             );
         }
         let renewal = Error::DigestRenewalExhausted { remembered: false };
-        let failure = http_error(failed(renewal));
+        let failure = unstaged_error(failed(renewal));
         assert_eq!(failure.kind(), ErrorKind::ProxyDigestRenewalExhausted);
-        assert_eq!(failure.diagnostic(), HttpFailure::Proxy);
+        assert_eq!(failure.diagnostic(), ConnectFailure::Proxy);
     }
 
     #[test]
     fn only_plain_http_is_pooled_by_path() {
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::pac_script("")));
         let ask = |connector: &HttpConnector, url: &str| {
-            let origin = straumr_http::OriginHost::from_url(url.parse().unwrap()).unwrap();
+            let origin = straumr_dial::OriginHost::from_url(url.parse().unwrap()).unwrap();
             connector.router(origin.routing_origin()).is_some()
         };
         assert_eq!(
@@ -652,12 +652,12 @@ mod tests {
             assert_eq!(error.stage(), stage);
         }
         for reply in [
-            SocksReply::V4(straumr_http::model::Socks4Reply::decode(91).unwrap_err()),
-            SocksReply::V5(straumr_http::model::Socks5Reply::decode(5).unwrap_err()),
+            SocksReply::V4(crate::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V5(crate::Socks5Reply::decode(5).unwrap_err()),
         ] {
             let error = failed(Error::Socks(reply));
             let error = connector_error(error, Deadline::Never);
-            assert_eq!(error.kind(), ErrorKind::Socks(reply));
+            assert_eq!(error.kind(), ErrorKind::Socks);
             assert_eq!(Some(error.stage()), Some(ConnectorStage::Connector));
             let own = std::error::Error::source(&error).unwrap();
             let own = own.downcast_ref::<ConnectError>().unwrap();

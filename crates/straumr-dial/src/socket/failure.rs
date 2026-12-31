@@ -185,8 +185,8 @@ impl DialError {
     }
     /// The same in the words of the diagnostics.
     #[doc(hidden)]
-    pub fn diagnostic(&self) -> crate::model::HttpFailure {
-        use crate::model::HttpFailure as Failure;
+    pub fn diagnostic(&self) -> crate::model::ConnectFailure {
+        use crate::model::ConnectFailure as Failure;
         match self {
             Self::Local(error) => self
                 .socket_failure()
@@ -196,7 +196,7 @@ impl DialError {
             Self::UnknownName(error) | Self::Silent(error) => Failure::Silent(error.kind()),
             Self::Retired => Failure::Transport(None),
             Self::Invalid(InvalidAddress::TooMany) => Failure::Local(Some(self.io_kind())),
-            Self::Invalid(_) => Failure::Request,
+            Self::Invalid(_) => Failure::Invalid,
             Self::Expired(_) => Failure::Timeout,
         }
     }

@@ -128,6 +128,15 @@ class Checks(unittest.TestCase):
                 ([("straumr-host", "normal"), ("straumr-host", crypto, "dev")], False),
                 ([("straumr-base", "normal")], False),
             ]),
+            ("dial-without-http", "straumr-dial", [
+                ([("straumr-http", "dev")], True), ([("straumr-http", "normal")], True),
+            ]),
+            ("proxy-without-http", "straumr-proxy", [
+                ([("straumr-http", "dev")], False), ([("straumr-http", "normal")], True),
+            ]),
+            ("ws-without-http", "straumr-ws", [
+                ([("straumr-dial", "normal"), ("straumr-dial", "straumr-http", "normal")], True),
+            ]),
             ("http-crypto-through-tls", "straumr-http", [
                 ([(crypto, "normal")], True), ([(crypto, "build")], True), ([(crypto, "dev")], False),
                 ([("straumr-tls", "normal"), ("straumr-tls", crypto, "normal")], False),
@@ -137,6 +146,24 @@ class Checks(unittest.TestCase):
                 with self.subTest(rule=name, edges=edges):
                     edges = [edge if len(edge) == 3 else (crate, *edge) for edge in edges]
                     self.assertEqual(rejected(rules[name], edges), wrong)
+
+    def test_http_client_is_only_for_pac(self):
+        http = dict(name="straumr-http", dependencies=[], features={})
+        fetch = dict(name=http["name"], rename="fetch", kind=None, optional=True,
+                     uses_default_features=False, features=[])
+        proxy = dict(name="straumr-proxy", dependencies=[fetch], features={
+            "pac": ["dep:fetch"], "default": ["fetch?/blocking"], "tokio": ["fetch?/tokio"]})
+        ws = dict(name="straumr-ws", dependencies=[
+            dict(fetch, name=proxy["name"], rename=None, optional=False, features=["tokio"])],
+            features={})
+        inventory = {p["name"]: p for p in (http, proxy, ws)}
+        for pkg in (ws, proxy):
+            self.assertFalse(list(workspace.dial_errors(pkg, inventory)))
+        proxy["features"]["tokio"] = ["fetch/tokio"]
+        for pkg in (ws, proxy):
+            self.assertTrue(list(workspace.dial_errors(pkg, inventory)))
+        proxy["features"]["tokio"] = ["pac"]
+        self.assertTrue(list(workspace.dial_errors(proxy, inventory)))
 
     def test_http1_features_cannot_pull_in_h2(self):
         core = dict(name="straumr-http-core", dependencies=[], features={"h2": []})

@@ -16,7 +16,7 @@ use std::{io, sync::Arc, task::Poll, time::Duration};
 use straumr_base::time::Cutoff;
 use straumr_base::time::{Reading, Remaining};
 use straumr_diagnostics::report;
-use straumr_http::socket::{Coverage, known_host};
+use straumr_dial::socket::{Coverage, known_host};
 
 pub(crate) struct Plan {
     pub end: Cutoff,
@@ -176,7 +176,7 @@ impl WaitSink {
     // Called under the term lock. Only update the waiting state with the
     // supplied sample. Even reading the clock could end this term.
     pub(crate) fn record(&self, news: News) {
-        use straumr_http::socket::DialWait;
+        use straumr_dial::socket::DialWait;
         match news.wait {
             DialWait::Local => self.0.here(news.left),
             DialWait::Resolver => self.0.begun(Phase::Resolver, news.left),
@@ -187,7 +187,7 @@ impl WaitSink {
 
 /// Freeze the wait along with the timeout, before the next route can report.
 fn interrupted(mut error: Error, phase: Phase) -> Error {
-    use straumr_http::socket::DialWait;
+    use straumr_dial::socket::DialWait;
     if let Error::Timeout {
         step: RouteStep::Dial(_, step),
         waiting,
@@ -699,7 +699,7 @@ mod tests {
             attempt.start(expected).unwrap();
             let expired = || {
                 attempt.undialled(target, DialStep::Connect)(DialError::Expired(
-                    straumr_http::socket::DialWait::Local,
+                    straumr_dial::socket::DialWait::Local,
                 ))
             };
             // Whoever says so while there is time left has some other trouble.

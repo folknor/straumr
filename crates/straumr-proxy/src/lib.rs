@@ -28,7 +28,7 @@ pub use routing::{
 mod resolver;
 mod route;
 mod secret;
-pub(crate) use straumr_http::socket;
+pub(crate) use straumr_dial::socket;
 mod system;
 mod target;
 #[cfg(test)]
@@ -37,7 +37,7 @@ mod tuning;
 mod unclaimed;
 mod util;
 mod work;
-pub(crate) use straumr_http::tls;
+pub(crate) use straumr_dial::tls;
 
 pub use crate::auth::LoginVerdict;
 pub use crate::auth::{
@@ -83,6 +83,8 @@ pub use crate::system::{
 };
 pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
+/// What an [`HandshakeError::Socks`] says, by the version of the protocol.
+pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which [`ProxyConnector::with_entropy`] takes.
 pub use straumr_base::entropy;
@@ -91,16 +93,16 @@ pub use straumr_base::time::{
     Clock, Cutoff, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout, WallClock,
 };
 pub use straumr_crypto;
+/// Which sockets a [`Dial`] is for.
+pub use straumr_dial::Driver;
 /// The clock of the system, for whatever takes a [`Clock`] or a [`WallClock`].
 pub use straumr_host::SystemClock;
 /// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
 pub use straumr_host::TimedSocket;
-/// Which sockets a [`Dial`] is for.
-pub use straumr_http::Driver;
-/// What an [`HandshakeError::Socks`] says, by the version of the protocol.
-pub use straumr_http::model::{Socks4Reply, Socks5Reply, SocksReply};
+mod socks;
+pub use straumr_dial;
 /// Whose failure an [`RouteError::Dial`] is.
-pub use straumr_http::socket::DialError;
+pub use straumr_dial::socket::DialError;
 pub use straumr_tls;
 pub use url::Url;
 

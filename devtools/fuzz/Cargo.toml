@@ -27,7 +27,7 @@ straumr-server = { workspace = true, features = ["h2", "compression", "form", "j
 straumr-test-http1.workspace = true
 straumr-test-support.workspace = true
 zlib-rs.workspace = true
-straumr-http = { workspace = true, features = ["h2", "tokio", "high-level-client"] }
+straumr-http = { workspace = true, features = ["h2", "tokio"] }
 tokio = { workspace = true, features = ["rt"] }
 futures-lite.workspace = true
 crc32fast.workspace = true

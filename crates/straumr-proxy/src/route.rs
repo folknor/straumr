@@ -1,7 +1,7 @@
 //! Which way a connection took, and what went wrong on the ways before it.
 use crate::{ConnectStep, LookupError, ProxyAddress, Route, RouteError, TimeLimit};
 use std::{fmt, io, sync::Arc};
-use straumr_http::TlsPeer;
+use straumr_dial::TlsPeer;
 
 /// A [`Route`] as it is told afterwards, without the login that may be in one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,8 +61,8 @@ pub enum ConnectFailure {
     LookupTimeout(TimeLimit),
     BeforeNextRoute(TimeLimit),
     EmptyPlan,
-    ProxyTlsSetup(Arc<straumr_http::TlsSetupError>),
-    OriginTlsSetup(Arc<straumr_http::TlsSetupError>),
+    ProxyTlsSetup(Arc<straumr_dial::TlsSetupError>),
+    OriginTlsSetup(Arc<straumr_dial::TlsSetupError>),
     OriginSetupTimeout(TimeLimit),
     Route(FailedRoute),
     OriginTls {
@@ -118,7 +118,7 @@ impl fmt::Debug for ConnectFailure {
             Self::OriginTls { source, route } => f
                 .debug_struct("OriginTls")
                 .field("route", route)
-                .field("source", &straumr_http::SafeDebug(source))
+                .field("source", &straumr_dial::SafeDebug(source))
                 .finish(),
             Self::Route(failed) => failed.fmt(f),
             Self::Lookup(e) => e.fmt(f),

@@ -399,6 +399,12 @@ lacks a certificate.
 
 ## Limits and time
 
+`straumr_dial::ConnectError` classifies the failure at the connector boundary.
+HTTP converts its kind and diagnostic exhaustively and attaches the same cause.
+WebSocket keeps the connection error until the upgrade. A failure of the stream
+during the upgrade carries the original I/O error in `UpgradeIo`. Proxy failures
+retain the route and the typed handshake error, including the SOCKS reply.
+
 The HTTP client and server each select HTTP/2 with their own `h2` feature.
 Cargo can enable it in the core through another dependency. The shared
 `LimitKind` vocabulary stays the same in either build.
@@ -694,7 +700,7 @@ One type is this rule for all crates, `straumr_base::Shown`, and no `Debug` prin
 past it. It looks into an `io::Error` at any depth, and asks a function which other errors are
 known. Crates that recognise their own errors list the types that follow the rule in
 `known` and can ask the crates below them too. For I/O errors straumr-proxy uses
-`straumr_http::SafeDebug` directly. A new error type belongs in the corresponding list, and one that
+`straumr_dial::SafeDebug` directly. A new error type belongs in the corresponding list, and one that
 prints what somebody else wrote stays out of it, with the reason there: the errors of straumr-sftp,
 which quote paths and servers, and those that name the pattern of a route. An error that wraps an I/O error of
 anybody's is not listed but looked into, since its own `Debug` knows only what is below its
@@ -702,8 +708,8 @@ crate. In straumr-server the list also says what becomes of a type if two sides 
 the report of a connection and the reader of its body (`ours!` in `failure.rs`). One that can
 be cloned is the direct payload for both. Any other is the source of what one side gets, so nobody may look
 for it there as a payload. What the socket said is found through that, and through one TLS stream, by
-`time::said`. `straumr_http::SafeDebug` is `Shown` for a connector of somebody else's, and
-`ConnectError::with_plain_source` vouches for a source that straumr-http cannot
+`time::said`. `straumr_dial::SafeDebug` is `Shown` for a connector of somebody else's, and
+`ConnectError::with_plain_source` vouches for a source that straumr-dial cannot
 know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
 

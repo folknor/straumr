@@ -14,7 +14,7 @@ use std::{
     sync::mpsc,
     thread,
 };
-use straumr_http::{
+use straumr_dial::{
     Cutoff, Driver,
     socket::{DialContext, DialOptions, DialWaitObserver},
 };

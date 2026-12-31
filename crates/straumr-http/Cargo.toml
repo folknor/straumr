@@ -15,49 +15,40 @@ all-features = true
 
 [features]
 # HTTP/2, in the offer over TLS and by prior knowledge. Without it the client is one of HTTP/1.1.
-h2 = ["straumr-http-core?/h2"]
-connector = ["dep:http", "dep:url", "dep:self_cell"]
-high-level-client = ["connector", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:crc32fast", "dep:mzstd", "dep:zlib-rs", "dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
-default = ["h2", "blocking", "high-level-client", "webpki-roots", "public-suffix"]
-public-suffix = ["straumr-tls/public-suffix"]
-webpki-roots = ["straumr-tls/webpki-roots"]
-native-roots = ["straumr-tls/native-roots"]
-system-trust = ["straumr-tls/system-trust"]
-blocking = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/socket", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:async-channel", "dep:socket2", "dep:rustix"]
-tokio = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/tokio-socket","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+h2 = ["straumr-http-core?/h2", "straumr-dial/h2"]
+default = ["h2", "blocking", "webpki-roots", "public-suffix"]
+public-suffix = ["straumr-dial/public-suffix"]
+webpki-roots = ["straumr-dial/webpki-roots"]
+native-roots = ["straumr-dial/native-roots"]
+system-trust = ["straumr-dial/system-trust"]
+blocking = ["straumr-dial/blocking", "dep:straumr-http-core", "dep:futures-lite", "dep:async-channel"]
+tokio = ["straumr-dial/tokio", "dep:straumr-http-core", "dep:futures-lite", "dep:tokio", "dep:tokio-util"]
 
 [dependencies]
-straumr-pki.workspace = true
+straumr-dial.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 straumr-host.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
-async-io = { workspace = true, optional = true }
-async-net = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true, features = ["std", "io"] }
-bytes = { workspace = true, optional = true }
-async-compression = { workspace = true, optional = true, features = ["futures-io", "brotli"] }
-crc32fast = { workspace = true, optional = true }
-mzstd = { workspace = true, optional = true, features = ["std", "decompression"] }
-zlib-rs = { workspace = true, optional = true }
-socket2 = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["std", "io"] }
+bytes.workspace = true
+async-compression = { workspace = true, features = ["futures-io", "brotli"] }
+crc32fast.workspace = true
+mzstd = { workspace = true, features = ["std", "decompression"] }
+zlib-rs.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time", "net", "io-util"] }
 tokio-util = { workspace = true, optional = true, features = ["compat"] }
-http = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-self_cell = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-serde_urlencoded = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true }
+http.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
 
 [dev-dependencies]
-straumr-crypto.workspace = true
+straumr-pki.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true
@@ -68,19 +59,13 @@ straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["net", "process"] }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
-
 [[example]]
 name = "straumr-fetch"
-required-features = ["blocking", "high-level-client"]
+required-features = ["blocking"]
 
 [[example]]
 name = "pooled_client"
-required-features = ["high-level-client", "tokio", "webpki-roots"]
+required-features = ["tokio", "webpki-roots"]
 
 [lints]
 workspace = true

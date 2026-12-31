@@ -1,4 +1,4 @@
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 use std::{
     io::{self, Read, Write},
     net::TcpListener,

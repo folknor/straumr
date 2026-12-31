@@ -1,23 +1,13 @@
 #![cfg_attr(
-    all(
-        feature = "high-level-client",
-        any(feature = "blocking", feature = "tokio")
-    ),
+    any(feature = "blocking", feature = "tokio"),
     doc = include_str!("../README.md")
 )]
 #![forbid(unsafe_code)]
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
-/// The roots and names that a [`TlsPolicy`] takes, and why roots cannot be used.
-pub use straumr_pki;
+pub use straumr_dial;
 pub use straumr_tls;
-
-#[cfg(all(
-    feature = "connector",
-    not(any(feature = "blocking", feature = "tokio"))
-))]
-compile_error!("connector requires the blocking or tokio feature");
 
 // For re-exports only. A module stands on its own below with its whole `cfg`,
 // because rustfmt does not find the file of one that a macro declares, and
@@ -32,84 +22,47 @@ macro_rules! driver_items {
 }
 
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-mod clock;
+mod body;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod builder;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod client;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod decode;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod error;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod goaway;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod limits;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod locks;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-mod offload;
+mod reason;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod request;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub mod resume;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod scheduler;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod session;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 mod shown;
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-pub mod socket;
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-pub mod tls;
-
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod body;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod builder;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod client;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod decode;
-#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
-mod error;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod goaway;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod limits;
-#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
-mod reason;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod request;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-pub mod resume;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod scheduler;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
-mod session;
-#[cfg(all(
-    test,
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
+#[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
 mod testing;
-#[cfg(all(feature = "connector", any(feature = "blocking", feature = "tokio")))]
-mod transport;
-
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod tuning;
 driver_items! {
     pub use straumr_base::ids::{ClientConnection,ClientPurpose};
-    pub use socket::{DialContext, DialOptions, Driver, Resolve, Resolver};
+    pub use straumr_dial::{
+        socket, tls, DialContext, DialOptions, Driver, Resolve, Resolver,
+        ConnectError, ConnectLimit, ConnectReason, ConnectResult, ConnectorStage,
+        DialFailure, DialKind, Dispatch, TlsFailure, UnixPathError,
+    };
+    #[cfg(feature = "blocking")]
+    use straumr_dial::offload;
+    use straumr_dial::held_to;
     pub use shown::SafeDebug;
     #[doc(hidden)]
     pub use shown::known;
@@ -119,7 +72,6 @@ driver_items! {
     pub use straumr_base::time::{Timeout, Reading, Remaining, TimeBase, TimeSource, Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
 }
 
-#[cfg(feature = "high-level-client")]
 driver_items! {
     pub use body::{Body, Multipart};
     #[cfg(feature = "blocking")]
@@ -151,14 +103,13 @@ driver_items! {
     use std::time::{Duration};
 }
 
-#[cfg(feature = "connector")]
 driver_items! {
     use http::header::*;
     use std::io;
     pub use http::{self, HeaderMap, Method, StatusCode};
     #[cfg(unix)]
-    pub use transport::Unix;
-    pub use transport::{
+    pub use straumr_dial::Unix;
+    pub use straumr_dial::{
         Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         Hop, InvalidOrigin, Negotiation, OriginHost, OriginPlan, OriginSession, PreparedForward,
         Protocol, RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, Routing,
@@ -167,13 +118,13 @@ driver_items! {
     };
     pub use url::Url;
     pub use error::{
-        ConnectError, ConnectLimit, ConnectReason, ConnectResult, ConnectStage, ConnectionLoss,
-        ConnectorStage, DialFailure, DialKind, Dispatch, Error, ErrorKind, LimitKind, LocalKind,
-        Party, PoolLimit, Reason, Result, TlsFailure,
+        ConnectStage, ConnectionLoss, Error, ErrorKind, LimitKind, LocalKind, Party, PoolLimit, Reason, Result,
     };
-    pub use reason::{AdmissionRule, BuildError, ContextError, UnixPathError};
+    pub use reason::{AdmissionRule, BuildError, ContextError};
 }
 
 pub mod telemetry;
 
+#[cfg(all(test, feature = "blocking"))]
+mod connection_tests;
 pub mod model;

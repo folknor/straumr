@@ -1,5 +1,5 @@
 //! How the peer sees the end of a connection that nobody uses any more.
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 use std::{
     io::{Read, Write},
     net::TcpListener,

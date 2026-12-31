@@ -25,7 +25,7 @@ use straumr_host::{lasting, poll_again, sockets::Look};
 ///
 /// ```no_run
 /// # async fn run() -> std::io::Result<()> {
-/// use straumr_http::socket::AsyncIoUnixStream;
+/// use straumr_dial::socket::AsyncIoUnixStream;
 ///
 /// let socket = async_io::Async::<std::os::unix::net::UnixStream>::connect("/run/a.sock").await?;
 /// let stream = AsyncIoUnixStream::from(socket);

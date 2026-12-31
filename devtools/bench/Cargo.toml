@@ -37,7 +37,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true, features = ["webpki-roots", "native-roots", "tokio", "futures-io"] }
-straumr-http = { workspace = true, features = ["h2", "blocking", "high-level-client", "tokio"] }
+straumr-http = { workspace = true, features = ["h2", "blocking", "tokio"] }
 straumr-http-core = { workspace = true, features = ["h2", "client"] }
 straumr-server = { workspace = true, features = ["h2", "stub", "web", "tokio", "compression", "tls", "multipart", "files"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }

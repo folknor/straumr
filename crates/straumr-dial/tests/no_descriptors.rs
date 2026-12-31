@@ -3,7 +3,7 @@
 //! The limit holds for the whole process, so the test runs in a child.
 #![cfg(all(target_os = "linux", target_env = "gnu", feature = "blocking"))]
 use futures_lite::future::block_on;
-use straumr_http::socket::{DialContext, DialError, DialOptions, DialWaitObserver};
+use straumr_dial::socket::{DialContext, DialError, DialOptions, DialWaitObserver};
 use straumr_test_support::limits::without_descriptors;
 
 // glibc says that there is no such name, which would mark a proxy as down.

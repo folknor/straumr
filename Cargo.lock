@@ -1562,6 +1562,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "straumr-dial"
+version = "0.0.2"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "async-net",
+ "futures-lite",
+ "http",
+ "rustix",
+ "self_cell",
+ "socket2",
+ "straumr-base",
+ "straumr-crypto",
+ "straumr-diagnostics",
+ "straumr-host",
+ "straumr-http-core",
+ "straumr-pki",
+ "straumr-test-support",
+ "straumr-test-tls",
+ "straumr-tls",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "straumr-family-tests"
 version = "0.0.2"
 dependencies = [
@@ -1646,8 +1673,6 @@ version = "0.0.2"
 dependencies = [
  "async-channel",
  "async-compression",
- "async-io",
- "async-net",
  "bytes",
  "crc32fast",
  "futures-lite",
@@ -1655,15 +1680,13 @@ dependencies = [
  "http",
  "mzstd",
  "proptest",
- "rustix",
- "self_cell",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "socket2",
  "straumr-base",
- "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-dial",
  "straumr-host",
  "straumr-http-core",
  "straumr-pki",
@@ -1673,7 +1696,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "windows-sys 0.101.0",
  "zlib-rs",
 ]
 
@@ -1725,6 +1747,7 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-dial",
  "straumr-host",
  "straumr-http",
  "straumr-http-core",
@@ -1861,8 +1884,8 @@ dependencies = [
  "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
+ "straumr-dial",
  "straumr-host",
- "straumr-http",
  "straumr-http-core",
  "straumr-pki",
  "straumr-proxy",

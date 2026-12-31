@@ -15,7 +15,7 @@ use straumr_base::time::Reading;
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::report;
 
-use crate::socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
+use crate::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 

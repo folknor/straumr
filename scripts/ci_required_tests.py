@@ -34,8 +34,8 @@ EVERYWHERE = [
     # Only a recent enough OpenSSL can do this one.
     "straumr-tls::openssl openssl_staples_for_the_whole_chain",
     # Socket options and pipes, which each system has in its own way.
-    "straumr-http::keepalive a_dialled_socket_has_the_keepalive_asked_for",
-    "straumr-http::keepalive a_dialled_socket_has_the_keepalive_asked_for_on_tokio",
+    "straumr-dial::keepalive a_dialled_socket_has_the_keepalive_asked_for",
+    "straumr-dial::keepalive a_dialled_socket_has_the_keepalive_asked_for_on_tokio",
     "straumr-server::keepalive an_accepted_socket_has_the_keepalive_asked_for",
     "straumr-family-tests::sftp_process a_process_that_fails_says_why",
     "straumr-family-tests::sftp_process a_process_that_never_stops_writing_is_given_up_on_time",

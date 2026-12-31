@@ -102,7 +102,7 @@ fn documented_defaults_are_those_of_the_code() {
     let limits = include_str!("../limits.rs");
     fields.extend(rustdoc(limits, "ClientLimits", "limits."));
     fields.extend(rustdoc(
-        include_str!("../socket/options.rs"),
+        include_str!("../../../straumr-dial/src/socket/options.rs"),
         "DialOptions",
         "dial.",
     ));
@@ -116,13 +116,17 @@ fn documented_defaults_are_those_of_the_code() {
 fn settings_tables() {
     use crate::{
         limits::EXCESS_TIME,
-        socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS},
+        tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS},
     };
     let cfg = Config::default();
     let dial = crate::socket::DialOptions::default();
     assert!(dial.dns.shares_with(&cfg.dial.dns));
     assert_eq!(
-        rustdoc(include_str!("../socket/options.rs"), "DialOptions", ""),
+        rustdoc(
+            include_str!("../../../straumr-dial/src/socket/options.rs"),
+            "DialOptions",
+            ""
+        ),
         vec![
             ("resolver".into(), "none".into()),
             (
@@ -151,8 +155,8 @@ fn settings_tables() {
     assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));
     let readme = include_str!("../../README.md");
     assert!(readme.contains(&format!("default {} lookups", dial.dns.capacity())));
-    assert!(readme.contains(&format!("and {} loads", crate::socket::tuning::LOADS)));
-    assert!(readme.contains(&format!("all {} loads hang", crate::socket::tuning::LOADS)));
+    assert!(readme.contains(&format!("and {} loads", crate::socket::LOADS)));
+    assert!(readme.contains(&format!("all {} loads hang", crate::socket::LOADS)));
 }
 
 #[test]
@@ -224,7 +228,7 @@ fn guide_http() {
     assert_eq!(lines.max_start_line(), lines.max_field_line());
     let permits = crate::socket::DnsPool::default().capacity();
     contains_once(
-        include_str!("../socket/dns.rs"),
+        include_str!("../../../straumr-dial/src/socket/dns.rs"),
         &format!("standalone socket lookups share {permits} permits."),
     );
 }

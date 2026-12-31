@@ -116,7 +116,7 @@ pub struct PacInputs {
     dns: Option<Arc<Resolve>>,
     probe: Option<Arc<Probe>>,
     host: Option<Arc<HostName>>,
-    fetch: Option<Arc<dyn straumr_http::Resolver>>,
+    fetch: Option<Arc<dyn straumr_dial::Resolver>>,
 }
 impl std::fmt::Debug for PacInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,7 +168,7 @@ impl PacInputs {
         self.host = Some(Arc::new(host));
         self
     }
-    pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_http::Resolver>) -> Self {
+    pub fn fetch_resolver(mut self, resolver: Arc<dyn straumr_dial::Resolver>) -> Self {
         self.fetch = Some(resolver);
         self
     }

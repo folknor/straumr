@@ -15,18 +15,18 @@ all-features = true
 
 [features]
 default = ["http-connector", "webpki-roots", "public-suffix"]
-public-suffix = ["straumr-tls/public-suffix", "straumr-http/public-suffix"]
-# The straumr-http Connector.
-http-connector = ["straumr-http/connector"]
+public-suffix = ["straumr-dial/public-suffix", "straumr-http?/public-suffix"]
+# The straumr-dial Connector shared by HTTP and WebSocket.
+http-connector = []
 # Dial on tokio sockets. The caller's runtime needs IO and time enabled.
-tokio = ["dep:tokio", "straumr-http/tokio"]
+tokio = ["dep:tokio", "straumr-dial/tokio", "straumr-http?/tokio"]
 # Run PAC scripts with the Boa engine. macOS runs them natively, and Windows
 # all but those given as text.
-pac = ["http-connector", "straumr-http/high-level-client", "dep:boa_engine", "dep:straumr-pki", "straumr-host/dns"]
-webpki-roots = ["straumr-tls/webpki-roots"]
-native-roots = ["straumr-tls/native-roots"]
+pac = ["http-connector", "dep:straumr-http", "dep:boa_engine", "dep:straumr-pki", "straumr-host/dns"]
+webpki-roots = ["straumr-dial/webpki-roots", "straumr-http?/webpki-roots"]
+native-roots = ["straumr-dial/native-roots", "straumr-http?/native-roots"]
 # Trust what the machine trusts, see `straumr_tls::tls::Trust::system`.
-system-trust = ["dep:straumr-pki", "straumr-http/system-trust"]
+system-trust = ["dep:straumr-pki", "straumr-dial/system-trust", "straumr-http?/system-trust"]
 
 [dependencies]
 straumr-base = { workspace = true, features = ["entropy"] }
@@ -37,7 +37,8 @@ straumr-http-core = { workspace = true, features = ["client"] }
 # The names of hosts for the search for a PAC script, and the trust of the machine.
 straumr-pki = { workspace = true, optional = true }
 straumr-tls.workspace = true
-straumr-http = { workspace = true, features = ["blocking"] }
+straumr-dial = { workspace = true, features = ["blocking"] }
+straumr-http = { workspace = true, optional = true, features = ["blocking"] }
 async-channel.workspace = true
 async-lock.workspace = true
 futures-lite.workspace = true
@@ -59,7 +60,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 straumr-pki.workspace = true
-straumr-http = { workspace = true, features = ["high-level-client", "h2"] }
+straumr-http = { workspace = true, features = ["blocking", "h2"] }
 base64.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true

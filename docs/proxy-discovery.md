@@ -966,7 +966,7 @@ of `straumr-http`, or `with_resolver`, `with_dns_pool`, `with_attempt_delay` and
   looks it up.
 - No resolver is asked about an address, `localhost` or a name below it.
 - A resolver's error decides about failover as that of the system does.
-  Of `straumr_http::socket::LookupError`, only `Missing` or an empty answer counts against the proxy.
+  Of `straumr_proxy::straumr_dial::socket::LookupError`, only `Missing` or an empty answer counts against the proxy.
   `LookupError::Unknown` gives `DialError::UnknownName`. It can leave another
   route from the same list to try, without marking the proxy down.
   `LookupError::Local` and `TooMany` end the search. Use `Local` for a name
@@ -1297,7 +1297,7 @@ connector lives, so [share one](#one-connector-for-the-program).
   target or its proxies. Route lookup can still run discovery, fetch a PAC
   script and make DNS queries. Both the resolver and connector timeouts bound
   discovery. The remaining time determines which proxies count as down.
-  For HTTP use `HttpConnector::check_route(&request)` with a `straumr_http::Target`
+  For HTTP use `HttpConnector::check_route(&request)` with a `straumr_proxy::straumr_dial::Target`
   to include its deadline, address override and eligibility for forwarding.
   Both checks stop at the first route that could proceed. A later dial checks again.
 - Up to 1,024 logins are tracked (swept starting at 64 entries). Idle entries

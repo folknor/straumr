@@ -1,13 +1,13 @@
 # How the family should be sliced into crates
 
-Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 4 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
+Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 5 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
 sources, divided by a script. They are not to be compared with the code column of tokei. "~" marks an estimate, wherever a cut goes
 through files. Integration tests come on top.
 
 ## Result
 
-There are 12 publishable crates. Ten continue from 0.0.2, and `straumr-host` and `straumr-pki` are new.
-The proposal adds `straumr-dial` and `straumr-web` for a total of 14.
+There are 13 publishable crates. Ten continue from 0.0.2, and `straumr-host`, `straumr-pki` and `straumr-dial` are new.
+The proposal adds `straumr-web` for a total of 14.
 
 The edges are direct dependencies of the published code. In brackets is the feature that brings one.
 
@@ -64,32 +64,26 @@ watching of children with signals. The reaper must not come to depend on the kee
 
 **pki** owns X.509, trust stores, name and issuer checks, revocation, the suffix table, the algorithm registry and local identity chain inspection. It returns a checked key and path, or a classified refusal. The platform verifier binds the prechecked leaf to its request. TLS keeps scheme negotiation, the protocol checks of a local identity, the alert mapping and the consuming finalizer. Its features forward to pki. Limbo runs in pki. Tests requiring a connection stay above the cut.
 What only tls asks of it is `#[doc(hidden)]`: the modules `local` and `system`, the budget of a chain, the leaf for a delegate and a few questions
-to the policies. Its types stand in the API of others, so tls, http and server each have a `pub use straumr_pki`. http uses it for the names and the
-roots of `TlsPolicy`, which go to dial with step 5, and the `pub use` with them. proxy has it behind `pac` and `system-trust`. `test-support` turns
+to the policies. Its types stand in the API of others, so tls, dial and server each have a `pub use straumr_pki`. The names and
+roots of `TlsPolicy` are in dial. proxy has it behind `pac` and `system-trust`. `test-support` turns
 fixtures on, a platform verifier that accepts what it is shown among them. The `workspace` script keeps that feature out of every published build, and
 every crate of the family but base, crypto and diagnostics out of the manifest of pki.
 
-**dial** gets from `straumr-http` `socket`, `tls`, `transport` (with `ForwardProxy`, `ForwardExchange`, `Routed`, `Dispatch`), `offload`, `clock`, the half
-of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `straumr-host` `dns`. The features `connector` and
-`high-level-client` go, named about ninety times today, 52 of them in `error.rs`. To be cut first:
-- `ConnectReason::kind()` returns the client's `ErrorKind` and `DialFailure::diagnostic()` its `HttpFailure`. Dial gets a classification of its own.
-- The client reaches into `offload::Places`, the fields of `Routed`, `OriginHost::route_path`, `held_to`, `clock::runtime_clock` and the socket constants.
-  Budgets of the client go back to it, the rest gets a narrow interface.
-- `SocksReply` goes to proxy. Dial carries a class of proxy failure and a typed source.
-- `BlockingClient::for_pac_script` becomes a constructor that takes a `ClientPurpose`. `fetch` in `pac/script/document.rs` of the proxy cannot name every field of `Config`
-  any more, since those of HTTP/2 exist only with `h2`. A constructor inside of http can, and should.
-- Its direct production uses of crypto ended with step 1. Tests still use crypto.
-- The features of proxy have to be forwarded weakly (`straumr-http?/public-suffix`, the roots, `tokio`). As written now, its defaults
-  would bring the HTTP client back.
-- TLS is always there in dial. All three users want it, and offers, evidence and connectors are made of it. The roots stay features.
+**dial** owns the connector contracts including forwarding, origin names, protocol offers,
+the TLS policy, resolver budget, deadlines, socket race and connection errors. The OS lookup
+stays in host with the platform bindings, descriptor exhaustion checks and address bound
+shared with PAC. The HTTP client converts dial classifications and keeps the cause. Proxy
+owns the typed SOCKS reply. Its only production use of http is with `pac`. The script fetch
+uses an exhaustive `Config` constructor inside http. Both drivers include the client so the
+former `connector` and `high-level-client` features are gone.
 
 **http-core**: `h2` now gates framing, HPACK and both engines. The client forwards it
 by default and the server opts in. The connector alone, ws and proxy need none of it.
 HTTP/1.1 still recognises the preface and refuses h2c. Field size accounting belongs
 to the shared message layer. The `http1` sweep tests both drivers in isolation from
-tools and test peers that ask for both protocols. The feature has to go along in the later steps: `HttpProtocol`,
-the offers of ALPN and `TlsSetupError::Http2Disabled` go to dial, which then needs an `h2` of its own that http turns on, and web
-forwards its `h2` to the server. The two names in `scripts/check_workspace.py` and the `http1` sweep follow.
+tools and test peers that ask for both protocols. Dial's `h2` feature allows offers, independently
+of the engines. HTTP turns it on with its own `h2`. Each caller states what it can accept,
+including when other crates enable more features on dial. The `http1` sweep includes dial.
 
 **web** gets from `straumr-server` the application half of `web/` and `router.rs`. Server keeps the drivers, HTTP/2, `park`, `outbox`, `Threads`
 and the pools of workers. `Concurrency` and its queues are policy and go to web, which needs the
@@ -151,7 +145,7 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
 2. Done. Vocabulary of time to base, the rest into host, including DNS for now.
 3. Done. Feature `h2` in http-core and both drivers, including connector errors and ALPN.
 4. Done. Certificate verification, local chain inspection and trust sources to pki.
-5. dial: divide `error`, `reason`, `model`, `telemetry` inside of http, then move, with DNS from host. ws and proxy change over.
+5. dial: complete, including the switch of ws and proxy. The OS resolver remains in host.
 6. server and web: the service contract inside of the crate first, with the router and the application half on it. Then move.
 
 At any time: `straumr-test-codings`, and the guards of the ws engine, the proxy protocol and the ureq connector.

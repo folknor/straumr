@@ -14,7 +14,7 @@ use std::{
 };
 
 use futures_lite::io::{AsyncRead, AsyncWrite};
-use straumr_http::{
+use straumr_dial::{
     Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
@@ -471,7 +471,7 @@ impl Connector for Lines {
                 transport = Transport::forward(
                     transport.into_parts().io,
                     Box::new(Turn(Arc::clone(&self.seen))),
-                    straumr_http::Hop::Plain,
+                    straumr_dial::Hop::Plain,
                 );
             }
             Ok(transport)

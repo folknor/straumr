@@ -64,7 +64,8 @@ impl DialContext {
         Self::of(ClientConnection::next(ClientPurpose::Application), options)
     }
 
-    pub(crate) fn of(connection: ClientConnection, options: DialOptions) -> Self {
+    /// Attach options to the connection number already assigned by the caller.
+    pub fn of(connection: ClientConnection, options: DialOptions) -> Self {
         Self {
             connection,
             options,

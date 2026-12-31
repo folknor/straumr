@@ -9,40 +9,24 @@
 //! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
 //! code of others is about to run with any held.
 straumr_base::lock_classes! {
-    /// The load of roots that is current for a policy.
-    Roots: RootsLock under [];
-    /// A value that is waited for.
-    Later: LaterLock under [Roots];
-    /// Who gets a place to run work that blocks.
-    Places: PlacesLock under [];
     /// All connections of a client.
-    #[cfg(feature = "high-level-client")]
     Pool: PoolLock under [];
     /// The number of connections of a client.
-    #[cfg(feature = "high-level-client")]
     Slots: SlotsLock under [Pool];
     /// All that decides about one connection. A slot only asks whether that is leaving.
-    #[cfg(feature = "high-level-client")]
     Capacity: CapacityLock under [Pool, Slots];
     /// How far one exchange is. The pool makes a place, and never looks at its stage.
-    #[cfg(feature = "high-level-client")]
     Stage: StageLock under [Capacity];
     /// One dial under way.
-    #[cfg(feature = "high-level-client")]
     Dial: DialLock under [];
     /// The callers that wait for a place on a route.
-    #[cfg(feature = "high-level-client")]
     Scheduler: SchedulerLock under [Pool, Capacity, Stage, Dial];
     /// What is known of one exchange.
-    #[cfg(feature = "high-level-client")]
     Progress: ProgressLock under [Pool, Capacity, Stage];
     /// What requests are told that come too late for a connection.
-    #[cfg(feature = "high-level-client")]
     LastWord: LastWordLock under [Capacity];
     /// What the task of a connection has for one caller.
-    #[cfg(feature = "high-level-client")]
     Pipe: PipeLock under [];
     /// What is dropped at the end of a connection.
-    #[cfg(feature = "high-level-client")]
     Bin: BinLock under [];
 }

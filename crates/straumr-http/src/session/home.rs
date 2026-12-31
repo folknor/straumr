@@ -42,6 +42,7 @@ impl Home {
             Driver::Tokio => tokio::runtime::Handle::try_current()
                 .map(Self::Runtime)
                 .map_err(|_| crate::Error::context(crate::ContextError::Runtime)),
+            _ => Err(crate::Error::invariant()),
         }
     }
 
@@ -51,7 +52,7 @@ impl Home {
             #[cfg(feature = "blocking")]
             Self::Thread => Driver::Blocking.try_clock(),
             #[cfg(feature = "tokio")]
-            Self::Runtime(runtime) => crate::clock::runtime_clock(runtime),
+            Self::Runtime(runtime) => straumr_dial::runtime_clock(runtime),
         }
     }
 

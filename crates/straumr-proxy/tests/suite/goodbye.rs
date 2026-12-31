@@ -15,7 +15,7 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_http::{Connector, ConnectorStage, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
+use straumr_dial::{Connector, ConnectorStage, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
 use straumr_proxy::{
     ConnectError, Dial, Dialling, Found, HttpConnector, Looking, Lookup, Network, NetworkStream,
     Proxy, ProxyConnector, Resolver, Route, RouteError as Error, Target, TlsPolicy,
@@ -288,14 +288,14 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
             };
             let routes = watching.through(&clock).with_origin_tls(trust);
             let connector = HttpConnector::new(routes);
-            let opened = block_on(connector.connect(straumr_http::Target {
+            let opened = block_on(connector.connect(straumr_dial::Target {
                 origin: OriginHost::from_url("https://localhost/".parse().unwrap()).unwrap(),
                 address: None,
                 preferred_protocol: Protocol::Http1,
-                context: straumr_http::DialContext::new(Default::default()),
+                context: straumr_dial::DialContext::new(Default::default()),
                 driver: Driver::Blocking,
                 deadline: Cutoff::after(clock.handle(), straumr_base::time::Timeout::Off),
-                requirement: straumr_http::RouteRequirement::Any,
+                requirement: straumr_dial::RouteRequirement::Any,
             }));
             let failure = opened.map(drop).err();
             let failure = failure.map(|e| (e.kind(), e.stage()));

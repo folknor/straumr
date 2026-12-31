@@ -21,6 +21,11 @@ impl std::fmt::Debug for DnsPool {
 }
 
 impl DnsPool {
+    /// Reserve one lookup slot without waiting. Dropping the permit returns it.
+    pub fn try_reserve(&self) -> Option<crate::offload::Place> {
+        self.0.try_take()
+    }
+
     /// Total permits, including those in use.
     pub fn capacity(&self) -> usize {
         self.0.1
@@ -362,53 +367,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    #[cfg(feature = "high-level-client")]
-    #[cfg(feature = "blocking")]
-    fn queued_lookup_timeout_has_a_local_cause() {
-        use crate::{
-            BlockingClient, Config, Connect, ConnectStage, Connector, ErrorKind, Request, Target,
-            Tcp,
-        };
-        use straumr_test_support::{HandClock, patience, watched};
-
-        const LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
-        struct Queued(Arc<HandClock>);
-        impl Connector for Queued {
-            fn connect(&self, target: Target) -> Connect<'_> {
-                Box::pin(async move {
-                    let mut dial = Tcp.connect(target);
-                    // With the only permit held, plain TCP first yields in the DNS queue.
-                    assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
-                    assert!(self.0.waiting(straumr_test_support::Wait::One(LIMIT)));
-                    self.0.advance(LIMIT);
-                    dial.await
-                })
-            }
-        }
-
-        let clock = HandClock::new();
-        let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
-        let _guard = pool.0.try_take().unwrap();
-        let mut config = Config::default();
-        config.dial.dns = pool;
-        config.clock = Some(clock.handle());
-        config.connector = Arc::new(Queued(clock));
-        config.connect_timeout =
-            straumr_base::time::Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap());
-        let client = BlockingClient::try_new(config).unwrap();
-        let request = Request::get("http://example.invalid/").unwrap();
-        let error = watched(patience(), move || client.send(request).err().unwrap());
-        assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
-        assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
-        let cause = std::error::Error::source(&error).unwrap();
-        assert!(matches!(
-            cause.downcast_ref::<DialError>(),
-            Some(DialError::Expired(DialWait::Local))
-        ));
-        assert!(format!("{error:?}").contains("Expired(Local)"));
     }
 
     #[cfg(unix)]

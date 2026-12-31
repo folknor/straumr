@@ -235,18 +235,37 @@ fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
         }
     }
     impl StdError for Mine {}
+    // Both clients know the connector's redaction contract.
     let shown = |error: ConnectError| {
-        format!(
-            "{:?}",
-            ws::Error::from(io::Error::other(Error::from(error)))
-        )
+        [
+            format!("{:?}", ws::Error::from(io::Error::other(error.clone()))),
+            format!("{:?}", Error::from(error)),
+        ]
     };
-    assert!(!shown(ConnectError::new(ConnectReason::Other).with_source(Mine)).contains("Mine"));
+    for text in shown(ConnectError::new(ConnectReason::Other).with_source(Mine)) {
+        assert!(!text.contains("Mine"), "{text}");
+    }
+    for text in shown(ConnectError::new(ConnectReason::Other).with_plain_source(Mine)) {
+        assert!(text.contains("Mine"), "{text}");
+    }
+    for text in shown(ConnectError::new(ConnectReason::Other).with_source(Foreign)) {
+        assert!(text.contains("Connect"), "{text}");
+    }
+
+    // An arbitrary HTTP client failure inside a WebSocket I/O error is now
+    // foreign. Its payload remains available to whoever put it there.
+    let http = Error::from(ConnectError::new(ConnectReason::Other).with_plain_source(Mine));
+    let wrapped = ws::Error::from(io::Error::other(http));
+    assert!(!format!("{wrapped:?}").contains("Mine"));
+    let io = cause::<io::Error>(&wrapped).unwrap();
     assert!(
-        shown(ConnectError::new(ConnectReason::Other).with_plain_source(Mine)).contains("Mine")
-    );
-    assert!(
-        shown(ConnectError::new(ConnectReason::Other).with_source(Foreign)).contains("Connect")
+        io.get_ref()
+            .unwrap()
+            .downcast_ref::<Error>()
+            .unwrap()
+            .source()
+            .unwrap()
+            .is::<Mine>()
     );
 
     // The errors of a route quote its pattern, which can come from anywhere.
@@ -444,7 +463,7 @@ fn a_refused_connection() {
         let ws::DialError::Connect(inner) = &dialled else {
             panic!("{way} {dialled:?}");
         };
-        assert_eq!(inner.kind(), failure.kind(), "{way}");
+        assert_eq!(ErrorKind::from(inner.kind()), failure.kind(), "{way}");
         assert_eq!(Some(inner.stage().into()), failure.connect_stage(), "{way}");
         for error in [&failure as &(dyn StdError + 'static), &dialled] {
             let dial = cause::<DialError>(error).unwrap();
@@ -478,7 +497,7 @@ fn a_certificate_that_is_not_trusted() {
         assert!(failure.unprocessed(), "{way}");
         assert!(
             matches!(&dialled, ws::DialError::Certificate(e)
-                if e.kind() == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
+                if ErrorKind::from(e.kind()) == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
             "{way} {dialled:?}"
         );
         for tls in [failure.tls(), dialled.tls()] {
@@ -558,7 +577,7 @@ fn an_answer_that_does_not_come() {
             );
             assert!(
                 matches!(&dialled, ws::DialError::Io(_,e)
-                    if e.kind() == ErrorKind::Truncated && e.connect_stage().is_none()),
+                    if e.truncated()),
                 "{way} {dialled:?}"
             );
         }
@@ -689,7 +708,7 @@ fn a_tls_policy_that_cannot_be_used() {
         assert!(failure.unprocessed(), "{way}");
         assert!(
             matches!(&dialled, ws::DialError::TlsSetup(e)
-                if e.kind() == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
+                if ErrorKind::from(e.kind()) == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
             "{way} {dialled:?}"
         );
         for error in [&failure as &(dyn StdError + 'static), &dialled] {

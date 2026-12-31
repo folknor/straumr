@@ -1,5 +1,5 @@
 //! `Replay::StaleConnection` against servers that give up a connection without a word.
-#![cfg(all(feature = "high-level-client", feature = "blocking"))]
+#![cfg(feature = "blocking")]
 #[cfg(feature = "h2")]
 use std::collections::HashSet;
 use std::{

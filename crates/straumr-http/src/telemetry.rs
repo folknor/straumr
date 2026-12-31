@@ -3,7 +3,7 @@ use crate::model::*;
 use straumr_base::ids::*;
 use straumr_diagnostics::{
     Level,
-    Level::{Debug, Error, Warn},
+    Level::{Debug, Error},
     Metadata as Meta,
 };
 #[test]
@@ -57,20 +57,6 @@ fn failed(connection: ClientConnection, failure: HttpFailure) -> Meta {
 }
 
 straumr_diagnostics::events! {Event {
-    /// One rejected port, including the last if this address was given up.
-    HttpPortRejected {
-        attempt: AddressAttempt,
-        port_attempt: PortAttempt,
-        failure: SocketFailure,
-        retry: bool,
-    } => Meta::client(Debug, attempt.connection),
-    /// A dial has begun to try another address of its host, beside the first or after it.
-    HttpAlternateAddress {
-        attempt: AddressAttempt,
-        ipv6: bool,
-        /// The delay expired while an earlier attempt was still pending.
-        staggered: bool,
-    } => Meta::client(Debug, attempt.connection),
     /// An HTTP client has a connection to run HTTP on. No request need have begun on it. There
     /// is one [`HttpConnectionRetired`](Self::HttpConnectionRetired) with the same number when it
     /// is over.
@@ -101,7 +87,7 @@ straumr_diagnostics::events! {Event {
         HttpConnectionEnd::Retired(_) => Meta::client(Debug, connection),
         HttpConnectionEnd::Failed { failure, .. } => failed(connection, failure),
     },
-    #[cfg(all(feature="high-level-client",any(feature="blocking",feature="tokio")))]
+    #[cfg(any(feature="blocking",feature="tokio"))]
     /// A decoder rejected response bytes. Framing may still be incomplete.
     HttpDecodeRejected {
         exchange: HttpExchange,
@@ -134,10 +120,6 @@ straumr_diagnostics::events! {Event {
         file: &'static str,
         line: u32,
     } => Meta::new(Error, None),
-    /// A host lookup has to wait, since as many as the client permits are under way.
-    HttpLookupQueued {
-        connection: ClientConnection,
-    } => Meta::client(Debug, connection),
     /// The pool gave up an origin, since it may have no more of them. This is about the pool, and
     /// each connection that was still open tells of its own end.
     HttpOriginEvicted {
@@ -160,38 +142,10 @@ straumr_diagnostics::events! {Event {
         /// How the first attempt failed.
         failure: HttpFailure,
     } => failed(connection, failure),
-    /// A dial for the HTTP client or a WebSocket got a connection in time on which TLS with the
-    /// origin is set up, directly or through a proxy. Once for each dial, and not again when the
-    /// connection is used again. It need not come to a request: what is done with the connection
-    /// after that can still fail, or nobody may want it any more. With TLS 1.3 the origin can still
-    /// refuse the client's certificate.
-    ///
-    /// The server of a PAC script is the origin of the client that fetches it. The
-    /// [purpose](ClientConnection::purpose) of the connection tells it from the origins of the
-    /// application. TLS with a proxy on the way is told as
-    /// `ProxyTlsEstablished`, and TLS that failed not here.
-    HttpTlsEstablished {
-        connection: ClientConnection,
-        handshake: straumr_tls::tls::Negotiated,
-    } => Meta::client(Debug, connection); handshake,
     /// Best effort close after retirement. A farewell also sends final protocol output.
     HttpTransportClosed {
         connection: ClientConnection,
         farewell: bool,
         outcome: HttpShutdown,
     } => Meta::client(Debug, connection),
-    /// A configured HTTP trust load. Queueing is reported after settlement so a
-    /// synchronous observer can use the same policy. No source paths are exposed.
-    HttpRootLoad {
-        queued: bool,
-        retry: bool,
-        failure: Option<std::io::ErrorKind>,
-    } => Meta::new(Debug, None),
-    /// A caller joined an unfinished trust load, possibly one abandoned by its leader.
-    HttpRootJoined { abandoned: bool, } => Meta::new(Debug,None),
-    /// A caller found the waiting list of an unfinished trust load full, so its request failed.
-    /// The load goes on for those who wait.
-    HttpRootJoinRefused {
-        kind: std::io::ErrorKind,
-    } => Meta::new(Warn, None),
 }}

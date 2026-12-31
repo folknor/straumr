@@ -278,9 +278,10 @@ and pass it to `Trust::roots`, for `ClientConfig::builder` or `TlsPolicy::with_t
 | --- | --- | --- |
 | `straumr-tls` | `webpki-roots`, `public-suffix` | Forwards all four to `straumr-pki` |
 | `straumr-pki` | `webpki-roots`, `public-suffix` | `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` |
-| `straumr-http` | `h2`, `blocking`, `high-level-client`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-tls` |
-| `straumr-proxy` | `http-connector`, `webpki-roots`, `public-suffix` | Forwards `webpki-roots`, `native-roots`, `public-suffix` to `straumr-tls`, and `public-suffix`, `system-trust` to `straumr-http` |
-| `straumr-ws` | `public-suffix` | `tls` enables `straumr-tls` with no default features; `dial` does too, and enables `straumr-http` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-http` when `dial` is on |
+| `straumr-dial` | `blocking`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-tls` |
+| `straumr-http` | `h2`, `blocking`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-dial` |
+| `straumr-proxy` | `http-connector`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-dial` and, with `pac`, `straumr-http` |
+| `straumr-ws` | `public-suffix` | `tls` enables `straumr-tls` with no default features; `dial` does too, and enables `straumr-dial` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-dial` when `dial` is on |
 | `straumr-server` | *(none)* | `tls` enables `straumr-tls` with no default features (no roots, no `public-suffix`) |
 
 Enabling `system-trust` alone makes `SystemTrust` and the native file loaders
@@ -304,7 +305,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 ### Building without default features
 
 - **`straumr-http` (Tokio-only):** disable default features and enable
-  `high-level-client`, `tokio`, `public-suffix`, and either `webpki-roots` or
+  `tokio`, `public-suffix`, and either `webpki-roots` or
   `native-roots` for the default TLS policy. Add `h2` for HTTP/2. For `system-trust`, pass a policy
   built with `TlsPolicy::with_trust(Trust::system(&SystemTrust::new()?))`.
 - **`straumr-ws` (dialling `wss://`):** `dial` enables no roots of its own.

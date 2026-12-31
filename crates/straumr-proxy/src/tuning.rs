@@ -268,7 +268,7 @@ fn guide_proxy_resource_limits() {
     let slots = count(login::LOGIN_CAPACITY);
     let [first, second, third] =
         [1, 2, 3].map(|n| time(login::login_delay(n, Timeout::After(login::LOGIN_BACKOFF))));
-    let connect = straumr_http::socket::DEFAULT_CONNECT_TIMEOUT;
+    let connect = straumr_dial::socket::DEFAULT_CONNECT_TIMEOUT;
     let settings = crate::ProxyConnector::new(crate::Resolver::builder().build()).settings();
     assert_eq!(
         settings.timeout,

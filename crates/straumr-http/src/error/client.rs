@@ -1,10 +1,5 @@
 //! Request evidence and errors that only the pooled client can produce.
 use super::*;
-impl Dispatch {
-    pub(crate) fn join(self, other: Self) -> Self {
-        self.max(other)
-    }
-}
 
 /// A connection is known before admission, but only a successful begin
 /// supplies reuse evidence and, for HTTP/2, a stream identifier.
@@ -61,14 +56,14 @@ impl Evidence {
         }
     }
     pub(crate) fn redirect(&mut self, dispatch: Dispatch) {
-        self.dispatch = self.dispatch.join(dispatch).join(Dispatch::MaybeSent);
+        self.dispatch = self.dispatch.max(dispatch).max(Dispatch::MaybeSent);
         self.unprocessed = false;
         self.redirected = true;
     }
     pub(crate) fn loss(&mut self, lost: &Error) {
         self.dispatch = self
             .dispatch
-            .join(lost.dispatch().unwrap_or(Dispatch::MaybeSent));
+            .max(lost.dispatch().unwrap_or(Dispatch::MaybeSent));
         self.unprocessed &= lost.unprocessed();
     }
 }

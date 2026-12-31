@@ -53,7 +53,7 @@ READMEs and the guides is compiled by the tests. For whole programs see
 **HTTPS client** - use `straumr-http` (HTTP/1.1 and HTTP/2; add
 [straumr-proxy](crates/straumr-proxy/README.md) for proxy discovery and tunnels,
 or [straumr-tls](crates/straumr-tls/README.md) for raw TLS or `ureq`). Default
-features enable `blocking`, `high-level-client`, `webpki-roots`, and
+features enable `h2`, `blocking`, `webpki-roots`, and
 `public-suffix`:
 
 ```toml
@@ -61,7 +61,7 @@ features enable `blocking`, `high-level-client`, `webpki-roots`, and
 straumr-http = "0.0.2"
 
 # Tokio client for HTTP/1.1 only (add "h2" for HTTP/2)
-straumr-http = { version = "0.0.2", default-features = false, features = ["high-level-client", "tokio", "webpki-roots", "public-suffix"] }
+straumr-http = { version = "0.0.2", default-features = false, features = ["tokio", "webpki-roots", "public-suffix"] }
 ```
 
 See the [straumr-http README](crates/straumr-http/README.md),
@@ -148,6 +148,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3 with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
 | [straumr-pki](crates/straumr-pki) | X.509 certificates and requests, names, path validation, revocation, issuer policy and trust roots |
 | [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, deterministic generators and key formats |
+| [straumr-dial](crates/straumr-dial) | Connectors, DNS lookup, address racing and TLS for HTTP, WebSocket and proxy clients |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well with the feature `h2` |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
@@ -212,8 +213,8 @@ Omit `--features FEATURES` when the example has no required features.
 | `https_get` | `straumr-tls` | `ureq,webpki-roots` | Fetches an optional HTTPS URL with ureq and Straumr TLS. |
 | `blocking_server` | `straumr-server` | `web` | Serves GET requests at `http://127.0.0.1:8080/`. |
 | `async_server` | `straumr-server` | `web,tokio` | Echoes WebSocket messages at `ws://127.0.0.1:8081/ws`. |
-| `straumr-fetch` | `straumr-http` | `blocking,high-level-client` | Streams a URL to stdout. With the default `h2` feature, pass `--h2` before the URL to offer HTTP/2 over TLS. |
-| `pooled_client` | `straumr-http` | `high-level-client,tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
+| `straumr-fetch` | `straumr-http` | `blocking` | Streams a URL to stdout. With the default `h2` feature, pass `--h2` before the URL to offer HTTP/2 over TLS. |
+| `pooled_client` | `straumr-http` | `tokio,webpki-roots` | Fetches an optional URL twice with one client pool. |
 | `tls_server` | `straumr-server` | `tls` | Binds to `127.0.0.1:8443` and prints its self-signed certificate to stdout. Redirect stdout to `localhost.pem` and run `curl --cacert localhost.pem --resolve localhost:8443:127.0.0.1 https://localhost:8443/`. |
 | `ws_client` | `straumr-ws` | `dial` | Connects to the running `async_server` and reads an echo. |
 | `sftp_upload` | `straumr-sftp` | None | Takes `HOST USER KNOWN_HOSTS LOCAL REMOTE`, checks the host key, and uploads a local file. |

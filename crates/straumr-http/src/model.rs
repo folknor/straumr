@@ -2,15 +2,7 @@
 use straumr_base::ids::*;
 use straumr_tls::model::TlsCause;
 
-/// A version of HTTP that a client speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum HttpProtocol {
-    Http1,
-    #[cfg(feature = "h2")]
-    Http2,
-}
-
+pub use straumr_dial::model::{HttpProtocol, SocketFailure, SocketOperation};
 /// How a client connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpConnectionEnd {
@@ -173,33 +165,6 @@ impl std::fmt::Display for HttpLimit {
     }
 }
 
-/// Which operation on this host failed while dialing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SocketOperation {
-    LookupAdmission,
-    LookupWorker,
-    Create,
-    Nonblocking,
-    NoDelay,
-    Keepalive,
-    Register,
-    Wait,
-    TakeError,
-    Connect,
-    PeerAddress,
-    LocalAddress,
-    SelfConnection,
-}
-
-/// An abortive close can fail independently of the original port choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SocketFailure {
-    pub operation: SocketOperation,
-    pub kind: std::io::ErrorKind,
-    pub cleanup: Option<std::io::ErrorKind>,
-}
-
 /// What ended a client connection that failed, or a request on one. A limit, a truncated message
 /// and the total timeout are said to be that whatever else was found with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,13 +235,6 @@ pub struct HttpExchange {
     pub stream: Option<straumr_base::StreamId>,
 }
 
-/// One address in one race. A rejected port and a later retry belong to the same attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AddressAttempt {
-    pub connection: ClientConnection,
-    pub race: RaceId,
-    pub ordinal: AddressOrdinal,
-}
 /// Outcome of closing a client transport after all requests have settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -292,132 +250,6 @@ pub enum HttpShutdown {
     /// A transport operation failed.
     Failed(std::io::ErrorKind),
 }
-
-// What a SOCKS proxy answers when it does not connect. The two versions of the
-// protocol give the same numbers different meanings.
-use std::fmt;
-
-/// Why a SOCKS proxy did not connect, by the version it was asked in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum SocksReply {
-    /// SOCKS 4 and 4a.
-    V4(Socks4Reply),
-    /// SOCKS 5, in answer to the request to connect.
-    V5(Socks5Reply),
-}
-
-impl SocksReply {
-    /// 4 or 5.
-    pub fn version(self) -> u8 {
-        match self {
-            Self::V4(_) => 4,
-            Self::V5(_) => 5,
-        }
-    }
-    /// The byte that the proxy sent.
-    pub fn code(self) -> u8 {
-        match self {
-            Self::V4(reply) => reply.code(),
-            Self::V5(reply) => reply.code(),
-        }
-    }
-}
-
-impl fmt::Display for SocksReply {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SOCKS {} code {}", self.version(), self.code())?;
-        let meaning = match self {
-            Self::V4(reply) => reply.meaning(),
-            Self::V5(reply) => reply.meaning(),
-        };
-        meaning.map_or(Ok(()), |meaning| write!(f, ", {meaning}"))
-    }
-}
-
-/// The codes of one version, each with its meaning.
-macro_rules! replies {
-    ($(#[$meta:meta])* $name:ident ($success:literal) { $($(#[$vmeta:meta])* $variant:ident = $code:literal, $text:literal;)* }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-        pub struct $name(u8);
-        impl $name {
-            $($(#[$vmeta])* pub const $variant: Self = Self($code);)*
-            /// Decode the status of a CONNECT request.
-            pub fn decode(code: u8) -> Result<(), Self> {
-                if code == $success { Ok(()) } else { Err(Self(code)) }
-            }
-            /// The byte that the proxy sent.
-            pub fn code(self) -> u8 { self.0 }
-            #[deny(unreachable_patterns)]
-            fn meaning(self) -> Option<&'static str> {
-                match self.0 {
-                    $success => unreachable!("success cannot be a refusal"),
-                    $($code => Some($text),)*
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-replies! {
-    /// A refusal over SOCKS 4. [`REJECTED`](Self::REJECTED) stands for nearly all of
-    /// them, whatever the reason.
-    Socks4Reply(90) {
-        REJECTED = 91, "request rejected or failed";
-        IDENT_UNAVAILABLE = 92, "no identd on this host";
-        IDENT_MISMATCH = 93, "identd names another user";
-    }
-}
-
-replies! {
-    /// A refusal over SOCKS 5, from RFC 1928.
-    Socks5Reply(0) {
-        GENERAL_FAILURE = 1, "general failure";
-        NOT_ALLOWED = 2, "not allowed by the rules";
-        NETWORK_UNREACHABLE = 3, "network unreachable";
-        HOST_UNREACHABLE = 4, "host unreachable";
-        CONNECTION_REFUSED = 5, "connection refused";
-        TTL_EXPIRED = 6, "TTL expired";
-        COMMAND_UNSUPPORTED = 7, "command not supported";
-        ADDRESS_TYPE_UNSUPPORTED = 8, "address type not supported";
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_code_means_what_its_version_says() {
-        for code in 0..=u8::MAX {
-            let four = Socks4Reply::decode(code);
-            let five = Socks5Reply::decode(code);
-            assert_eq!(four.is_ok(), code == 90);
-            assert_eq!(five.is_ok(), code == 0);
-            for (version, refusal, known) in [
-                (4, four.err().map(SocksReply::V4), (91..=93).contains(&code)),
-                (5, five.err().map(SocksReply::V5), (1..=8).contains(&code)),
-            ] {
-                if let Some(reply) = refusal {
-                    assert_eq!((reply.version(), reply.code()), (version, code));
-                    assert_eq!(reply.to_string().contains(','), known);
-                }
-            }
-        }
-        assert_eq!(Socks5Reply::decode(5), Err(Socks5Reply::CONNECTION_REFUSED));
-        assert_eq!(Socks4Reply::decode(91), Err(Socks4Reply::REJECTED));
-    }
-}
-
-straumr_base::positions!(
-    /// One-based position in a race between addresses.
-    AddressOrdinal: std::num::NonZeroUsize => usize
-);
-straumr_base::positions!(
-    /// One-based port selection attempt for one address.
-    PortAttempt: std::num::NonZeroUsize => usize
-);
 straumr_base::positions!(
     /// One-based position of a request on its connection.
     RequestOrdinal: std::num::NonZeroU64 => u64

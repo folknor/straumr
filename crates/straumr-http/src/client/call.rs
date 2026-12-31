@@ -104,8 +104,9 @@ impl Client {
                 .await;
             // An answer that came in time goes to the pool, which judges the time after it.
             let routed = routed.or_else(|error| in_time(total, &deadline, Err(error)))?;
-            connector = routed.connector;
-            way = Way::Answer(asked, routed.route);
+            let (route, next) = routed.into_parts();
+            connector = next;
+            way = Way::Answer(asked, route);
         }
         // Once more if the dial was ended for this caller while nobody polled it.
         let (stream, ticket) = loop {
@@ -135,7 +136,12 @@ impl Client {
                 preferred_protocol: preferred,
                 context: DialContext::of(connection, cfg.dial.clone()),
                 driver: self.driver,
-                requirement: RouteRequirement::Any,
+                // Another user can enable h2 in dial without enabling our engine.
+                requirement: if cfg!(feature = "h2") {
+                    RouteRequirement::Any
+                } else {
+                    RouteRequirement::Http1
+                },
             };
             let connector = Arc::clone(&connector);
             let work = async move {

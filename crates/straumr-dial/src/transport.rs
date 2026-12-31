@@ -1,4 +1,4 @@
-//! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
+//! Route selection, origin security and protocol negotiation.
 use super::*;
 
 use futures_lite::{AsyncRead, AsyncWrite};
@@ -39,6 +39,8 @@ pub use stream::*;
 pub enum RouteRequirement {
     /// Either HTTP version, including absolute-form forwarding for HTTP.
     Any,
+    /// Permit forwarding, but reject an origin protocol other than HTTP/1.1.
+    Http1,
     /// Require an origin stream speaking exactly [Target::preferred_protocol].
     Tunnel,
 }
@@ -73,7 +75,7 @@ pub type Connect<'a> = Pin<Box<dyn Future<Output = ConnectResult<Transport>> + S
 /// to the deadline. A connector around another one calls that one's
 /// [`connect`](Self::connect) with the target it was given.
 pub trait Connector: Send + Sync {
-    #[cfg(test)]
+    #[doc(hidden)]
     fn concrete_type(&self) -> &'static str {
         std::any::type_name::<Self>()
     }
@@ -216,6 +218,10 @@ impl Target {
     /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
     /// does not call this: see [`Connector`].
     pub async fn connect(self, connector: &dyn Connector) -> ConnectResult<Transport> {
+        if self.requirement == RouteRequirement::Http1 && self.preferred_protocol != Protocol::Http1
+        {
+            return Err(ConnectError::new(ConnectReason::InvalidRoute));
+        }
         let deadline = self.deadline.clone();
         let connection = self.context.connection();
         let scheme = self.origin.scheme();
@@ -270,7 +276,8 @@ impl Target {
             .map_err(|e| self.dial_failed(e))
     }
 
-    fn dial_failed(&self, error: socket::DialError) -> ConnectError {
+    /// Attribute a local failure to the deadline if it spoiled an unfinished race.
+    pub fn dial_failed(&self, error: socket::DialError) -> ConnectError {
         let (stage, end) = (ConnectorStage::Dial, self.deadline.end());
         if matches!(error, socket::DialError::Local(_)) && self.deadline.expired() {
             return ConnectError::spoiled_dial(stage, error, end);
@@ -343,7 +350,7 @@ fn check_policy(policy: &TlsPolicy) -> ConnectResult<()> {
 }
 
 /// What a connector works on, until the deadline.
-pub(crate) async fn held_to<T>(
+pub async fn held_to<T>(
     deadline: &Cutoff,
     mut work: Pin<Box<dyn Future<Output = ConnectResult<T>> + Send + '_>>,
 ) -> ConnectResult<T> {
@@ -390,7 +397,6 @@ mod policy_tests {
         assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
     }
 
-    #[cfg(feature = "high-level-client")]
     #[test]
     fn route_inputs_are_exactly_the_remembered_scope() {
         let host = |url: &str| OriginHost::from_url(Url::parse(url).unwrap());
@@ -497,8 +503,6 @@ mod tests {
 
     use futures_lite::future;
     use std::time::{Duration, Instant};
-    #[cfg(feature = "high-level-client")]
-    use std::{sync::Arc, task::Poll};
     fn run(connector: &dyn Connector, target: Target) -> ConnectResult<Transport> {
         future::block_on(target.connect(connector))
     }
@@ -615,7 +619,15 @@ mod tests {
         let mut upgrade = http.clone();
         upgrade.requirement = RouteRequirement::Tunnel;
         #[cfg(feature = "h2")]
-        rejected(run(&h2, upgrade.clone()));
+        {
+            rejected(run(&h2, upgrade.clone()));
+            let mut limited = http.clone();
+            limited.requirement = RouteRequirement::Http1;
+            rejected(run(&h2, limited.clone()));
+            run(&forward, limited.clone()).unwrap();
+            limited.preferred_protocol = Protocol::Http2;
+            rejected(run(&plain, limited));
+        }
         rejected(run(&forward, upgrade));
         rejected(future::block_on(http.connect_tunnel(&forward)));
         #[cfg(feature = "h2")]
@@ -706,36 +718,6 @@ mod tests {
         ));
     }
 
-    /// The pool gives a failure to all who wait for the dial, and a timeout to the one whose
-    /// time it was. An address that was still open might have answered the others.
-    #[cfg(feature = "high-level-client")]
-    #[test]
-    fn a_local_failure_is_shared_only_if_there_was_time_for_every_address() {
-        use socket::DialError;
-        let local = || DialError::Local(io::ErrorKind::PermissionDenied.into());
-        let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
-        let clock = straumr_test_support::HandClock::new();
-        for (left, error, kind, shared) in [
-            (
-                Duration::from_secs(1),
-                local(),
-                ErrorKind::Local(LocalKind::Socket),
-                true,
-            ),
-            (Duration::ZERO, local(), ErrorKind::ConnectTimeout, false),
-            (Duration::ZERO, refused(), ErrorKind::Connect, true),
-        ] {
-            let told = error.diagnostic();
-            let mut target = target("http://example.test");
-            target.deadline = Cutoff::after(clock.handle(), left);
-            let error = Error::from(target.dial_failed(error));
-            assert_eq!((error.kind(), error.is_shared()), (kind, shared));
-            assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
-            assert_eq!(error.diagnostic(), told);
-            assert!(std::error::Error::source(&error).unwrap().is::<DialError>());
-        }
-    }
-
     /// Without a client around it, too: the target says whose time it is.
     #[test]
     fn the_built_in_connectors_judge_the_deadline_on_its_own_clock() {
@@ -754,62 +736,6 @@ mod tests {
         }
     }
 
-    /// What the driver makes of a connector that does nothing about the deadline, of one
-    /// that says where it was once the time is over, and of a stream that comes too late.
-    #[cfg(feature = "high-level-client")]
-    #[test]
-    fn whoever_drives_a_connector_holds_it_to_the_deadline() {
-        use straumr_test_support::HandClock;
-        const DIAL_TIME: Duration = Duration::from_secs(1);
-        #[derive(Clone, Copy)]
-        enum Do {
-            Hang,
-            Say,
-            Succeed,
-        }
-        /// The time passes after it has looked at the clock.
-        struct Late(Do, Arc<HandClock>, Arc<std::sync::atomic::AtomicUsize>);
-        impl Connector for Late {
-            fn connect(&self, target: Target) -> Connect<'_> {
-                Box::pin(std::future::poll_fn(move |_| {
-                    self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let expired = target.deadline.expired();
-                    self.1.advance(DIAL_TIME);
-                    match self.0 {
-                        Do::Succeed => {
-                            let io = futures_lite::io::Cursor::new(Vec::new());
-                            Poll::Ready(Ok(Transport::origin(io, target.preferred_protocol)))
-                        }
-                        Do::Say if expired => {
-                            let end = target.deadline.end();
-                            Poll::Ready(Err(ConnectError::timeout(
-                                ConnectorStage::Dial,
-                                ConnectLimit::Deadline(end),
-                            )))
-                        }
-                        Do::Hang | Do::Say => Poll::Pending,
-                    }
-                }))
-            }
-        }
-        for (what, stage, polls) in [
-            (Do::Hang, ConnectorStage::Connector, 2),
-            (Do::Say, ConnectorStage::Dial, 2),
-            (Do::Succeed, ConnectorStage::Connector, 1),
-        ] {
-            let clock = HandClock::new();
-            let polled = Arc::default();
-            let late = Late(what, Arc::clone(&clock), Arc::clone(&polled));
-            let mut target = target("http://example.test");
-            target.deadline = Cutoff::after(clock.handle(), DIAL_TIME);
-            let error = run(&late, target).err().unwrap();
-            assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
-            assert_eq!(Some(error.stage()), Some(stage));
-            assert!(!crate::Error::from(error).is_shared());
-            assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), polls);
-        }
-    }
-
     /// No origin has another scheme than the two, so this is all that a connector can
     /// be asked for and not have.
     #[test]
@@ -819,27 +745,6 @@ mod tests {
             Err(error) if error.kind() == ErrorKind::Invalid
                 && matches!(error.reason(),ConnectReason::UnsupportedScheme)
         ));
-    }
-
-    #[cfg(feature = "high-level-client")]
-    #[test]
-    fn construction_checks_policy_before_loading_roots() {
-        let policy = TlsPolicy::default()
-            .with_client_policy(straumr_tls::tls::ClientPolicy::private())
-            .unwrap()
-            .require_extended_master_secret(false);
-        let config = Config {
-            connector: Arc::new(Direct(policy)),
-            ..Config::default()
-        };
-        assert_eq!(config.validate().unwrap_err().kind(), ErrorKind::TlsSetup);
-        #[cfg(feature = "tokio")]
-        assert_eq!(
-            Client::try_tokio(config.clone()).err().unwrap().kind(),
-            ErrorKind::TlsSetup
-        );
-        let error = BlockingClient::try_new(config).err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::TlsSetup);
     }
 
     /// The factory fails with what looks like the origin's certificate, from

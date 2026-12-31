@@ -1,6 +1,7 @@
 //! Types shared by proxy operations and their reports.
+use crate::{Socks4Reply, Socks5Reply};
 use straumr_base::ids::*;
-use straumr_http::model::{SocketFailure, Socks4Reply, Socks5Reply};
+use straumr_dial::model::SocketFailure;
 use straumr_tls::model::TlsCause;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStatusCode(pub u16);

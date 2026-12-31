@@ -160,7 +160,7 @@ pub use conn::{
     Connection, Event, GiveUp, Outgoing, OutputLoss, Polled, Sender, State, TransportAction,
 };
 #[cfg(feature = "dial")]
-pub use dial::{DialError, DialFailure, Dialer, Stage};
+pub use dial::{DialError, DialFailure, Dialer, Stage, UpgradeIo};
 pub use error::{
     AdvanceError, AllocationFailed, ConfigError, DriverAborted, Error, HeadReadError, Interruption,
     InterruptionCause, InvalidControl, IoFailure, IoOperation, RequestRefusal, ResponseRejected,
@@ -189,7 +189,9 @@ pub use server::{
 };
 pub use server::{ServerHandshake, ServerOpening};
 #[cfg(feature = "dial")]
-pub use straumr_http::{Connector, Direct, TlsPolicy};
+pub use straumr_dial;
+#[cfg(feature = "dial")]
+pub use straumr_dial::{Connector, Direct, TlsPolicy};
 pub use upgrade::{Upgrade, WrongUpgradeState};
 pub use url::{Destination, Endpoint, Scheme, Transport, WsUrl};
 

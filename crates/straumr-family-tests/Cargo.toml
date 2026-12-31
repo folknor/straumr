@@ -15,7 +15,7 @@ straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["log"] }
 straumr-http-core = { workspace = true, features = ["h2", "client"] }
-straumr-http = { workspace = true, features = ["h2", "high-level-client", "tokio"] }
+straumr-http = { workspace = true, features = ["h2", "tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "pac", "tokio"] }
 straumr-server = { workspace = true, features = ["h2", "compression", "extract", "multipart", "stub", "tls", "tokio", "web"] }
 straumr-sftp = { workspace = true, features = ["tokio"] }

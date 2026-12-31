@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_base::time::Timeout;
-use straumr_http::{Clock, Sleep};
+use straumr_dial::{Clock, Sleep};
 use straumr_test_support::{HandClock, watched, when_woken, woken_within};
 use straumr_ws::Keepalive;
 
@@ -64,24 +64,24 @@ fn test_deadline_at_each_stage() {
         (
             &secure,
             Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone()))),
-            Stage::Transport(straumr_http::ConnectorStage::Tls),
+            Stage::Transport(straumr_dial::ConnectorStage::Tls),
         ),
         (
             &local,
             Dialer::new().with_connector(Arc::new(Stuck(Arc::clone(&clock)))),
-            Stage::Transport(straumr_http::ConnectorStage::Connector),
+            Stage::Transport(straumr_dial::ConnectorStage::Connector),
         ),
         // The proxy never answers the CONNECT.
         (
             &local,
             through(silent.address(), policy.clone()),
-            Stage::Transport(straumr_http::ConnectorStage::Connector),
+            Stage::Transport(straumr_dial::ConnectorStage::Connector),
         ),
         // The tunnel is there and the server behind it says nothing.
         (
             &secure,
             through(proxy.address(), policy.clone()),
-            Stage::Transport(straumr_http::ConnectorStage::Tls),
+            Stage::Transport(straumr_dial::ConnectorStage::Tls),
         ),
         (&local, through(proxy.address(), policy), Stage::Upgrade),
     ] {
@@ -97,7 +97,7 @@ fn test_deadline_at_each_stage() {
     let none = Dialer::new().with_timeout(Timeout::After(Duration::ZERO));
     fails("ws://localhost:9/", &request(), &none, |e| {
         assert!(
-            e.timeout_stage() == Some(Stage::Transport(straumr_http::ConnectorStage::Resolve)),
+            e.timeout_stage() == Some(Stage::Transport(straumr_dial::ConnectorStage::Resolve)),
             "{e:?}"
         );
     });
@@ -258,12 +258,12 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         fn connect(&self, target: Target) -> Connect<'_> {
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
-                let transport = straumr_http::Tcp.connect(target).await?;
+                let transport = straumr_dial::Tcp.connect(target).await?;
                 Ok(transport.wrap(|io| Late(io, clock)))
             })
         }
     }
-    struct Late(Box<dyn straumr_http::Duplex>, Arc<Leap>);
+    struct Late(Box<dyn straumr_dial::Duplex>, Arc<Leap>);
     impl futures_lite::io::AsyncRead for Late {
         fn poll_read(
             mut self: Pin<&mut Self>,
@@ -321,7 +321,7 @@ struct Unanswered(Arc<HandClock>);
 impl Connector for Unanswered {
     /// As the one below says it: the stage is that connector's own.
     fn connect(&self, target: Target) -> Connect<'_> {
-        let mut dial = straumr_http::Tcp.connect(target);
+        let mut dial = straumr_dial::Tcp.connect(target);
         Box::pin(std::future::poll_fn(move |cx| {
             let dialled = dial.as_mut().poll(cx);
             if dialled.is_pending() {
@@ -354,7 +354,7 @@ fn test_deadline_while_connecting() {
         .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(
-            e.timeout_stage() == Some(Stage::Transport(straumr_http::ConnectorStage::Dial)),
+            e.timeout_stage() == Some(Stage::Transport(straumr_dial::ConnectorStage::Dial)),
             "{e:?}"
         );
     });

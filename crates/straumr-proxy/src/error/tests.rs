@@ -21,7 +21,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (proxy_dial(DialError::NoRoute(broken())), true),
         (origin_dial(DialError::NoRoute(broken())), true),
         (
-            proxy_dial(DialError::Expired(straumr_http::socket::DialWait::Local)),
+            proxy_dial(DialError::Expired(straumr_dial::socket::DialWait::Local)),
             false,
         ),
         (proxy_dial(DialError::Local(broken())), false),
@@ -58,7 +58,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
             false,
         ),
         (
-            R::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
+            R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(broken()).into()),
             false,
         ),
     ] {
@@ -84,9 +84,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
             false,
         ),
         (
-            H::Socks(SocksReply::V5(
-                straumr_http::model::Socks5Reply::decode(3).unwrap_err(),
-            )),
+            H::Socks(SocksReply::V5(crate::Socks5Reply::decode(3).unwrap_err())),
             false,
         ),
         (H::Protocol(ProxyViolation::ReplyTooLong), false),
@@ -157,7 +155,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         assert!(!format!("{wrapped:?}").contains(MARKER));
     }
     for error in [
-        R::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
+        R::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(foreign()).into()),
         R::ProxyTls {
             source: foreign(),
             fault: ProxyTlsFault::Handshake,
@@ -179,7 +177,7 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         assert!(!format!("{:?}", io::Error::from(error)).contains(MARKER));
     }
     for failure in [
-        F::OriginTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
+        F::OriginTlsSetup(straumr_dial::TlsSetupError::Factory(foreign()).into()),
         F::OriginTls {
             route: RouteTaken::Direct,
             source: foreign(),
@@ -310,8 +308,8 @@ fn a_message_does_not_repeat_its_source() {
         })),
         #[cfg(feature = "pac")]
         lookup(PacFailureCause::Fetch(PacFetchFailure::Http(
-            straumr_http::Error::from(straumr_http::ConnectError::from_dial(
-                straumr_http::ConnectorStage::Dial,
+            straumr_http::Error::from(straumr_dial::ConnectError::from_dial(
+                straumr_dial::ConnectorStage::Dial,
                 DialError::Local(io::ErrorKind::AddrInUse.into()),
                 straumr_base::time::Deadline::Never,
             )),
@@ -390,8 +388,8 @@ fn settings_messages_name_the_source_field_and_reason() {
 #[test]
 fn tls_setup_is_invalid_input_for_either_peer() {
     for error in [
-        F::OriginTlsSetup(straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into()),
-        F::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into()),
+        F::OriginTlsSetup(straumr_dial::TlsSetupError::Factory(io::Error::other("policy")).into()),
+        F::ProxyTlsSetup(straumr_dial::TlsSetupError::Factory(io::Error::other("policy")).into()),
     ] {
         assert_eq!(
             io::Error::from(crate::ConnectError::before(error)).kind(),
@@ -456,7 +454,7 @@ fn a_refusal_keeps_its_code_in_both_reports() {
         Cause::HttpRefusal(crate::model::HttpStatusCode(502))
     );
     assert_eq!(fault, HandshakeFault::Refused(status));
-    let code = straumr_http::model::Socks5Reply::decode(3).unwrap_err();
+    let code = crate::Socks5Reply::decode(3).unwrap_err();
     let reply = SocksReply::V5(code);
     let (assessment, fault) = H::Socks(reply).assess();
     assert_eq!(assessment.cause, Cause::Socks5Refusal(code));

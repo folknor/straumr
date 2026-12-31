@@ -52,6 +52,7 @@ So do not be timid:
 | `crates/straumr-tls` | TLS 1.2 + 1.3, streams and ureq connector |
 | `crates/straumr-server` | HTTP/1.1 server, web layer with optional HTTP/2 (`h2`), TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
+| `crates/straumr-dial` | Origin and route selection, lookup scheduling, socket racing, TLS policy, connectors and transport evidence |
 | `crates/straumr-http` | HTTP/1.1 client with HTTP/2 (`h2` by default) |
 | `crates/straumr-http-core` | Shared HTTP grammar and sans-IO engines for HTTP/1.1 and optional HTTP/2 (`h2`) |
 | `crates/straumr-proxy` | proxy discovery and tunnels |

@@ -53,6 +53,11 @@ Outside tests, `straumr-http-core` may use only `straumr-base` from the family, 
 no family dependencies. The `http-core-without-host` rule checks the full production and
 build graph for a path to host. Tests can use the shared manual clock and socket peers.
 
+The workspace check resolves all feature combinations together except `pac` for
+`straumr-proxy`. Neither that build, `straumr-ws` nor `straumr-dial` may pull in
+`straumr-http`. The dependency rules also check the resolved graphs, including
+development dependencies of `straumr-dial`.
+
 ## The documentation
 
 The `[rustdoc]` table in `brokkr.toml` has the gate run rustdoc over every build shape that
@@ -229,8 +234,8 @@ A limit, a default or an interval has one home in each of these crates, with the
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
 for the engines. Trust limits live in `straumr-pki` in `src/x509/limits.rs` and `src/pki/limits.rs`. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
-and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
-`src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
+and literal reservation hints. HTTP client defaults live in `src/limits.rs` and `src/tuning.rs`, socket defaults in
+`straumr-dial/src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
 `sftp-limits-owner`, `straumr-proxy` and `straumr-host` have `src/tuning.rs` with `proxy-tuning-owner` and
 `host-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
 an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-owner`. `http-core-tuning-owner`, `server-tuning-owner`,

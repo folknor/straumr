@@ -61,7 +61,7 @@ proptest! {
         drop(h1::parse_request_head(&payload,&limits,&mut scratch));
         drop(h1::parse_response_head(&payload,&limits,h1::Method::GET,&mut scratch));
     }
-    #[cfg(all(feature = "high-level-client", any(feature = "blocking", feature = "tokio")))]
+    #[cfg(any(feature = "blocking", feature = "tokio"))]
     #[test]
     fn application_headers(text in "[ -~]{0,128}", n in any::<u64>()) {
         use straumr_http::{Request,HeaderMap,retry_after,resume};

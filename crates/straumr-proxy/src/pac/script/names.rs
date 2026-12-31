@@ -240,7 +240,7 @@ pub(super) fn resolve(host: &str) -> Result<Vec<IpAddr>, Refused> {
         fell_short(Shortage::WorkLimit);
         return Err(Refused { late: false });
     }
-    if let Some(known) = straumr_http::socket::known_addresses(host) {
+    if let Some(known) = straumr_dial::socket::known_addresses(host) {
         return Ok(known);
     }
     let (deadline, told) =

@@ -1136,7 +1136,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
         pin::Pin,
         task::{Context, Poll, ready},
     };
-    use straumr_http::{Connect, Connector, Protocol, Target, Transport};
+    use straumr_dial::{Connect, Connector, Protocol, Target, Transport};
     use straumr_ws::{DialError, Dialer};
 
     struct Broken {
@@ -1195,7 +1195,7 @@ async fn failed_opening_write_finds_a_reply_through_the_dialler() {
 #[test]
 fn failed_opening_write_preserves_the_diallers_tls_peer() {
     use std::io::{self, ErrorKind};
-    use straumr_http::{Connect, Connector, Protocol, Target, TlsPeer, Transport};
+    use straumr_dial::{Connect, Connector, Protocol, Target, TlsPeer, Transport};
     use straumr_tls::tls::{AlertDescription, Error as TlsError};
     use straumr_ws::{DialError, Dialer};
 

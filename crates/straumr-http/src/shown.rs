@@ -26,13 +26,7 @@ impl fmt::Debug for SafeDebug<'_> {
 /// That of straumr-proxy, for one, names the proxies that it has tried.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
-    let known = straumr_base::plain!(error;
-        crate::socket::DialError,
-        crate::tls::TlsSetupError,
-    )
-    .or_else(|| straumr_tls::known(error));
-    #[cfg(feature = "high-level-client")]
-    let known = known.or_else(|| {
+    straumr_dial::known(error).or_else(|| {
         straumr_base::plain!(error;
             crate::body::Missed,
             crate::body::Panicked,
@@ -43,80 +37,8 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
             crate::InvalidJson,
             crate::ResumeError,
             crate::error::InvariantSite,
+            crate::Error,
+            crate::BuildError,crate::AdmissionRule,crate::ContextError,
         )
-    });
-    #[cfg(feature = "connector")]
-    let known = known
-        .or_else(|| {
-            straumr_base::plain!(error;
-                crate::Error,
-                crate::BuildError,crate::AdmissionRule,crate::ContextError,
-                crate::InvalidOrigin,
-                crate::TransportFailure,
-                http::header::InvalidHeaderName,
-                http::header::InvalidHeaderValue,
-            )
-        })
-        .or_else(|| straumr_http_core::known(error));
-    known
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use straumr_tls::tls;
-
-    const MARKER: &str = "hunter2";
-
-    #[cfg(feature = "connector")]
-    #[test]
-    fn socket_setup_uses_the_http_list_for_its_cause() {
-        let cause = io::Error::other(crate::InvalidOrigin::Credentials);
-        let error = straumr_host::sockets::Stage::Nonblocking
-            .check::<()>(Err(cause))
-            .unwrap_err();
-        let text = format!("{:?}", SafeDebug(&error));
-        assert!(text.contains("Nonblocking"), "{text}");
-        assert!(text.contains("Credentials"), "{text}");
-    }
-
-    #[test]
-    fn only_what_is_known_is_shown() {
-        let foreign = || io::Error::new(io::ErrorKind::TimedOut, MARKER);
-        for error in [
-            foreign(),
-            io::Error::other(foreign()),
-            io::Error::other(Arc::new(foreign())),
-            crate::socket::DialError::Local(foreign()).into(),
-            io::Error::other(crate::socket::DialError::Local(foreign())),
-        ] {
-            let shown = format!("{:?}", SafeDebug(&error));
-            assert!(!shown.contains(MARKER), "{shown}");
-            assert!(shown.contains("TimedOut"), "{shown}");
-        }
-        // A socket that a timeout has ended has another kind, and still says so.
-        for error in [foreign(), io::ErrorKind::TimedOut.into()] {
-            let shown = format!("{:?}", SafeDebug(&straumr_host::over(error)));
-            assert!(!shown.contains(MARKER), "{shown}");
-            assert!(shown.contains("TimedOut"), "{shown}");
-        }
-        let known = io::Error::new(io::ErrorKind::InvalidData, tls::Error::BadRecordMac);
-        assert!(format!("{:?}", SafeDebug(&known)).contains("BadRecordMac"));
-        use crate::tls::TlsSetupError::{PolicyBesideFactory, TlsDisabled, UnofferedProtocol};
-        for (known, name) in [
-            (io::Error::other(PolicyBesideFactory), "BesideFactory"),
-            (io::Error::other(TlsDisabled), "TlsDisabled"),
-            (io::Error::other(UnofferedProtocol), "UnofferedProtocol"),
-        ] {
-            let shown = format!("{:?}", SafeDebug(&known));
-            assert!(shown.contains(name), "{shown}");
-        }
-        let system = io::Error::from_raw_os_error(2);
-        assert_eq!(
-            format!("{:?}", SafeDebug(&system)),
-            format!("{system:?}"),
-            "the system's own text"
-        );
-    }
+    })
 }

@@ -444,3 +444,50 @@ impl Default for Config {
         }
     }
 }
+
+#[cfg(feature = "blocking")]
+impl Config {
+    /// The script fetch uses a single external cutoff through redirects and decoding.
+    /// Spell out every field here so that a new setting requires a decision.
+    #[doc(hidden)]
+    pub fn pac_script(
+        connector: Arc<dyn Connector>,
+        clock: Arc<dyn Clock>,
+        resolver: Option<Arc<dyn Resolver>>,
+        redirects: NonZeroUsize,
+        decoded_limit: DecodedBytes,
+    ) -> Self {
+        let usual = Self::default();
+        Self {
+            limits: usual.limits,
+            clock: Some(clock),
+            protocol: ProtocolPolicy::Http1,
+            connect_timeout: Timeout::Off,
+            head_timeout: Timeout::Off,
+            idle_timeout: Timeout::Off,
+            total_timeout: Timeout::Off,
+            continue_timeout: usual.continue_timeout,
+            dial: DialOptions {
+                resolver,
+                dns: usual.dial.dns,
+                attempt_delay: usual.dial.attempt_delay,
+                keepalive: usual.dial.keepalive,
+            },
+            #[cfg(feature = "h2")]
+            ping_interval: Timeout::Off,
+            #[cfg(feature = "h2")]
+            ping_timeout: usual.ping_timeout,
+            idle_pool: None,
+            max_connections_per_host: usual.max_connections_per_host,
+            addresses: usual.addresses,
+            connector,
+            redirects: Redirect::Follow(redirects),
+            replay: Replay::Never,
+            scheme_policy: SchemePolicy::Any,
+            wire_limit: usual.wire_limit,
+            decode: true,
+            decoded_limit,
+            user_agent: None,
+        }
+    }
+}
