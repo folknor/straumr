@@ -52,7 +52,7 @@ with `CertChain::presented` and give it to `policy.trust().server(..)`.
 | `IssuerPolicy`, `signature_registry` | Which keys may issue, and which signatures count |
 | `x509` | Reading, and issuing with `Issuer`: certificates, requests, CRLs, OCSP and SCTs |
 | `RootPlan`, `SystemTrust` | Installed roots, and the verifiers of Windows and macOS |
-| `telemetry` | Events about a search for a path, with the feature `observer` of `straumr-diagnostics` |
+| `telemetry` | Events about a search for a path, for an observer of `straumr-diagnostics` |
 
 The keys are those of `straumr-crypto`, exported as `straumr_pki::straumr_crypto`.
 
