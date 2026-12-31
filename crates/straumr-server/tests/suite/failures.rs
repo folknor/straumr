@@ -1200,8 +1200,9 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     // real-time: nothing tells that they are. Those that are not end the same.
     thread::sleep(SHORT);
     PANIC.store(true, Ordering::SeqCst);
-    // It wakes the listener, which asks for the time.
-    let _another = connect(address);
+    // It wakes the listener, which asks for the time. The socket of that one can be gone before
+    // the connection is there, which is as good.
+    let _another = std::net::TcpStream::connect_timeout(&address, patience());
     assert!(
         straumr_test_support::end_of(serving, straumr_test_support::patience())
             .unwrap()

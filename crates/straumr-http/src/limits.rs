@@ -268,7 +268,10 @@ impl ClientLimits {
     /// Default: 32.
     pub fn h2_streams(&mut self, value: StreamCount) -> Result<(), InvalidSetting> {
         let invalid = InvalidSetting::H2Streams;
-        self.h2 = self.h2.try_max_concurrent_streams(value.0).map_err(invalid)?;
+        self.h2 = self
+            .h2
+            .try_max_concurrent_streams(value.0)
+            .map_err(invalid)?;
         Ok(())
     }
     /// Initial HTTP/2 receive windows, each in 65,535..=2^31-1.
