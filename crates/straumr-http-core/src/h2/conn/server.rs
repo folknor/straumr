@@ -142,7 +142,12 @@ impl<'a> ReceivedRequest<'a> {
     }
 
     /// Prepare an onward request with original never-indexed marks, in
-    /// order. The authority subsumes host. TE applies only to the current hop.
+    /// order. The authority subsumes host. As in `forward_http1`, with the
+    /// `client` feature, `te`, `trailer` and
+    /// `proxy-authorization` apply only to the current hop, and a
+    /// `100-continue` on a request without content goes no further (RFC 9110
+    /// section 10.1.1). Any other expectation beside it stays, each in a
+    /// field of its own.
     ///
     /// # Errors
     ///
@@ -170,11 +175,19 @@ impl<'a> ReceivedRequest<'a> {
             )?,
         };
         regular.clear();
-        regular.extend(
-            self.fields
-                .regular()
-                .filter(|f| !matches!(f.name, b"host" | b"te")),
-        );
+        for field in self.fields.regular() {
+            if !crate::fields::goes_onward(field.name) {
+                continue;
+            }
+            if !view.expects_continue() && crate::fields::expects_continue(field.name, field.value)
+            {
+                let others = crate::grammar::list_elements(field.value)
+                    .filter(|element| !crate::fields::is_continue(element));
+                regular.extend(others.map(|value| HeaderField { value, ..field }));
+            } else {
+                regular.push(field);
+            }
+        }
         Ok(RequestParts {
             target,
             fields: regular,

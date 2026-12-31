@@ -22,6 +22,9 @@ breaking: raise the requirements on all straumr crates together.
   connection's window was small, or once the round trip had become longer. It grows now if more than half of the window arrives in a
   round trip, whatever earlier ones brought. A window update goes out once a third of a window is released and not half of it, so that
   a peer far away gets more out of a window of fixed size as well. That can take up to twice as many updates.
+- **straumr-http-core**: `h2::conn::ReceivedRequest::forward` leaves out `proxy-authorization` and `trailer`, as forwarding to HTTP/1.1 does. The
+  credential for this proxy went on to the next hop. It also drops a `100-continue` from a request without content, which
+  the client then refused to send.
 - **straumr-http-core**: HPACK decodes Huffman strings of ASCII in 60 to 75% of the time. A name from the dynamic
   table is borrowed once, where it was looked up to three times.
 - **straumr-sftp**: `download_file` cuts a local file only if it is longer than the checkpoint. It cut one that it had

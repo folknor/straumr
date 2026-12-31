@@ -479,7 +479,7 @@ impl<'a> ResponseMessage<'a> {
 
     /// Whether the status belongs to the informational class (1xx).
     /// This includes 101, which ends HTTP processing and is delivered as
-    /// [`ClientEvent::Response`](crate::ClientEvent::Response).
+    /// `ClientEvent::Response`, with the `client` feature.
     ///
     /// # Examples
     ///

@@ -260,6 +260,19 @@ pub fn is_standard_hop_by_hop(name: &[u8]) -> bool {
     policy(name).hop
 }
 
+/// Whether a proxy passes on this field of a request, in either version of
+/// HTTP and beside what `Connection` lists. The authority has a place of its
+/// own on the next hop, and `proxy-authorization` is the credential for this
+/// proxy (RFC 9110 section 11.7.2).
+pub(crate) fn goes_onward(name: &[u8]) -> bool {
+    let p = policy(name);
+    !p.hop
+        && !matches!(
+            p.reserved,
+            Some(ReservedHeader::Routing | ReservedHeader::ProxyCredential)
+        )
+}
+
 /// Fields managed by HTTP/1 framing and forwarding.
 pub fn is_h1_managed_field(name: &[u8]) -> bool {
     let p = policy(name);

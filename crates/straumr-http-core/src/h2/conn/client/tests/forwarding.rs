@@ -34,6 +34,88 @@ fn never_indexed_marks_survive_forwarding() {
     assert_eq!(fields.get(":path"), Some(&b"/a"[..]));
 }
 
+/// What `forward` gives for a request with these fields behind its pseudo-fields.
+fn onward(fields: &[HeaderField<'_>], end_stream: bool) -> Vec<(Vec<u8>, Vec<u8>, bool)> {
+    let head = [
+        HeaderField::new(b":method", b"POST"),
+        HeaderField::new(b":scheme", b"https"),
+        HeaderField::new(b":authority", b"example.com"),
+        HeaderField::new(b":path", b"/"),
+    ];
+    let mut block = vec![];
+    initial_encoder()
+        .encode(head.iter().chain(fields).copied(), &mut block)
+        .unwrap();
+    let mut wire = vec![];
+    frame::encode(
+        &Frame::Headers {
+            stream: sid(1),
+            end_stream,
+            end_headers: true,
+            priority: None,
+            fragment: &block,
+            padding: None,
+        },
+        frame::DEFAULT_MAX_FRAME_SIZE,
+        &mut wire,
+    )
+    .unwrap();
+    let (mut next, mut proxy) = pair(Config::new());
+    assert_eq!(proxy.feed(&wire), wire.len());
+    let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
+        panic!("no request")
+    };
+    let received = request.unwrap();
+    let mut regular = Vec::new();
+    let request = received.forward(&mut regular).unwrap();
+    let after = if end_stream {
+        AfterHeaders::End
+    } else {
+        AfterHeaders::More
+    };
+    next.send_request(&request, after).unwrap();
+    let kept = request.fields.iter();
+    kept.map(|f| (f.name.to_vec(), f.value.to_vec(), f.sensitive))
+        .collect()
+}
+
+/// The credential for this proxy and what describes one hop stay here, as they do
+/// on the way to HTTP/1.1.
+#[test]
+fn what_is_meant_for_this_hop_is_not_forwarded() {
+    let fields = [
+        HeaderField::new(b"host", b"example.com"),
+        HeaderField::sensitive(b"proxy-authorization", b"Basic dTpw"),
+        HeaderField::new(b"te", b"trailers"),
+        HeaderField::new(b"trailer", b"x-sum"),
+        HeaderField::sensitive(b"authorization", b"Bearer t"),
+        HeaderField::new(b"content-length", b"2"),
+    ];
+    assert_eq!(
+        onward(&fields, false),
+        [
+            (b"authorization".to_vec(), b"Bearer t".to_vec(), true),
+            (b"content-length".to_vec(), b"2".to_vec(), false),
+        ]
+    );
+}
+
+/// No client may send a `100-continue` without content, so a proxy that got one
+/// drops it and the request still goes on.
+#[test]
+fn a_continue_expectation_that_means_nothing_is_not_forwarded() {
+    let expect = |value| HeaderField::new(b"expect", value);
+    let values = |value, end| -> Vec<Vec<u8>> {
+        let kept = onward(&[expect(value)], end);
+        assert!(kept.iter().all(|(name, ..)| name == b"expect"));
+        kept.into_iter().map(|(_, value, _)| value).collect()
+    };
+    assert_eq!(values(b"100-continue", false), [b"100-continue"]);
+    assert!(values(b"100-Continue", true).is_empty());
+    assert_eq!(values(b"a, 100-continue,b=\"x,y\"", true), [&b"a"[..], b"b=\"x,y\""]);
+    assert_eq!(values(b"a, b", true), [b"a, b"]);
+}
+
 /// The request that arrives in `wire`, and its marks.
 fn received(server: &mut ServerConn, wire: &[u8]) -> (crate::OwnedRequestHead, RequestMarks) {
     assert_eq!(server.feed(wire), wire.len());

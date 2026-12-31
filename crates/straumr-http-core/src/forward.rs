@@ -98,14 +98,8 @@ impl<'a> HopByHop<'a> {
     #[cfg(feature = "client")]
     pub(crate) fn forward_request_field(&self, name: &str) -> bool {
         !self.contains(name)
-            && !matches!(
-                crate::fields::ReservedHeader::for_name(name),
-                Some(
-                    crate::fields::ReservedHeader::Routing
-                        | crate::fields::ReservedHeader::Framing
-                        | crate::fields::ReservedHeader::ProxyCredential
-                )
-            )
+            && crate::fields::goes_onward(name.as_bytes())
+            && crate::fields::Role::of(name.as_bytes()) != crate::fields::Role::Length
     }
 
     /// Whether a field named `name` is hop-by-hop for this message. Names
