@@ -7,8 +7,8 @@
 --
 -- --lookup pinned takes the address from Config::addresses, custom asks a
 -- Resolver that answers at once (the difference is what a lookup costs beside
--- the asking), and system asks the system for localhost, on the thread pool that
--- the client uses for that, by at most 16 at once. The last depends on how the
+-- the asking), and system asks the system for localhost, on the threads that the
+-- client has for that, by at most 16 at once. The last depends on how the
 -- host resolves it, so compare it between revisions on one host only.
 --
 -- --client fresh makes a new client for each connection. client_new_us is that

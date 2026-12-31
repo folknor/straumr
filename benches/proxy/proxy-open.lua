@@ -3,12 +3,12 @@
 -- result is the measured child's wall, which is nearly all waiting.
 --
 -- --setting names what the client has set, and what an open waits on without it:
---   resolver  Config::resolver knows every name; the name server here takes
+--   resolver  Config::dial.resolver knows every name; the name server here takes
 --             20 ms for an answer
---   dns       ClientLimits::dns has room for 64 lookups, and a round opens 64
+--   dns       DialOptions::dns has room for 64 lookups, and a round opens 64
 --             connections at once, each to a name of its own; the pool that the
 --             whole process shares has room for 16
---   delay     ClientLimits::attempt_delay is 10 ms, and the first of the two
+--   delay     DialOptions::attempt_delay is 10 ms, and the first of the two
 --             addresses is silent; the default is 250 ms
 --
 -- --connector http is straumr-http without straumr-proxy, which takes all three

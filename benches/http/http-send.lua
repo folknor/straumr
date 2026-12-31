@@ -8,9 +8,8 @@
 -- same --requests. Read record.child.window_ms and us_per_request for the
 -- window alone.
 --
--- --protocol h2 reaches Engine::begin's per-request Vec<HeaderField> (and
--- its content-length String with a body); --protocol h1 reaches the
--- HeaderMap to h1::Request builder chain, one call per field. --headers
+-- With --protocol h2 that work makes a field section of the request's
+-- HeaderMap, with --protocol h1 the lines of a head. --headers
 -- varies how many fields that work walks; --body sized takes the
 -- content-length branch and --body expect the expect: 100-continue one.
 --

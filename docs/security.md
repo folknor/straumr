@@ -361,7 +361,8 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   `straumr-sftp`.
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
   X.509, CSRs, CRLs, OCSP, SCT lists, public and private keys, encrypted keys,
-  PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
+  PEM, TLS ClientHello, the handshakes of both roles and versions, TLS streams, one TLS within another
+  and waits for a signer, ML-DSA, P-384+ML-KEM-1024
   shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, the forms, queries, JSON, cookies,
   conditions, ranges and forwarding fields it reads, SFTP, proxy
   replies/URLs/bypass, NTLM challenges, PAC answers, the bodies that the HTTP client decodes, and the gzip
@@ -428,7 +429,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   adapters share (`src/cf.rs`).
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
-  `src/cipher/`), wiping of vector registers (`src/cpu.rs`), inline-assembly constant-time barrier
+  `src/cipher/`), wiping of vector registers (`src/cpu/memory.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
   (`src/memcheck.rs`) and checks of wiped spare capacity (`src/zeroize.rs`).
   See [CPU.md](../crates/straumr-crypto/CPU.md).

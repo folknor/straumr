@@ -1,5 +1,5 @@
 -- key-load reads one private key from PKCS#8 DER with
--- AnyPrivateKey::from_pkcs8_der, and drops it, over and over.
+-- PrivateKeyReadOptions::read_der, and drops it, over and over.
 --
 -- --key picks the kind of key. --form plain is the reader and what it checks of
 -- the key: for ECDSA that the public key belongs to it, for RSA the arithmetic of
