@@ -377,7 +377,10 @@ fn a_trickle_cannot_renew_the_write_deadline() {
             );
             assert_eq!((clock.time() - start).unwrap(), budget / 2);
         } else {
-            assert_eq!(result.unwrap_err().phase, Phase::Response);
+            let error = result.unwrap_err();
+            assert_eq!(error.phase, Phase::Response);
+            assert_eq!(error.cause, straumr_server::FailureCause::Timeout);
+            assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
             assert_eq!((clock.time() - start).unwrap(), budget);
         }
     }
