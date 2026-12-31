@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, Mock, mock_open, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "devtools/fuzz-runner"))
 import check_features as features
+import check_library_features as libraries
 import check_package_files as package
 import check_release as release
 import check_workspace as workspace
@@ -324,6 +325,62 @@ class Checks(unittest.TestCase):
                 "app: src/lib.rs is not the one in the tree",
                 "app: package includes testdata/key.pem",
             ])
+
+    def test_library_features_select_one_package_and_one_feature(self):
+        pkg = dict(name="app", publish=None, features={"default": ["a"], "a": [], "b": []}, metadata={})
+        inventory = {"app": pkg, "helper": dict(pkg, name="helper", publish=[])}
+        base = ["brokkr", "clippy", "--lib", "-p", "app",
+                "--env", "CARGO_RESOLVER_FEATURE_UNIFICATION=selected", "--env", "STRAUMR_TEST_CPU=sandybridge"]
+        bare = [*base, "--no-default-features"]
+        with patch.object(subprocess, "run") as probe, redirect_stdout(StringIO()):
+            probe.return_value.returncode = 0
+            libraries.check(libraries.published(inventory))
+            self.assertEqual([call.args[0] for call in probe.call_args_list], [
+                base, bare, [*bare, "--features", "a"], [*bare, "--features", "b"],
+            ])
+            probe.return_value.returncode = 1
+            probe.return_value.stdout = "error[unused_imports] crates/app/src/lib.rs:1:5 unused import"
+            with redirect_stderr(StringIO()), self.assertRaisesRegex(SystemExit, "4 of 4"):
+                libraries.check({"app": pkg})
+
+    def test_library_refusal_requires_the_declared_diagnostic_alone(self):
+        message = "client needs a driver"
+        policy = {"client": message}
+        pkg = dict(name="app", features={"client": []}, metadata={"straumr": {"refused-alone": policy}},
+                   manifest_path=str(release.ROOT / "crates/app/Cargo.toml"))
+        self.assertEqual([expected for _, expected in libraries.selections(pkg)], [None, None, message])
+        output = f"[error]   cargo clippy: 1 error\n[error]     error crates/app/src/lib.rs:2:1 {message}\n"
+        result = subprocess.CompletedProcess([], 1, output)
+        self.assertTrue(libraries.accepted(pkg, result, message))
+        self.assertFalse(libraries.accepted(pkg, result, None))
+        for status, text in [(0, ""), (124, output), (1, output.replace("app", "dep")),
+                             (1, output.replace(message, "different error")),
+                             (1, output.replace("1 error", "2 errors") + "  error[dead_code] unused")]:
+            with self.subTest(status=status, output=text):
+                self.assertFalse(libraries.accepted(pkg, subprocess.CompletedProcess([], status, text), message))
+        for feature, value in [("removed", message), ("default", message), ("client", " ")]:
+            policy.clear()
+            policy[feature] = value
+            with self.assertRaises(ValueError):
+                list(libraries.selections(pkg))
+
+    def test_release_requires_library_checks_on_the_same_commit(self):
+        with (patch.object(release, "run", return_value=b"abc\n"),
+              patch.object(libraries, "main") as matrix,
+              patch.object(subprocess, "run") as archive):
+            matrix.side_effect = SystemExit("broken library")
+            with self.assertRaisesRegex(SystemExit, "broken library"):
+                release.main()
+            archive.assert_not_called()
+            matrix.side_effect = None
+            archive.return_value.returncode = 0
+            release.main()
+            self.assertEqual(archive.call_args.args[0][-2:], ["--archives", "abc"])
+            with self.assertRaisesRegex(SystemExit, "HEAD changed"):
+                release.archives_for("def")
+            archive.return_value.returncode = 1
+            with self.assertRaisesRegex(SystemExit, "archive check"):
+                release.main()
 
     def test_release_renamed_sibling(self):
         spec = {"package": "app", "path": "app", "version": "=0.1.2"}

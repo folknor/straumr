@@ -79,11 +79,26 @@ out of the packages. A normal or build dependency cannot use this exception.
    Then run `brokkr check` and commit on `main`. `git status` has to be empty. No
    other work goes into the tree until the last crate is up: Cargo refuses only changes to
    what it packs, and a commit in between would split the family.
-3. Run the release check, which ends with `release ok`:
+3. Run the release check from the root and wait for `release ok`.
 
-       brokkr lock run -- python3 -IB scripts/check_release.py
+       python3 -IB scripts/check_release.py
 
-   It runs Cargo offline with the lockfile
+   The first phase uses Cargo metadata to find every publishable member
+   and its features. For each member, a separate `brokkr clippy --lib` checks
+   defaults, no defaults, and each non-default feature alone with defaults off.
+   Only the selected library and its production dependencies participate. A
+   warning fails the check. Each invocation takes the lock itself. To repeat
+   just this phase, run `python3 -IB scripts/check_library_features.py`.
+
+   If a feature deliberately requires a choice of drivers, give users a
+   `compile_error!` in the crate and record its exact message under
+   `[package.metadata.straumr.refused-alone]` in that crate's manifest,
+   keyed by the feature name. The check requires that error alone in the
+   crate's source. Success, an extra diagnostic or a stale entry fails the check.
+   Defaults and the build without features must always work.
+
+   After `library features ok`, the archive phase takes the lock and checks that
+   the commit is still the same. It runs Cargo offline with the lockfile
    frozen, so have the dependencies cached first. It selects the publishable
    workspace members and runs `cargo package` twice. Cargo verifies each crate on
    this host, once with defaults and once with all features, against the other

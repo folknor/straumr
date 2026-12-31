@@ -5,7 +5,7 @@ Cargo builds each archive on this host, alone with default features and again
 with all features. Compare the contents with the tree (including sources for
 other targets) and build the workspace documentation with warnings denied.
 
-    brokkr lock run -- python3 -IB scripts/check_release.py
+    python3 -IB scripts/check_release.py
 
 See reference/releasing.md for the separate clean-tree and CI requirements.
 """
@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -24,6 +25,7 @@ import tomllib
 
 # Python runs isolated (-I). Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_library_features
 from check_package_files import GENERATED, check_files
 from workspace import DEPENDENCY_TABLES, ROOT, cargo, published, read, run, workspace
 
@@ -199,9 +201,8 @@ def package_all(target, env, selection, warnings, *features):
     return archives
 
 
-def check(target, env):
+def check(target, env, commit):
     dirty = bool(run("git", "--no-optional-locks", "status", "--porcelain"))
-    commit = run("git", "rev-parse", "HEAD").decode().strip()
     config = read(ROOT / "Cargo.toml")["workspace"]
     lock = read(ROOT / "Cargo.lock")["package"]
     packages = workspace(env)
@@ -249,16 +250,29 @@ def check(target, env):
 
     if errors:
         sys.exit("\n".join(errors))
-    return archives, warnings, commit, dirty, report
+    return archives, warnings, dirty, report
 
 
 def main():
+    # Clippy takes the lock itself. Only take the archive lock after all
+    # library checks have passed, and bind both phases to the same commit.
+    commit = run("git", "rev-parse", "HEAD").decode().strip()
+    check_library_features.main()
+    result = subprocess.run(["brokkr", "lock", "run", "--", sys.executable, "-IB",
+                             str(Path(__file__).resolve()), "--archives", commit], cwd=ROOT)
+    if result.returncode:
+        sys.exit(f"archive check exited with {result.returncode}")
+
+
+def archives_for(commit):
+    if run("git", "rev-parse", "HEAD").decode().strip() != commit:
+        sys.exit("HEAD changed during the library feature check")
     OUTPUT.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT, prefix="") as scratch:
         target = Path(scratch)
         env = {**os.environ, "CARGO_TARGET_DIR": scratch, "CARGO_BUILD_BUILD_DIR": scratch,
                "CARGO_NET_OFFLINE": "true", "RUSTUP_AUTO_INSTALL": "0", "TMPDIR": scratch}
-        archives, warnings, commit, dirty, report = check(target, env)
+        archives, warnings, dirty, report = check(target, env, commit)
         # Retain only verified archives. Never clean or reuse a previous run.
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         state = "-dirty" if dirty else ""
@@ -283,6 +297,11 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv) == 1:
+            main()
+        elif len(sys.argv) == 3 and sys.argv[1] == "--archives":
+            archives_for(sys.argv[2])
+        else:
+            sys.exit("usage: python3 -IB scripts/check_release.py")
     except (OSError, ValueError, KeyError, tarfile.TarError) as error:
         sys.exit(f"release check failed: {error}")
