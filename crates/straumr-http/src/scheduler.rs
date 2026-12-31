@@ -102,6 +102,9 @@ struct Caller {
     after: Option<Stamp>,
     presence: Presence,
     offer: Option<Stamp>,
+    /// Its place went to somebody else, or with the connection. Whoever has the turn
+    /// can still wait for this one to take it.
+    lost: bool,
     failed: bool,
 }
 impl Caller {
@@ -151,6 +154,7 @@ impl Scheduler {
                 after,
                 presence: Presence::Present,
                 offer: None,
+                lost: false,
                 failed: false,
             },
         );
@@ -233,6 +237,7 @@ impl Scheduler {
                 held += 1;
             } else {
                 caller.offer = None;
+                caller.lost = true;
             }
         }
         held
@@ -255,6 +260,14 @@ impl Scheduler {
             }
         }
         wake
+    }
+    /// After an offer that came to nothing: whose turn it is, which that offer held up.
+    fn held_up(&mut self, id: WaiterId) -> Option<WaiterId> {
+        let lost = std::mem::take(&mut self.callers.get_mut(&id)?.lost);
+        match self.turn {
+            Turn::Offered(owner) if lost && owner != id => Some(owner),
+            _ => None,
+        }
     }
     fn take(&mut self, opened: Stamp, free: usize, own: Option<WaiterId>) -> bool {
         let others = self

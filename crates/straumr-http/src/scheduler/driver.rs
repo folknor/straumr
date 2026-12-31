@@ -348,6 +348,14 @@ impl Waiter {
         };
         (action, finished)
     }
+    /// It waits on. If the place that it was offered is gone, whoever has the turn hears of that
+    /// now, and not when the time of the offer is over.
+    pub(crate) fn wait_on(&self) {
+        let mut t = self.waiting.lock();
+        let owner = t.plan.held_up(self.id).and_then(|id| t.wake(id));
+        drop(t);
+        wake_all(owner);
+    }
     pub(crate) fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
         let mut t = self.waiting.lock();
         if t.plan.dial(self.id) {
@@ -518,6 +526,14 @@ mod tests {
         assert_eq!(free.available(), 1);
     }
 
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
     struct Route {
         room: Permits,
         waiting: Arc<Waiting>,
@@ -544,13 +560,6 @@ mod tests {
 
     #[test]
     fn a_waker_that_panics_keeps_nobody_asleep() {
-        #[derive(Default)]
-        struct Woken(AtomicBool);
-        impl std::task::Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, SeqCst);
-            }
-        }
         let route = Route::new(0);
         let (entry, held, _line) = route.open();
         entry.capacity().set_max(3);
@@ -734,6 +743,36 @@ mod tests {
         assert!(route.offers().is_empty(), "it goes on without one");
         waiter.watch(Waker::noop());
         assert!(look(&entry, &waiter).is_some());
+    }
+
+    /// Whoever has the turn waits only as long as somebody can still take the place.
+    #[test]
+    fn a_turn_is_not_held_up_by_an_offer_that_came_to_nothing() {
+        for taken in [true, false] {
+            let route = Route::new(1);
+            let (entry, held, _line) = route.open();
+            let [first, second] = [(); 2].map(|()| route.join());
+            drop(held);
+            let now = straumr_time::Reading::system();
+            let woken = Arc::new(Woken::default());
+            second.watch(&Arc::clone(&woken).into());
+            let blocked = second.decide(false, true, now).0;
+            assert_eq!(
+                blocked,
+                Admission::Blocked(Deadline::after(now, OFFER_TIME))
+            );
+            first.wait_on();
+            assert!(!woken.0.load(SeqCst), "the offer stands");
+            let _held = taken.then(|| entry.reserve(now).unwrap());
+            if !taken {
+                entry.capacity().drain(Retirement::GoAway);
+            }
+            first.watch(Waker::noop());
+            assert_eq!(first.decide(false, false, now).0, Admission::Wait);
+            first.wait_on();
+            assert!(woken.0.load(SeqCst));
+            assert_eq!(second.decide(false, false, now).0, Admission::Dial);
+        }
     }
 
     #[test]

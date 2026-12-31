@@ -665,6 +665,7 @@ impl Pool {
                     Admission::Wait => {
                         drop(origins);
                         own.attend(home, clock);
+                        own.wait_on();
                     }
                     Admission::Blocked(end) => {
                         drop(origins);

@@ -9,6 +9,8 @@ use straumr_time::Timeout;
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
+mod crowd;
+
 type Got = Result<(Reservation, bool)>;
 type Caller = Pin<Box<dyn Future<Output = Got> + Send>>;
 
@@ -119,6 +121,24 @@ impl Connector for Steps {
     }
 }
 
+fn acquiring(client: Client, host: &'static str, after: Option<Stamp>, total: Timeout) -> Caller {
+    Box::pin(async move {
+        let home = Home::current(Driver::Tokio).unwrap();
+        let total = Cutoff::after(home.clock().unwrap(), total);
+        let host = OriginHost::from_parts(straumr_http_core::Scheme::Http, host, "/").unwrap();
+        let mut call = Connecting::new(host.url().origin());
+        let route = Route::Configured(None);
+        client
+            .acquire(&host, &total, &home, route, after, &mut call)
+            .await
+            .map(|got| {
+                let reused = got.place.progress().reused();
+                (got.place, reused)
+            })
+            .map_err(|error| error.timed_out_in(call.stage()))
+    })
+}
+
 struct Scene {
     steps: Arc<Steps>,
     client: Client,
@@ -153,22 +173,7 @@ impl Scene {
         self.at("a.test", None, straumr_time::Timeout::Off)
     }
     fn at(&self, host: &'static str, after: Option<Stamp>, total: Timeout) -> Caller {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let home = Home::current(Driver::Tokio).unwrap();
-            let total = Cutoff::after(home.clock().unwrap(), total);
-            let host = OriginHost::from_parts(straumr_http_core::Scheme::Http, host, "/").unwrap();
-            let mut call = Connecting::new(host.url().origin());
-            let route = Route::Configured(None);
-            client
-                .acquire(&host, &total, &home, route, after, &mut call)
-                .await
-                .map(|got| {
-                    let reused = got.place.progress().reused();
-                    (got.place, reused)
-                })
-                .map_err(|error| error.timed_out_in(call.stage()))
-        })
+        acquiring(self.client.clone(), host, after, total)
     }
     /// Polled once and then no more, unless the test says so.
     async fn parked(&self) -> Caller {

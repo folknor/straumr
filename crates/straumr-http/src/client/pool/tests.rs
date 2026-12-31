@@ -136,6 +136,14 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
 }
 
 impl Pool {
+    /// Nobody waits, dials or has a place any more, and all that was counted for them is back.
+    pub(in crate::client) fn assert_quiet(&self) {
+        let all = crate::ClientLimits::default().pending_dials.0;
+        assert_eq!(self.pending.available(), all, "permits to wait for a dial");
+        for (key, origin) in self.lock().iter() {
+            assert!(origin.evictable(), "{key:?} is still in use");
+        }
+    }
     fn test_checkout<'a>(
         self: &'a Arc<Self>,
         key: &'a Arc<url::Origin>,
