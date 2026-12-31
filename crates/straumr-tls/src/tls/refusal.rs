@@ -15,7 +15,6 @@ use straumr_pki::CertificateReason;
 pub struct CertificateError {
     detail: straumr_pki::CertificateError,
     alert: AlertDescription,
-    judgement: Option<straumr_base::ids::JudgementId>,
 }
 
 impl PartialEq for CertificateError {
@@ -39,11 +38,7 @@ impl From<straumr_pki::CertificateError> for CertificateError {
             C::Unsupported => A::UnsupportedCertificate,
             C::Unknown => A::CertificateUnknown,
         };
-        Self {
-            judgement: detail.judgement(),
-            detail,
-            alert,
-        }
+        Self { detail, alert }
     }
 }
 impl CertificateError {
@@ -133,13 +128,13 @@ impl CertificateError {
     /// if nobody was listening for events of that level, and for a refusal that no check has
     /// returned yet.
     pub fn judgement(&self) -> Option<straumr_base::ids::JudgementId> {
-        self.judgement
+        self.detail.judgement()
     }
 
     /// The same refusal, as the outcome of this judgement and of no other. A verifier can
     /// give the one that it had from an earlier connection.
     pub(crate) fn of_judgement(mut self, number: Option<straumr_base::ids::JudgementId>) -> Self {
-        self.judgement = number;
+        self.detail = self.detail.of_judgement(number);
         self
     }
 
@@ -166,7 +161,7 @@ impl core::fmt::Debug for CertificateError {
         if let Some(code) = self.platform_code() {
             out.field("platform", &code);
         }
-        if let Some(number) = self.judgement {
+        if let Some(number) = self.judgement() {
             out.field("judgement", &number);
         }
         out.finish()

@@ -146,7 +146,8 @@ impl CertificateError {
 
     /// The same refusal, as the outcome of this judgement and of no other. A verifier can
     /// give the one that it had from an earlier connection.
-    pub(crate) fn of_judgement(mut self, number: Option<straumr_base::ids::JudgementId>) -> Self {
+    #[doc(hidden)]
+    pub fn of_judgement(mut self, number: Option<straumr_base::ids::JudgementId>) -> Self {
         self.judgement = number;
         self
     }
