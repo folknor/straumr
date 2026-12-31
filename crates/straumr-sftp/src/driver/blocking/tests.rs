@@ -213,8 +213,10 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
     straumr_test_support::require_process_descriptors();
     watched(|| {
         let mut command = straumr_test_support::HostTool::Sh.command();
-        // The version packet, and nothing else for as long as it takes.
-        let version = r"printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
+        // The version packet in answer to INIT, since one before that is refused, and nothing
+        // else for as long as it takes.
+        let version = r"dd bs=1 count=9 >/dev/null 2>&1
+            printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
         command.args(["-c", version]);
         let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
         let shared = Arc::clone(&sftp.client.transport().shared);
