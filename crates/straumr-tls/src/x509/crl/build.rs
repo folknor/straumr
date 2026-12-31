@@ -140,7 +140,7 @@ pub(super) fn encode_tbs_cert_list(
     // A serial listed twice makes a CRL no parser here accepts: refused
     // before anything is signed.
     let serials = entries.iter().map(|e| e.serial.magnitude());
-    sort_distinct(serials.map(SortedSerial::new).collect())?;
+    sort_distinct(serials.map(|s| (SortedSerial::new(s), ())).collect())?;
     let mut body = Vec::new();
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));

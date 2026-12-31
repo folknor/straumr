@@ -234,8 +234,8 @@ struct Listed {
     signed: KeptEnvelope,
     number: Result<Option<CrlNumber>, Error>,
     entries: Vec<RevokedCertificate>,
-    /// Where each listed serial's magnitude lies in `der`, sorted by the
-    /// magnitude's bytes, so a lookup is a binary search.
+    /// Positions in `entries`, sorted by the bytes of the magnitude of the serial,
+    /// so a lookup is a binary search.
     serials: SerialIndex,
 }
 
@@ -267,13 +267,10 @@ impl SerialIndex {
         self.0.len()
     }
     fn new(entries: &[RevokedCertificate]) -> Result<Self, Error> {
-        let mut positions: Vec<_> = (0..entries.len()).collect();
-        let key = |i: &usize| SortedSerial::new(entries[*i].serial.magnitude());
-        positions.sort_unstable_by_key(key);
-        if positions.windows(2).any(|p| key(&p[0]) == key(&p[1])) {
-            return Err(Error::Malformed(Fault::CrlDuplicateSerial));
-        }
-        Ok(Self(positions))
+        let serials = entries.iter().enumerate();
+        let serials = serials.map(|(i, entry)| (SortedSerial::new(entry.serial.magnitude()), i));
+        let sorted = sort_distinct(serials.collect())?;
+        Ok(Self(sorted.into_iter().map(|(_, i)| i).collect()))
     }
     fn contains(&self, entries: &[RevokedCertificate], serial: &SerialNumber) -> bool {
         self.0
@@ -310,14 +307,17 @@ impl<'a> SortedSerial<'a> {
     }
 }
 
-/// Sorts the serial numbers of a list, and refuses one that is there twice.
+/// Sorts the serial numbers of a list, each with what goes with it, and refuses one that is
+/// there twice.
 ///
 /// Such a list is malformed: the two entries can disagree on date and reason, a differential
 /// on a signed object (CA/Browser Forum servercert issue 589; rustls-webpki and x509-limbo
 /// reject it too).
-fn sort_distinct(mut serials: Vec<SortedSerial<'_>>) -> Result<Vec<SortedSerial<'_>>, Error> {
+fn sort_distinct<T: Ord>(
+    mut serials: Vec<(SortedSerial<'_>, T)>,
+) -> Result<Vec<(SortedSerial<'_>, T)>, Error> {
     serials.sort_unstable();
-    if serials.windows(2).any(|w| w[0] == w[1]) {
+    if serials.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(Error::Malformed(Fault::CrlDuplicateSerial));
     }
     Ok(serials)
