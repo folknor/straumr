@@ -161,6 +161,9 @@ struct World {
     far: Far,
     /// A blocking handshake cannot be made again, so the transport waits in it.
     shaking: bool,
+    /// The last call of a blocking stream was ended by the want of input. One that was only put
+    /// off is made again: the outer session can hold more by then than the inner one has asked for.
+    starved: bool,
     /// Of whoever waits for input.
     reader: Option<Waker>,
     /// Of the call that was last given up for want of input. Its wake is still owed.
@@ -238,7 +241,10 @@ impl Lent {
             match call(&mut world) {
                 Answer::Nothing if world.shaking => panic!("both ends wait for each other"),
                 Answer::PutOff | Answer::Yielded if world.shaking => {}
-                answer => return answer.blocking(),
+                answer => {
+                    world.starved = matches!(answer, Answer::Nothing);
+                    return answer.blocking();
+                }
             }
         }
     }
@@ -360,6 +366,7 @@ impl Near {
             let stream = &mut self.stream;
             return finish(&self.world, |cx| poll(Pin::new(stream), cx));
         }
+        self.world.borrow_mut().starved = false;
         match block(&mut self.stream) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => None,
             result => Some(result),
@@ -519,6 +526,7 @@ fn run(data: &[u8], marks: &mut Marks) {
             heard: 0,
         },
         shaking: !script.tokio,
+        starved: false,
         reader: None,
         sleeper: None,
     }));
@@ -568,7 +576,11 @@ fn run(data: &[u8], marks: &mut Marks) {
         straumr_fuzz_engine::turn();
         if let Some(read) = near.read(5000) {
             delivered += check(delivered, &read.expect("the input is sound"));
-        } else if !world.borrow().waiting() && !world.borrow_mut().rest() {
+            continue;
+        }
+        let mut now = world.borrow_mut();
+        let over = (near.tokio || now.starved) && !now.waiting();
+        if over && !now.rest() {
             break;
         }
     }

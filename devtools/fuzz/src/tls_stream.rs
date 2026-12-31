@@ -507,11 +507,14 @@ impl Run<'_> {
         self.output_came(before, came);
     }
 
-    fn poll_limits(&self, handshake: bool) {
+    /// `failed`: the handshake ended in this poll. Then the alert has a share of its own, since
+    /// nobody comes back for the rest of it.
+    fn poll_limits(&self, handshake: bool, failed: bool) {
         let world = self.world.borrow();
         let call = &world.call;
         let steps = if handshake { SHARE } else { 1 };
-        assert!(call.writes <= SHARE, "{} writes", call.writes);
+        let writes = if failed { 2 * SHARE } else { SHARE };
+        assert!(call.writes <= writes, "{} writes", call.writes);
         assert!(call.reads <= SHARE, "{} reads", call.reads);
         assert!(
             call.input_vain <= steps * (SHARE + 1),

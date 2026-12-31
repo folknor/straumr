@@ -197,7 +197,10 @@ pub fn check_clean(run: &Outcome, answers: &[Got]) {
             assert!(run.result.is_err(), "nobody hears that the source failed");
         }
     }
-    if run.log.len() < asked(&run.input).len() {
+    // What follows a change of the protocol belongs to the new one, whatever it looks like. That it
+    // was all handed on was checked with the outcome.
+    let handed_over = matches!(run.result, Ok(Some(_)));
+    if !handed_over && run.log.len() < asked(&run.input).len() {
         let last = answers.last().expect("somebody asked");
         assert!(last.closes || !last.complete, "a request got lost");
     }

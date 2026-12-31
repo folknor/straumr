@@ -1,0 +1,5 @@
+Digest realm=r, nonce=n, qop=auth, Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256-sess, userhash=true
+
+Digest realm=r, nonce=n, qop=auth, algqrithm=SHA-256-sess, stale=TRUE
+
+Digest realm=r, nonce=m, qop=auth, stale=true

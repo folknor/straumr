@@ -110,7 +110,7 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
         run.world.borrow_mut().call = Call::default();
         let mut cx = Context::from_waker(&waker);
         let polled = guarded(|| opening.as_mut().poll(&mut cx))?;
-        run.poll_limits(true);
+        run.poll_limits(true, matches!(polled, Poll::Ready(Err(_))));
         match polled {
             Poll::Ready(Ok(stream)) => return Some(stream),
             Poll::Ready(Err(error)) => {
@@ -296,7 +296,7 @@ impl Tasks<'_> {
         }
         self.run.owes(self.stream.output_owed());
         if !self.run.world.borrow().panicked {
-            self.run.poll_limits(false);
+            self.run.poll_limits(false, false);
         }
         self.halves[half].wants_room = self.run.world.borrow().call.waits_for_room;
         if changed {

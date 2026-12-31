@@ -4,7 +4,9 @@
 //! other splits of the same input.
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, Request};
+use straumr_http_core::{
+    BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, OverLimit, Request,
+};
 use straumr_test_http1::{
     Ev, Opts, drive_client_opts, drive_server_opts, observe_server, reference_input, sections,
     split,
@@ -79,6 +81,11 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
     for mut decoder in [whole, pieces] {
         let step = answer;
         let Some(size) = chunk_size(line) else {
+            let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            if digits > 16 {
+                assert_eq!(step, Err(HttpRule::OverLimit(OverLimit::CHUNK_DIGITS)));
+                continue;
+            }
             assert!(matches!(
                 step,
                 Err(HttpRule::InvalidChunkSize | HttpRule::InvalidChunkExtension)

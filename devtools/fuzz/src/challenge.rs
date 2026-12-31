@@ -673,11 +673,12 @@ fn expected(settings: Settings, replies: &[Vec<&[u8]>], marks: &mut Marks) -> Ve
         };
         let (count, kept) = known.unwrap_or((0, None));
         let count = count + 1;
-        let cnonce = kept.clone().unwrap_or_else(|| {
+        // Only a session goes on with the one it began with (RFC 7616 section 3.4.2).
+        let session = offer.algorithm.ends_with("-sess");
+        let cnonce = kept.filter(|_| session).unwrap_or_else(|| {
             draws += 1;
             hex(&[draws - 1; 16])
         });
-        let session = kept.is_some() || offer.algorithm.ends_with("-sess");
         log.push(Event::Request(Some(offer.answer(login, count, &cnonce))));
         marks.reached("digest");
         sent = Sent::Digest {
