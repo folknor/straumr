@@ -181,6 +181,17 @@ impl Target {
         };
         self.shown_as(scheme, transport.default_port())
     }
+    /// The same without the path. A path that is none to Core Foundation, such as one with a `|`,
+    /// must not end the connection, and CFNetwork keeps the path from the script anyway.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn native_pac_origin(&self) -> String {
+        let path = "/".into();
+        Self {
+            path,
+            ..self.clone()
+        }
+        .native_pac_url()
+    }
     /// Whether the engine of a PAC script is given more of the URL than its origin. CFNetwork shows
     /// the script no more than that all the same.
     #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
@@ -278,5 +289,8 @@ mod tests {
         ] {
             assert_eq!(Target::parse(url).unwrap().native_pac_url(), expected);
         }
+        let barred = Target::parse("ws://a.x:81/a|b").unwrap();
+        assert_eq!(barred.native_pac_url(), "http://a.x:81/a|b");
+        assert_eq!(barred.native_pac_origin(), "http://a.x:81/");
     }
 }

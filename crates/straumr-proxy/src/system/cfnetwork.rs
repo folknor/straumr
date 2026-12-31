@@ -425,7 +425,8 @@ static EVALUATIONS: straumr_base::Capacity =
 /// this happens on a thread that may be left behind. As a thread of its own it has
 /// no other run loop sources either.
 fn execute(source: &Source, target: &Target, budget: &straumr_time::Cutoff) -> Result<Outcome> {
-    let (script_source, asked, until) = (source.clone(), target.native_pac_url(), budget.clone());
+    let (script_source, until) = (source.clone(), budget.clone());
+    let (asked, origin) = (target.native_pac_url(), target.native_pac_origin());
     let asked = aside(budget, &EVALUATIONS, move |_slot| {
         let failed = |why| script_source.native_failure(why);
         let location = |location: &str| {
@@ -441,7 +442,9 @@ fn execute(source: &Source, target: &Target, budget: &straumr_time::Cutoff) -> R
                 string(script).ok_or(failed(NativePacFailure::NoCfNetworkAnswer))?,
             ),
         };
-        let target = url(&asked).ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
+        let target = url(&asked)
+            .or_else(|| url(&origin))
+            .ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
         // Reading the settings can have taken all the time.
         if until.expired() {
             return Ok(Outcome::Expired);
@@ -641,6 +644,8 @@ mod tests {
         let mut wrong = Vec::new();
         for (target, url) in [
             ("http://a.example/p", "http://a.example/"),
+            // No URL to Core Foundation.
+            ("http://a.example/p|q", "http://a.example/"),
             ("ws://a.example/p", "http://a.example/"),
             ("http://a.example:8080/p", "http://a.example:8080/"),
             ("https://a.example/p", "https://a.example/"),

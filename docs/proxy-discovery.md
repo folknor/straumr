@@ -1071,7 +1071,8 @@ parts, and nothing begins beside a silent route.
   - Only on an unreachable failure while dialing, during proxy TLS before the
     handshake completes, or before a `socks5` or `socks5h` proxy has answered the greeting.
   - **Not** marked down for `DialError::NoRoute` (local host has no route),
-    when a dial timed out before trying all addresses, or after TCP already
+    for `DialError::Retired` (an address that had not answered was given up to make room for
+    a later one), when a dial timed out before trying all addresses, or after TCP already
     connected to an `http`, `socks4` or `socks4a` proxy, or because another route opened
     before its part of the time was over.
   - A silent proxy is marked down after 1.5 seconds of silence, whoever's limit ended
