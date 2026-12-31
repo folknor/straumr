@@ -382,7 +382,7 @@ What is wrong with an X.509 structure is `x509::Error::Malformed`, and its `Faul
 and the rule. Whoever reads the field names it, and nobody renames it on the way, so a question about one field of a
 certificate can fail over another that is read before it. `x509::Error::Der` has a failure of the DER reader. Rules
 of DER that the reader of a structure checks itself, such as a default that is spelled out, are a `Fault`. So is a rule
-that straumr-crypto finds broken in the parameters of a key or a signature: it says which one, and straumr-tls adds
+that straumr-crypto finds broken in the parameters of a key or a signature: it says which one, and straumr-pki adds
 whose parameters they are. What this
 crate only does not read has variants of its own. That a critical extension cannot be processed is no
 fault of the structure at all: the certificate is read, and whoever relies on it refuses it for the role that it has,

@@ -1,8 +1,8 @@
 //! Bounds of parsing X.509, and the
 //! sizes and times of what goes with that, such as revocation and the roots of the system. In
-//! `x509/`, `tls/pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
+//! `x509/`, `pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
 //! comes from a format or a system (`brokkr.toml` checks). What a connection may take is in
-//! `tls/limits.rs`, with the relations between the two. The signature policy chooses the
+//! `tls/limits.rs` of straumr-tls, with the relations between the two. The signature policy chooses the
 //! permitted curves and RSA floor. Its default floor and fixed RSA ceiling live here.
 
 #[cfg(all(windows, feature = "system-trust"))]

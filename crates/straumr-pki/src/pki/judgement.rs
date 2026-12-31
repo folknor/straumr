@@ -9,6 +9,7 @@ use straumr_diagnostics::report;
 #[derive(Clone, Copy, Debug)]
 pub struct Judgement(Option<JudgementId>);
 impl Judgement {
+    /// A new one for each peer that is judged.
     pub fn begin() -> Self {
         Self(Event::judgement_enabled().then(JudgementId::next))
     }
@@ -19,6 +20,7 @@ impl Judgement {
     ) -> Result<T, crate::CertificateError> {
         result.map_err(|fault| crate::CertificateError::from(fault).of_judgement(self.0))
     }
+    /// The number in the events and in the refusal, if somebody listens.
     pub fn id(self) -> Option<JudgementId> {
         self.0
     }
@@ -280,6 +282,7 @@ mod tests {
 }
 
 #[cfg(feature = "test-support")]
+#[doc(hidden)]
 impl Judgement {
     pub fn silent() -> Self {
         Self(None)

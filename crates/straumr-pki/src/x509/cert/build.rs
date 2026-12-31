@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
-#[cfg(any(test, feature = "test-support"))]
 #[cfg(test)]
 use crate::x509::Fault;
 use crate::x509::extension;
@@ -91,6 +90,7 @@ fn basic_extensions(role: DeclaredRole, names: &[GeneralName]) -> Result<Vec<Ext
 
 /// Basic extensions for names given as strings.
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
     let role = if is_ca {
         DeclaredRole::Ca { path_len: None }
@@ -146,6 +146,7 @@ impl Issuance<'_> {
 /// `SubjectPublicKeyInfo`, inner `signature` AlgorithmIdentifier, and an
 /// arbitrary slice of v3 extensions.
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn build_tbs_raw(
     serial: impl Into<SerialNumber>,
     issuer_der: &[u8],

@@ -4,7 +4,7 @@
 //! `tls/` and in `stream/` a constant that is a number or a time is part of a wire format
 //! (`brokkr.toml` checks). What a certificate may hold and what a path may cost is in
 //! `x509/limits.rs`. The number of certificates in a message follows from that and is
-//! `pki::MAX_CERTIFICATE_ENTRIES`.
+//! `straumr_pki::MAX_CERTIFICATE_ENTRIES`.
 //!
 //! # A peer that sends nothing useful
 //!
@@ -517,7 +517,7 @@ fn published_limits_match_the_engines() {
         assert_eq!(bytes % 1024, 0);
         assert!(handbook.contains(&format!("{} KiB{suffix}", bytes / 1024)));
     }
-    let certificates = crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+    let certificates = straumr_pki::MAX_CERTIFICATE_ENTRIES;
     assert!(handbook.contains(&format!("{certificates} certificates")));
     assert!(handbook.contains(&format!(
         "{} empty application records without",

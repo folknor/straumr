@@ -1,5 +1,6 @@
 use core::error::Error;
 use straumr_base::Known;
+#[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     use crate::x509;
     straumr_base::plain!(error;

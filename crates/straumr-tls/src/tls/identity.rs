@@ -3,7 +3,6 @@
 use super::codec::SignatureScheme;
 use super::config::ConfigError;
 use super::crypto::SigKind;
-use super::pki::StapledCrl;
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls12};
@@ -11,7 +10,9 @@ use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls
 use crate::x509::Certificate;
 #[cfg(test)]
 use crate::x509::Fault;
-use straumr_pki::local::{IdentityIndex, LocalChain, LocalError, ShownChain};
+use straumr_pki::IdentityIndex;
+use straumr_pki::StapledCrl;
+use straumr_pki::local::{LocalChain, LocalError, ShownChain};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

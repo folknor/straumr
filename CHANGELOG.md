@@ -113,6 +113,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 ### All crates
 
 - **straumr-host** is a new crate, with timers, waits, sockets, DNS, threads and child processes.
+- **straumr-pki** is a new crate, with the certificates and the roots that were in **straumr-tls**. See [there](#straumr-pki) for the new paths.
 - Time limits are a `Timeout`: `Timeout::After(duration)`, or `duration.into()`, and `Timeout::Off`. Those that cannot be zero are a
   `Timeout<NonZeroDuration>`. This replaces `Duration`, `Option<Duration>` and `NonZeroDuration` in settings and setters.
 - Counts, sizes, positions and numbers in settings, errors and events are types of their own, such as `ConnectionsPerHost`, `ByteCount`,
@@ -224,51 +225,70 @@ These have changed as well:
 
 ### straumr-pki
 
-- New crate for X.509, names, certificate policies, path verification, CRLs, OCSP and trust stores.
-  Import `x509` and certificate types such as `RootCertStore`, `ReferenceName` and `IssuerPolicy` from
-  `straumr_pki`. Algorithm names and policy live in its `signature_registry`. Signature schemes stay in TLS.
-- Offline checks return `straumr_pki::CertificateError`. Search details are reported by
-  `straumr_pki::telemetry::Event` with the same judgement number as the TLS refusal.
-  Certificate search and root events now have the prefix `Pki`. Read the anchor and revocation
-  counts on `VerifiedPath` with `anchor()`, `crl_checked()` and `ocsp_checked()`.
+**New: everything that reads, judges or finds certificates.** It was part of **straumr-tls**, which exports it whole as
+`straumr_tls::straumr_pki`, as **straumr-http** does with `straumr_http::straumr_pki` and **straumr-server** with
+`straumr_server::tls::straumr_pki`. Change the paths. Your manifest stays as it is: the root features and `public-suffix` have the same names,
+defaults and effects in **straumr-tls**. Depend on `straumr-pki` itself to check or issue certificates without TLS.
 
-### straumr-tls
+| From straumr-tls 0.0.2 | Now in |
+|---|---|
+| The module `straumr_tls::x509` | `straumr_pki::x509` |
+| `CertChain`, `CertificatePolicy`, `CertificateReason`, `CrlStore`, `DnsName`, `IssuerPolicy`, `NameForm`, `OcspRefusal`, `PathLimit`, `ReferenceName`, `RootCertStore`, `StoreError` and `registry_suffix` of `straumr_tls::tls` | `straumr_pki` |
+| `CertSha256`, `SpkiSha256`, `InvalidFingerprint`, `PemRoots`, `PemRootsError`, `SkippedPem`, `RootsError`, `NativeRoots`, `RootSetting`, `Skipped`, `SkipReason`, `WebpkiRoots`, `SkippedRoot`, `SystemTrust`, `ExtraRootError`, `ExtraRootFault` and `PlatformError` of `straumr_tls` | `straumr_pki` |
+| `AlgorithmId`, `SignaturePolicy`, `Use`, `find_by_oid`, `resolve` and `verify` of `straumr_tls::signature_registry` | `straumr_pki::signature_registry`. `SignatureScheme` and `find_by_tls_scheme` stay |
+| `CertificateRejection`, `CrlRejection`, `StapleRejection`, `TlsCrl` and `TlsSystemVerdict` of straumr-diagnostics | `straumr_pki::CertificateRejection`, and `CrlRejection`, `StapleRejection`, `PkiCrl` and `PkiSystemVerdict` of `straumr_pki::model` |
+| The events `TlsBundledRootsSkipped`, `TlsCertificateRejected`, `TlsCrlSkipped`, `TlsDetailOmitted`, `TlsInstalledRootsSkipped`, `TlsPathRejected`, `TlsStapleSkipped` and `TlsSystemVerdict` | `straumr_pki::telemetry::Event`, and they begin with `Pki`. `TlsPeerRefused` is one of `straumr_tls::telemetry::Event` and has the same judgement number |
 
-- Use `Trust::configured()?` for the configured roots. Root features and defaults are unchanged.
-  TLS still chooses the wire alert and reports the final peer refusal.
+What stays in **straumr-tls** is `tls::Trust`, `ClientAuth`, `CertificateVerifier`, and `tls::CertificateError` and `VerifierError`, which know alerts.
+
+These have changed as well:
 
 | Before | Now |
 |---|---|
-| `Connection::client(&ClientConfig)` | It takes a `ClientTarget`: from `build()` of a builder with a `server_name`, from `config.with_server_name(name)`, or from `config.unnamed()?` |
+| `Use::Handshake` | `Use::Proof` |
+| `CertificatePolicy` failing with a `tls::Error` | With a `straumr_pki::CertificateError`, which has a `classification()` in place of `alert()`. It becomes a `tls::CertificateError` with `into()` |
+| `CertificatePolicy::with_issuer_policy` and `with_signature_policy` returning the policy | They return a `Result`, with a `straumr_pki::ConfigError` for a rule on P-256 issuers that the signatures contradict |
 | `ReferenceName::parse` as an `Option` | A `Result` |
-| `ClientAuth::new(roots, true)` | `ClientAuth::new(roots, ClientAuthMode::Required)` |
-| `TlsStream::new`, `new_async` and `new_futures` failing with an `io::Error` | With a `StreamError`. It becomes an `io::Error` with `into_io` |
-| `TlsConnector::agent(config)` | `agent(UreqRouting, builder)?`: `Direct`, `Proxy(proxy)` or `Builder` |
-| `tls_exporter(label, context, out)` | The context is an `Option` |
-| `info.client_certificates` as a `Vec` | `Option<CertChain>`. `CertChain::into_vec` is gone |
-| `ConfigError` for a chain, a store or a limit | `IdentityError`, `EmptyRoots`, `InvalidRecordSizeLimit` and `InvalidCertificateMessageLimit` |
 | `Certificate::issue*`, `prepare*`, `self_signed*` | `x509::Issuer` and `x509::Profile`, with `Profile::from_request` for a request |
 | `CrlBuilder`, `OcspResponseBuilder` | `Issuer::crl`, `Issuer::ocsp` |
 | `PreparedCertificate`, `PreparedCrl`, `PreparedOcsp` | `x509::Prepared`, whose `finish` checks the signature |
 | `Certificate::issuer()?`, `validity()?` and the like | They return the value: a certificate is read whole. `CertificateInspection` and `CrlInspection` are for damaged ones |
 | `sha256_thumbprint()` | `fingerprint()`, a `CertSha256` |
 | `x509::CrlReason` | `x509::RevocationReason`, without `Unspecified`, which is `None`, and `RemoveFromCRL` |
-| `verify_server_chain` and its kin returning `()` | A `VerifiedPath`, or a `CertificateError` |
+| `verify_server_chain` and its kin returning `()` | A `VerifiedPath` |
+| `PlatformError::operation()`, a `PlatformOperation` | `PlatformError` is an enum: `Call` with a `PlatformCall` and the code, `Input` and `Answer` |
 | `check_for_cert` returning the status | A `VerifiedStaple`, with `require_good` |
 | `add_der`, `add_pem` of `RootCertStore` returning `()` | An `Admission`: new, there already, or freed from the limit of a bundle |
 | `CrlStore::add` | It returns a `Result` |
 | Roots failing with an `io::Error` | With a `RootsError`, whose `report()` has the details |
 | `SignaturePolicy::permits(use, id, key)` | `permits(use, pair)` with a fitted pair, and `permits_name` |
+
+- `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named. `SystemTrust::skipped_count` has the whole number.
+- CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
+- A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
+- `Trust::server` checks a chain with its stapled OCSP responses and a CRL, as a handshake does. `CertificatePolicy::trust()` gives a `Trust` and `CertChain::presented` the chain.
+- The package `straumr-pki` has the data of the Public Suffix List and is under `(MIT OR Apache-2.0) AND MPL-2.0`. `straumr-tls` is under `MIT OR Apache-2.0` alone now.
+
+### straumr-tls
+
+- `Trust::configured()?` is new, for the roots of the enabled features.
+
+| Before | Now |
+|---|---|
+| `Connection::client(&ClientConfig)` | It takes a `ClientTarget`: from `build()` of a builder with a `server_name`, from `config.with_server_name(name)`, or from `config.unnamed()?` |
+| `ClientAuth::new(roots, true)` | `ClientAuth::new(roots, ClientAuthMode::Required)` |
+| `TlsStream::new`, `new_async` and `new_futures` failing with an `io::Error` | With a `StreamError`. It becomes an `io::Error` with `into_io` |
+| `TlsConnector::agent(config)` | `agent(UreqRouting, builder)?`: `Direct`, `Proxy(proxy)` or `Builder` |
+| `tls_exporter(label, context, out)` | The context is an `Option` |
+| `info.client_certificates` as a `Vec` | `Option<CertChain>`. `CertChain::into_vec` is gone |
+| `ConfigError` for a chain, a store or a limit | `IdentityError`, `EmptyRoots`, `InvalidRecordSizeLimit` and `InvalidCertificateMessageLimit` |
 | `KeyLogStatus` with `stopped`, `write_error` | `failure`, a `KeyLogFailure`. Files are opened with a `KeyLogMode` |
 | `Awaited` with the fields `input` and `signer` | An enum: `Ready`, `Waiting`, `Failed` |
 
 - An idle `TlsStream` holds 2 to 3 KB on the heap, where it kept up to 70 KB.
 - Received data is wiped from memory once it is read. `docs/security.md` says where that ends.
 - `ClientConfig::with_alpn`, `with_runtime` and `ServerConfig::with_alpn` give a variant of a configuration and build nothing.
-- `RootPlan` says which files the installed roots come from, and `load_with` can require every one that was named. `SystemTrust::skipped_count` has the whole number.
 - `TlsStream::try_read`, `try_write`, `try_flush` and `try_close` return an `Attempt`, which says what can make progress. `into_goodbye` gives the transport and a last `close_notify`.
-- CRLs above 16 MiB or 262,144 entries load with a `ParseBudget`. Reading one takes a quarter less time, or half with random serial numbers.
-- A certificate that is proven to be revoked is `Revoked`, also if the search then runs into its limit for signatures. A revocation counts beside extensions that have no part in the status.
 - A failure of this side always sends `internal_error`. What goes wrong with the threads of the asynchronous drivers is `Error::Worker`. Checks and waits for signers have 64 of the 1,024 threads each for themselves.
 - A TLS 1.2 server that repeats `supported_groups` is no longer refused. A TLS 1.2 identity on P-256 or P-384 signs with the hash of the other curve for a peer that lists no other.
 - `SignerPause` asks sooner, so a signature is found late by about an eighth of the time it took. A second `file_keylog` for an open file is refused, and so is one on systems other than Unix and Windows.
@@ -1831,20 +1851,20 @@ These have changed as well:
 - **straumr-diagnostics** and **straumr-tls**: Whatever refuses the certificate of a peer in a
   handshake is told by one event, `TlsPeerRefused`: also a name that does not match, a stapled CRL
   that cannot be read, a verifier of yours, Windows, macOS, and the checks that come after those two.
-  `PkiSystemVerdict` tells what the system had said, with its codes, and that it had accepted a
+  `TlsSystemVerdict` tells what the system had said, with its codes, and that it had accepted a
   server that straumr-tls then refused. All events about one judgement have its number, which
   `CertificateError::judgement` gives as well, and those from a search for a path the number of that
-  search. `PkiCrlSkipped` says which list, by its place in the new `CrlStore::iter`. A search tells
-  each detail once and no more than 32, and then `PkiDetailOmitted`. **Breaking changes**:
+  search. `TlsCrlSkipped` says which list, by its place in the new `CrlStore::iter`. A search tells
+  each detail once and no more than 32, and then `TlsDetailOmitted`. **Breaking changes**:
   `TlsPathVerificationFailed` and `TlsWindowsTrustRejected` are gone for these, and so is
   `TlsExtraRootRejected`, which said the same as the error of `SystemTrust::with_extra_roots`.
-  `PkiCertificateRejected`, `PkiPathRejected` and `PkiCrlSkipped` have other fields. New is
+  `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` have other fields. New is
   `enabled_for`, whether somebody hears of events of a level.
 - **straumr-tls**: The stapled OCSP responses that are checked after Windows or macOS has trusted a server
   share one allowance of 64 signature verifications. Each had its own, so a server could ask for thousands.
   One that needs more is refused with `PathLimit::Signatures`. A stapled revocation now also counts if the
   issuer's certificate has something that only the system tolerates, such as an odd date.
-- **straumr-diagnostics** and **straumr-tls**: The event `PkiStapleSkipped` tells which of these responses
+- **straumr-diagnostics** and **straumr-tls**: The event `TlsStapleSkipped` tells which of these responses
   could not say whether a certificate is revoked, and why, as a `StapleRejection`. The system still decides then.
 - **straumr-tls**: `OcspResponse::check_for_cert` and its variants give `OcspCheckError::SignatureLimit`
   whenever the verifications run out. Another certificate for the same responder could hide that.
@@ -2186,7 +2206,7 @@ These have changed as well:
   its keys is reported as `Event::TlsKeyLogEnabled`. `ServerConfig` also has `versions`,
   `key_exchange_groups`, `cipher_suites` and `requires_extended_master_secret`, both have
   `Debug`, and `ALPN_H2` names HTTP/2. Installed roots that are left out are reported as
-  `Event::PkiInstalledRootsSkipped`, and a directory that you named without hashed names in it
+  `Event::TlsInstalledRootsSkipped`, and a directory that you named without hashed names in it
   as `SkipReason::NoHashedFiles`. A client for TLS 1.2 alone makes keys only for the groups it
   offers.
 - **straumr-http-core**: **Breaking changes**: `HttpDate::parse_unix_seconds` and

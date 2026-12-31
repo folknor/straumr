@@ -242,6 +242,7 @@ struct Listed {
 mod build;
 pub use build::Crl;
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use build::fixtures::CrlFixture;
 #[cfg(test)]
 use build::{crl_reason_extension, encode_tbs_cert_list};

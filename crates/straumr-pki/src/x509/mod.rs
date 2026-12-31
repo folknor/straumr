@@ -32,6 +32,7 @@ macro_rules! byte_enum {
 // Issuance is part of the base X.509 API. The server's loopback
 // identity and the certificate builders share the same key types and
 // encoders as verification, with no optional dependency to isolate.
+#[doc(hidden)]
 pub mod cert;
 mod crl;
 mod csr;
@@ -97,6 +98,7 @@ impl<'a> CertificateRef<'a> {
 
 pub use cert::{CaStatus, Certificate, CertificateInspection};
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use crl::CrlFixture;
 pub use crl::{
     CertificateRevocationList, Crl, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
@@ -114,6 +116,7 @@ pub use name_constraints::{
     NameConstraints, NameSubtrees,
 };
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use ocsp::ResponseData;
 pub use ocsp::{
     OcspCertId, OcspCertStatus, OcspError, OcspErrorStatus, OcspHash, OcspRequest,

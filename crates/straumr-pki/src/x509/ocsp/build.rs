@@ -79,6 +79,7 @@ impl ResponseData {
     /// `next_update` is not after `this_update` or that is before 1970: no check
     /// at any time would take such a status.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn good(
         leaf: &Certificate,
         issuer: &Certificate,
@@ -90,6 +91,7 @@ impl ResponseData {
 
     /// Starts a builder for a `(leaf, issuer)` pair with status `Revoked`.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn revoked(
         leaf: &Certificate,
         issuer: &Certificate,
@@ -177,6 +179,7 @@ impl ResponseData {
     /// the responder cert's public key. One that cannot be read fails at sign time.
     /// Calling again replaces the earlier certificate.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn delegated_responder_cert(mut self, responder_cert_der: Vec<u8>) -> Self {
         self.responder = Some(responder_cert_der);
         self
@@ -184,6 +187,7 @@ impl ResponseData {
 
     /// Embeds something that the ResponderID does not speak of, before all else.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn embed(mut self, der: Vec<u8>) -> Self {
         self.extra_certs.insert(0, der);
         self
@@ -205,6 +209,7 @@ impl ResponseData {
     /// Signs the response, producing a complete RFC 6960 `OCSPResponse` with
     /// `responseStatus = successful` and the BasicOCSPResponse inside.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
         let prepared = self.prepare(signer.algorithm())?;
         // system source: prepared responses accept another RNG
@@ -214,6 +219,7 @@ impl ResponseData {
     /// The signed response with these extensions beside its status and beside all of it,
     /// whatever is wrong with them.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn sign_with_extensions(
         self,
         signer: &CertSigner<'_>,
@@ -249,6 +255,7 @@ impl ResponseData {
     /// `sig_alg` must match the algorithm of the external signer; it is written
     /// into the `BasicOCSPResponse.signatureAlgorithm` field.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn prepare(self, sig_alg: SignatureAlgorithm) -> Result<ResponseTbs, Error> {
         crate::x509::signer::check_issuance(sig_alg)?;
         let tbs = self.build_tbs_response_data()?;
@@ -355,6 +362,7 @@ impl ResponseData {
 /// the responder's out-of-process key, then call [`finish`](Self::finish) with
 /// the resulting signature to obtain the complete [`OcspResponse`].
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub struct ResponseTbs {
     pub(super) tbs: Vec<u8>,
     pub(super) algorithm: SignatureAlgorithm,
@@ -362,6 +370,7 @@ pub struct ResponseTbs {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 impl ResponseTbs {
     /// Signs with the supplied source after checking the prepared algorithm.
     /// The caller must select the correct key among keys of that algorithm.

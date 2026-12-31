@@ -1,10 +1,11 @@
 //! Pure decisions for Security.framework. OSStatus values from Apple's SecBase.h.
 use crate::model::{PkiSystemDetail as Detail, PkiSystemVerdict};
 use crate::pki::Judgement;
+use crate::system::VerifierError;
 use crate::system::machine::PlatformPath;
 use crate::system::{Extra, PlatformCall, PlatformError};
 use crate::x509::Time;
-use crate::{CertificateError, CertificateReason, Classification, VerifierError};
+use crate::{CertificateError, CertificateReason, Classification};
 use alloc::vec::Vec;
 
 const ITEM_NOT_FOUND: i32 = -25300;

@@ -765,8 +765,8 @@ fn awaiting_certificate(
 /// client cert is rejected. (Self-signed leaf == its own trust anchor.)
 #[test]
 fn tls13_mtls_rejects_expired_client_cert() {
-    use crate::tls::pki::RootCertStore;
     use crate::x509::CertSigner;
+    use straumr_pki::RootCertStore;
 
     let key = crate::test_util::p384_key(b"f1-13-expired");
     let name = DistinguishedName::common_name("expired-client");
@@ -808,8 +808,8 @@ fn tls13_mtls_rejects_expired_client_cert() {
 /// the same enforced verification time.
 #[test]
 fn tls13_mtls_accepts_valid_client_cert() {
-    use crate::tls::pki::RootCertStore;
     use crate::x509::CertSigner;
+    use straumr_pki::RootCertStore;
 
     let key = crate::test_util::p384_key(b"f1-13-valid");
     let name = DistinguishedName::common_name("valid-client");

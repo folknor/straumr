@@ -79,7 +79,7 @@ impl ServerCertificates {
                     ext::Staple::Crl => return Err(Fault::CrlAboveLeaf.into()),
                 }
             }
-            presented.push(crate::tls::pki::PresentedEntry { der, response });
+            presented.push(straumr_pki::PresentedEntry { der, response });
         }
         // RFC 8446 §4.4.2.4: an empty list from a server is `decode_error`.
         let Some(chain) = CertChain::presented(presented) else {

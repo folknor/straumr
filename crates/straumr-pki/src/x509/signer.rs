@@ -127,6 +127,7 @@ impl CertSigner<'_> {
 
     /// The DER AlgorithmIdentifier for the signature.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn algorithm_identifier(&self) -> Vec<u8> {
         self.algorithm().algorithm_identifier()
     }
@@ -134,6 +135,7 @@ impl CertSigner<'_> {
     /// Signs `tbs` with the system's randomness, returning the bytes for the signature
     /// BIT STRING.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, Error> {
         // system source: `sign_with_rng` takes another
         self.sign_with_rng(tbs, &mut OsRng)

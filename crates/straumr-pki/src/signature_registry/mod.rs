@@ -34,6 +34,7 @@
 // A new kind of algorithm has to get an answer everywhere here.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+#[doc(hidden)]
 pub mod algorithm;
 #[cfg(test)]
 mod ec;
@@ -41,6 +42,7 @@ mod resolve;
 #[cfg(test)]
 mod rsa;
 use crate::x509::Error;
+#[doc(hidden)]
 pub use algorithm::operations;
 pub use algorithm::{AlgorithmId, UnknownAlgorithm};
 pub use resolve::{resolve, verify};
@@ -60,6 +62,7 @@ pub fn find_by_oid(oid: Oid<'_>) -> Option<AlgorithmId> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum SignatureRefusal {
     Mismatch,
     UnsupportedAlgorithm,
@@ -100,6 +103,7 @@ impl SignaturePolicy {
         Ok(())
     }
 
+    #[doc(hidden)]
     pub fn check_chain_signature<'a>(
         &self,
         key: &'a AnyPublicKey,
@@ -133,6 +137,7 @@ impl SignaturePolicy {
         self.check(usage, pair).is_ok()
     }
 
+    #[doc(hidden)]
     pub fn check(&self, usage: Use, pair: Fitting<&AnyPublicKey>) -> Result<(), SignatureRefusal> {
         let id = AlgorithmId::fitted(pair);
         // Chain permissions deliberately allow every key-compatible MGF1
@@ -234,6 +239,7 @@ mod policy {
         }
 
         /// The same without any signature by a key on `banned`.
+        #[doc(hidden)]
         pub fn without_curve(mut self, banned: CurveId) -> Self {
             self.permitted
                 .retain(|(operation, _)| operation.curve() != Some(banned));
@@ -241,6 +247,7 @@ mod policy {
         }
 
         /// Whether a key on `curve` can make a signature that is permitted here.
+        #[doc(hidden)]
         pub fn permits_curve(&self, usage: Use, curve: CurveId) -> bool {
             let mut permitted = self.permitted.iter();
             permitted.any(|(operation, with)| *with == usage && operation.curve() == Some(curve))
@@ -277,17 +284,20 @@ mod policy {
         }
 
         /// Whether a signature of this algorithm can be acceptable with some key.
+        #[doc(hidden)]
         pub fn permits_some(&self, usage: Use, id: AlgorithmId) -> bool {
             super::operations(id).any(|operation| self.has(usage, operation))
         }
 
         /// Profile membership before any key size floor is applied.
+        #[doc(hidden)]
         pub fn has_rsa(&self) -> bool {
             self.permitted.iter().any(|(op, _)| op.is_rsa())
         }
 
         /// Whether this very [`AlgorithmId`] is permitted with
         /// some key.
+        #[doc(hidden)]
         pub fn has(&self, usage: Use, operation: AlgorithmId) -> bool {
             let possible = !operation.is_rsa() || !self.rsa_sizes().is_empty();
             possible && self.contains(usage, operation)
@@ -380,6 +390,7 @@ mod policy {
         /// Whether it permits on certificates what [`modern`](Self::modern) does, sizes
         /// included. A verifier that is not told of a policy can stand for that and no
         /// other.
+        #[doc(hidden)]
         pub fn has_public_chains(&self) -> bool {
             let public = Self::modern();
             let chains = |policy: &Self| -> Vec<AlgorithmId> {

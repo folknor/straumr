@@ -46,6 +46,8 @@ use straumr_crypto::{
     keys::{AnyPrivateKey, PrivateKeyReadOptions},
     rng::CryptoRng,
 };
+/// The certificates, such as the chain of a client in [`Info`] and the roots for `ClientAuth`.
+pub use straumr_pki;
 use straumr_pki::x509::{Certificate, Time, Validity};
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
@@ -84,7 +86,7 @@ pub enum IdentityField {
     MissingChain,
     LeafUsage,
     /// The certificate at this place in the chain. The leaf is at zero.
-    Certificate(straumr_pki::local::IdentityIndex),
+    Certificate(straumr_pki::IdentityIndex),
     /// The chain as a whole exceeds the message limit.
     CertificateChain,
     PrivateKey,
@@ -196,7 +198,7 @@ impl Identity {
             .map(|(index, block)| {
                 block.decode_as(PemLabel::Certificate).map_err(|error| {
                     identity_input(
-                        IdentityField::Certificate(straumr_pki::local::IdentityIndex(index)),
+                        IdentityField::Certificate(straumr_pki::IdentityIndex(index)),
                         error,
                     )
                 })
@@ -561,8 +563,7 @@ impl Acceptor {
     /// installed after it:
     ///
     /// ```no_run
-    /// use straumr_server::tls::Acceptor;
-    /// use straumr_pki::CertChain;
+    /// use straumr_server::tls::{Acceptor, straumr_pki::CertChain};
     /// fn renew(
     ///     acceptor: &Acceptor,
     ///     ask_the_ca: impl Fn(&CertChain) -> std::io::Result<Vec<u8>>,
@@ -818,7 +819,7 @@ mod tests {
                 let error = IdentityError::of(&error).unwrap();
                 assert_eq!(
                     error.field(),
-                    IdentityField::Certificate(straumr_pki::local::IdentityIndex(index))
+                    IdentityField::Certificate(straumr_pki::IdentityIndex(index))
                 );
                 assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
             }

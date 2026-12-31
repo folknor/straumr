@@ -198,7 +198,6 @@ pub(super) mod fixtures {
             })
         }
 
-        #[cfg(any(test, feature = "test-support"))]
         pub fn undated(mut self) -> Self {
             self.next_update = None;
             self

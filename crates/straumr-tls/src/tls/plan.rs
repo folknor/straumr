@@ -10,11 +10,11 @@ use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
 use super::crypto::{SigKind, SuiteParams, default_suites};
 use super::groups::{self, NamedGroup};
-use super::pki::IssuerPolicy;
 use super::{ProtocolVersion, SupportedCipherSuite};
 use crate::signature_registry::{SCHEMES, SignaturePolicy, Use, find_by_tls_scheme, operations};
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
+use straumr_pki::IssuerPolicy;
 
 /// What is asked for. The plan can be less, and never more.
 #[derive(Clone, Copy)]

@@ -116,6 +116,11 @@ class Checks(unittest.TestCase):
                 ([("straumr-test-tls", "dev"), ("straumr-test-tls", "straumr-tls", "normal")], True),
                 ([(crypto, "normal")], False),
             ]),
+            ("pki-without-host", "straumr-pki", [
+                ([("straumr-host", "normal")], True), ([("straumr-host", "build")], True),
+                ([(crypto, "normal"), (crypto, "straumr-host", "normal")], True),
+                ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], False),
+            ]),
             ("sftp-without-crypto", "straumr-sftp", [
                 ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
                 ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
@@ -191,10 +196,20 @@ class Checks(unittest.TestCase):
         for name, kind, count in [("straumr-base", None, 0), ("straumr-diagnostics", None, 1),
                                   ("straumr-new", "build", 1), ("straumr-test-support", "dev", 0)]:
             edge = {"name": name, "kind": kind, "rename": "alias", "optional": True}
-            inventory = {"straumr-http-core": {"dependencies": [edge]}, "straumr-base": {"dependencies": []}}
+            inventory = {"straumr-http-core": {"dependencies": [edge]}, "straumr-base": {"dependencies": []},
+                         "straumr-pki": {"dependencies": []}}
             self.assertEqual(len(list(workspace.engine_errors(inventory))), count)
         inventory["straumr-base"]["dependencies"].append({"name": "straumr-host", "kind": None})
         self.assertEqual(len(list(workspace.engine_errors(inventory))), 1)
+
+    def test_certificates_know_nobody_who_connects(self):
+        for name, kind, count in [("straumr-crypto", None, 0), ("straumr-diagnostics", None, 0), ("straumr-tls", None, 1),
+                                  ("straumr-host", None, 1), ("straumr-new", "build", 1), ("straumr-test-support", "dev", 0)]:
+            edge = {"name": name, "kind": kind, "rename": "alias", "optional": True}
+            inventory = {"straumr-http-core": {"dependencies": []}, "straumr-base": {"dependencies": []},
+                         "straumr-pki": {"dependencies": [edge]}}
+            with self.subTest(name=name):
+                self.assertEqual(len(list(workspace.engine_errors(inventory))), count)
 
     def test_leaf_of_the_test_crates(self):
         inventory = {"straumr-test-wait": {"dependencies": [
@@ -788,7 +803,7 @@ class Checks(unittest.TestCase):
                                 file = (source.parent / argument.strip('"')).resolve()
                             self.assertIn(file.relative_to(fuzz.ROOT).as_posix(), tracked)
                             outside += not file.is_relative_to(fuzz.ROOT / path)
-        # The encoder of the server, and test data of straumr-crypto and straumr-tls.
+        # The encoder of the server, and test data of straumr-crypto, straumr-pki and straumr-tls.
         self.assertGreaterEqual(outside, 3)
 
     def test_fuzz_log_reads_back(self):

@@ -427,7 +427,7 @@ message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}; TL
 # one file, beside the assertions that keep the overlapping ones consistent. This goes by the
 # form, whatever the name: a constant that is a number or a time. What is excepted is part of a
 # wire format and has only the value that its RFC gives it. A number inside of an expression is
-# not seen. Path validation has its own limits, in `tls/pki/limits.rs`, and the file of the key log
+# not seen. Path validation has its own limits, in straumr-pki, and the file of the key log
 # has only sizes of structures of Windows.
 [[textlint]]
 name = "tls-limits-owner"
@@ -444,21 +444,21 @@ message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here
 # RFC 9654, the largest dates, a code of OCSP, a pair of tags, and codes of Windows and macOS.
 # What refers to the limits by another name begins with `super::` or `VERIFY_LIMITS`.
 [[textlint]]
-name = "tls-trust-limits-owner"
+name = "pki-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)) ='
 except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-pki/src/signature_registry/**/*.rs","crates/straumr-pki/src/local.rs","crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-pki/src/pki/**/*.rs", "crates/straumr-pki/src/system/**/*.rs", "crates/straumr-pki/src/roots.rs", "crates/straumr-pki/src/roots/**/*.rs"]
+paths = ["crates/straumr-tls/src/signature_registry/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-pki/src/x509/limits.rs", "crates/straumr-pki/src/pki/limits.rs"]
 region = "code"
 test_code = "skip"
-message = "declare it in x509/limits.rs or tls/pki/limits.rs, or except it here if a format or a system gives it"
+message = "declare it in x509/limits.rs or pki/limits.rs of straumr-pki, or except it here if a format or a system gives it"
 
 # What the tests of path validation run is what ships: no field, parameter, variant or step of it
 # is there for tests alone. Whatever is inside an item is indented or has something before it, so
 # only a whole item can have such a `cfg`: a module, a function, or an `impl` with what tests use.
 [[textlint]]
-name = "tls-pki-no-test-switches"
+name = "pki-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
 require_live_paths = true
 paths = ["crates/straumr-pki/src/pki/**/*.rs"]
@@ -515,7 +515,7 @@ exclude = ["crates/straumr-crypto/src/algorithm_oid.rs", "crates/straumr-pki/src
 region = "code"
 multiline = true
 test_code = "skip"
-message = "add the identifier to straumr_crypto::algorithm_oid, or to straumr_tls::x509::oid if only certificates know it, and use its name"
+message = "add the identifier to straumr_crypto::algorithm_oid, or to straumr_pki::x509::oid if only certificates know it, and use its name"
 
 # A list of X.509 extensions has one reader, `Extensions` of x509/extension.rs, so that a
 # certificate, a request, a CRL and an OCSP response cannot differ about what is one. Whoever
@@ -532,7 +532,7 @@ test_code = "skip"
 message = "read the list as crate::x509::extension::Extensions and go through its entries"
 
 # Not adopted: a rule against `map_err(|_|` in the readers of keys and certificates of
-# straumr-crypto and straumr-tls, with a marker for the deliberate ones. Most of what it finds is right. A
+# straumr-crypto and straumr-pki, with a marker for the deliberate ones. Most of what it finds is right. A
 # length or a text that does not convert says no more than the error in its place, and an
 # encrypted key must not tell a wrong password from damaged data. The rest mostly turns a
 # DER error into the `Malformed` of an error type that has no place for
@@ -626,7 +626,7 @@ message = "say what the code has to do and why, without the label of an old revi
 name = "no-module-wide-casts"
 pattern = '#!\[\s*(?:cfg_attr\([^\]]*)?(?:allow|expect)\([^\]]*\bclippy::(?:cast_|pedantic\b)'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-pki/src/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/mldsa/poly.rs"]
 region = "code"
 multiline = true
@@ -723,12 +723,21 @@ from = "straumr-http-core"
 forbid = "straumr-host"
 kinds = ["normal", "build"]
 
-# Even the tests of the certificate verifier must stand alone.
+# The certificate verifier connects to nobody and knows no TLS, and its tests know none either.
+# They can use the host through test support. As for http-core, the `workspace` script allows only
+# the crates of the family that it names, and the tests of the scripts have what is refused.
 [[dependency_rule]]
 name = "pki-without-tls"
 sweep = "all"
 from = "straumr-pki"
 forbid = "straumr-tls"
+
+[[dependency_rule]]
+name = "pki-without-host"
+sweep = "all"
+from = "straumr-pki"
+forbid = "straumr-host"
+kinds = ["normal", "build"]
 
 # SSH handles the cryptography, including when all SFTP drivers are enabled. For this rule and the
 # next, `scripts/tests/test_checks.py` has dependencies that they must reject.
@@ -1528,7 +1537,7 @@ exclude = ["crates/straumr-pki/src/x509/time.rs"]
 region = "code"
 multiline = true
 test_code = "only"
-message = "take validity() of straumr_test_tls, or within straumr-tls that of test_dates or tests/support/dates.rs"
+message = "take validity() of straumr_test_tls, or within straumr-pki and straumr-tls that of test_dates"
 
 # `pair` runs two ends of TLS against each other. It says how that ended, and of whom an error is, which a
 # loop in a test leaves open again. This finds loops that begin by taking a flight, also with one within the
@@ -1537,7 +1546,7 @@ message = "take validity() of straumr_test_tls, or within straumr-tls that of te
 name = "tls-tests-one-pump"
 pattern = '\b(?:for\s+\w+\s+in\s+\d+\.\.[^{;]*|while\b[^{;]*|loop\s*)\{\s*(?:loop\s*\{\s*)?(?:(?:let\s+(?:mut\s+)?\w+\s*=|drop\(|match)\s*)?\w+\.(?:write_tls|pop|drive|outgoing)\(\)'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/tests/pair.rs"]
 region = "code"
 multiline = true
@@ -1549,7 +1558,7 @@ message = "run both ends with tls::pair, and put what has to be seen or changed 
 name = "tls-tests-keep-errors"
 pattern = '\b(?:drop\(|let\s+_\s*=)\s*[\w.\[\]]+\.(?:process_new_packets|feed|drive|incoming)\s*\(|\.(?:process_new_packets|feed|drive|incoming)\([^;{}]*\)\s*\.ok\(\)\s*;'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "only"
@@ -2015,7 +2024,7 @@ test_code = "skip"
 message = "name wait choices and OS bounds in tuning.rs of straumr-host. The time types choose MAX_WAIT alone"
 
 [[textlint]]
-name = "tls-platform-owners"
+name = "platform-owners"
 pattern = '\bconst \w+: (?:i32|isize|&\[(?:isize|&str)\]) =|\b(?:Duration::from_(?:secs|millis)|with_capacity)\(\d'
 except = ['const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;', 'const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
 require_live_paths = true

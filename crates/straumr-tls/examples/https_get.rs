@@ -1,5 +1,5 @@
 use std::time::Duration;
-use straumr_pki::RootCertStore;
+use straumr_tls::straumr_pki::RootCertStore;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

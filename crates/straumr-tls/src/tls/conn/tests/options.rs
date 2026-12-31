@@ -27,7 +27,7 @@ impl ServerConfig12 {
     /// Has clients authenticate by another policy.
     pub(super) fn judging(mut self, policy: crate::signature_registry::SignaturePolicy) -> Self {
         let common = self.options();
-        common.rules = crate::tls::pki::ChainRules::implicit(policy);
+        common.rules = straumr_pki::ChainRules::implicit(policy);
         self.request = Request12::new(self.common.rules.signatures());
         self
     }

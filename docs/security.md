@@ -21,7 +21,8 @@ as `windows-sys` and `linux-raw-sys`).
 
 `straumr-crypto` has the primitives and the formats of keys, and says what a key
 can do. It decides nothing about what is allowed: it computes SHA-1, for one, and
-takes smaller RSA keys than TLS does. `straumr-tls` stands on it and holds the policy.
+takes smaller RSA keys than TLS does. `straumr-pki` stands on it with the certificates and the policies for signatures and
+issuers, and connects to nobody. `straumr-tls` stands on both and holds the policy of a connection.
 
 `straumr-tls` implements TLS 1.2 and TLS 1.3 for both clients and servers. It delegates X.509 path
 validation to `straumr-pki` and provides a sans-IO core with blocking, `tokio`, and `futures-io`
@@ -435,9 +436,9 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
   (`src/memcheck.rs`).
   See [CPU.md](../crates/straumr-crypto/CPU.md).
-- **`straumr-pki`** uses Windows CryptoAPI and
+- **`straumr-pki` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`).
-- **`straumr-tls`** checks the owner and permissions of a key log
+- **`straumr-tls` (`#![deny(unsafe_code)]`):** the owner and permissions of a key log
   file on Windows (`src/tls/keylog/windows.rs`). In tests, a waker whose clone panics
   (`src/stream/tests/sides.rs`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP

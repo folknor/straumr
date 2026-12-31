@@ -1026,7 +1026,7 @@ fn a_staple_finds_the_issuer_whose_key_is_spelled_its_way() {
         .sign(&CertSigner::Ecdsa(&plain.key))
         .unwrap();
     let server = server(chain, &key, vec![Some(by_name.to_der().to_vec())]);
-    let allowance = crate::tls::pki::MAX_SIGNATURE_CHECKS;
+    let allowance = straumr_pki::MAX_SIGNATURE_CHECKS;
     for (lists, expected) in [
         (allowance - 4, Ok(())),
         (

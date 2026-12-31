@@ -119,6 +119,7 @@ type AdmittedList = IndexedList<Expiry>;
 
 /// A peer can send a structurally readable list that requests coverage
 /// but cannot decide it. Keep its refusal for the matching issuer's diagnostics.
+#[doc(hidden)]
 pub struct StapledCrl(IndexedList<Result<Expiry, CrlError>, CrlInspection>);
 
 impl StapledCrl {

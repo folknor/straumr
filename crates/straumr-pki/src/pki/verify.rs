@@ -399,6 +399,8 @@ pub struct CertificatePolicy {
 }
 
 impl CertificatePolicy {
+    /// Trusts `roots` with these CRLs and rules. The rule for issuers stays as it is if the
+    /// signatures are changed later.
     pub fn configured(roots: RootCertStore, crls: CrlStore, rules: ChainRules) -> Self {
         Self {
             roots,
@@ -440,6 +442,8 @@ impl CertificatePolicy {
         Ok(self)
     }
 
+    /// This policy for a chain with stapled evidence: see [`Trust::server`] and
+    /// [`Trust::client`].
     pub fn trust(&self) -> Trust<'_> {
         Trust::new(&self.roots, &self.crls, &self.rules)
     }

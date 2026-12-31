@@ -1,6 +1,6 @@
 use super::{AlertDescription as A, Error};
 use crate::signature_registry::SignatureScheme;
-use crate::tls::pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
+use straumr_pki::{CertificateReason as Reason, OcspRefusal, PathLimit};
 
 fn refused() -> Error {
     use crate::tls::{Offer, OfferRefused};

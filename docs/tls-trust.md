@@ -14,10 +14,11 @@ Extended Master Secret, and record-layer limits, see
 ## Choosing whom to trust
 
 `ClientConfig::builder` of `straumr-tls` takes a `tls::Trust` beside the policy. A client that
-uses the configured roots can pass `Trust::configured()?` without adding another dependency.
-For other sources choose one of `Trust::roots(store)?`,
-`Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. (The one that verifies
-nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
+verifies servers has exactly one source for it: `Trust::configured()?` for the roots of the
+enabled features, `Trust::roots(store)?`,
+`Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. The stores, names and
+certificates are types of `straumr-pki`, which `straumr-tls` exports as `straumr_tls::straumr_pki`, so
+they take no dependency of your own. (The one that verifies nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
 `tls::EmptyRoots`, whatever it distrusts. To change the trust of a configuration that
 you have, give another one to `trust(...)` on its `to_builder()`, which replaces it whole.
 A `certificate_verifier` runs after built-in checks and can only refuse more.
@@ -126,7 +127,7 @@ Enable `system-trust` when you want the machine's own trust and distrust
 settings on Windows and macOS, with one code path across platforms:
 
 ```rust
-use straumr_pki::SystemTrust;
+use straumr_tls::straumr_pki::SystemTrust;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, ClientTarget, Trust};
 
 fn config() -> Result<ClientTarget, Box<dyn std::error::Error>> {
@@ -266,7 +267,7 @@ and returns a `ClientConfig`. HTTP binds the requested name itself.
 ## Features across crates and builds without defaults
 
 Cargo unifies features across the whole dependency graph. Enabling
-`webpki-roots` or `native-roots` on *any* crate that enables these features of `straumr-pki`
+`webpki-roots` or `native-roots` on `straumr-pki`, or on *any* crate that forwards them to it,
 adds that source to `RootCertStore::configured()`, which is what the default
 `TlsPolicy` uses in `straumr-http`, `straumr-proxy`, and `straumr-ws`. If you
 want a fixed trust store regardless of other dependencies, construct it with
@@ -315,7 +316,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ## When no roots are enabled
 
-- In `straumr-pki`, `RootCertStore::configured()` returns
+- **`straumr-pki`:** `RootCertStore::configured()` returns
   `Err(RootsError::NoSource)` if no root source is enabled, or on non-Unix targets
   when only `native-roots` is enabled without `SSL_CERT_FILE` / `SSL_CERT_DIR`.
   Note also that with `native-roots` enabled on Unix (or with a file or
@@ -644,8 +645,8 @@ chain (including private roots and client certificates). The default is
 `IssuerPolicy::accept_p256()`. The project owner decides when to change it.
 
 ```rust
+use straumr_tls::straumr_pki::IssuerPolicy;
 use straumr_tls::tls::ClientPolicy;
-use straumr_pki::IssuerPolicy;
 
 let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
 ```

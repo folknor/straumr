@@ -63,6 +63,11 @@ stream waits, sockets, Unix streams, TCP options and DNS. The Tokio features are
 watching of children with signals. The reaper must not come to depend on the keeper of the timers: the `reaper-without-keeper` lint covers the process module.
 
 **pki** owns X.509, trust stores, name and issuer checks, revocation, the suffix table, the algorithm registry and local identity chain inspection. It returns a checked key and path, or a classified refusal. The platform verifier binds the prechecked leaf to its request. TLS keeps scheme negotiation, the protocol checks of a local identity, the alert mapping and the consuming finalizer. Its features forward to pki. Limbo runs in pki. Tests requiring a connection stay above the cut.
+What only tls asks of it is `#[doc(hidden)]`: the modules `local` and `system`, the budget of a chain, the leaf for a delegate and a few questions
+to the policies. Its types stand in the API of others, so tls, http and server each have a `pub use straumr_pki`. http uses it for the names and the
+roots of `TlsPolicy`, which go to dial with step 5, and the `pub use` with them. proxy has it behind `pac` and `system-trust`. `test-support` turns
+fixtures on, a platform verifier that accepts what it is shown among them. The `workspace` script keeps that feature out of every published build, and
+every crate of the family but base, crypto and diagnostics out of the manifest of pki.
 
 **dial** gets from `straumr-http` `socket`, `tls`, `transport` (with `ForwardProxy`, `ForwardExchange`, `Routed`, `Dispatch`), `offload`, `clock`, the half
 of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `straumr-host` `dns`. The features `connector` and
@@ -71,7 +76,8 @@ of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `s
 - The client reaches into `offload::Places`, the fields of `Routed`, `OriginHost::route_path`, `held_to`, `clock::runtime_clock` and the socket constants.
   Budgets of the client go back to it, the rest gets a narrow interface.
 - `SocksReply` goes to proxy. Dial carries a class of proxy failure and a typed source.
-- `BlockingClient::for_pac_script` becomes a constructor that takes a `ClientPurpose`.
+- `BlockingClient::for_pac_script` becomes a constructor that takes a `ClientPurpose`. `fetch` in `pac/script/document.rs` of the proxy cannot name every field of `Config`
+  any more, since those of HTTP/2 exist only with `h2`. A constructor inside of http can, and should.
 - Its direct production uses of crypto ended with step 1. Tests still use crypto.
 - The features of proxy have to be forwarded weakly (`straumr-http?/public-suffix`, the roots, `tokio`). As written now, its defaults
   would bring the HTTP client back.

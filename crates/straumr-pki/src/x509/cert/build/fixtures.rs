@@ -3,6 +3,7 @@
 //! The general DER and name checks are shared with production.
 use super::*;
 
+#[doc(hidden)]
 impl Profile<'_> {
     pub fn fixture_names(self, names: &[&str]) -> Result<Self, Error> {
         self.with_names(&GeneralName::hosts(names)?)
@@ -43,8 +44,8 @@ impl FixtureTbs {
     }
 }
 
+#[doc(hidden)]
 impl Certificate {
-    #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_with_extensions(
         signer: &CertSigner,
         issuer: &dyn ToName,

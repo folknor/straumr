@@ -8,6 +8,7 @@ use straumr_crypto::keys::AnyPublicKey;
 
 /// Account for each entry before copying its bytes or decoding its metadata.
 #[derive(Default)]
+#[doc(hidden)]
 pub struct ChainBudget(Collection);
 impl ChainBudget {
     pub fn room(&self) -> Result<(), CertificateError> {
@@ -30,9 +31,11 @@ impl ChainBudget {
 #[derive(Debug)]
 pub struct Checked(AnyPublicKey, VerifiedPath);
 impl Checked {
+    /// The key of the leaf. The peer still has to prove that it holds the private one.
     pub fn into_key(self) -> AnyPublicKey {
         self.0
     }
+    /// What is known of the path that was accepted.
     pub fn path(&self) -> VerifiedPath {
         self.1
     }
@@ -80,6 +83,7 @@ impl Trust<'_> {
 }
 
 /// A leaf checked for delegation. The delegate still has to authenticate its path.
+#[doc(hidden)]
 pub struct DelegateLeaf<'a>(pub(crate) super::JudgedLeaf<'a>);
 impl DelegateLeaf<'_> {
     pub fn key(&self) -> &AnyPublicKey {
@@ -113,6 +117,7 @@ impl super::JudgedLeaf<'_> {
     }
 }
 impl CertChain {
+    #[doc(hidden)]
     pub fn for_delegate(
         &self,
         name: &ReferenceName,
@@ -123,6 +128,7 @@ impl CertChain {
             .map(DelegateLeaf)
     }
     /// Parse only. This does not authenticate the peer.
+    #[doc(hidden)]
     pub fn unchecked_key(
         &self,
         policy: &SignaturePolicy,

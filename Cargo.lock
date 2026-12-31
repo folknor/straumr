@@ -1845,7 +1845,6 @@ dependencies = [
  "straumr-test-tls",
  "tokio",
  "ureq",
- "webpki-roots",
  "windows-sys 0.101.0",
 ]
 

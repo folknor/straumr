@@ -1,6 +1,9 @@
 //! What a certificate chain of our own shows of who signed it, worked out once for every
 //! configuration that uses it.
+//!
+//! Hidden, since it is for straumr-tls, which adds the rules of the protocol for an identity.
 
+use crate::IdentityIndex;
 use crate::pki::profile::CaRole;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::cert::{AdmissionError, CertificateRef};
@@ -14,15 +17,6 @@ pub fn ocsp_staple(der: Vec<u8>) -> Result<Vec<u8>, crate::x509::OcspError> {
     let response = crate::x509::OcspResponse::from_der(der)?;
     response.check_extensions()?;
     Ok(response.into_der())
-}
-
-/// Zero-based position in the configured local identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdentityIndex(pub usize);
-impl core::fmt::Display for IdentityIndex {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
-    }
 }
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more
@@ -206,6 +200,7 @@ impl ShownChain {
         Some(needed)
     }
     #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     pub fn fixture(chain: &[Vec<u8>]) -> Self {
         Self::of(&read_chain(chain)).unwrap()
     }
@@ -316,6 +311,7 @@ impl LocalChain {
     }
 }
 #[cfg(feature = "test-support")]
+#[doc(hidden)]
 impl ShownChain {
     pub fn check_duplicate_budget(chain: &[Vec<u8>]) {
         let parsed = read_chain(chain);

@@ -145,11 +145,12 @@ def entropy_errors(pkg):
 
 def engine_errors(inventory):
     # Check even optional, renamed and target-specific edges before feature selection.
-    for name, allowed in (("straumr-http-core", {"straumr-base"}), ("straumr-base", set())):
+    for name, allowed in (("straumr-http-core", {"straumr-base"}), ("straumr-base", set()),
+                          ("straumr-pki", {"straumr-base", "straumr-crypto", "straumr-diagnostics"})):
         for dep in inventory[name]["dependencies"]:
             child = dep["name"]
             if dep["kind"] != "dev" and child.startswith("straumr-") and child not in allowed:
-                yield f"{name}: engines and their shared types cannot depend on {child}"
+                yield f"{name}: engines, path validation and their shared types cannot depend on {child}"
 
 
 def leaf_errors(inventory):

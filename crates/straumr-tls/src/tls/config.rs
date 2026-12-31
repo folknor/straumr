@@ -14,7 +14,6 @@ use super::groups::NamedGroup;
 use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
 pub use super::limits::{CertificateMessageLimit, RecordSizeLimit};
-use super::pki::CrlStore;
 use super::plan::ServerPlan;
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 pub(crate) use super::trust::NameCheck;
@@ -33,6 +32,7 @@ pub(crate) use evidence::{PeerRole, ServerEvidence};
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_base::time::WallClock;
 use straumr_host::SystemClock;
+use straumr_pki::CrlStore;
 
 /// What a client and a server can both be told.
 #[derive(Clone)]

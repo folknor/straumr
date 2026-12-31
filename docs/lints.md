@@ -26,6 +26,7 @@ Left out, on purpose:
   proven-infallible internals are written with what they forbid. The exception is
   what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
+  `crates/straumr-pki/src/lib.rs` for its module `pki`,
   and `crates/straumr-server/src/web.rs` for the whole web layer,
   outside of tests. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
@@ -233,7 +234,7 @@ and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
 `sftp-limits-owner`, `straumr-proxy` and `straumr-host` have `src/tuning.rs` with `proxy-tuning-owner` and
 `host-tuning-owner`. In `straumr-crypto` the thresholds between kernels are in `src/tuning.rs` and the work on
 an RSA key in `src/rsa/work.rs`, by `crypto-kernel-tuning-owner` and `rsa-work-owner`. `http-core-tuning-owner`, `server-tuning-owner`,
-`tls-limits-owner` and `tls-trust-limits-owner` find a constant of a number or a time anywhere else in
+`tls-limits-owner` and `pki-limits-owner` find a constant of a number or a time anywhere else in
 them, and `http-named-times`, `http-named-sizes` and `http-named-defaults` one without a name in the
 first two. What a format or a system gives stays where it is used, and is an exception in the rule.
 The [guide](timeouts-and-errors.md#timeouts-and-limits-by-crate) lists what callers meet of them. The tests in

@@ -81,9 +81,8 @@ impl core::fmt::Display for PlatformCall {
 
 use crate::PlatformCode;
 /// The machine's own certificate verification could not be asked: a call to
-/// Windows or macOS failed, or could not be made. It is the cause of a
-/// [`VerifierError::Unavailable`](crate::VerifierError::Unavailable) and says nothing
-/// about the server.
+/// Windows or macOS failed, or could not be made. straumr-tls gives it as the cause of its
+/// `Error::VerifierUnavailable`. It says nothing about the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformError {
     Call {
@@ -109,11 +108,14 @@ pub enum PlatformAnswer {
 
 #[cfg(any(windows, target_os = "macos", test))]
 impl PlatformError {
-    pub(super) fn failed(call: PlatformCall, code: Option<PlatformCode>) -> crate::VerifierError {
+    pub(super) fn failed(
+        call: PlatformCall,
+        code: Option<PlatformCode>,
+    ) -> crate::system::VerifierError {
         Self::Call { call, code }.into()
     }
 }
-impl From<PlatformError> for crate::VerifierError {
+impl From<PlatformError> for crate::system::VerifierError {
     fn from(error: PlatformError) -> Self {
         Self::Unavailable(error)
     }

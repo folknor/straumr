@@ -1,10 +1,11 @@
-X.509, TLS and associated tests and fixtures adapted from
+TLS and associated tests and fixtures adapted from
 https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
 Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
 Selected modules and feature branches, renamed crate references, restricted
-TLS negotiation and added root loading and I/O integration. Pruned
+TLS negotiation and added I/O integration. Pruned
 algorithms and formats outside the TLS paths. Reworked signer fd ownership.
-What was adapted of its cryptography is in straumr-crypto, whose NOTICE names it.
+What was adapted of its cryptography is in straumr-crypto and of its X.509 in
+straumr-pki, whose NOTICE files name it.
 
 tests/ and testdata/, of which this file names parts, are in the repository and
 not in the published package. Everything it names under src/ is in both, unit
@@ -15,8 +16,6 @@ Connector integration adapted from https://github.com/algesten/ureq
 Copyright (c) 2019 Martin Algesten. MIT, see LICENSES/ureq-MIT.
 Uses straumr-tls and the public transport API with elapsed-time accounting.
 
-Further changes to the purecrypto and ureq adaptations include stricter
-certificate validation, bounded issuer search, identity and revocation
-checks, and trust configuration. Session resumption, pre-shared keys, early
-data and raw public keys were removed.
-Certificate validation and roots are in straumr-pki, whose NOTICE names them.
+Further changes to the purecrypto and ureq adaptations include trust
+configuration. Session resumption, pre-shared keys, early data and raw public
+keys were removed.

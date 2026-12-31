@@ -169,7 +169,7 @@ documented contract, so that it is not hunted again. Never cite the IDs in code 
 ### STR-914 - An extra root that the system cannot read fails handshakes and not the constructor
 
 `SystemTrust::with_extra_roots` reads a root with this crate's parser only. On Windows, `check` in
-`straumr-tls/src/system/windows.rs` adds every extra root to a store on each handshake, and one that CryptoAPI calls
+`straumr-pki/src/system/windows/binding.rs` adds every extra root to a store on each handshake, and one that CryptoAPI calls
 malformed is a `PlatformError`, so no server can be reached, those that Windows trusts by itself included. On macOS
 `extra_certificate` (`macos.rs`) does the same for the roots that can matter to the server. It fails closed. It takes a
 certificate on which the two parsers disagree, and none is known. Move: have the system read each root once in the
@@ -245,11 +245,11 @@ Bench: NONE - needs Windows; http-callers with TCP there would show it.
   routes"), so this changes the contract.
   Bench: PARTLY - `brokkr bench proxy-down --silence reply` is the plain case.
 - **A setting for the time that revocation may take on a system's own verifier.** On Windows it is five seconds,
-  `REVOCATION_MILLIS` in `crates/straumr-tls/src/system/`, for `CertGetCertificateChain`, which cannot be interrupted.
+  `REVOCATION_MILLIS` in `crates/straumr-pki/src/system/`, for `CertGetCertificateChain`, which cannot be interrupted.
   A caller with a shorter handshake limit cannot lower it, and one behind a slow proxy cannot raise it. macOS has no
   such bound: `SecTrustEvaluateWithError` may fetch for as long as it likes.
   Bench: NONE - needs Windows with a slow or dead revocation server, and macOS; no bench runs `SystemTrust`.
-- **A largest RSA key that callers choose**, beside `min_rsa_bits`. `SignaturePolicy::MAX_RSA_BITS` in `crates/straumr-tls/src/signature_registry/mod.rs` is a
+- **A largest RSA key that callers choose**, beside `min_rsa_bits`. `SignaturePolicy::MAX_RSA_BITS` in `crates/straumr-pki/src/signature_registry/mod.rs` is a
   constant, so a root with RSA-16384 cannot be admitted and the cost of verification cannot be capped at 4096 bits.
   The minimum can be set above it, which leaves no RSA at all; that is documented and not refused.
   Bench: N/A

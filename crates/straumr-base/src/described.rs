@@ -1,8 +1,9 @@
-//! The one way in which this crate writes down rules that somebody can break, and the places
+//! The one way in which the crates write down rules that somebody can break, and the places
 //! where they are broken.
 
 /// Enums whose variants are described by the text that is printed. A variant with fields has
 /// them in its text. Another attribute of a variant can only be more documentation.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! described {
     ($(#[$attr:meta])* $name:ident {

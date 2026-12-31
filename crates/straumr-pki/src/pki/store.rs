@@ -353,6 +353,7 @@ impl RootCertStore {
     /// At ClientHello the path is unknown. Suppressing status_request for
     /// a mixed store would let adding one pin silence revocations on every
     /// ordinary CA path, including those unrelated to the pin.
+    #[doc(hidden)]
     pub fn has_issuer(&self) -> bool {
         self.anchors.list.iter().any(|anchor| {
             anchor.issues()

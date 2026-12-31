@@ -21,8 +21,11 @@ struct ChainData {
     responses: alloc::collections::BTreeMap<crate::OcspIndex, alloc::vec::Vec<u8>>,
 }
 
+/// One certificate as a peer sends it, for [`CertChain::presented`].
 pub struct PresentedEntry<'a> {
+    /// The original bytes.
     pub der: &'a [u8],
+    /// The DER of the OCSP response that came with this entry.
     pub response: Option<alloc::vec::Vec<u8>>,
 }
 
@@ -65,7 +68,8 @@ impl CertChain {
         })
     }
 
-    /// Only the entry being inserted can supply a response for its position.
+    /// The chain with the stapled responses, in the order in which it was sent. `None` if there is
+    /// no entry. Only the entry being inserted can supply a response for its position.
     pub fn presented(entries: alloc::vec::Vec<PresentedEntry<'_>>) -> Option<Self> {
         let mut certificates = alloc::vec::Vec::with_capacity(entries.len());
         let mut responses = alloc::collections::BTreeMap::new();
@@ -85,12 +89,16 @@ impl CertChain {
             )
         })
     }
+    /// The same chain with this OCSP response for the leaf, as TLS 1.2 sends it. It replaces an
+    /// earlier one.
+    #[must_use]
     pub fn with_leaf_response(mut self, response: alloc::vec::Vec<u8>) -> Self {
         alloc::sync::Arc::make_mut(&mut self.0)
             .responses
             .insert(crate::OcspIndex(0), response);
         self
     }
+    /// The OCSP response that came with this entry. Nothing has been checked of it.
     pub fn ocsp_response(&self, index: crate::OcspIndex) -> Option<&[u8]> {
         self.0.responses.get(&index).map(alloc::vec::Vec::as_slice)
     }
@@ -142,6 +150,7 @@ pub use identity::registry_suffix;
 pub use issuers::ChainRules;
 pub use issuers::IssuerPolicy;
 pub use judgement::Judgement;
+#[doc(hidden)]
 pub const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[cfg(all(
     feature = "system-trust",
@@ -316,6 +325,9 @@ mod tests {
 
 mod check;
 pub use check::{ChainBudget, Checked, DelegateLeaf};
+#[doc(hidden)]
 pub const MAX_SIGNATURE_CHECKS: usize = VERIFY_LIMITS.signatures;
+#[doc(hidden)]
 pub const MAX_CERTIFICATE_BYTES: usize = VERIFY_LIMITS.certificate_bytes;
+#[doc(hidden)]
 pub const MAX_CHAIN_BYTES: usize = VERIFY_LIMITS.chain_bytes;

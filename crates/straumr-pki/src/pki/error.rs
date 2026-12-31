@@ -117,6 +117,7 @@ macro_rules! certificate_reasons {
         }
 
         impl CertificateReason {
+            /// The kind of reason, as the events have it.
             pub fn diagnostic(&self) -> CertificateRejection {
                 use CertificateRejection as Cause;
                 match self {

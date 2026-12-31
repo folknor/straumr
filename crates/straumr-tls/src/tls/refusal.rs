@@ -1,9 +1,9 @@
 //! A refused certificate, and what a verifier can answer besides accepting.
 use super::error::{AlertDescription, Error};
-use super::pki::CertificateReason;
 use super::{ChainIndex, OcspIndex};
 use alloc::{boxed::Box, sync::Arc};
 use straumr_base::Shown;
+use straumr_pki::CertificateReason;
 
 /// The peer's certificate was refused.
 ///
@@ -381,10 +381,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::pki::OcspRefusal;
     use crate::{tls::OcspCheckError, x509::CrlError};
     use alloc::{format, vec::Vec};
     use core::error::Error as _;
+    use straumr_pki::OcspRefusal;
 
     const MARKER: &str = "hunter2";
 
@@ -546,8 +546,8 @@ mod tests {
 pub(crate) mod expect {
     use super::*;
     pub(crate) use crate::tls::OcspCheckError;
-    pub(crate) use crate::tls::pki::CertificateReason as Reason;
     pub(crate) use straumr_pki::CertificateError as Fault;
+    pub(crate) use straumr_pki::CertificateReason as Reason;
     pub(crate) use straumr_pki::{OcspRefusal, PathLimit};
     /// The refusal of the peer's own certificate.
     pub(crate) fn refused(reason: CertificateReason) -> Error {

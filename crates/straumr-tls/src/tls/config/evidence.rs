@@ -132,7 +132,7 @@ pub enum CertificateVerification {
 pub struct PeerCertificates<'a> {
     pub(crate) chain: &'a crate::tls::CertChain,
     pub(crate) role: PeerRole<'a>,
-    pub(crate) judgement: crate::tls::pki::Judgement,
+    pub(crate) judgement: straumr_pki::Judgement,
 }
 
 /// The role whose certificate usage is checked.

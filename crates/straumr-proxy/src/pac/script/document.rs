@@ -144,8 +144,9 @@ pub(super) fn fetch(
     // Give send_within the original cutoff and the client the same clock Arc.
     // Restarting the time left would add any delay before the request starts.
     //
-    // Every field is named, so that a new one, such as another time limit, does not
-    // compile until somebody has decided about it here.
+    // Whoever adds a field to the configuration decides here whether its default will do. The
+    // compiler cannot ask for it: the pings of HTTP/2 are fields only if some crate of the build
+    // turns that on, and with `ProtocolPolicy::Http1` they have no effect.
     let client = BlockingClient::for_pac_script(Config {
         connector: Arc::new(DocumentConnector(straumr_http::Direct(tls.clone()))),
         clock: Some(Arc::clone(budget.clock())),
@@ -154,12 +155,6 @@ pub(super) fn fetch(
         head_timeout: Timeout::Off,
         idle_timeout: Timeout::Off,
         total_timeout: Timeout::Off,
-        ping_interval: Timeout::Off,
-        ping_timeout: Timeout::Off,
-        // These two end no request that could go on: one lets a body begin, and the other
-        // finds out that the host of the server is gone.
-        continue_timeout: usual.continue_timeout,
-        dial: usual.dial,
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::fetch::REDIRECTS).unwrap()),
         decoded_limit: DecodedBytes(limits::SCRIPT_BYTES as u64),
         idle_pool: None,
@@ -169,10 +164,9 @@ pub(super) fn fetch(
         decode: true,
         // HTTP asks for none, and whoever answers a search learns nothing from it.
         user_agent: None,
-        addresses: usual.addresses,
-        limits: usual.limits,
-        max_connections_per_host: usual.max_connections_per_host,
-        wire_limit: usual.wire_limit,
+        // Among the rest are `continue_timeout` and `dial`. They end no request that could go on:
+        // one lets a body begin, and the other finds out that the host of the server is gone.
+        ..usual
     })
     .map_err(judge)?;
     let request = Request::get(location).map_err(|_| Failed(PacFetchFailure::Location))?;

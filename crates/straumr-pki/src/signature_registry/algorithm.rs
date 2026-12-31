@@ -11,6 +11,7 @@ use straumr_crypto::{
 /// As what a key is certified that makes an RSASSA-PSS signature. TLS has a scheme for each
 /// (RFC 8446 §4.2.3). The signatures are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum RsaForm {
     /// `rsaEncryption`.
     RsaEncryption,
@@ -19,6 +20,7 @@ pub enum RsaForm {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum Binding {
     Any,
     Curve(CurveId),
@@ -63,6 +65,7 @@ macro_rules! registry {
                 match self { $(Self::$entry => $name,)+ }
             }
 
+            #[doc(hidden)]
             pub const fn row(self) -> (A,Binding) {
                 use {CurveId::*,HashId::*,ParameterSet::*,RsaForm::*,Binding::*};
                 match self { $(Self::$entry => $row,)+ }
@@ -132,6 +135,7 @@ impl AlgorithmId {
         }
     }
 
+    #[doc(hidden)]
     pub const fn curve(self) -> Option<CurveId> {
         if let Binding::Curve(c) = self.row().1 {
             Some(c)
@@ -147,6 +151,7 @@ impl AlgorithmId {
         }
     }
 
+    #[doc(hidden)]
     pub fn concrete(self) -> Option<Self> {
         (!matches!(self.row(), (A::Ecdsa(_), Binding::Any))).then_some(self)
     }
@@ -164,6 +169,7 @@ impl AlgorithmId {
 
     /// The concrete policy name for a fitted pair. Chain permissions cover
     /// any mask and exact salt accepted by the key for the named digest.
+    #[doc(hidden)]
     pub fn fitted(pair: Fitting<&AnyPublicKey>) -> Self {
         let row = match pair.algorithm() {
             A::Pss(params) => {
@@ -193,6 +199,7 @@ impl AlgorithmId {
 
     /// Local RSA material has no certification form. Both names are
     /// possible until a leaf binds one. All other bindings still apply.
+    #[doc(hidden)]
     pub fn accepts_local(self, pair: Fitting<&AnyPublicKey>) -> bool {
         if matches!(self.row().1, Binding::Rsa(_)) {
             pair.algorithm() == self.algorithm()
@@ -231,6 +238,7 @@ impl AlgorithmId {
     }
 }
 
+#[doc(hidden)]
 pub fn operations(id: AlgorithmId) -> impl Iterator<Item = AlgorithmId> {
     AlgorithmId::ALL
         .iter()

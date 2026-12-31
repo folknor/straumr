@@ -5,8 +5,11 @@
 independently audited and never will be. We do rudimentary fuzzing with
 fuzzers in this repository.
 
-Pure-Rust TLS 1.2 and 1.3 client and server with X.509 certificate path
-validation and a sans-I/O core. Both roles are always available.
+Pure-Rust TLS 1.2 and 1.3 client and server with a sans-I/O core. Both roles
+are always available. Certificates, trust roots and path validation are those of
+[`straumr-pki`](https://github.com/folknor/straumr/blob/main/crates/straumr-pki/README.md), which
+this crate exports whole as `straumr_tls::straumr_pki`. So its types need no dependency of
+your own, and the features below are those that it takes.
 
 Every connection performs a full handshake and verifies the peer's certificate
 afresh: there is no session resumption, no pre-shared keys, no early data, no
@@ -59,8 +62,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Connection::client` takes a `tls::ClientTarget`. The example binds the
 name during the build. To share one policy across hosts, omit `server_name`
-and call `config.with_server_name(name)` with a parsed `straumr_pki::ReferenceName`
-for each host. The reusable `ClientConfig` keeps the compiled policy.
+and call `config.with_server_name(name)` with a parsed `ReferenceName` of
+`straumr-pki` for each host. The reusable `ClientConfig` keeps the compiled policy.
 `config.unnamed()` fails if verification requires a name.
 
 `TlsStream` wraps any `Read + Write`. The example uses `straumr-base` for
@@ -74,7 +77,7 @@ For a server, build a `tls::Identity` from a leaf-first DER certificate chain
 and a `tls::SigningKey`, pass it to `ServerConfig::builder` with a
 `ServerPolicy`, and call `Connection::server`. To staple an OCSP response or a CRL,
 make a `tls::ServerIdentity` of it first. For tests,
-`x509::Certificate::loopback_server` generates a self-signed P-384 pair (and
+`Certificate::loopback_server` of `straumr_pki::x509` generates a self-signed P-384 pair (and
 `loopback_mldsa` generates an ML-DSA pair).
 
 ## Features
@@ -91,10 +94,9 @@ make a `tls::ServerIdentity` of it first. For tests,
 
 ## Certificate trust
 
-`Trust::configured()?` uses the enabled root sources. For custom roots and direct access to `SystemTrust`, add `straumr-pki` with the same version and root features.
-
-`ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::roots`,
-`Trust::system`, or `Trust::platform_verifier`. A store without a certificate is refused
+`ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::configured`
+for the roots of the enabled features, `Trust::roots` for a store of yours, `Trust::system`,
+or `Trust::platform_verifier`. A store without a certificate is refused
 (`tls::EmptyRoots`). A `certificate_verifier` can only add restrictions.
 
 - `RootCertStore::mozilla()` loads the bundled Mozilla roots.
@@ -112,7 +114,7 @@ keychain. Enable `system-trust` and use `SystemTrust` to delegate to the
 machine's trust store on every platform:
 
 ```rust
-use straumr_pki::SystemTrust;
+use straumr_tls::straumr_pki::SystemTrust;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 
 fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
@@ -234,7 +236,7 @@ too and select any extras such as `json` or `gzip`. `TlsConnector::agent`
 builds a complete agent:
 
 ```rust
-use straumr_pki::RootCertStore;
+use straumr_tls::straumr_pki::RootCertStore;
 use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, Trust}};
 use ureq::Agent;
 
@@ -276,7 +278,7 @@ The keys that this crate takes are those of `straumr-crypto`, which it exports w
 `straumr_tls::straumr_crypto`. There `keys::AnyPrivateKey` reads plaintext and
 PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), and `keys::AnyPublicKey` reads and
 writes `SubjectPublicKeyInfo`. `straumr_tls::entropy::EntropySource` is the trait for randomness of
-your own. Add `straumr-pki` to work directly with certificates. Its `x509` module provides the following types.
+your own. Certificates are in `straumr_tls::straumr_pki::x509`:
 
 - `x509::Certificate` supports DER/PEM parsing (`from_der`,
   `from_pem`) and loopback test pairs.
@@ -288,6 +290,8 @@ your own. Add `straumr-pki` to work directly with certificates. Its `x509` modul
 
 - [HANDSHAKE.md](HANDSHAKE.md) - negotiation, key exchange, private profiles,
   limits, and conformance evidence.
+- [straumr-pki](https://github.com/folknor/straumr/blob/main/crates/straumr-pki/README.md) -
+  certificates, and checking them without a connection.
 - [straumr-crypto](https://github.com/folknor/straumr/blob/main/crates/straumr-crypto/README.md) -
   keys, digests, JOSE signatures, and the runtime choice of kernels for the CPU.
 - [TLS trust](https://github.com/folknor/straumr/blob/main/docs/tls-trust.md) -
@@ -299,6 +303,7 @@ your own. Add `straumr-pki` to work directly with certificates. Its `x509` modul
 
 ## Licence and acknowledgements
 
-Licensed under MIT OR Apache-2.0. See [NOTICE](NOTICE) and `LICENSES/`
-for the adaptations of purecrypto and ureq. The Public Suffix List data and
-the platform trust bindings are in straumr-pki.
+Dual-licensed under MIT OR Apache-2.0. See [NOTICE](NOTICE) and `LICENSES/` for
+provenance and upstream licences: code and test data adapted from `purecrypto`
+and `ureq`. `straumr-pki`, which this crate needs, also has data of the Public Suffix
+List under MPL-2.0.

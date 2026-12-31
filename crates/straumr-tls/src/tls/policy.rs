@@ -14,12 +14,12 @@ use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
 use super::groups::{self, NamedGroup, PrivateExchange};
 use super::identity::Identity;
-use super::pki::IssuerPolicy;
 use super::plan::{ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
 use crate::signature_registry::SignaturePolicy;
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
+use straumr_pki::IssuerPolicy;
 
 /// Authentication at both ends of a private connection, including issuers
 /// and revocation evidence. ML-DSA includes the 44, 65 and 87 parameter sets.
@@ -280,7 +280,7 @@ impl Requested {
 
     /// The rule for issuers. Where no signature with P-256 is permitted on a certificate,
     /// one that accepts such issuers would promise what cannot be.
-    fn chain_rules(&self) -> Result<super::pki::ChainRules, ConfigError> {
+    fn chain_rules(&self) -> Result<straumr_pki::ChainRules, ConfigError> {
         if self
             .issuers
             .as_ref()
@@ -289,7 +289,7 @@ impl Requested {
             self.profile.admit(PolicySetting::Issuers)?;
         }
         // A public profile may have narrowed its chain signatures further.
-        super::pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
+        straumr_pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
             .map_err(ConfigError::from)
     }
 
@@ -413,7 +413,7 @@ impl SigningSchemes {
 pub(crate) struct Resolved<P> {
     pub plan: P,
     pub signing: SigningSchemes,
-    pub rules: super::pki::ChainRules,
+    pub rules: straumr_pki::ChainRules,
 }
 
 /// Which versions, key exchanges, cipher suites and signatures a TLS client permits.

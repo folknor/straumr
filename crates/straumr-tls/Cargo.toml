@@ -1,12 +1,12 @@
 [package]
 name = "straumr-tls"
-description = "Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core."
+description = "Pure-Rust TLS 1.2 and 1.3 with a sans-IO core, over the certificate checks of straumr-pki."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["tls", "ssl", "x509", "https", "sans-io"]
+keywords = ["tls", "ssl", "https", "sans-io"]
 categories = ["network-programming", "cryptography"]
 exclude = ["/tests", "/testdata"]
 
@@ -53,7 +53,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 serde_json.workspace = true
-straumr-pki = {workspace=true,features=["test-support"]}
+straumr-pki = { workspace = true, features = ["test-support"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-tls.workspace = true
 straumr-test-support = { workspace = true, features = ["tokio"] }
@@ -64,7 +64,6 @@ tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"]}
 # that only works while the standard library has the sole impl.
 # gzip shows that a cut under a compressed body is still told as one.
 ureq = { workspace = true, features = ["gzip", "json"]}
-webpki-roots.workspace = true
 
 [[example]]
 name = "https_get"

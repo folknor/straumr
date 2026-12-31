@@ -484,7 +484,7 @@ fn an_unreadable_key_usage_is_a_fault_of_mldsa_issuers_only() {
         .err();
         if judged {
             let fault = IdentityError::Certificate {
-                index: crate::local::IdentityIndex(1),
+                index: crate::IdentityIndex(1),
                 cause: Error::Malformed(Fault::KeyUsageBits),
             };
             assert_eq!(identity, Some(fault));

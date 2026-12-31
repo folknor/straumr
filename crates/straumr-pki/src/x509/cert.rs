@@ -14,9 +14,11 @@ use super::extension::KeyUsage;
 
 pub(super) use build::check_extensions;
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use build::{build_tbs_raw, legacy_extensions};
 pub use parse::CertificateRef;
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use parse::STRICT_READS;
 pub(super) use parse::parse_general_names;
 pub(crate) use parse::{

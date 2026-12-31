@@ -5,12 +5,13 @@
 #![allow(unsafe_code)]
 
 use crate::model::PkiSystemVerdict;
+use crate::system::VerifierError;
 use crate::system::{
     Extra, PlatformCall, PlatformError,
     machine::{PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
-use crate::{CertificateError, CertificateReason, VerifierError};
+use crate::{CertificateError, CertificateReason};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{

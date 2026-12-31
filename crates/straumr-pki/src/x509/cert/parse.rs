@@ -35,6 +35,7 @@ pub use checked::CertificateRef;
 use checked::Frame;
 pub(crate) use checked::Kind;
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use checked::STRICT_READS;
 pub(super) use checked::check_tbs_for_signing;
 pub(crate) use checked::{

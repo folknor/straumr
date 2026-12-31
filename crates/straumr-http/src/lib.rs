@@ -9,6 +9,8 @@
 pub use straumr_base::WithCauses;
 /// For `entropy::EntropySource`, which the functions that take a source of randomness take.
 pub use straumr_base::entropy;
+/// The roots and names that a [`TlsPolicy`] takes, and why roots cannot be used.
+pub use straumr_pki;
 pub use straumr_tls;
 
 #[cfg(all(

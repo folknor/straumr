@@ -7,12 +7,13 @@ fuzzers in this repository. They cover the readers of keys, DER and PEM, and
 ML-DSA signatures and an ML-KEM share. The other arithmetic has no fuzzer.
 
 Pure-Rust cryptography of the straumr networking stack, with no C and no
-assembly files. `straumr-tls` builds TLS and X.509 on it, and it can be used
+assembly files. `straumr-pki` builds X.509 on it and `straumr-tls` TLS, and it can be used
 alone.
 
 It says what a key can do: read it, write it, sign, verify and agree on a
 secret. What is allowed, and whom to trust, is for the caller to decide.
-Versions, cipher suites, signature policies and certificates are in
+Signature policies and certificates are in
+[`straumr-pki`](https://github.com/folknor/straumr/blob/main/crates/straumr-pki/README.md), versions and cipher suites in
 [`straumr-tls`](https://github.com/folknor/straumr/blob/main/crates/straumr-tls/README.md).
 
 See [Security](https://github.com/folknor/straumr/blob/main/docs/security.md) for

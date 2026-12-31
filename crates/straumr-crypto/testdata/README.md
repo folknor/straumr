@@ -1,6 +1,6 @@
 # Test inputs of the cryptography
 
-The tests of straumr-tls read rsa2048_test_a.pem, rsa2048_test_b.pem,
+The tests of straumr-pki and straumr-tls read rsa2048_test_a.pem, rsa2048_test_b.pem,
 rsa2048_composite_factor.pem and rsa512_selfsigned_key.pem from here as well.
 
 SHA256SUMS records every file here except itself. Review changes against the

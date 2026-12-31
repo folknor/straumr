@@ -11,6 +11,8 @@ use straumr_crypto::{ec::CurveId, keys::AnyPublicKey};
 use crate::ConfigError;
 use crate::signature_registry::SignaturePolicy;
 
+/// The signatures and the issuer keys that a path may have, as [`Trust`](super::Trust) takes them.
+///
 /// The issuer rule is resolved when a policy is built. An implicit choice
 /// follows a later change of signatures, an explicit one must still fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub struct ChainRules {
 }
 
 impl ChainRules {
+    /// With the issuer rule that goes with these signatures.
     pub fn implicit(signatures: SignaturePolicy) -> Self {
         let issuers = IssuerPolicy::implicit(&signatures).clone();
         Self {
@@ -30,6 +33,9 @@ impl ChainRules {
         }
     }
 
+    /// With `requested` as the rule for issuers, or the one that goes with the signatures. A rule
+    /// that accepts P-256 where no such signature is permitted is
+    /// [`ConfigError::IssuerConflict`].
     pub fn new(
         signatures: SignaturePolicy,
         requested: Option<IssuerPolicy>,
@@ -64,10 +70,12 @@ impl ChainRules {
         Self::new(self.signatures, Some(issuers))
     }
 
+    /// The signatures that are permitted.
     pub fn signatures(&self) -> &SignaturePolicy {
         &self.signatures
     }
 
+    /// The rule for the keys of issuers.
     pub fn issuers(&self) -> &IssuerPolicy {
         &self.issuers
     }
@@ -128,6 +136,7 @@ impl IssuerRule {
 
 impl IssuerPolicy {
     /// A verifier that cannot identify its chosen path cannot enforce this policy.
+    #[doc(hidden)]
     pub fn requires_path(&self) -> bool {
         self.rule(None).restricts()
     }
@@ -186,6 +195,7 @@ impl IssuerPolicy {
     }
 
     /// Whether no anchor makes a P-256 issuer acceptable.
+    #[doc(hidden)]
     pub fn refuses_p256_always(&self) -> bool {
         matches!(self.0, P256::Refused)
     }

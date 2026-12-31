@@ -351,7 +351,7 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
                 crl: None,
                 time: Some(&now),
             }),
-            judgement: crate::tls::pki::Judgement::begin(),
+            judgement: straumr_pki::Judgement::begin(),
         };
         assert_eq!(peer.verify_with(&policy).unwrap().ocsp_checked(), 0);
         let mut nameless = peer;

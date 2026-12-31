@@ -546,6 +546,7 @@ impl TryFrom<&GeneralName> for Subtree {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 impl Subtree {
     // Reader fixtures also encode constraint bases that are not names.
     pub fn fixture_bases(names: &[GeneralName]) -> Vec<Self> {

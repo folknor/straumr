@@ -1,14 +1,22 @@
 use crate::{CertificateReason, ChainIndex, OcspIndex, pki::Fault};
 use alloc::sync::Arc;
-/// Classification including platform distinctions that the reason alone cannot express.
+/// What kind of refusal it is, for whoever has to answer the peer, as TLS does with an alert.
+/// Windows and macOS tell more apart than the reason can say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Classification {
+    /// No path leads to a root that is trusted.
     Untrusted,
+    /// Out of date, or not valid yet.
     Validity,
+    /// The issuer has revoked it.
     Revoked,
+    /// What a stapled OCSP response says cannot be relied on.
     Status,
+    /// The certificate, or the path, breaks a rule or the policy.
     Invalid,
+    /// The certificate is of a kind that the verifier does not take.
     Unsupported,
+    /// The verifier gave no reason that is known here.
     Unknown,
 }
 /// The peer's certificate was refused.
@@ -50,10 +58,12 @@ impl CertificateError {
     /// Compare the reason, positions, platform code and CRL skips.
     /// Protocols that choose their own response compare that separately
     /// in place of the original classification.
+    #[doc(hidden)]
     pub fn same_evidence(&self, other: &Self) -> bool {
         self.detail.evidence == other.detail.evidence
     }
 
+    /// A refusal for this reason, of no certificate in particular.
     pub fn new(reason: CertificateReason) -> Self {
         Fault::from(reason).into()
     }
@@ -125,6 +135,7 @@ impl CertificateError {
         self.detail.evidence.ocsp_position
     }
 
+    /// What kind of refusal it is.
     pub fn classification(&self) -> Classification {
         self.detail.classification
     }
@@ -245,6 +256,7 @@ where
 }
 /// What tests compare refusals with.
 #[cfg(feature = "test-support")]
+#[doc(hidden)]
 impl CertificateError {
     pub fn positioned(reason: CertificateReason, position: impl Into<Option<ChainIndex>>) -> Self {
         Fault::at(reason, position).into()
@@ -263,7 +275,6 @@ impl CertificateError {
 pub(crate) mod expect {
     use super::CertificateError as Error;
     use super::*;
-    pub(crate) use crate::OcspCheckError;
     pub(crate) use crate::pki::CertificateReason as Reason;
     pub(crate) use crate::pki::{Fault, PathLimit};
 

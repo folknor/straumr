@@ -1,5 +1,5 @@
 use super::{
-    Extra, SystemTrust,
+    Extra, SystemTrust, VerifierError,
     machine::{CheckedTime, Machine, PathVerifier, PlatformPath, Server},
     windows::decision::{self as decide, Allowed, Answer, Report, code, trust},
 };
@@ -10,7 +10,7 @@ use crate::{
         CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
         Time, Validity, extension::*, oid,
     },
-    {CertificateError, Classification as Class, IssuerPolicy, VerifierError, refusal::expect::*},
+    {CertificateError, Classification as Class, IssuerPolicy, refusal::expect::*},
 };
 use alloc::{vec, vec::Vec};
 use straumr_base::entropy::OsRng;
@@ -542,7 +542,7 @@ fn ask_under(
     {
         let ders = extras.iter().map(|c| c.to_der().to_vec());
         let trust = test_trust(ders);
-        let crate::SystemVerifier::Installed(roots) = trust.verifier() else {
+        let crate::system::SystemVerifier::Installed(roots) = trust.verifier() else {
             panic!("expected installed roots")
         };
         let policy = crate::CertificatePolicy::new(roots)

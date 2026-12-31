@@ -560,8 +560,8 @@ fn awaiting_certificate(
 /// (The leaf is self-signed, so it is also its own trust anchor.)
 #[test]
 fn tls12_mtls_rejects_expired_client_cert() {
-    use crate::tls::pki::RootCertStore;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+    use straumr_pki::RootCertStore;
 
     // A client cert valid only during 2020 - long expired relative to the
     // 2026 verification time we pin below.
@@ -608,8 +608,8 @@ fn tls12_mtls_rejects_expired_client_cert() {
 /// happy path.
 #[test]
 fn tls12_mtls_accepts_valid_client_cert() {
-    use crate::tls::pki::RootCertStore;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Time};
+    use straumr_pki::RootCertStore;
 
     let key = crate::test_util::p384_key(b"f1-valid-client");
     let name = DistinguishedName::common_name("valid-client");

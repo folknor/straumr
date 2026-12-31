@@ -1,4 +1,7 @@
 //! Trust from the platform verifier or an installed root bundle.
+//!
+//! What an application uses of it is exported at the root of the crate. The rest is the seam to
+//! straumr-tls.
 #[cfg(not(any(windows, target_os = "macos")))]
 use crate::RootCertStore;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -33,6 +36,7 @@ mod windows {
 }
 
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
+#[doc(hidden)]
 pub use machine::{Machine, ServerInput};
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 use path::judge;
@@ -184,6 +188,7 @@ impl SystemTrust {
     }
 }
 
+#[doc(hidden)]
 pub enum SystemVerifier {
     #[cfg(any(windows, target_os = "macos", test))]
     Platform(Arc<Machine>),
@@ -191,6 +196,7 @@ pub enum SystemVerifier {
     Installed(RootCertStore),
 }
 impl SystemTrust {
+    #[doc(hidden)]
     pub fn verifier(&self) -> SystemVerifier {
         match &self.0 {
             #[cfg(any(windows, target_os = "macos", test))]
@@ -201,6 +207,7 @@ impl SystemTrust {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum VerifierError {
     Refused(crate::CertificateError),
     Unavailable(PlatformError),

@@ -992,6 +992,7 @@ impl<T: AsRef<[u8]>> Target<T> {
 mod build;
 pub use build::{OcspRequest, OcspRequestBuilder, Response};
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use build::{ResponseData, ResponseTbs};
 #[cfg(test)]
 mod tests;

@@ -195,7 +195,7 @@ fn each_kind_of_refusal_of_a_server_is_told_once() {
 /// a fault of the message, and a client may have nothing to show.
 #[test]
 fn a_list_that_is_refused_unread_is_told_once() {
-    use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
+    use straumr_pki::MAX_CERTIFICATE_ENTRIES;
     let ca = CaFixture::new(b"told-list-ca");
     let (leaf, key) = ca.issue(b"told-list", HOST, 2, &validity());
     let long = Identity::unchecked(vec![leaf.clone(); MAX_CERTIFICATE_ENTRIES + 1], key.clone());

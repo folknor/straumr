@@ -142,3 +142,11 @@ pub struct IssuerOrdinal(pub usize);
 /// Zero-based position among additional platform anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtraRootIndex(pub usize);
+/// Zero-based position in the configured local identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityIndex(pub usize);
+impl core::fmt::Display for IdentityIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}

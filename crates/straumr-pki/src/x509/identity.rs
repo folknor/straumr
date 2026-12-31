@@ -13,6 +13,7 @@ use straumr_crypto::{
 
 impl Certificate {
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     /// SAN-bearing server fixture. The CN alone is never a TLS identity.
     pub fn rsa_server_cert(
         key: &straumr_crypto::rsa::RsaPrivateKey,

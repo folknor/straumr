@@ -1,8 +1,9 @@
 //! What to make of an answer from Windows. No system calls, so that all of it
 //! is tested on any host.
+use crate::system::VerifierError;
 use crate::system::machine::CheckedTime;
 use crate::system::{Extra, PlatformError};
-use crate::{CertificateError, CertificateReason, Classification, VerifierError};
+use crate::{CertificateError, CertificateReason, Classification};
 use alloc::vec::Vec;
 
 /// Values from winerror.h. the Windows binding compares them with the real ones.

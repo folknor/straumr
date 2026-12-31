@@ -32,8 +32,8 @@ or a slow test in a library's unit tests.
   CPU as it is and two masked. They share one build, with a target directory of its own.
 - **Local test defaults.** An unqualified `brokkr test` selects
   `straumr-server`. The dev profile optimizes dependencies at level 2, and
-  `straumr-crypto` and `straumr-tls` at level 1, to reduce test execution time. Their tests
-  run whole suites of cryptographic vectors and many handshakes. Overflow checks and debug
+  `straumr-crypto`, `straumr-pki` and `straumr-tls` at level 1, to reduce test execution time. Their tests
+  run whole suites of cryptographic vectors, and many paths and handshakes. Overflow checks and debug
   assertions stay on.
 - **A test stays far below the limit.** brokkr ends a test after 20 seconds on
   every host, however old, so one that computes should take about 5 on a

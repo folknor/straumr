@@ -131,14 +131,14 @@ See the [straumr-diagnostics README](crates/straumr-diagnostics/README.md).
 
 A build with no root source refuses every `https://` and `wss://` connection
 before dialing unless you supply roots or a verifier in code. `straumr-http`,
-`straumr-tls`, `straumr-pki`, and `straumr-proxy` enable `webpki-roots` (bundled Mozilla roots)
+`straumr-tls`, `straumr-pki` and `straumr-proxy` enable `webpki-roots` (bundled Mozilla roots)
 and `public-suffix` by default; `straumr-ws` enables only `public-suffix`.
 Alternatively, enable `native-roots` for installed Unix CA bundles (outside
 Unix, only `SSL_CERT_FILE` / `SSL_CERT_DIR`), or `system-trust` to opt into OS
 verification on Windows and macOS. For a `SystemTrust` value named `trust`, use
 `TlsPolicy::with_trust(Trust::system(&trust))`.
-Cargo combines features requested for the same version of `straumr-pki`, including features forwarded by `straumr-tls`.
-Another dependency can add roots or enable wildcard checks. When disabling
+Cargo combines the features that all crates request of the same version of `straumr-pki`,
+and the others forward theirs to it. Another dependency can add roots or enable wildcard checks. When disabling
 defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. See [docs/tls-trust.md](docs/tls-trust.md).
 
 ## Crates
@@ -251,7 +251,7 @@ license texts are in its `LICENSES/`.
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
 | [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
 
-Test data in `straumr-crypto`, and test data in `straumr-tls` and test and embedded data in `straumr-pki`:
+Test data in `straumr-crypto`, and test data and embedded data in `straumr-pki`:
 
 - [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
   Wycheproof contributors (Apache-2.0), in `straumr-crypto`.

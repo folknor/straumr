@@ -6,11 +6,11 @@
 use alloc::sync::Arc;
 
 use super::config::CertificateMessageLimit;
-use super::pki::RootCertStore;
 use super::{
     AlertDescription, CertificateReason, CertificateVerification, CertificateVerifier, Error,
     InternalFault, VerifierError,
 };
+use straumr_pki::RootCertStore;
 
 /// A trust store must have at least one anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl PlatformVerifier {
     /// its leaf, and that says no more than that the issuer is unknown.
     fn explained(
         leaf: &straumr_pki::DelegateLeaf<'_>,
-        rules: &super::pki::ChainRules,
+        rules: &straumr_pki::ChainRules,
         answer: VerifierError,
     ) -> VerifierError {
         match answer {
@@ -127,7 +127,7 @@ impl PlatformVerifier {
     pub(crate) fn verify(
         &self,
         peer: &super::PeerCertificates<'_>,
-        rules: &super::pki::ChainRules,
+        rules: &straumr_pki::ChainRules,
         admit: impl FnOnce(&straumr_crypto::keys::AnyPublicKey) -> Result<(), Error>,
     ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
         let server = peer
@@ -162,8 +162,8 @@ impl PlatformVerifier {
                     return Err(VerifierError::unavailable(Error::NoVerificationTime).verdict());
                 }
                 prepared.verify().map_err(|error| match error {
-                    straumr_pki::VerifierError::Refused(error) => Error::from(error),
-                    straumr_pki::VerifierError::Unavailable(error) => {
+                    straumr_pki::system::VerifierError::Refused(error) => Error::from(error),
+                    straumr_pki::system::VerifierError::Unavailable(error) => {
                         VerifierError::unavailable(error).verdict()
                     }
                 })
@@ -288,11 +288,11 @@ impl Trust {
     pub fn system(trust: &straumr_pki::SystemTrust) -> Self {
         match trust.verifier() {
             #[cfg(any(windows, target_os = "macos"))]
-            straumr_pki::SystemVerifier::Platform(machine) => {
+            straumr_pki::system::SystemVerifier::Platform(machine) => {
                 Self::delegate(PlatformVerifier::System(machine))
             }
             #[cfg(not(any(windows, target_os = "macos")))]
-            straumr_pki::SystemVerifier::Installed(roots) => Self::installed(roots),
+            straumr_pki::system::SystemVerifier::Installed(roots) => Self::installed(roots),
         }
     }
     /// Authenticate servers with the roots selected by the enabled features.

@@ -19,9 +19,9 @@ The handshake uses HTTP/1.1. Even `dial` leaves HTTP/2 off in its dependencies.
 | `tls` | A blocking `straumr_tls::TlsStream` over a `TimedSocket` for `WebSocket::shutdown` and `blocking::accept`. Part of `dial` |
 | `webpki-roots`, `native-roots` | Bundled Mozilla roots and installed OS certificate files, respectively, for `dial` |
 | `system-trust` | With `dial`, enables `straumr_tls::tls::Trust::system` for `TlsPolicy::with_trust` and `Dialer::with_connector` |
-| `public-suffix` (default) | With `tls` or `dial`, enables the ICANN Public Suffix List in `straumr-tls` so `*.co.uk` cannot match `example.co.uk` |
+| `public-suffix` (default) | With `tls` or `dial`, enables the ICANN Public Suffix List in `straumr-pki` so `*.co.uk` cannot match `example.co.uk` |
 
-Without `dial` and `tls` this crate does not depend on `straumr-tls`. The blocking client
+Without `dial` and `tls` this crate depends on neither `straumr-tls` nor `straumr-pki`. The blocking client
 and `from_upgraded` use the stream's `straumr_host::BoundedIo` implementation to decide
 whether a read can wait for a peer's explanation after a failed write. Wrap a plain
 `Read + Write` in `blocking::Untimed(stream)` to check deadlines only between calls and
@@ -37,7 +37,7 @@ the TLS stream and choose its trust policy. With other TLS implementations,
 wildcard checks depend on that implementation.
 
 `dial` enables no trust roots on its own. By default it uses whichever root
-sources are enabled on `straumr-tls` in your dependency graph (on non-Unix
+sources are enabled on `straumr-pki` in your dependency graph (on non-Unix
 systems `native-roots` requires `SSL_CERT_FILE` or `SSL_CERT_DIR`). Without
 usable roots, `wss://` fails before dialling with `DialError::TlsSetup` unless
 you pass a custom policy via `Dialer::with_connector`.

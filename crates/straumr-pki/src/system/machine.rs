@@ -5,8 +5,9 @@
 use super::{Extra, PlatformError};
 
 use crate::pki::{Judgement, Presentation, TrustAnchor};
+use crate::system::VerifierError;
 use crate::x509::Time;
-use crate::{CertChain, CertificateError, ReferenceName, VerifierError};
+use crate::{CertChain, CertificateError, ReferenceName};
 use alloc::{boxed::Box, vec::Vec};
 
 /// A server that the machine can be asked about, with everything that takes. Whoever has one
@@ -229,6 +230,7 @@ impl Machine {
 
     /// One for a test in which nobody is to ask it.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn unasked() -> Self {
         struct Unasked;
         impl PathVerifier for Unasked {
@@ -255,7 +257,7 @@ pub struct Prepared<'a> {
     machine: &'a Machine,
     peer: ServerInput<'a>,
     rules: &'a crate::ChainRules,
-    leaf: crate::JudgedLeaf<'a>,
+    leaf: crate::pki::JudgedLeaf<'a>,
 }
 impl Prepared<'_> {
     pub fn key(&self) -> &straumr_crypto::keys::AnyPublicKey {

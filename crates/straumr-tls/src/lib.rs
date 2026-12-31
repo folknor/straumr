@@ -24,6 +24,9 @@ pub use straumr_base::entropy;
 /// The cryptography, for the keys and digests that this crate takes
 /// and returns.
 pub use straumr_crypto;
+/// The certificates, the roots and the names that a configuration takes, with the root features of
+/// this crate.
+pub use straumr_pki;
 // The two roles share the connection state machine.
 //
 // What a peer sends and the order in which calls come must not end in a panic. A state that

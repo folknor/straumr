@@ -7,11 +7,12 @@ use crate::model::PkiSystemVerdict;
 use crate::pki::Collection;
 use crate::pki::{TrustAnchor, supplied_path};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
+use crate::system::VerifierError;
 use crate::x509::SignatureAlgorithmIdentifier;
 #[cfg(test)]
 use crate::x509::oid;
 use crate::x509::partial::Parts;
-use crate::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
+use crate::{CertificateError, CertificateReason, IssuerPolicy};
 use alloc::vec::Vec;
 #[cfg(test)]
 use straumr_crypto::der::Reader;

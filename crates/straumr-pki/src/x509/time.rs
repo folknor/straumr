@@ -35,6 +35,7 @@ impl Time {
     /// # Panics
     /// Panics for an invalid date. Use [Self::utc_checked] for input data.
     #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn utc(year: u64, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Self {
         Self::utc_checked(year, month, day, hour, minute, second).expect("valid UTC date")
     }

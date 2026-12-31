@@ -3,10 +3,18 @@
 **Security review** - We have made no attempt at formal verification
 (machine-checked proofs in Lean, for example). The code has never been
 independently audited and never will be. We do rudimentary fuzzing with
-fuzzers in this repository.
+fuzzers in this repository. They cover the readers of certificates, requests,
+CRLs, OCSP responses and SCTs, and path validation. What loads installed roots
+or asks Windows and macOS has no fuzzer.
 
-Read, issue and verify X.509 certificates without a connection. A
-`CertificatePolicy` holds trust anchors, CRLs, signature policy and issuer
+X.509 for the straumr networking stack and for tools without a connection, in pure
+Rust: read, issue and verify certificates, requests, CRLs and OCSP responses, and
+find the roots to trust. It knows no TLS, opens no socket and starts no thread.
+[`straumr-tls`](https://github.com/folknor/straumr/blob/main/crates/straumr-tls/README.md)
+builds on it and exports it whole, so a program that only connects needs no
+dependency on this crate.
+
+A `CertificatePolicy` holds trust anchors, CRLs, signature policy and issuer
 policy. The caller supplies the time. Path searches use only the supplied
 material and do no network I/O.
 
@@ -29,8 +37,24 @@ fn verify(chain: &[Vec<u8>], host: &str, now: Time)
 
 `verify_server_path` omits the host check. `verify_client_chain` checks
 the client purpose and leaves authorization to the caller. A refusal carries
-its reason and, where known, the position in the original chain. Use
-`Trust::server` for a presentation with stapled responses.
+its reason and, where known, the position in the original chain.
+
+For a chain that came with stapled OCSP responses or a CRL, make a `CertChain`
+with `CertChain::presented` and give it to `policy.trust().server(..)`.
+
+## What is here
+
+| Where | Contents |
+| --- | --- |
+| `CertificatePolicy`, `Trust` | Path validation with name constraints, certificate policies and revocation |
+| `RootCertStore`, `CrlStore` | Trust anchors, exact pins and distrust entries, and revocation lists |
+| `ReferenceName` | The host that is asked for, matched against the names of a certificate |
+| `IssuerPolicy`, `signature_registry` | Which keys may issue, and which signatures count |
+| `x509` | Reading, and issuing with `Issuer`: certificates, requests, CRLs, OCSP and SCTs |
+| `RootPlan`, `SystemTrust` | Installed roots, and the verifiers of Windows and macOS |
+| `telemetry` | Events about a search for a path, with the feature `observer` of `straumr-diagnostics` |
+
+The keys are those of `straumr-crypto`, exported as `straumr_pki::straumr_crypto`.
 
 ## Features
 
@@ -39,7 +63,8 @@ its reason and, where known, the position in the original chain. Use
 - `native-roots` adds the installed root sources to `RootCertStore::configured`.
 - `system-trust` enables `SystemTrust`. Windows and macOS use their platform
   verifiers, which can block. Other systems load installed roots.
-- `test-support` provides fixtures for tests of the family.
+- `test-support` is for the tests of the straumr crates and no part of the API. Do
+  not turn it on.
 
 See the [trust guide](https://github.com/folknor/straumr/blob/main/docs/tls-trust.md)
 for policy defaults, limits and the treatment of revocation evidence.

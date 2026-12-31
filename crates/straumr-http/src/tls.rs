@@ -144,8 +144,8 @@ impl TlsPolicy {
     ///
     /// ```
     /// use straumr_http::tls::TlsPolicy;
-    /// use straumr_tls::tls::{ConfigError,Trust};
-    /// use straumr_pki::RootCertStore;
+    /// use straumr_http::straumr_pki::RootCertStore;
+    /// use straumr_http::straumr_tls::tls::{ConfigError, Trust};
     /// fn private(root: &str) -> Result<TlsPolicy, Box<dyn std::error::Error>> {
     ///     let mut roots = RootCertStore::new();
     ///     roots.add_pem(root)?;
