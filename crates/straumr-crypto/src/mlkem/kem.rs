@@ -2,7 +2,7 @@
 
 use super::{ImportFault, Params, poly};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
-use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
+use crate::hash::{Digest, ExtendableOutput, Sha3_512, Shake256, XofReader, sha3_256};
 use straumr_base::wipe::Zeroizing;
 
 pub(super) struct Public<'a> {
@@ -70,10 +70,12 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let mut input = Zeroizing::new([0; 64]);
         input[..32].copy_from_slice(m);
         input[32..].copy_from_slice(hash);
-        let g = Zeroizing::new(sha3_512(&input[..]));
+        let g = Sha3_512::digest_secret(&input[..]);
         let (key, coins) = g.split_at(32);
         Self::encrypt(ek, m, coins.try_into().unwrap(), ct);
-        Zeroizing::new(key.try_into().unwrap())
+        let mut shared = Zeroizing::new([0; super::SHARED_SECRET_BYTES]);
+        shared.copy_from_slice(key);
+        shared
     }
 
     /// Algorithm 18. Always derive J(z ‖ c), compare the entire ciphertext

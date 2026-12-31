@@ -700,8 +700,8 @@ macro_rules! sha512_variant {
             }
 
             #[inline]
-            fn finalize(self) -> [u8; $out] {
-                self.state.finalize()
+            fn finalize_into(self, out: &mut [u8; $out]) {
+                self.state.finalize_into(out);
             }
         }
 

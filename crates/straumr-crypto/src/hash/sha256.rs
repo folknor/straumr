@@ -394,13 +394,6 @@ pub struct Sha256 {
 
 super::block::keyed_digest!(Sha256, Sha256Compression, H256, 64, [u32; 8], 32);
 
-impl Sha256 {
-    /// Write a key-derived digest directly into guarded storage.
-    pub(crate) fn finalize_into(self, out: &mut [u8; 32]) {
-        self.state.finalize_into(out);
-    }
-}
-
 impl Digest for Sha256 {
     type Output = [u8; 32];
     type Block = [u8; 64];
@@ -418,8 +411,8 @@ impl Digest for Sha256 {
     }
 
     #[inline]
-    fn finalize(self) -> [u8; 32] {
-        self.state.finalize()
+    fn finalize_into(self, out: &mut [u8; 32]) {
+        self.state.finalize_into(out);
     }
 }
 

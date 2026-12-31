@@ -240,6 +240,7 @@ impl Drop for RecordCrypter {
 mod tests {
     use super::*;
     use crate::tls::TlsLimit;
+    use straumr_base::wipe::Zeroizing;
     use straumr_crypto::cipher::AeadAlgorithm;
     use straumr_test_support::from_hex;
     use straumr_test_support::from_hex_vec;
@@ -370,8 +371,8 @@ mod tests {
         ] {
             for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
                 let content = alloc::vec![0x5a; len];
-                let mut writer = TrafficSecret::of(alg, [0x77; 32]).crypter();
-                let mut reader = TrafficSecret::of(alg, [0x77; 32]).crypter();
+                let mut writer = TrafficSecret::of(alg, Zeroizing::new([0x77; 32])).crypter();
+                let mut reader = TrafficSecret::of(alg, Zeroizing::new([0x77; 32])).crypter();
                 let mut wire = writer
                     .encrypt(ContentType::ApplicationData, &content)
                     .unwrap();
@@ -490,7 +491,7 @@ mod tests {
     /// `u64::MAX - 1` goes out, the next stops at the wrap guard.
     #[test]
     fn chacha_write_runs_to_the_sequence_wrap() {
-        let secret = TrafficSecret::of(AeadAlgorithm::ChaCha20Poly1305, [0x42; 32]);
+        let secret = TrafficSecret::of(AeadAlgorithm::ChaCha20Poly1305, Zeroizing::new([0x42; 32]));
         let mut w = secret.crypter();
         w.set_seq_for_test(
             crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),

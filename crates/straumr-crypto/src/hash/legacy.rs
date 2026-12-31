@@ -173,8 +173,8 @@ macro_rules! digest {
             fn update(&mut self, data: &[u8]) {
                 self.state.update(data)
             }
-            fn finalize(self) -> [u8; 16] {
-                self.state.finalize()
+            fn finalize_into(self, out: &mut [u8; 16]) {
+                self.state.finalize_into(out);
             }
         }
     };
@@ -203,7 +203,7 @@ mod tests {
         for part in parts {
             mac.update(part);
         }
-        mac.finalize().into_bytes()
+        mac.finalize().into_public()
     }
 
     #[test]

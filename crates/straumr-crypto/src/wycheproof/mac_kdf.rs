@@ -9,7 +9,7 @@ use std::prelude::rust_2021::*;
 
 /// One `MacTest` case for HMAC-`D`. The group's `tagSize` may be shorter
 /// than the digest, in which case the tag is a prefix of the full MAC. The
-/// crate's constant-time [`Hmac::verify`] is length-strict (it never accepts
+/// crate's constant-time [`MacTag::verify`](crate::hash::MacTag::verify) is length-strict (it never accepts
 /// a truncated tag), so it is cross-checked rather than used as the outcome:
 /// it must agree with the prefix compare on full-length tags and reject
 /// every truncated one.
@@ -22,6 +22,7 @@ fn hmac_case<D: Digest>(group: &Fields, case: &Fields) -> Outcome {
     let full = full.as_ref();
     let verified = Hmac::<D>::new(crate::hash::HmacKey::new(&key))
         .chain(&msg)
+        .finalize()
         .verify(&tag)
         .declassify();
     if tag.len() != tag_len || tag.len() > full.len() {
@@ -36,7 +37,7 @@ fn hmac_case<D: Digest>(group: &Fields, case: &Fields) -> Outcome {
     assert_eq!(
         verified,
         matches && tag.len() == full.len(),
-        "tcId {}: Hmac::verify disagrees with the prefix compare",
+        "tcId {}: MacTag::verify disagrees with the prefix compare",
         case.tc_id()
     );
     if matches {

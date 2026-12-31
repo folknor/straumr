@@ -36,7 +36,7 @@ impl Hash {
             for p in parts {
                 d.update(p);
             }
-            let digest = Zeroizing::new(d.finalize());
+            let digest = d.finalize_secret();
             Zeroizing::new(crate::util::hex((*digest).as_ref()))
         }
         match self {

@@ -166,8 +166,8 @@ impl Digest for Sha1 {
         self.state.update(data);
     }
     #[inline]
-    fn finalize(self) -> [u8; 20] {
-        self.state.finalize()
+    fn finalize_into(self, out: &mut [u8; 20]) {
+        self.state.finalize_into(out);
     }
 }
 

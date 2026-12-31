@@ -104,7 +104,7 @@ fn challenge(m: &[u8]) -> Option<(u32, [u8; 8], Pairs)> {
 fn hmac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     let mut mac = Hmac::<Md5>::new(HmacKey::new(key));
     parts.iter().for_each(|part| mac.update(part));
-    mac.finalize().into_bytes().to_vec()
+    mac.finalize().as_ref().to_vec()
 }
 
 /// Whether `answer` is the AUTHENTICATE message (section 2.2.1.3) for this challenge.

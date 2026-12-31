@@ -75,7 +75,7 @@ impl ExporterSecret {
     }
     #[cfg(test)]
     pub(crate) fn fixture(bytes: [u8; 32]) -> Self {
-        Self(Secret::from(bytes))
+        Self(Secret::from(Zeroizing::new(bytes)))
     }
 }
 
@@ -119,18 +119,6 @@ impl From<Zeroizing<[u8; 48]>> for Secret {
     }
 }
 
-impl From<[u8; 32]> for Secret {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self::Sha256(bytes.into())
-    }
-}
-
-impl From<[u8; 48]> for Secret {
-    fn from(bytes: [u8; 48]) -> Self {
-        Self::Sha384(bytes.into())
-    }
-}
-
 impl Secret {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
@@ -151,7 +139,7 @@ impl Secret {
     /// The MAC of `message` under this secret.
     fn hmac(&self, message: &[u8]) -> Self {
         with_secret!(self, |D, secret| {
-            Self::from(Hmac::<D>::mac(HmacKey::new(&secret[..]), message).into_bytes())
+            Self::from(Hmac::<D>::mac(HmacKey::new(&secret[..]), message).into_secret())
         })
     }
 
@@ -310,8 +298,8 @@ impl HashAlg {
     fn early_secret(self) -> Secret {
         // As the salt, zeros are what HKDF takes for none.
         match self {
-            Self::Sha256 => Secret::from([0; 32]),
-            Self::Sha384 => Secret::from([0; 48]),
+            Self::Sha256 => Secret::from(Zeroizing::new([0; 32])),
+            Self::Sha384 => Secret::from(Zeroizing::new([0; 48])),
         }
         .extract_nothing()
     }
@@ -335,7 +323,7 @@ impl TrafficSecret {
     /// For TLS_AES_128_GCM_SHA256.
     #[cfg(test)]
     pub(crate) fn aes128(secret: [u8; 32]) -> Self {
-        Self::of(AeadAlgorithm::Aes128Gcm, secret)
+        Self::of(AeadAlgorithm::Aes128Gcm, Zeroizing::new(secret))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {

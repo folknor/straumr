@@ -30,23 +30,28 @@ macro_rules! keccak_hash {
                     keccak: Keccak::resume(key),
                 }
             }
-            fn short(&self, _: &Self::Keyed, _: &[&[u8]]) -> Option<[u8; $out]> {
-                None
+            fn short(
+                &self,
+                _: &Self::Keyed,
+                _: &[&[u8]],
+                _: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
+            ) -> bool {
+                false
             }
             fn iterate(
                 inner: &Self::Keyed,
                 outer: &Self::Keyed,
-                u: &mut [u8; $out],
-                acc: &mut [u8; $out],
+                u: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
+                acc: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
                 rounds: u32,
             ) {
                 for _ in 0..rounds {
                     let mut hash = Self::resume(inner);
-                    hash.update(u);
-                    let digest = straumr_base::wipe::Zeroizing::new(hash.finalize());
+                    hash.update(&u[..]);
+                    hash.finalize_into(u);
                     let mut hash = Self::resume(outer);
-                    hash.update(&digest[..]);
-                    *u = hash.finalize();
+                    hash.update(&u[..]);
+                    hash.finalize_into(u);
                     for (a, b) in acc.iter_mut().zip(u.iter()) {
                         *a ^= b;
                     }
@@ -69,10 +74,8 @@ macro_rules! keccak_hash {
                 self.keccak.update(data);
             }
             #[inline]
-            fn finalize(self) -> [u8; $out] {
-                let mut out = [0u8; $out];
-                self.keccak.finalize().squeeze(&mut out);
-                out
+            fn finalize_into(self, out: &mut [u8; $out]) {
+                self.keccak.finalize().squeeze(out);
             }
         }
 

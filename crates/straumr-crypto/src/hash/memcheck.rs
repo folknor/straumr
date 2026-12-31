@@ -24,17 +24,19 @@ fn macs<D: Digest>() {
                 let key = bytes(key_len, key);
                 let message = bytes(len, message);
                 let mac = Hmac::<D>::new(HmacKey::new(&key));
-                let mut tag = mac.mac_parts(&[&message]).into_bytes();
+                let mut tag = mac.mac_parts(&[&message]).into_public();
                 assert!(all_hidden(tag.as_ref()));
                 reveal(tag.as_mut());
                 assert!(
                     mac.clone()
                         .chain(&message)
+                        .finalize()
                         .verify(tag.as_ref())
                         .declassify()
                 );
                 tag.as_mut()[0] ^= 1;
-                assert!(!mac.chain(&message).verify(tag.as_ref()).declassify());
+                let mac = mac.chain(&message).finalize();
+                assert!(!mac.verify(tag.as_ref()).declassify());
             }
         }
     }

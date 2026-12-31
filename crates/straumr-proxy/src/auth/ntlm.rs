@@ -15,12 +15,12 @@ use straumr_host::SystemClock;
 
 type Result<T> = std::result::Result<T, Error>;
 
-fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 16]> {
     let mut mac = Hmac::<Md5>::new(HmacKey::new(key));
     for part in parts {
         mac.update(part);
     }
-    mac.finalize().into_bytes()
+    mac.finalize().into_secret()
 }
 
 /// Logs in with NTLMv2 to the proxies its policy names, as the user in the
@@ -167,7 +167,7 @@ impl Client {
         Ok(Self {
             entropy,
             clock,
-            key: Zeroizing::new(ntowf_v2(user, domain, password)),
+            key: ntowf_v2(user, domain, password),
             user: utf16(user),
             domain: utf16(domain),
             negotiate: negotiate(),
@@ -220,8 +220,8 @@ fn uppercase(c: char) -> char {
 }
 
 /// NTOWFv2, MS-NLMP section 3.3.2.
-fn ntowf_v2(user: &str, domain: &str, password: &str) -> [u8; 16] {
-    let nt = Zeroizing::new(Md4::digest(&utf16(password)));
+fn ntowf_v2(user: &str, domain: &str, password: &str) -> Zeroizing<[u8; 16]> {
+    let nt = Md4::digest_secret(&utf16(password));
     // One unit stays one, so the length of the user holds for the uppercase as well.
     let account = user.chars().map(uppercase).chain(domain.chars());
     let who = utf16_of(user.len() + domain.len(), account);
@@ -419,15 +419,15 @@ fn authenticate(
     blob.extend_from_slice(&[0; 4]);
     blob.extend_from_slice(&info);
     blob.extend_from_slice(&[0; 4]);
-    let proof = Zeroizing::new(hmac_md5(&*c.key, &[&p.server, &blob]));
+    let proof = hmac_md5(&*c.key, &[&p.server, &blob]);
     let mut lm = Zeroizing::new([0; 24]);
     if !mic {
         // LMv2, which is NTLMv2's own. Never the LM hash.
-        let code = Zeroizing::new(hmac_md5(&*c.key, &[&p.server, &client]));
+        let code = hmac_md5(&*c.key, &[&p.server, &client]);
         lm[..16].copy_from_slice(&*code);
         lm[16..].copy_from_slice(&client);
     }
-    let session = Zeroizing::new(hmac_md5(&*c.key, &[&*proof]));
+    let session = hmac_md5(&*c.key, &[&*proof]);
 
     let flags = p.flags & FLAGS;
     // Each in the pieces that it is made of, so that the message is the only copy.
@@ -488,7 +488,7 @@ fn authenticate(
     }
     debug_assert_eq!(m.len(), total);
     if mic {
-        let code = Zeroizing::new(hmac_md5(&*session, &[&c.negotiate, challenge, &m]));
+        let code = hmac_md5(&*session, &[&c.negotiate, challenge, &m]);
         m[72..88].copy_from_slice(&*code);
     }
     Ok(m.into())
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(field(36), &utf16("User")[..]);
         let proof = &field(20)[..16];
         assert_eq!(
-            hex(&hmac_md5(&*c.key, &[proof])),
+            hex(&*hmac_md5(&*c.key, &[proof])),
             "8de40ccadbc14a82f15cb0ad0de95ca3",
             "session base key"
         );
@@ -569,7 +569,7 @@ mod tests {
         let nt_off = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
         let proof = &m[nt_off..nt_off + 16];
         let key = hmac_md5(&*c.key, &[proof]);
-        assert_eq!(hmac_md5(&key, &[&c.negotiate, &ch, &zeroed]), m[72..88]);
+        assert_eq!(*hmac_md5(&*key, &[&c.negotiate, &ch, &zeroed]), m[72..88]);
         // The blob carries the server's time and MsvAvFlags with the MIC bit.
         let blob = &m[nt_off + 16..];
         assert_eq!(blob[8..16], from_hex::<8>("0102030405060708"));
@@ -664,7 +664,7 @@ mod tests {
         }
         let key = ntowf_v2("wei\u{df}", "Domain", "Password");
         let nt = Md4::digest(&utf16("Password"));
-        assert_eq!(key, hmac_md5(&nt[..], &[&utf16("WEI\u{df}Domain")]));
+        assert_eq!(*key, *hmac_md5(&nt[..], &[&utf16("WEI\u{df}Domain")]));
     }
 
     #[test]

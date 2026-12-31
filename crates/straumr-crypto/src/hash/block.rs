@@ -103,12 +103,6 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         true
     }
 
-    pub(super) fn finalize<const N: usize>(self) -> [u8; N] {
-        let mut out = [0; N];
-        self.finalize_into(&mut out);
-        out
-    }
-
     pub(super) fn finalize_into(mut self, out: &mut [u8]) {
         if !Self::pad(&mut self.block, self.block_len, self.msg_len) {
             S::block(&mut self.state, &self.block);
@@ -134,14 +128,14 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
     pub(super) fn iterate<D, const N: usize>(
         inner: &Pad<D, S::State>,
         outer: &Pad<D, S::State>,
-        u: &mut [u8; N],
-        acc: &mut [u8; N],
+        u: &mut Zeroizing<[u8; N]>,
+        acc: &mut Zeroizing<[u8; N]>,
         rounds: u32,
     ) {
         const { assert!(N < Self::LENGTH_START) };
         // Both compressions use the same template for every round.
         let mut block = Zeroizing::new([0; B]);
-        block[..N].copy_from_slice(u);
+        block[..N].copy_from_slice(&u[..]);
         Self::pad(&mut block, N, (B + N) as u128);
         let mut state = inner.0.clone();
         for _ in 0..rounds {
@@ -161,12 +155,15 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         &self,
         outer: &Pad<D, S::State>,
         parts: &[&[u8]],
-    ) -> Option<[u8; N]> {
-        let total = short_len(
+        tag: &mut Zeroizing<[u8; N]>,
+    ) -> bool {
+        let Some(total) = short_len(
             self.block_len,
             parts.iter().map(|p| p.len()),
             Self::LENGTH_START - 1,
-        )?;
+        ) else {
+            return false;
+        };
         const { assert!(N < Self::LENGTH_START) };
         let mut block = Zeroizing::new(self.block);
         let mut off = self.block_len;
@@ -185,9 +182,8 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         Self::pad(&mut block, N, (B + N) as u128);
         *state = *outer.0;
         S::block(&mut state, &block);
-        let mut tag = [0; N];
-        S::output(&state, &mut tag);
-        Some(tag)
+        S::output(&state, &mut tag[..]);
+        true
     }
 }
 
@@ -205,14 +201,19 @@ macro_rules! keyed_digest {
                     state: MdBuffer::resume(key),
                 }
             }
-            fn short(&self, outer: &Self::Keyed, parts: &[&[u8]]) -> Option<[u8; $out]> {
-                self.state.hmac_short(outer, parts)
+            fn short(
+                &self,
+                outer: &Self::Keyed,
+                parts: &[&[u8]],
+                tag: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
+            ) -> bool {
+                self.state.hmac_short(outer, parts, tag)
             }
             fn iterate(
                 inner: &Self::Keyed,
                 outer: &Self::Keyed,
-                u: &mut [u8; $out],
-                acc: &mut [u8; $out],
+                u: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
+                acc: &mut straumr_base::wipe::Zeroizing<[u8; $out]>,
                 rounds: u32,
             ) {
                 MdBuffer::<$width, $compression>::iterate(inner, outer, u, acc, rounds);
@@ -257,9 +258,12 @@ mod tests {
         buffer.update(&[0; 127]);
         let mut last = [0xff; N];
         last[N - 1] = 0xf8;
-        assert_eq!(buffer.clone().finalize::<N>(), last);
+        let mut out = [0x5a; N];
+        buffer.clone().finalize_into(&mut out);
+        assert_eq!(out, last);
         buffer.update(&[0]);
-        assert_eq!(buffer.finalize::<N>(), [0; N]);
+        buffer.finalize_into(&mut out);
+        assert_eq!(out, [0; N]);
     }
 
     #[test]

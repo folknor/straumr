@@ -20,7 +20,7 @@ pub struct HmacDrbg<D: Digest> {
     /// HMAC keyed with the current key `K`: the ipad/opad blocks absorbed
     /// once per key, cloned for every HMAC under that key. `K` itself is
     /// never needed again (every SP 800-90A use of `K` is as an HMAC key).
-    /// `Hmac` wipes its state on drop.
+    /// It wipes its state on drop.
     keyed: PreparedHmac<D>,
     /// Internal value updated on each output block.
     v: Zeroizing<D::Output>,
@@ -73,8 +73,8 @@ impl<D: Digest> HmacDrbg<D> {
     /// `HMAC(K, V)` under the cached key - a one-block message, so on the
     /// keyed state's raw-compression short path for the SHA-2 family.
     #[inline]
-    fn mac_v(&self) -> D::Output {
-        self.keyed.mac_parts(&[(*self.v).as_ref()]).into_bytes()
+    fn mac_v(&self) -> Zeroizing<D::Output> {
+        self.keyed.mac_parts(&[(*self.v).as_ref()]).into_secret()
     }
 
     /// Re-keys to `K = HMAC(K, V || sep || provided)` and then sets
@@ -92,7 +92,7 @@ impl<D: Digest> HmacDrbg<D> {
         parts[2..end].copy_from_slice(provided);
         let k = self.keyed.mac_parts(&parts[..end]).into_secret();
         self.keyed = PreparedHmac::new(crate::hash::HmacKey::new((*k).as_ref()));
-        *self.v = self.mac_v();
+        self.v = self.mac_v();
     }
 
     /// The SP 800-90A `HMAC_DRBG_Update` step over the concatenation of
@@ -168,7 +168,7 @@ impl<D: Digest> HmacDrbg<D> {
 
         let mut filled = 0;
         while filled < out.len() {
-            *self.v = self.mac_v();
+            self.v = self.mac_v();
             let block = (*self.v).as_ref();
             let n = (out.len() - filled).min(block.len());
             out[filled..filled + n].copy_from_slice(&block[..n]);
@@ -437,7 +437,7 @@ mod tests {
             for p in parts {
                 m.update(p);
             }
-            m.finalize().into_bytes()
+            m.finalize().into_public()
         }
         fn update(&mut self, provided: &[&[u8]]) {
             let mut parts = alloc::vec![self.v.as_ref(), &[0x00][..]];
