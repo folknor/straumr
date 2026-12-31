@@ -218,8 +218,9 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
         has_subject_alt_name subject_alt_names subject_alt_ips subject_alt_emails subject_alt_uris
         subject_alt_directory_names ca_status key_usage extended_key_usages name_constraints
         certificate_policies policy_mappings policy_constraints inhibit_any_policy extensions
-        embedded_scts subject_key_identifier
     );
+    assert_eq!(view.embedded_scts(), cert.embedded_scts());
+    assert_eq!(view.subject_key_identifier(), cert.subject_key_identifier());
     assert_eq!(
         view.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
             .unwrap()
@@ -239,20 +240,25 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
         );
         marks.reached("verified");
     }
-    if let Ok(rebuilt) = reconstruct_precert_tbs(&cert) {
-        without_transparency(&cert, rebuilt.as_bytes(), marks);
-    }
-    if let Some(list) = cert.embedded_scts() {
-        let results =
-            verify_embedded_scts(&cert, issuer, std::slice::from_ref(&*LOG), &fixtures::now());
-        marks.reached("scts");
-        // It fails for what has nothing to do with the list.
-        if let Ok(checked) = results {
-            assert_eq!(checked.results().len(), list.len());
+    let rebuilt = reconstruct_precert_tbs(&cert);
+    without_transparency(&cert, rebuilt.as_bytes(), marks);
+    let checked =
+        verify_embedded_scts(&cert, issuer, std::slice::from_ref(&*LOG), &fixtures::now());
+    match cert.embedded_scts() {
+        Ok(list) => {
+            let checked = checked.unwrap();
+            assert_eq!(
+                checked.results().len(),
+                list.as_ref().map_or(0, |list| list.len())
+            );
+            if list.is_some() {
+                marks.reached("scts");
+            }
             if checked.logs() == [*LOG.log_id()] {
                 marks.reached("vouched");
             }
         }
+        Err(error) => assert_eq!(checked, Err(error)),
     }
 }
 
@@ -274,7 +280,7 @@ fn accessors(
         signature_algorithm_oid has_subject_alt_name subject_alt_names subject_alt_ips
         subject_alt_emails subject_alt_uris subject_alt_directory_names ca_status key_usage
         extended_key_usages name_constraints certificate_policies policy_mappings
-        policy_constraints inhibit_any_policy extensions embedded_scts
+        policy_constraints inhibit_any_policy extensions
     );
     keep(
         cert.subject_public_key_with_rsa_policy(&RsaPolicy::LEGACY)
@@ -325,12 +331,7 @@ fn without_transparency(cert: &Certificate, rebuilt: &[u8], marks: &mut Marks) {
         return;
     }
     let again = Certificate::from_der(encode_sequence(&[rebuilt, rest].concat())).unwrap();
-    assert_eq!(
-        reconstruct_precert_tbs(&again)
-            .as_ref()
-            .map(straumr_tls::x509::sct::PrecertTbs::as_bytes),
-        Ok(rebuilt)
-    );
+    assert_eq!(reconstruct_precert_tbs(&again).as_bytes(), rebuilt);
     marks.reached("rebuilt");
 }
 
@@ -468,7 +469,7 @@ fn request(data: &[u8], marks: &mut Marks) {
         &straumr_tls::x509::KeyIdentifier::of(key).unwrap(),
     ));
     expected.push(extension::authority_key_identifier(
-        &CERTIFICATES.ca.subject_key_identifier().unwrap(),
+        &CERTIFICATES.ca.subject_key_identifier().unwrap().unwrap(),
     ));
     assert_eq!(issued.extensions(), expected);
     assert_eq!(&issued.subject(), subject);

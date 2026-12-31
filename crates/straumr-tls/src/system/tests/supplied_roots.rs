@@ -79,34 +79,128 @@ fn platform_pins_and_self_signed_refusals_read_the_leaf_once() {
     }
 }
 
+/// Below a root of the machine an intermediate is read no further than the rules here need,
+/// whether the server sent it or the platform had it. Below a supplied root all of it counts.
 #[test]
-fn a_peer_intermediate_needs_a_positive_serial_on_either_path() {
+fn a_peer_intermediate_is_read_in_full_below_a_supplied_root_alone() {
     let pki = Pki::new();
     let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
-    let any = IssuerPolicy::accept_p256();
-    for serial in [0, 2] {
-        let middle = Certificate::fixture_with_extensions(
+    let any = crate::tls::pki::ChainRules::new(
+        crate::signature_registry::SignaturePolicy::modern(),
+        Some(IssuerPolicy::accept_p256()),
+    )
+    .unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    let anchor = Extra::parse(pki.root.to_der().to_vec()).unwrap().anchor;
+    let revoked = response(&now, &leaf, &pki.middle, &pki.issuer, false);
+    let judge = |middle: &[u8]| {
+        let path = [leaf.to_der(), middle, pki.root.to_der()].map(<[u8]>::to_vec);
+        let judge = |sent: usize, ocsp: &[Option<Vec<u8>>], supplied: bool| {
+            let sent = crate::tls::CertChain::new(path[..sent].to_vec()).unwrap();
+            let sent = sent.with_responses(ocsp);
+            let path = path.to_vec();
+            let accepted = if supplied {
+                PlatformPath::Supplied {
+                    path,
+                    anchor: &anchor,
+                }
+            } else {
+                PlatformPath::Machine(vec![path])
+            };
+            super::judge(
+                &server(&peer(&sent, &name, true, Some(&now))),
+                &accepted,
+                &any,
+            )
+        };
+        let machine = judge(2, &[], false);
+        // A revocation is found whatever else is wrong with the issuer.
+        let staple = [Some(revoked.clone())];
+        for sent in [1, 2] {
+            let Err(VerifierError::Refused(said)) = judge(sent, &staple, false) else {
+                panic!("a revocation passed");
+            };
+            assert_eq!(said.reason(), &Reason::Revoked);
+        }
+        (machine, judge(1, &[], false), judge(2, &[], true))
+    };
+    let middle = |serial, extensions: &[Extension]| {
+        Certificate::fixture_with_extensions(
             &CertSigner::Ecdsa(&pki.ca),
             &pki.root.subject(),
             &pki.middle.subject(),
             &CertSigner::Ecdsa(&pki.issuer).public_key(),
             &validity(),
             serial,
-            &[
-                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
-                key_usage(Ku::KEY_CERT_SIGN).unwrap(),
-            ],
+            extensions,
+        )
+        .to_der()
+        .to_vec()
+    };
+    let ca = || basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
+    let sign = || key_usage(Ku::KEY_CERT_SIGN).unwrap();
+    let odd = |id: Oid<'_>, critical| Extension {
+        oid: id.into(),
+        critical,
+        value: vec![5, 0],
+    };
+    let at = |reason| refused_at(reason, crate::tls::ChainIndex(1));
+    let fine = [
+        middle(2, &[ca(), sign()]),
+        middle(2, &[ca(), sign(), odd(oid::SUBJECT_KEY_IDENTIFIER, false)]),
+        middle(2, &[ca(), sign(), odd(oid::SCT_LIST, false)]),
+    ];
+    for middle in fine {
+        assert_eq!(judge(&middle), (Ok(()), Ok(()), Ok(())));
+    }
+    assert_eq!(
+        judge(&middle(0, &[ca(), sign()])),
+        (Ok(()), Ok(()), at(Reason::InvalidSerial))
+    );
+    let private = straumr_crypto::oid!(1, 2, 3, 4);
+    let unusual = [
+        middle(2, &[ca(), sign(), odd(private, true)]),
+        middle(2, &[ca(), sign(), odd(oid::SUBJECT_KEY_IDENTIFIER, true)]),
+        middle(2, &[ca(), sign(), odd(oid::SCT_LIST, true)]),
+        middle(2, &[odd(oid::BASIC_CONSTRAINTS, true)]),
+        // Only an ML-DSA key is asked what it is for.
+        middle(2, &[ca(), odd(oid::KEY_USAGE, true)]),
+        middle(2, &[]),
+        stapling::patched(pki.middle.to_der(), b"240101000000Z", b"24010100000xZ"),
+    ];
+    for middle in unusual {
+        let (sent, had, supplied) = judge(&middle);
+        assert_eq!((sent, had), (Ok(()), Ok(())));
+        assert!(
+            matches!(supplied, Err(VerifierError::Refused(_))),
+            "{supplied:?}"
         );
-        let middle = Certificate::from_der(middle.to_der().to_vec()).unwrap();
-        let path = [&leaf, &middle, &pki.root];
-        let judged = judge_both(&path[..2], &[], &path, &any);
-        let expected = if serial == 0 {
-            refused_at(Reason::InvalidSerial, crate::tls::ChainIndex(1))
-        } else {
-            Ok(())
-        };
-        assert_eq!(judged.machine, expected);
-        assert_eq!(judged.supplied, expected);
+    }
+}
+
+/// The key of an issuer has to be one that is read here, whoever had the certificate.
+#[test]
+fn an_intermediate_has_a_key_that_can_be_read() {
+    let pki = Pki::new();
+    let leaf = pki.leaf(&current(), oid::ID_KP_SERVER_AUTH);
+    let mut kind = straumr_crypto::der::encode_oid(straumr_crypto::algorithm_oid::EC_PUBLIC_KEY);
+    let known = kind.clone();
+    *kind.last_mut().unwrap() ^= 0x40;
+    let middle = stapling::patched(pki.middle.to_der(), &known, &kind);
+    let path = [leaf.to_der().to_vec(), middle, pki.root.to_der().to_vec()];
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let now = wall();
+    for (sent, position) in [(2, Some(crate::tls::ChainIndex(1))), (1, None)] {
+        let sent = crate::tls::CertChain::new(path[..sent].to_vec()).unwrap();
+        let said = super::judge(
+            &server(&peer(&sent, &name, true, Some(&now))),
+            &PlatformPath::Machine(vec![path.to_vec()]),
+            &crate::tls::pki::ChainRules::implicit(
+                crate::signature_registry::SignaturePolicy::modern(),
+            ),
+        );
+        assert_eq!(said, refused_at(Reason::DisallowedKey, position));
     }
 }
 

@@ -123,7 +123,7 @@ tvee2FY=\n\
     ];
 
     let cert = Certificate::from_pem(CERT_PEM).unwrap();
-    let ski = cert.subject_key_identifier().unwrap();
+    let ski = cert.subject_key_identifier().unwrap().unwrap();
     let key = cert.decoded_key().clone();
     assert_eq!(
         crate::x509::extension::subject_key_identifier(
@@ -1163,6 +1163,68 @@ fn empty_size_constrained_extension_bodies_are_rejected() {
     perm.extend_from_slice(&subtree);
     perm.extend_from_slice(&[0xA1, 0x00]);
     assert!(name_constraints::parse_name_constraints(&encode_sequence(&perm)).is_err());
+}
+
+/// What says nothing about trust refuses no certificate, not even a root, unless it is
+/// critical. Whoever asks for it is told, and nobody has to sign it.
+#[test]
+fn a_fault_that_has_no_part_in_trust_is_that_of_its_field() {
+    use straumr_crypto::der::encode_octet_string;
+    type Ask = (
+        fn(&Certificate) -> Option<Error>,
+        fn(&CertificateInspection) -> Option<Error>,
+    );
+    let ski: Ask = (
+        |cert| cert.subject_key_identifier().err(),
+        |cert| cert.subject_key_identifier().err(),
+    );
+    let scts: Ask = (
+        |cert| cert.embedded_scts().err(),
+        |cert| cert.embedded_scts().err(),
+    );
+    let one = [0, 1, 9];
+    let mut list = vec![
+        0,
+        u8::try_from(one.len() * (crate::x509::sct::MAX_SCTS + 1)).unwrap(),
+    ];
+    list.extend(one.repeat(crate::x509::sct::MAX_SCTS + 1));
+    let ca = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
+    for (id, value, (read, inspect)) in [
+        (oid::SUBJECT_KEY_IDENTIFIER, vec![5, 0], ski),
+        (oid::SUBJECT_KEY_IDENTIFIER, vec![4, 0], ski),
+        (oid::SCT_LIST, vec![5, 0], scts),
+        (oid::SCT_LIST, encode_octet_string(&[0, 0]), scts),
+        (oid::SCT_LIST, encode_octet_string(&list), scts),
+    ] {
+        let with = |critical| {
+            let odd = Extension {
+                oid: id.into(),
+                critical,
+                value: value.clone(),
+            };
+            let exts = [ca.clone(), odd];
+            let signed = Certificate::fixture_self(
+                &crate::x509::CertSigner::Rsa(&rsa_test_key_a()),
+                &DistinguishedName::common_name("x"),
+                &validity(),
+                1,
+                &exts,
+            );
+            (forge_cert_with_version_and_exts(2, &exts), signed.err())
+        };
+        let (forged, unsigned) = with(false);
+        let cert = Certificate::from_der(forged.to_der().to_vec()).unwrap();
+        let fault = read(&cert);
+        assert!(fault.is_some(), "{id:?} {value:02x?}");
+        assert_eq!((inspect(&forged), unsigned), (fault, fault));
+        let mut roots = crate::tls::RootCertStore::new();
+        roots.add_der(cert.to_der()).unwrap();
+
+        let (forged, unsigned) = with(true);
+        let refused = Certificate::from_der(forged.to_der().to_vec()).err();
+        assert_eq!((refused, inspect(&forged), unsigned), (fault, fault, fault));
+        roots.add_der(forged.to_der()).unwrap_err();
+    }
 }
 
 /// Forges a TBSCertificate with a caller-controlled `version` tag and an

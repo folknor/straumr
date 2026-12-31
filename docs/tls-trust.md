@@ -438,7 +438,8 @@ Limits on what is read:
 
 - At most **64** extensions in one list, of a certificate, a CRL or an OCSP response.
 - At most **256** entries in one `certificatePolicies` or `policyMappings` extension.
-- At most **32** SCTs in one list.
+- At most **32** SCTs in one list. A certificate with a longer one can be used, unless the
+  extension is critical, and `embedded_scts()` returns the error.
 - A relative distinguished name with more than **8** attributes satisfies no permitted
   `directoryName` subtree, and counts as a match for an excluded one.
 
@@ -514,7 +515,8 @@ to every intermediate on the accepted path as well as the leaf.
 - A nonce or an SCT list that is not critical has no part in the status, nor has an extension of
   the responder's certificate that says nothing about its authority. If one cannot be read, or the
   serial number of that certificate is zero, a revocation still counts, and any other status does
-  not. The same goes for a path trusted by the OS.
+  not. The same goes for a path trusted by the OS. A subject key identifier or SCT list in that
+  certificate is not looked at, unless it is critical.
 - A delegated responder certificate is checked for issuer, validity,
   `id-kp-OCSPSigning` EKU, distrust, and CRLs (unless it carries
   `id-pkix-ocsp-nocheck`).
@@ -641,7 +643,7 @@ let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
 The rule is part of the policy: set it with `issuers(...)` on a `ClientPolicy` or a
 `ServerPolicy`, before the configuration is made from it. A configuration keeps its policy, also
 through `to_builder()`. `TlsPolicy::with_client_policy(...)` takes the policy for HTTP, proxies and
-WebSockets, and the configurations from `TlsPolicy::custom` bring their own. A `CertificatePolicy`,
+WebSockets, and the configurations from `TlsPolicy::custom` bring their own. A `CertificatePolicy`
 checks `with_issuer_policy(...)` against `with_signature_policy(...)` in either order. Both return a `Result`.
 
 - It judges every issuer on the path, including the trust anchor (even if not
@@ -703,11 +705,9 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   revocation was found before. `straumr-tls` also holds the path's issuers and signatures to the
   configuration's signature policy (whose rules for chains are always the public
   ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
-  and enforces `IssuerPolicy`. An intermediate on that path that the server sent has to be one
-  that the built-in verifier could use as well: readable, a CA that may sign certificates, and
-  without a critical extension that is not known here. One that only the OS had is read no further
-  than its key and algorithms. The rest, such as the limits that a root of the
-  machine sets itself, is left to the OS. A post-verdict refusal is final even if
+  and enforces `IssuerPolicy`. Of an issuer on that path, whether the server sent it or the OS had
+  it, no more has to be readable for that than its key and algorithms. The rest, such as the
+  limits that a root of the machine sets itself, is left to the OS. A post-verdict refusal is final even if
   another path might have worked.
 - **Below an extra root (Windows and macOS):** when a root that you supplied
   provides the trust for the path that the OS chose, that same path also has to

@@ -593,9 +593,9 @@ fn wire_len(len: usize, too_long: Fault) -> Result<[u8; 2], Error> {
 ///
 /// Returns the re-encoded `TBSCertificate` DER. All that stays is copied as it is. What a
 /// strict reader refuses is no [`Certificate`], so nothing is rebuilt of it.
-pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<PrecertTbs, Error> {
+pub fn reconstruct_precert_tbs(cert: &Certificate) -> PrecertTbs {
     let (fields, extensions) = cert.split_at_extensions();
-    Ok(rebuild(fields, extensions.iter()))
+    rebuild(fields, extensions.iter())
 }
 pub(super) fn rebuild<'a>(
     fields: &[u8],
@@ -622,15 +622,15 @@ pub(super) fn rebuild<'a>(
 /// The relying party decides whether the [`logs`](CheckedScts::logs) that vouch for the
 /// certificate meet its policy (e.g. ≥ 2 distinct logs).
 ///
-/// Nothing is found if the certificate carries no embedded-SCT extension. One
-/// whose list cannot be read is no [`Certificate`].
+/// Nothing is found if the certificate carries no embedded-SCT extension. A list
+/// that cannot be read is an error.
 pub fn verify_embedded_scts(
     cert: &Certificate,
     issuer: &Certificate,
     logs: &[CtLog],
     now: &Time,
 ) -> Result<CheckedScts, Error> {
-    let Some(scts) = cert.embedded_scts() else {
+    let Some(scts) = cert.embedded_scts()? else {
         return Ok(CheckedScts {
             results: Vec::new(),
             logs: Vec::new(),
@@ -638,7 +638,7 @@ pub fn verify_embedded_scts(
     };
 
     let issuer_spki = issuer.spki_der();
-    let tbs = reconstruct_precert_tbs(cert)?;
+    let tbs = reconstruct_precert_tbs(cert);
     Ok(check_all(&scts, |sct| {
         sct.verify(
             Entry::Precertificate {

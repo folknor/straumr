@@ -1,4 +1,5 @@
 //! Move the result of admission into immutable storage. No accessor runs a decoder.
+use super::checked::Informative;
 use super::*;
 use crate::x509::{KeptAlgorithm, KeyIdentifier, SctList};
 use alloc::sync::Arc;
@@ -25,8 +26,8 @@ pub(in crate::x509::cert) struct Decoded {
     constraints: CaConstraints,
     policies: Policies,
     counters: Option<PolicyConstraints>,
-    ski: Option<KeyIdentifier>,
-    scts: Option<SctList>,
+    ski: Option<Informative<KeyIdentifier>>,
+    scts: Option<Informative<SctList>>,
     extensions: inspection::List,
     count: Option<core::num::NonZeroUsize>,
     dns: Vec<PresentedDns<String>>,
@@ -209,9 +210,10 @@ impl Certificate {
     pub fn validity(&self) -> Validity {
         self.0.validity.clone()
     }
-    /// The subject key identifier if supplied by the issuer.
-    pub fn subject_key_identifier(&self) -> Option<KeyIdentifier> {
-        self.0.ski.clone()
+    /// The subject key identifier if supplied by the issuer. One that cannot be read is an
+    /// error here alone, since it says nothing about trust.
+    pub fn subject_key_identifier(&self) -> Result<Option<KeyIdentifier>, Error> {
+        self.0.ski.clone().transpose()
     }
     /// Whether a SAN extension exists, including forms this crate does not match.
     pub fn has_subject_alt_name(&self) -> bool {
@@ -275,9 +277,11 @@ impl Certificate {
     pub fn inhibit_any_policy(&self) -> Option<u32> {
         self.0.policies.limits.any
     }
-    /// The decoded signed certificate timestamp list, if present.
-    pub fn embedded_scts(&self) -> Option<SctList> {
-        self.0.scts.clone()
+    /// The decoded signed certificate timestamp list, if present. One that cannot be read, or
+    /// that has more than [`MAX_SCTS`](crate::x509::sct::MAX_SCTS) entries, is an error here
+    /// alone, since path validation does not go by it.
+    pub fn embedded_scts(&self) -> Result<Option<SctList>, Error> {
+        self.0.scts.clone().transpose()
     }
     /// All extensions in wire order, including unrecognized extensions.
     pub fn extensions(&self) -> Vec<Extension> {

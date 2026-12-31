@@ -149,32 +149,13 @@ fn refused_path(
         let bound = issuers.rule(Some(&crate::CertSha256::of_der(anchor)));
         let mut child = None;
         for (position, cert) in chain.iter().enumerate() {
+            // Whether the server sent it or the platform had it, only what the rules here go
+            // by has to be readable: the platform has judged the rest.
             let parts = Parts::of(cert);
             // Only the peer's own leaf is exempt. A Windows trust list's
             // first certificate counts as an authority too.
             if index != 0 || position != 0 {
-                // Hold a peer-supplied intermediate on the chosen path to
-                // peer admission. The platform can also supply certificates
-                // from its own stores, including the anchor itself.
-                // The first certificate of a simple chain issues no certificate
-                // in that chain, even when its key must pass issuer policy.
-                let key = if position != 0
-                    && position + 1 < chain.len()
-                    && server.sent.first_sent(cert).is_some()
-                {
-                    match crate::tls::pki::decode_peer(
-                        cert,
-                        crate::x509::cert::PeerRole::Intermediate(
-                            policy,
-                            crate::x509::cert::ValidityCheck::Platform,
-                        ),
-                    ) {
-                        Ok(parsed) => parsed.key,
-                        Err(reason) => return Some(about(server, reason, cert)),
-                    }
-                } else if let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) {
-                    key
-                } else {
+                let Some(key) = parts.as_ref().and_then(|p| p.key(policy)) else {
                     return Some(about(server, CertificateReason::DisallowedKey, cert));
                 };
                 if issuer.is_none() && bound.refuses(&key) {

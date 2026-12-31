@@ -194,7 +194,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         )
     };
     let precertificate = server(ct_poison());
-    let data = reconstruct_precert_tbs(&precertificate).unwrap();
+    let data = reconstruct_precert_tbs(&precertificate);
     let issuer = ca_certificate.spki_der();
     let vouched = sct(|sct| sct.signed_data_for_precert(issuer, &data).unwrap());
     let leaf = server(sct_list(&parse_sct_list(&framed(&framed(&vouched))).unwrap()).unwrap());

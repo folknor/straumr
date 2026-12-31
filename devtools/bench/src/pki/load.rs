@@ -224,7 +224,9 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     for e in &mut extensions {
         if e.oid == straumr_tls::x509::oid::AUTHORITY_KEY_IDENTIFIER {
             *e = straumr_tls::x509::extension::authority_key_identifier(
-                &ca.subject_key_identifier().ok_or("missing CA identifier")?,
+                &ca.subject_key_identifier()
+                    .map_err(|e| format!("CA identifier: {e:?}"))?
+                    .ok_or("missing CA identifier")?,
             );
         }
     }

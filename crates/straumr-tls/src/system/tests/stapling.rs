@@ -252,7 +252,7 @@ fn the_staples_of_a_path_share_one_allowance() {
 
 /// `der` with the one place that has `old` changed.
 #[track_caller]
-fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+pub(super) fn patched(der: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
     let places: Vec<_> = (0..der.len())
         .filter(|&at| der[at..].starts_with(old))
         .collect();
@@ -540,22 +540,19 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
     assert_eq!(ask(true, None, &scts(true), &[]), unreadable(0));
 
     let signer = |signatures| (Ok(()), vec![(0, Cause::Signer)], signatures);
-    for id in [
-        oid::SUBJECT_KEY_IDENTIFIER,
-        oid::SCT_LIST,
-        oid::SUBJECT_ALT_NAME,
-        oid::CERTIFICATE_POLICIES,
+    // Whoever asks for the first two hears of the fault, and nobody does here.
+    for (id, good) in [
+        (oid::SUBJECT_KEY_IDENTIFIER, (Ok(()), vec![], 2)),
+        (oid::SCT_LIST, (Ok(()), vec![], 2)),
+        (oid::SUBJECT_ALT_NAME, signer(2)),
+        (oid::CERTIFICATE_POLICIES, signer(2)),
     ] {
         assert_eq!(
             ask(true, Some(odd(id, false)), &[], &[]),
             counts(2),
             "{id:?}"
         );
-        assert_eq!(
-            ask(false, Some(odd(id, false)), &[], &[]),
-            signer(2),
-            "{id:?}"
-        );
+        assert_eq!(ask(false, Some(odd(id, false)), &[], &[]), good, "{id:?}");
         assert_eq!(
             ask(true, Some(odd(id, true)), &[], &[]),
             signer(0),

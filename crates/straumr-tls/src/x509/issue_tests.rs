@@ -35,7 +35,7 @@ fn grants_bind_names_keys_identifiers_and_signatures() {
         Issuer::from_certificate(issuer, other),
         Err(IssueError::Invalid(Error::KeyMismatch))
     ));
-    let id = issuer.subject_key_identifier().unwrap();
+    let id = issuer.subject_key_identifier().unwrap().unwrap();
     assert_eq!(id, KeyIdentifier::of(issuer.decoded_key()).unwrap());
     for bit in [KeyUsageBit::KeyCertSign, KeyUsageBit::CrlSign] {
         assert!(issuer.key_usage().is_set(bit));

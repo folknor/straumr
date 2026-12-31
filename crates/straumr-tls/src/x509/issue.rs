@@ -148,7 +148,7 @@ impl<'a> Issuer<'a> {
             .with_key(certificate.decoded_key())
             .map_err(|_| Error::KeyMismatch)?;
         let identifier = certificate
-            .subject_key_identifier()
+            .subject_key_identifier()?
             .unwrap_or_else(|| KeyIdentifier::from_bits(certificate.subject_public_key_bits()));
         Ok(Self {
             certificate: certificate.clone(),

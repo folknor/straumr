@@ -80,7 +80,7 @@ fn read(der: &[u8]) -> Result<usize, Failure> {
     black_box(cert.ca_status());
     black_box(cert.key_usage());
     black_box(cert.extended_key_usages());
-    black_box(cert.subject_key_identifier());
+    black_box(cert.subject_key_identifier()).map_err(failed)?;
     black_box(cert.certificate_policies());
     Ok(black_box(cert.extensions()).len())
 }

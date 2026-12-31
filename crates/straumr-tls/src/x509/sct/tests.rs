@@ -419,7 +419,7 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
     let without = issue(&kept);
     kept.insert(2, versioned_extension());
     kept.insert(0, extension::ct_poison());
-    let rebuilt = reconstruct_precert_tbs(&issue(&kept)).unwrap();
+    let rebuilt = reconstruct_precert_tbs(&issue(&kept));
     assert_eq!(rebuilt.as_bytes(), without.tbs_der());
 
     // Without another extension there is no list at all, and none to begin with is no
@@ -427,7 +427,7 @@ fn only_the_extensions_of_the_protocol_are_taken_out() {
     let bare = issue(&[]);
     let (list, poison) = (versioned_extension(), extension::ct_poison());
     for only in [&[][..], &[list], &[poison]] {
-        let rebuilt = reconstruct_precert_tbs(&issue(only)).unwrap();
+        let rebuilt = reconstruct_precert_tbs(&issue(only));
         assert_eq!(rebuilt.as_bytes(), bare.tbs_der(), "{only:?}");
     }
 }
@@ -444,7 +444,6 @@ fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
         &twice[..1],
     )
     .unwrap();
-    assert!(reconstruct_precert_tbs(&good).is_ok());
     let mut fields = Reader::only_sequence(good.tbs_der()).unwrap();
     let mut tbs = Vec::new();
     while fields.peek_tag() != Some(0xa3) {
@@ -457,7 +456,7 @@ fn a_certificate_that_is_refused_elsewhere_is_not_rebuilt() {
     let der = [&tbs[..], outer.remaining()].concat();
     let bad = Certificate::from_der(straumr_crypto::der::encode_sequence(&der));
     assert_eq!(
-        bad.and_then(|c| reconstruct_precert_tbs(&c)),
+        bad.map(|c| reconstruct_precert_tbs(&c)),
         Err(Error::Malformed(Fault::Extensions(
             ExtensionsField::Certificate,
             ExtensionsRule::Duplicate
@@ -560,7 +559,7 @@ fn duplicate_log_id_counts_once() {
         )),
     )
     .unwrap();
-    let tbs = reconstruct_precert_tbs(&bare).unwrap();
+    let tbs = reconstruct_precert_tbs(&bare);
 
     let log_a = make_test_log(b"dup-a");
     let log_b = make_test_log(b"dup-b");
@@ -675,7 +674,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     let issuer_spki = issuer.spki_der();
     // The reconstructed precert TBS is the leaf's TBS with poison + SCT
     // removed. The leaf has neither yet, so reconstruction returns its TBS.
-    let tbs = reconstruct_precert_tbs(&leaf).unwrap();
+    let tbs = reconstruct_precert_tbs(&leaf);
 
     let log = make_test_log(b"embed");
     let ts = SIGNED_MS;
@@ -709,7 +708,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
     .unwrap();
 
     // Sanity: reconstruction of the SCT-bearing cert equals the signed TBS.
-    assert_eq!(reconstruct_precert_tbs(&leaf_with_sct).unwrap(), tbs);
+    assert_eq!(reconstruct_precert_tbs(&leaf_with_sct), tbs);
 
     // Verify the embedded SCT.
     let check = |issuer: &Certificate, log: &TestLog, now: &Time| {
@@ -792,7 +791,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
         )),
     )
     .unwrap();
-    let rebuilt = reconstruct_precert_tbs(&with_both).unwrap();
+    let rebuilt = reconstruct_precert_tbs(&with_both);
     assert_eq!(rebuilt.as_bytes(), without.tbs_der());
 }
 

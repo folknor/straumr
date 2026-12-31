@@ -189,8 +189,8 @@ pub(crate) struct CertFields<'a> {
     pub critical: Vec<CriticalExtension<'a>>,
     pub ocsp_nocheck: bool,
     pub ca_only: bool,
-    pub(super) ski: Option<crate::x509::KeyIdentifier>,
-    pub(super) scts: Option<crate::x509::SctList>,
+    pub(super) ski: Option<Informative<crate::x509::KeyIdentifier>>,
+    pub(super) scts: Option<Informative<crate::x509::SctList>>,
     pub(super) counters: Option<PolicyConstraints>,
     pub(super) extensions: Extensions<'a>,
     pub(super) locations: Locations,
@@ -360,6 +360,9 @@ where
             (_, error) => Err(error),
         })?;
     check_usage(contents.usage, &key).map_err(AdmissionError::x509)?;
+    // Readers put up with these. Nobody has to sign them.
+    contents.ski.transpose()?;
+    contents.scts.transpose()?;
     // RFC 5280 §§4.2.1.1-2 require both key identifiers to be non-critical.
     // A relying party's role is not an issuance profile. Private critical
     // extensions and the deliberate poison of a precertificate remain possible.
@@ -408,6 +411,18 @@ pub(crate) struct CriticalExtension<'a> {
     pub processing: Processing,
 }
 
+/// What an extension says that has no part in trust, or what is wrong with it. Only whoever
+/// asks for it is told of the fault.
+pub(super) type Informative<T> = Result<T, Error>;
+
+/// A critical extension has to be understood, so there the fault is one of the certificate.
+fn informative<T>(read: Result<T, Error>, critical: bool) -> Result<Informative<T>, Error> {
+    match read {
+        Err(error) if critical => Err(error),
+        read => Ok(read),
+    }
+}
+
 /// The contents of the extensions this crate knows.
 #[derive(Default)]
 pub(super) struct Contents<'a> {
@@ -421,8 +436,8 @@ pub(super) struct Contents<'a> {
     pub(super) critical: Vec<CriticalExtension<'a>>,
     pub(super) ocsp_nocheck: bool,
     pub(super) ca_only: bool,
-    pub(super) ski: Option<crate::x509::KeyIdentifier>,
-    pub(super) scts: Option<crate::x509::SctList>,
+    pub(super) ski: Option<Informative<crate::x509::KeyIdentifier>>,
+    pub(super) scts: Option<Informative<crate::x509::SctList>>,
     pub(super) counters: Option<PolicyConstraints>,
 }
 
@@ -549,7 +564,7 @@ enum Criticality {
 /// One decision for decoding, writing and processing a certificate extension.
 /// A decoder can further refuse processing for an unknown qualifier or name.
 macro_rules! registry {
-    ($out:ident, $value:ident; $($kind:ident $id:ident $critical:ident $ca:literal $decode:block)+) => {
+    ($out:ident, $value:ident, $marked:ident; $($kind:ident $id:ident $critical:ident $ca:literal $decode:block)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Kind<'a> { $($kind,)+ Unknown(Oid<'a>) }
         impl<'a> Kind<'a> {
@@ -564,7 +579,12 @@ macro_rules! registry {
                 match self { $(Self::$kind => Criticality::$critical,)+ Self::Unknown(_) => Criticality::Ordinary }
             }
             pub(crate) fn write_critical(self) -> bool { matches!(self.criticality(), Criticality::Critical) }
-            fn decode(self, $out: &mut Contents<'a>, $value: &'a [u8]) -> Result<Processing, Error> {
+            fn decode(
+                self,
+                $out: &mut Contents<'a>,
+                $value: &'a [u8],
+                $marked: bool,
+            ) -> Result<Processing, Error> {
                 match self {
                     $(Self::$kind => { $out.ca_only |= $ca; $decode },)+
                     Self::Unknown(_) => Ok(Processing::Unsupported),
@@ -582,7 +602,7 @@ macro_rules! registry {
 }
 
 use Processing::Understood;
-registry! { out, value;
+registry! { out, value, critical;
     Basic BASIC_CONSTRAINTS Critical false {
         out.status = Some(parse_ca_status(value)?);
         Ok(Understood)
@@ -632,13 +652,14 @@ registry! { out, value;
         })
     }
     SubjectKey SUBJECT_KEY_IDENTIFIER Never false {
-        out.ski = Some(parse_subject_key_identifier(value)?);
+        out.ski = Some(informative(parse_subject_key_identifier(value), critical)?);
         Ok(Understood)
     }
     AuthorityKey AUTHORITY_KEY_IDENTIFIER Never false { Ok(Understood) }
     DistributionPoints CRL_DISTRIBUTION_POINTS Ordinary false { Ok(Understood) }
     Sct SCT_LIST Ordinary false {
-        out.scts = Some(crate::x509::sct::sct_list_from_extension(value)?);
+        let list = crate::x509::sct::sct_list_from_extension(value);
+        out.scts = Some(informative(list, critical)?);
         Ok(Understood)
     }
     Poison CT_POISON Critical false { Ok(Understood) }
@@ -669,7 +690,7 @@ impl Kind<'_> {
 impl<'a> Contents<'a> {
     pub(super) fn extension(&mut self, extension: ExtensionRef<'a>) -> Result<(), Error> {
         let kind = Kind::of(extension.id);
-        let processing = kind.decode(self, extension.value)?;
+        let processing = kind.decode(self, extension.value, extension.critical)?;
         if extension.critical {
             self.critical.push(CriticalExtension { kind, processing });
         }

@@ -407,7 +407,7 @@ impl CertificateInspection {
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<crate::x509::KeyIdentifier>, Error> {
-        Ok(self.read_extension(Kind::SubjectKey)?.ski)
+        self.read_extension(Kind::SubjectKey)?.ski.transpose()
     }
 
     /// Verifies the certificate signature against `issuer`, dispatching on the
@@ -663,7 +663,7 @@ impl CertificateInspection {
 
     /// Parses the embedded SCT list, including entries of unknown versions.
     pub fn embedded_scts(&self) -> Result<Option<crate::x509::SctList>, Error> {
-        Ok(self.read_extension(Kind::Sct)?.scts)
+        self.read_extension(Kind::Sct)?.scts.transpose()
     }
 
     /// Returns the raw DER `TBSCertificate` element (tag-length-value) - the

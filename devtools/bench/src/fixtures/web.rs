@@ -152,6 +152,7 @@ impl Authority {
         let identifier = self
             .cert
             .subject_key_identifier()
+            .map_err(failed("key identifier"))?
             .ok_or("an authority has a key identifier")?;
         Ok(extension::authority_key_identifier(&identifier))
     }
