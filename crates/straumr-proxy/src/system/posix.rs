@@ -53,7 +53,14 @@ fn read_kde(
             }
             let file = match std::fs::File::open(dir.join("kioslaverc")) {
                 Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
                 Err(error) => return Err(Failure::Open(error)),
             };
             let bytes = read_within(file, left, &until)?;

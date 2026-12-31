@@ -478,6 +478,32 @@ fn an_unknown_mode_is_not_an_absent_one() {
     }
 }
 
+/// A section can be there for something else than a proxy, or be left over.
+#[test]
+fn a_kde_section_without_a_mode_or_a_proxy_has_no_settings() {
+    for rest in ["", "NoProxyFor=\nReversedException=false", "httpProxy="] {
+        let s = kde(&format!("[Proxy Settings]\n{rest}")).unwrap();
+        assert!(!s.covers_more_than_ftp(), "{rest}");
+        assert!(direct(&s, "https://a.x/"), "{rest}");
+    }
+    for rest in ["ProxyType=", "Proxy Config Script=http://p/x"] {
+        let s = kde(&format!("[Proxy Settings]\n{rest}")).unwrap();
+        assert!(s.rules().is_err(), "{rest}");
+    }
+}
+
+/// A service can have a home that is no directory, such as `/dev/null`.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_home_that_is_no_directory_has_no_kioslaverc() {
+    let end = straumr_time::Cutoff::after(
+        std::sync::Arc::new(straumr_time::SystemClock),
+        std::time::Duration::from_secs(10),
+    );
+    let home = (crate::DesktopRoot::Home, "/dev/null/.config".into());
+    assert!(read_kde(&[home], &end).unwrap().is_none());
+}
+
 #[test]
 fn discovery_kde_looks_up_the_merged_names_once() {
     let mut vars = kde_variables(crate::input::EnvironmentSnapshot::new(

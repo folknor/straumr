@@ -55,6 +55,11 @@ impl HelperEnvironment {
             "GSETTINGS_BACKEND",
             "GSETTINGS_SCHEMA_DIR",
             "DCONF_PROFILE",
+            // Where dconf is no module of the GLib that `gsettings` is linked with, as on NixOS,
+            // only these say where it is. Without it `gsettings` succeeds with the defaults,
+            // which means no proxy.
+            "GIO_EXTRA_MODULES",
+            "GIO_MODULE_DIR",
         ];
         let vars = names
             .into_iter()
@@ -193,6 +198,7 @@ mod tests {
                 ("PATH", path),
                 ("TOKEN", "secret"),
                 ("HOME", "/home/session"),
+                ("GIO_EXTRA_MODULES", "/modules"),
             ];
             let vars =
                 crate::input::hold_variables(vars.into_iter().map(|(k, v)| (k.into(), v.into())));
@@ -210,7 +216,7 @@ mod tests {
         let mut cmd = std::process::Command::new("/absolute/gsettings");
         environment.apply(&mut cmd).unwrap();
         let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(vars.len(), 2);
+        assert_eq!(vars.len(), 3);
         assert_eq!(
             vars[std::ffi::OsStr::new("PATH")],
             Some(std::ffi::OsStr::new("/absolute"))

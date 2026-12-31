@@ -71,7 +71,20 @@ pub(super) fn kde(values: &KdeValues, env: &KdeEnvironment) -> Option<SystemSett
     if values.contains_key("") {
         return Some(SystemSettings::unreadable(Origin::Kde));
     }
+    // KIO takes a type that was never written for none. It is one here only where nothing
+    // else could have been meant.
+    let untouched = !values.contains_key("proxytype")
+        && [
+            "httpproxy",
+            "httpsproxy",
+            "ftpproxy",
+            "socksproxy",
+            "proxy config script",
+        ]
+        .iter()
+        .all(|key| get(key).trim().is_empty());
     match get("proxytype") {
+        "" if untouched => {}
         "0" => {}
         mode @ ("1" | "4") => {
             // Plasma saves the variable name, including after Auto-Detect.

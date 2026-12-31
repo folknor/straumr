@@ -393,7 +393,8 @@ The [login limit](#logins) applies to connectors sharing login memory.
 Desktop helpers (`gsettings`, `nmcli`) use the desktop session captured when the
 resolver is built. By default they get absolute `PATH` directories, home and user
 names, display and message bus addresses, XDG session and configuration paths,
-and GSettings and dconf settings. Other application variables are withheld.
+GSettings and dconf settings, and where GIO finds its modules (dconf is one). Other
+application variables are withheld.
 Every launch sets `LC_ALL=C.UTF-8` and `CHARSET=UTF-8` and removes `LANGUAGE`.
 The explicit encoding asks GLib to print UTF-8 even when the locale is missing.
 Use trusted programs and directories. The executable is found anew on each
@@ -468,10 +469,9 @@ matches hostnames without a dot.
 ### macOS (System Configuration)
 
 Read with `SCDynamicStoreCopyProxies`, which gives the settings that
-`scutil --proxy` prints. Only top-level values and arrays are read. If
-per-interface dictionaries (`__SCOPED__`) are present without any top-level
-proxy, PAC or discovery enable flag, the resolver reports
-`LookupError::InvalidSystemSettings`. It also reports that error for a nonnumeric
+`scutil --proxy` prints. Only top-level values and arrays are read. The settings
+of each interface (`__SCOPED__`), which hold for sockets that are bound to it, are
+ignored. The resolver reports `LookupError::InvalidSystemSettings` for a nonnumeric
 enable flag or a nonnumeric `ExcludeSimpleHostnames`. Settings that System
 Configuration cannot be asked for, or not in time, are an
 `LookupError::MacOsSettings` (wrapped in `LookupError::SystemRead`), never a direct
@@ -546,6 +546,8 @@ for every target: settings of two sources are never combined.
     `LookupError::SystemRead`).
   - `ProxyType`: `0` (none), `1` (manual), `2` (PAC URL in
     `Proxy Config Script`), `3` (WPAD), `4` (environment-variable indirection).
+    A section without it means none, unless it names a proxy or a script. Then the
+    settings are unreadable.
   - In manual mode (`1`), `httpProxy`, `httpsProxy`, `ftpProxy`, and
     `socksProxy` accept a port after whitespace (`http://host 3128`). Settings
     pages before August 2026 put `ftp://` before a host entered for FTP without

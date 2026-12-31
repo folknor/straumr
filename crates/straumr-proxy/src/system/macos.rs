@@ -90,11 +90,12 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
         "ProxyAutoConfigEnable",
         "ExcludeSimpleHostnames",
     ];
+    // `__SCOPED__` says nothing here. configd puts it beside the settings of every machine with
+    // a network service, also where none of them has a proxy, and what is in it holds only for
+    // sockets that are bound to one interface.
     if flags
         .iter()
         .any(|key| !matches!(values.0.get(*key), None | Some(Value::Number(_))))
-        || (values.0.contains_key("__SCOPED__")
-            && !flags[..6].iter().any(|key| values.0.contains_key(*key)))
     {
         return Some(SystemSettings::unreadable(Origin::MacOs));
     }
@@ -220,7 +221,7 @@ pub(super) mod tests {
 
     #[test]
     fn native_positions_count_unreadable_entries_and_skip_blanks() {
-        for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
+        for key in ["HTTPEnable", "ProxyAutoDiscoveryEnable"] {
             let s = settings(&of([(key, Value::Other)])).unwrap();
             assert_eq!(s.rules().unwrap_err().cause, crate::SettingCause::Malformed);
         }
@@ -238,6 +239,24 @@ pub(super) mod tests {
         );
         let s = settings(&of([("ExceptionsList", Value::Other)])).unwrap();
         assert_eq!(s.rules().unwrap().bypass.skipped().len(), 1);
+    }
+
+    /// What System Configuration has on a machine on which nobody has set a proxy: no flag at
+    /// all, and the same again for each interface.
+    #[test]
+    fn a_machine_without_a_proxy_goes_direct() {
+        let exceptions = Value::List(vec![Some("*.local".into()), Some("169.254/16".into())]);
+        let s = settings(&of([
+            ("ExceptionsList", exceptions),
+            ("FTPPassive", Number(1)),
+            ("__SCOPED__", Value::Other),
+        ]))
+        .unwrap();
+        assert!(!s.rules().unwrap().uses_pac());
+        for url in ["http://a.x/", "https://a.x/", "ftp://a.x/", "imap://a.x:1"] {
+            let routes = s.manual(&Target::parse(url).unwrap());
+            assert_eq!(routes.unwrap(), [Route::Direct], "{url}");
+        }
     }
 
     #[test]
