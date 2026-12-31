@@ -7,7 +7,7 @@ use straumr_http_core::{
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, InvalidLimit, RequestRefusal,
     accept_key,
-    grammar::{self, HostPort, Listed, Singleton},
+    grammar::{self, Listed, Place, Singleton, WebAuthority},
     head::{self, is_visible},
     keys::EncodedNonce,
     limits::HeadBudget,
@@ -65,6 +65,8 @@ pub struct ServerHandshake {
     buf: WipedText,
     target: Span,
     host: Span,
+    /// What was read in the text at `host`, which never changes.
+    place: Place<Span>,
     origin: Option<Span>,
     /// The offered names, each with a comma after it, which no token holds.
     protocols: Span,
@@ -79,6 +81,7 @@ impl PartialEq for ServerHandshake {
             buf,
             target,
             host,
+            place,
             origin,
             protocols,
         } = self;
@@ -86,6 +89,7 @@ impl PartialEq for ServerHandshake {
             && *buf == other.buf
             && *target == other.target
             && *host == other.host
+            && *place == other.place
             && *origin == other.origin
             && *protocols == other.protocols
     }
@@ -123,7 +127,7 @@ impl ServerHandshake {
     /// parsed them.
     ///
     /// Checked: the method is `GET`; the target is origin-form; exactly
-    /// one `Host`; `Upgrade` lists `websocket` and `Connection` lists
+    /// one `Host`, with a host and no port or one from 1; `Upgrade` lists `websocket` and `Connection` lists
     /// `upgrade` (case-insensitive, in any field of that name);
     /// exactly one `Sec-WebSocket-Version`, equal to `13`; exactly one
     /// `Sec-WebSocket-Key`, the canonical base64 of 16 bytes; at most one
@@ -216,7 +220,10 @@ impl ServerHandshake {
         if request.framing() != BodyFraming::None {
             return Err(RequestRefusal::UnexpectedBody);
         }
-        let authority = request.authority().ok_or(RequestRefusal::InvalidHost)?;
+        let authority = request
+            .authority()
+            .and_then(|authority| WebAuthority::try_from(authority).ok())
+            .ok_or(RequestRefusal::InvalidHost)?;
         let host = authority.as_str().as_bytes();
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
@@ -309,6 +316,11 @@ impl ServerHandshake {
         };
         let target = push(target.as_bytes())?;
         let host = push(host)?;
+        // A name is what an authority begins with.
+        let place = Place::from(authority).map_name(|name| Span {
+            start: host.start,
+            end: host.start + name.len(),
+        });
         let origin = origin.map(&mut push).transpose()?;
         let start = push(b"")?.start;
         for token in protocols {
@@ -325,6 +337,7 @@ impl ServerHandshake {
             buf,
             target,
             host,
+            place,
             origin,
             protocols: offered,
         })
@@ -371,8 +384,8 @@ impl ServerHandshake {
         HeadReader::new().read_server(bytes, None)
     }
 
-    pub(super) fn authority(&self) -> HostPort<'_> {
-        HostPort::parse(self.host().as_bytes()).expect("validated immutable Host")
+    pub(super) fn place(&self) -> Place<&[u8]> {
+        self.place.map_name(|name| self.at(name).as_bytes())
     }
 
     /// The number that the diagnostic events about this opening have, and those about the

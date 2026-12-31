@@ -5,7 +5,7 @@ use std::sync::Arc;
 use straumr_base::entropy::{EntropySource, OsRng};
 
 use crate::{
-    AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, accept_key,
+    AcceptKey, ConfigError, Connection, Destination, InvalidLimit, Keepalive, Limits, accept_key,
     conn::settings::ConnectionSettings,
     grammar::{self, Subprotocol, check_extra},
     keys::{EncodedNonce, Nonce, opening_nonce},
@@ -338,10 +338,7 @@ impl<K> ClientRequest<K> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_origin(mut self, origin: &str) -> Result<Self, ConfigError> {
-        if origin != "null"
-            && (!crate::head::is_visible(origin.as_bytes())
-                || grammar::Origin::parse(origin.as_bytes()).is_none())
-        {
+        if origin != "null" && grammar::Origin::parse(origin.as_bytes()).is_none() {
             return Err(ConfigError::InvalidOrigin);
         }
         self.origin = None;
@@ -404,7 +401,7 @@ impl ClientHandshake {
     }
 
     /// Writes the opening request for `path` on `host` (the `Host` value,
-    /// with the port if it is not the default). A trailing colon without a port is invalid.
+    /// with the port if it is not the default), as [`Destination::new`] takes them.
     ///
     /// # Errors
     ///
@@ -422,23 +419,31 @@ impl ClientHandshake {
         path: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), ConfigError> {
+        self.write_to(Destination::new(host, path)?, out)
+    }
+
+    pub(crate) fn write_to(
+        &self,
+        to: Destination<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ConfigError> {
         let key = self.opening.0.bytes();
-        let size = self.request_size(host, path)?;
+        let size = self.request_size(to)?;
         // budget: caller: size checked before copying any credentials
         out.reserve_exact(size);
-        self.emit_request(host, path, key, out)
+        self.emit_request(to.authority(), to.target(), key, out)
     }
 }
 impl<K> ClientRequest<K> {
     fn minimum_size(&self) -> Result<usize, ConfigError> {
-        self.request_size("a", "/")
+        self.size("a", "/")
     }
-    pub(crate) fn request_size(&self, host: &str, path: &str) -> Result<usize, ConfigError> {
+    pub(crate) fn request_size(&self, to: Destination<'_>) -> Result<usize, ConfigError> {
+        self.size(to.authority(), to.target())
+    }
+    fn size(&self, host: &str, path: &str) -> Result<usize, ConfigError> {
         // The nonce always encodes to exactly 24 visible bytes.
         let key = b"AAAAAAAAAAAAAAAAAAAAAA==";
-        if grammar::opening_host(host.as_bytes()).is_none() {
-            return Err(ConfigError::InvalidHost);
-        }
         // The same code counts and writes, so the two cannot differ, and the second pass fails for
         // nothing that the first let through. That checks each field twice, which is a small part
         // of an opening. One pass would have to undo what it wrote when it fails, and could let the

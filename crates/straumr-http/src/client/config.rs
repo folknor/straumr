@@ -302,9 +302,10 @@ impl AddressPins {
         socket: SocketAddr,
     ) -> std::result::Result<Option<SocketAddr>, InvalidSetting> {
         let parsed = url::Host::parse(host).map_err(|_| InvalidSetting::Host)?;
-        let authority = h1::Authority::parse(host).ok_or(InvalidSetting::Host)?;
-        let name = authority.endpoint().host;
-        if parsed.to_string() != host || !name.is_web_host() {
+        let name = h1::grammar::WebAuthority::parse(host)
+            .ok_or(InvalidSetting::Host)?
+            .host();
+        if parsed.to_string() != host {
             return Err(InvalidSetting::Host);
         }
         if socket.port() == 0 {

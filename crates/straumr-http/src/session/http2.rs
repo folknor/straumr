@@ -138,7 +138,7 @@ impl Engine for H2Engine {
                     target: straumr_http_core::h2::conn::RequestTarget::origin(
                         r.method.clone(),
                         host.scheme(),
-                        host.authority(),
+                        host.authority().into(),
                         host.target(),
                     )
                     .map_err(Error::invariant_from)?,

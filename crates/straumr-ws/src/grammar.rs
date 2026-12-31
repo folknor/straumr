@@ -3,13 +3,34 @@
 use crate::ConfigError;
 
 pub(crate) use straumr_http_core::grammar::{
-    Host, HostPort, Origin, is_protocol, is_scheme, is_token, list_elements, trim_ows,
+    Host, Origin, WebAuthority, is_protocol, is_scheme, is_token, list_elements, trim_ows,
 };
 
-/// URLs omit the default port before reaching the wire. A literal Host
-/// must either omit the colon too or supply a port after it.
-pub(crate) fn opening_host(value: &[u8]) -> Option<HostPort<'_>> {
-    HostPort::parse(value).filter(|host| !host.empty_port())
+/// What a policy compares of a [`WebAuthority`]. The name is a part of a text that
+/// whoever holds this keeps beside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place<T> {
+    pub(crate) host: Host<T>,
+    /// The one that is written.
+    pub(crate) port: Option<u16>,
+}
+
+impl<T> Place<T> {
+    pub(crate) fn map_name<U>(self, map: impl FnOnce(T) -> U) -> Place<U> {
+        Place {
+            host: self.host.map_name(map),
+            port: self.port,
+        }
+    }
+}
+
+impl<'a> From<WebAuthority<&'a str>> for Place<&'a [u8]> {
+    fn from(authority: WebAuthority<&'a str>) -> Self {
+        Self {
+            host: authority.host(),
+            port: authority.port(),
+        }
+    }
 }
 
 /// One member looked for in the `#rule` lists of every field of a name. A

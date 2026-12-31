@@ -16,7 +16,7 @@ use straumr_http_core::{ClientConn, ClientEvent, HttpRule};
 
 pub(super) struct Connect {
     proxy: Proxy,
-    authority: straumr_http_core::grammar::OwnedAuthority,
+    authority: straumr_http_core::grammar::WebAuthority<String>,
     conn: ClientConn,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
@@ -70,7 +70,7 @@ impl Connect {
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
-        let authority = straumr_http_core::grammar::OwnedAuthority::parse(format!(
+        let authority = straumr_http_core::grammar::WebAuthority::parse_owned(format!(
             "{}:{}",
             target.host,
             target.port()
@@ -120,7 +120,7 @@ impl Connect {
         let mut out = SecretBuf::default();
         self.conn
             .send_request(
-                straumr_http_core::Request::connect(self.authority.view())
+                straumr_http_core::Request::connect(self.authority.view().into())
                     .with_fields(&fields, &[]),
                 &mut out,
             )

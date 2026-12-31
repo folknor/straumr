@@ -378,19 +378,20 @@ mod policy_tests {
     use crate::*;
     #[test]
     fn origin_parts_keep_the_authority_separate_from_the_target() {
-        use straumr_http_core::Scheme;
+        use straumr_http_core::{Scheme, grammar::WebAuthority};
+        let of = |authority, target| {
+            let authority = WebAuthority::parse(authority).unwrap();
+            OriginHost::from_parts(Scheme::Https, authority, target)
+        };
         for (authority, target) in [
-            ("user@host", "/"),
-            ("host:", "/"),
-            ("host/path", "/"),
             ("host", "*"),
             ("host", "/#fragment"),
             ("host", "/%xy"),
             ("xn--a", "/"),
         ] {
-            assert!(OriginHost::from_parts(Scheme::Https, authority, target).is_err());
+            assert!(of(authority, target).is_err());
         }
-        let origin = OriginHost::from_parts(Scheme::Https, "A.test:8443", "//b.test/?q").unwrap();
+        let origin = of("A.test:8443", "//b.test/?q").unwrap();
         assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
     }
 
@@ -412,11 +413,11 @@ mod policy_tests {
 
     #[test]
     fn origin_ports_agree_across_url_and_authority_parsing() {
-        use straumr_http_core::Scheme;
+        use straumr_http_core::{Scheme, grammar::WebAuthority};
         for (scheme, default) in [(Scheme::Http, 80), (Scheme::Https, 443)] {
             for host in ["example.test", "[::1]"] {
                 let zero = format!("{host}:0");
-                assert!(OriginHost::from_parts(scheme, &zero, "/").is_err());
+                assert_eq!(WebAuthority::parse(&zero), None);
                 let url = Url::parse(&format!("{}://{zero}/", scheme.as_str())).unwrap();
                 assert!(OriginHost::from_url(url).is_err());
                 for port in [None, Some(default), Some(4444)] {
@@ -424,7 +425,11 @@ mod policy_tests {
                     let url = Url::parse(&format!("{}://{authority}/", scheme.as_str())).unwrap();
                     assert_eq!(url.port_or_known_default(), Some(port.unwrap_or(default)));
                     for origin in [
-                        OriginHost::from_parts(scheme, &authority, "/"),
+                        OriginHost::from_parts(
+                            scheme,
+                            WebAuthority::parse(&authority).unwrap(),
+                            "/",
+                        ),
                         OriginHost::from_url(url),
                     ] {
                         let origin = origin.unwrap();

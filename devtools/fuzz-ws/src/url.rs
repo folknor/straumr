@@ -8,9 +8,16 @@ use crate::drivers;
 /// What a URL gives back parses to the same URL, and can be asked for.
 fn url(data: &[u8], marks: &mut Marks) {
     let text = String::from_utf8_lossy(data);
-    let Ok(u) = WsUrl::parse(&text) else {
-        return;
+    let u = match WsUrl::parse(&text) {
+        Ok(u) => u,
+        Err(straumr_ws::UrlError::InvalidPort) => return marks.reached("port"),
+        Err(_) => return,
     };
+    // At most one colon goes before a port, and an empty one is none.
+    let written = text.split("://").nth(1).unwrap();
+    let written = written.split(['/', '?']).next().unwrap();
+    let after = written.rsplit(']').next().unwrap();
+    assert!(after.matches(':').count() < 2, "{text}");
     let scheme = if u.scheme() == straumr_ws::Scheme::Wss {
         "wss"
     } else {
@@ -62,7 +69,8 @@ pub const TARGETS: &[Target] = &[Target {
         vec![
             Seed::new("wss", b"wss://a.example:8443/x?y=%20", &["url"]),
             Seed::new("bad name", b"ws://xn--a:80/x", &["connector", "url"]),
-            Seed::new("port zero", b"wss://[::]:0", &["connector", "url"]),
+            Seed::new("port zero", b"wss://[::]:0", &["port"]),
+            Seed::new("empty port", b"ws://a.example:/", &["url"]),
         ]
     },
     mutate: None,

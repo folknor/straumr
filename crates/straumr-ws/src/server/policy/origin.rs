@@ -149,9 +149,6 @@ impl OriginPolicy {
         // budget: caller
         let mut list = Vec::with_capacity(origins.len());
         for (index, entry) in origins.iter().enumerate() {
-            if entry.trim() != *entry {
-                return Err(ConfigError::OriginEntry(index));
-            }
             // budget: caller
             list.push(
                 WebOrigin::parse(entry)
@@ -196,8 +193,9 @@ impl OriginPolicy {
     }
 
     /// Whether a request with this `Origin` (or none) to this `Host` may
-    /// connect. An invalid Host or empty port always fails. Only
-    /// [`any_origin`](Self::any_origin) skips parsing the Origin.
+    /// connect. Always fails for a Host that no request can open a WebSocket with, such as one
+    /// with an empty port. Only [`any_origin`](Self::any_origin) skips parsing the Origin.
+    /// Both are the values of their fields, with the whitespace around them already removed.
     ///
     /// # Examples
     ///
@@ -210,14 +208,14 @@ impl OriginPolicy {
     /// As [`Self::permits`], with the actual endpoint instead of assuming a proxy.
     #[must_use]
     pub fn permits_at(&self, origin: Option<&str>, host: &str, endpoint: Endpoint) -> bool {
-        crate::grammar::opening_host(trim_ows(host.as_bytes()))
-            .is_some_and(|host| self.permits_on_transport(origin, host, endpoint))
+        WebAuthority::parse(host)
+            .is_some_and(|host| self.permits_on_transport(origin, host.into(), endpoint))
     }
 
     pub(super) fn permits_on_transport(
         &self,
         origin: Option<&str>,
-        host: HostPort<'_>,
+        host: Place<&[u8]>,
         endpoint: Endpoint,
     ) -> bool {
         let Some(origin) = origin else {
@@ -228,7 +226,7 @@ impl OriginPolicy {
             OriginRule::SameOrigin => WebOrigin::parse(origin).is_some_and(|o| {
                 !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
                     && o.host.eq_ignore_ascii_case(&host.host)
-                    && o.port == host.port().unwrap_or(o.transport.default_port())
+                    && o.port == host.port.unwrap_or(o.transport.default_port())
             }),
             OriginRule::AllowList(origins) => WebOrigin::parse(origin)
                 .is_some_and(|o| origins.iter().any(|allowed| o.matches(allowed))),
@@ -237,9 +235,7 @@ impl OriginPolicy {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct Authorities(
-    pub(super) std::sync::Arc<[straumr_http_core::grammar::OwnedAuthority]>,
-);
+pub(super) struct Authorities(pub(super) std::sync::Arc<[WebAuthority<String>]>);
 impl Authorities {
     pub(super) fn parse(hosts: &[&str]) -> Result<Self, ConfigError> {
         if hosts.is_empty() {
@@ -249,20 +245,15 @@ impl Authorities {
         let mut list = Vec::with_capacity(hosts.len());
         for (index, entry) in hosts.iter().enumerate() {
             // budget: caller
-            match straumr_http_core::grammar::OwnedAuthority::parse(entry.to_string()) {
-                // budget: caller
-                Some(host) if !host.view().endpoint().empty_port() => list.push(host),
-                _ => return Err(ConfigError::HostEntry(index)),
-            }
+            let host = WebAuthority::parse_owned(entry.to_string());
+            // budget: caller
+            list.push(host.ok_or(ConfigError::HostEntry(index))?);
         }
         // budget: caller
         Ok(Self(list.into()))
     }
-    /// Reject an empty port even with no list, before checking Origin.
-    pub(super) fn allows(&self, got: HostPort<'_>, endpoint: Endpoint) -> bool {
-        if got.empty_port() {
-            return false;
-        }
+    /// Only compares: whether a request names a usable host is settled when it is read.
+    pub(super) fn allows(&self, got: Place<&[u8]>, endpoint: Endpoint) -> bool {
         if self.0.is_empty() {
             return true;
         }
@@ -271,9 +262,9 @@ impl Authorities {
             Endpoint::BehindProxy => None,
         };
         self.0.iter().any(|entry| {
-            let want = entry.view().endpoint();
+            let want = Place::from(entry.view());
             want.host.eq_ignore_ascii_case(&got.host)
-                && want.port().or(default) == got.port().or(default)
+                && want.port.or(default) == got.port.or(default)
         })
     }
 }

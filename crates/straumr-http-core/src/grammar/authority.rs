@@ -1,4 +1,4 @@
-//! Concrete hosts and serialized origins for routing and origin policy.
+//! Hosts, authorities and serialized origins for routing and origin policy.
 //! HTTP wire syntax also permits values that cannot identify a network
 //! endpoint, such as an empty Host or a port outside the u16 range.
 
@@ -29,7 +29,12 @@ impl<T: AsRef<str>> Host<T> {
     }
 }
 
-/// A concrete HTTP authority with its original wire spelling.
+/// The authority of an HTTP message in its original spelling, to compare or to pass on.
+///
+/// It has a host that every reader takes for the same one, and at most a port of 16 bits.
+/// That is less than the grammar of the wire admits: a host with a percent escape and an
+/// `IPvFuture` are none. It is more than can be opened: the port can be empty or zero, and a
+/// name can end in several dots. A [`WebAuthority`] has none of these.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Authority<'a> {
     text: &'a str,
@@ -37,9 +42,12 @@ pub struct Authority<'a> {
 }
 impl<'a> Authority<'a> {
     pub fn parse(text: &'a str) -> Option<Self> {
-        Some(Self {
+        Self::checked(text).ok()
+    }
+    fn checked(text: &'a str) -> Result<Self, AuthorityIssue> {
+        Ok(Self {
             text,
-            endpoint: HostPort::parse(text.as_bytes())?,
+            endpoint: HostPort::checked(text.as_bytes())?,
         })
     }
     pub fn as_str(self) -> &'a str {
@@ -50,52 +58,177 @@ impl<'a> Authority<'a> {
     }
 }
 
-/// A concrete authority that can outlive a request buffer. Retain the
-/// validated spelling so a retry uses exactly the same target and Host.
-#[derive(Clone, PartialEq, Eq)]
-pub struct OwnedAuthority {
-    text: String,
-    endpoint: StoredHostPort,
+/// A web authority admitted for an opening: that of a URL, of the `Host` of a WebSocket
+/// request, or of the target of a tunnel.
+///
+/// The host is not empty, is not ambiguous and ends in one root dot at most. The port is
+/// absent or a number from 1. Whoever holds one need not ask again. A connector can demand
+/// more of the host: nothing here judges the labels of a name.
+///
+/// The text is a `&str`, or a `String` for one that outlives a buffer. It stays together with
+/// what was read in it.
+///
+/// ```
+/// use straumr_http_core::grammar::WebAuthority;
+///
+/// let authority = WebAuthority::parse("[0:0::1]:8080").unwrap();
+/// assert_eq!(authority.as_str(), "[0:0::1]:8080");
+/// assert_eq!((authority.bare_host(), authority.port()), ("0:0::1", Some(8080)));
+/// for bad in ["", "a:", "a:0", "a..", "u@a", "a/b", " a"] {
+///     assert!(WebAuthority::parse(bad).is_none(), "{bad:?}");
+/// }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WebAuthority<T> {
+    text: T,
+    host_len: usize,
+    host: Host<()>,
+    port: Option<NonZeroU16>,
 }
 
-/// Endpoint metadata for an authority stored inside a larger buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StoredHostPort {
-    host: Host<usize>,
-    port: Port,
+impl<'a> WebAuthority<&'a str> {
+    /// Takes the text as it is, with no whitespace trimmed and no port supplied.
+    #[must_use]
+    pub fn parse(text: &'a str) -> Option<Self> {
+        Self::try_from(Authority::parse(text)?).ok()
+    }
+    #[must_use]
+    pub fn as_str(self) -> &'a str {
+        self.text
+    }
+    /// The host for comparing.
+    #[must_use]
+    pub fn host(self) -> Host<&'a [u8]> {
+        self.host.map_name(|()| self.host_str().as_bytes())
+    }
+    /// The host as it is written, an IPv6 address in its brackets.
+    #[must_use]
+    pub fn host_str(self) -> &'a str {
+        &self.text[..self.host_len]
+    }
+    /// The host without the brackets of an IPv6 address, as a resolver takes it.
+    #[must_use]
+    pub fn bare_host(self) -> &'a str {
+        let host = self.host_str();
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host)
+    }
+    /// The port that is written, if there is one.
+    #[must_use]
+    pub fn port(self) -> Option<u16> {
+        self.port.map(NonZeroU16::get)
+    }
 }
 
-impl StoredHostPort {
-    /// Save the endpoint without borrowing its spelling.
-    fn new(endpoint: HostPort<'_>) -> Self {
-        Self {
-            host: endpoint.host.map_name(<[u8]>::len),
-            port: endpoint.port,
-        }
+impl WebAuthority<String> {
+    /// As [`WebAuthority::parse`], keeping the text.
+    #[must_use]
+    pub fn parse_owned(text: String) -> Option<Self> {
+        let WebAuthority {
+            text: _,
+            host_len,
+            host,
+            port,
+        } = WebAuthority::parse(&text)?;
+        Some(Self {
+            text,
+            host_len,
+            host,
+            port,
+        })
     }
 
-    /// Supply the original authority slice from the buffer.
-    fn view<'a>(&self, text: &'a str) -> HostPort<'a> {
-        HostPort {
-            host: self.host.map_name(|len| &text.as_bytes()[..len]),
+    /// The authority component of a URL in the form that a request names it by. In a URL an
+    /// empty port stands for the default one (RFC 3986 section 3.2.3), and neither is
+    /// written. An address is written from its value. A name keeps its spelling.
+    ///
+    /// # Errors
+    ///
+    /// The component that keeps it from being opened.
+    ///
+    /// ```
+    /// use straumr_http_core::{Transport, grammar::WebAuthority};
+    ///
+    /// let of = |text| WebAuthority::from_url_authority(text, Transport::Tls);
+    /// assert_eq!(of("A.example:")?.view().as_str(), "A.example");
+    /// assert_eq!(of("[0:0::1]:443")?.view().as_str(), "[::1]");
+    /// assert_eq!(of("a:80")?.view().as_str(), "a:80");
+    /// assert!(of("a:80:").is_err());
+    /// # Ok::<(), straumr_http_core::grammar::AuthorityIssue>(())
+    /// ```
+    pub fn from_url_authority(
+        text: &str,
+        transport: crate::Transport,
+    ) -> Result<Self, AuthorityIssue> {
+        let parsed = HostPort::checked(text.as_bytes())?;
+        let host = parsed.web_host()?;
+        let port = match parsed.port {
+            Port::Absent | Port::Empty => None,
+            Port::Number(n) => Some(NonZeroU16::new(n).ok_or(AuthorityIssue::Port)?),
+        }
+        .filter(|port| port.get() != transport.default_port());
+        let mut out = match parsed.host {
+            Host::Name(name) => text[..name.len()].to_owned(),
+            Host::V4(ip) => ip.to_string(),
+            Host::V6(ip) => format!("[{ip}]"),
+        };
+        let host_len = out.len();
+        if let Some(port) = port {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        Ok(Self {
+            text: out,
+            host_len,
+            host,
+            port,
+        })
+    }
+
+    #[must_use]
+    pub fn view(&self) -> WebAuthority<&str> {
+        WebAuthority {
+            text: &self.text,
+            host_len: self.host_len,
+            host: self.host,
             port: self.port,
         }
     }
 }
 
-impl OwnedAuthority {
-    pub fn parse(text: String) -> Option<Self> {
-        let endpoint = Authority::parse(&text)?.endpoint();
-        Some(Self {
-            endpoint: StoredHostPort::new(endpoint),
+/// Refuses what can be passed on but not opened.
+impl<'a> TryFrom<Authority<'a>> for WebAuthority<&'a str> {
+    type Error = AuthorityIssue;
+    fn try_from(authority: Authority<'a>) -> Result<Self, AuthorityIssue> {
+        let Authority { text, endpoint } = authority;
+        let host = endpoint.web_host()?;
+        let (port, tail) = match endpoint.port {
+            Port::Absent => (None, 0),
+            Port::Empty => return Err(AuthorityIssue::Port),
+            Port::Number(n) => {
+                let digits = text.rfind(':').ok_or(AuthorityIssue::Port)?;
+                let port = NonZeroU16::new(n).ok_or(AuthorityIssue::Port)?;
+                (Some(port), text.len() - digits)
+            }
+        };
+        Ok(Self {
             text,
+            host_len: text.len() - tail,
+            host,
+            port,
         })
     }
+}
 
-    pub fn view(&self) -> Authority<'_> {
-        Authority {
-            text: &self.text,
-            endpoint: self.endpoint.view(&self.text),
+impl<'a> From<WebAuthority<&'a str>> for Authority<'a> {
+    fn from(authority: WebAuthority<&'a str>) -> Self {
+        Self {
+            text: authority.text,
+            endpoint: HostPort {
+                host: authority.host(),
+                port: authority.port().map_or(Port::Absent, Port::Number),
+            },
         }
     }
 }
@@ -151,8 +284,8 @@ impl<'a> OriginForm<'a> {
     }
 }
 
-use super::trim_ows;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU16;
 use std::str::FromStr;
 
 /// A host (RFC 3986 section 3.2.2).
@@ -182,8 +315,8 @@ impl<T> Host<T> {
 impl Host<&[u8]> {
     /// A web host may carry one trailing root dot. Removing it must
     /// leave a nonempty name with no second root dot to strip.
-    #[must_use]
-    pub fn is_web_host(self) -> bool {
+    /// Private, so that the answer comes with a [`WebAuthority`].
+    fn is_web_host(self) -> bool {
         match self {
             Self::Name(name) => !name.is_empty() && name != b"." && !name.ends_with(b".."),
             Self::V4(_) | Self::V6(_) => true,
@@ -263,20 +396,21 @@ impl<'a> HostPort<'a> {
         }
     }
 
-    /// A colon with no digits after it, allowed by RFC 3986.
-    #[must_use]
-    pub const fn empty_port(self) -> bool {
-        matches!(self.port, Port::Empty)
+    fn web_host(self) -> Result<Host<()>, AuthorityIssue> {
+        if self.host.is_web_host() {
+            Ok(self.host.map_name(|_| ()))
+        } else {
+            Err(AuthorityIssue::Host)
+        }
     }
 
     /// Parses an authority exactly as given, without whitespace or userinfo.
-    #[must_use]
-    pub fn parse(s: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(s: &'a [u8]) -> Option<Self> {
         Self::checked(s).ok()
     }
 
     /// Parse once and identify the component responsible for failure.
-    pub fn checked(s: &'a [u8]) -> Result<Self, AuthorityIssue> {
+    fn checked(s: &'a [u8]) -> Result<Self, AuthorityIssue> {
         let (host, digits) = super::authority_parts(s).ok_or(AuthorityIssue::Host)?;
         let host = Host::parse(host).ok_or(AuthorityIssue::Host)?;
         let port = match digits {
@@ -297,6 +431,9 @@ impl<'a> HostPort<'a> {
 
 /// A serialized origin (RFC 6454 section 7): `scheme "://" host [ ":" port ]`,
 /// with no path, query, fragment, userinfo, or empty port. `null` is `None`.
+///
+/// It says who asks, and nobody connects to it. So its port can be zero, unlike that of a
+/// [`WebAuthority`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Origin<'a> {
     pub scheme: &'a [u8],
@@ -305,14 +442,14 @@ pub struct Origin<'a> {
 }
 
 impl<'a> Origin<'a> {
-    /// Parse a single origin with optional surrounding HTTP whitespace.
+    /// Parses a single origin exactly as given. Whoever reads a field from the wire
+    /// trims the whitespace around its value first.
     #[must_use]
     pub fn parse(value: &'a [u8]) -> Option<Self> {
-        let v = trim_ows(value);
-        let end = v.windows(3).position(|w| w == b"://")?;
-        let scheme = v.get(..end)?;
-        let authority = HostPort::parse(v.get(end + 3..)?)?;
-        (super::is_scheme(scheme) && !authority.empty_port()).then_some(Self {
+        let end = value.windows(3).position(|w| w == b"://")?;
+        let scheme = value.get(..end)?;
+        let authority = HostPort::parse(value.get(end + 3..)?)?;
+        (super::is_scheme(scheme) && authority.port != Port::Empty).then_some(Self {
             scheme,
             host: authority.host,
             port: authority.port(),
@@ -347,9 +484,9 @@ impl std::fmt::Debug for Authority<'_> {
     }
 }
 
-impl std::fmt::Debug for OwnedAuthority {
+impl<T: AsRef<str>> std::fmt::Debug for WebAuthority<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        crate::redact::Hidden(self.text.as_bytes()).fmt(f)
+        crate::redact::Hidden(self.text.as_ref().as_bytes()).fmt(f)
     }
 }
 
@@ -393,7 +530,7 @@ mod tests {
         let hp = |v: &'static [u8]| HostPort::parse(v);
         assert_eq!(hp(b"a").unwrap().host, Host::Name(&b"a"[..]));
         let e = hp(b"a:").unwrap();
-        assert_eq!((e.port(), e.empty_port()), (None, true));
+        assert_eq!((e.port(), e.port), (None, Port::Empty));
         assert_eq!(hp(b"a:0").unwrap().port(), Some(0));
         assert_eq!(hp(b"a:65535").unwrap().port(), Some(65535));
         assert_eq!(hp(b"[::1]").unwrap().host, Host::V6(Ipv6Addr::LOCALHOST));
@@ -451,11 +588,91 @@ mod tests {
     }
 
     #[test]
+    fn a_web_authority_keeps_its_spelling_and_can_be_opened() {
+        for (text, host, bare, port) in [
+            ("A.example", "A.example", "A.example", None),
+            ("a.:00080", "a.", "a.", Some(80)),
+            ("127.0.0.1:1", "127.0.0.1", "127.0.0.1", Some(1)),
+            ("[0:0::1]", "[0:0::1]", "0:0::1", None),
+            (
+                "[::ffff:1.2.3.4]:65535",
+                "[::ffff:1.2.3.4]",
+                "::ffff:1.2.3.4",
+                Some(65535),
+            ),
+            // Nobody has judged the labels.
+            ("a..b", "a..b", "a..b", None),
+            ("xn--a", "xn--a", "xn--a", None),
+        ] {
+            let wide = Authority::parse(text).unwrap();
+            let web = WebAuthority::parse(text).unwrap();
+            assert_eq!(WebAuthority::try_from(wide), Ok(web));
+            assert_eq!(
+                WebAuthority::parse_owned(text.to_owned()).unwrap().view(),
+                web
+            );
+            assert!(Authority::from(web) == wide, "{text}");
+            assert_eq!(web.as_str(), text);
+            assert_eq!(
+                (web.host_str(), web.bare_host(), web.port()),
+                (host, bare, port)
+            );
+            assert_eq!(web.host(), wide.endpoint().host);
+        }
+        for (text, issue) in [
+            ("a:", AuthorityIssue::Port),
+            ("[::1]:", AuthorityIssue::Port),
+            ("a:0", AuthorityIssue::Port),
+            ("a:000", AuthorityIssue::Port),
+            ("a..", AuthorityIssue::Host),
+            ("a..:80", AuthorityIssue::Host),
+        ] {
+            let wide = Authority::parse(text).unwrap();
+            assert_eq!(WebAuthority::try_from(wide), Err(issue), "{text}");
+            assert_eq!(WebAuthority::parse(text), None, "{text}");
+            assert_eq!(WebAuthority::parse_owned(text.to_owned()), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_authority_of_a_url_takes_its_normal_form() {
+        use crate::Transport::{Plain, Tls};
+        for (text, transport, form) in [
+            ("A.example:00080", Plain, "A.example"),
+            ("A.example:00080", Tls, "A.example:80"),
+            ("a:", Plain, "a"),
+            ("[::1]:", Tls, "[::1]"),
+            ("[0:0::1]:443", Tls, "[::1]"),
+            ("[0:0::1]:0444", Tls, "[::1]:444"),
+            ("[::ffff:127.0.0.1]:80", Plain, "[::ffff:127.0.0.1]"),
+            ("127.0.0.1:81", Plain, "127.0.0.1:81"),
+            ("a.:443", Tls, "a."),
+        ] {
+            let made = WebAuthority::from_url_authority(text, transport).unwrap();
+            // The same as if its own text had been read.
+            assert_eq!(made.view(), WebAuthority::parse(form).unwrap(), "{text}");
+        }
+        for (text, issue) in [
+            ("a:000", AuthorityIssue::Port),
+            ("a:65536", AuthorityIssue::Port),
+            ("a:80:", AuthorityIssue::Host),
+            ("a::", AuthorityIssue::Host),
+            ("[::1]:443:", AuthorityIssue::Host),
+            ("a..:", AuthorityIssue::Host),
+            ("", AuthorityIssue::Host),
+        ] {
+            let made = WebAuthority::from_url_authority(text, Plain);
+            assert_eq!(made, Err(issue), "{text}");
+        }
+    }
+
+    #[test]
     fn test_origin_edge_cases() {
         let o = Origin::parse;
         assert_eq!(o(b"https://a.com").unwrap().port, None);
         assert_eq!(o(b"https://a.com:443").unwrap().port, Some(443));
         assert_eq!(o(b"HTTPS://A.COM").unwrap().scheme, b"HTTPS");
+        assert_eq!(o(b"https://a.com:0").unwrap().port, Some(0));
         assert!(matches!(o(b"http://[::1]:8080").unwrap().host, Host::V6(_)));
         for bad in [
             &b"null"[..],
@@ -471,6 +688,11 @@ mod tests {
             b"ht tp://a.com",
             b"://a.com",
             b"",
+            b" https://a.com",
+            b"https://a.com ",
+            b"\thttps://a.com",
+            b"https://a.com\t",
+            b"https://a.com\x0b",
         ] {
             assert_eq!(o(bad), None, "{:?}", String::from_utf8_lossy(bad));
         }

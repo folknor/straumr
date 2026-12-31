@@ -252,7 +252,7 @@ impl ClientOpening {
         id: crate::conn::Id,
     ) -> Result<Self, Preparation> {
         template
-            .request_size(destination.authority(), destination.target())
+            .request_size(destination)
             .map_err(Preparation::Config)?;
         let handshake = template.renewed(source).map_err(Preparation::Setup)?;
         Self::prepare(handshake, destination, |h| h.numbered_connection(id))
@@ -267,7 +267,7 @@ impl ClientOpening {
     ) -> Result<Self, Preparation> {
         let mut request = Zeroizing::default();
         handshake
-            .write_request(destination.authority(), destination.target(), &mut request)
+            .write_to(destination, &mut request)
             .map_err(Preparation::Config)?;
         let connection = Some(connect(&handshake).map_err(Preparation::Setup)?);
         Ok(Self {

@@ -1,27 +1,24 @@
 //! `ws:` and `wss:` URLs (RFC 6455 section 3).
 
-use crate::{
-    error::UrlError,
-    grammar::{Host, HostPort},
-};
+use crate::{error::UrlError, grammar::WebAuthority};
 
 /// A validated HTTP opening destination. A socket address override cannot
 /// alter either of the two values sent to the server.
 #[derive(Clone, Copy)]
 pub struct Destination<'a> {
-    authority: &'a str,
+    authority: WebAuthority<&'a str>,
     target: &'a str,
 }
 impl<'a> Destination<'a> {
     /// Preserve explicit ports and the exact path and query supplied for a stream.
-    /// A literal authority ending in a colon lacks the required port digits.
+    /// The authority goes by the rules of a [`WsUrl`], but an empty port is refused here:
+    /// it would be sent as it is.
     ///
     /// # Errors
     ///
     /// Reject malformed authorities and request targets before drawing entropy.
     pub fn new(authority: &'a str, target: &'a str) -> Result<Self, crate::ConfigError> {
-        crate::grammar::opening_host(authority.as_bytes())
-            .ok_or(crate::ConfigError::InvalidHost)?;
+        let authority = WebAuthority::parse(authority).ok_or(crate::ConfigError::InvalidHost)?;
         straumr_http_core::grammar::PathAndQuery::parse(target)
             .ok_or(crate::ConfigError::InvalidTarget)?;
         Ok(Self { authority, target })
@@ -29,7 +26,7 @@ impl<'a> Destination<'a> {
     /// The value of Host.
     #[must_use]
     pub fn authority(self) -> &'a str {
-        self.authority
+        self.authority.as_str()
     }
     /// The exact origin-form request target.
     #[must_use]
@@ -49,7 +46,7 @@ impl WsUrl {
     #[must_use]
     pub fn destination(&self) -> Destination<'_> {
         Destination {
-            authority: self.authority(),
+            authority: self.authority.view(),
             target: self.target(),
         }
     }
@@ -121,9 +118,8 @@ impl Scheme {
 #[derive(Clone)]
 pub struct WsUrl {
     scheme: Scheme,
-    host_len: usize,
-    port: u16,
-    authority: String,
+    /// In the form that `Host` has it in.
+    authority: WebAuthority<String>,
     target: String,
 }
 
@@ -142,7 +138,7 @@ impl Eq for WsUrl {}
 
 impl std::hash::Hash for WsUrl {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.scheme, &self.authority, &self.target).hash(state);
+        (self.scheme, self.authority(), &self.target).hash(state);
     }
 }
 
@@ -161,7 +157,7 @@ impl WsUrl {
     /// resulting Host omits the colon.
     ///
     /// Refused: a scheme other than `ws` and `wss`, an empty host, a lone root dot,
-    /// multiple trailing dots, userinfo
+    /// multiple trailing dots, port zero, userinfo
     /// (send credentials with
     /// [`ClientHandshake::with_header`](crate::ClientHandshake::with_header)),
     /// a fragment (RFC 6455 section 3), a `%` without two hex digits, and any
@@ -231,33 +227,13 @@ impl WsUrl {
             TargetIssue::Character => UrlError::InvalidTarget,
             TargetIssue::Escape => UrlError::InvalidEscape,
         })?;
-        let parsed = HostPort::checked(authority.as_bytes()).map_err(|e| match e {
-            AuthorityIssue::Host => UrlError::InvalidAuthority,
-            AuthorityIssue::Port => UrlError::InvalidPort,
-        })?;
-        let default = scheme.default_port();
-        // budget: caller: parts of the URL the caller passes
-        let port = parsed.port().unwrap_or(default);
-        if !parsed.host.is_web_host() {
-            return Err(UrlError::InvalidAuthority);
-        }
-        let name = match parsed.host {
-            Host::Name(name) => std::str::from_utf8(name)
-                .map_err(|_| UrlError::InvalidAuthority)?
-                .to_owned(),
-            // budget: caller
-            Host::V4(a) => a.to_string(),
-            // budget: caller
-            Host::V6(a) => format!("[{a}]"),
-        };
-        let host_len = name.len();
         // RFC 6455 section 4.1: the port only when it is not the default.
-        let authority = if port == default {
-            name
-        } else {
-            // budget: caller
-            format!("{name}:{port}")
-        };
+        let authority = WebAuthority::from_url_authority(authority, scheme.transport()).map_err(
+            |e| match e {
+                AuthorityIssue::Host => UrlError::InvalidAuthority,
+                AuthorityIssue::Port => UrlError::InvalidPort,
+            },
+        )?;
         let target = if target.starts_with('/') {
             // budget: caller
             target.to_owned()
@@ -267,8 +243,6 @@ impl WsUrl {
         };
         Ok(Self {
             scheme,
-            host_len,
-            port,
             authority,
             target,
         })
@@ -292,7 +266,7 @@ impl WsUrl {
     /// See [`WsUrl`].
     #[must_use]
     pub fn host(&self) -> &str {
-        self.authority[..self.host_len].trim_matches(['[', ']'])
+        self.authority.view().bare_host()
     }
 
     /// The port, 80 or 443 when the URL has none.
@@ -302,7 +276,10 @@ impl WsUrl {
     /// See [`WsUrl`].
     #[must_use]
     pub fn port(&self) -> u16 {
-        self.port
+        self.authority
+            .view()
+            .port()
+            .unwrap_or(self.scheme.default_port())
     }
 
     /// The `Host` value: the host, and the port when it is not the default.
@@ -312,7 +289,12 @@ impl WsUrl {
     /// See [`WsUrl`].
     #[must_use]
     pub fn authority(&self) -> &str {
-        &self.authority
+        self.authority.view().as_str()
+    }
+
+    #[cfg(feature = "dial")]
+    pub(crate) fn web_authority(&self) -> WebAuthority<&str> {
+        self.authority.view()
     }
 
     /// The request target: the path and the query.
@@ -428,6 +410,10 @@ mod tests {
             ("ws://a:8x", UrlError::InvalidPort),
             ("ws://a:+80", UrlError::InvalidPort),
             ("ws://a:80:1", UrlError::InvalidAuthority),
+            ("ws://a:80:/", UrlError::InvalidAuthority),
+            ("wss://[::1]:443:/", UrlError::InvalidAuthority),
+            ("ws://a:0/", UrlError::InvalidPort),
+            ("wss://[::]:000", UrlError::InvalidPort),
             ("ws://[::1]:65536", UrlError::InvalidPort),
             ("ws://[::1", UrlError::InvalidAuthority),
             ("ws://::1/", UrlError::InvalidAuthority),
@@ -450,6 +436,9 @@ fn test_stream_destination_keeps_explicit_port_and_target() {
     assert_eq!(d.authority(), "Server.example:80");
     assert_eq!(d.target(), "//room/%2f?key=secret");
     assert!(!format!("{d:?}").contains("secret"));
-    assert!(Destination::new("bad host", "/").is_err());
+    for bad in ["bad host", "", "a:", "a:0", ".", "a..", "a..:80", "a:80:"] {
+        let refused = Destination::new(bad, "/").err();
+        assert_eq!(refused, Some(crate::ConfigError::InvalidHost), "{bad}");
+    }
     assert!(Destination::new("a", "/%x").is_err());
 }

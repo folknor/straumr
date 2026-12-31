@@ -125,6 +125,7 @@ fn acquiring(client: Client, host: &'static str, after: Option<Stamp>, total: Ti
     Box::pin(async move {
         let home = Home::current(Driver::Tokio).unwrap();
         let total = Cutoff::after(home.clock().unwrap(), total);
+        let host = straumr_http_core::grammar::WebAuthority::parse(host).unwrap();
         let host = OriginHost::from_parts(straumr_http_core::Scheme::Http, host, "/").unwrap();
         let mut call = Connecting::new(host.url().origin());
         let route = Route::Configured(None);

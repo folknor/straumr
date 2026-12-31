@@ -6,7 +6,7 @@ use super::*;
 #[derive(Clone)]
 pub struct OriginHost(Arc<Endpoint>);
 
-use straumr_http_core::Scheme;
+use straumr_http_core::{Scheme, grammar::WebAuthority};
 
 // The URL owns the spelling. Neither a retry nor a protocol change can
 // separate it from the authority and path parsed out of that same buffer.
@@ -20,9 +20,7 @@ self_cell::self_cell! {
 
 struct Parts<'a> {
     scheme: Scheme,
-    port: u16,
-    host: &'a str,
-    authority: straumr_http_core::Authority<'a>,
+    authority: WebAuthority<&'a str>,
     target: straumr_http_core::OriginForm<'a>,
 }
 
@@ -44,36 +42,34 @@ impl std::fmt::Display for InvalidOrigin {
 impl std::error::Error for InvalidOrigin where Self: Send + Sync + 'static {}
 
 impl OriginHost {
-    /// Build the connector's URL from an HTTP scheme, a host with optional
-    /// port and a path with optional query. Returns an error for invalid parts
-    /// or if URL normalization changes the host's identity. The connector
+    /// Build the connector's URL from an HTTP scheme, an authority and a path with
+    /// optional query. Returns an error for an invalid path, and if the URL standard
+    /// refuses the host, as it does `xn--a`, or makes another one of it. The connector
     /// sees a normalized path, so keep the original target for the wire.
     pub fn from_parts(
         scheme: Scheme,
-        authority: &str,
+        authority: WebAuthority<&str>,
         target: &str,
     ) -> std::result::Result<Self, InvalidOrigin> {
-        let endpoint = straumr_http_core::Authority::parse(authority)
-            .ok_or(InvalidOrigin::Authority)?
-            .endpoint();
-        if endpoint.empty_port() {
-            return Err(InvalidOrigin::Authority);
-        }
         let target =
             straumr_http_core::grammar::PathAndQuery::parse(target).ok_or(InvalidOrigin::Target)?;
         // A leading // in the path must never replace the authority.
         // budget: caller: the supplied authority and request target
         let url = Url::parse(&format!(
-            "{}://{authority}{}",
+            "{}://{}{}",
             scheme.as_str(),
+            authority.as_str(),
             target.as_str()
         ))
         .map_err(InvalidOrigin::Url)?;
         let origin = Self::from_url(url)?;
-        (endpoint
-            .host
-            .eq_ignore_ascii_case(&origin.authority().endpoint().host)
-            && origin.port() == endpoint.port().unwrap_or(scheme.transport().default_port()))
+        (authority
+            .host()
+            .eq_ignore_ascii_case(&origin.authority().host())
+            && origin.port()
+                == authority
+                    .port()
+                    .unwrap_or(scheme.transport().default_port()))
         .then_some(origin)
         .ok_or(InvalidOrigin::Identity)
     }
@@ -92,18 +88,10 @@ impl OriginHost {
             if !url.username().is_empty() || url.password().is_some() {
                 return Err(InvalidOrigin::Credentials);
             }
-            let port = url.port().unwrap_or(scheme.transport().default_port());
-            let host = url.host_str().ok_or(InvalidOrigin::Authority)?;
             let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
-            let authority =
-                straumr_http_core::Authority::parse(text).ok_or(InvalidOrigin::Authority)?;
-            if port == 0 || !authority.endpoint().host.is_web_host() {
-                return Err(InvalidOrigin::Authority);
-            }
+            let authority = WebAuthority::parse(text).ok_or(InvalidOrigin::Authority)?;
             Ok(Parts {
                 scheme,
-                port,
-                host,
                 authority,
                 target,
             })
@@ -115,7 +103,7 @@ impl OriginHost {
         self.0.borrow_dependent().target
     }
     pub fn host_str(&self) -> &str {
-        self.0.borrow_dependent().host
+        self.authority().host_str()
     }
     pub fn routing_origin(&self) -> RouteOrigin<'_> {
         RouteOrigin(self)
@@ -131,20 +119,18 @@ impl OriginHost {
         self.0.borrow_dependent().scheme
     }
     pub fn port(&self) -> u16 {
-        self.0.borrow_dependent().port
+        self.authority()
+            .port()
+            .unwrap_or(self.scheme().transport().default_port())
     }
     pub fn url(&self) -> &Url {
         self.0.borrow_owner()
     }
-    pub fn authority(&self) -> straumr_http_core::Authority<'_> {
+    pub fn authority(&self) -> WebAuthority<&str> {
         self.0.borrow_dependent().authority
     }
     pub fn dial_host(&self) -> &str {
-        let raw = self.host_str();
-        match self.authority().endpoint().host {
-            straumr_http_core::grammar::Host::V6(_) => &raw[1..raw.len() - 1],
-            _ => raw,
-        }
+        self.authority().bare_host()
     }
     pub fn tls_name(&self) -> &str {
         let name = self.dial_host();
@@ -152,8 +138,7 @@ impl OriginHost {
     }
     pub fn loopback(&self) -> Option<straumr_http_core::grammar::Loopback> {
         self.authority()
-            .endpoint()
-            .host
+            .host()
             .map_name(|_| self.dial_host())
             .loopback()
     }

@@ -2,12 +2,13 @@
 //! reads or builds HTTP text (routers, upgrade handshakes, multipart
 //! headers) and must agree with the parser byte for byte.
 //!
-//! [`HostPort`] and [`Origin`] additionally require a concrete endpoint.
+//! [`Authority`] and [`Origin`] additionally require a host that nobody reads as another
+//! one, and a [`WebAuthority`] one that can be opened.
 
 mod authority;
 pub use authority::{
-    Authority, AuthorityIssue, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority,
-    PathAndQuery, RequestPath,
+    Authority, AuthorityIssue, Host, HostPort, Loopback, Origin, OriginForm, PathAndQuery,
+    RequestPath, WebAuthority,
 };
 
 mod class;

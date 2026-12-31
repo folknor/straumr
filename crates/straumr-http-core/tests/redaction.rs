@@ -437,11 +437,12 @@ fn frame_lengths_are_shown() {
 
 #[test]
 fn authority_and_its_parts_hide_the_host() {
-    use straumr_http_core::grammar::{Authority, Origin, OwnedAuthority};
+    use straumr_http_core::grammar::{Authority, Origin, WebAuthority};
 
     hidden("authority", |mark| {
         let authority = Authority::parse(mark).unwrap();
-        let owned = OwnedAuthority::parse(mark.to_owned()).unwrap();
+        let web = WebAuthority::parse(mark).unwrap();
+        let owned = WebAuthority::parse_owned(mark.to_owned()).unwrap();
         let endpoint = authority.endpoint();
         let origin = Origin {
             scheme: b"https",
@@ -450,6 +451,7 @@ fn authority_and_its_parts_hide_the_host() {
         };
         [
             both(&authority),
+            both(&web),
             both(&owned),
             both(&endpoint),
             both(&endpoint.host),

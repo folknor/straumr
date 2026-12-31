@@ -14,7 +14,7 @@ use crate::{
     AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, PolicyRefusal,
     RequestRefusal, ServerHandshake,
     conn::settings::ConnectionSettings,
-    grammar::{Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
+    grammar::{Host, Origin, Place, Subprotocol, WebAuthority, check_extra},
     limits::HeadBudget,
     url::{Endpoint, Transport},
 };
@@ -235,7 +235,8 @@ impl AcceptPolicy {
     }
 
     /// Removes the Host restriction, restoring the default of accepting any valid Host.
-    /// A trailing colon without a port still fails the Host check.
+    /// A request without one is refused before a policy sees it, with
+    /// [`RequestRefusal::InvalidHost`].
     #[must_use]
     pub fn any_host(mut self) -> Self {
         self.hosts = Default::default();
@@ -254,7 +255,8 @@ impl AcceptPolicy {
     /// # Errors
     ///
     /// [`ConfigError::InvalidHost`] for an empty list or [`ConfigError::HostEntry`] for an entry that is not an
-    /// authority (userinfo, an empty or invalid port, a path).
+    /// authority that can be opened (userinfo, a port that is empty, zero or invalid, a path,
+    /// more than one dot at the end).
     ///
     /// # Examples
     ///
@@ -264,7 +266,7 @@ impl AcceptPolicy {
     /// let p = AcceptPolicy::new().with_hosts(&["chat.example.com", "[::1]:8080"])?;
     /// assert_eq!(p.hosts().count(), 2);
     /// assert_eq!(p.with_hosts(&[]), Err(ConfigError::InvalidHost));
-    /// for bad in ["u@chat.example", "chat.example:", "chat.example:65536", "chat.example/x", ""] {
+    /// for bad in ["u@chat.example", "chat.example:", "chat.example:0", "chat.example..", "chat.example/x", ""] {
     ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(ConfigError::HostEntry(0)));
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -385,13 +387,13 @@ impl AcceptPolicy {
     }
 
     fn judge<'h>(&self, handshake: &'h ServerHandshake) -> Result<Decision<'h>, PolicyRefusal> {
-        let authority = handshake.authority();
-        if !self.hosts.allows(authority, self.endpoint) {
+        let place = handshake.place();
+        if !self.hosts.allows(place, self.endpoint) {
             return Err(PolicyRefusal::Host);
         }
         if !self
             .origins
-            .permits_on_transport(handshake.origin(), authority, self.endpoint)
+            .permits_on_transport(handshake.origin(), place, self.endpoint)
         {
             return Err(PolicyRefusal::Origin);
         }
@@ -499,6 +501,10 @@ mod tests {
     }
 
     fn handshake(host: &str, origin: Option<&str>) -> ServerHandshake {
+        received(host, origin).unwrap()
+    }
+
+    fn received(host: &str, origin: Option<&str>) -> Result<ServerHandshake, RequestRefusal> {
         let mut fields: Vec<(&str, &[u8])> = std::vec![
             ("Host", host.as_bytes()),
             ("Upgrade", b"websocket"),
@@ -509,15 +515,23 @@ mod tests {
         if let Some(o) = origin {
             fields.push(("Origin", o.as_bytes()));
         }
-        ServerHandshake::from_request(&crate::Method::GET, "/", fields).unwrap()
+        ServerHandshake::from_request(&crate::Method::GET, "/", fields)
     }
 
     #[test]
-    fn empty_port_is_a_host_refusal() {
+    fn an_empty_port_is_the_default_in_a_url() {
         for host in ["chat.example:", "[::1]:"] {
             let url = crate::WsUrl::parse(&format!("wss://{host}/")).unwrap();
             assert_eq!(url.authority(), host.trim_end_matches(':'));
             assert_eq!(url.port(), 443);
+        }
+    }
+
+    /// Whoever is asked about an authority for an opening gives the same answer, and a
+    /// request with another one never gets to a policy.
+    #[test]
+    fn every_way_in_refuses_the_same_hosts() {
+        for host in ["a:", "[::1]:", "a:0", "[::1]:000", ".", "a..", "a..:80"] {
             assert!(matches!(
                 crate::Destination::new(host, "/"),
                 Err(ConfigError::InvalidHost)
@@ -532,17 +546,23 @@ mod tests {
                 AcceptPolicy::new().with_hosts(&[host]),
                 Err(ConfigError::HostEntry(0))
             );
-            let request = handshake(host, None);
-            for policy in [
-                AcceptPolicy::new(),
-                AcceptPolicy::new().with_origins(OriginPolicy::any_origin()),
-                AcceptPolicy::new().with_hosts(&[url.authority()]).unwrap(),
-            ] {
-                assert_eq!(
-                    policy.check(&request),
-                    Err(RequestRefusal::Policy(PolicyRefusal::Host))
-                );
-            }
+            assert!(!OriginPolicy::any_origin().permits(None, host), "{host}");
+            assert_eq!(received(host, None), Err(RequestRefusal::InvalidHost));
+        }
+        assert_eq!(RequestRefusal::InvalidHost.status(), 400);
+    }
+
+    #[test]
+    fn a_policy_compares_the_host_and_shows_it_as_sent() {
+        for (sent, listed) in [
+            ("Example.COM:00080", "example.com:80"),
+            ("[0:0::1]:080", "[::1]:80"),
+            ("127.0.0.1", "127.0.0.1"),
+        ] {
+            let request = handshake(sent, None);
+            assert_eq!(request.host(), sent);
+            let policy = AcceptPolicy::new().with_hosts(&[listed]).unwrap();
+            assert!(policy.check(&request).is_ok(), "{sent}");
         }
     }
 
@@ -674,9 +694,24 @@ mod tests {
 
     #[test]
     fn test_origin_allow_entry_with_whitespace_refused() {
-        assert_eq!(
-            OriginPolicy::allow(&[" https://a.example"]),
-            Err(ConfigError::OriginEntry(0))
-        );
+        for entry in [
+            " https://a",
+            "https://a\t",
+            "\u{2003}https://a",
+            "https://a\u{b}",
+        ] {
+            assert_eq!(
+                OriginPolicy::allow(&[entry]),
+                Err(ConfigError::OriginEntry(0))
+            );
+            assert!(!OriginPolicy::same_origin().permits(Some(entry), "a"));
+            // This one does not read it.
+            assert!(OriginPolicy::any_origin().permits(Some(entry), "a"));
+        }
+        for host in [" a", "a ", "a\t"] {
+            assert!(!OriginPolicy::any_origin().permits(None, host));
+        }
+        // An origin says who asks. Nobody connects to it.
+        assert!(OriginPolicy::allow(&["https://a:0"]).is_ok());
     }
 }

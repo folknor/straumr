@@ -71,7 +71,7 @@ fn origin_policy(data: &[u8], marks: &mut Marks) {
     let origin = parts.next();
     let host = parts.next().unwrap_or("");
     let web = origin.is_none_or(|o| {
-        let lower = o.trim_matches([' ', '\t']).to_ascii_lowercase();
+        let lower = o.to_ascii_lowercase();
         lower.starts_with("http://") || lower.starts_with("https://")
     });
     assert!(web || !OriginPolicy::same_origin().permits(origin, host));
@@ -81,6 +81,14 @@ fn origin_policy(data: &[u8], marks: &mut Marks) {
         OriginPolicy::any_origin().permits(origin, host),
         "{host:?}"
     );
+    // Whitespace belongs to the field, not to its value.
+    assert!(
+        !valid_host || !host.contains(char::is_whitespace),
+        "{host:?}"
+    );
+    assert!(!valid_host || !host.ends_with(':'), "{host:?}");
+    let web = web && origin.is_none_or(|o| !o.contains(char::is_whitespace));
+    assert!(web || !OriginPolicy::same_origin().permits(origin, host));
     assert!(valid_host || !OriginPolicy::same_origin().permits(origin, host));
     if let Ok(list) = OriginPolicy::allow(&[entry]) {
         let permitted = list.permits(origin, host);

@@ -870,10 +870,16 @@ pub(crate) mod tokio;
 #[cfg(test)]
 mod tests;
 
+/// The URL that a connector is asked for. This is a second parser, and it stays one.
+///
+/// A connector needs more than the host and the port: a PAC script is shown the path of a plain
+/// `ws` URL, normalized as in a browser, while the request carries it as it was given. And every
+/// connector, the direct one too, gets a host that the URL standard admits. [`WsUrl`] cannot judge
+/// that itself, since the crate has no IDNA tables without `dial`.
 fn connector_origin(url: &WsUrl) -> Result<straumr_dial::OriginHost, crate::UrlError> {
     straumr_dial::OriginHost::from_parts(
         url.scheme().transport().into(),
-        url.authority(),
+        url.web_authority(),
         url.target(),
     )
     .map_err(|_| crate::UrlError::Connector)

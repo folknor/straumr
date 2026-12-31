@@ -82,10 +82,7 @@ impl ScriptLocation {
                 return None;
             }
             let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
-            let host_port = straumr_http_core::Authority::parse(authority)?.endpoint();
-            if url.port() == Some(0) || !host_port.host.is_web_host() {
-                return None;
-            }
+            straumr_http_core::grammar::WebAuthority::parse(authority)?;
             let suffix = place[host.len()..].split('#').next()?;
             if !straumr_http_core::grammar::is_target_chars(suffix.as_bytes()) {
                 // Some characters are encoded during URL parsing. Validate what

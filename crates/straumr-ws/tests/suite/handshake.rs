@@ -494,6 +494,8 @@ fn test_client_verify_head_bad_responses_refused() {
         "garbage",
         " https://a",
         "https://a\t",
+        "https://a\u{e6}",
+        "https://a\u{b}",
     ] {
         assert_eq!(
             ClientHandshake::with_nonce([1; 16]).with_origin(bad),
@@ -744,7 +746,7 @@ fn protocol_contract_invalid_host_always_fails_origin_check() {
         OriginPolicy::allow(&["https://a"]).unwrap(),
         OriginPolicy::any_origin(),
     ] {
-        for host in ["", "a/b", "u@a", "a:65536", "a:"] {
+        for host in ["", "a/b", "u@a", "a:65536", "a:", "a:0", "a..", " a", "a\t"] {
             for origin in [None, Some("https://a")] {
                 assert!(
                     !policy.permits(origin, host),

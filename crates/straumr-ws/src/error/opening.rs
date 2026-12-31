@@ -44,7 +44,8 @@ pub enum RequestRefusal {
     /// [`ServerHandshake::from_request`](crate::ServerHandshake::from_request) puts together.
     /// The HTTP limit determines the status (414 for a start line, 431 for the whole head).
     HeadTooLarge(straumr_http_core::OverLimit),
-    /// Missing, repeated or invalid `Host` authority.
+    /// Missing, repeated or invalid `Host` authority. An empty port, port zero and a name
+    /// with more than one dot at its end are invalid too, whatever the policy.
     InvalidHost,
     /// More than one `Origin` field, or one that is not visible ASCII.
     InvalidOrigin,
@@ -336,13 +337,15 @@ pub enum UrlError {
     MissingHost,
     /// Invalid host or IP literal.
     InvalidAuthority,
-    /// A nonempty port must be decimal and fit in 16 bits.
+    /// A nonempty port must be decimal, not zero, and fit in 16 bits.
     InvalidPort,
     /// Invalid WebSocket path or query.
     InvalidTarget,
     /// Expected two hexadecimal digits after %.
     InvalidEscape,
-    /// Could not construct the HTTP connector URL.
+    /// The URL cannot be put to a connector, which takes an `http` or `https` one: the URL
+    /// standard refuses the host, such as `xn--a`, or makes another one of it. Only dialing
+    /// asks for that.
     Connector,
 }
 
@@ -359,7 +362,7 @@ impl fmt::Display for UrlError {
             }
             Self::MissingHost => f.write_str("WebSocket URL requires a host"),
             Self::InvalidAuthority => f.write_str("invalid WebSocket host or IP literal"),
-            Self::InvalidPort => f.write_str("expected a decimal port from 0 to 65535"),
+            Self::InvalidPort => f.write_str("expected a decimal port from 1 to 65535"),
             Self::InvalidTarget => f.write_str("invalid WebSocket path or query"),
             Self::InvalidEscape => f.write_str("expected two hexadecimal digits after %"),
             Self::Connector => f.write_str("could not construct the HTTP connector URL"),
