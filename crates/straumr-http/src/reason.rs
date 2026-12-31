@@ -28,8 +28,7 @@ reasons! {
         Target => "the path or the query of the URL is no valid request target",
         UrlCredentials => "the URL holds a user name or a password",
         Host => "the URL has no host that can be asked for",
-        /// Another scheme than `http` and `https`, or one that the connector does
-        /// not have.
+        /// Another scheme than `http` and `https`.
         Scheme => "the scheme of the URL is not supported",
         /// `Config::scheme_policy` refuses it.
         SchemePolicy => "the scheme policy refuses a request without TLS",

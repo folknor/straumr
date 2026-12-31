@@ -195,6 +195,7 @@ impl DialError {
             Self::Unreachable(error) => Failure::Unreachable(error.kind()),
             Self::UnknownName(error) | Self::Silent(error) => Failure::Silent(error.kind()),
             Self::Retired => Failure::Transport(None),
+            Self::Invalid(InvalidAddress::TooMany) => Failure::Local(Some(self.io_kind())),
             Self::Invalid(_) => Failure::Request,
             Self::Expired(_) => Failure::Timeout,
         }

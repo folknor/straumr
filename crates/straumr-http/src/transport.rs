@@ -267,7 +267,15 @@ impl Target {
         self.context
             .dial(list, self.driver, &self.deadline, &Default::default())
             .await
-            .map_err(|e| ConnectError::from_dial(ConnectorStage::Dial, e, self.deadline.end()))
+            .map_err(|e| self.dial_failed(e))
+    }
+
+    fn dial_failed(&self, error: socket::DialError) -> ConnectError {
+        let (stage, end) = (ConnectorStage::Dial, self.deadline.end());
+        if matches!(error, socket::DialError::Local(_)) && self.deadline.expired() {
+            return ConnectError::spoiled_dial(stage, error, end);
+        }
+        ConnectError::from_dial(stage, error, end)
     }
 
     async fn phase<T>(
@@ -670,6 +678,36 @@ mod tests {
             run(&route, target("https://example.test")),
             Err(error) if error.kind() == ErrorKind::Connect
         ));
+    }
+
+    /// The pool gives a failure to all who wait for the dial, and a timeout to the one whose
+    /// time it was. An address that was still open might have answered the others.
+    #[cfg(feature = "high-level-client")]
+    #[test]
+    fn a_local_failure_is_shared_only_if_there_was_time_for_every_address() {
+        use socket::DialError;
+        let local = || DialError::Local(io::ErrorKind::PermissionDenied.into());
+        let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
+        let clock = straumr_test_support::HandClock::new();
+        for (left, error, kind, shared) in [
+            (
+                Duration::from_secs(1),
+                local(),
+                ErrorKind::Local(LocalKind::Socket),
+                true,
+            ),
+            (Duration::ZERO, local(), ErrorKind::ConnectTimeout, false),
+            (Duration::ZERO, refused(), ErrorKind::Connect, true),
+        ] {
+            let told = error.diagnostic();
+            let mut target = target("http://example.test");
+            target.deadline = Cutoff::after(clock.handle(), left);
+            let error = Error::from(target.dial_failed(error));
+            assert_eq!((error.kind(), error.is_shared()), (kind, shared));
+            assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
+            assert_eq!(error.diagnostic(), told);
+            assert!(std::error::Error::source(&error).unwrap().is::<DialError>());
+        }
     }
 
     /// Without a client around it, too: the target says whose time it is.

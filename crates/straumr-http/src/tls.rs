@@ -188,8 +188,10 @@ impl TlsPolicy {
     /// one narrowed. It also has the rule for the keys of certificate authorities,
     /// [`ClientPolicy::issuers`].
     ///
-    /// Beside [`custom`](Self::custom) this is refused before a dial with
-    /// [`TlsSetupError::PolicyBesideFactory`], whatever the policy says.
+    ///
+    /// # Errors
+    /// [`TlsSetupError::PolicyBesideFactory`] beside [`custom`](Self::custom), whatever the
+    /// policy says.
     pub fn with_client_policy(mut self, policy: ClientPolicy) -> Result<Self, TlsSetupError> {
         match &mut self.source {
             Source::Configured(_, client) | Source::Trust(_, client) => {

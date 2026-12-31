@@ -120,6 +120,11 @@ impl ConnectReason {
     pub fn kind(&self) -> ErrorKind {
         use ErrorKind as K;
         match self {
+            // The answer of a resolver is over a limit of this host, and nobody set it.
+            Self::Dial(DialFailure {
+                kind: DialKind::Invalid(InvalidAddress::TooMany),
+                ..
+            }) => K::Local(LocalKind::Socket),
             Self::InvalidRoute
             | Self::InvalidSettings
             | Self::UnsupportedScheme
@@ -195,6 +200,18 @@ impl ConnectError {
     pub fn from_dial(stage: ConnectorStage, error: DialError, end: Deadline) -> Self {
         let reason = ConnectReason::dial(&error, ConnectLimit::Deadline(end));
         Self::new(reason).at_stage(stage).with_source(error)
+    }
+    /// The time ran out for a dial that a failure of this host had spoiled before. Another
+    /// address was still open, so this is a timeout and no answer to whoever waits for the same
+    /// dial with time left. The diagnostics hear of the failure.
+    pub(crate) fn spoiled_dial(stage: ConnectorStage, error: DialError, end: Deadline) -> Self {
+        let mut late = Self::new(ConnectReason::Timeout {
+            limit: ConnectLimit::Deadline(end),
+            waiting: Some(DialWait::Local),
+        });
+        let told = Known::Told(error.diagnostic());
+        late.detail = Some(Contained::new(Arc::new(told)));
+        late.at_stage(stage).with_source(error)
     }
     pub fn with_source(mut self, error: impl StdError + Send + Sync + 'static) -> Self {
         self.source = Some(Cause {

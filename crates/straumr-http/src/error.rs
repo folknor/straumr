@@ -230,6 +230,8 @@ impl ErrorKind {
             | Self::HeadTimeout
             | Self::IdleTimeout
             | Self::PingTimeout => Party::Time,
+            // The fields can be those of the request or of the response.
+            Self::Limit(LimitKind::HeaderMap) => Party::Unknown,
             Self::Io | Self::Transport | Self::Connect | Self::ConnectionClosed => Party::Unknown,
             Self::Limit(_)
             | Self::OriginTls

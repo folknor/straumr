@@ -239,6 +239,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         assert_eq!(source, why.as_ref());
     }
     assert_eq!(full().kind(), ErrorKind::Limit(LimitKind::HeaderMap));
+    assert_eq!(full().kind().party(), crate::Party::Unknown);
 
     let answer =
         resume::next_expected(&serde_json::Value::Null, resume::CompleteLength(1)).unwrap_err();
@@ -502,6 +503,17 @@ fn a_dial_is_named_by_whose_failure_it_was() {
             ErrorKind::Connect,
             io::ErrorKind::ConnectionAborted,
         ),
+        // Nobody asked for so many. A port of zero somebody has set.
+        (
+            DialError::Invalid(crate::socket::InvalidAddress::TooMany),
+            socket,
+            io::ErrorKind::QuotaExceeded,
+        ),
+        (
+            DialError::Invalid(crate::socket::InvalidAddress::ZeroPort),
+            ErrorKind::Invalid,
+            io::ErrorKind::InvalidInput,
+        ),
         (
             DialError::Expired(crate::socket::DialWait::Local),
             ErrorKind::ConnectTimeout,
@@ -516,7 +528,9 @@ fn a_dial_is_named_by_whose_failure_it_was() {
         assert_eq!(error.kind(), kind);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
         assert!(error.source().unwrap().is::<DialError>());
-        assert!(error.to_string().ends_with(", connecting"), "{error}");
+        if kind != ErrorKind::Invalid {
+            assert!(error.to_string().ends_with(", connecting"), "{error}");
+        }
         assert_eq!(io::Error::from(error).kind(), reader);
     }
 }

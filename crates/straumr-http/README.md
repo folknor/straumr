@@ -187,7 +187,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   (overridable per request with `Request::decoded_limit`) caps decoded bytes,
   and `ClientLimits::buffered_body` (default 32 MiB) caps the buffering helpers
   (`bytes`, `text`, `json`). `Config::limits` configures request, response,
-  pool, DNS, and HTTP/2 limits.
+  pool, and HTTP/2 limits. `Config::dial.dns` limits the lookups.
 - **Compression**: Automatic decoding (`Config::decode`, default `true`) handles
   complete responses with a single supported coding (`gzip`, `br`, `zstd`).
   The zstd decoder accepts windows up to 16 MiB and has no external dictionary.
@@ -214,8 +214,8 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
   range-based downloads and Drive/Graph-style resumable uploads. Supply
   a `resume::ByteOffset` and, when known, a `resume::CompleteLength`.
   Pass the returned `ResumeRequest` directly to `send`. Its URL, method,
-  body and manual redirect policy are fixed. Use `bearer`, `basic`,
-  `timeout`, `head_timeout` or `header` for other settings. Replacing
+  body and manual redirect policy are fixed. It has methods of its own for
+  other settings, such as `bearer`, `timeout`, `replay` and `header`. Replacing
   a pinned header fails immediately. A resumed download also checks the
   response status, validator, range and body length.
 - **Lookups and dials**: `Config::dial.resolver`, `DialOptions::dns`,
