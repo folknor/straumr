@@ -311,13 +311,17 @@ pub fn route(url: &str, host: &str) -> Result<(), straumr_ws::UrlError> {
     }
 }
 
-/// Only a name that the URL parser refuses, such as `xn--a`, or makes another
-/// host of, may be refused for the connector.
+/// Only port zero, which nobody can connect to, and a name that the URL parser refuses, such as
+/// `xn--a`, or makes another host of, may be refused for the connector.
 pub fn refused(url: &str) {
     use straumr_http_core::Authority;
     let (_, rest) = url.split_once("://").unwrap();
     let authority = rest.split(['/', '?']).next().unwrap();
-    let given = Authority::parse(authority).unwrap().endpoint().host;
+    let endpoint = Authority::parse(authority).unwrap().endpoint();
+    if endpoint.port() == Some(0) {
+        return;
+    }
+    let given = endpoint.host;
     let Ok(parsed) = straumr_http::Url::parse(&format!("http://{authority}/")) else {
         return;
     };

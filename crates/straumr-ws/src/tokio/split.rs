@@ -666,6 +666,81 @@ mod tests {
         }
     }
 
+    /// Each half makes every other call, so it is always the receiver whose flush is done. That is
+    /// the sender's too, or it would begin another one for ever.
+    #[tokio::test]
+    async fn a_flush_that_the_other_half_finishes_is_done() {
+        /// Puts off each new flush once.
+        struct Lazy {
+            put_off: bool,
+            flushes: usize,
+        }
+        impl AsyncRead for Lazy {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for Lazy {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.put_off = !self.put_off;
+                if self.put_off {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.flushes += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for sink in [false, true] {
+            let stream = Lazy {
+                put_off: false,
+                flushes: 0,
+            };
+            let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], Connection::server())
+                .unwrap()
+                .split();
+            let mut cx = Context::from_waker(Waker::noop());
+            {
+                let mut sending = Box::pin(async {
+                    if sink {
+                        SinkExt::send(&mut send, Message::text("x")).await
+                    } else {
+                        send.send("x").await
+                    }
+                });
+                let mut receiving = Box::pin(recv.recv());
+                assert!(sending.as_mut().poll(&mut cx).is_pending());
+                assert!(receiving.as_mut().poll(&mut cx).is_pending());
+                let sent = sending.as_mut().poll(&mut cx);
+                assert!(matches!(sent, Poll::Ready(Ok(()))), "{sent:?}");
+            }
+            // The next one is a new one, with nothing queued, and so is one behind another that
+            // was given up.
+            let mut whole = recv.reunite(send).unwrap();
+            assert_eq!(whole.get_ref().flushes, 1);
+            assert!(Box::pin(whole.flush()).as_mut().poll(&mut cx).is_pending());
+            whole.flush().await.unwrap();
+            assert_eq!(whole.get_ref().flushes, 2);
+            whole.flush().await.unwrap();
+            assert_eq!(whole.get_ref().flushes, 3);
+        }
+    }
+
     /// The first is replaced, and the second woken in its own poll. Neither has a part in what
     /// comes of that poll, nor keeps the sender asleep.
     #[tokio::test]

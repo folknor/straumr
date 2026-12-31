@@ -267,6 +267,8 @@ pub struct Open {
 
     listening: Listening,
     cut_short: Option<IoFailure>,
+    /// How often the transport has been flushed, whoever asked for it.
+    flushes: u64,
 }
 
 #[derive(Default)]
@@ -286,6 +288,7 @@ impl Session {
                 delivery: Delivery::Reading,
                 listening: Listening::default(),
                 cut_short: None,
+                flushes: 0,
             },
         }
     }

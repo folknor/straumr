@@ -903,7 +903,11 @@ impl Case<'_> {
             if !self.begun_by(x, heard) {
                 // It had not begun, and nobody makes it again.
                 assert!(heard.end.is_err());
-            } else if self.plan.slow && self.exact() && self.fills(x, &expected, &arrivals) {
+            } else if self.plan.slow
+                && self.exact()
+                && self.fills(x, &expected, &arrivals)
+                && !self.unanswered(x, heard, &expected)
+            {
                 self.read_slowly(x, heard, &expected, marks);
             } else {
                 expected.read_from(pause);
@@ -1196,6 +1200,45 @@ impl Case<'_> {
         (ErrorKind::Transport, kind)
     }
 
+    fn end(&self, heard: &Heard) -> End {
+        match heard.end {
+            Ok(()) => End::Done,
+            Err(end) if self.lost_by(heard) && end == self.lost() => End::Lost,
+            Err((kind, _)) => End::Failed(kind),
+        }
+    }
+
+    /// What it can be as well, by what the connection had read. A limit only comes before what was
+    /// not read yet.
+    fn ties<'e>(
+        &self,
+        x: usize,
+        heard: &Heard,
+        expected: &'e Expected,
+    ) -> impl Iterator<Item = &'e Expected> {
+        let all = self.line.calls();
+        let ties = expected.ties.iter().filter(move |(tie, then)| {
+            self.verdicts(heard, &all).any(|calls| match tie {
+                Tie::More(more) => {
+                    let read = self.read(calls);
+                    read < *more && !self.goes_on(x, then, read)
+                }
+                Tie::End => !ended(calls),
+                Tie::Loss => loss_of(calls).is_none(),
+            })
+        });
+        ties.map(|(_, tie)| tie)
+    }
+
+    /// Whether a limit was over just as the head came, and before that was read. Then there is
+    /// nothing for a slow reader, and all is as it is for any other.
+    fn unanswered(&self, x: usize, heard: &Heard, expected: &Expected) -> bool {
+        heard.status.is_none()
+            && self.ties(x, heard, expected).any(|tie| {
+                tie.answered.is_none() && tie.at == heard.at && tie.ends.contains(&self.end(heard))
+            })
+    }
+
     fn follows(&self, x: usize, heard: &Heard, expected: &Expected, marks: &mut Marks) {
         if !self.exact() {
             // Reads that are put off for long do not put off the limits. Only the time for all of it
@@ -1211,30 +1254,14 @@ impl Case<'_> {
             }
             return;
         }
-        let end = match heard.end {
-            Ok(()) => End::Done,
-            Err(end) if self.lost_by(heard) && end == self.lost() => End::Lost,
-            Err((kind, _)) => End::Failed(kind),
-        };
-        // A limit only comes before what was not read yet.
-        let all = self.line.calls();
-        let ties = expected.ties.iter().filter(|(tie, then)| {
-            self.verdicts(heard, &all).any(|calls| match tie {
-                Tie::More(more) => {
-                    let read = self.read(calls);
-                    read < *more && !self.goes_on(x, then, read)
-                }
-                Tie::End => !ended(calls),
-                Tie::Loss => loss_of(calls).is_none(),
-            })
-        });
+        let end = self.end(heard);
         let fits = |expected: &&Expected| {
             expected.ends.contains(&end)
                 && expected.at == heard.at
                 && expected.answered.is_some() == heard.status.is_some()
         };
         let found = std::iter::once(expected)
-            .chain(ties.map(|(_, tie)| tie))
+            .chain(self.ties(x, heard, expected))
             .find(fits);
         let expected = found.unwrap_or_else(|| panic!("{end:?} and not {expected:?}"));
         let (whole, all) = self.script.exchanges[x].body(expected.there);

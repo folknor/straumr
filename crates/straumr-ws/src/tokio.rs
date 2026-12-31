@@ -283,6 +283,8 @@ struct Core<S> {
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
     wanted: [Option<straumr_time::Reading>; 2],
+    /// An explicit flush is under way, since this many of them were done.
+    flushing: Option<u64>,
 }
 
 impl<S> Core<S> {
@@ -583,7 +585,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_flush(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Session::flush)
+        let begun = *self.flushing.get_or_insert_with(|| self.driver.flushes());
+        let flushed = self.pump(turn, |driver, now, attempts| {
+            driver.flush_since(now, attempts, begun)
+        });
+        if flushed.is_ready() {
+            self.flushing = None;
+        }
+        flushed
     }
 
     fn poll_close(
@@ -751,6 +760,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 clock,
                 timer: None,
                 wanted: [None; 2],
+                flushing: None,
             }),
             wakers: Arc::default(),
         }
@@ -854,6 +864,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
 
     /// Change transport settings. Direct I/O bypasses framing and invalidates delivery guarantees.
     pub fn get_mut(&mut self) -> &mut S {
+        // What is written here is in no flush that began before.
+        self.core.flushing = None;
         &mut self.core.stream
     }
 
@@ -1056,7 +1068,17 @@ macro_rules! sending {
             ///
             /// See [`feed`](Self::feed).
             pub async fn flush(&mut self) -> Result<(), Error> {
-                poll_fn(|cx| self.access().send(cx, |core, turn| core.poll_flush(turn))).await
+                let mut started = false;
+                poll_fn(|cx| {
+                    self.access().send(cx, |core, turn| {
+                        // One that was cancelled is not this one.
+                        if !std::mem::replace(&mut started, true) {
+                            core.flushing = None;
+                        }
+                        core.poll_flush(turn)
+                    })
+                })
+                .await
             }
 
             /// Sends a message: [`feed`](Self::feed), then

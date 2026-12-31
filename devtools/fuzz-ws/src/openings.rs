@@ -65,6 +65,8 @@ enum Out {
     Failed(io::ErrorKind),
     Alert,
     Timeout,
+    /// Nothing but calls that were interrupted, for a whole turn.
+    Deferred,
 }
 
 /// The stream error of an opening, whatever is around it.
@@ -94,6 +96,13 @@ fn opened<T>(result: Result<T, Error>) -> Result<T, Out> {
         Error::Response(_) => Out::Response,
         Error::Request(_) => Out::Request,
         error if error.is_timeout() => Out::Timeout,
+        error
+            if error.interruption().is_some_and(|interruption| {
+                interruption.cause == straumr_ws::InterruptionCause::Deferred
+            }) =>
+        {
+            Out::Deferred
+        }
         Error::Io(io) => broken(&**io),
         error => panic!("{error:?}"),
     })
@@ -425,6 +434,15 @@ impl Case {
         }
         let Some((at, out)) = settled else {
             if self.mode == Mode::Over {
+                let off = calls.iter().rev();
+                let off = off.take_while(|call| call.came == Came::Off).count();
+                if self.done.out == Out::Deferred {
+                    // Whoever has no time to keep to gives up behind a whole turn of them, and at
+                    // once.
+                    assert_eq!(off, straumr_time::Budget::LIMIT, "it gave up too soon");
+                    assert_eq!(self.done.at, calls.last().unwrap().at + step);
+                    return marks.reached("deferred");
+                }
                 // The stream itself has given up.
                 assert_eq!(self.done.out, Out::Timeout);
             } else if loss.is_some() && self.done.at < self.deadline {
@@ -812,6 +830,11 @@ fn seeds() -> Vec<Seed> {
         "over, cut",
         seed(3, 0, cut, &[(0, REFUSAL)]),
         &["lost at once"],
+    );
+    add(
+        "over, interrupted",
+        seed(3, 0, [0, 0, 0, 0, 0, 0, 0, 0, 9, 9], &[(0, REFUSAL)]),
+        &["deferred"],
     );
     add(
         "no room",

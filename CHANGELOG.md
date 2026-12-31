@@ -323,6 +323,7 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 - `Error::interruption()` says why a blocking call came back early and what to call next. After an interrupted `send` that had queued its message that is `flush`.
 - `feed` queues a message and `send` flushes it as well, in both drivers. They take a `Message`, a `PreparedMessage` or a fragment.
+- After `split`, a `flush` or `send` whose flush the receiving half finishes is done with that. It could begin another one again and again over a stream that puts flushes off.
 - An empty list for `OriginPolicy::allow` is refused, and so is one of subprotocols on a server.
 - The timers no longer fire up to a millisecond early. A panic of a stream or a clock in a blocking call ends the connection, as it does on Tokio.
 - After both Close frames a TLS peer may leave without `close_notify`. A blocking driver whose stream does nothing but interrupt it returns `deferred()`.

@@ -16,6 +16,7 @@ impl Session {
                 OutputOp::Flush => {
                     self.phase.conn.at(now).output_flushed();
                     turn.flushed = true;
+                    self.phase.flushes += 1;
                 }
                 OutputOp::Write => match self.phase.conn.at(now).advance_output(n) {
                     Ok(()) => {}
@@ -90,6 +91,26 @@ impl Session {
     ) -> Suspension<()> {
         turn.call = Call::ExplicitFlush;
         self.drain(now, turn)
+    }
+
+    /// How often the transport has been flushed, for [`flush_since`](Self::flush_since).
+    #[cfg(feature = "tokio")]
+    pub(crate) fn flushes(&self) -> u64 {
+        self.phase.flushes
+    }
+
+    /// As [`flush`](Self::flush), for one that goes on over several polls and began at `begun` of
+    /// [`flushes`](Self::flushes). The other half of the connection can be the one that finishes
+    /// it. To begin another then would never end over a stream that puts each new flush off.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn flush_since(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        begun: u64,
+    ) -> Suspension<()> {
+        turn.flushed |= self.phase.flushes != begun;
+        self.flush(now, turn)
     }
 
     /// Sender entry. Never consumes an outcome belonging to receive.
