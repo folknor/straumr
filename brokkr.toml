@@ -374,7 +374,7 @@ pattern = '"/\* \{0\} \*/"|\bblack_box\(.*\bwrapping_neg\b'
 require_live_paths = true
 paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/ct/barrier.rs"]
-message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or const_mask_from_bit in a const fn; TLS makes no masks"
+message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}; TLS makes no masks"
 
 # What the TLS engines and drivers go by, above all their bounds on what a peer may send, is in
 # one file, beside the assertions that keep the overlapping ones consistent. This goes by the
@@ -514,7 +514,7 @@ message = "wipe with straumr_crypto::Zeroizing or straumr_base::wipe, or say wit
 name = "crypto-no-hand-wipe"
 pattern = '\bzeroize\('
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/key.rs", "crates/straumr-crypto/src/ec/values.rs", "crates/straumr-crypto/src/ec/ecdsa.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/bignum/boxed*.rs", "crates/straumr-crypto/src/bignum/inverse.rs", "crates/straumr-crypto/src/bignum/limbs.rs", "crates/straumr-crypto/src/mlkem/indcpa.rs", "crates/straumr-crypto/src/mlkem/kem.rs", "crates/straumr-crypto/src/ec/key.rs", "crates/straumr-crypto/src/ec/key/**/*.rs", "crates/straumr-crypto/src/ec/values.rs", "crates/straumr-crypto/src/ec/ecdsa.rs"]
 region = "code"
 test_code = "skip"
 message = "hold the secret in BoxedUint, Limbs or Zeroizing, which wipe it on drop"

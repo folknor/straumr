@@ -535,8 +535,8 @@ impl PrivateKeyReadOptions<'_> {
         }
     }
 
-    /// Parses a PKCS#8 private key from DER, returning the algorithm-specific
-    /// variant. Handles both plaintext `PrivateKeyInfo` and PBES2
+    /// Parses a PKCS#8 private key from DER and reports the protection that it was
+    /// under. Handles both plaintext `PrivateKeyInfo` and PBES2
     /// `EncryptedPrivateKeyInfo` - the latter requires
     /// [`password`](PrivateKeyReadOptions::password) (else
     /// [`PrivateKeyError::PasswordRequired`]); a plaintext key ignores any supplied
@@ -552,9 +552,7 @@ impl PrivateKeyReadOptions<'_> {
     /// Anything else in its place is [`PrivateKeyError::Decryption`] with the cause: a
     /// wrong password, which cannot be told from a damaged file, or an iteration
     /// count outside the limits. In CBC mode a changed file can also be read as another
-    /// key, since nothing authenticates it (see [`pbes2`]). Envelope refusals
-    /// preserve the reason under [`PrivateKeyError::Decryption`].
-    /// Read a PKCS#8 DER envelope and report the protection used.
+    /// key, since nothing authenticates it (see [`pbes2`]).
     pub fn read_der(&self, der: &[u8]) -> Result<LoadedPrivateKey, PrivateKeyError> {
         check_size(der.len(), self.budget.input.min(self.budget.decoded))?;
         self.load(classify(der)?)

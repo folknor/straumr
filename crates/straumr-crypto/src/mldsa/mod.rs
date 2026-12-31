@@ -101,7 +101,7 @@ where
 pub struct MalformedSignature;
 impl core::fmt::Display for MalformedSignature {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Malformed ML-DSA signature")
+        f.write_str("malformed ML-DSA signature")
     }
 }
 impl core::error::Error for MalformedSignature where Self: Send + Sync + 'static {}

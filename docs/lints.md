@@ -297,8 +297,8 @@ can sit under `cfg(test)` or one architecture, where an `expect` would fire as
 unfulfilled on the other build. Never on a crate. Protocol and parsing code
 (TLS records, X.509, SFTP) gets no module scope: a length that wraps there is
 a bug, so each cast is a `try_from` or a sited `expect` with its proof.
-In ML-DSA, `no-module-wide-casts` exempts only `poly.rs`. The DER reader
-shares `encoding.rs` with polynomial packing, so the file forbids truncating
+In ML-DSA, `no-module-wide-casts` exempts only `poly.rs`. The byte layouts in
+`packed.rs` read keys and signatures, so that file forbids truncating
 casts and the packer takes the low byte explicitly.
 
 ## Dependencies: deny.toml

@@ -414,7 +414,7 @@ params.count = { integer = "u64", max = 9007199254740991, min = 1, help = "loads
 
 [bench.key-load]
 script_file = "../benches/pki/key-load.lua"
-description = "Load a private key from PKCS#8 with AnyPrivateKey::from_pkcs8_der, plain or encrypted"
+description = "Load a private key from PKCS#8 with PrivateKeyReadOptions::read_der, plain or encrypted"
 version = 2
 date = 2026-12-30
 changelog = [

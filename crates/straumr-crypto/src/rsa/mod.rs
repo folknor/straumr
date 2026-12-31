@@ -170,6 +170,7 @@ pub enum Error {
         observed: usize,
         max: usize,
     },
+    /// The private components do not fit together.
     InvalidKey(KeyFault),
 }
 
@@ -238,7 +239,7 @@ pub enum SignError {
     #[cfg(test)]
     RawInputOutOfRange,
     /// The result of a private operation failed its check with the public exponent, so
-    /// no signature came out, or no new key. Why is not known. The computation can have
+    /// no signature came out. Why is not known. The computation can have
     /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
     SelfCheck,
 }
@@ -321,9 +322,8 @@ pub enum GenerationError {
     Search(Search),
     /// The random source failed.
     Entropy(crate::rng::RngError),
-    /// The result of a private operation failed its check with the public exponent, so
-    /// no signature came out, or no new key. Why is not known. The computation can have
-    /// gone wrong, or a factor of the key is not prime, which nobody tests as a key is read.
+    /// The new key did not pass the checks of its parts or a private operation with it, so
+    /// it is not handed out. Why is not known.
     SelfCheck,
     #[cfg(test)]
     InvalidExponent,

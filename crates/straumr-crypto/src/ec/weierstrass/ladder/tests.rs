@@ -608,14 +608,14 @@ fn gen_table_matches_computed() {
             let row = Engine::<C, L>::window(i);
             validate(&row[j], &p);
             for sign in 0..2 {
-                let (x, y) = gather_affine(
+                let term = gather_affine(
                     row,
                     Digit {
                         index: j as u64,
                         neg: mask_from_bit(sign),
                     },
                 );
-                validate(&Entry { x, y }, &if sign == 0 { p } else { c.negate(&p) });
+                validate(&term, &if sign == 0 { p } else { c.negate(&p) });
             }
         });
         validate(&C::TOP, &base);

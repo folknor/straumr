@@ -426,14 +426,16 @@ impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     /// merged, two-rows-per-pass inner loops (`mont_mul_kernel`), constant
     /// time.
     fn raw_product(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
-        let mut t = [0 as Limb; LIMBS];
+        // The scratch ends as the product before its final subtraction, so of a
+        // secret product it is another copy.
+        let mut t = crate::zeroize::Zeroizing::new([0 as Limb; LIMBS]);
         let mut out = [0 as Limb; LIMBS];
         mont_mul_kernel(
             self.modulus.as_limbs(),
             self.n_prime,
             a.as_limbs(),
             b.as_limbs(),
-            &mut t,
+            &mut t[..],
             &mut out,
         );
         Uint::from_limbs(out)

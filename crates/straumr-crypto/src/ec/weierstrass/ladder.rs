@@ -2,7 +2,7 @@
 use super::{CurveParams, Engine, Field, MAX_NAF, Multiplier, Point, Uint};
 use crate::ct::ConditionallySelectable;
 use crate::ct::barrier::{eq_mask, mask_from_bit};
-use crate::zeroize::Zeroize;
+use crate::zeroize::{Zeroize, Zeroizing};
 
 impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     fn window(i: usize) -> &'static [Entry<C, L>] {
@@ -56,9 +56,8 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
             acc = self.jac_double(&acc);
             acc = self.jac_double(&acc);
             acc = self.jac_double(&acc);
-            let (x, mut y) = gather_affine(&table, k.digit(i));
-            acc = self.jac_madd(&acc, &x, &y);
-            y.zeroize();
+            let term = gather_affine(&table, k.digit(i));
+            acc = self.jac_madd(&acc, &term.x, &term.y);
         }
         acc = self.jac_double(&acc);
         acc = self.jac_double(&acc);
@@ -82,13 +81,10 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         table: &[Entry<C, L>],
         digit: Digit,
     ) -> Point<C, L> {
-        let mut proj = acc.projective(self);
+        let proj = Zeroizing::new(acc.projective(self));
         acc.zeroize();
-        let (x, mut y) = gather_affine(table, digit);
-        let out = self.add_complete(&proj, &x, &y, None);
-        y.zeroize();
-        proj.zeroize();
-        out
+        let term = gather_affine(table, digit);
+        self.add_complete(&proj, &term.x, &term.y, None)
     }
 
     /// Constant-time fixed-base multiplication `scalar * G` via the
@@ -118,9 +114,8 @@ impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
         let mut i = C::N_BITS.div_ceil(C::WIDTH);
         while i > 1 {
             i -= 1;
-            let (x, mut y) = gather_affine(Self::window(i), k.digit_w(C::WIDTH, i));
-            acc = self.jac_madd(&acc, &x, &y);
-            y.zeroize();
+            let term = gather_affine(Self::window(i), k.digit_w(C::WIDTH, i));
+            acc = self.jac_madd(&acc, &term.x, &term.y);
         }
         let mut out = self.finish_ladder(&mut acc, Self::window(0), k.digit_w(C::WIDTH, 0));
         out.y = negate_masked(&out.y, k.negate_result);
@@ -403,11 +398,13 @@ impl<C, const L: usize> Zeroize for Jacobian<C, L> {
 /// odd-multiple table `window` fetched by a masked scan (one opaque mask per
 /// entry over all coordinate limbs, no secret-indexed memory access; the table length
 /// is public), with `y` negated through a mask when the digit is negative.
+/// Which entry it is tells the digit, `x` its magnitude and `y` its sign as
+/// well, so both are wiped.
 #[inline(always)]
 fn gather_affine<C: CurveParams<L>, const L: usize>(
     window: &[Entry<C, L>],
     Digit { index, neg }: Digit,
-) -> (Field<C, L>, Field<C, L>) {
+) -> Zeroizing<Entry<C, L>> {
     let mut x = [0; L];
     let mut y = [0; L];
     for (j, entry) in window.iter().enumerate() {
@@ -417,10 +414,10 @@ fn gather_affine<C: CurveParams<L>, const L: usize>(
             y[i] |= entry.y.as_limbs()[i] & mask.word();
         }
     }
-    let result = (
-        Field::from_limbs(x),
-        negate_masked(&Field::from_limbs(y), neg),
-    );
+    let result = Zeroizing::new(Entry {
+        x: Field::from_limbs(x),
+        y: negate_masked(&Field::from_limbs(y), neg),
+    });
     x.zeroize();
     y.zeroize();
     result
@@ -430,6 +427,13 @@ fn gather_affine<C: CurveParams<L>, const L: usize>(
 pub(crate) struct Entry<C, const L: usize> {
     pub(in crate::ec) x: Field<C, L>,
     pub(in crate::ec) y: Field<C, L>,
+}
+impl<C, const L: usize> Zeroize for Entry<C, L> {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+    }
 }
 struct Digit {
     index: u64,
@@ -472,13 +476,14 @@ impl<const L: usize> OddScalar<L> {
         // The full limb width includes 55 padding bits on P-521.
         // For a < R and b < n, ab < Rn, so Montgomery reduction still
         // needs just one final subtraction. Multiplying by R restores k.
-        let k = if C::N_BITS == L * 64 {
+        // Either candidate is the scalar itself, not only the one that is kept.
+        let k = Zeroizing::new(if C::N_BITS == L * 64 {
             scalar.integer().reduce_once(&C::N)
         } else {
             super::mont_mul(scalar.integer(), &C::ONE_MONT_N, &C::N, C::N_INV)
-        };
+        });
         let even = !k.is_odd();
-        let n_minus_k = C::N.wrapping_sub(&k);
+        let n_minus_k = Zeroizing::new(C::N.wrapping_sub(&k));
         OddScalar {
             k: Uint::conditional_select(&n_minus_k, &k, even),
             negate_result: crate::ct::limb_mask(even),

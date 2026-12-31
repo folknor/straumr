@@ -102,7 +102,7 @@ impl From<crate::der::Error> for Error {
 pub struct CurveMismatch;
 impl core::fmt::Display for CurveMismatch {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("The keys are on different elliptic curves")
+        f.write_str("the keys are on different elliptic curves")
     }
 }
 impl core::error::Error for CurveMismatch where Self: Send + Sync + 'static {}
