@@ -92,6 +92,28 @@ fn signing() {
     });
 }
 
+/// The masks by themselves, since making a key and verifying use the same kernels.
+#[test]
+#[ignore = "requires Valgrind Memcheck and a release build"]
+fn masks_of_a_hidden_seed() {
+    check("mldsa::memcheck::masks_of_a_hidden_seed", || {
+        at_every_level("ML-DSA masks", || {
+            for &set in ParameterSet::ALL {
+                let p = set.params();
+                let mut seed = MaskSeed(Zeroizing::new([7; 64]));
+                hide(&mut seed.0[..]);
+                let mut out = vector(p.l, Poly::zero);
+                sample::masks(p, &seed, 0, &mut out);
+                assert_eq!(hidden_in(&out), p.l * N, "{set:?}");
+            }
+        })
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+        );
+    });
+}
+
 /// One secret at a time, so that none of them hides behind the marks of another.
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]

@@ -1,4 +1,5 @@
-//! Four-way AVX2 and eight-way AVX-512 SHAKE sponges for ML-KEM.
+//! Four-way AVX2 and eight-way AVX-512 SHAKE sponges. `batches` gives them their streams,
+//! those of ML-KEM and ML-DSA.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -290,8 +291,8 @@ mod avx2 {
 }
 
 /// Parallel one-shot Keccak sponges over short (single-block) inputs, squeezed
-/// a rate block at a time - the shape of the ML-KEM matrix expansion
-/// (`SHAKE(seed ‖ indices)` squeezed until rejection sampling finishes).
+/// a rate block at a time - the shape of the matrix and noise expansions of
+/// ML-KEM and ML-DSA (`SHAKE(seed ‖ indices)`).
 ///
 /// Generic over the lane count and the capability `K` that permutes that many
 /// states, so one implementation serves every kernel. The state array
@@ -305,20 +306,26 @@ pub(crate) struct KeccakXn<K: Permute<L>, const L: usize, const RATE: usize> {
 }
 
 impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
-    /// Absorb a single padded block per lane. The first squeeze performs
-    /// the first permutation, just like every subsequent squeeze.
-    pub(crate) fn new<P: super::keccak::Parameters<RATE>, const N: usize>(
-        kernel: K,
-        msgs: &[[u8; N]; L],
-    ) -> Self {
-        const { assert!(N < RATE && L <= LANES8) };
-        // Absorb straight into `me.state` (rather than a local array moved
-        // in afterwards) so no stray copy of the un-permuted, secret-bearing
-        // state is left behind on the stack; `me` is wiped on drop.
-        let mut me = KeccakXn {
+    /// Has absorbed nothing yet.
+    pub(crate) fn new(kernel: K) -> Self {
+        KeccakXn {
             kernel,
             state: [0u64; MAX_STATE],
-        };
+        }
+    }
+
+    /// Absorb a single padded block per lane, in place of whatever was absorbed
+    /// before. The first squeeze performs the first permutation, just like
+    /// every subsequent squeeze.
+    ///
+    /// This is apart from `new` so that the sponge is where it is to stay
+    /// before a secret goes into it. A move could leave a copy behind.
+    pub(crate) fn absorb<P: super::keccak::Parameters<RATE>, const N: usize>(
+        &mut self,
+        msgs: &[[u8; N]; L],
+    ) {
+        const { assert!(N < RATE && L <= LANES8) };
+        self.state.fill(0);
         // `block` holds the last padded input in the clear (e.g. ML-KEM's
         // `sigma || nonce`): wiped before returning.
         let mut block = straumr_base::wipe::Zeroizing::new([0u8; RATE]);
@@ -326,11 +333,9 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
             block[..msg.len()].copy_from_slice(msg);
             super::keccak::pad_block::<P, RATE>(&mut block, msg.len());
             for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
-                me.state[L * i + l] = u64::from_le_bytes(*chunk);
+                self.state[L * i + l] = u64::from_le_bytes(*chunk);
             }
         }
-        drop(block);
-        me
     }
 
     fn permute(&mut self) {
@@ -348,7 +353,7 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
     }
 }
 
-/// Sponges seeded with secret material (ML-KEM's CBD noise) must not leave
+/// Sponges seeded with secret material (noise and masks) must not leave
 /// that material in freed stack/heap.
 impl<K: Permute<L>, const L: usize, const RATE: usize> Drop for KeccakXn<K, L, RATE> {
     fn drop(&mut self) {
@@ -428,7 +433,8 @@ mod tests {
         let rate = RATE;
         let msgs_buf: [[u8; 34]; L] =
             core::array::from_fn(|l| core::array::from_fn(|i| (l * 37 + i) as u8));
-        let mut x = KeccakXn::<_, L, RATE>::new::<P, _>(kernel, &msgs_buf);
+        let mut x = KeccakXn::<_, L, RATE>::new(kernel);
+        x.absorb::<P, _>(&msgs_buf);
         let mut blocks = [[0u8; RATE]; L];
         let mut scalars: [crate::hash::keccak::KeccakReader<RATE>; L] = core::array::from_fn(|l| {
             let mut k = crate::hash::keccak::Keccak::<P, RATE>::new();

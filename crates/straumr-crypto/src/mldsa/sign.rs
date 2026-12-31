@@ -143,6 +143,10 @@ impl PrivateKey {
     }
 }
 
+/// Entries of the matrix that a verification has at a time, if the key is not prepared. They
+/// are 8 KiB, and enough streams at once for every kernel, also where a row has fewer.
+const MATRIX_SLAB: usize = 8;
+
 impl PublicKey {
     /// Verifies a pure ML-DSA signature with the empty context.
     pub fn verify(
@@ -183,29 +187,47 @@ impl PublicKey {
         let t1 = &self.bytes[public.t1];
         let mut h = Shake256::new();
         h.update(mu);
-        let mut entry = Ntt::zero();
+        let mut high = Ntt::zero();
         let mut acc = Acc::zero();
         let mut bytes = [0; W1_MAX_BYTES];
         let packed = &mut bytes[..p.w_bytes()];
-        for (i, row) in t1.as_chunks::<T1_BYTES>().0.iter().enumerate() {
-            for (j, v) in z.iter().enumerate() {
-                sample::matrix(rho, i, j, &mut entry);
-                acc.add(&entry, v);
+        let rows = t1.as_chunks::<T1_BYTES>().0;
+        let count = p.k * p.l;
+        let mut scratch = Vec::new();
+        if self.matrix.is_none() {
+            scratch.resize_with(MATRIX_SLAB, Ntt::zero);
+        }
+        for first in (0..count).step_by(MATRIX_SLAB) {
+            let end = count.min(first + MATRIX_SLAB);
+            let slab = if let Some(matrix) = &self.matrix {
+                &matrix[first..end]
+            } else {
+                let slab = &mut scratch[..end - first];
+                sample::matrix_entries(rho, p, first, slab);
+                &*slab
+            };
+            // A row can begin in one slab and end in the next.
+            for (at, entry) in (first..).zip(slab) {
+                let (i, column) = (at / p.l, at % p.l);
+                acc.add(entry, &z[column]);
+                if column + 1 < p.l {
+                    continue;
+                }
+                // Offset zero unpacks -t1. Its magnitude after shifting is
+                // at most 1023 * 8192 = q-1, within the forward NTT bound.
+                tmp.unpack_negated_t1(&rows[i]);
+                for x in &mut tmp.0 {
+                    *x <<= ROUND_BITS;
+                }
+                high.transform(&tmp);
+                acc.add(&c, &high);
+                acc.invert(&mut tmp);
+                for j in 0..N {
+                    tmp.0[j] = p.use_hint(canonical(tmp.0[j]), hints[i].0[j]);
+                }
+                tmp.pack_w1(packed, p);
+                h.update(packed);
             }
-            // Offset zero unpacks -t1. Its magnitude after shifting is
-            // at most 1023 * 8192 = q-1, within the forward NTT bound.
-            tmp.unpack_negated_t1(row);
-            for x in &mut tmp.0 {
-                *x <<= ROUND_BITS;
-            }
-            entry.transform(&tmp);
-            acc.add(&c, &entry);
-            acc.invert(&mut tmp);
-            for j in 0..N {
-                tmp.0[j] = p.use_hint(canonical(tmp.0[j]), hints[i].0[j]);
-            }
-            tmp.pack_w1(packed, p);
-            h.update(packed);
         }
         let mut check = [0; 64];
         h.finalize_into(&mut check[..p.commitment]);

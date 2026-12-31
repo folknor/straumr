@@ -3,7 +3,7 @@
 -- the public straumr_crypto::mlkem API: keygen (from_seeds, a fresh seed each
 -- time), encapsulate (encapsulate_deterministic, a fresh message each time)
 -- or decapsulate (one ciphertext, checked outside the window to recover the
--- encapsulated secret). ML-KEM is the public caller of the multi-lane
+-- encapsulated secret). ML-KEM expands its keys with the multi-lane
 -- Keccak, so the wall moves with kernel_keccak_widest. Sandy Bridge runs
 -- scalar Keccak because the four-way kernel requires AVX2 and the
 -- eight-way kernel requires AVX-512.

@@ -115,9 +115,11 @@ pub(super) const T1_BYTES: usize = N * T1_BITS / 8;
 pub(super) const T0_BYTES: usize = N * ROUND_BITS / 8;
 pub(super) const W1_MAX_BYTES: usize = scratch_sizes().0;
 pub(super) const Z_MAX_BYTES: usize = scratch_sizes().1;
+/// The longest vector of masks.
+pub(super) const L_MAX: usize = scratch_sizes().2;
 
-const fn scratch_sizes() -> (usize, usize) {
-    let (mut w, mut z) = (0, 0);
+const fn scratch_sizes() -> (usize, usize, usize) {
+    let (mut w, mut z, mut l) = (0, 0, 0);
     let mut sets = ParameterSet::ALL;
     while let [set, rest @ ..] = sets {
         let p = set.params();
@@ -127,9 +129,12 @@ const fn scratch_sizes() -> (usize, usize) {
         if p.z_bytes() > z {
             z = p.z_bytes();
         }
+        if p.l > l {
+            l = p.l;
+        }
         sets = rest;
     }
-    (w, z)
+    (w, z, l)
 }
 
 impl Params {

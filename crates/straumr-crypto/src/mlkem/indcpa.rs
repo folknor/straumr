@@ -19,9 +19,7 @@ use super::Params;
 #[cfg(test)]
 use super::poly::N;
 use super::poly::{self, Ntt, POLYBYTES, Poly, Product};
-#[cfg(test)]
-use super::sampling::gen_matrix_entry;
-use super::sampling::{Orientation, fill_noise, gen_matrix, getnoise};
+use super::sampling::{Orientation, fill_noise, gen_matrix};
 use straumr_base::wipe::Zeroizing;
 
 /// Forward NTT on every component of a module vector.
@@ -67,9 +65,9 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
             let mut input = Zeroizing::new([0u8; 33]);
             input[..32].copy_from_slice(d);
             input[32] = K as u8;
-            let g = Zeroizing::new(crate::hash::sha3_512(&input[..]));
+            let g = <crate::hash::Sha3_512 as crate::hash::Digest>::digest_secret(&input[..]);
             let (rho, sigma) = g.split_first_chunk::<32>().unwrap();
-            fill_noise(sigma.try_into().unwrap(), se.as_flattened_mut());
+            fill_noise(sigma.try_into().unwrap(), se.as_flattened_mut(), None);
             *rho
         };
         // ρ is public: it is serialized into `ek` (FIPS 203 Algorithm 13), so
@@ -119,9 +117,9 @@ impl<const K: usize, const DU: usize, const DV: usize> Params<K, DU, DV> {
         let at = gen_matrix::<K>(&rho, Orientation::Transposed);
 
         let mut noise = Zeroizing::new([[Poly::zero(); K]; 2]);
-        fill_noise(coins, noise.as_flattened_mut());
+        let mut epp = Zeroizing::new(Poly::zero());
+        fill_noise(coins, noise.as_flattened_mut(), Some(&mut epp));
         let [sp, ep] = &mut *noise;
-        let epp = Zeroizing::new(getnoise(coins, (2 * K) as u8));
         let sp = vec_ntt(sp);
 
         // u = NTT⁻¹(Âᵀ ∘ r̂) + e₁.
@@ -185,6 +183,31 @@ mod tests {
 
     use super::super::{MlKem768, MlKem1024};
     use crate::cpu::levels::at_every_level;
+    use crate::hash::batches::tests::expect_both_widths;
+    use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
+
+    /// One matrix entry from a sponge of its own.
+    fn gen_matrix_entry(seed: &[u8; 32], x: u8, y: u8, out: &mut Ntt) {
+        let mut xof = Shake128::new();
+        xof.update(seed);
+        xof.update(&[x, y]);
+        let mut reader = xof.finalize_xof();
+        let mut filled = 0;
+        while filled < N {
+            let mut candidates = [0; 3];
+            reader.read(&mut candidates);
+            filled += poly::rej_uniform(&mut out.c[filled..], &candidates);
+        }
+    }
+
+    /// One noise polynomial from a sponge of its own.
+    fn getnoise(seed: &[u8; 32], nonce: u8) -> Poly {
+        let mut input = [nonce; 33];
+        input[..32].copy_from_slice(seed);
+        let mut bytes = [0; 128];
+        shake256(&input, &mut bytes);
+        poly::cbd2(&bytes)
+    }
 
     // Neither fixture adds error polynomials or compresses coefficients.
     // Both products must therefore agree exactly modulo q.
@@ -271,12 +294,12 @@ mod tests {
             "ML-KEM-768 matrix",
             gen_matrix_matches_scalar_oracle_rank::<3>,
         );
-        expect_keccak(&ran);
+        expect_both_widths(&ran);
         let ran = at_every_level(
             "ML-KEM-1024 matrix",
             gen_matrix_matches_scalar_oracle_rank::<4>,
         );
-        expect_keccak(&ran);
+        expect_both_widths(&ran);
     }
 
     fn gen_matrix_matches_scalar_oracle_rank<const K: usize>() {
@@ -347,29 +370,21 @@ mod tests {
     #[test]
     fn noise_matches_scalar() {
         let ran = at_every_level("ML-KEM noise", || {
-            for count in [6, 8] {
-                let seed = [0x39; 32];
-                let mut out = [Poly::zero(); 8];
-                fill_noise(&seed, &mut out[..count]);
-                for (i, p) in out[..count].iter().enumerate() {
-                    assert_eq!(p.c, getnoise(&seed, i as u8).c);
+            for vectors in [6, 8] {
+                for with_last in [false, true] {
+                    let seed = [0x39; 32];
+                    let mut out = [Poly::zero(); 8];
+                    let mut last = Poly::zero();
+                    fill_noise(&seed, &mut out[..vectors], with_last.then_some(&mut last));
+                    for (i, p) in out[..vectors].iter().enumerate() {
+                        assert_eq!(p.c, getnoise(&seed, i as u8).c);
+                    }
+                    if with_last {
+                        assert_eq!(last.c, getnoise(&seed, vectors as u8).c);
+                    }
                 }
             }
         });
-        expect_keccak(&ran);
-    }
-
-    fn expect_keccak(ran: &crate::cpu::levels::Coverage) {
-        #[cfg(target_arch = "x86_64")]
-        ran.expect(
-            crate::cpu::levels::Level::HASWELL,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
-        )
-        .expect(
-            crate::cpu::levels::Level::AVX512F_ONLY,
-            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX512_KECCAK_P_X8,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = ran;
+        expect_both_widths(&ran);
     }
 }

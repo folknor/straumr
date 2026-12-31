@@ -432,6 +432,35 @@ fn a_signature_takes_one_draw() {
     }
 }
 
+#[test]
+fn a_prepared_key_keeps_one_matrix() {
+    for &set in SETS {
+        let key = PrivateKey::from_seed(set, &[42; 32]);
+        let plain = key.public_key().clone();
+        assert!(plain.matrix.is_none());
+        let prepared = plain.clone().prepared();
+        let matrix = prepared.matrix.as_ref().unwrap();
+        assert_eq!(matrix.len(), key.0.matrix.len());
+        assert!(matrix.iter().zip(&key.0.matrix).all(|(a, b)| a.0 == b.0));
+        assert_eq!(prepared, plain);
+        assert_eq!(prepared.as_bytes(), plain.as_bytes());
+        let again = prepared.clone().prepared();
+        assert!(Arc::ptr_eq(matrix, again.matrix.as_ref().unwrap()));
+
+        // Verification goes by the matrix that is kept, and expands none.
+        let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
+        let sig = crate::signature::Signature(&sig);
+        assert_eq!(prepared.verify(b"", sig), Ok(()));
+        let mut spoilt = prepared.clone();
+        let zeros = matrix.iter().map(|_| Ntt::zero()).collect();
+        spoilt.matrix = Some(Arc::new(zeros));
+        assert_eq!(spoilt.verify(b"", sig), Err(VerifyError::Verification));
+
+        let any = crate::keys::AnyPublicKey::MlDsa(plain).prepared();
+        assert!(matches!(any, crate::keys::AnyPublicKey::MlDsa(key) if key.matrix.is_some()));
+    }
+}
+
 mod interop;
 
 #[test]
@@ -441,9 +470,12 @@ fn small_stack() {
         .spawn(|| {
             let key = PrivateKey::from_seed(SETS[2], &[0; 32]);
             let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
-            key.public_key()
-                .verify(b"", crate::signature::Signature(&sig))
-                .unwrap();
+            let public = key.public_key().clone();
+            for public in [public.clone(), public.prepared()] {
+                public
+                    .verify(b"", crate::signature::Signature(&sig))
+                    .unwrap();
+            }
         })
         .unwrap()
         .join()

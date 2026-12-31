@@ -183,12 +183,22 @@ struct Expansion<'a> {
 }
 
 /// A verification key. Retaining one never retains private key material.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PublicKey {
     set: ParameterSet,
     bytes: Arc<[u8]>,
     tr: [u8; 64],
+    /// The expanded matrix, if [`prepared`](Self::prepared) has made it.
+    matrix: Option<Arc<Vec<Ntt>>>,
 }
+
+/// Whether a key is prepared makes no difference. The set and the bytes determine the rest.
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.set == other.set && self.bytes == other.bytes
+    }
+}
+impl Eq for PublicKey {}
 
 impl core::fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -213,7 +223,20 @@ impl PublicKey {
             set,
             bytes: Arc::from(bytes),
             tr: hash(&[bytes]),
+            matrix: None,
         })
+    }
+    /// Expands the matrix of the key once and keeps it, for a key that verifies many
+    /// signatures. Without this each verification expands it again. It takes 16, 30 or 56 KiB
+    /// for ML-DSA-44, -65 and -87, which clones share. The public key that a [`PrivateKey`]
+    /// gives is not prepared.
+    #[must_use]
+    pub fn prepared(mut self) -> Self {
+        if self.matrix.is_none() {
+            let p = self.set.params();
+            self.matrix = Some(Arc::new(sample::matrix(&self.bytes[p.public().rho], p)));
+        }
+        self
     }
     /// Parameter set bound to this key.
     pub fn parameter_set(&self) -> ParameterSet {
@@ -279,13 +302,7 @@ impl PrivateKey {
         )]
         shake(&[&seed[..], &[p.k as u8, p.l as u8]], &mut material[..]);
         let mut noise = vector(p.k + p.l, Poly::zero);
-        for (i, v) in noise.iter_mut().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the noise vector has k + l entries, at most 15"
-            )]
-            sample::noise(&material[32..96], p.eta, i as u16, v);
-        }
+        sample::noise(material[32..96].try_into().unwrap(), p.eta, &mut noise);
         let (s1, s2) = noise.split_at(p.l);
         Self::prepare(
             set,
@@ -404,8 +421,7 @@ impl PrivateKey {
         pk[public_fields.rho].copy_from_slice(rho);
         let packed_high = &mut pk[public_fields.t1];
         let packed_low = &mut expanded[fields.low];
-        let mut matrix = Vec::with_capacity(p.k * p.l);
-        matrix.resize_with(p.k * p.l, Ntt::zero);
+        let matrix = sample::matrix(rho, p);
         let mut s1 = vector(p.l, Ntt::zero);
         let mut s2 = vector(p.k, Ntt::zero);
         let mut t0 = vector(p.k, Ntt::zero);
@@ -419,10 +435,7 @@ impl PrivateKey {
         let mut acc = Zeroizing::new(Acc::zero());
         let mut low = Zeroizing::new(Poly::zero());
         let mut high = Poly::zero();
-        for (i, row) in matrix.chunks_exact_mut(p.l).enumerate() {
-            for (j, a) in row.iter_mut().enumerate() {
-                sample::matrix(rho, i, j, a);
-            }
+        for (i, row) in matrix.chunks_exact(p.l).enumerate() {
             acc.row(row, &s1);
             acc.invert(&mut low);
             for j in 0..N {

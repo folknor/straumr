@@ -118,6 +118,16 @@ impl AnyPublicKey {
         };
         spki(algorithm, &self.bits())
     }
+    /// Does ahead what each verification with the key would do again, for a key that verifies
+    /// many signatures, such as that of an authority. Only ML-DSA has such work, see
+    /// [`PublicKey::prepared`] for the memory it takes. Other keys stay as they are.
+    #[must_use]
+    pub fn prepared(self) -> Self {
+        match self {
+            Self::MlDsa(k) => Self::MlDsa(k.prepared()),
+            Self::Rsa(_) | Self::RsaPss(..) | Self::Ecdsa(_) | Self::X25519(_) => self,
+        }
+    }
     fn bits(&self) -> Vec<u8> {
         match self {
             Self::Rsa(k) | Self::RsaPss(k, _) => k.to_pkcs1_der(),

@@ -80,9 +80,10 @@ fn fixture_failures_name_operation_and_path() {
 fn level_answers() {
     let sample = SAMPLE.load();
     assert_eq!(sample.counts.iter().flatten().sum::<usize>(), 45);
-    crate::cpu::levels::at_every_level("ML-DSA", || {
+    let ran = crate::cpu::levels::at_every_level("ML-DSA", || {
         run(&sample, 0, 1);
     });
+    crate::hash::batches::tests::expect_both_widths(&ran);
 }
 
 /// How many tests share the full set, since it takes a slow host too long for one.
@@ -315,6 +316,8 @@ fn run(corpus: &Corpus, part: usize, parts: usize) {
             );
         }
         let result = public.verify_mu(&representative, sig);
+        let prepared = public.prepared().verify_mu(&representative, sig);
+        assert_eq!(prepared, result, "{id:?}");
         match want {
             0 => assert_eq!(result, Ok(()), "{id:?}"),
             1 => assert!(result.is_err(), "{id:?}"),
