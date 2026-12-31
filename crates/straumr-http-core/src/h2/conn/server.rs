@@ -260,7 +260,9 @@ impl OversizedHead {
 // The public Sealed trait exposes this associated type through Role.
 pub struct ServerStream {
     last_output_end: OutputEnd,
-    body_left: u64,
+    /// What the body may still have. None once it had more, for good: what is
+    /// left out makes it no body, however it ends.
+    body_left: Option<u64>,
     timeout: Option<straumr_time::Timeout>,
     priority: PriorityParams,
     request: RequestState,
@@ -374,13 +376,10 @@ impl sealed::Sealed for Server {
         }
     }
     fn over_body(state: &mut ServerStream, n: usize) -> bool {
-        if let Some(left) = state.body_left.checked_sub(n as u64) {
-            state.body_left = left;
-            false
-        } else {
-            state.body_left = 0;
-            true
-        }
+        state.body_left = state
+            .body_left
+            .and_then(|left| left.checked_sub(n as u64));
+        state.body_left.is_none()
     }
     fn accepts_push() -> bool {
         true
@@ -535,8 +534,14 @@ impl Connection<Server> {
             {
                 return self.reset_for_peer(stream, error, end_stream);
             }
+            // Trailers say that the body is complete, and this one is not.
+            let step = if s.role.body_left.is_some() {
+                Step::Trailers(stream)
+            } else {
+                Step::BodyTooLarge(stream, end_stream)
+            };
             self.end_peer(stream);
-            return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
+            return Ok((step, Paid::by(Bound::Stream)));
         }
         self.side.last_peer_stream = Some(ClientId::checked(stream));
         let pending = self.side.pending_priority.remove(&id);
@@ -620,7 +625,7 @@ impl Connection<Server> {
         let s = self.opening_stream(
             ServerStream {
                 last_output_end: OutputEnd::default(),
-                body_left: self.limits.max_body().0,
+                body_left: Some(self.limits.max_body().0),
                 timeout: None,
                 priority,
                 request: state,

@@ -217,7 +217,12 @@ fn expand_data(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn h2_server(data: &[u8], marks: &mut Marks) {
-    let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
+    // Short enough for an input to go over it.
+    let limits = straumr_http_core::Limits::new().with_max_body(straumr_http_core::BodyLimit(16));
+    let config = conn::Config::new()
+        .connect_protocol(true)
+        .message_limits(limits);
+    let mut s = ServerConn::new(config);
     assert_eq!(s.feed(H2_PREFACE), H2_PREFACE.len());
     let (peer, mut sent) = (peer_of(data), Vec::new());
     let failed = serve(&mut s, data, &peer, &mut sent, marks);
@@ -226,7 +231,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
     for (stream, fields, body) in sent.messages() {
         let whole: &[u8] = match fields[..] {
             [(b":status", b"200")] => b"hello",
-            [(b":status", b"414" | b"431")] => b"no",
+            [(b":status", b"413" | b"414" | b"431")] => b"no",
             _ => panic!("another head than was given on {stream}"),
         };
         assert!(whole.starts_with(body), "another body than was given");
@@ -265,7 +270,7 @@ fn serve(
                         let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let status = oversized.over().status().as_status();
-                        assert!(matches!(status.as_u16(), 414 | 431));
+                        assert!(matches!(status.as_u16(), 413 | 414 | 431));
                         let refused = s.send_headers(
                             stream,
                             straumr_http_core::status::OK,
@@ -328,6 +333,7 @@ fn serve(
                             marks.reached("data");
                         }
                     }
+                    Event::BodyTooLarge { .. } => marks.reached("excess"),
                     _ => {}
                 }
             }
@@ -454,6 +460,27 @@ fn h2_requests() -> Vec<Seed> {
                 wire::built(wire::DATA, wire::END_STREAM, 1, b"hello"),
             ]),
             &["request", "data"],
+        ),
+        Seed::new(
+            "a body over the limit",
+            h2_script(&[
+                wire::built(wire::HEADERS, wire::END_HEADERS, 1, post),
+                wire::built(wire::DATA, 0, 1, b"hello"),
+                wire::built(wire::DATA, 0, 1, &[b'x'; 17]),
+                wire::built(wire::DATA, wire::END_STREAM, 1, b""),
+            ]),
+            &["request", "data", "excess"],
+        ),
+        Seed::new(
+            "a declared length over the limit",
+            h2_script(&[wire::built(
+                wire::HEADERS,
+                wire::END_HEADERS,
+                1,
+                // An index for the name of content-length.
+                &[&post[..], b"\x5c\x0217"].concat(),
+            )]),
+            &["oversized"],
         ),
         Seed::new(
             "large fields",

@@ -25,6 +25,8 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-http-core**: `h2::conn::ReceivedRequest::forward` leaves out `proxy-authorization` and `trailer`, as forwarding to HTTP/1.1 does. The
   credential for this proxy went on to the next hop. It also drops a `100-continue` from a request without content, which
   the client then refused to send.
+- **straumr-http-core**: The end of an HTTP/2 request body that went over `Limits::max_body` comes as `Event::BodyTooLarge` too. As an
+  empty `Event::Data` or as `Event::Trailers` it said that what had been handed out was the whole body.
 - **straumr-http-core**: HPACK decodes Huffman strings of ASCII in 60 to 75% of the time. A name from the dynamic
   table is borrowed once, where it was looked up to three times.
 - **straumr-sftp**: `download_file` cuts a local file only if it is longer than the checkpoint. It cut one that it had

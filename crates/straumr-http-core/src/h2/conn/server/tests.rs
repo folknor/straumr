@@ -2645,6 +2645,49 @@ fn the_engine_refuses_declared_and_accumulated_excess_without_losing_framing() {
     );
 }
 
+/// Its beginning was handed out, so an end that looks like any other would pass
+/// it off as the whole.
+#[test]
+fn a_body_over_the_limit_is_never_said_to_be_complete() {
+    let limit = crate::BodyLimit(3);
+    let config = ServerConfig::new().message_limits(Limits::new().with_max_body(limit));
+    for trailers in [false, true] {
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        // One byte would still fit after the excess, had it not been left out.
+        c.post(1, &[])
+            .data(1, b"ab", false)
+            .data(1, b"cd", false)
+            .data(1, b"e", false);
+        if trailers {
+            c.headers(1, &[(b"x-sum", b"1")], true);
+        } else {
+            c.data(1, b"", true);
+        }
+        let events = run(&mut conn, &c.take());
+        assert!(
+            matches!(&events[..], [
+                Ev::Request { stream: 1, .. },
+                Ev::Data { stream: 1, data, end: false },
+                Ev::Excess(1, _, false),
+                Ev::Excess(1, _, false),
+                Ev::Excess(1, _, true),
+            ] if data == b"ab"),
+            "{events:?}"
+        );
+        assert_eq!(
+            conn.send_headers(
+                sid(1),
+                crate::status::CONTENT_TOO_LARGE,
+                &[],
+                AfterHeaders::End
+            ),
+            Ok(ResponsePlan::Ended)
+        );
+        assert_eq!(conn.open_streams(), 0);
+    }
+}
+
 #[test]
 fn a_retained_job_holds_one_slot_through_the_last_write_and_a_late_reset() {
     let (mut conn, _) = open(ServerConfig::new().try_max_concurrent_streams(1).unwrap());

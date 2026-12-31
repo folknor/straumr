@@ -79,6 +79,10 @@ pub enum Event<'a> {
     },
     /// Request DATA exceeded the body limit. The offending bytes were
     /// discarded. The stream is still available for a 413 response.
+    ///
+    /// Whatever follows of the body comes as this event again, and so does its
+    /// end, with or without trailers. Neither [`Event::Data`] nor
+    /// [`Event::Trailers`] ever says that such a body is complete.
     BodyTooLarge {
         stream: StreamId,
         limit: crate::BodyLimit,
