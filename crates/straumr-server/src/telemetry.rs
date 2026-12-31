@@ -68,6 +68,14 @@ straumr_diagnostics::events! {Event {
         if survivors == 0 { Debug } else { Warn },
         server.map(Subject::Server),
     ),
+    /// The channel for the events of a server was full, so its reader has missed some. Told
+    /// for the first one, and then each time that their number has doubled.
+    ServerEventsDropped {
+        server: Option<ServerId>,
+        /// So many were lost for that reason, by this server, or by the one `EventSink` and its
+        /// clones if there is no server.
+        total: u64,
+    } => Meta::new(Warn, server.map(Subject::Server)),
     ServerFailed {
         stream: Option<straumr_base::StreamId>,
         connection: ServerConnection,

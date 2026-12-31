@@ -35,22 +35,19 @@ static TROUBLE: OnceLock<Event> = OnceLock::new();
 
 fn hear(event: EventRef<'_>) {
     use straumr_server::telemetry::Event as Server;
-    if event == straumr_crypto::telemetry::Event::RsaBlindingCacheBusy
-        || event
-            .get::<straumr_diagnostics::ReportsOmitted>()
-            .is_some_and(|r| r.source == "listener")
-    {
+    // Of an RSA key that two handshakes have at once.
+    if event == straumr_crypto::telemetry::Event::RsaBlindingCacheBusy {
         return;
     }
     match event.get() {
         Some(Server::ServerEvicted { .. }) => {
             EVICTED.fetch_add(1, Relaxed);
         }
-        // The last is of an RSA key that two handshakes have at once.
         Some(
             Server::ServerListening { .. }
             | Server::ServerAccepted { .. }
             | Server::ServerTlsEstablished { .. }
+            | Server::ServerEventsDropped { .. }
             | Server::ServerStopping { forced: false, .. }
             | Server::ServerDrained { survivors: 0, .. },
         ) => {}

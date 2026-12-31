@@ -27,7 +27,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::SyncSender,
+        mpsc::{SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
@@ -614,7 +614,10 @@ pub(crate) struct Counts {
     pub refused: AtomicU64,
     /// Events that got nowhere, for whatever reason.
     pub dropped: AtomicU64,
-
+    /// Those of them that found the channel full. This has to be a count of its own: a
+    /// receiver can leave between a send that finds no room and its counting, and others that
+    /// find nobody there would take the first number from it.
+    full: AtomicU64,
     /// Both numbers of [`Connections`] in one, so that they are of the same moment.
     connections: AtomicU64,
 }
@@ -715,30 +718,38 @@ fn count(counter: &AtomicU64) -> u64 {
 }
 
 type Channel = SyncSender<ListenerEvent>;
-/// Delivery must wait until the caller releases its locks.
+/// The channel was full, and it is time to say so.
 #[must_use]
-pub(crate) struct Loss(straumr_diagnostics::ReportsOmitted);
+pub(crate) struct Loss {
+    server: Option<straumr_base::ids::ServerId>,
+    total: u64,
+}
 impl Loss {
+    /// This can run a logger of the application's, so not under a lock.
     pub fn report(self) {
-        straumr_diagnostics::report!(self.0);
+        let Self { server, total } = self;
+        straumr_diagnostics::report!(crate::telemetry::Event::ServerEventsDropped {
+            server,
+            total
+        });
     }
 }
-/// Keep the accepted prefix. A closed receiver is counted in the server
-/// statistics but is the application's choice, not overflow.
+/// A receiver that is slow or gone loses it. That it is slow is told for the first loss, and
+/// then each time that their number has doubled: whoever falls behind for good is told of it
+/// a few times and not with every event. That it is gone is the application's own doing, and
+/// told would be a warning at the end of nearly every server.
 fn send(channel: &Channel, counts: Option<&Counts>, event: ListenerEvent) -> Option<Loss> {
-    use straumr_diagnostics::{
-        EventSubject,
-        queue::{self, Refusal},
+    let refused = channel.try_send(event).err()?;
+    let counts = counts?;
+    count(&counts.dropped);
+    let TrySendError::Full(_) = refused else {
+        return None;
     };
-    let subject = counts
-        .and_then(|counts| counts.server)
-        .map(EventSubject::Server);
-    let refused = queue::try_send(channel, event, "listener", subject).err()?;
-    count(&counts?.dropped);
-    match refused {
-        Refusal::Full(loss) => Some(Loss(loss)),
-        Refusal::Closed => None,
-    }
+    let total = count(&counts.full);
+    total.is_power_of_two().then_some(Loss {
+        server: counts.server,
+        total,
+    })
 }
 /// Where a driver of a single connection, such as
 /// [`blocking::serve_connection`](crate::blocking::serve_connection), reports
@@ -1078,7 +1089,7 @@ fn fatal_accept_keeps_listener_and_kind() {
 
 /// However many find nobody there first, a loss by a full channel is the first of its kind.
 #[test]
-fn a_full_channel_is_told_for_each_loss_and_one_without_a_reader_never() {
+fn a_full_channel_is_told_at_each_doubling_and_one_without_a_reader_never() {
     let counts = Counts::of_server();
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let (gone, _) = std::sync::mpsc::sync_channel(1);
@@ -1087,17 +1098,12 @@ fn a_full_channel_is_told_for_each_loss_and_one_without_a_reader_never() {
     for _ in 0..9 {
         assert!(send(&gone, Some(&counts), event()).is_none());
         if let Some(loss) = send(&tx, Some(&counts), event()) {
-            assert_eq!(
-                loss.0.subject,
-                counts
-                    .server()
-                    .map(straumr_diagnostics::EventSubject::Server)
-            );
-            told.push(loss.0.count);
+            assert_eq!(loss.server, counts.server());
+            told.push(loss.total);
         }
     }
     drop(rx);
-    assert_eq!(told, [1; 9]);
+    assert_eq!(told, [1, 2, 4, 8]);
     assert_eq!(counts.dropped.load(Ordering::Relaxed), 18);
 }
 

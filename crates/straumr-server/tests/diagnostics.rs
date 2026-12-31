@@ -242,19 +242,14 @@ fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
     }
     assert_eq!(stop.stats().dropped_events(), 5);
     let server = stop.stats().server();
-    let told: Vec<_> = process_events::snapshot()
-        .iter()
-        .filter_map(straumr_diagnostics::Event::get::<straumr_diagnostics::ReportsOmitted>)
-        .collect();
-    assert_eq!(
-        told,
-        [straumr_diagnostics::ReportsOmitted {
-            source: "listener",
-            subject: server.map(straumr_diagnostics::EventSubject::Server),
-            count: 1,
-            level: straumr_diagnostics::Level::Warn,
-        }; 5]
-    );
+    let told = seen(|event| match event {
+        Event::ServerEventsDropped { server: of, total } if of == server => {
+            assert_eq!(event.level(), straumr_diagnostics::Level::Warn);
+            Some(total)
+        }
+        _ => None,
+    });
+    assert_eq!(told, [1, 2, 4]);
     let panicked = seen(|event| match event {
         Event::ServerPanicked { connection, .. } if connection.server == server => {
             Some(connection.listener.0)
