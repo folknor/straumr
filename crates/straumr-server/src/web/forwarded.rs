@@ -3,52 +3,7 @@ use crate::RequestMessage;
 use std::net::{IpAddr, Ipv6Addr};
 use straumr_http_core::grammar::{is_ows, is_token};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Forwarding {
-    XForwardedFor,
-    RealIp,
-    Forwarded,
-}
-/// Why there is no client address to trust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WalkProblem {
-    /// A trusted proxy has not sent the header.
-    Missing,
-    /// The header is not of its form, or names no address.
-    Malformed,
-    /// There are more trusted proxies than the limit.
-    TooManyHops,
-}
-impl std::fmt::Display for WalkProblem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Missing => "a trusted proxy sent no forwarding header",
-            Self::Malformed => "the forwarding header is malformed",
-            Self::TooManyHops => "the forwarding header has too many hops",
-        })
-    }
-}
-impl std::error::Error for WalkProblem where Self: Send + Sync + 'static {}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WalkError {
-    pub field: Forwarding,
-    pub max_hops: usize,
-    pub problem: WalkProblem,
-}
-impl std::fmt::Display for WalkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} ({} with a limit of {} hops)",
-            self.problem,
-            self.field.rule().name,
-            self.max_hops
-        )
-    }
-}
-impl std::error::Error for WalkError where Self: Send + Sync + 'static {}
-
+pub use crate::issues::{Forwarding, WalkError, WalkProblem};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Peer,
@@ -60,7 +15,6 @@ pub struct ClientAddress {
     pub origin: Origin,
 }
 struct Rule {
-    name: &'static str,
     singleton: bool,
     quoted: bool,
     parse: fn(&[u8]) -> Result<IpAddr, WalkProblem>,
@@ -69,19 +23,16 @@ impl Forwarding {
     fn rule(self) -> Rule {
         match self {
             Self::XForwardedFor => Rule {
-                name: "x-forwarded-for",
                 singleton: false,
                 quoted: false,
                 parse: parse_xff_entry,
             },
             Self::RealIp => Rule {
-                name: "x-real-ip",
                 singleton: true,
                 quoted: false,
                 parse: parse_xff_entry,
             },
             Self::Forwarded => Rule {
-                name: "forwarded",
                 singleton: false,
                 quoted: true,
                 parse: parse_forwarded_element,
@@ -125,7 +76,7 @@ impl<F: Fn(IpAddr) -> bool> Policy<F> {
     }
     fn walk(&self, h: &RequestMessage<'_>) -> Result<ClientAddress, WalkProblem> {
         let rule = self.field.rule();
-        let lines: Vec<_> = h.header_all(rule.name).collect();
+        let lines: Vec<_> = h.header_all(self.field.name()).collect();
         if lines.is_empty() {
             return Err(WalkProblem::Missing);
         }

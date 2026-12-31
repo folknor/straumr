@@ -70,7 +70,7 @@ REQUIRED = {
         "straumr-crypto cpu::tests::build_stays_within_sandy_bridge",
         "straumr-tls::system http::system_ureq_hostname_exemption",
         # epoll here.
-        "straumr-server web::park::tests::native_backend",
+        "straumr-server streaming::park::tests::backends::native_backend",
         "straumr-sftp::suite openssh::a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + PEERS + VERIFIERS + [
@@ -84,8 +84,8 @@ REQUIRED = {
         "straumr-crypto hash::sha512_arm::tests::instructions_match_the_model_and_the_standard",
         "straumr-crypto hash::sha512::tests::every_kernel_matches_the_textbook_loop",
         "straumr-crypto hash::sha512::tests::dispatched_digest_at_every_level",
-        "straumr-server web::park::tests::native_backend",
-        "straumr-server web::park::tests::parks_expires_notifies_and_stops",
+        "straumr-server streaming::park::tests::backends::native_backend",
+        "straumr-server streaming::park::tests::parks_expires_notifies_and_stops",
     ],
     "win32": EVERYWHERE + VERIFIERS + [
         "straumr-sftp::suite windows_openssh::closed_proxy_is_a_connection_failure",

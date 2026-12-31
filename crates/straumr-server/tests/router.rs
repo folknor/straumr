@@ -1,3 +1,4 @@
+#![cfg(feature = "web")]
 use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_server::router::{Capture, Router};
 

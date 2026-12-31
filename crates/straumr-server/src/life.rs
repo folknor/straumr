@@ -12,7 +12,7 @@ use crate::{
 #[cfg(all(feature = "web", feature = "tokio"))]
 use crate::{
     admission::{Hall, Seat},
-    web::runtime::Tokio,
+    streaming::runtime::Tokio,
 };
 use std::sync::Arc;
 use straumr_base::time::{Clock, Deadline, Reading};

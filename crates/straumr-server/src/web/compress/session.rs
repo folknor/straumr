@@ -36,25 +36,7 @@ impl Codec {
         }
     }
 }
-/// The Zstandard encoder neither consumed input nor produced output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZstdStalled(pub EncoderOperation);
-impl std::fmt::Display for ZstdStalled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Zstandard encoder stalled during {:?}", self.0)
-    }
-}
-impl std::error::Error for ZstdStalled where Self: Send + Sync + 'static {}
-
-/// What comes behind the bytes that an encoder is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EncoderOperation {
-    More,
-    /// Nothing for now, so all that there was has to come out.
-    Flush,
-    End,
-}
-
+pub use crate::issues::{EncoderOperation, ZstdStalled};
 /// What a reply is encoded with. The encoder itself is taken where the body
 /// starts, which may be another thread, or never.
 #[derive(Clone, Copy)]

@@ -1,6 +1,5 @@
 //! Authentication and cookie helpers.
 use crate::RequestMessage;
-use std::io;
 use straumr_base::base64;
 use straumr_base::wipe::Zeroizing;
 use straumr_crypto::ct::ConstantTimeEq;
@@ -160,25 +159,10 @@ pub fn cookie<'a>(h: &RequestMessage<'a>, key: &str) -> Result<Option<&'a str>, 
     value.map(Some).ok_or(Malformed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CookieError {
-    InvalidName,
-    InvalidValue,
-    SecureRequired,
-}
-impl std::fmt::Display for CookieError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::InvalidName => "cookie name must be a token",
-            Self::InvalidValue => "cookie value contains a forbidden byte",
-            Self::SecureRequired => "cookie prefix requires secure transport",
-        })
-    }
-}
-impl std::error::Error for CookieError where Self: Send + Sync + 'static {}
-impl From<CookieError> for io::Error {
+pub use crate::issues::CookieError;
+impl From<CookieError> for std::io::Error {
     fn from(error: CookieError) -> Self {
-        Self::new(io::ErrorKind::InvalidData, error)
+        Self::new(std::io::ErrorKind::InvalidData, error)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

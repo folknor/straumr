@@ -52,19 +52,36 @@ pub use straumr_http_core::{
     LimitKind, Limits, Method, OverLimit, OwnedRequestHead, RefusalStatus, RequestHead,
     RequestMessage, Response, Setting, UsageError, Version,
 };
-use straumr_http_core::{
-    BodyPlan, HttpDate, MethodSet, PreparedResponse, Progress, ServerConn, ServerEvent,
-};
+use straumr_http_core::{BodyPlan, HttpDate, PreparedResponse, Progress, ServerConn, ServerEvent};
 #[cfg(feature = "web")]
-use straumr_http_core::{BodyToken, OutgoingBody};
+use straumr_http_core::{BodyToken, MethodSet, OutgoingBody};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("straumr-server requires Unix or Windows sockets");
 
 pub mod blocking;
+#[cfg(feature = "web")]
+mod content;
 mod events;
 mod exchange;
 mod failure;
+#[cfg(feature = "web")]
+mod issues;
+#[cfg(feature = "web")]
+pub use content::FieldError;
+#[cfg(feature = "json")]
+pub use content::JsonPosition;
+#[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+pub use content::{BodyFormat, DeclarationError};
+#[cfg(any(
+    feature = "json",
+    feature = "form",
+    feature = "multipart",
+    feature = "extract"
+))]
+pub use content::{ContentError, Format};
+#[cfg(feature = "multipart")]
+pub use content::{MultipartLimit, MultipartProblem};
 mod goodbye;
 mod life;
 mod locks;
@@ -88,9 +105,8 @@ pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "h2")]
 pub use failure::Http2Error;
 pub use failure::{
-    BodyError, BodyFormat, Cancelled, ConnectionError, ContentError, DeclarationError,
-    FailureCause, FieldError, Format, JsonPosition, ListenerError, ListenerOperation,
-    MultipartLimit, MultipartProblem, Phase, UploadLimit,
+    BodyError, Cancelled, ConnectionError, FailureCause, ListenerError, ListenerOperation, Phase,
+    UploadLimit,
 };
 #[cfg(feature = "web")]
 pub use failure::{DriverFault, Silent};
@@ -102,6 +118,7 @@ pub use stop::{StopSource, StopToken, Stopped};
 /// [`Http2Error`].
 #[cfg(feature = "h2")]
 pub use straumr_http_core::h2;
+#[cfg(feature = "web")]
 pub mod router;
 mod threads;
 
@@ -134,6 +151,8 @@ const _: () = {
     }
 };
 
+#[cfg(feature = "web")]
+mod streaming;
 #[cfg(feature = "stub")]
 pub mod stub;
 #[cfg(feature = "tls")]

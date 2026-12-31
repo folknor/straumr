@@ -589,7 +589,7 @@ In the web layer the 503 for it is made in one place (`From<Refusal> for Reply`)
 the reply. `Refusal::of` is the one that recognises it in an `io::Error`, and an upload that found no thread
 (`BodyError::NoThread`) is one too. `Next::run` tells the listener, before a layer can put something else in its place, and
 the driver does where a body has no worker by the time its head should go out. Both go by the state
-of the request that the driver has made (`UploadState::claim_refusal`), so that a request is told
+of the request that the driver has made (`Reports::claim_refusal`), so that a request is told
 once and with the first reason, whatever layers do about it, and one that no driver has made not
 at all. A refused stream never becomes a request, and is told by its connection. That the
 system gives no thread is told by the pool that wanted it, once for each time that this begins, and

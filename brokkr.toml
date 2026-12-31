@@ -195,7 +195,7 @@ skip = [
     # straumr-http
     "body::", "decode::", "offload::", "resume::", "scheduler::", "socket::", "tls::roots::",
     # straumr-server
-    "admission::", "coding::", "router::", "stub::", "web::compress::", "web::concurrency::", "web::park::",
+    "admission::", "coding::", "router::", "stub::", "web::compress::", "streaming::concurrency::", "streaming::park::",
 ]
 parallel = { budget = 32 }
 
@@ -1838,14 +1838,27 @@ region = "code"
 test_code = "skip"
 message = "give the default a name in the tuning.rs of the crate"
 
+# Reject qualified, grouped and renamed imports alike, including
+# use super::{web as framework}; and use crate::router::Router;
+[[textlint]]
+name = "server-application-boundary"
+pattern = '\b(?:web|router)\b'
+paths = ["crates/straumr-server/src/**/*.rs"]
+exclude = ["crates/straumr-server/src/web.rs", "crates/straumr-server/src/web/**/*.rs", "crates/straumr-server/src/router.rs", "crates/straumr-server/src/router/**/*.rs"]
+except = ['^pub mod (?:web|router);$']
+region = "code"
+test_code = "skip"
+require_live_paths = true
+message = "connection code must use the streaming service contract and cannot depend on the application or router"
+
 # A 503 for want of a worker or a place has to say so to the listener and to layers.
 # `From<Refusal> for Reply` keeps the reason, and `Reply::late` is about time.
 [[textlint]]
 name = "server-capacity-answer-owner"
 pattern = '\b(?:SERVICE_UNAVAILABLE|NO_CAPACITY)\b'
 require_live_paths = true
-paths = ["crates/straumr-server/src/web/**/*.rs"]
-exclude = ["crates/straumr-server/src/web/refusal.rs", "crates/straumr-server/src/web/reply.rs"]
+paths = ["crates/straumr-server/src/web/**/*.rs", "crates/straumr-server/src/streaming/**/*.rs"]
+exclude = ["crates/straumr-server/src/streaming/refusal.rs", "crates/straumr-server/src/streaming/reply.rs"]
 region = "code"
 test_code = "skip"
 message = "make the reply from a Refusal, which keeps the reason, or return the NoWorker or NoPlace"
@@ -1872,10 +1885,10 @@ name = "source-silence-owner"
 pattern = '\.(?:silence|heartbeat)\b'
 require_live_paths = true
 paths = ["crates/straumr-server/src/**/*.rs"]
-exclude = ["crates/straumr-server/src/web/quiet.rs"]
+exclude = ["crates/straumr-server/src/streaming/quiet.rs"]
 region = "code"
 test_code = "skip"
-message = "read the source through Patience and Quiet of web/quiet.rs"
+message = "read the source through Patience and Quiet of streaming/quiet.rs"
 
 # The values that HTTP/2 gives a connection before any SETTINGS. In these files
 # either number is nearly always one of them.
@@ -1883,7 +1896,7 @@ message = "read the source through Patience and Quiet of web/quiet.rs"
 name = "http2-initial-values-owner"
 pattern = '\b(?:65_?535|4_?096)(?:[iu](?:8|16|32|64|128|size))?\b'
 require_live_paths = true
-paths = ["crates/straumr-http-core/src/h2/**/*.rs", "crates/straumr-http/src/client.rs", "crates/straumr-http/src/limits.rs", "crates/straumr-http/src/session/http2.rs", "crates/straumr-server/src/web/h2.rs", "crates/straumr-server/src/web/h2/**/*.rs"]
+paths = ["crates/straumr-http-core/src/h2/**/*.rs", "crates/straumr-http/src/client.rs", "crates/straumr-http/src/limits.rs", "crates/straumr-http/src/session/http2.rs", "crates/straumr-server/src/streaming/h2.rs", "crates/straumr-server/src/streaming/h2/**/*.rs"]
 exclude = ["crates/straumr-http-core/src/h2/frame/mod.rs"]
 region = "code"
 test_code = "skip"

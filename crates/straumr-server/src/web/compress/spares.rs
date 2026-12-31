@@ -7,7 +7,7 @@ use super::deflate::Deflater;
 use crate::web::{Concurrency, NoPlace, Place};
 use crate::{
     locks::EncodersLock,
-    tuning::web::{SPARE_CHARGE, SPARE_ENCODERS},
+    tuning::streaming::{SPARE_CHARGE, SPARE_ENCODERS},
 };
 use std::{
     collections::VecDeque,
@@ -290,7 +290,7 @@ mod tests {
     /// after a long body as well.
     #[test]
     fn the_default_pool_has_room_for_one_of_each_kind() {
-        let level = mzstd::Level::try_from(crate::tuning::web::DEFAULT_ZSTD_LEVEL).unwrap();
+        let level = mzstd::Level::try_from(crate::tuning::streaming::DEFAULT_ZSTD_LEVEL).unwrap();
         let mut enc = EncoderPool::default()
             .zstd(level)
             .unwrap()

@@ -58,7 +58,7 @@ struct Wire {
     closing: bool,
     /// Where the output of a parked session goes.
     #[cfg(feature = "web")]
-    outbox: Option<Arc<crate::web::outbox::Outbox>>,
+    outbox: Option<Arc<crate::streaming::outbox::Outbox>>,
 }
 
 impl Wire {
@@ -550,7 +550,7 @@ impl Channel {
     }
 
     #[cfg(feature = "web")]
-    pub(crate) fn queue(&mut self, outbox: Arc<crate::web::outbox::Outbox>) {
+    pub(crate) fn queue(&mut self, outbox: Arc<crate::streaming::outbox::Outbox>) {
         self.tls.get_mut().outbox = Some(outbox);
     }
 

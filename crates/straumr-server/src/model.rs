@@ -80,6 +80,7 @@ pub enum ServerIdentityStage {
 /// What a server had too little of for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg(feature = "web")]
 pub enum ServerRefusal {
     /// As many workers run as the application allows.
     Workers,

@@ -2,6 +2,13 @@
 //! answer travels beside the error to whoever reports it: neither the kind of
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
+#[cfg(any(
+    feature = "json",
+    feature = "form",
+    feature = "multipart",
+    feature = "extract"
+))]
+use crate::content::*;
 pub use crate::model::ServerPhase as Phase;
 use crate::time::{Budget, Halt, Transfer};
 use crate::{FinalStatus, HttpRule};
@@ -15,7 +22,7 @@ use straumr_http_core::h2::conn::{ConnError, Rejection, ResetCause};
 /// [`io::Error`] that reading a `web::Body` gives, see [`of`](Self::of), and a body
 /// that has failed fails the same way again.
 ///
-/// As a reply it gives its [`status`](Self::status). [`NoThread`](Self::NoThread) is no failure of
+/// As a reply it gives its [`status`](Self::status). `NoThread` is no failure of
 /// the request there but a `web::Refusal`.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -28,21 +35,30 @@ pub enum BodyError {
     /// or a cap passed to an individual reader.
     TooLarge,
     /// The one-based part being read, or zero before the first delimiter.
+    #[cfg(feature = "multipart")]
     MultipartLimit { part: usize, limit: MultipartLimit },
     /// A wire limit, a violation of HTTP, or a premature end of input.
     Peer(HttpRule),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
     UnsupportedType(DeclarationError),
     /// The `content-encoding` of the request names a coding, such as gzip. This server decodes
     /// none, so whoever took the bytes for the content would get it wrong. Nothing was read for
     /// that. See `web::Route::any_content_coding`.
+    #[cfg(feature = "web")]
     UnsupportedCoding,
     /// It is not what the handler asked for. JSON and forms are judged once
     /// all of it is there, and a multipart form as it comes. The error says whether it was
     /// [malformed](ContentError::is_malformed). A query or a path that is not what the
     /// handler asked for turns into this as well, on its way to a reply.
+    #[cfg(any(
+        feature = "json",
+        feature = "form",
+        feature = "multipart",
+        feature = "extract"
+    ))]
     Content(ContentError),
     /// The connection failed, or on HTTP/2 the stream of this request did, while
     /// the connection can go on. The source says which.
@@ -50,8 +66,10 @@ pub enum BodyError {
     /// This server does not hand it out: the request was refused at its head,
     /// or its reply is over since, sent or broken off. Or the application has
     /// taken it already, as `web::Request::json` does. The client is not at fault.
+    #[cfg(feature = "web")]
     Unavailable,
     /// The system gave this server no thread to wait for the client on.
+    #[cfg(feature = "web")]
     NoThread(Arc<io::Error>),
     /// This server lost track of the upload, through a panic in a read for one.
     Invariant,
@@ -69,170 +87,6 @@ pub enum UploadLimit {
     Progress,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FieldError {
-    Missing,
-    Duplicate,
-    NonText,
-    Malformed,
-    Unsupported,
-}
-impl std::fmt::Display for FieldError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Missing => "missing HTTP field",
-            Self::Duplicate => "repeated HTTP field or parameter",
-            Self::NonText => "HTTP field is not UTF-8",
-            Self::Malformed => "malformed HTTP field",
-            Self::Unsupported => "unsupported HTTP field value",
-        })
-    }
-}
-impl std::error::Error for FieldError where Self: Send + Sync + 'static {}
-
-/// Formats that can be declared by a body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BodyFormat {
-    Json,
-    Form,
-    Multipart,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeclarationError {
-    pub requested: BodyFormat,
-    pub reason: FieldError,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JsonPosition {
-    pub line: usize,
-    pub column: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MultipartLimit {
-    Parts,
-    Header,
-    Part,
-    Total,
-    Collection,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MultipartProblem {
-    Boundary,
-    Disposition,
-    Headers,
-    Delimiter,
-    Tail,
-    Incomplete,
-    Text,
-}
-
-/// Content, or the query of a request, that is not what it should be. It never
-/// holds any of it, and neither does it say what a parser said, which may quote
-/// it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ContentError {
-    Json {
-        malformed: bool,
-        position: JsonPosition,
-    },
-    Form,
-    Query,
-    Path {
-        malformed: bool,
-    },
-    Multipart {
-        part: usize,
-        problem: MultipartProblem,
-    },
-}
-
-/// What a body was read as, or which other part of the request it was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Format {
-    Json,
-    /// `application/x-www-form-urlencoded`.
-    Form,
-    /// `multipart/form-data`, the boundary in its `content-type` included.
-    Multipart,
-    /// The query of the request's target, which is written as a form is.
-    Query,
-    /// What the captures of the route have taken from the path.
-    Path,
-}
-
-impl ContentError {
-    pub fn format(&self) -> Format {
-        match self {
-            Self::Json { .. } => Format::Json,
-            Self::Form => Format::Form,
-            Self::Query => Format::Query,
-            Self::Path { .. } => Format::Path,
-            Self::Multipart { .. } => Format::Multipart,
-        }
-    }
-    pub fn position(&self) -> Option<JsonPosition> {
-        if let Self::Json { position, .. } = self {
-            Some(*position)
-        } else {
-            None
-        }
-    }
-    /// Whether it does not even follow the rules of its format. Otherwise it does, and is not
-    /// what the application asked for: a field is missing or has another type, a number is
-    /// out of range, or a check of the application's own type has refused it.
-    ///
-    /// JSON goes by the grammar of RFC 8259 for the whole text, in UTF-8, wherever in it the
-    /// first mistake was. A form or a query that anything can be read from is never malformed,
-    /// and a multipart form is only refused for that. A path is if a capture
-    /// is no UTF-8 behind its percent-encoding.
-    pub fn is_malformed(&self) -> bool {
-        matches!(
-            self,
-            Self::Json {
-                malformed: true,
-                ..
-            } | Self::Path { malformed: true }
-                | Self::Multipart { .. }
-        )
-    }
-    /// Where the JSON is [malformed](Self::is_malformed), or else where it was refused,
-    /// counted from one.
-    pub fn line(&self) -> Option<usize> {
-        self.position().map(|p| p.line)
-    }
-    /// The byte in that line, counted from one, or zero ahead of the first.
-    pub fn column(&self) -> Option<usize> {
-        self.position().map(|p| p.column)
-    }
-}
-impl fmt::Display for ContentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.format() {
-            Format::Json if self.is_malformed() => "the content is not valid JSON",
-            Format::Json => "the content is not the expected JSON",
-            Format::Form => "the content is not the expected form",
-            Format::Multipart => "the content is not a valid multipart form",
-            Format::Query => "the query is not the expected one",
-            Format::Path => "the path is not the expected one",
-        })?;
-        match self.position() {
-            Some(JsonPosition { line, column }) => write!(f, ", at line {line}, column {column}"),
-            None => Ok(()),
-        }
-    }
-}
-impl Error for ContentError where Self: Send + Sync + 'static {}
-impl From<ContentError> for BodyError {
-    fn from(error: ContentError) -> Self {
-        Self::Content(error)
-    }
-}
-
 impl From<HttpRule> for BodyError {
     fn from(error: HttpRule) -> Self {
         Self::Peer(error)
@@ -242,6 +96,7 @@ impl From<HttpRule> for BodyError {
 /// What a client is told if this server is out of threads, workers or places. It may try
 /// again. The web layer makes this answer from a `web::Refusal` alone, which keeps the reason,
 /// also for a [`BodyError::NoThread`].
+#[cfg(feature = "web")]
 pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
 
 impl BodyError {
@@ -258,14 +113,27 @@ impl BodyError {
     pub fn status(&self) -> FinalStatus {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
-            Self::TooLarge | Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
+            Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
+            #[cfg(feature = "multipart")]
+            Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
             Self::Peer(error) => crate::RefusalStatus::for_request(*error).into(),
-            Self::UnsupportedType(_) | Self::UnsupportedCoding => {
-                FinalStatus::UNSUPPORTED_MEDIA_TYPE
-            }
-            Self::Content(_) | Self::Io(_) => FinalStatus::BAD_REQUEST,
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+            Self::UnsupportedType(_) => FinalStatus::UNSUPPORTED_MEDIA_TYPE,
+            #[cfg(feature = "web")]
+            Self::UnsupportedCoding => FinalStatus::UNSUPPORTED_MEDIA_TYPE,
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
+            Self::Content(_) => FinalStatus::BAD_REQUEST,
+            Self::Io(_) => FinalStatus::BAD_REQUEST,
+            #[cfg(feature = "web")]
             Self::NoThread(_) => NO_CAPACITY,
-            Self::Unavailable | Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
+            #[cfg(feature = "web")]
+            Self::Unavailable => FinalStatus::INTERNAL_SERVER_ERROR,
+            Self::Invariant => FinalStatus::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -274,28 +142,51 @@ impl BodyError {
     pub fn io_kind(&self) -> io::ErrorKind {
         match self {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
-            Self::TooLarge
-            | Self::MultipartLimit { .. }
-            | Self::Peer(_)
-            | Self::UnsupportedType(_)
-            | Self::UnsupportedCoding
-            | Self::Content(_) => io::ErrorKind::InvalidData,
+            Self::TooLarge | Self::Peer(_) => io::ErrorKind::InvalidData,
+            #[cfg(feature = "multipart")]
+            Self::MultipartLimit { .. } => io::ErrorKind::InvalidData,
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+            Self::UnsupportedType(_) => io::ErrorKind::InvalidData,
+            #[cfg(feature = "web")]
+            Self::UnsupportedCoding => io::ErrorKind::InvalidData,
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
+            Self::Content(_) => io::ErrorKind::InvalidData,
             Self::Io(error) => lasting(error.kind()),
+            #[cfg(feature = "web")]
             Self::Unavailable => io::ErrorKind::UnexpectedEof,
-            Self::NoThread(_) | Self::Invariant => io::ErrorKind::Other,
+            #[cfg(feature = "web")]
+            Self::NoThread(_) => io::ErrorKind::Other,
+            Self::Invariant => io::ErrorKind::Other,
         }
     }
 
     pub(crate) fn cause(&self) -> FailureCause {
         match self {
             Self::Timeout(_) => FailureCause::Timeout,
-            Self::TooLarge | Self::MultipartLimit { .. } => FailureCause::Limit,
+            Self::TooLarge => FailureCause::Limit,
+            #[cfg(feature = "multipart")]
+            Self::MultipartLimit { .. } => FailureCause::Limit,
             Self::Peer(error) => FailureCause::Peer(*error),
-            Self::UnsupportedType(_) | Self::UnsupportedCoding | Self::Content(_) => {
-                FailureCause::Content
-            }
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+            Self::UnsupportedType(_) => FailureCause::Content,
+            #[cfg(feature = "web")]
+            Self::UnsupportedCoding => FailureCause::Content,
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
+            Self::Content(_) => FailureCause::Content,
             Self::Io(error) => FailureCause::wire(error),
+            #[cfg(feature = "web")]
             Self::Unavailable => FailureCause::Application,
+            #[cfg(feature = "web")]
             Self::NoThread(_) => FailureCause::Internal,
             Self::Invariant => FailureCause::Invariant,
         }
@@ -305,6 +196,7 @@ impl fmt::Debug for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            #[cfg(feature = "multipart")]
             Self::MultipartLimit { part, limit } => f
                 .debug_struct("MultipartLimit")
                 .field("part", part)
@@ -312,13 +204,23 @@ impl fmt::Debug for BodyError {
                 .finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Peer(error) => f.debug_tuple("Peer").field(error).finish(),
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(format) => {
                 f.debug_tuple("UnsupportedType").field(format).finish()
             }
+            #[cfg(feature = "web")]
             Self::UnsupportedCoding => f.write_str("UnsupportedCoding"),
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
             Self::Content(error) => f.debug_tuple("Content").field(error).finish(),
             Self::Io(error) => f.debug_tuple("Io").field(&shown(error)).finish(),
+            #[cfg(feature = "web")]
             Self::Unavailable => f.write_str("Unavailable"),
+            #[cfg(feature = "web")]
             Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
             Self::Invariant => f.write_str("Invariant"),
         }
@@ -329,6 +231,7 @@ impl fmt::Display for BodyError {
         f.write_str(match self {
             Self::Timeout(UploadLimit::Total) => "the request body took too long",
             Self::Timeout(UploadLimit::Progress) => "the request body stalled",
+            #[cfg(feature = "multipart")]
             Self::MultipartLimit { part, limit } => {
                 return write!(f, "multipart limit {limit:?} exceeded at part {part}");
             }
@@ -336,15 +239,25 @@ impl fmt::Display for BodyError {
             Self::Peer(HttpRule::OverLimit(_)) => "the request body is over a limit of this server",
             Self::Peer(_) => "the request body breaks HTTP",
 
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
             Self::UnsupportedType(_) => {
                 "the request does not declare its body as the type that the application takes"
             }
+            #[cfg(feature = "web")]
             Self::UnsupportedCoding => {
                 "the request body is in a content coding, which the application does not take"
             }
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
             Self::Content(_) => "the request does not have the content that the application takes",
             Self::Io(_) => "the request body was cut off before its end",
+            #[cfg(feature = "web")]
             Self::Unavailable => "the request body is not available any more",
+            #[cfg(feature = "web")]
             Self::NoThread(_) => "there is no thread to wait for the request body",
             Self::Invariant => "the server lost track of the request body",
         })
@@ -357,15 +270,25 @@ where
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Peer(error) => Some(error),
+            #[cfg(feature = "multipart")]
+            Self::MultipartLimit { .. } => None,
+            #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+            Self::UnsupportedType(_) => None,
+            #[cfg(feature = "web")]
+            Self::UnsupportedCoding => None,
+            #[cfg(any(
+                feature = "json",
+                feature = "form",
+                feature = "multipart",
+                feature = "extract"
+            ))]
             Self::Content(error) => Some(error),
-            Self::Io(error) | Self::NoThread(error) => Some(&**error),
-            Self::Timeout(_)
-            | Self::TooLarge
-            | Self::MultipartLimit { .. }
-            | Self::UnsupportedType(_)
-            | Self::UnsupportedCoding
-            | Self::Unavailable
-            | Self::Invariant => None,
+            Self::Io(error) => Some(&**error),
+            #[cfg(feature = "web")]
+            Self::NoThread(error) => Some(&**error),
+            #[cfg(feature = "web")]
+            Self::Unavailable => None,
+            Self::Timeout(_) | Self::TooLarge | Self::Invariant => None,
         }
     }
 }
@@ -510,6 +433,7 @@ pub enum FailureCause {
     #[cfg(feature = "h2")]
     Http2(Http2Error),
     /// The client sent content that the handler cannot use, or declared it as such.
+    #[cfg(feature = "web")]
     Content,
     /// The client sent more than a limit of the application allows.
     Limit,
@@ -1106,7 +1030,7 @@ pub(crate) fn unshared(error: &io::Error) -> &io::Error {
 /// Wrappers around an I/O error that can be anybody's are in [`known`] and [`copied`]
 /// themselves.
 ///
-/// [`RouteError`](crate::router::RouteError) and [`MountError`](crate::router::MountError)
+/// `RouteError` and `MountError`
 /// describe registration, outside the connection error path. Their formatters
 /// omit the text that callers may inspect on the errors themselves.
 macro_rules! ours {
@@ -1115,14 +1039,14 @@ macro_rules! ours {
         whole: $($(#[$whole_if:meta])* $whole:ty),* ;
         below: $($(#[$below_if:meta])* $below:ty),* ;
     ) => {
-        fn plain<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
+        pub(crate) fn plain<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
             straumr_base::plain!(error;
                 $($(#[$copied_if])* $copied,)*
                 $($(#[$whole_if])* $whole,)*
             )
         }
         #[cfg(feature = "web")]
-        fn copied_plain(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
+        pub(crate) fn copied_plain(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>> {
             $(
                 $(#[$copied_if])*
                 if let Some(error) = error.downcast_ref::<$copied>() {
@@ -1139,10 +1063,11 @@ macro_rules! ours {
         }
     };
 }
+#[cfg(feature = "web")]
+pub(crate) use ours;
 ours! {
     copied:
         BodyError,
-        ContentError,
         Cancelled,
         crate::HandoffRefused,
         crate::InvalidSetting,
@@ -1153,40 +1078,12 @@ ours! {
         Silent,
         #[cfg(feature = "web")]
         DriverFault,
-        #[cfg(feature = "web")]
-        crate::web::NoPlace,
-        #[cfg(feature = "web")]
-        crate::web::NoValue,
-        #[cfg(feature = "web")]
-        crate::web::MetadataOnly,
-        #[cfg(feature = "web")]
-        crate::web::SettledErrorTooLarge,
-        #[cfg(feature = "web")]
-        crate::web::sse::InvalidField,
-        #[cfg(feature = "web")]
-        FieldError,
-        #[cfg(feature = "web")]
-        crate::web::headers::CookieError,
-        #[cfg(feature = "web")]
-        crate::web::RewriteError,
-        #[cfg(feature = "compression")]
-        crate::web::ZstdStalled,
-        #[cfg(feature = "web")]
-        crate::web::NoWorker,
-        #[cfg(feature = "web")]
-        crate::web::Refusal,
-        #[cfg(feature = "web")]
-        crate::web::forwarded::WalkError,
-        #[cfg(feature = "extract")]
-        crate::web::extract::PathError,
         #[cfg(feature = "tls")]
         crate::tls::GenerationError;
     whole:
         ConnectionError,
         ListenerError,
         crate::events::ServeFailure,
-        #[cfg(feature = "files")]
-        crate::web::files::FileError,
         #[cfg(feature = "tls")]
         crate::tls::IdentityError,
         #[cfg(feature = "tls")]
@@ -1208,10 +1105,10 @@ fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>>
     if let Some(kept) = error.downcast_ref::<Kept>() {
         return Some(Box::new(kept.clone()));
     }
-    if let Some(failure) = error.downcast_ref::<crate::web::outbox::Failure>() {
+    if let Some(failure) = error.downcast_ref::<crate::streaming::outbox::Failure>() {
         return Some(Box::new(failure.clone()));
     }
-    copied_plain(error)
+    copied_plain(error).or_else(|| crate::issues::copied_plain(error))
 }
 
 /// The errors of this crate and of those below it, for [`shown`].
@@ -1224,13 +1121,16 @@ fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         return Some(Known::Around("Kept", source));
     }
     #[cfg(feature = "web")]
-    if let Some(crate::web::outbox::Failure(source)) = error.downcast_ref() {
+    if let Some(crate::streaming::outbox::Failure(source)) = error.downcast_ref() {
         return match &**source {
             Halt::Lost(e) => Some(Known::Around("Failure", e)),
             _ => None,
         };
     }
-    let known = plain(error).or_else(|| straumr_http_core::known(error));
+    let known = plain(error);
+    #[cfg(feature = "web")]
+    let known = known.or_else(|| crate::issues::plain(error));
+    let known = known.or_else(|| straumr_http_core::known(error));
     // TLS already visits time.
     #[cfg(feature = "tls")]
     let known = known.or_else(|| straumr_tls::known(error));

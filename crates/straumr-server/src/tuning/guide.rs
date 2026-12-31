@@ -161,7 +161,7 @@ fn guide_server() {
         tls::Stream::set_read_timeout,
         tls::Stream::set_write_timeout,
     );
-    use crate::tuning::web::{DEFAULT_MAX_WORKERS, SHARED_WORKERS};
+    use crate::tuning::streaming::{DEFAULT_MAX_WORKERS, SHARED_WORKERS};
     let _: fn(web::Concurrency, usize, Timeout) -> web::Concurrency = web::Concurrency::queue;
     tables(
         "server",
@@ -220,8 +220,8 @@ fn guide_server() {
                     field!(web::Config, silence),
                     field!(web::Config, heartbeat.get()),
                     field!(blocking::Config, worker_idle_timeout),
-                    field!(web::blocking::Server, worker_idle_timeout),
-                    field!(web::runtime::Server, worker_idle_timeout),
+                    field!(web::blocking::Server<web::App>, worker_idle_timeout),
+                    field!(web::runtime::Server<web::App>, worker_idle_timeout),
                     (
                         method!(web::Threads::new),
                         format!(
@@ -239,7 +239,7 @@ fn guide_server() {
                     field!(Admission, listener_poll_retry.get()),
                     field!(Admission, worker_retry.get()),
                     field!(blocking::Config, disconnect_poll_interval.get()),
-                    field!(web::blocking::Server, poll_retry.get()),
+                    field!(web::blocking::Server<web::App>, poll_retry.get()),
                 ],
             ),
             (
@@ -260,7 +260,7 @@ fn guide_server() {
                         name!(web::Config, http2),
                         if http2.is_some() { "on" } else { "off" }.into(),
                     ),
-                    size!(web::blocking::Server, session_output),
+                    size!(web::blocking::Server<web::App>, session_output),
                     (method!(web::App::max_workers), DEFAULT_MAX_WORKERS.to_string()),
                     (
                         method!(web::Workers::new),

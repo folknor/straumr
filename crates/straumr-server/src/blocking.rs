@@ -103,6 +103,8 @@ use crate::{
 };
 mod context;
 pub(crate) mod endpoint;
+#[cfg(feature = "web")]
+pub(crate) mod link;
 pub(crate) mod listener;
 mod reply;
 mod rest;
@@ -383,7 +385,7 @@ where
         #[cfg(feature = "web")]
         busy: None,
         #[cfg(feature = "web")]
-        exchange: None,
+        reports: None,
     };
     config
         .validate_for(Mode::Standalone)

@@ -136,7 +136,7 @@ pub(crate) const SPARE_BELLS: usize = 32;
 pub(crate) const STUB_SILENCE: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "web")]
-pub(crate) mod web {
+pub(crate) mod streaming {
     /// Maximum filtered error body materialized before answering a failed upload.
     pub(crate) const SETTLED_ERROR_BYTES: usize = 1024 * 1024;
 

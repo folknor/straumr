@@ -684,7 +684,7 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
 #[cfg(feature = "web")]
 #[test]
 fn standalone_web_socket_uses_one_connection_deadline() {
-    use crate::web::drive::{Config, Wire};
+    use crate::streaming::drive::{Config, Wire};
     use futures_lite::future::block_on;
 
     let cfg = Config {
@@ -697,7 +697,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
     };
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
-    let mut wire = &mut transport::Socket::new(stream, &cfg, Whose::default(), Default::default());
+    let mut wire = &mut link::Link::new(stream, &cfg, Whose::default(), Default::default());
     let request_budget = Window(Deadline::after(clock(), ms(100)), Budget::Head);
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();

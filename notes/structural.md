@@ -1566,87 +1566,12 @@ operation, and make "a cut write breaks me" a visible, documented associated con
 - `stub::Unmatched::method: &'static str` with "extension" for anything else.
 - `ListenerEvent::Failure { phase: Head, cause: Timeout }` is what an idle keep-alive connection gives
   when its idle time is over, on HTTP/1.1 (`Exchange::decide`) and on HTTP/2 (`head_timeout` in
-  `web/h2.rs`). The conformance table expects it, so it is deliberate. But with
+  `streaming/h2.rs`). The conformance table expects it, so it is deliberate. But with
   `ExchangeConfig::streaming()` this is the ordinary end of every quiet client, and an operator cannot
   tell it from a peer that stalls in the middle of a head, which is an attack signature. `Exchange`
   knows which one it is (`self.idle`), and `HeadErrors::response` works it out again from
   `conn.progress()`. Split `HeadFailure::Timeout` into `Idle` and `Late`, and carry that to the event,
   or do not report the first as a failure at all.
-
-## STR-190 - The server's core and its web layer depend on each other
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-Lines with a `feature = "web"` gate in modules that are meant to be below the web layer:
-
-| Module | Gates |
-|---|---|
-| `failure.rs` | 56 |
-| `events.rs` | 27 |
-| `blocking/listener.rs` | 21 |
-| `blocking/transport.rs` | 19 |
-| `exchange.rs` | 18, one of them on all of `UploadState` |
-| `threads.rs`, `locks.rs` | 17 each |
-| `exchange/upload.rs`, `tls/stream.rs` | 10 each |
-
-They are more than conditional compilation. The core names web types: `crate::web::outbox::Outbox` in
-`blocking/transport.rs` and `tls/stream.rs`, `web::quiet::Patience`, `web::OnDisconnect`,
-`web::ahead::Ahead` and `web::Config` in `blocking/transport.rs`, `web::Refusal` in `events.rs`,
-`web::Http2` in `exchange.rs`, and about fifteen error types in the `ours!` table of `failure.rs`. So
-neither layer can be read, tested or changed alone, and a build without `web` is a different program
-from the one that is mostly tested.
-
-What to move:
-
-1. **`blocking::transport::Socket<S>`** and its `impl Socket<Transport>`, about 170 lines, is the web
-   drivers' wire. It is gated on `web` as a whole. It shares its name with the public
-   `blocking::Socket`, and `web/drive.rs` and `web/blocking.rs` import the private one. Move it to
-   `web/` and call it `Link`, which is what `web/blocking.rs` calls its variables.
-2. **`exchange::UploadState`** with `Writing`, `Reading`, `UploadFailure`, `Waiting` and `UploadFlow`,
-   and its unit tests, is some 700 of the 1170 lines of `exchange.rs`, and all of it is `web` only.
-   It is also several things in one: the flow of an upload, the loss of the exchange, the workers of
-   the *reply*, and whether a refusal was told. `Whose::exchange` carries it under yet another name.
-   Move it to `web/exchange/` and split it: `UploadFlow`, `Loss` with its readers, and a `once` for the
-   refusal.
-3. **Queued output.** The outbox of a parked session is known in three places: `Transport::Queued`,
-   `tls::stream::Wire::outbox`, and the `outbox` field of `web::blocking::Stream`. `Wire` branches on it
-   in `read`, `write`, `flush` and `shut`, and `Channel::try_read` once more. The seam is "where do
-   output bytes go". Give the core a small trait, `Outlet { push, check, finish, now }`, with the bare
-   socket as one implementation and the outbox as the web's. `Transport` then loses a variant and
-   `Wire` its branches.
-4. **Body error vocabulary.** `BodyError`, `ContentError`, `FieldError`, `BodyFormat`, `Format`,
-   `DeclarationError`, `JsonPosition`, `MultipartLimit` and `MultipartProblem` are compiled and
-   exported without `web`, where the callback server can produce `Timeout`, `TooLarge`, `Peer` and `Io`
-   alone. A callback user has to handle multipart limits. Give the core `CollectError` with what
-   collection can say, and let `web::BodyError` wrap it.
-5. **`ours!`** in `failure.rs`. A central list is right for `Debug` that must quote nobody, but the
-   core should hold its own list and take the web's as a second one, the way `known` already composes
-   `straumr_http_core::known` and `straumr_tls::known`.
-
-In the end state `web` is a crate, `straumr-server` the core below it with admission, transports,
-callback server and TLS, and the stub a user of that core. I would go that far: the features `json`, `form`,
-`multipart`, `extract`, `files` and `compression` all belong to the upper half already, and a crate
-edge is the only thing that keeps the direction. Until then a source check that core modules do not
-name `crate::web` would stop it from growing.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`src/blocking/` is described as below the web layer, and is not:
-
-- `blocking/transport.rs` has `Socket<S>`, a type for the web layer alone, with fields of the types
-  `web::quiet::Patience`, `web::OnDisconnect` and `web::ahead::Ahead`. Half of its methods are in
-  `web/drive.rs` and `web/blocking.rs`.
-- `Transport::Queued` holds an `Arc<web::outbox::Outbox>`, and `tls/stream.rs` knows it too.
-- `blocking/listener.rs` has `Entry::polite`, `on_stop` and `on_evict` for the sake of the poller.
-- The generic `drive.rs` imports `blocking::transport::{Conn, Life, Socket}` and
-  `runtime::Ends`, so it knows both of its drivers.
-- `runtime.rs` calls `crate::blocking::endpoint::first`, which is only a re-export of
-  `straumr_host::sockets::first`.
-
-`park.rs` and `outbox.rs` contain nothing of HTTP or of the web layer. They are the poller and the
-output queue of blocking connections. Move them, and `Exec` with `asks.rs`, down into
-`src/blocking/`. Move `Socket<S>` up into `web/`. Let `Transport` take a small `Queue` trait that
-the outbox implements. Then `web` depends on `blocking` and nothing goes back.
 
 ## STR-192 - `lib.rs` of the server is its configuration module
 
@@ -1741,10 +1666,10 @@ These cost a reader more than they look, and the code already works around them:
 
 - `Driver`: the trait in `admission/hall.rs` and the struct in `blocking.rs`. `listener.rs` imports the
   trait as `Reaches`.
-- `Place`: in `admission.rs`, `goodbye.rs`, `stop.rs` and `web/concurrency.rs`, with four meanings.
+- `Place`: in `admission.rs`, `goodbye.rs`, `stop.rs` and `streaming/concurrency.rs`, with four meanings.
 - `Security`: `straumr_diagnostics::ServerSecurity as Security` and `blocking::endpoint::Security`.
 - `Connections`: the public counters in `events.rs` and the registry view in `listener.rs`.
-- `Counts`: in `events.rs` and `stub.rs`. `Upload`: in `web/drive.rs` and `web/blocking.rs`.
+- `Counts`: in `events.rs` and `stub.rs`. `Upload`: in `streaming/drive.rs` and `streaming/blocking.rs`.
 - `Socket`: public in `endpoint.rs`, private in `transport.rs`, and a trait in `straumr-host`.
 - `Reason`: `hall::Reason`, and `AdmissionRejection as Reason` in `door.rs`.
 
@@ -1762,15 +1687,14 @@ These cost a reader more than they look, and the code already works around them:
 - `tests/suite/threads.rs` has little to do with `threads.rs`, whose tests are in `src/threads/tests.rs`.
   It is the suite of `web::blocking::Server`: handlers, listeners, drain, producers, compression.
 - `suite/making_room.rs` and `tests/tls.rs` do run the callback server beside the two web servers, but
-  the files are gated on `web`, `tls` and `tokio` together. In a build without `web`, which STR-190 calls a
-  different program, neither eviction nor TLS of the callback server has an integration test.
+  the files are gated on `web`, `tls` and `tokio` together. In a build without `web`, neither eviction nor TLS of the callback server has an integration test.
 - `src/blocking/tests.rs`, `tests/suite/blocking.rs`, `suite/failures.rs`, `tests/conformance.rs` and
   `tests/tls.rs` each define scripted `blocking::Stream`s with the same four methods. One scripted
   stream in a support module would do, and would follow a change of the trait (STR-186) once.
 
 ## STR-202 - Flags for HTTP/2 streams and parked work
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 | Where | What it is | Better |
 |---|---|---|
@@ -1780,7 +1704,7 @@ These cost a reader more than they look, and the code already works around them:
 
 ## STR-203 - Numbers of the web runtime that can be swapped, or mean two things
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 - `Http2::reset_budget(burst, per_response)` and `control_budget(burst, per_work)` have the same
   problem and take it from the engine's `Config`.
@@ -1796,7 +1720,7 @@ These cost a reader more than they look, and the code already works around them:
 
 ## STR-204 - Failures of the web runtime that are only prose, or lose their reason
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 - **`local::bind`** reports a parent that is writable by others or has the wrong owner
   (`PermissionDenied`), a file in the way (`AlreadyExists`) and a live server (`AddrInUse`) as
@@ -1814,7 +1738,7 @@ These cost a reader more than they look, and the code already works around them:
 
 ## STR-206 - Files of the web runtime that do several jobs
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 **`h2.rs`** (2,059 lines): the public settings (`Http2`), what is kept of a cancelled upload
 (`Retention`, which stands above the imports, between two `mod` lines), the traits, the shared read
@@ -1864,7 +1788,7 @@ listeners.
 
 ## STR-207 - Three words for what a parked connection waits for
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 `blocking::asks::Ask` (what the connection says), `park::Interest` (what the poller takes) and
 `park::Signals` (six bools that `Interest` expands into) describe one wait. `Exec::advance`
@@ -1883,7 +1807,7 @@ could take the check as an argument. Forgetting it is a lost wake-up, and that i
 
 ## STR-208 - Tests of the web runtime
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 - **The set of drivers is defined over and over.** `enum Driver` or `enum Kind` with its own
   start-up code is in `tests/conformance.rs`, `tests/tls.rs`, `tests/established.rs`,
@@ -1900,7 +1824,7 @@ could take the check as an argument. Forgetting it is a lost wake-up, and that i
   callback server, while the blocking web server is in `threads.rs`. `tests/runtime/moved_bodies.rs`
   tests the blocking server for the most part. `tests/http2/cancellation.rs` has a test of HTTP/1.1
   (`whoever_reads_a_body_over_http1_hears_that_the_time_is_up`).
-  `web/h2/job/flow_control.rs` is a test module without saying so.
+  `streaming/h2/job/flow_control.rs` is a test module without saying so.
 - **Unit tests of `h2` reach into the fields** of `Conn` (`conn.input = ..`, `conn.turns[3] = 3`,
   `conn.buffered_reply = ..`). They pin the flags that STR-206 wants to replace. `Script` and
   `Conn::turn` are the better entry, and newer tests use them. Move the others over first, and the
@@ -1908,7 +1832,7 @@ could take the check as an argument. Forgetting it is a lost wake-up, and that i
 
 ## STR-210 - Several full scans of all streams in one turn of HTTP/2
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 **Several full scans of all streams in one turn of HTTP/2**: `fill`, the loop in `settle`, the
 `open` checks in `settle`, `dismiss` and `parting`, and `phase`. `reset_by_peer` also locks the
@@ -1917,7 +1841,7 @@ kept bytes, held by the collection of streams, would do. Not measured.
 
 ## STR-211 - Doubled names in the web runtime
 
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
+*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/streaming/`, and `src/` and `tests/` are those of the crate.*
 
 - **`Held::wake` in `runtime`** is a clone of `seat.handle`, which is public on the same struct.
 - **`Exec::run`, `resume`, `go` and `advance`** are four names for one function with a bool.
@@ -2019,41 +1943,12 @@ and the like.
 application must invent an address, presumably loopback, and then trust that address in its predicate. Take
 `Peer`, and let the trust decision be made on it. `Policy::new` could then also be tied to a `ListenerId`, since the documentation demands one policy per listener.
 
-## STR-221 - The folder does not show the layers, and the dependencies run upwards
+## STR-221 - Shared HTTP grammar
 
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`web/` is a flat list of about forty files in which `cors.rs` sits beside `epoll`. In it, the message types
-depend on the machinery that runs them:
-
-- `reply.rs` imports `Upgraded` and `BLOCK` from `drive`, `blocking::{Stream, Session, Notify}`,
-  `runtime::Stream`, `sync::{Offload, Workers, Ambient, pipe, terminal}` and `blocks::Owed`.
-- `filter.rs` takes `BLOCK` from `drive` (it is `crate::tuning::BLOCK`) and `terminal` from `sync`.
-- `request.rs` contains `Connection`, `Mode`, `Pending` and `Reporting`, which only drivers use, and
-  `is_coded`, which is about header fields.
-- `conditional.rs`, `coding.rs`, `cors.rs`, `forwarded.rs`, `headers.rs`, `media.rs` and `field.rs` need
-  nothing but http-core. They are pure functions of a request head.
-
-A grouping that follows the seams:
-
-```
-web/
-  app/        App, Routes, Route, Next, rewriting, dispatch, registration of every kind of handler
-  message/    Request, Reply, Body, Values, Params, trailers, builder
-  content/    coding, compress/, media, decode, multipart, conditional, files/, sse
-  policy/     cors, forwarded, headers (credentials and cookies)
-  body/       filter, blocks, chunks, producer, stage         (what a body is on its way out)
-  serve/      drive, h2, park, runtime, blocking, sync, concurrency, outbox, local
-```
-
-with the rule that `message`, `content` and `policy` may not name `serve`. What stands against it now is
-short: `Upgrade` (STR-224), `Home`/`Offload`, `BLOCK`, `terminal`, and the driver half of `request.rs`.
-
-`content/` without `files` and `compress` is sans-IO and just as useful to `src/blocking.rs` and the stub
-server, which have no negotiation, no conditional requests and no media type check today because these are
-behind the `web` feature. The grammar parts (`MediaType`, ranges, codings, preferences) belong in http-core,
-which already owns `EntityTag`, `HttpDate` and `ContentCoding`. The current cut puts the types in the core
-and the rules about them in one of their consumers.
+The server keeps connection work in `streaming/` and dispatch and content policy in `web/`.
+The question of shared grammar remains. The HTTP core already owns `EntityTag`, `HttpDate`
+and `ContentCoding`. Check for other users of media types, ranges and coding preferences before
+moving the rules that interpret those fields out of the server.
 
 ## STR-222 - `App` is assembled from five files, and its settings are special cases
 

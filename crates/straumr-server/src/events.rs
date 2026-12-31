@@ -7,14 +7,14 @@
 //! still owes a report. Everybody else knows it weakly, so that a receiver hears the
 //! end once the server is done and nothing is left to report, whatever requests
 //! the application has kept.
-#[cfg(feature = "web")]
-use crate::exchange::UploadState;
 /// Between a listener and HTTP, in [`ListensOn`].
 pub use crate::model::ServerSecurity as Security;
 /// What a server has recovered from, in [`ListenerEvent::Recovered`].
 pub use crate::model::ServerStreak as Streak;
 /// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
 pub use crate::model::ServerWaitsFor as WaitsFor;
+#[cfg(feature = "web")]
+use crate::streaming::Reports;
 use crate::{
     BodyError, Peer, Phase,
     failure::{Failed, FailureCause, shown},
@@ -193,7 +193,7 @@ pub enum ListenerEvent {
     Refused {
         stream: Option<crate::StreamId>,
         info: ConnectionInfo,
-        refusal: crate::web::Refusal,
+        refusal: crate::streaming::Refusal,
         total: u64,
     },
     /// The system gives this server no thread for its connections and its synchronous
@@ -925,7 +925,7 @@ pub(crate) struct Whose {
     pub busy: Option<Arc<AtomicUsize>>,
     /// That of the request, for what becomes of its upload and its reply.
     #[cfg(feature = "web")]
-    pub exchange: Option<Arc<UploadState>>,
+    pub reports: Option<Arc<Reports>>,
 }
 impl Whose {
     #[cfg(feature = "web")]
@@ -976,21 +976,21 @@ impl Whose {
     /// come back.
     #[cfg(feature = "web")]
     pub fn upload_over(&self) {
-        if let Some(error) = self.exchange.as_ref().and_then(|e| e.untold()) {
+        if let Some(error) = self.reports.as_ref().and_then(|e| e.untold()) {
             self.upload_failure(error);
         }
     }
     /// There was no room for this request, wherever that has come up. The first to say so
     /// is heard, and nobody is for a request that no driver has made.
     #[cfg(feature = "web")]
-    pub fn refused(&self, refusal: &crate::web::Refusal) {
-        if self.exchange.as_ref().is_some_and(|e| e.claim_refusal()) {
+    pub fn refused(&self, refusal: &crate::streaming::Refusal) {
+        if self.reports.as_ref().is_some_and(|e| e.claim_refusal()) {
             self.turned_away(refusal.clone());
         }
     }
     /// The same before there is a request.
     #[cfg(feature = "web")]
-    pub fn turned_away(&self, refusal: crate::web::Refusal) {
+    pub fn turned_away(&self, refusal: crate::streaming::Refusal) {
         let counts = self.events.counts.as_ref();
         self.events.emit(ListenerEvent::Refused {
             stream: self.stream,
@@ -999,11 +999,11 @@ impl Whose {
             total: counts.map_or(1, |counts| count(&counts.refused)),
         });
     }
-    /// See [`UploadState::break_off`].
+    /// Share a response failure with just the workers whose readers are still present.
     #[cfg(feature = "web")]
     pub fn break_off(&self, failed: Failed) -> Failed {
-        match &self.exchange {
-            Some(exchange) => exchange.break_off(failed),
+        match &self.reports {
+            Some(reports) => reports.reply.break_off(failed),
             None => failed,
         }
     }

@@ -562,7 +562,7 @@ A failed system poll leaves each driver with a different way to keep working.
 In straumr-server the listener in blocking/listener.rs retries EINTR immediately.
 Of the other errors, retryable_wait admits OutOfMemory and WouldBlock for a
 delayed retry. The rest are fatal. Beside::rest in blocking/rest.rs falls back
-to sampling after an error other than EINTR. The watcher in web/park.rs keeps
+to sampling after an error other than EINTR. The watcher in streaming/park.rs keeps
 retrying so it can still serve deadlines. In straumr-host, sockets::poll_failure
 wraps WouldBlock to distinguish a failed poll from a socket that needs a wait.
 
@@ -575,9 +575,9 @@ wake channel can no longer rely on a blocking poll to be stopped.
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
 
-- `Protocols::web(cfg.http2)` decides what the handshake offers, called in `Socket::open`
-  (`blocking/transport.rs`) and in `web/runtime.rs`.
-- `drive` in `web/drive.rs` decides again: `cfg.http2.filter(|_| w.multiplexes())` against
+- `Config::protocols()` decides what the handshake offers, called in `Link::open`
+  (`blocking/link.rs`) and in `streaming/runtime.rs`.
+- `drive` in `streaming/drive.rs` decides again: `cfg.http2.filter(|_| w.multiplexes())` against
   `tls.alpn == Some(Http2)`, and answers a mismatch with `InvalidSetting::Http2Off` or
   `Http2Unsupported`. Its comment says that no listener here can get there.
 - `Acceptor::accept_http2` offers HTTP/2 without knowing the driver, and relies on the caller to put
@@ -599,7 +599,7 @@ and delivery. `UploadPump` decides the next parser step, the deadline for a
 read or Continue and the classification of a failed read.
 
 What remains separate is how the web drivers advance between those steps.
-Compare `web/drive.rs` (a channel to the reader) and `web/blocking.rs` (the
+Compare `streaming/drive.rs` (a channel to the reader) and `streaming/blocking.rs` (the
 connection lent to the reader). Both keep a count of decoded bytes left,
 decide when to gather more, and account for time spent waiting. The first
 charges a successful wait and distinguishes a read that never waited. The
@@ -622,7 +622,7 @@ the only thread on the blocking server.
 - `method_name` in `stub.rs` lists the registered methods by hand. `straumr-http-core/src/method.rs`
   owns that list, in a macro that says it also determines `Allow`. Offer `Method`'s registered name
   from there. A new method would otherwise show as "extension" only in the stub.
-- `NO_CAPACITY` is the named owner of 503, and `Reply::late` in `web/reply.rs` writes
+- `NO_CAPACITY` is the named owner of 503, and `Reply::late` in `streaming/reply.rs` writes
   `SERVICE_UNAVAILABLE` directly. That may be a different fact, a request out of time, but then it
   deserves its own name.
 - `BodyFormat { Json, Form, Multipart }` and `Format { Json, Form, Multipart, Query, Path }` in

@@ -27,7 +27,7 @@ Left out, on purpose:
   what a peer talks to: `crates/straumr-tls/src/lib.rs` denies `unwrap_used`, `expect_used`,
   `panic`, `unreachable`, `todo` and `unimplemented` for its modules `tls` and `stream`,
   `crates/straumr-pki/src/lib.rs` for its module `pki`,
-  and `crates/straumr-server/src/web.rs` for the whole web layer,
+  and `crates/straumr-server/src/{web,streaming}.rs` for the application and streaming connections,
   outside of tests. State there is held in a type that has what it needs, or its lack is
   an `Error`. The lints do not see an index out of range, a slice of the wrong length, an
   overflow or an `assert!`, nor what the functions of other modules and crates do.

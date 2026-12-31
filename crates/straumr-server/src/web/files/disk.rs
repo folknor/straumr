@@ -52,16 +52,7 @@ fn open_child(parent: &File, name: &Component, role: Role) -> io::Result<File> {
 #[cfg(windows)]
 use windows::open_child;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileOperation {
-    CloneRoot,
-    Open,
-    Metadata,
-    Modified,
-    Validate,
-    Seek,
-    Read,
-}
+pub use crate::issues::FileOperation;
 #[derive(Clone, Copy)]
 struct Attempt {
     tail_bytes: usize,
@@ -111,56 +102,7 @@ impl Read for Body {
     }
 }
 
-/// Context carried by an I/O error while serving a file.
-///
-/// ```
-/// use straumr_server::web::files::FileError;
-///
-/// fn encoded_tail_length(error: &std::io::Error) -> Option<usize> {
-///     Some(error.get_ref()?.downcast_ref::<FileError>()?.tail_bytes)
-/// }
-/// ```
-pub struct FileError {
-    pub operation: FileOperation,
-    /// One-based, or zero for the root.
-    pub component: usize,
-    pub representation: ContentCoding,
-    /// Length in bytes of the encoded path tail supplied to the directory.
-    pub tail_bytes: usize,
-
-    source: io::Error,
-}
-impl std::fmt::Debug for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileError")
-            .field("operation", &self.operation)
-            .field("component", &self.component)
-            .field("tail_bytes", &self.tail_bytes)
-            .field("representation", &self.representation)
-            .field("source", &crate::failure::shown(&self.source))
-            .finish()
-    }
-}
-impl std::fmt::Display for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "could not serve a file ({:?} component {}, encoded tail {} bytes, representation {})",
-            self.operation,
-            self.component,
-            self.tail_bytes,
-            self.representation.token()
-        )
-    }
-}
-impl std::error::Error for FileError
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
+pub use crate::issues::FileError;
 #[test]
 fn only_component_open_can_turn_failure_into_absence() {
     let attempt = Attempt {

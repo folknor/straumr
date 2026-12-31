@@ -26,9 +26,10 @@ impl FailureCause {
                 Self::Internal | Self::Application => Warn,
                 #[cfg(feature = "h2")]
                 Self::Http2(_) => Debug,
+                #[cfg(feature = "web")]
+                Self::Content => Debug,
                 Self::Timeout
                 | Self::Peer(_)
-                | Self::Content
                 | Self::Limit
                 | Self::Cancelled(_)
                 | Self::Transport => Debug,
@@ -157,6 +158,7 @@ straumr_diagnostics::events! {Event {
         /// all of that: a listener has a success to show only once somebody connects.
         since_first_failure: std::time::Duration,
     } => Meta::new(Warn, server.map(Subject::Server)),
+    #[cfg(feature = "web")]
     /// There was no room for a request, or a stream of HTTP/2, which was turned away for it.
     /// Told once for each. What the client got can be another answer.
     ServerRefused {
@@ -171,6 +173,7 @@ straumr_diagnostics::events! {Event {
         /// So many were turned away by this server, this one included.
         total: u64,
     } => Meta::new(Debug, connection.id.map(Subject::Connection)),
+    #[cfg(all(feature = "web", feature = "tokio"))]
     /// A request took longer than `App::request_timeout` gives it. The connection is that on
     /// which the server got the request, also if a layer has put another request in its place.
     /// One that was made in the process has neither a server nor, mostly, a connection number.

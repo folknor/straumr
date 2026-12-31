@@ -54,64 +54,44 @@
     )
 )]
 use crate::events::Whose;
-use std::sync::Arc;
-pub(crate) mod ahead;
+
 mod app;
-mod blocks;
-mod body;
 mod build;
-mod chunks;
-mod concurrency;
 mod cors;
 #[cfg(feature = "extract")]
 pub mod extract;
-mod filter;
 pub mod forwarded;
 mod params;
-mod producer;
-pub(crate) mod quiet;
-mod refusal;
-mod reply;
 mod routes;
-mod stage;
-pub use crate::{Peer, threads::Threads};
-use app::Task;
-pub use app::{App, Next, RewriteError};
-pub use body::{BlockingBody, Body, BodyWatch};
-use body::{Demand, Incoming, Packet, Piece};
-pub use build::RequestBuilder;
-pub use concurrency::{Concurrency, ManualQueueClock, NoPlace, Place};
-pub use filter::BodyFilter;
-pub use params::{Params, RawPath};
-pub use refusal::Refusal;
-pub use reply::{MetadataOnly, Reply, SettledErrorTooLarge, Trailers};
-use reply::{Producer, Reader, SyncReader, Upgrade};
-pub use routes::{CollectionLimits, Route, Routes};
-pub mod blocking;
-pub(crate) mod drive;
-#[cfg(feature = "h2")]
-mod h2;
-#[cfg(feature = "h2")]
-pub use h2::Http2;
-#[cfg(unix)]
-mod local;
-pub(crate) mod outbox;
-pub(crate) mod park;
+mod service;
 mod sync;
-mod values;
-pub use drive::{Config, Handoff, OnDisconnect, Resources, Upgraded, serve_connection};
-pub use sync::{NoWorker, SyncNext, Workers};
-pub use values::{NoValue, Values};
+#[cfg(feature = "h2")]
+pub use crate::streaming::Http2;
+pub use crate::streaming::{
+    BlockingBody, Body, BodyFilter, BodyWatch, CollectionLimits, Concurrency, Config, ContextInfo,
+    Handoff, ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, Peer, Place,
+    Refusal, Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values, Workers,
+    field, sse,
+};
+use crate::streaming::{Task, body};
+pub use app::{App, Next, RewriteError};
+pub use build::RequestBuilder;
+pub use params::{Params, RawPath};
+pub use routes::{Route, Routes};
+pub use sync::SyncNext;
+pub mod blocking;
 #[cfg(any(feature = "compression", feature = "files"))]
 pub mod coding;
 #[cfg(feature = "compression")]
 mod compress;
+#[cfg(feature = "tokio")]
+pub mod runtime;
 #[cfg(feature = "compression")]
 pub use compress::{
     Compression, EncoderOperation, EncoderPool, ZstdLevel, ZstdStalled, worth_compressing,
 };
 pub mod conditional;
-pub mod field;
+
 #[cfg(feature = "files")]
 pub mod files;
 pub mod headers;
@@ -124,17 +104,14 @@ pub mod headers;
 mod media;
 #[cfg(feature = "multipart")]
 pub mod multipart;
-#[cfg(feature = "tokio")]
-pub mod runtime;
-pub mod sse;
 
 #[cfg(any(feature = "json", feature = "form"))]
 mod decode;
 mod request;
 #[cfg(feature = "form")]
 use decode::query;
-use request::uncoded_token;
-pub use request::{ContextInfo, Request};
+
+pub use request::Request;
 
 /// Also without a server, on whose clock nobody waits otherwise.
 #[cfg(test)]
@@ -154,4 +131,38 @@ fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
         source.stop();
         assert!(info.wait_stop(HOUR));
     });
+}
+
+/// Drive one blocking stream of your own, such as a TLS adapter. For listeners
+/// use [`blocking::Server`]. Synchronous handlers run on another thread here, one of
+/// [`Resources::threads`]. An async one that still waits when `connection_timeout` is
+/// over is dropped. An early answer during
+/// a blocking read can wait until the read budget expires. Keep an external
+/// socket handle if the entire exchange must be interruptible.
+///
+/// If the application has answered with [`Reply::upgrade`], the connection comes back once
+/// that is sent, with the state that the reply had.
+///
+/// An app with `App::request_timeout` fails at setup with an [`crate::InvalidSetting`]
+/// before the first read.
+///
+/// A stop of [`ContextInfo::stop`] ends the connection between two requests, or with half a
+/// head. This looks for it before each read of a head, every
+/// [`read_slice`](crate::TransportConfig::read_slice). A request that has begun goes on, for
+/// as long as `connection_timeout` lets it, and its reply is the last.
+///
+/// What went wrong and was answered goes to [`Resources::events`], for the connection that
+/// `info` names. What ends the connection is returned, and nowhere else. A client that is
+/// gone by the time the connection is closed has not failed, as with
+/// [`blocking::serve_connection`](crate::blocking::serve_connection). Only a streamed
+/// reply without a length to an HTTP/1.0 client needs that end, and has failed then in
+/// [`crate::Phase::Response`].
+pub fn serve_connection<S: crate::blocking::Stream>(
+    stream: S,
+    app: &App,
+    cfg: Config,
+    info: ContextInfo,
+    resources: Resources,
+) -> Result<Option<Handoff<S>>, crate::ConnectionError> {
+    crate::streaming::drive::serve_connection(stream, app, cfg, info, resources)
 }

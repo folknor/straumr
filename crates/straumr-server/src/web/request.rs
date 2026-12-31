@@ -1,133 +1,27 @@
-//! Synthetic requests and the context shared by both connection drivers.
+//! Requests made by the driver or constructed by the application.
+use super::ContextInfo;
 #[cfg(any(feature = "json", feature = "form"))]
 use super::decode::{self, Declaration, Decoder};
-use super::{Body, Config, NoValue, Params, RawPath, Threads, Values, Whose};
-use crate::{OwnedRequestHead, exchange::UploadState};
+use super::{Body, NoValue, Params, RawPath, Threads, Values, Whose};
+use crate::OwnedRequestHead;
+use crate::streaming::request::{Delivery, Driver};
 use std::sync::Arc;
-#[cfg(any(feature = "h2", test))]
-use std::sync::atomic::AtomicUsize;
 
-#[cfg_attr(not(any(test, feature = "h2")), derive(Clone, Copy))]
-pub(super) enum Mode {
-    Sequential,
-    #[cfg(any(feature = "h2", test))]
-    Duplex(Arc<AtomicUsize>),
-}
-
-pub(super) struct Connection<'a> {
-    pub info: &'a ContextInfo,
-    pub threads: &'a Threads,
-    pub cfg: &'a Config,
-}
-
-impl Connection<'_> {
-    pub fn start(
-        &self,
-        framing: impl Into<straumr_http_core::BodySize>,
-        mode: Mode,
-        owner: &Whose,
-    ) -> (Arc<UploadState>, Whose) {
-        let clock = self.cfg.transport.clocks.clock();
-        let total = self.cfg.budget(self.cfg.upload_total);
-        let (state, busy) = match mode {
-            Mode::Sequential => (UploadState::wire(framing, total, clock), None),
-            #[cfg(any(feature = "h2", test))]
-            Mode::Duplex(busy) => (UploadState::duplex(framing, total, clock), Some(busy)),
-        };
-        let state = Arc::new(state);
-        let whose = Whose {
-            busy,
-            exchange: Some(Arc::clone(&state)),
-            events: owner.events.clone(),
-            ..self.info.whose()
-        };
-        (state, whose)
-    }
-    pub fn prepare(
-        &self,
-        head: OwnedRequestHead,
-        whose: &Whose,
-        scheme: Option<straumr_http_core::Scheme>,
-        blocking: bool,
-    ) -> Pending {
-        Pending {
-            head,
-            info: self.info.clone(),
-            threads: self.threads.clone(),
-            route_unknown_expectations: self.cfg.exchange.route_unknown_expectations,
-            driver: Driver {
-                scheme,
-                blocking,
-                stream: whose.stream,
-                events: whose.events.clone(),
-                busy: whose.busy.clone(),
-                exchange: whose.exchange.clone(),
-            },
-        }
-    }
-}
-
-/// The driver supplies the feed only after borrowing or splitting its transport.
-pub(crate) struct Pending {
-    pub head: OwnedRequestHead,
-    pub threads: Threads,
-    info: ContextInfo,
-    route_unknown_expectations: bool,
-    driver: Driver,
-}
-impl Pending {
-    pub fn attach(self, body: Body) -> Request {
-        Request {
-            body: body.described(&self.head.view()),
-            head: self.head,
-            info: self.info,
-            threads: Some(self.threads),
-            route_unknown_expectations: self.route_unknown_expectations,
-            driver: self.driver,
+impl Request {
+    pub(crate) fn delivered(Delivery { pending, body }: Delivery) -> Self {
+        Self {
+            body,
+            head: pending.head,
+            info: pending.info,
+            threads: Some(pending.threads),
+            route_unknown_expectations: pending.route_unknown_expectations,
+            driver: pending.driver,
             values: Values::new(),
             params: Params::default(),
         }
     }
 }
 
-#[derive(Clone, Default)]
-pub struct ContextInfo {
-    /// What handler deadlines and [`wait_stop`](Self::wait_stop) go by. A serving
-    /// driver replaces it with `Config::transport.clocks` before dispatch, so there set
-    /// the clocks of the transport. In a request made in the process, which no driver
-    /// touches, what is set here counts.
-    // Public for that request, and since a private field would keep callers from
-    // `ContextInfo { tls, ..ContextInfo::default() }`, which a driver of a stream of
-    // one's own begins with.
-    pub clocks: crate::Clocks,
-    /// Use the listener to select a proxy trust policy. If servers sharing an
-    /// application have different policies, give them disjoint listener ranges.
-    pub connection: crate::ConnectionInfo,
-    /// The stop of the server. Every one of them sets it, and async code awaits
-    /// [`stopped`](crate::StopToken::stopped) on each. For a connection that you drive yourself
-    /// give it the token of a [`StopSource`](crate::StopSource) of yours, which then ends the
-    /// connection as well. The default is that nothing stops it.
-    pub stop: crate::StopToken,
-    /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
-    /// the stream, and with `accept_async` or `accept_http2` from beside it. After
-    /// `accept_http2` the driver sees there whether the client has chosen HTTP/2.
-    #[cfg(feature = "tls")]
-    pub tls: Option<Arc<crate::tls::Info>>,
-}
-impl ContextInfo {
-    pub(super) fn whose(&self) -> Whose {
-        Whose {
-            info: self.connection,
-            ..Whose::default()
-        }
-    }
-    /// Have synchronous code sleep for `timeout`, or less when the server stops. Whether it
-    /// does. This is [`StopToken::wait`](crate::StopToken::wait) by the [`clocks`](Self::clocks)
-    /// here.
-    pub fn wait_stop(&self, timeout: impl Into<straumr_base::time::Timeout>) -> bool {
-        self.stop.wait(timeout, &self.clocks)
-    }
-}
 pub struct Request {
     head: OwnedRequestHead,
     body: Body,
@@ -142,21 +36,6 @@ pub struct Request {
     /// process-wide default.
     pub(super) threads: Option<Threads>,
     driver: Driver,
-}
-
-/// What the driver supplies beyond the public connection context. Keeping
-/// this on the request preserves it when a layer calls another app.
-#[derive(Default)]
-struct Driver {
-    scheme: Option<straumr_http_core::Scheme>,
-    blocking: bool,
-    stream: Option<crate::StreamId>,
-    events: crate::events::WeakSink,
-    busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    exchange: Option<Arc<crate::exchange::UploadState>>,
-}
-pub(super) fn uncoded_token() -> &'static str {
-    straumr_http_core::ContentCoding::Identity.token()
 }
 
 impl std::fmt::Debug for Request {
@@ -212,9 +91,8 @@ impl Request {
         &mut self,
         limit: crate::BodyLimit,
         limits: &Arc<super::CollectionLimits>,
-    ) -> bool {
-        self.body.set_collection(limits);
-        self.body.enter(limit).is_ok()
+    ) -> Result<(), crate::streaming::reply::Rejected> {
+        self.body.admit(limit, limits)
     }
     pub(super) fn refuse_upload(&mut self) {
         self.body.refuse();
@@ -308,14 +186,8 @@ impl Request {
     }
     /// What goes wrong with a request that no driver has made reaches the diagnostics
     /// alone. That it was refused is for its caller to see, in the reply.
-    pub(super) fn whose(&self) -> Whose {
-        Whose {
-            stream: self.driver.stream,
-            events: self.driver.events.clone(),
-            busy: self.driver.busy.clone(),
-            exchange: self.driver.exchange.clone(),
-            ..self.info.whose()
-        }
+    pub(crate) fn whose(&self) -> Whose {
+        self.driver.whose(&self.info)
     }
     /// Run this request's offloaded synchronous work, and its reply's
     /// synchronous body, on `threads` instead of [`Threads::shared`]. It is for a request made
@@ -480,52 +352,6 @@ impl Request {
             info: &self.info,
             params: &self.params,
             values: &mut self.values,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_drivers_attach_the_exchange_even_without_content() {
-        let info = ContextInfo {
-            connection: crate::test_key(19, 3).info(crate::Peer::InProcess),
-            ..Default::default()
-        };
-        let connection = Connection {
-            info: &info,
-            threads: &Threads::shared(),
-            cfg: &Config::default(),
-        };
-        for stream in [None, crate::StreamId::new(1), crate::StreamId::new(3)] {
-            let mode = stream.map_or(Mode::Sequential, |_| Mode::Duplex(Arc::default()));
-            let (state, mut whose) =
-                connection.start(crate::BodyFraming::None, mode, &Whose::default());
-            whose.stream = stream;
-            let head = Request::build(crate::Method::GET, "/")
-                .header("host", "a")
-                .body("")
-                .unwrap()
-                .head;
-            let req = connection
-                .prepare(head, &whose, None, false)
-                .attach(Body::empty(Arc::clone(&state)));
-            assert_eq!(
-                (req.info().connection.id, req.info().connection.listener),
-                (Some(crate::test_id(19)), crate::ListenerId(3))
-            );
-            assert_eq!(req.stream_id(), stream);
-            assert_eq!(req.whose().stream, stream);
-            assert!(Arc::ptr_eq(&req.body.state, &state));
-            assert!(Arc::ptr_eq(&req.whose().exchange.unwrap(), &state));
-            assert!(req.body.is_empty());
-            assert!(
-                futures_lite::future::block_on(req.body.collect(crate::BodyLimit(0)))
-                    .unwrap()
-                    .is_empty()
-            );
         }
     }
 }

@@ -7,8 +7,8 @@ fuzzers in this repository.
 
 A pure-Rust HTTP server built on the sans-IO core of `straumr-http-core`. The
 small server speaks HTTP/1.1, the `web` layer HTTP/1.1 and optionally HTTP/2.
-The default build gives you the router and a small blocking callback server.
-Optional features add the `web` application layer (routing, streaming bodies,
+The default build gives you a small blocking callback server.
+Optional features add the `web` application layer (`router::Router`, streaming bodies,
 middleware, SSE, and upgrades on plain threads or Tokio), TLS, request/response
 formats, static files, compression, and a loopback test stub.
 
@@ -53,6 +53,14 @@ All features are off by default. `json`, `form`, `multipart`, `extract`,
 | `files` | Static files with byte ranges and precompressed variants |
 | `compression` | gzip and zstd responses |
 | `stub` | Loopback test server with expectations and transport faults (delays, cut-offs, resets) |
+
+The two web servers infer the application type from `Server::new(app)`. In a function
+signature use `web::blocking::Server<web::App>` or `web::runtime::Server<web::App>`.
+
+The error types follow the readers. `FieldError` requires `web`, `JsonPosition` requires
+`json`, and `MultipartLimit` and `MultipartProblem` require `multipart`.
+`BodyFormat` and `DeclarationError` are available with any body decoder.
+`ContentError` and `Format` are also available with `extract` for path captures.
 
 ## A small blocking server
 
@@ -493,7 +501,7 @@ accepting, with a `ListenerError` as its payload. An error from before the serve
 ```rust,no_run
 use straumr_server::{WithCauses, web::blocking::{ServeFailure, Server}};
 
-# fn run(server: Server) {
+# fn run(server: Server<straumr_server::web::App>) {
 match server.serve() {
     Ok(drain) => println!("{:?}, {} left", drain.reason, drain.survivors),
     Err(error) => match ServeFailure::of(&error) {

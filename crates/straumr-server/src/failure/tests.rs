@@ -17,6 +17,7 @@ fn foreign() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, Foreign)
 }
 
+#[cfg(feature = "web")]
 #[test]
 fn registration_errors_redact_input_even_when_printed_directly() {
     use crate::{Method, router::Router};
@@ -386,6 +387,7 @@ fn what_is_copied_is_the_payload_on_both_sides() {
         }
     }
     check(BodyError::TooLarge);
+    #[cfg(feature = "json")]
     check(ContentError::Json {
         malformed: true,
         position: JsonPosition { line: 1, column: 2 },

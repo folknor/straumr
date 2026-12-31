@@ -2,10 +2,10 @@
 use super::{Miss, Params, Reply, Request, Route, Task, sync};
 use crate::{
     BodyError, BodyLimit,
-    exchange::UploadState,
+    streaming::reply::Rejected,
     web::routes::{CodingPolicy, Handler, Layer, Layers},
 };
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 pub(super) struct Matched {
     pub(super) params: Params,
@@ -41,7 +41,7 @@ enum Action {
         handler: Handler,
         coding: CodingPolicy,
     },
-    TooLarge(Weak<UploadState>),
+    TooLarge(Rejected),
 }
 impl Endpoint {
     fn next(&mut self) -> Option<Layer> {
@@ -154,7 +154,7 @@ impl Next {
         if self.blocking {
             req.restrict_to_blocking();
         }
-        let upload = Arc::clone(&req.content().state);
+        let upload = req.content().answer();
         // The only way in for any body, be it the first or one that a layer has
         // put in its place. One that was let in before is so again.
         if let Endpoint::Matched {
@@ -163,13 +163,12 @@ impl Next {
             action,
             ..
         } = &mut self.endpoint
-            && !req.admit(*limit, collection)
+            && let Err(rejected) = req.admit(*limit, collection)
         {
             // Logging and request taps also see this. No layer may demand an
             // upload we refused, and whatever they pass on instead, the
             // handler is out of reach.
-            req.refuse_upload();
-            *action = Action::TooLarge(Arc::downgrade(&upload));
+            *action = Action::TooLarge(rejected);
         }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.
@@ -194,8 +193,7 @@ impl Next {
             // room.
             reply.report_refusal(&offload.whose);
             reply.attach(offload);
-            let failure = upload.failure().cloned();
-            match reply.settled(upload, failure) {
+            match upload.layer(reply) {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             }

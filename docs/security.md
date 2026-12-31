@@ -447,7 +447,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `gethostname` on the BSDs
   (`src/pac/wpad.rs`).
 - **`straumr-server` (`#![deny(unsafe_code)]`):** `kqueue` calls for idle
-  connection parking (`src/web/park/kqueue.rs`), an `ioctl` on Linux and Android that asks
+  connection parking (`src/streaming/park/kqueue.rs`), an `ioctl` on Linux and Android that asks
   TCP how much it has yet to send (`src/blocking/endpoint.rs`), and Windows `NtOpenFile` to open
   static files without traversing symlinks or junctions
   (`src/web/files/disk/windows.rs`).

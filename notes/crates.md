@@ -1,35 +1,33 @@
 # How the family should be sliced into crates
 
-Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 5 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
+Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 5 are implemented. The proposed sixth step was dropped. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
 sources, divided by a script. They are not to be compared with the code column of tokei. "~" marks an estimate, wherever a cut goes
 through files. Integration tests come on top.
 
 ## Result
 
 There are 13 publishable crates. Ten continue from 0.0.2, and `straumr-host`, `straumr-pki` and `straumr-dial` are new.
-The proposal adds `straumr-web` for a total of 14.
 
 The edges are direct dependencies of the published code. In brackets is the feature that brings one.
 
 | Crate | Purpose | Size | Depends on (family) | Used by (family) |
 |---|---|---|---|---|
 | `straumr-base` | What every crate shares: errors, panics, locks, wiping, entropy, Base64, the calendar, and the vocabulary of time | ~4.1k / 2k | none | all |
-| `straumr-diagnostics` | Events, and the observer or logger that an application gives | 1.1k / 0.2k | base | all but base and http-core, and web if it reports nothing itself |
-| `straumr-host` | What the family asks of the system: clocks and timers that run, waits, sockets, threads, child processes | ~5.9k / 3.9k | base, diagnostics | tls, dial, http, proxy, ws, server, web, sftp |
-| `straumr-crypto` | Cryptography, keys and their DER | ~52k / 22k | base, diagnostics | pki, tls, proxy, ws, web, server [tls] |
+| `straumr-diagnostics` | Events, and the observer or logger that an application gives | 1.1k / 0.2k | base | all but base and http-core |
+| `straumr-host` | What the family asks of the system: clocks and timers that run, waits, sockets, threads, child processes | ~5.9k / 3.9k | base, diagnostics | tls, dial, http, proxy, ws, server, sftp |
+| `straumr-crypto` | Cryptography, keys and their DER | ~52k / 22k | base, diagnostics | pki, tls, proxy, ws, server [web or tls] |
 | `straumr-pki` | Certificates, revocation, path validation, names, roots, the trust of the system | ~32k / 34k, of which 7k are the table of public suffixes | base, diagnostics, crypto | tls, dial, proxy [pac, system-trust], server [tls] |
 | `straumr-tls` | TLS 1.2 and 1.3, streams, the ureq connector as a feature | ~30.5k / 42.5k | base, diagnostics, host, crypto, pki | dial, http, proxy, ws [tls], server [tls] |
-| `straumr-http-core` | Grammar of HTTP and the sans-IO engines, HTTP/2 as the feature `h2` | 28k / 18.6k, without `h2` ~16.4k / 6k | base | dial, http, proxy, ws, server, web |
+| `straumr-http-core` | Grammar of HTTP and the sans-IO engines, HTTP/2 as the feature `h2` | 28k / 18.6k, without `h2` ~16.4k / 6k | base | dial, http, proxy, ws, server |
 | `straumr-dial` | From an origin to a connected, secured transport: lookup, race, TLS policy, connectors and what they agree on | ~5k / 3k | base, diagnostics, host, pki, tls, http-core | http, proxy, ws [dial] |
 | `straumr-http` | HTTP client | ~14.5k / 12k | base, diagnostics, host, tls, http-core [h2], dial | proxy [pac] |
 | `straumr-proxy` | Proxy discovery, logins and tunnels | 25.5k / 13.3k | base, diagnostics, host, crypto, tls, http-core, dial; pki [pac, system-trust]; http [pac] | none |
 | `straumr-ws` | WebSocket engine and drivers | 20.9k / 5.1k | base, diagnostics, host, crypto, http-core; tls [tls]; dial [dial] | none |
-| `straumr-server` | Executes HTTP: listeners, admission, exchanges, TLS, bodies, workers, the callback server and the stub | ~30k / 16k | base, diagnostics, host, http-core, its `h2` as [h2]; crypto, pki, tls [tls] | web |
-| `straumr-web` | The application on top: routes, filters, extraction, files, compression, multipart, event streams | ~13k / 3k | base, host, crypto, http-core, server | none |
+| `straumr-server` | Listeners, admission, exchanges, TLS, bodies, workers, callback server, stub and optional web application | ~43k / 19k | base, diagnostics, host, http-core [h2], crypto [web or tls], pki and tls [tls] | none |
 | `straumr-sftp` | SFTP over the system's `ssh` | 17.2k / 4.5k | base, diagnostics, host | none |
 
 As dev-dependencies the present ones stay: ws on proxy, server on ws, proxy on http. Those with a version count for the order of publishing,
-so none may point up a cut: pki must not take tls for its tests, nor dial http, nor server web. Such tests go to the upper crate, or
+so none may point up a cut: pki must not take tls for its tests, nor dial http. Such tests go to the upper crate, or
 to `straumr-family-tests`.
 
 ## The question of straumr-host
@@ -85,9 +83,9 @@ tools and test peers that ask for both protocols. Dial's `h2` feature allows off
 of the engines. HTTP turns it on with its own `h2`. Each caller states what it can accept,
 including when other crates enable more features on dial. The `http1` sweep includes dial.
 
-**web** gets from `straumr-server` the application half of `web/` and `router.rs`. Server keeps the drivers, HTTP/2, `park`, `outbox`, `Threads`
-and the pools of workers. `Concurrency` and its queues are policy and go to web, which needs the
-timers of host for them (`concurrency/timers.rs`). `sync.rs` is divided along the same line.
+**server** keeps the application in `web/` and the streaming connections in `streaming/`. A driver
+dispatches through a private service contract. The application hands back its reply and the
+server settles the upload. The callback and streaming drivers still share one HTTP/1 loop.
 
 **Test kit**: `codings` (1.9k lines, with `mbrotli`, `twox-hash`, `crc32fast`) leaves `straumr-test-support` for an unpublished `straumr-test-codings`. The other
 kits stay, `straumr-test-ws` with its 16 lines too: each stands on the finished crate that it is for, and costs nothing.
@@ -98,7 +96,6 @@ kits stay, `straumr-test-ws` with its 16 lines too: each stands on the finished 
 |---|---|---|---|---|
 | pki / tls | Tools for CAs and requests, offline validation (`CertificatePolicy` is one already), WPAD in the proxy | A verifier builds no TLS. MPL data in one place | Validation that knows alerts, handshakes, versions | 33 of 65 commits |
 | dial / http | ws, proxy | ws and proxy depend on no HTTP client. The heavy parts were optional already | Dialling that knows requests, pools, bodies | 17 of 31 |
-| server / web | Callback server and stub today, other frameworks | Little: features did that | Execution that knows web types, which `failure.rs`, `events.rs`, `exchange.rs`, `blocking/transport.rs` and `tls/stream.rs` do today | 54 of 83 for all of `web/`, not for this cut |
 | host / base | http-core, crypto, pki | Little code | Engines that start threads, sleep or open sockets | 3 of 5, too few to say |
 | diagnostics / base | Applications, by name in their manifest | Nothing | Parsers that report | as above |
 
@@ -146,28 +143,12 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
 3. Done. Feature `h2` in http-core and both drivers, including connector errors and ALPN.
 4. Done. Certificate verification, local chain inspection and trust sources to pki.
 5. dial: complete, including the switch of ws and proxy. The OS resolver remains in host.
-6. server and web: the service contract inside of the crate first, with the router and the application half on it. Then move.
+6. Dropped. Two fresh reviews of the code found no second user of either half of `straumr-server`.
+   A separate `straumr-web` would have to expose decisions the two share about parking uploads,
+   settling failed bodies, reserving workers and replacing replies before committing headers.
+   Keeping those operations private lets the server enforce their order. Reconsider only when
+   there is a real second user of one half.
 
 At any time: `straumr-test-codings`, and the guards of the ws engine, the proxy protocol and the ureq connector.
 
-A release can be made after 3, 4, 5 or 6. Step 2 removed the old time crate before the first release of host.
-
-**What decides step 6.** The contract has a request with its upload, a response with its body source, workers, upgrades and outcomes, all public
-and fit for somebody else's framework. Four places are hard: suspending an upload while a handler waits for its place (`park_upload`), a
-replacement for a response that failed before its head (`stand_in`, which calls the app), filters over bodies, and errors of the framework that
-the server must not know. If web needs hidden functions of the server for any of them, or `Exchange`, `Serving`, `Wire`, `Outbox` or `Whose`
-get out, the border is wrong. Then it stays one crate with `web` above a private lower half. There is one HTTP/1 loop already
-(`Exchange::drive`, with one adapter for callbacks and stub and one for web), and it stays.
-
-## Where the two still differ
-
-Both agree to all fourteen crates, to what moves and to the order. Codex checked this document against the code, and its corrections are in it. What is left is
-how sure one border is:
-
-**server / web.** *Claude:* the least certain of the three cuts. It saves no dependency, nobody outside has asked for the lower half, and a public
-contract of that breadth is a burden for good. So the contract is to be judged once it stands inside of the crate, and one crate is a good end too.
-*Codex:* it is the right end state now. Several things execute on the lower half, the wrong dependencies were really written, the two are large, and the
-contract is worth having for others. A bad contract is a reason to design it again. Only one that cannot do without hidden parts is a reason to stop.
-
-Not a dispute, but the owner's to decide: whether to publish after each of 3, 4, 5 and 6, or once at the end. Many releases mean one change of names
-at a time, one release means one round of publishing and of renames for all. Claude leans to the first, Codex to neither. Both would publish 1 to 3 together.
+A release can be made after 3, 4 or 5. Step 2 removed the old time crate before the first release of host.

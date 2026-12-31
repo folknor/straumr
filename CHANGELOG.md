@@ -359,6 +359,12 @@ These have changed as well:
 
 ### straumr-server
 
+- In type annotations use `web::blocking::Server<App>` and `web::runtime::Server<App>`.
+  Both constructors infer the application type from `Server::new(app)`.
+- Enable `web` for `router` and `FieldError`. The content variants of `BodyError` and the types they carry
+  follow the enabled readers. `JsonPosition` needs `json`, and `MultipartProblem` and `MultipartLimit` need
+  `multipart`. `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`.
+
 | Before | Now |
 |---|---|
 | `serve()` returning the number of connections left, or `()` | A `DrainReport`. If the last listener has failed, `ServeFailure::of(&error)` has it too |

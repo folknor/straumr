@@ -1,6 +1,8 @@
 use super::{Params, Reply, Request, Route, Routes, Threads, cors, sync};
 use crate::{BodyLimit, Response, UsageError, router::is_path};
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+#[cfg(feature = "tokio")]
+use std::sync::Arc;
+use std::{borrow::Cow, future::Future};
 
 #[test]
 fn nested_cors_respects_existing_variation() {
@@ -18,33 +20,9 @@ fn nested_cors_respects_existing_variation() {
     }
 }
 
-pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+use super::Task;
 type Rewrite = Box<dyn for<'a> Fn(&'a str) -> Cow<'a, str> + Send + Sync>;
-/// A rejected intermediate path or a request head that could not hold the final path.
-#[derive(Debug, Clone)]
-pub struct RewriteError {
-    /// Zero-based position in registration order.
-    pub step: usize,
-    pub cause: UsageError,
-}
-impl std::fmt::Display for RewriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "App::rewrite_path step {} failed ({})",
-            self.step, self.cause
-        )
-    }
-}
-impl std::error::Error for RewriteError
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
+pub use crate::issues::RewriteError;
 /// Why no route is looked for, or none was found.
 enum Miss {
     Answer(Box<Response>),
@@ -250,7 +228,7 @@ impl App {
     /// The handler returns whatever turns into a [`Reply`]: that itself, a
     /// [`Response`], a bare [`FinalStatus`](crate::FinalStatus), or a [`Result`] of one
     /// with one of these, an [`io::Error`](std::io::Error), a
-    /// [`BodyError`](crate::BodyError) or a [`ContentError`](crate::ContentError) as its
+    /// [`BodyError`](crate::BodyError) or a `ContentError` as its
     /// error, so `?` works.
     ///
     /// # Panics
@@ -353,13 +331,12 @@ impl App {
                 .compression
                 .as_ref()
                 .map(|options| (super::coding::Preferences::of(&head), options));
-            let upload = Arc::clone(&req.content().state);
+            let upload = req.content().answer();
             if refusal.is_none()
                 && self.cors
                 && let Some(reply) = cors::preflight(&head)
             {
-                let failure = upload.answer();
-                return match reply.settled(upload, failure) {
+                return match upload.finish(reply) {
                     Ok(reply) => reply,
                     Err(task) => task.await,
                 };
@@ -387,8 +364,7 @@ impl App {
             let reply = next.run(req).await;
             // Everything below, and the driver after it, goes by the upload as it is
             // now, whoever still holds the body.
-            let failure = upload.answer();
-            let reply = match reply.settled(upload, failure) {
+            let reply = match upload.finish(reply) {
                 Ok(reply) => reply,
                 Err(task) => task.await,
             };

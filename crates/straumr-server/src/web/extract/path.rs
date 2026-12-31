@@ -50,47 +50,7 @@ impl<S: Sync, T: DeserializeOwned> FromRequestParts<S> for Path<T> {
     }
 }
 
-/// The captures of the route are not what [`Path`] was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PathError {
-    /// The client has asked for a path that the handler cannot use, which is a 400: a capture
-    /// is no `T`, or is [malformed](ContentError::is_malformed). What a type of the
-    /// application's says without naming a reason of the other kind is taken for this.
-    Content(ContentError),
-    /// The route does not have the captures that the type with this name asks for, or no
-    /// capture can be one of its parts. That is a fault of the application, so it is a 500, with
-    /// this error in [`Reply::error`].
-    Route(TypeName),
-}
-/// The name of a type that [`Path`] was asked for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct TypeName(&'static str);
-impl TypeName {
-    /// As [`type_name`] gives it.
-    pub fn as_str(&self) -> &'static str {
-        self.0
-    }
-}
-impl fmt::Display for TypeName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl fmt::Debug for TypeName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl fmt::Display for PathError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Content(error) => error.fmt(f),
-            Self::Route(name) => write!(f, "the captures of the route do not make a {name}"),
-        }
-    }
-}
-impl std::error::Error for PathError where Self: Send + Sync + 'static {}
+pub use crate::issues::{PathError, TypeName};
 impl From<PathError> for io::Error {
     fn from(error: PathError) -> Self {
         match error {

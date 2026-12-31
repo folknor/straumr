@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use straumr_server::{
-    BodyError, BodyFormat, BodyLimit, FinalStatus, Method, Response, Version,
+    BodyError, BodyLimit, FinalStatus, Method, Response, Version,
     web::{App, Concurrency, Config, Reply, Request, SyncNext},
 };
 
@@ -323,15 +323,18 @@ fn both_ways_to_return_the_error_tell_the_client() {
         assert!(is_refused(&reply));
     }
     // The header would tell the client to mend the coding.
-    let other = BodyError::UnsupportedType(straumr_server::DeclarationError {
-        requested: BodyFormat::Json,
-        reason: straumr_server::FieldError::Missing,
-    });
-    for reply in [
-        Reply::from(other.clone()),
-        std::io::Error::from(other).into(),
-    ] {
-        assert_eq!((status(&reply), takes(&reply)), (415, None));
+    #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
+    {
+        let other = BodyError::UnsupportedType(straumr_server::DeclarationError {
+            requested: straumr_server::BodyFormat::Json,
+            reason: straumr_server::FieldError::Missing,
+        });
+        for reply in [
+            Reply::from(other.clone()),
+            std::io::Error::from(other).into(),
+        ] {
+            assert_eq!((status(&reply), takes(&reply)), (415, None));
+        }
     }
 }
 

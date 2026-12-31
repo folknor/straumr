@@ -586,12 +586,12 @@ fn a_connection_cut_off_did_not_lose_its_peer() {
 #[cfg(feature = "web")]
 #[test]
 fn a_record_not_sent_in_time_fails_the_outbox() {
-    use crate::web::{Threads, outbox::Outbox, park::Poller};
+    use crate::streaming::{Threads, outbox::Outbox, park::Poller};
     let (_peer, mut wire) = wire(false);
     let (poller, watcher) = Poller::start(
         system(),
         Threads::default(),
-        crate::tuning::web::DEFAULT_POLL_RETRY,
+        crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
     .unwrap();
     let outbox = Outbox::new(
@@ -626,12 +626,12 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
 #[cfg(feature = "web")]
 #[test]
 fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
-    use crate::web::{Threads, outbox::Outbox, park::Poller};
+    use crate::streaming::{Threads, outbox::Outbox, park::Poller};
     let (_peer, mut wire) = wire(false);
     let (poller, watcher) = Poller::start(
         system(),
         Threads::default(),
-        crate::tuning::web::DEFAULT_POLL_RETRY,
+        crate::tuning::streaming::DEFAULT_POLL_RETRY,
     )
     .unwrap();
     let security = Security::Plain;
