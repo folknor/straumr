@@ -582,7 +582,7 @@ impl Channel {
                 // Taken attaches its own wait token to the loss before polling.
                 Needs::Input | Needs::Loss => endpoint::READABLE,
                 Needs::Either => endpoint::READABLE | PollFlags::OUT,
-                Needs::Retry => return Err(reason),
+                Needs::Retry | Needs::Recalled => return Err(reason),
             })),
             Call::Failed(e) => Err(e.into_io()),
         }

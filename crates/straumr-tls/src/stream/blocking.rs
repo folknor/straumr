@@ -5,24 +5,17 @@ use super::*;
 use std::io::{Read, Write};
 use straumr_base::time::Clock;
 use straumr_host::SystemClock;
-use straumr_host::{BoundedIo, news_of_loss, without_waiting};
+use straumr_host::{
+    AfterRead, AfterWrite, BoundedIo, after_read, after_write, news_of_loss, without_waiting,
+};
 
 /// A transport that keeps the thread waiting, or says `WouldBlock`.
 #[derive(Default)]
 pub(super) struct Blocking {
     /// Why there was no room, while no call may wait. It is the first such error, which a
-    /// driver above may know by its mark.
+    /// driver above may know by its mark. A call that was put off since then takes its place, and
+    /// ends the read.
     stuck: Option<Pause>,
-}
-
-/// The transport keeps the time across interruptions: see [`TlsStream`].
-fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match call() {
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
 }
 
 pub(super) struct Pause {
@@ -30,37 +23,58 @@ pub(super) struct Pause {
     reason: io::Error,
 }
 
-fn stopped(error: io::Error, way: straumr_host::Way) -> Stop<Pause> {
-    use straumr_host::Retry;
-    let needs = match straumr_host::blocking_retry(&error, way) {
-        Retry::Input => Needs::Input,
-        Retry::Room => Needs::Room,
-        Retry::Deferred => Needs::Retry,
-        Retry::Final => return Stop::Failed(error),
-    };
-    Stop::Later(Pause {
-        needs,
-        reason: error,
-    })
+/// Makes a read again for as long as it is interrupted. The transport keeps the time across that:
+/// see [`TlsStream`].
+fn reading(mut call: impl FnMut() -> io::Result<usize>) -> Result<usize, Stop<Pause>> {
+    loop {
+        let reason = match call() {
+            Ok(n) => return Ok(n),
+            Err(error) => error,
+        };
+        let needs = match after_read(&reason) {
+            AfterRead::Interrupted => continue,
+            AfterRead::NotReady => Needs::Input,
+            AfterRead::Deferred => Needs::Retry,
+            AfterRead::Recalled => Needs::Recalled,
+            AfterRead::NewsOfLoss => Needs::Loss,
+            AfterRead::Final => return Err(Stop::Failed(reason)),
+        };
+        return Err(Stop::Later(Pause { needs, reason }));
+    }
+}
+
+/// As [`reading`] for a write or a flush.
+fn writing<T>(mut call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<Pause>> {
+    loop {
+        let reason = match call() {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        let needs = match after_write(&reason) {
+            AfterWrite::Interrupted => continue,
+            AfterWrite::NoRoom => Needs::Room,
+            AfterWrite::Deferred => Needs::Retry,
+            AfterWrite::Final => return Err(Stop::Failed(reason)),
+        };
+        return Err(Stop::Later(Pause { needs, reason }));
+    }
 }
 
 impl Blocking {
     /// A deferred call can resume just like a write that found no room.
     fn output<T>(&self, call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<Pause>> {
-        let result = match &self.stuck {
-            None => uninterrupted(call),
-            Some(no_room) => match without_waiting(&no_room.reason, || uninterrupted(call)) {
-                Some(result) => result,
-                // It would wait once more, and there was no room just now.
-                None => {
-                    return Err(Stop::Later(Pause {
+        match &self.stuck {
+            None => writing(call),
+            Some(no_room) => {
+                without_waiting(&no_room.reason, || writing(call)).unwrap_or_else(|| {
+                    // It would wait once more, and there was no room just now.
+                    Err(Stop::Later(Pause {
                         needs: Needs::Room,
                         reason: ErrorKind::WouldBlock.into(),
-                    }));
-                }
-            },
-        };
-        result.map_err(|e| stopped(e, straumr_host::Way::Write))
+                    }))
+                })
+            }
+        }
     }
 }
 
@@ -69,7 +83,7 @@ impl<S: Read + Write> Port<S> for Blocking {
     const BLOCKS: bool = true;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Pause>> {
-        let mut read = || uninterrupted(|| io.read(buf));
+        let mut read = || reading(|| io.read(buf));
         let result = match self.stuck.take() {
             None => read(),
             Some(no_room) => match without_waiting(&no_room.reason, &mut read) {
@@ -81,7 +95,7 @@ impl<S: Read + Write> Port<S> for Blocking {
                 None => return Err(Stop::Later(no_room)),
             },
         };
-        result.map_err(|e| match stopped(e, straumr_host::Way::Read) {
+        result.map_err(|stop| match stop {
             Stop::Later(Pause {
                 needs: Needs::Input,
                 reason,
@@ -100,7 +114,12 @@ impl<S: Read + Write> Port<S> for Blocking {
     }
 
     fn no_room(&mut self, error: Pause) {
-        self.stuck.get_or_insert(error);
+        match error.needs {
+            Needs::Retry | Needs::Recalled | Needs::Loss => self.stuck = Some(error),
+            Needs::Input | Needs::Room | Needs::Either => {
+                self.stuck.get_or_insert(error);
+            }
+        }
     }
     fn may_wait(&mut self) {
         self.stuck = None;
@@ -114,12 +133,12 @@ impl<S: Read + Write> Port<S> for Blocking {
             reason,
         })
     }
-    // A deferred look gives no reason to end input after output was lost.
-    fn look_again(&mut self, halt: &Pause, _: &mut Search) -> Option<Pause> {
-        (halt.needs == Needs::Retry).then(|| Pause {
-            needs: Needs::Retry,
-            reason: straumr_host::deferred(),
-        })
+    // Only a look that found nothing is a reason to end the input after output was lost.
+    fn look_again(&mut self, halt: Pause, _: &mut Search) -> Result<Pause, Pause> {
+        match halt.needs {
+            Needs::Retry | Needs::Recalled | Needs::Loss => Ok(halt),
+            Needs::Input | Needs::Room | Needs::Either => Err(halt),
+        }
     }
     fn last_words(&mut self) {}
 }
@@ -336,9 +355,17 @@ impl<S: Read + Write> TlsStream<S> {
     pub fn try_request_key_update(&mut self) -> Attempt<()> {
         self.call(|s, port| s.submit(port, Connection::request_key_update))
     }
-    /// Read and offer outstanding output on a transport configured never to wait.
+    /// Read and offer outstanding output on a transport configured never to wait. A read that
+    /// was [recalled](Needs::Recalled) or [put off](Needs::Retry) returns before anything is sent.
     pub fn read_immediate(&mut self, out: &mut [u8]) -> Attempt<Received> {
         let read = self.try_read_past_output(out);
+        if let Attempt::Later {
+            needs: Needs::Recalled | Needs::Retry,
+            ..
+        } = read
+        {
+            return read;
+        }
         if out.is_empty() || !self.output_owed() {
             return read;
         }

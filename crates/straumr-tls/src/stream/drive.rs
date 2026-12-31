@@ -51,9 +51,14 @@ pub(super) trait Port<S> {
     fn news_of_loss(&self) -> Option<Self::Halt>;
 
     /// Output was lost, and a look for what the peer had said before that came to `halt`.
-    /// None if there is no point in another look. Otherwise it is seen to, and this is how the
-    /// one that was made ends.
-    fn look_again(&mut self, halt: &Self::Halt, search: &mut Search) -> Option<Self::Halt>;
+    /// `Ok` if another look is seen to, with how the one that was made ends. A blocking one hands
+    /// `halt` itself on, with whatever mark it has. `Err` gives `halt` back if there is no point in
+    /// another look: to drop it can run code of the caller's, and the loss is kept before that.
+    fn look_again(
+        &mut self,
+        halt: Self::Halt,
+        search: &mut Search,
+    ) -> Result<Self::Halt, Self::Halt>;
 
     /// What is sent from here on is offered once, and nobody comes back for the rest. So no
     /// task is woken only because the transport was interrupted too often. Whether a call may
@@ -226,16 +231,18 @@ impl<S> TlsStream<S> {
                 later => later,
             });
         };
-        if let Err(Stop::Later(halt)) = &read {
-            if lost.is_waited_out() {
-                return read;
-            }
-            if let Some(halt) = port.look_again(halt, &mut self.search) {
-                return Err(Stop::Later(halt));
-            }
-        }
+        let read = match read {
+            Err(Stop::Later(halt)) if lost.is_waited_out() => return Err(Stop::Later(halt)),
+            Err(Stop::Later(halt)) => match port.look_again(halt, &mut self.search) {
+                Ok(halt) => return Err(Stop::Later(halt)),
+                Err(halt) => Err(Stop::Later(halt)),
+            },
+            read => read,
+        };
         // Before `read` is dropped, which can be an error of the caller's making.
-        Err(self.end_input(lost).into())
+        let ended = self.end_input(lost);
+        drop(read);
+        Err(ended.into())
     }
 
     /// The transport gives no more input. A timeout that a blocking one can go on after is no

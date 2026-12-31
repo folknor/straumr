@@ -160,8 +160,8 @@ use std::{
 
 use straumr_base::time::Clock;
 use straumr_host::{
-    Bound, BoundedIo, Exchanged, Operation, Step as Next, SystemClock, exchange, read_past_loss,
-    read_until_loss, without_waiting,
+    AfterWrite, Bound, BoundedIo, Exchanged, Operation, Step as Next, SystemClock, after_write,
+    exchange, read_past_loss, read_until_loss, without_waiting,
 };
 pub use straumr_host::{Socket, TimedSocket};
 
@@ -683,11 +683,14 @@ impl<S: Punctual> WebSocket<S> {
             Session::finish,
             |stream, handshake_done| {
                 let said = stream.say_goodbye(handshake_done.confirmation());
-                // It is said again, which the socket has to be open for.
-                if matches!(&said, Err(e) if e.kind() == io::ErrorKind::Interrupted ||
-                    straumr_host::blocking_retry(e, straumr_host::Way::Write) != straumr_host::Retry::Final)
-                {
-                    return said;
+                if let Err(e) = &said {
+                    match after_write(e) {
+                        // It is said again, which the socket has to be open for.
+                        AfterWrite::Interrupted | AfterWrite::NoRoom | AfterWrite::Deferred => {
+                            return said;
+                        }
+                        AfterWrite::Final => {}
+                    }
                 }
                 // Also behind a goodbye that failed: the peer is to hear of the end at least.
                 said.and(
@@ -792,7 +795,7 @@ fn blocking_read_returns_after_a_turn_of_interruptions() {
             cause: crate::InterruptionCause::Deferred
         })
     );
-    assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
+    assert!(matches!(error, Error::Io(e) if matches!(after_write(&e), AfterWrite::Deferred)));
     assert_eq!(ws.get_ref().0.0, straumr_host::Budget::LIMIT);
 }
 
@@ -887,7 +890,7 @@ fn interrupted_output_yields_without_losing_the_frame() {
                 cause: crate::InterruptionCause::Deferred
             })
         );
-        assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
+        assert!(matches!(error, Error::Io(e) if matches!(after_write(&e), AfterWrite::Deferred)));
         assert_eq!(ws.get_ref().calls, Budget::LIMIT);
         assert_eq!(ws.get_ref().sent.len(), if flush { 3 } else { 0 });
         ws.get_mut().calls = 0;

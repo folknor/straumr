@@ -3,7 +3,7 @@
 use super::{Goodbye, HandBack, IoOperation, OutputOp, Request, Session, port::Input};
 use crate::model::WsCleanup;
 use crate::{
-    AcceptPolicy, Accepted, ClientOpening, ClientOptions, Error, RequestRefusal,
+    AcceptPolicy, Accepted, ClientOpening, ClientOptions, Error, InterruptionCause, RequestRefusal,
     client::AnswerError, reports::Report,
 };
 use std::{convert::Infallible, io, time::Duration};
@@ -165,7 +165,7 @@ impl Client {
                 .earlier(Deadline::after(now, LAST_ANSWER_TIME))
                 .unwrap_or(Deadline::At(now)),
             op,
-            error: straumr_host::over(error),
+            error: straumr_host::conclude(error),
         };
     }
     fn failure(&mut self, now: Reading, whole: Deadline) -> AnswerError {
@@ -196,6 +196,11 @@ impl Phase for Client {
         done: Completion<'_>,
     ) -> Option<Self::Done> {
         use Completion::*;
+        // It is said once, and says more to the caller than how an opening ended that is
+        // over in any case.
+        if let Stopped(op, e @ HandBack(_, InterruptionCause::Recalled)) = done {
+            return Some(Err(AnswerError::Stopped(op, e)));
+        }
         let searching = matches!(self.state, ClientState::Last { .. });
         if matches!(self.state,ClientState::Last{end,..} if end.passed(now).unwrap_or(true)) {
             return Some(Err(self.failure(now, whole)));
@@ -378,6 +383,9 @@ impl Phase for Server {
             }
             _ => match done {
                 Expired => return Some(Err(AnswerError::Expired.into())),
+                Stopped(op, e @ HandBack(_, InterruptionCause::Recalled)) => {
+                    return Some(Err(AnswerError::Stopped(op, e).into()));
+                }
                 Stopped(op, _) if whole.passed(now).unwrap_or(true) => {
                     return Some(Err(AnswerError::Stopped(
                         op,

@@ -109,7 +109,10 @@ fn an_attempt_that_is_always_cut_short_ends() {
         after(crate::Budget::LIMIT - 1).unwrap(),
         crate::Budget::LIMIT
     );
-    assert!(crate::is_deferred(&after(usize::MAX).unwrap_err()));
+    assert!(matches!(
+        crate::after_read(&after(usize::MAX).unwrap_err()),
+        crate::AfterRead::Deferred
+    ));
 }
 
 /// Input to read. Winsock counts urgent data in `POLLIN`, which no ordinary read takes,

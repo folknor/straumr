@@ -101,9 +101,9 @@ mod polled {
                 Input::Plain | Input::Discard => (ask(self.cx, call), None),
             };
             let read = match result {
-                Asked::Ready(r) => {
-                    ReadFeedback::classify(straumr_base::Transfer::Read.count(buf.len(), r), None)
-                }
+                Asked::Ready(r) => Ok(ReadFeedback::polled(
+                    straumr_base::Transfer::Read.count(buf.len(), r),
+                )),
                 Asked::Nothing => Ok(ReadFeedback::Pending),
                 Asked::PutOff => Ok(ReadFeedback::Yielded),
             };
@@ -120,13 +120,13 @@ mod polled {
                 OutputOp::Flush => self.stream.flush(self.cx).map_ok(|()| 0),
             };
             match result {
-                Poll::Ready(r) => Output::classify(op.checked(bytes.len(), r), None),
+                Poll::Ready(r) => Ok(Output::polled(op.checked(bytes.len(), r))),
                 Poll::Pending => Ok(Output::Pending),
             }
         }
         fn end(&mut self, (): (), _: Goodbye) -> Result<Output<()>, HandBack> {
             match self.stream.end(self.cx) {
-                Poll::Ready(r) => Output::classify(r, None),
+                Poll::Ready(r) => Ok(Output::polled(r)),
                 Poll::Pending => Ok(Output::Pending),
             }
         }

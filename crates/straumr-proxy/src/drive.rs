@@ -7,13 +7,54 @@ use std::{
     io::{self, Read, Write},
     task::{Poll, ready},
 };
-use straumr_host::{Retry, Way, blocking_retry};
+use straumr_host::{AfterRead, AfterWrite, after_read, after_write};
+
+/// Why [`drive`] has stopped before the handshake was over, with the error of the stream. The next
+/// call goes on in every case. Closed on purpose, as [`Progress`] is.
+pub enum Suspended {
+    /// A read has found no input in its time.
+    Input(io::Error),
+    /// A write or a flush has found no room in its time.
+    Room(io::Error),
+    /// The stream put the call off. Go on in a later turn, see [`straumr_host::deferred`].
+    Deferred(io::Error),
+    /// The stream ended a read for a reason of its own, see [`straumr_host::recalled`].
+    Recalled(io::Error),
+    /// The stream told of lost output in place of waiting, see [`straumr_host::news_of_loss`].
+    NewsOfLoss(io::Error),
+}
+
+impl Suspended {
+    #[must_use]
+    pub fn into_error(self) -> io::Error {
+        match self {
+            Self::Input(e)
+            | Self::Room(e)
+            | Self::Deferred(e)
+            | Self::Recalled(e)
+            | Self::NewsOfLoss(e) => e,
+        }
+    }
+}
+
+/// The error can quote what somebody else wrote.
+impl std::fmt::Debug for Suspended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Input(_) => "Input(..)",
+            Self::Room(_) => "Room(..)",
+            Self::Deferred(_) => "Deferred(..)",
+            Self::Recalled(_) => "Recalled(..)",
+            Self::NewsOfLoss(_) => "NewsOfLoss(..)",
+        })
+    }
+}
 
 /// Where a driver stopped. Only [`Open`](Self::Open) is a tunnel. Closed on
 /// purpose, as [`Step`] is: whoever drives has to deal with every one.
 #[must_use = "there is no tunnel yet unless this is `Open`"]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Progress<W = io::Error> {
+pub enum Progress<W = Suspended> {
     /// The same stream and handshake can be driven again.
     NotReady(W),
     Open,
@@ -102,37 +143,50 @@ fn advance<E: From<Error>>(
     }
 }
 
-struct Plain<S>(S, Option<io::Error>);
+struct Plain<S>(S, Option<Suspended>);
 impl<S> Plain<S> {
-    fn call<T>(
-        &mut self,
-        way: Way,
-        mut op: impl FnMut(&mut S) -> io::Result<T>,
-    ) -> Poll<Result<T>> {
+    fn receive(&mut self, mut op: impl FnMut(&mut S) -> io::Result<usize>) -> Poll<Result<usize>> {
+        loop {
+            let error = match op(&mut self.0) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(error) => error,
+            };
+            self.1 = Some(match after_read(&error) {
+                AfterRead::Interrupted => continue,
+                AfterRead::NotReady => Suspended::Input(error),
+                AfterRead::Deferred => Suspended::Deferred(error),
+                AfterRead::Recalled => Suspended::Recalled(error),
+                AfterRead::NewsOfLoss => Suspended::NewsOfLoss(error),
+                AfterRead::Final => return Poll::Ready(Err(Error::Io(error))),
+            });
+            return Poll::Pending;
+        }
+    }
+    fn send<T>(&mut self, mut op: impl FnMut(&mut S) -> io::Result<T>) -> Poll<Result<T>> {
         loop {
             let error = match op(&mut self.0) {
                 Ok(value) => return Poll::Ready(Ok(value)),
                 Err(error) => error,
             };
-            if blocking_retry(&error, way) != Retry::Final {
-                self.1 = Some(error);
-                return Poll::Pending;
-            }
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Poll::Ready(Err(Error::Io(error)));
-            }
+            self.1 = Some(match after_write(&error) {
+                AfterWrite::Interrupted => continue,
+                AfterWrite::NoRoom => Suspended::Room(error),
+                AfterWrite::Deferred => Suspended::Deferred(error),
+                AfterWrite::Final => return Poll::Ready(Err(Error::Io(error))),
+            });
+            return Poll::Pending;
         }
     }
 }
 impl<S: Read + Write> Line<Error> for Plain<&mut S> {
     fn write(&mut self, bytes: &[u8], _: bool) -> Poll<Result<usize>> {
-        self.call(Way::Write, |io| io.write(bytes))
+        self.send(|io| io.write(bytes))
     }
     fn flush(&mut self) -> Poll<Result<()>> {
-        self.call(Way::Write, Write::flush)
+        self.send(Write::flush)
     }
     fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize>> {
-        self.call(Way::Read, |io| io.read(buf))
+        self.receive(|io| io.read(buf))
     }
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
@@ -149,9 +203,8 @@ impl<S: Read + Write> Line<Error> for Plain<&mut S> {
 /// stream is not ready, that is [`Progress::NotReady`], and the next call goes on where
 /// this one stopped. A write or flush signals a timeout with `WouldBlock` alone, as a
 /// [`TlsStream`](straumr_tls::TlsStream) does, and its `output_owed` tells whether it
-/// waits to write while it is read from. If the stream defers any of these operations
-/// ([`straumr_host::is_deferred`]), `drive` also returns [`Progress::NotReady`]. Resume
-/// on a later turn. Every other error except an interruption ends the handshake. On Unix that
+/// waits to write while it is read from. A stream can also defer any of these operations or recall
+/// a read. [`Suspended`] says which it was. Every other error except an interruption ends the handshake. On Unix that
 /// includes a `TimedOut` of the system itself, which has given the connection up.
 ///
 /// A call that is interrupted is made again at once, so the stream has to keep the time
@@ -221,7 +274,7 @@ fn a_deferred_operation_returns_control_and_keeps_its_step() {
     for attempt in [1, 3, 5] {
         assert!(matches!(
             drive(&mut stream, &mut handshake),
-            Ok(Progress::NotReady(e)) if straumr_host::is_deferred(&e)
+            Ok(Progress::NotReady(Suspended::Deferred(_)))
         ));
         assert_eq!(stream.attempt, attempt);
     }
@@ -240,10 +293,27 @@ fn other_errors_and_write_timeouts_still_end_the_handshake() {
     ] {
         let mut error = Some(error);
         assert!(matches!(
-            Plain((), None).call::<()>(Way::Write, |_| Err(error.take().unwrap())),
+            Plain((), None).send::<()>(|_| Err(error.take().unwrap())),
             Poll::Ready(Err(Error::Io(_)))
         ));
     }
+}
+
+#[test]
+fn a_read_says_why_it_has_stopped() {
+    let stops = |error: io::Error| {
+        let mut error = Some(error);
+        let mut plain = Plain((), None);
+        assert!(plain.receive(|_| Err(error.take().unwrap())).is_pending());
+        plain.1.unwrap()
+    };
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+        assert!(matches!(stops(kind.into()), Suspended::Input(e) if e.kind() == kind));
+    }
+    assert!(matches!(
+        stops(straumr_host::recalled()),
+        Suspended::Recalled(_)
+    ));
 }
 
 /// The system says so once, and then only that the input has ended.

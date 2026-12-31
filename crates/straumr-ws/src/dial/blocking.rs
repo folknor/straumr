@@ -608,14 +608,79 @@ fn a_yield_is_no_silence_and_no_trap() {
         if found {
             assert_eq!(read.unwrap(), 1);
         } else {
-            assert!(straumr_host::is_deferred(&read.unwrap_err()));
+            assert!(matches!(
+                straumr_host::after_read(&read.unwrap_err()),
+                straumr_host::AfterRead::Deferred
+            ));
         }
     }
     let mut stream = stream(Says(Some(ErrorKind::Interrupted)));
-    assert!(straumr_host::is_deferred(&stream.write(b"x").unwrap_err()));
+    assert!(matches!(
+        straumr_host::after_write(&stream.write(b"x").unwrap_err()),
+        straumr_host::AfterWrite::Deferred
+    ));
     let no_room = stream.waits.no_room();
     let read = straumr_host::without_waiting(&no_room, || stream.read(&mut [0])).unwrap();
-    assert!(straumr_host::is_deferred(&read.unwrap_err()));
+    assert!(matches!(
+        straumr_host::after_read(&read.unwrap_err()),
+        straumr_host::AfterRead::Deferred
+    ));
+}
+
+/// Only this stream can put a call off. To one that is polled a deferral is an error like any other,
+/// and its mark must not come out as leave to go on.
+#[test]
+fn a_deferral_from_below_is_the_end() {
+    use io::{Read, Write};
+    use straumr_host::{AfterRead, AfterWrite, after_read, after_write};
+    struct Defers;
+    impl AsyncRead for Defers {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(straumr_host::deferred()))
+        }
+    }
+    impl AsyncWrite for Defers {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(straumr_host::deferred()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(straumr_host::deferred()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(straumr_host::deferred()))
+        }
+    }
+    let mut stream = stream(Defers);
+    let no_room = stream.waits.no_room();
+    for error in [
+        stream.read(&mut [0]).unwrap_err(),
+        straumr_host::without_waiting(&no_room, || stream.read(&mut [0]))
+            .unwrap()
+            .unwrap_err(),
+    ] {
+        assert!(matches!(after_read(&error), AfterRead::Final), "{error:?}");
+    }
+    for error in [
+        stream.write(b"x").unwrap_err(),
+        stream.flush().unwrap_err(),
+        stream
+            .shutdown(straumr_host::Confirmation::Wait)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(after_write(&error), AfterWrite::Final),
+            "{error:?}"
+        );
+        assert!(straumr_host::ended_by(&error).is_none(), "no timeout");
+    }
 }
 
 /// Also if the time is up already. One that says nothing else still has an end.
@@ -636,7 +701,7 @@ fn a_read_that_was_put_off_is_no_silence_at_the_end() {
 #[test]
 fn a_loss_below_ends_one_read() {
     use io::{ErrorKind, Read};
-    use straumr_host::{is_news_of_loss, read_past_loss, read_until_loss};
+    use straumr_host::{AfterRead, after_read, read_past_loss, read_until_loss};
     struct Lost(Arc<straumr_test_support::HandClock>);
     impl AsyncRead for Lost {
         fn poll_read(
@@ -675,7 +740,7 @@ fn a_loss_below_ends_one_read() {
         .within(None, || read_until_loss(|| stream.read(&mut [0])))
         .unwrap();
     let told = told.unwrap_err();
-    assert!(is_news_of_loss(&told));
+    assert!(matches!(after_read(&told), AfterRead::NewsOfLoss));
     assert_eq!(loss.unwrap().kind(), ErrorKind::BrokenPipe);
     assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(3));
     assert!(read.resume(&told));
@@ -683,7 +748,7 @@ fn a_loss_below_ends_one_read() {
         .within(None, || read_past_loss(|| stream.read(&mut [0])))
         .unwrap();
     let told = told.unwrap_err();
-    assert!(!is_news_of_loss(&told) && crate::error::is_timeout(&told));
+    assert!(matches!(after_read(&told), AfterRead::NotReady) && crate::error::is_timeout(&told));
     // The second look was over the end already, and the last one is made after it.
     assert_eq!((hand.time() - start).unwrap(), Duration::from_secs(9));
 }
@@ -903,7 +968,10 @@ fn a_wait_without_a_deadline_yields_after_one_turn() {
     for off in [Off::Silent, Off::Said, Off::Cut] {
         let mut line = stream(Yields(Budget::LIMIT, off));
         let error = line.read(&mut [0]).unwrap_err();
-        assert!(straumr_host::is_deferred(&error));
+        assert!(matches!(
+            straumr_host::after_write(&error),
+            straumr_host::AfterWrite::Deferred
+        ));
         assert_eq!(line.read(&mut [0]).unwrap(), 1);
     }
 }

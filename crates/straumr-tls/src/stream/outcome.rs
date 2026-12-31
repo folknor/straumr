@@ -12,6 +12,9 @@ pub enum Needs {
     Retry,
     /// The caller must observe a simultaneous output failure first.
     Loss,
+    /// The transport ended the read for a reason of its own, and nobody looked for input. Whoever
+    /// called is to hear of it at once. See `straumr_host::recalled`.
+    Recalled,
 }
 
 /// Only close_notify produces End. An empty buffer probes nothing.

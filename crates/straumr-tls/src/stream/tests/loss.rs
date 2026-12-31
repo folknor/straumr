@@ -1,6 +1,6 @@
 //! What a blocking read does once output was lost, for a caller that ends its wait.
 use super::*;
-use straumr_host::{is_news_of_loss, read_past_loss, read_until_loss};
+use straumr_host::{AfterRead, after_read, read_past_loss, read_until_loss};
 
 const LOST: Option<ErrorKind> = Some(ErrorKind::BrokenPipe);
 
@@ -9,7 +9,7 @@ type Heard = (Result<Vec<u8>, Option<ErrorKind>>, Option<ErrorKind>);
 
 fn heard((read, lost): (io::Result<Vec<u8>>, Option<io::Error>)) -> Heard {
     let read = read.map_err(|error| {
-        let news = is_news_of_loss(&error);
+        let news = matches!(after_read(&error), AfterRead::NewsOfLoss);
         assert!(!news || error.kind() == ErrorKind::WouldBlock);
         (!news).then(|| error.kind())
     });
@@ -134,6 +134,12 @@ fn the_news_of_a_loss_passes_through_a_stream_above() {
         (Err(None), LOST)
     );
     assert_eq!(stream.get_ref().get_ref().waited[0], 0);
+    let (typed, _) = read_until_loss(|| stream.try_read(&mut [0; 8]));
+    let Attempt::Later { needs, reason } = typed else {
+        panic!("{typed:?}")
+    };
+    assert_eq!(needs, Needs::Loss);
+    assert!(matches!(after_read(&reason), AfterRead::NewsOfLoss));
     let quiet = Err(Some(ErrorKind::WouldBlock));
     assert_eq!(heard(read_past_loss(|| read(&mut stream))), (quiet, LOST));
     let pipe = stream.get_mut().get_mut();

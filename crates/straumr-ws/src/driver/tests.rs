@@ -900,11 +900,7 @@ fn finish_discards_until_eof_or_expiry_then_shuts_down() {
 }
 
 fn refused(kind: io::ErrorKind) -> Output<()> {
-    Output::classify(
-        Err(kind.into()),
-        Some(&mut straumr_host::Operation::default()),
-    )
-    .unwrap()
+    Output::blocked(Err(kind.into()), &mut straumr_host::Operation::default()).unwrap()
 }
 
 /// The timeouts of the stream come first, wherever they strike, and the violation is
@@ -1155,7 +1151,7 @@ fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
             NOW,
             &mut t,
             ReadPlan::Frame,
-            ReadFeedback::classify(Err(kind.into()), None).unwrap(),
+            ReadFeedback::polled(Err(kind.into())),
         );
         assert!(matches!(
             d.finish(NOW, &mut t),
@@ -1676,22 +1672,10 @@ fn close_after_a_failed_first_write_preserves_the_failure() {
 // Scripted completions go through the same classifier as a real port.
 impl Session {
     fn wrote<const B: bool>(&mut self, now: Duration, t: &mut Attempts<B>, r: io::Result<usize>) {
-        self.output(
-            now,
-            t,
-            now,
-            OutputOp::Write,
-            Output::classify(r, None).unwrap(),
-        );
+        self.output(now, t, now, OutputOp::Write, Output::polled(r));
     }
     fn flushed<const B: bool>(&mut self, now: Duration, t: &mut Attempts<B>, r: io::Result<()>) {
-        self.output(
-            now,
-            t,
-            now,
-            OutputOp::Flush,
-            Output::classify(r.map(|()| 0), None).unwrap(),
-        );
+        self.output(now, t, now, OutputOp::Flush, Output::polled(r.map(|()| 0)));
     }
 }
 

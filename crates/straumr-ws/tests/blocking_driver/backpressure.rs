@@ -28,6 +28,8 @@ struct Wire {
     late_writes: Cell<u32>,
     /// Whether a read may wait for input alone, which does not come.
     silent: Cell<bool>,
+    /// What the next wait for both directions fails with.
+    broken: Cell<Option<io::Error>>,
 }
 
 /// A transport that takes part in waiting both ways.
@@ -46,6 +48,9 @@ impl Watch for Watching {
         self.0.now.advance(length);
     }
     fn wait(&self, end: straumr_base::time::Deadline) -> io::Result<bool> {
+        if let Some(error) = self.0.broken.take() {
+            return Err(error);
+        }
         let event = self.0.waits.borrow_mut().pop_front();
         let ready = event.is_some();
         match (event, end) {
@@ -146,6 +151,7 @@ fn stuck(read_timeout: straumr_base::time::Timeout) -> (WebSocket<BothWays>, Rc<
         out_by_read: RefCell::default(),
         late_writes: Cell::new(0),
         silent: Cell::new(false),
+        broken: Cell::new(None),
     });
     let stream = BothWays {
         wire: Rc::clone(&wire),
@@ -286,6 +292,24 @@ fn test_blocking_read_timeout_holds_while_output_is_stuck() {
     assert_eq!((wire.now.time() - start).unwrap(), second * 6);
 }
 
+/// That is no answer of a read, so it is neither silence nor a call to go on, whatever it says.
+#[test]
+fn test_blocking_a_wait_that_fails_ends_the_connection() {
+    for error in [
+        io::ErrorKind::TimedOut.into(),
+        io::ErrorKind::WouldBlock.into(),
+        straumr_host::deferred(),
+        straumr_host::recalled(),
+    ] {
+        let (mut ws, wire) = stuck(FOREVER);
+        wire.broken.set(Some(error));
+        let error = ws.read().unwrap_err();
+        assert!(!error.is_timeout() && error.interruption().is_none());
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert!(!ws.connection().is_open());
+    }
+}
+
 /// It comes when the time is up, behind the read that found nothing.
 #[test]
 fn test_blocking_last_look_comes_after_the_last_write() {
@@ -423,8 +447,15 @@ fn interrupted_read(deferred: bool) {
         let Error::Io(e) = error else {
             panic!("missing I/O error")
         };
-        assert_eq!(straumr_host::is_recalled(&e), !deferred);
-        assert_eq!(straumr_host::is_deferred(&e), deferred);
+        let verdict = straumr_host::after_read(&e);
+        assert_eq!(
+            matches!(verdict, straumr_host::AfterRead::Recalled),
+            !deferred
+        );
+        assert_eq!(
+            matches!(verdict, straumr_host::AfterRead::Deferred),
+            deferred
+        );
     };
     let here = client_frame(1, true, b"here");
     // A plain read, one in an exchange, and one where no exchange is possible.
@@ -639,7 +670,9 @@ fn test_blocking_interrupted_exchange_keeps_the_time() {
             cause: straumr_ws::InterruptionCause::Deferred
         })
     );
-    assert!(matches!(error, Error::Io(e) if straumr_host::is_deferred(&e)));
+    assert!(
+        matches!(error, Error::Io(e) if matches!(straumr_host::after_read(&e), straumr_host::AfterRead::Deferred))
+    );
     assert!(ws.connection().is_open());
     wire.interrupt.take();
     assert!(matches!(

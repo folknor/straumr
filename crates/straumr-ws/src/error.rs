@@ -74,11 +74,16 @@ impl fmt::Debug for Error {
     }
 }
 
-/// Whether `e` says "not now" rather than "broken". A socket's read timeout
-/// is `WouldBlock` on Unix and `TimedOut` on Windows. A `TimedOut` of the system itself is a dead
-/// connection on Unix.
+/// Whether `e` says "not now" rather than "broken". That includes a recall, which an application
+/// answers in the same way. A deferral has no time in it, and news of a loss is the driver's.
 pub(crate) fn is_timeout(e: &io::Error) -> bool {
-    straumr_host::blocking_retry(e, straumr_host::Way::Read) == straumr_host::Retry::Input
+    use straumr_host::AfterRead;
+    match straumr_host::after_read(e) {
+        AfterRead::NotReady | AfterRead::Recalled => true,
+        AfterRead::Interrupted | AfterRead::Deferred | AfterRead::NewsOfLoss | AfterRead::Final => {
+            false
+        }
+    }
 }
 
 /// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert. That

@@ -242,11 +242,11 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         None
     }
 
-    fn look_again(&mut self, halt: &Halt, search: &mut Search) -> Option<Halt> {
+    fn look_again(&mut self, halt: Halt, search: &mut Search) -> Result<Halt, Halt> {
         match halt {
             // There may be input, so this is no reason to report lost output. But the
             // search for the peer's last words has to end.
-            Halt::PutOff => search.unheard.take().then_some(Halt::PutOff),
+            Halt::PutOff if search.unheard.take() => Ok(Halt::PutOff),
             // A failed write can beat the reactor's notice of the peer's last input. Look
             // once more without waiting for a socket wake, once until input comes, so that
             // this ends. Even futures-io can have a Tokio socket underneath it.
@@ -257,11 +257,11 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
                     .poll(self.cx)
                     .is_pending()
                 {
-                    return Some(Halt::PutOff);
+                    return Ok(Halt::PutOff);
                 }
-                Some(self.come_again())
+                Ok(self.come_again())
             }
-            Halt::Nothing => None,
+            halt @ (Halt::PutOff | Halt::Nothing) => Err(halt),
         }
     }
 

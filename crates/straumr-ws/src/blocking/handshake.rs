@@ -164,8 +164,10 @@ fn accept_by<S: Punctual>(
             end: |stream: &mut S, goodbye: Goodbye| {
                 let result = stream.say_goodbye(goodbye.confirmation());
                 if let Err(e) = result {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        return Err(e);
+                    match after_write(&e) {
+                        AfterWrite::Interrupted => return Err(e),
+                        // The refusal is out, and nobody comes back to end this.
+                        AfterWrite::NoRoom | AfterWrite::Deferred | AfterWrite::Final => {}
                     }
                     crate::reports::Report::Cleanup(crate::model::WsCleanup::Goodbye(e.kind()))
                         .send(phase_id);
@@ -422,7 +424,73 @@ mod tests {
                     })
                 );
                 assert!(matches!(error, Error::Io(e)
-                    if e.operation == at && straumr_host::is_deferred(&e) != expired));
+                    if e.operation == at && matches!(after_write(&e), AfterWrite::Deferred) != expired));
+            }
+        }
+    }
+
+    /// It is said once, so neither the end of the time nor an earlier failure may hide it.
+    #[test]
+    fn an_opening_tells_of_a_recall_first() {
+        struct Recalls {
+            clock: Arc<straumr_test_support::HandClock>,
+            lost: bool,
+        }
+        impl BoundedIo for Recalls {
+            fn bounded(&self) -> bool {
+                true
+            }
+        }
+        impl Read for Recalls {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.clock.advance(Duration::from_secs(9));
+                Err(straumr_host::recalled())
+            }
+        }
+        impl Write for Recalls {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.lost {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Punctual for Recalls {
+            fn say_goodbye(&mut self, _: straumr_host::Confirmation) -> io::Result<()> {
+                panic!("nothing was refused")
+            }
+            fn shut_output(&self) -> io::Result<straumr_host::WriteEnd> {
+                panic!("nothing was refused")
+            }
+            fn discard(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("nothing was refused")
+            }
+        }
+        for (accepts, lost) in [(true, false), (false, false), (false, true)] {
+            for end in [Duration::from_secs(1), Duration::from_secs(60)] {
+                let clock = straumr_test_support::HandClock::new();
+                let deadline =
+                    Cutoff::from_engine(clock.handle(), Deadline::after(clock.time(), end));
+                let stream = Recalls { clock, lost };
+                let ignore = TransportTimeout::Ignore;
+                let error = if accepts {
+                    accept_by(stream, &AcceptPolicy::new(), &deadline, ignore).unwrap_err()
+                } else {
+                    let destination = crate::Destination::new("a", "/").unwrap();
+                    connect_by(stream, destination, &sample_options(), &deadline, ignore)
+                        .unwrap_err()
+                };
+                assert_eq!(
+                    error.interruption(),
+                    Some(crate::Interruption {
+                        resume: crate::Resume::RestartOpening,
+                        cause: crate::InterruptionCause::Recalled
+                    }),
+                    "{accepts} {lost} {end:?}"
+                );
             }
         }
     }

@@ -363,7 +363,10 @@ mod tests {
                     },
                 )
                 .unwrap_err();
-            assert!(straumr_host::is_deferred(&error));
+            assert!(matches!(
+                straumr_host::after_read(&error),
+                straumr_host::AfterRead::Deferred
+            ));
         };
         read();
         straumr_host::without_waiting(&waits.no_room(), read).unwrap();
@@ -406,7 +409,10 @@ mod tests {
                 until_loss()
             };
             assert!(
-                straumr_host::is_news_of_loss(&told),
+                matches!(
+                    straumr_host::after_read(&told),
+                    straumr_host::AfterRead::NewsOfLoss
+                ),
                 "{suspended}: {told:?}"
             );
             assert_eq!(lost.unwrap().kind(), ErrorKind::BrokenPipe);

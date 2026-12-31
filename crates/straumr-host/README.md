@@ -30,15 +30,19 @@ Multi-thread Tokio runtimes read system time.
 The `stream` feature adds the shared stream protocol. Every adapter uses the same
 thread-local poll observations and blocking bounds, including across forwarding layers.
 
-A blocking stream signals "try again" with `WouldBlock`, or `TimedOut` from a
-read. If a whole turn of attempts was interrupted or put off, `is_deferred` recognizes the
-`Other` error from `deferred()`. Give control back and retry on a later turn.
+What an error of a blocking stream lets its caller do is decided by `after_read` for a read, and by
+`after_write` for a write, a flush or the end of the output. Match their answers, `AfterRead` and
+`AfterWrite`, without a wildcard: neither the kind of the error nor a single mark says it all. If a
+whole turn of attempts was interrupted or put off (`deferred`), give control back and retry on a
+later turn. A read that was `recalled` goes to the caller at once, and is no silence of the peer.
 A stream that a timeout has ended must not signal a retry: `over` wraps `TimedOut` and
 `WouldBlock` as `ConnectionAborted` with the original error as its source, and
-`ended_by` recovers that original timeout.
+`ended_by` recovers that original timeout. `conclude` does this for every error that could be taken
+for leave to go on, a deferral included. Use it where the final failure of one interface becomes the
+result of another.
 
 A polled stream waits with `Poll::Pending` alone, so any timeout it returns is
-terminal: `poll_stream` applies `over` and retries `Interrupted` on the next
+terminal, and so is a deferral: `poll_stream` applies `conclude` and retries `Interrupted` on the next
 poll. `poll_again` does only the latter, for whoever deals with the timeouts itself.
 
 `Poll::Pending` can also mean that nobody has looked to the end, such as after an interruption.

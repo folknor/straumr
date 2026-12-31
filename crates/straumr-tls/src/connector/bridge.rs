@@ -166,11 +166,14 @@ impl Write for Wire {
             .map_err(|error| {
                 self.write_failed = true;
                 let error = error.into_io();
-                let kind = straumr_host::lasting(error.kind());
-                if kind == error.kind() {
-                    error
-                } else {
-                    io::Error::new(kind, Error::Io(error))
+                match straumr_host::after_write(&error) {
+                    straumr_host::AfterWrite::Final => error,
+                    // TLS would come back with the rest of a block that is given up.
+                    straumr_host::AfterWrite::Interrupted
+                    | straumr_host::AfterWrite::NoRoom
+                    | straumr_host::AfterWrite::Deferred => {
+                        io::Error::new(straumr_host::lasting(error.kind()), Error::Io(error))
+                    }
                 }
             })?;
         Ok(n)
@@ -264,6 +267,62 @@ impl Transport for Secure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The transport cannot say how much of the block is out, so no mark of its error may grant
+    /// another call. The limits of ureq are known as before.
+    #[test]
+    fn a_block_that_failed_is_not_offered_again() {
+        struct Fails(LazyBuffers, Option<Error>);
+        impl fmt::Debug for Fails {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Fails")
+            }
+        }
+        impl Transport for Fails {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                &mut self.0
+            }
+            fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), Error> {
+                Err(self.1.take().expect("one call"))
+            }
+            fn await_input(&mut self, _: NextTimeout) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn is_open(&mut self) -> bool {
+                true
+            }
+        }
+        for (error, limit) in [
+            (Error::Io(straumr_host::deferred()), None),
+            (Error::Io(io::ErrorKind::WouldBlock.into()), None),
+            (Error::Io(io::ErrorKind::Interrupted.into()), None),
+            (Error::Timeout(Timeout::Await100), Some(Timeout::Await100)),
+        ] {
+            let mut wire = Wire {
+                transport: Box::new(Fails(LazyBuffers::new(16, 16), Some(error))),
+                budget: Budget {
+                    clock: Arc::new(Instant::now),
+                    started: Instant::now(),
+                    timeout: NextTimeout {
+                        after: Duration::NotHappening,
+                        reason: Timeout::Global,
+                        ..Default::default()
+                    },
+                },
+                write_failed: false,
+            };
+            let error = wire.write(b"x").unwrap_err();
+            assert!(matches!(
+                straumr_host::after_write(&error),
+                straumr_host::AfterWrite::Final
+            ));
+            let known = match failure::carried(&error) {
+                Some(Error::Timeout(reason)) => Some(*reason),
+                _ => None,
+            };
+            assert_eq!(known, limit);
+        }
+    }
 
     #[test]
     fn ureq_budget_boundaries() {

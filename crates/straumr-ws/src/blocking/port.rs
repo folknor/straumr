@@ -65,9 +65,9 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
                 Input::Past => read_past_loss(call),
             })
             .unwrap_or_else(|e| (Err(e), None));
-        let read = ReadFeedback::classify(
+        let read = ReadFeedback::blocked(
             self.calls.interruptions.observe(result),
-            Some(&mut self.calls.read),
+            &mut self.calls.read,
         );
         let loss = if matches!(read, Ok(ReadFeedback::Failed(_))) {
             straumr_base::panics::discard(loss);
@@ -87,11 +87,11 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
             OutputOp::Write => self.stream.write(bytes),
             OutputOp::Flush => self.stream.flush().map(|()| 0),
         });
-        Output::classify(
+        Output::blocked(
             self.calls
                 .interruptions
                 .observe(op.checked(bytes.len(), result)),
-            Some(&mut self.calls.write),
+            &mut self.calls.write,
         )
     }
     fn end(&mut self, limit: Self::Limit, goodbye: Goodbye) -> Result<Output<()>, HandBack> {
@@ -99,9 +99,9 @@ impl<S: BoundedIo, F: FnMut(&mut S, Goodbye) -> io::Result<()>> Port for Blockin
             .calls
             .write
             .within_io(limit, || (self.end)(self.stream, goodbye));
-        Output::classify(
+        Output::blocked(
             self.calls.interruptions.observe(result),
-            Some(&mut self.calls.write),
+            &mut self.calls.write,
         )
     }
 }

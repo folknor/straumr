@@ -3,7 +3,7 @@
 use super::{IoOperation, OutputOp, ReadFeedback};
 use crate::InterruptionCause;
 use std::io;
-use straumr_host::{Operation, Retry, Way, blocking_retry, over};
+use straumr_host::{AfterRead, AfterWrite, Operation, after_read, after_write, conclude};
 
 /// Whether the closing handshake has already delivered both Closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,27 +45,36 @@ pub enum Output<T> {
 }
 
 impl<T> Output<T> {
-    pub(crate) fn classify(
-        result: io::Result<T>,
-        blocking: Option<&mut Operation>,
-    ) -> Result<Self, HandBack> {
-        Ok(match result {
+    /// A stream that is polled waits with `Pending`, so whatever else it says is the end.
+    #[cfg(any(test, feature = "tokio", feature = "dial"))]
+    pub(crate) fn polled(result: io::Result<T>) -> Self {
+        match result {
             Ok(value) => Self::Done(value),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) if blocking.is_some() && straumr_host::is_deferred(&e) => {
-                return Err(HandBack(e, InterruptionCause::Deferred));
+            Err(e) => Self::Failed(conclude(e)),
+        }
+    }
+
+    pub(crate) fn blocked(
+        result: io::Result<T>,
+        operation: &mut Operation,
+    ) -> Result<Self, HandBack> {
+        let e = match result {
+            Ok(value) => return Ok(Self::Done(value)),
+            Err(e) => e,
+        };
+        Ok(match after_write(&e) {
+            AfterWrite::Interrupted => {
+                straumr_base::panics::discard(e);
+                Self::Interrupted
             }
-            Err(e) if blocking.is_some() && blocking_retry(&e, Way::Write) == Retry::Room => {
-                if blocking.is_some_and(|operation| operation.resume_paced(&e)) {
-                    Self::Due(e)
-                } else {
-                    Self::Blocked(e)
-                }
-            }
-            Err(e) => Self::Failed(over(e)),
+            AfterWrite::Deferred => return Err(HandBack(e, InterruptionCause::Deferred)),
+            AfterWrite::NoRoom if operation.resume_paced(&e) => Self::Due(e),
+            AfterWrite::NoRoom => Self::Blocked(e),
+            AfterWrite::Final => Self::Failed(conclude(e)),
         })
     }
 }
@@ -92,37 +101,43 @@ impl OutputOp {
 }
 
 impl ReadFeedback {
-    pub(crate) fn classify(
-        read: io::Result<usize>,
-        blocking: Option<&mut Operation>,
-    ) -> Result<Self, HandBack> {
-        Ok(match read {
+    /// As [`Output::polled`]. Nobody waits in a poll, so none is given up to tell of a loss.
+    #[cfg(any(test, feature = "tokio", feature = "dial"))]
+    pub(crate) fn polled(read: io::Result<usize>) -> Self {
+        match read {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
-            Err(e) if blocking.is_some() && straumr_host::is_recalled(&e) => {
-                return Err(HandBack(e, InterruptionCause::Recalled));
-            }
-            Err(e) if blocking.is_some() && straumr_host::is_deferred(&e) => {
-                return Err(HandBack(e, InterruptionCause::Deferred));
-            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 straumr_base::panics::discard(e);
                 Self::Interrupted
             }
-            Err(e) if straumr_host::is_news_of_loss(&e) => {
-                if let Some(op) = blocking {
-                    op.resume(&e);
-                }
+            Err(e) => Self::Failed(conclude(e)),
+        }
+    }
+
+    pub(crate) fn blocked(
+        read: io::Result<usize>,
+        operation: &mut Operation,
+    ) -> Result<Self, HandBack> {
+        let e = match read {
+            Ok(0) => return Ok(Self::Eof),
+            Ok(n) => return Ok(Self::Bytes(n)),
+            Err(e) => e,
+        };
+        Ok(match after_read(&e) {
+            AfterRead::Interrupted => {
+                straumr_base::panics::discard(e);
+                Self::Interrupted
+            }
+            AfterRead::Recalled => return Err(HandBack(e, InterruptionCause::Recalled)),
+            AfterRead::Deferred => return Err(HandBack(e, InterruptionCause::Deferred)),
+            AfterRead::NewsOfLoss => {
+                operation.resume(&e);
                 Self::News(e)
             }
-            Err(e) if blocking.is_some() && blocking_retry(&e, Way::Read) == Retry::Input => {
-                if blocking.is_some_and(|op| op.resume_paced(&e)) {
-                    Self::Due(e)
-                } else {
-                    Self::Timeout(e)
-                }
-            }
-            Err(e) => Self::Failed(over(e)),
+            AfterRead::NotReady if operation.resume_paced(&e) => Self::Due(e),
+            AfterRead::NotReady => Self::Timeout(e),
+            AfterRead::Final => Self::Failed(conclude(e)),
         })
     }
 }

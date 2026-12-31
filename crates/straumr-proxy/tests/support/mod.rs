@@ -492,8 +492,10 @@ fn transfer(
         },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted
-                || straumr_host::blocking_retry(&error, straumr_host::Way::Read)
-                    == straumr_host::Retry::Input =>
+                || matches!(
+                    straumr_host::after_read(&error),
+                    straumr_host::AfterRead::NotReady
+                ) =>
         {
             return true;
         }

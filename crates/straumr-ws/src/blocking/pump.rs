@@ -161,10 +161,10 @@ impl<S: BoundedIo> WebSocket<S> {
             Exchanged::Deferred => {
                 return Err(turn.interrupted(crate::IoOperation::Read, HandBack::deferred()));
             }
-            Exchanged::NotNow(e) | Exchanged::Failed(e) => {
-                ReadFeedback::classify(Err(e), Some(&mut calls.read))
-                    .map_err(|e| turn.interrupted(crate::IoOperation::Read, e))?
-            }
+            Exchanged::NotNow(e) => ReadFeedback::blocked(Err(e), &mut calls.read)
+                .map_err(|e| turn.interrupted(crate::IoOperation::Read, e))?,
+            // The wait has failed, so its error is no answer of a read, whatever it says.
+            Exchanged::Failed(e) => ReadFeedback::Failed(e),
             Exchanged::Unable => {
                 let op = self.driver.output_request();
                 let read = self.take_in(turn, calls, limit, ReadPlan::Frame)?;

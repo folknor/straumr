@@ -454,8 +454,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     if let Some(done) = done {
                         ready!(turn.active());
                         attempts.ended(match done {
-                            Poll::Ready(r) => Output::classify(r, None)
-                                .unwrap_or_else(|HandBack(e, _)| Output::Failed(e)),
+                            Poll::Ready(r) => Output::polled(r),
                             Poll::Pending => Output::Pending,
                         });
                         break;

@@ -4,7 +4,7 @@
 
 use std::{io, time::Duration};
 
-use straumr_host::{LAST_ANSWER_TIME, over};
+use straumr_host::{LAST_ANSWER_TIME, conclude};
 
 use crate::{
     IoFailure, IoOperation, OwnedCloseFrame, Resume,
@@ -349,7 +349,7 @@ impl Session {
             self.abandon(
                 now,
                 turn,
-                OutputLoss::Write(IoFailure::new(IoOperation::Write, over(loss))),
+                OutputLoss::Write(IoFailure::new(IoOperation::Write, conclude(loss))),
             );
         }
     }

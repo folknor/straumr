@@ -306,7 +306,10 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         let recalled = for_application(Halt::CalledBack);
-        assert!(straumr_host::is_recalled(&recalled));
+        assert!(matches!(
+            straumr_host::after_read(&recalled),
+            straumr_host::AfterRead::Recalled
+        ));
         let over = for_application(Cancelled::ConnectionDeadline.into());
         assert_eq!(over.kind(), io::ErrorKind::ConnectionAborted);
         assert!(over.get_ref().unwrap().is::<Cancelled>());

@@ -50,7 +50,8 @@ use straumr_fuzz_engine::{
     wire::{Side, Wire},
 };
 use straumr_host::{
-    Asked, TransportWaits, ask, ask_past_loss, is_news_of_loss, read_past_loss, read_until_loss,
+    AfterRead, Asked, TransportWaits, after_read, ask, ask_past_loss, read_past_loss,
+    read_until_loss,
 };
 use straumr_tls::{
     TlsStream,
@@ -341,7 +342,7 @@ impl Run<'_> {
         );
         assert_eq!(self.witness.error, None);
         let again = matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
-        if is_news_of_loss(error) {
+        if matches!(after_read(error), AfterRead::NewsOfLoss) {
             assert_eq!(mode, Mode::UntilLoss);
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
             assert!(world.lost.is_some(), "there is no news");

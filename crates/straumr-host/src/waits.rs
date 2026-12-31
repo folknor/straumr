@@ -1,6 +1,7 @@
 mod exchange;
 mod plan;
 mod scope;
+use crate::verdict::{News, NoRoom, is, marked, news, nothing, transport};
 pub use exchange::{Exchanged, Step, exchange};
 use scope::scoped;
 use std::{
@@ -48,7 +49,7 @@ impl Budget {
         if self.spend() && self.0 > 0 {
             Ok(())
         } else {
-            Err(deferred())
+            Err(crate::deferred())
         }
     }
 
@@ -368,7 +369,7 @@ impl Operation {
         if self.call? != mark.call {
             return None;
         }
-        Some(if crate::is_news_of_loss(error) {
+        Some(if is::<News>(error) {
             Cut::OutputLost
         } else {
             Cut::BoundElapsed
@@ -734,57 +735,6 @@ impl TransportWaits {
     }
 }
 
-pub(crate) struct NoRoom(Arc<()>, Option<Mark>);
-
-impl fmt::Display for NoRoom {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("there was no room to write in time")
-    }
-}
-
-impl fmt::Debug for NoRoom {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("NoRoom")
-    }
-}
-
-impl std::error::Error for NoRoom where Self: Send + Sync + 'static {}
-
-/// The payload of a read that a bound has ended.
-#[derive(Debug)]
-pub(crate) struct Nothing(Mark);
-
-impl fmt::Display for Nothing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("nothing has come in time")
-    }
-}
-
-impl std::error::Error for Nothing where Self: Send + Sync + 'static {}
-
-fn nothing(mark: Option<Mark>) -> io::Error {
-    match mark {
-        Some(mark) => io::Error::new(ErrorKind::WouldBlock, Nothing(mark)),
-        None => ErrorKind::WouldBlock.into(),
-    }
-}
-
-/// The payload of [`news_of_loss`](crate::news_of_loss).
-#[derive(Debug)]
-pub(crate) struct News(Option<Mark>);
-
-impl fmt::Display for News {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the read was given up to tell that output was lost")
-    }
-}
-
-impl std::error::Error for News where Self: Send + Sync + 'static {}
-
-pub(crate) fn news(mark: Option<Mark>) -> io::Error {
-    io::Error::new(ErrorKind::WouldBlock, News(mark))
-}
-
 /// A blocking stream that keeps to the [`Bound`]s of whoever drives it, or says that it does not
 /// at the moment. A driver that could do without a read makes one only of such a stream.
 ///
@@ -804,98 +754,6 @@ pub(crate) fn news(mark: Option<Mark>) -> io::Error {
 pub trait BoundedIo: io::Read + io::Write {
     /// Whether the promise holds for the next call.
     fn bounded(&self) -> bool;
-}
-
-#[derive(Debug)]
-pub(crate) struct Deferred;
-
-impl fmt::Display for Deferred {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("all attempts were interrupted or deferred")
-    }
-}
-
-impl std::error::Error for Deferred where Self: Send + Sync + 'static {}
-
-/// A bounded series of attempts ended without establishing readiness.
-/// Return control to the caller. It can resume the operation on a later
-/// turn. Using `Other` prevents automatic retries by `read_exact` and friends.
-#[must_use]
-pub fn deferred() -> io::Error {
-    io::Error::other(Deferred)
-}
-
-/// Whether this is the direct result of [`deferred`].
-///
-/// ```
-/// use straumr_host::{deferred, is_deferred};
-/// assert!(is_deferred(&deferred()));
-/// assert!(!is_deferred(&std::io::ErrorKind::Other.into()));
-/// ```
-#[must_use]
-pub fn is_deferred(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Deferred>)
-}
-
-/// The payload of [`recalled`].
-#[derive(Debug)]
-pub(crate) struct Recalled;
-
-impl fmt::Display for Recalled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the call was ended for whoever made it to look up")
-    }
-}
-
-impl std::error::Error for Recalled where Self: Send + Sync + 'static {}
-
-/// The [`TimedOut`](ErrorKind::TimedOut) of a read that a transport ends early for a reason of
-/// its own, such as a server that stops. The stream is as usable as before, and the call can be
-/// made again.
-///
-/// Unlike a timeout it says nothing about the peer: there may be input that nobody has looked
-/// for. So a driver that judges the silence of its peer must not take it for that. It returns to
-/// its caller at once, out of an [`exchange`] too, whose step is then [`Done`](Step::Done). A
-/// transport may say it once only, so whoever swallows it takes the news from the application.
-///
-/// ```
-/// use std::io::ErrorKind;
-///
-/// let error = straumr_host::recalled();
-/// assert_eq!(error.kind(), ErrorKind::TimedOut);
-/// assert!(straumr_host::is_recalled(&error));
-/// assert!(!straumr_host::is_recalled(&ErrorKind::TimedOut.into()));
-/// ```
-#[must_use]
-pub fn recalled() -> io::Error {
-    io::Error::new(ErrorKind::TimedOut, Recalled)
-}
-
-/// Whether `error` is a [`recalled`] one itself. One that is the cause of another error does not
-/// count.
-#[must_use]
-pub fn is_recalled(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Recalled>)
-}
-
-fn marked(error: &io::Error) -> Option<&Mark> {
-    let payload = error.get_ref()?;
-    match payload.downcast_ref() {
-        Some(NoRoom(_, mark)) => mark.as_ref(),
-        None => match payload.downcast_ref() {
-            Some(News(mark)) => mark.as_ref(),
-            None => payload.downcast_ref().map(|Nothing(mark)| mark),
-        },
-    }
-}
-
-fn transport(error: &io::Error) -> Option<&Arc<()>> {
-    let NoRoom(waits, _) = error.get_ref()?.downcast_ref()?;
-    Some(waits)
 }
 
 /// Does `work` while the transport that found no room, and said `error` of it, does not
@@ -951,27 +809,6 @@ fn transport(error: &io::Error) -> Option<&Arc<()>> {
 /// ```
 pub fn without_waiting<T>(error: &io::Error, work: impl FnOnce() -> T) -> Option<T> {
     scoped(transport(error)?, Kind::Still(marked(error).cloned()), work).map(|(done, _)| done)
-}
-
-/// For a blocking stream that has [said](crate::say_loss) a loss and would now wait for input: what to
-/// return in place of that, if the caller reads only [until a loss](crate::read_until_loss). It is a
-/// [`WouldBlock`](io::ErrorKind::WouldBlock) that [`is_news_of_loss`] knows, so every layer in
-/// between hands it on, and the read can be made again. What was read is never given up for it.
-///
-/// A transport that has waited gives [`TransportWaits::news_of_loss`](crate::TransportWaits::news_of_loss),
-/// so that the timeout of the read goes on.
-#[must_use]
-pub fn news_of_loss() -> Option<io::Error> {
-    crate::loss::is_news().then(|| news(None))
-}
-
-/// Whether a read was given up only to tell of a loss. It says nothing about the input, nor that
-/// any time has passed.
-#[must_use]
-pub fn is_news_of_loss(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::waits::News>)
 }
 
 #[cfg(test)]

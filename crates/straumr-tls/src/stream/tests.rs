@@ -111,10 +111,11 @@ const CLOSE: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cue {
     /// It does what it can.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
     Go,
     Interrupted,
     Deferred,
+    /// Only of a blocking read.
+    Recalled,
     /// There is no input, no room, or the transport is not closed yet.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     Nothing,
@@ -227,9 +228,9 @@ impl Pipe {
             self.script[way].pop_front();
         }
         match cue {
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
             Cue::Go => Ok(()),
             Cue::Deferred => Err(straumr_host::deferred()),
+            Cue::Recalled => Err(straumr_host::recalled()),
             Cue::Interrupted => {
                 self.interrupted[way] += 1;
                 assert!(self.interrupted[way] < 100_000, "one poll never ends");

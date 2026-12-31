@@ -28,7 +28,7 @@ pub enum Exchanged<T> {
     /// A whole turn was interrupted, or the last look and its retry were
     /// inconclusive. Resume on a later turn.
     Deferred,
-    /// The wait itself failed, for good.
+    /// The wait itself failed, for good: this is [concluded](crate::conclude).
     Failed(io::Error),
 }
 
@@ -180,7 +180,7 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                         }
                         // It has waited all the same. The end of the first read bounds this.
                         Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                        Err(error) => return Exchanged::Failed(error),
+                        Err(error) => return Exchanged::Failed(crate::conclude(error)),
                     }
                 }
             }

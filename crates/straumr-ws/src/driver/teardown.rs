@@ -41,7 +41,7 @@ impl Session {
         if departed {
             Ok(())
         } else {
-            Err(Error::transport(IoOperation::Shutdown, over(error)))
+            Err(Error::transport(IoOperation::Shutdown, conclude(error)))
         }
     }
 

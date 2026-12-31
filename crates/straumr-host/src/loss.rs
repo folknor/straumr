@@ -1,7 +1,7 @@
 //! Who ends the wait for input once a stream can send nothing any more.
-use crate::{Asked, ask, is_news_of_loss};
 #[cfg(test)]
-use crate::{apart, news_of_loss};
+use crate::{AfterRead, after_read, apart, news_of_loss};
+use crate::{Asked, ask};
 use std::{
     io,
     task::{Context, Poll},
@@ -101,17 +101,11 @@ pub fn ask_past_loss<T>(
     (asked, lost)
 }
 
-/// Resolve simultaneous input and output failures after the driver has
-/// classified retryable timeouts. Only a permanent read error supersedes
+/// Resolve simultaneous input and output failures of a poll, to which any
+/// ready error but an interruption is final. Only a permanent read error supersedes
 /// the output loss. Disposing of it cannot mark a surrounding poll.
-#[must_use]
-pub fn simultaneous_loss(
-    lost: Option<io::Error>,
-    failure: Option<&io::Error>,
-) -> Option<io::Error> {
-    if lost.is_some()
-        && failure.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted && !is_news_of_loss(e))
-    {
+fn simultaneous_loss(lost: Option<io::Error>, failure: Option<&io::Error>) -> Option<io::Error> {
+    if lost.is_some() && failure.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted) {
         discard(lost);
         None
     } else {
@@ -166,11 +160,9 @@ mod tests {
         assert!(read_past_loss(news).0.is_none());
         let (told, lost) = read_until_loss(news);
         let told = told.unwrap();
-        assert!(is_news_of_loss(&told));
+        assert!(matches!(after_read(&told), AfterRead::NewsOfLoss));
         assert_eq!(told.kind(), ErrorKind::WouldBlock);
         assert_eq!(lost.unwrap().kind(), BrokenPipe);
-        assert!(!is_news_of_loss(&ErrorKind::WouldBlock.into()));
-        assert!(!is_news_of_loss(&io::Error::other(told)));
     }
 
     #[test]

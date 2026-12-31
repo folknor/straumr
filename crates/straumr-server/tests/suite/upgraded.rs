@@ -290,7 +290,11 @@ fn a_stop_is_told_wherever_a_session_reads() {
                 let Err(Error::Io(error)) = ws.read() else {
                     panic!("no word of the stop")
                 };
-                tell.send(straumr_host::is_recalled(&error)).unwrap();
+                let recalled = matches!(
+                    straumr_host::after_read(&error),
+                    straumr_host::AfterRead::Recalled
+                );
+                tell.send(recalled).unwrap();
                 // The client takes what is left, in its own time.
                 ws.get_mut()
                     .try_set_write_timeout(straumr_base::time::Timeout::Off)
@@ -512,7 +516,11 @@ fn a_stop_is_told_through_a_tls_of_the_session() {
         let mut tls = TlsStream::new(ws.into_inner(), Connection::server(&config)).unwrap();
         tell.send(true).unwrap();
         let error = tls.read(&mut [0]).unwrap_err();
-        tell.send(straumr_host::is_recalled(&error)).unwrap();
+        let recalled = matches!(
+            straumr_host::after_read(&error),
+            straumr_host::AfterRead::Recalled
+        );
+        tell.send(recalled).unwrap();
         let mut byte = [0];
         tls.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");

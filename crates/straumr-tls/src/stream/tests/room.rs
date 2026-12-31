@@ -8,8 +8,10 @@ fn deferred_calls_leave_both_directions_open() {
     stream.get_mut().say(b"answer");
     stream.get_mut().cues(READ, [(1, Cue::Deferred)]);
     let mut buf = [0; 6];
-    assert!(straumr_host::is_deferred(
-        &stream.read(&mut buf).unwrap_err()
+    let error = stream.read(&mut buf).unwrap_err();
+    assert!(matches!(
+        straumr_host::after_read(&error),
+        straumr_host::AfterRead::Deferred
     ));
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"answer");
@@ -18,9 +20,54 @@ fn deferred_calls_leave_both_directions_open() {
     assert_eq!(stream.write(b"once").unwrap(), 4);
     stream.get_mut().room = usize::MAX;
     stream.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
-    assert!(straumr_host::is_deferred(&stream.flush().unwrap_err()));
+    assert!(matches!(
+        straumr_host::after_write(&stream.flush().unwrap_err()),
+        straumr_host::AfterWrite::Deferred
+    ));
     stream.flush().unwrap();
     assert_eq!(stream.get_mut().peer.recv(), b"once");
+}
+
+fn recalled(read: &Attempt<Received>) -> bool {
+    matches!(read, Attempt::Later { needs: Needs::Recalled, reason }
+        if matches!(straumr_host::after_read(reason), straumr_host::AfterRead::Recalled))
+}
+
+/// The transport says it once and has not looked for input, so the loss does not end that.
+#[test]
+fn a_recall_after_lost_output_ends_no_input() {
+    let mut s = open(TLS13);
+    s.get_mut().say(b"answer");
+    hang_up(&mut s);
+    assert_eq!(s.write(b"x").unwrap(), 1);
+    s.get_mut().cues(READ, [(1, Cue::Recalled)]);
+    let mut out = [0; 8];
+    assert!(recalled(&s.try_read_past_output(&mut out)));
+    assert_eq!(s.read_past_output(&mut out).unwrap(), 6);
+    assert_eq!(&out[..6], b"answer");
+}
+
+/// Whatever would become of the output, which is not offered before the caller has heard.
+#[test]
+fn a_recall_comes_before_output_that_is_owed() {
+    for lost in [false, true] {
+        let mut s = open(TLS13);
+        s.get_mut().room = 0;
+        assert_eq!(s.write(b"x").unwrap(), 1);
+        if lost {
+            hang_up(&mut s);
+        } else {
+            s.get_mut().room = usize::MAX;
+        }
+        s.get_mut().say(b"answer");
+        s.get_mut().cues(READ, [(1, Cue::Recalled)]);
+        let mut out = [0; 8];
+        assert!(recalled(&s.read_immediate(&mut out)));
+        assert!(s.output_owed());
+        assert!(
+            matches!(s.read_immediate(&mut out), Attempt::Done(Received::Data(n)) if n.get() == 6)
+        );
+    }
 }
 
 /// Whatever the peer sends, one wait for room is all there is, and none for input.
@@ -55,6 +102,35 @@ fn a_read_without_room_takes_what_is_there_and_does_not_wait() {
     stream.get_mut().room = usize::MAX;
     stream.flush().unwrap();
     assert_eq!(stream.get_mut().peer.recv().len(), 1000);
+}
+
+/// The first try finds no room, and the next one is put off. That ends the read, which may not go
+/// on to say that nothing had come.
+#[test]
+fn a_deferral_of_output_that_was_stuck_ends_the_read() {
+    let mut s = open(TLS13);
+    s.get_mut().waits = Some(TransportWaits::default());
+    s.get_mut().room = 0;
+    assert_eq!(s.write(b"x").unwrap(), 1);
+    // It is no data, and there is more behind it.
+    s.get_mut().peer.insist_on_key_update().unwrap();
+    s.get_mut().collect();
+    s.get_mut().piece = s.get_ref().inbox.len();
+    s.get_mut().say(b"theirs");
+    let refused = s.get_ref().refusals;
+    s.get_mut().cues(WRITE, [(1, Cue::Go), (1, Cue::Deferred)]);
+    let mut out = [0; 8];
+    let read = s.try_read(&mut out);
+    let Attempt::Later { needs, reason } = read else {
+        panic!("{read:?}")
+    };
+    assert_eq!(s.get_ref().refusals, refused + 1);
+    assert_eq!(needs, Needs::Retry);
+    assert!(matches!(
+        straumr_host::after_read(&reason),
+        straumr_host::AfterRead::Deferred
+    ));
+    assert_eq!(s.read(&mut out).unwrap(), 6);
 }
 
 /// Then the peer may answer to what it got, and the read is one like any other.

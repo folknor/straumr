@@ -55,7 +55,7 @@ pub use crate::connector::network::{
     SystemNetwork,
 };
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
-pub use crate::drive::{Progress, drive};
+pub use crate::drive::{Progress, Suspended, drive};
 pub use crate::error::{
     ConnectStep, DialFailure, DialStep, DialTarget, FileFailure, HandshakeError, HandshakeInput,
     HandshakeResult, HostFile, HttpViolation, Incompatibility, InvalidInput, Invariant,

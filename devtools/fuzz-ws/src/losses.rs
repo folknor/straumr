@@ -213,7 +213,12 @@ impl Dialled<'_> {
         loop {
             straumr_fuzz_engine::turn();
             match &result {
-                Err(error @ Error::Io(e)) if straumr_host::is_deferred(e) => {
+                Err(error @ Error::Io(e))
+                    if matches!(
+                        straumr_host::after_read(e),
+                        straumr_host::AfterRead::Deferred
+                    ) =>
+                {
                     assert_eq!(
                         error.interruption(),
                         Some(straumr_ws::Interruption {

@@ -1361,7 +1361,7 @@ impl Feed for Borrowed {
 /// hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
-/// [`ErrorKind::TimedOut`] early, which [`straumr_host::is_recalled`] tells from a timeout: there
+/// [`ErrorKind::TimedOut`] early, which [`straumr_host::after_read`] tells from a timeout: there
 /// may be input. Look at [`ContextInfo::stop`] after a
 /// timeout and say goodbye: later reads and writes work until the drain time
 /// ends. A parked session gets [`Event::Stopping`] for that, and its reads
@@ -1479,12 +1479,14 @@ impl Stream {
         };
         self.pace.watch(false, self.link.now());
         // A takeover owns retry after an observed timeout.
-        if done
-            .as_ref()
-            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        if let Err(error) = &done
             && !self.waits.suspended()
         {
-            self.pace.renew();
+            use straumr_host::AfterWrite;
+            match straumr_host::after_write(error) {
+                AfterWrite::NoRoom => self.pace.renew(),
+                AfterWrite::Interrupted | AfterWrite::Deferred | AfterWrite::Final => {}
+            }
         }
         done
     }
