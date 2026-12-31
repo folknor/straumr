@@ -111,9 +111,9 @@ driver_items! {
     use std::io;
     pub use http::{self, HeaderMap, Method, StatusCode};
     use straumr_dial::{
-        Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
+        BeforeWrite, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
         InvalidOrigin, OriginHost, PreparedForward, Protocol, RouteId, RouteRequirement,
-        Security, Target, Tcp, Transport, TransportRoute, WeakRouteId,
+        Security, Target, Tcp, Transport, TransportRoute, UnsentHead, WeakRouteId,
     };
     pub use url::Url;
     pub use error::{

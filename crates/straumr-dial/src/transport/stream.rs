@@ -23,6 +23,10 @@ use super::*;
 /// that polls another connection in its own `poll_read` does that within
 /// `straumr_host::apart`, or a loss there is taken for one of this connection.
 /// For a forwarder every accepted byte counts towards proxy authorization.
+///
+/// A write that is `Pending` or fails with `ErrorKind::Interrupted` has taken
+/// nothing. The next one can offer other bytes, since a request that waits for a
+/// forward proxy may get a new head.
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// The proxy of a connection that carries requests in absolute form, one after the other and all
@@ -83,11 +87,24 @@ pub struct PreparedForward {
 /// When it is dropped or hears the response, no write of the head may be under way, nor
 /// may one follow: another connection can try the same password from then on. That holds
 /// for a buffer or a task of the driver's own too.
+///
+/// Each attempt to write a part of the head is approved first, also with no credentials in
+/// it and after an attempt that took nothing. [`before_first_write`](Self::before_first_write)
+/// does it as long as the driver can still replace the whole head, and
+/// [`before_write`](Self::before_write) from then on. The attempt is made at once or not at all.
+/// After an error nothing more may be written, though a part can have gone before.
 pub trait ForwardExchange: Send {
-    /// Whether the head may still go out. Asked before each attempt to write a part
-    /// of it, also with no credentials in it and after an attempt that took
-    /// nothing. The attempt is made at once or not at all. After an error nothing more
-    /// may be written, though a part can have gone before.
+    /// Whether the head may go out, of which nothing was taken yet. What another connection has
+    /// learned since the head was made can call for other credentials.
+    ///
+    /// Not to be asked once the transport can have taken a byte. A driver that cannot replace a
+    /// head asks [`before_write`](Self::before_write) from the start. It misses newer credentials
+    /// then, and the exchange can refuse the old ones.
+    ///
+    /// An exchange whose credentials never change answers with `before_write` and
+    /// [`BeforeWrite::Go`]. One that wraps another has to hand on both calls.
+    fn before_first_write(&mut self, head: UnsentHead<'_>) -> ConnectResult<BeforeWrite>;
+    /// Whether the rest of the head may still go out, as it is.
     fn before_write(&mut self) -> ConnectResult<()>;
     /// The head of the final response, with its `Proxy-Authenticate` values in
     /// `challenges`. What is left of the request's head by then may not be sent any
@@ -107,6 +124,24 @@ pub trait ForwardExchange: Send {
         challenges: &[&[u8]],
         asked: Dispatch,
     ) -> ConnectResult<()>;
+}
+/// The method and the absolute-form target of a request whose head can still be replaced: those
+/// that [`ForwardRequest::authorize`] was given and that are in the head.
+#[derive(Clone, Copy)]
+pub struct UnsentHead<'a> {
+    pub method: &'a http::Method,
+    pub uri: &'a str,
+}
+/// From [`ForwardExchange::before_first_write`]. Either way the next attempt to write is approved,
+/// and only that one. Closed on purpose: whoever writes has to deal with both.
+#[must_use = "the head that was made may not be the one to send"]
+pub enum BeforeWrite {
+    /// The head goes out as it is.
+    Go,
+    /// This is the `Proxy-Authorization` value now, in place of the one before or of none. The
+    /// exchange goes by it already. So the old head may not be sent any more, and a driver
+    /// that cannot make the new one gives the request up.
+    Replace(HeaderValue),
 }
 /// Whom [Duplex] leads to, and what is spoken there.
 pub enum TransportRoute {

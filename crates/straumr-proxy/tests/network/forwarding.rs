@@ -141,6 +141,191 @@ fn a_login_that_cannot_be_made_gives_up_its_turn() {
     assert!(header.starts_with("Digest ") && header.contains("nc=00000001"));
 }
 
+/// A head with Basic waits for its socket while another connection hears that the proxy wants
+/// Digest. The request goes out with that, and once.
+#[test]
+fn a_head_that_waits_goes_out_with_the_login_that_is_wanted_by_then() {
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        waker: Mutex<Option<Waker>>,
+    }
+    struct Gated(Peer, Arc<Gate>, std::sync::mpsc::Sender<bool>);
+    impl AsyncRead for Gated {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for Gated {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            *self.1.waker.lock().unwrap() = Some(cx.waker().clone());
+            if self.1.open.load(SeqCst) {
+                return Pin::new(&mut self.0).poll_write(cx, buf);
+            }
+            // Later ones can have Digest, and the test may be gone.
+            let _unheard = self.2.send(buf.windows(6).any(|w| w == b"Basic "));
+            Poll::Pending
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_close(cx)
+        }
+    }
+    const DONE: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let gate = Arc::<Gate>::default();
+    let (tells, waits) = std::sync::mpsc::channel();
+    let heard = Heard::default();
+    let (log, shut, dials) = (Arc::clone(&heard), Arc::clone(&gate), AtomicUsize::new(0));
+    let fake = Fake::new(move |_| match dials.fetch_add(1, SeqCst) {
+        0 => open(Peer::new(DONE)),
+        1 => {
+            let heard = Arc::clone(&log);
+            let peer = Peer {
+                heard,
+                ..Peer::new(DONE)
+            };
+            let stream = Gated(peer, Arc::clone(&shut), tells.clone());
+            Dialling::local(async { Ok(NetworkStream::new(stream)) })
+        }
+        _ => open(Peer::new(
+            support::asks("Digest realm=r, nonce=n, qop=auth, algorithm=SHA-256").as_bytes(),
+        )),
+    });
+    let routes = through(&["http://u:p@proxy.test"], &fake)
+        .on_failure(|target, _| assert_eq!(target.port(), 81, "only the one that is asked"));
+    let c = client(HttpConnector::new(routes).forward_http());
+    // Proven, so that two requests can have the login at once.
+    assert_eq!(c.send(get("http://o.test/")).unwrap().status, 200);
+    let sending = {
+        let c = c.clone();
+        std::thread::spawn(move || {
+            let body = straumr_http::Body::bytes("body\r\n\r\n");
+            let request = Request::new(straumr_http::Method::POST, "http://o.test/a?b");
+            c.send(request.unwrap().body(body)).map(|r| r.status)
+        })
+    };
+    let basic = waits.recv_timeout(straumr_test_support::patience());
+    assert!(basic.unwrap(), "nothing else is known yet");
+    let error = c.send(get("http://o.test:81/")).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ProxyAuthenticationRequired);
+    gate.open.store(true, SeqCst);
+    let waker = gate.waker.lock().unwrap().take();
+    waker.unwrap().wake();
+    let status = straumr_test_support::joined("request", straumr_test_support::patience(), sending);
+    assert_eq!(status.unwrap(), 200);
+    let heard = String::from_utf8(heard.lock().unwrap().clone()).unwrap();
+    assert!(heard.starts_with("POST http://o.test/a?b HTTP/1.1\r\n"));
+    assert!(!heard.contains("Basic "), "{heard}");
+    assert_eq!(heard.matches("proxy-authorization: Digest ").count(), 1);
+    assert!(heard.ends_with("\r\n\r\nbody\r\n\r\n"));
+    // It is one to this very request.
+    let login = crate::logins::field(&heard, "proxy-authorization").unwrap();
+    let part = |name: &str| {
+        let mut parts = login["Digest ".len()..].split(", ");
+        let value = parts.find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+        value.unwrap().trim_matches('"')
+    };
+    assert_eq!((part("uri"), part("nc")), ("http://o.test/a?b", "00000001"));
+    let user = crate::logins::hex(&["u:r:p"]);
+    let request = crate::logins::hex(&["POST:http://o.test/a?b"]);
+    let expected = crate::logins::hex(&[&user, ":n:00000001:", part("cnonce"), ":auth:", &request]);
+    assert_eq!(part("response"), expected);
+}
+
+/// A login that Basic cannot carry waits to be asked, and has the turn meanwhile. A tunnel that
+/// logs in as somebody else needs none, and hears first that the proxy wants Digest. From
+/// then on the request that has not begun has the password, and whether that is out counts for the
+/// next one.
+#[test]
+fn a_head_without_a_login_gets_the_password_with_its_turn() {
+    use straumr_dial::{BeforeWrite, Connector, Driver, OriginHost, Protocol, UnsentHead};
+    use straumr_http::Cutoff;
+    use straumr_proxy::{Exchange, LoginError, LoginIdentity, LoginProvider, LoginScheme};
+    struct Other;
+    impl LoginProvider for Other {
+        fn select(&self, _: &Proxy) -> Option<LoginIdentity> {
+            Some(LoginIdentity::INDEPENDENT)
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>, LoginError> {
+            panic!("the proxy offers nothing of it")
+        }
+    }
+    for sent in [false, true] {
+        let dials = AtomicUsize::new(0);
+        let fake = Fake::new(move |_| {
+            open(if dials.fetch_add(1, SeqCst) == 0 {
+                Peer {
+                    full: !sent,
+                    takes: 1,
+                    ..Peer::new(OPEN)
+                }
+            } else {
+                Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes())
+            })
+        });
+        let clock = HandClock::new();
+        let route = Route::Proxy(Proxy::parse("http://a%3Ab:p@proxy.test").unwrap());
+        let routes = ProxyConnector::new_with_clock(Resolver::routes(vec![route]), clock.handle())
+            .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
+        let other = routes.clone().with_login(Arc::new(Other));
+        let connector = HttpConnector::new(routes).forward_http();
+        let connect = || {
+            connector.connect(straumr_dial::Target {
+                origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
+                address: None,
+                preferred_protocol: Protocol::Http1,
+                context: straumr_dial::DialContext::new(Default::default()),
+                driver: Driver::Blocking,
+                deadline: Cutoff::after(clock.handle(), Duration::from_secs(10)),
+                requirement: straumr_dial::RouteRequirement::Any,
+            })
+        };
+        let opened = block_on(poll_once(connect())).unwrap().unwrap();
+        let mut opened = opened.into_parts();
+        let mut prepared = authorize(request(&mut opened.route, &clock)).unwrap();
+        assert!(prepared.header.is_none());
+        let mut approve = || {
+            let head = UnsentHead {
+                method: &straumr_http::Method::GET,
+                uri: "http://o.test/",
+            };
+            prepared.exchange.before_first_write(head).unwrap()
+        };
+        assert!(matches!(approve(), BeforeWrite::Go));
+        // It has its challenge, and waits for the turn to answer it.
+        assert!(block_on(poll_once(other.connect(&origin()))).is_none());
+        assert_eq!(fake.dialled().len(), 2);
+        let BeforeWrite::Replace(login) = approve() else {
+            panic!("it goes without a login")
+        };
+        assert!(login.to_str().unwrap().starts_with("Digest "));
+        assert!(matches!(approve(), BeforeWrite::Go));
+        let mut cx = Context::from_waker(Waker::noop());
+        let written = Pin::new(&mut *opened.io).poll_write(&mut cx, b"GET");
+        assert_eq!(matches!(written, Poll::Ready(Ok(1))), sent);
+        let mut next = connect();
+        assert!(block_on(poll_once(&mut next)).is_none(), "it has the turn");
+        drop(prepared);
+        let mut opened = block_on(poll_once(&mut next));
+        assert_eq!(opened.is_none(), sent, "whether the password is out");
+        if sent {
+            clock.advance(Duration::from_secs(2));
+            opened = block_on(poll_once(&mut next));
+        }
+        assert!(matches!(opened, Some(Ok(_))));
+    }
+}
+
 /// A refusal on another connection can stop an already authorized head.
 #[test]
 fn a_failure_before_writing_is_reported_once() {

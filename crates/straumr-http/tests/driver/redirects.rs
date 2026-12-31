@@ -289,6 +289,12 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         }
     }
     impl ForwardExchange for Foreign {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             if self.1 == At::Write {
                 Err(self.0.clone())
@@ -597,6 +603,12 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         }
     }
     impl ForwardExchange for Fail {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             if matches!(self, Self::DuringWrite) {
                 return Ok(());

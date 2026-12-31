@@ -43,14 +43,14 @@ fn be_target(s: &mut Peer) {
     }
 }
 // Compute the peer's expected digest independently of production formatting.
-fn hex(parts: &[&str]) -> String {
+pub(crate) fn hex(parts: &[&str]) -> String {
     let mut d = Sha256::new();
     for p in parts {
         d.update(p.as_bytes());
     }
     d.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
-fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.split("\r\n").find_map(|l| {
         let (n, v) = l.split_once(':')?;
         n.eq_ignore_ascii_case(name).then(|| v.trim())

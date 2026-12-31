@@ -330,6 +330,12 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
         }
     }
     impl ForwardExchange for Hook {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }
@@ -577,6 +583,12 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
         }
     }
     impl ForwardExchange for Hook {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }

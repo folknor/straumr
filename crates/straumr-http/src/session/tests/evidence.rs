@@ -278,6 +278,12 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
         }
     }
     impl ForwardExchange for Hook {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }

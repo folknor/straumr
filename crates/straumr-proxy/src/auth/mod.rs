@@ -17,7 +17,7 @@ use crate::{
 };
 use std::fmt;
 
-pub(crate) use attempt::{Active, Attempt, Disclosure, Plan, Prepared, PreparedStep};
+pub(crate) use attempt::{Active, Attempt, Disclosure, Plan, Prepared, PreparedStep, Unsent};
 pub(crate) use challenge::Challenges;
 pub use credentials::Credentials;
 pub(crate) use credentials::{ConfiguredLogins, SocksPassword, SocksUser};

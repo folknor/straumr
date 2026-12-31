@@ -4,7 +4,8 @@ use crate::{
     HandshakeError as Error, HandshakeResult as Result, HttpViolation, Invariant, Limits, Proxy,
     ProxyViolation, Target,
     auth::{
-        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Seen, Selected,
+        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Seen,
+        Selected, Unsent,
     },
     handshake::Phase,
     secret::SecretBuf,
@@ -230,25 +231,18 @@ impl Connect {
         }
     }
 
-    /// Basic does not go out to a proxy that has asked another request for Digest
-    /// since this one was made. If nothing of it was sent, this is the same request
-    /// with an answer to that challenge.
+    /// If nothing of the request was sent and others have learned since of the
+    /// answer that the proxy wants, this is the same request with that. `seen` stays:
+    /// a Digest answer has its own record of what was known.
     pub fn before_write(&mut self, untouched: bool) -> Result<Option<SecretBuf>> {
-        let Some(plan) = self.login.recheck(&self.nonces, untouched)? else {
+        let unsent = untouched.then(|| Unsent {
+            method: "CONNECT",
+            uri: self.authority.view().as_str(),
+        });
+        let entropy = self.entropy.as_ref();
+        let Some(answer) = self.login.recheck(&self.nonces, unsent, entropy)? else {
             return Ok(None);
         };
-        self.seen = self.nonces.look();
-        let answer = plan.carry_out(
-            &self.proxy,
-            self.authority.view().as_str(),
-            &self.nonces,
-            self.entropy.as_ref(),
-            &mut self.news,
-        )?;
-        let PreparedStep::Send(login, answer) = answer else {
-            return Err(Error::Internal(Invariant::LoginPlan));
-        };
-        self.login = login;
         self.conn.reset();
         self.request(Some(&answer)).map(Some)
     }

@@ -1,6 +1,8 @@
 //! Single-exchange HTTP/1 adapter, including forward-proxy head handling.
 use super::*;
-use crate::{ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward};
+use crate::{
+    BeforeWrite, ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward, UnsentHead,
+};
 use straumr_base::time::Reading;
 use straumr_http_core as h1;
 
@@ -25,7 +27,12 @@ impl h1::Output for Output {
     }
     fn reserve(&mut self, additional: usize) {
         if self.protected && additional > self.bytes.capacity() - self.bytes.len() {
-            let capacity = (self.bytes.len() + additional).max(self.bytes.capacity() * 2);
+            let capacity = (self.bytes.len() + additional).max(
+                self.bytes
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(isize::MAX as usize),
+            );
             let mut grown = Vec::with_capacity(capacity);
             grown.extend_from_slice(&self.bytes);
             straumr_base::wipe::slice(&mut self.bytes);
@@ -41,6 +48,36 @@ impl h1::Output for Output {
 }
 
 impl Output {
+    /// The head of `request`, and the token for its body if that follows.
+    fn begin(
+        &mut self,
+        conn: &mut h1::ClientConn,
+        request: &Prepared,
+        target: &str,
+        login: Option<&HeaderValue>,
+    ) -> Result<Option<h1::BodyToken>> {
+        let fields: Vec<_> = request.headers.iter().map(h1::HeaderField::from).collect();
+        let mut head = h1::Request::new(request.method.clone(), target)
+            .generated_header("host", request.host.authority().as_str());
+        if let Some(plan) = request.upload {
+            // HTTP/1 can omit framing for an empty request body.
+            head = match plan.length {
+                Some(n) => head.content_length(n),
+                None => head.chunked(),
+            };
+            if plan.expect == ContinueState::Waiting {
+                head = head.expect_continue();
+            }
+        }
+        let login = login.map(|v| {
+            h1::HeaderField::sensitive(h1::fields::PROXY_AUTHORIZATION.as_bytes(), v.as_bytes())
+        });
+        // Before the login is written.
+        self.protected = login.is_some();
+        conn.send_request(head.with_fields(&fields, login.as_slice()), self)
+            .map_err(not_begun)
+    }
+
     fn consume(&mut self, n: usize, head_waits: bool) {
         if self.protected {
             straumr_base::wipe::slice(&mut self.bytes[self.sent..self.sent + n]);
@@ -185,13 +222,49 @@ impl H1Engine {
         stays
     }
 
-    pub(super) fn before_write(&mut self) -> Result<()> {
-        if self.head != Dispatch::Sent
-            && let Some(exchange) = self.exchange()
-        {
-            exchange.before_write().map_err(Error::forwarded)?;
+    /// Asks the proxy that forwards about the next write, which can call for another login as
+    /// long as nothing of the head is out.
+    pub(super) fn before_write(&mut self, request: &Prepared, span: &mut WriteSpan) -> Result<()> {
+        let sent = self.head;
+        let queued = self.output().len();
+        let Some(exchange) = self.exchange() else {
+            return Ok(());
+        };
+        match sent {
+            Dispatch::Sent => return Ok(()),
+            Dispatch::MaybeSent => return exchange.before_write().map_err(Error::forwarded),
+            Dispatch::NotSent => {}
         }
-
+        // Before the proxy goes by another login: from then on the old head is of no use.
+        let old = span.unsent_head(queued).ok_or_else(Error::invariant)?;
+        let uri = request.host.url().as_str();
+        let head = UnsentHead {
+            method: &request.method,
+            uri,
+        };
+        let login = match exchange
+            .before_first_write(head)
+            .map_err(Error::forwarded)?
+        {
+            BeforeWrite::Go => return Ok(()),
+            BeforeWrite::Replace(login) => login,
+        };
+        // Only the bytes of the head are other ones. What the core keeps of the request does
+        // not depend on the login. So it goes on with the body, of which a part can be encoded
+        // behind the head already, and with an answer that began too early. The head comes from
+        // a core of its own, whose token for the body is of no use.
+        let mut out = Output::default();
+        let mut scratch = h1::ClientConn::with_limits(*self.conn.limits());
+        out.begin(&mut scratch, request, uri, Some(&login))?;
+        let new = out.bytes.len();
+        let body = &self.output()[old..];
+        if body.len() > h1::Output::remaining_capacity(&out) {
+            return Err(not_begun(h1::UsageError::OutputTooLarge));
+        }
+        h1::Output::put(&mut out, body);
+        span.replace_head(new, out.bytes.len());
+        // The old one wipes itself.
+        self.out = out;
         Ok(())
     }
 
@@ -324,27 +397,8 @@ impl Engine for H1Engine {
             Forward::To(through) => Some(through.authorize(job, &r.method, target)?),
             Forward::Over => return Err(Error::invariant()),
         };
-        let fields: Vec<_> = r.headers.iter().map(h1::HeaderField::from).collect();
-        let mut head = h1::Request::new(r.method.clone(), target)
-            .generated_header("host", host.authority().as_str());
-        if let Some(plan) = r.upload {
-            // HTTP/1 can omit framing for an empty request body.
-            head = match plan.length {
-                Some(n) => head.content_length(n),
-                None => head.chunked(),
-            };
-            if plan.expect == ContinueState::Waiting {
-                head = head.expect_continue();
-            }
-        }
-        let login = prepared.as_ref().and_then(|p| p.header.as_ref()).map(|v| {
-            h1::HeaderField::sensitive(h1::fields::PROXY_AUTHORIZATION.as_bytes(), v.as_bytes())
-        });
-        self.out.protected = login.is_some();
-        let token = self
-            .conn
-            .send_request(head.with_fields(&fields, login.as_slice()), &mut self.out)
-            .map_err(not_begun)?;
+        let login = prepared.as_ref().and_then(|p| p.header.as_ref());
+        let token = self.out.begin(&mut self.conn, r, target, login)?;
         if let (Forward::To(through), Some(prepared)) = (&mut self.forward, prepared) {
             through.exchange = Some(prepared.exchange);
         }
@@ -514,6 +568,12 @@ mod tests {
             }
         }
         impl ForwardExchange for Hook {
+            fn before_first_write(
+                &mut self,
+                _: straumr_dial::UnsentHead<'_>,
+            ) -> ConnectResult<straumr_dial::BeforeWrite> {
+                self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+            }
             fn before_write(&mut self) -> ConnectResult<()> {
                 Ok(())
             }
@@ -639,6 +699,12 @@ mod tests {
             }
         }
         impl ForwardExchange for Hook {
+            fn before_first_write(
+                &mut self,
+                _: straumr_dial::UnsentHead<'_>,
+            ) -> ConnectResult<straumr_dial::BeforeWrite> {
+                self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+            }
             fn before_write(&mut self) -> ConnectResult<()> {
                 Ok(())
             }

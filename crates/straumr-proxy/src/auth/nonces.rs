@@ -124,6 +124,19 @@ impl Nonces {
     pub fn unasked(&self) -> Option<Answer> {
         self.lock().answer()
     }
+    /// For a prepared answer of which nothing has gone out. The request counts as made now, and
+    /// so does what its reply will be held against. That is no part of what is sent, so an answer
+    /// with the current nonce keeps its header and its count. With another one it has to be made
+    /// again, from what this returns. The session decides and not the text of the nonce: the same
+    /// nonce can come with another realm or algorithm.
+    pub fn refresh(&self, prepared: &mut Answer) -> Option<Answer> {
+        let now = self.unasked()?;
+        if !Arc::ptr_eq(&now.session, &prepared.session) {
+            return Some(now);
+        }
+        *prepared = now;
+        None
+    }
     pub fn answer(&self, next: Next) -> Option<Answer> {
         let mut known = self.lock();
         if let Next::Offer { session, seen } = next {
@@ -304,6 +317,54 @@ mod tests {
         assert!(matches!(stale(&nonces, &late, "m"), Stale::Again));
         assert!(!nonces.is_spent());
         uses(&nonces.unasked().unwrap(), "m", 1);
+    }
+
+    /// A success while an answer waits for its socket allows another renewal. The answer that
+    /// begins to go out after that can use it up, and one that had begun before cannot.
+    #[test]
+    fn an_answer_that_has_not_begun_is_as_new_as_its_first_byte() {
+        for unsent in [false, true] {
+            let nonces = proven("n");
+            assert!(matches!(
+                stale(&nonces, &nonces.unasked().unwrap(), "m"),
+                Stale::Again
+            ));
+            let (one, mut waits) = (nonces.unasked().unwrap(), nonces.unasked().unwrap());
+            uses(&waits, "m", 1);
+            nonces.succeeded(&one);
+            if unsent {
+                assert!(nonces.refresh(&mut waits).is_none());
+            }
+            assert!(matches!(stale(&nonces, &waits, "p"), Stale::Again));
+            assert_eq!(nonces.is_spent(), unsent);
+            // That itself takes no count.
+            uses(&waits, "m", 2);
+        }
+        let nonces = proven("n");
+        let mut waits = nonces.unasked().unwrap();
+        assert!(matches!(
+            stale(&nonces, &nonces.unasked().unwrap(), "m"),
+            Stale::Again
+        ));
+        let next = nonces.refresh(&mut waits).expect("another nonce");
+        uses(&next, "m", 1);
+        assert!(next.renewed && !waits.renewed);
+        assert!(!nonces.is_exhausted(), "that is no renewal");
+        // The same nonce in another challenge, or in the same one again.
+        for realm in ["other", "r"] {
+            let nonces = proven("a");
+            let (one, mut waits) = (nonces.unasked().unwrap(), nonces.unasked().unwrap());
+            uses(&waits, "a", 1);
+            let text = format!("Digest realm={realm}, nonce=a, qop=auth");
+            let again = Session::pick(&Challenges::new([text.as_bytes()]))
+                .unwrap()
+                .0;
+            assert!(matches!(nonces.challenged(&one, again, true), Stale::Again));
+            let next = nonces.refresh(&mut waits).expect("another challenge");
+            assert!(next.renewed);
+            uses(&next, "a", 2);
+            assert!(header(&next).contains(&format!("realm=\"{realm}\"")));
+        }
     }
 
     /// An offer is as old as the request that it answers.

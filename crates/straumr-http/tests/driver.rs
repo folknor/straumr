@@ -504,6 +504,12 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     impl ForwardExchange for Route {
+        fn before_first_write(
+            &mut self,
+            _: straumr_dial::UnsentHead<'_>,
+        ) -> ConnectResult<straumr_dial::BeforeWrite> {
+            self.before_write().map(|()| straumr_dial::BeforeWrite::Go)
+        }
         fn before_write(&mut self) -> ConnectResult<()> {
             if self.0.load(Ordering::SeqCst) {
                 Err(ConnectError::new(ConnectReason::AuthenticationRejected))

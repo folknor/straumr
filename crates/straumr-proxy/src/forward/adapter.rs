@@ -1,11 +1,11 @@
 //! One login turn for each HTTP request on a forwarding connection.
 use super::{Admitted, Forward, Forwarded};
-use crate::telemetry::Event;
 use crate::{
     ConnectError, HandshakeError as Error, ProxyConnector, RouteStep, Target, TimeLimit,
     http::{connector_error, unstaged_error},
     route::Way,
 };
+use crate::{auth::Unsent, telemetry::Event};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -15,8 +15,8 @@ use straumr_base::time::Cutoff;
 use straumr_base::time::Deadline;
 use straumr_diagnostics::report;
 use straumr_dial::{
-    ConnectError as ConnectionError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest,
-    OriginHost, PreparedForward,
+    BeforeWrite, ConnectError as ConnectionError, Dispatch, ForwardExchange, ForwardProxy,
+    ForwardRequest, OriginHost, PreparedForward, UnsentHead,
 };
 /// What a forwarded request is reported with.
 #[derive(Clone)]
@@ -144,16 +144,35 @@ impl ForwardRequest for Ready {
         })
     }
 }
-impl ForwardExchange for Prepared {
-    fn before_write(&mut self) -> straumr_dial::ConnectResult<()> {
+impl Prepared {
+    fn approve(
+        &mut self,
+        unsent: Option<Unsent<'_>>,
+    ) -> straumr_dial::ConnectResult<Option<http::HeaderValue>> {
         let call = &self.call;
         let login = self.login.as_mut().ok_or_else(|| call.ended())?;
-        if let Err(error) = login.before_write() {
+        let approved = login.before_write(unsent, call.routes.entropy.as_ref());
+        if approved.is_err() {
             // End the turn before the observer can ask for the same login.
             drop(self.login.take());
-            return call.report(Err(error)).map_err(unstaged_error);
         }
-        Ok(())
+        call.report(approved).map_err(unstaged_error)
+    }
+}
+impl ForwardExchange for Prepared {
+    fn before_first_write(
+        &mut self,
+        head: UnsentHead<'_>,
+    ) -> straumr_dial::ConnectResult<BeforeWrite> {
+        let unsent = Unsent {
+            method: head.method.as_str(),
+            uri: head.uri,
+        };
+        let header = self.approve(Some(unsent))?;
+        Ok(header.map_or(BeforeWrite::Go, BeforeWrite::Replace))
+    }
+    fn before_write(&mut self) -> straumr_dial::ConnectResult<()> {
+        self.approve(None).map(drop)
     }
     fn response(
         self: Box<Self>,

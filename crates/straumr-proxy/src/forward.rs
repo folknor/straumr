@@ -4,7 +4,7 @@ pub(crate) mod adapter;
 #[cfg(feature = "http-connector")]
 use crate::{
     HandshakeError as Error,
-    auth::{Attempt, Disclosure, Nonces, Prepared, Seen},
+    auth::{Attempt, Disclosure, Nonces, Prepared, Seen, Unsent},
     logins::Permit,
 };
 use crate::{HandshakeResult as Result, Proxy, ProxyConnector};
@@ -90,6 +90,8 @@ pub(crate) struct Forwarded {
     nonces: Arc<Nonces>,
     used: Attempt,
     seen: Seen,
+    /// That of [`Watched`].
+    taken: Arc<Writing>,
 }
 
 #[cfg(feature = "http-connector")]
@@ -195,12 +197,7 @@ impl Admitted {
             seen,
         } = Attempt::initial(self.login, &self.nonces, method.as_str(), uri, entropy)?;
         if used.disclosure() == Disclosure::Password {
-            let permit = self
-                .permit
-                .as_mut()
-                .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
-            // What went out of the requests before had other turns.
-            permit.watch(&self.taken)?;
+            watch(&mut self.permit, &self.taken)?;
         }
         Ok((
             header,
@@ -209,9 +206,20 @@ impl Admitted {
                 nonces: self.nonces,
                 used,
                 seen,
+                taken: self.taken,
             },
         ))
     }
+}
+
+/// The password is in the request from here on. What went out of the requests before had
+/// other turns.
+#[cfg(feature = "http-connector")]
+fn watch(permit: &mut Option<Permit>, taken: &Writing) -> Result<()> {
+    permit
+        .as_mut()
+        .ok_or(Error::Internal(crate::Invariant::LoginPlan))?
+        .watch(taken)
 }
 
 #[cfg(feature = "http-connector")]
@@ -234,16 +242,24 @@ impl Assessment {
 
 #[cfg(feature = "http-connector")]
 impl Forwarded {
-    pub fn before_write(&mut self) -> Result<()> {
+    /// The header that the head has to have instead, if nothing of it is out. HTTP owns the
+    /// head and its byte counts, so it is HTTP that replaces it.
+    pub fn before_write(
+        &mut self,
+        unsent: Option<Unsent<'_>>,
+        entropy: &dyn straumr_base::entropy::EntropySource,
+    ) -> Result<Option<http::HeaderValue>> {
+        let before = self.used.disclosure();
+        let header = self.used.recheck(&self.nonces, unsent, entropy)?;
+        // A head that went without a login until now can have one.
+        if before != Disclosure::Password && self.used.disclosure() == Disclosure::Password {
+            watch(&mut self.permit, &self.taken)?;
+        }
+        // Last, as the source of random numbers can take its time.
         if let Some(permit) = &self.permit {
-            // HTTP already owns the serialized head. ForwardExchange can
-            // veto a write but cannot replace even a wholly unsent head.
-            // Rewriting at the stream would invalidate HTTP's byte counts
-            // and its evidence of how much of the head reached the proxy.
-            self.used.recheck(&self.nonces, false).map(drop)?;
             permit.check()?;
         }
-        Ok(())
+        Ok(header)
     }
 
     /// The turn ends with it.
@@ -273,6 +289,7 @@ impl Forwarded {
             nonces,
             used,
             mut seen,
+            taken: _,
         } = self;
         if whole && let Some(permit) = &mut permit {
             permit.answered();
@@ -328,6 +345,113 @@ mod tests {
             .admit(crate::logins::test_route(), routes.clone(), Arc::default())
             .await
             .unwrap()
+    }
+
+    fn first(request: &mut Forwarded) -> Result<Option<http::HeaderValue>> {
+        let head = Unsent {
+            method: "GET",
+            uri: "http://o/",
+        };
+        request.before_write(Some(head), &straumr_base::entropy::OsRng)
+    }
+    fn rest(request: &mut Forwarded) -> Result<Option<http::HeaderValue>> {
+        request.before_write(None, &straumr_base::entropy::OsRng)
+    }
+
+    /// Two answers with one nonce, which the proxy calls stale on the first. The other has not
+    /// begun, or has.
+    #[test]
+    fn a_nonce_that_was_replaced_does_not_go_out() {
+        use straumr_dial::Dispatch;
+        use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
+        let routes = ProxyConnector::new(crate::Resolver::direct());
+        let proxy = Proxy::parse("http://u:p@p").unwrap();
+        let request = || {
+            block_on(admitted(&routes, &proxy))
+                .authorize(
+                    &http::Method::GET,
+                    "http://o/",
+                    &straumr_base::entropy::OsRng,
+                )
+                .unwrap()
+        };
+        let asks = |request: Forwarded, nonce: &str| {
+            let offer = format!("Digest realm=r, nonce={nonce}, qop=auth, stale=true");
+            let offer = [offer.as_bytes()];
+            drop(request.response(PROXY_AUTHENTICATION_REQUIRED, &offer, Dispatch::Sent));
+        };
+        asks(request().1, "n");
+        drop(request().1.response(OK, &[], Dispatch::Sent));
+        let [stale, (_, mut waits), (_, mut begun)] = [(); 3].map(|()| request());
+        assert!(first(&mut waits).unwrap().is_none());
+        asks(stale.1, "m");
+        let header = first(&mut waits).unwrap().unwrap();
+        assert!(
+            header
+                .to_str()
+                .unwrap()
+                .contains("nonce=\"m\", nc=00000001")
+        );
+        assert!(rest(&mut begun).unwrap().is_none(), "it is no secret");
+        // Making it again was no renewal. That one was spent by the first.
+        asks(begun, "m");
+        assert_eq!(routes.refusal_count(), 0);
+        drop(waits.response(OK, &[], Dispatch::Sent));
+    }
+
+    /// A login that Basic cannot carry goes without one until the proxy asks. If that is known
+    /// before the first byte, the request has the password after all, and counts as one that
+    /// has. Here the handshakes have no turns. The tests of the network have them.
+    #[test]
+    fn a_head_without_a_login_gets_one_before_it_goes_out() {
+        use crate::{Handshake, Limits, Step, Target};
+        let routes = ProxyConnector::new(crate::Resolver::direct());
+        let proxy = Proxy::parse("http://a%3Ab:p@p").unwrap();
+        let (header, mut forward) = block_on(admitted(&routes, &proxy))
+            .authorize(
+                &http::Method::GET,
+                "http://o/",
+                &straumr_base::entropy::OsRng,
+            )
+            .unwrap();
+        assert!(header.is_none());
+        let [mut anonymous, mut waits, mut begun] = [(); 3].map(|()| {
+            Handshake::selected(
+                &proxy,
+                &Target::parse("http://o/").unwrap(),
+                Limits::default(),
+                crate::auth::RouteLogin::select(&proxy, None),
+                Arc::new(straumr_base::entropy::OsRng),
+                Arc::clone(&forward.nonces),
+            )
+            .unwrap()
+        });
+        begun.sent(1).unwrap();
+        let Step::Send(head) = anonymous.step() else {
+            panic!("it has a request")
+        };
+        let n = head.len();
+        anonymous.sent(n).unwrap();
+        anonymous.flushed().unwrap();
+        assert!(first(&mut forward).unwrap().is_none());
+        let asks =
+            b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\n\r\n";
+        for byte in asks.chunks(1) {
+            anonymous.received(byte).unwrap();
+        }
+
+        assert!(rest(&mut forward).unwrap().is_none());
+        assert!(forward.taken.lock().upgrade().is_none());
+        let header = first(&mut forward).unwrap().unwrap();
+        assert!(header.as_bytes().starts_with(b"Digest "));
+        assert!(forward.taken.lock().upgrade().is_some());
+        assert!(first(&mut forward).unwrap().is_none());
+        for (tunnel, digest) in [(&mut waits, true), (&mut begun, false)] {
+            let mut io = std::io::Cursor::new(Vec::new());
+            assert!(matches!(crate::drive(&mut io, tunnel), Err(Error::Closed)));
+            let sent = String::from_utf8(io.into_inner()).unwrap();
+            assert_eq!(sent.contains("Proxy-Authorization: Digest "), digest);
+        }
     }
 
     #[test]
@@ -482,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn a_concurrent_digest_challenge_stops_prepared_basic_heads() {
+    fn a_concurrent_digest_challenge_reaches_heads_that_have_not_begun() {
         use crate::{Handshake, Limits, Target};
         use straumr_dial::Dispatch;
         use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
@@ -504,17 +628,21 @@ mod tests {
             .result()
             .unwrap();
         let challenger = another();
-        let forward = block_on(futures_lite::future::poll_once(admitted(&routes, &proxy)))
-            .expect("a proven login no longer waits for its turn");
+        let [mut forward, mut half] = [(); 2].map(|()| {
+            let forward = block_on(futures_lite::future::poll_once(admitted(&routes, &proxy)))
+                .expect("a proven login no longer waits for its turn");
+            let (header, forward) = forward
+                .authorize(
+                    &http::Method::GET,
+                    "http://o/",
+                    &straumr_base::entropy::OsRng,
+                )
+                .unwrap();
+            assert!(header.unwrap().as_bytes().starts_with(b"Basic "));
+            forward
+        });
         let nonces = Arc::clone(&forward.nonces);
-        let (header, mut forward) = forward
-            .authorize(
-                &http::Method::GET,
-                "http://o/",
-                &straumr_base::entropy::OsRng,
-            )
-            .unwrap();
-        assert!(header.unwrap().as_bytes().starts_with(b"Basic "));
+        assert!(first(&mut forward).unwrap().is_none());
         let [mut connect, mut begun] = [(); 2].map(|()| {
             Handshake::selected(
                 &proxy,
@@ -539,12 +667,40 @@ mod tests {
                 .result(),
             Err(Error::AuthenticationRequired)
         ));
+        let header = first(&mut forward).unwrap().unwrap();
+        let header = header.to_str().unwrap();
+        assert!(header.contains("uri=\"http://o/\"") && header.contains("nc=00000001"));
+        // It takes one count, however often it is asked.
+        for _ in 0..3 {
+            assert!(first(&mut forward).unwrap().is_none());
+        }
+        assert!(rest(&mut forward).unwrap().is_none());
+        let next = block_on(admitted(&routes, &proxy)).authorize(
+            &http::Method::GET,
+            "http://o/",
+            &straumr_base::entropy::OsRng,
+        );
+        let next = next.unwrap().0.unwrap();
+        assert!(next.to_str().unwrap().contains("nc=00000002"));
+        // The reply is held against the Digest answer. To Basic it would be a refusal.
         assert!(matches!(
-            forward.used.recheck(&nonces, true),
-            Ok(Some(crate::auth::Plan::Digest(..)))
+            forward.response(
+                PROXY_AUTHENTICATION_REQUIRED,
+                &[
+                    b"Basic realm=r",
+                    b"Digest realm=r, nonce=m, qop=auth, stale=true"
+                ],
+                Dispatch::Sent,
+            ),
+            Assessment::Challenged {
+                dispatch: crate::model::ForwardDispatch::Sent(
+                    crate::model::ForwardLogin::Inconclusive
+                ),
+                error: Error::AuthenticationRequired
+            }
         ));
         assert!(matches!(
-            forward.before_write(),
+            rest(&mut half),
             Err(Error::AuthenticationRequired)
         ));
         // A tunnel can answer that at once, unless a part of the password is out. The

@@ -64,6 +64,13 @@ pub(crate) struct Prepared {
     pub seen: Seen,
 }
 
+/// The request line of a head that can still be replaced as a whole.
+#[derive(Clone, Copy)]
+pub(crate) struct Unsent<'a> {
+    pub method: &'a str,
+    pub uri: &'a str,
+}
+
 type FinalToken = (Active, Vec<u8>);
 
 impl Attempt {
@@ -97,19 +104,40 @@ impl Attempt {
         })
     }
 
-    /// A concurrent challenge can supersede a prepared Basic header. Only
-    /// a writer that can still replace the entire head may switch schemes.
-    pub fn recheck(&self, nonces: &Nonces, replaceable: bool) -> Result<Option<Plan>> {
-        let Self::Basic(password) = self else {
+    /// Asked before each write, since the request can have been made before
+    /// another one learned something of this login. A password goes out with the
+    /// answer that a request made now would have. If that is another one, this
+    /// returns its header, which has to take the place of the old one or of none.
+    ///
+    /// Once a part of the head is out, its credentials stay. The rest of Basic
+    /// is held back from a proxy that wants Digest, as it would disclose the
+    /// password. An old answer to Digest, or no login, does not, and goes on.
+    pub fn recheck(
+        &mut self,
+        nonces: &Nonces,
+        unsent: Option<Unsent<'_>>,
+        entropy: &dyn EntropySource,
+    ) -> Result<Option<http::HeaderValue>> {
+        let Some(Unsent { method, uri }) = unsent else {
+            return match self {
+                Self::Basic(_) if nonces.wants_digest() => Err(Error::AuthenticationRequired),
+                _ => Ok(None),
+            };
+        };
+        let (password, answer) = match self {
+            Self::Basic(c) | Self::Waiting(c) => (c, nonces.unasked()),
+            Self::Digest(c, answer) => (c, nonces.refresh(answer)),
+            // A provider that was chosen is not passed over.
+            Self::Anonymous | Self::Provider(_) | Self::Custom | Self::Exchange(_) => {
+                return Ok(None);
+            }
+        };
+        let Some(answer) = answer else {
             return Ok(None);
         };
-        if !nonces.wants_digest() {
-            Ok(None)
-        } else if replaceable {
-            Ok(Some(Plan::Digest(Arc::clone(password), Next::Current)))
-        } else {
-            Err(Error::AuthenticationRequired)
-        }
+        let value = answer.authorization(password, method, uri, entropy)?;
+        *self = Self::Digest(Arc::clone(password), answer);
+        Ok(Some(value))
     }
 
     pub fn disclosure(&self) -> Disclosure {
@@ -272,8 +300,8 @@ impl Plan {
             Self::Basic(c) => {
                 // This is an answer to a Basic-only challenge. A cached
                 // Digest nonce cannot turn that into a Digest challenge.
-                let login = Attempt::Basic(Arc::clone(&c));
-                login.recheck(nonces, false).map(drop)?;
+                let mut login = Attempt::Basic(Arc::clone(&c));
+                login.recheck(nonces, None, entropy).map(drop)?;
                 PreparedStep::Send(login, c.basic()?)
             }
             Self::Digest(c, next) => {
