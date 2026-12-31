@@ -298,12 +298,12 @@ fn signature(key: Option<&SigningKey>, scheme: u16, message: &[u8]) -> Vec<u8> {
         (Some(key @ SigningKey::Rsa(_)), 0x0401 | 0x0501 | 0x0601 | 0x0804..=0x080b)
             if scheme != 0x0807 && scheme != 0x0808 =>
         {
-            let mut rng = straumr_crypto::rng::OsRng;
+            let mut rng = straumr_base::entropy::OsRng;
             let scheme = SignatureScheme::numbered(scheme);
             key.sign(TLSv1_2, scheme, message, Some(&mut rng)).unwrap()
         }
         (Some(SigningKey::MlDsa(key)), 0x0904..=0x0906) => key
-            .try_sign(&mut straumr_crypto::rng::OsRng, message)
+            .try_sign(&mut straumr_base::entropy::OsRng, message)
             .unwrap()
             .into_bytes(),
         _ => vec![0x5a; 64],
@@ -321,7 +321,7 @@ impl HandshakeSigner for Forger {
         &self,
         scheme: SignatureScheme,
         message: &[u8],
-        _: &dyn straumr_crypto::rng::EntropySource,
+        _: &dyn straumr_base::entropy::EntropySource,
     ) -> Result<Box<dyn SignOp>, crate::tls::SignerFailure> {
         let signed = signature(self.0.as_ref(), scheme.codepoint(), message);
         Ok(Box::new(Forged(Some(signed))))

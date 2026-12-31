@@ -321,7 +321,7 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
 fn reused_temporary_names_have_distinct_attempts() {
     with_peers(async |peers| {
         let settings = SessionOptions {
-            entropy: straumr_sftp::straumr_crypto::rng::entropy_source(|bytes| {
+            entropy: straumr_sftp::entropy::entropy_source(|bytes| {
                 bytes.fill(0);
                 Ok(())
             }),
@@ -397,7 +397,7 @@ fn a_request_that_is_refused_here_leaves_no_trace() {
 fn a_temporary_name_is_never_the_target() {
     with_peers(async |peers| {
         let settings = SessionOptions {
-            entropy: straumr_sftp::straumr_crypto::rng::entropy_source(|bytes| {
+            entropy: straumr_sftp::entropy::entropy_source(|bytes| {
                 bytes.fill(0);
                 Ok(())
             }),

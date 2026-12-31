@@ -55,7 +55,7 @@ pub enum Error {
     /// A send was refused without changing the connection.
     Send(SendRefusal),
     /// A nonce or initial masking keys could not be obtained during setup.
-    Setup(RngError),
+    Setup(EntropyError),
     /// The server refused the request and attempted to write the refusal.
     Request(RequestRefusal),
     /// The client could not verify the server's response.
@@ -258,8 +258,8 @@ impl From<ConfigError> for Error {
     }
 }
 
-impl From<RngError> for Error {
-    fn from(e: RngError) -> Self {
+impl From<EntropyError> for Error {
+    fn from(e: EntropyError) -> Self {
         Self::Setup(e)
     }
 }

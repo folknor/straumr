@@ -1,7 +1,7 @@
 use super::imp;
 use crate::cpu::{self, Avx512Ifma};
-use crate::zeroize::Zeroize;
 use core::arch::x86_64::{__m512i, __mmask8};
+use straumr_base::wipe::Zeroize;
 
 /// Below this many bytes the scalar path wins: the power vectors and the
 /// fold cost more than they save (measured on Zen 5: ~1.8 vs 1.5 cycles

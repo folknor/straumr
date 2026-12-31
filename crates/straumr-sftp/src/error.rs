@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::{fmt, io};
 
+use straumr_base::entropy::EntropyError;
 use straumr_base::{Known, Shown};
-use straumr_crypto::rng::RngError;
 
 use crate::RemotePath;
 use crate::change::{DroppedChanges, Mutation};
@@ -90,9 +90,7 @@ impl fmt::Debug for IoCause {
 ///
 /// [`Error`] is not among them: it holds paths, and what the server and `ssh` said.
 fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> {
-    straumr_base::plain!(error; InvalidConfig, LocalFault)
-        .or_else(|| straumr_crypto::known(error))
-        .or_else(|| straumr_time::known(error))
+    straumr_base::plain!(error; InvalidConfig, LocalFault).or_else(|| straumr_time::known(error))
 }
 
 pub use crate::proto::{Mismatch, Violation};
@@ -987,7 +985,7 @@ pub enum Error {
     Internal(InternalFault),
     /// [`SessionOptions::entropy`](crate::SessionOptions::entropy) gave no random bytes for
     /// a temporary upload name. Nothing was asked of the server.
-    RandomUnavailable(RngError),
+    RandomUnavailable(EntropyError),
     /// The entropy source generated the destination itself as the temporary name.
     TemporaryNameCollision,
     /// Starting the configured process failed. Which

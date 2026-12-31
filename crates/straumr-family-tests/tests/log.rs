@@ -173,7 +173,7 @@ fn each_event_level_can_enable_diagnostics() {
         ),
         (
             log::Level::Warn,
-            Event::new(straumr_crypto::telemetry::Event::EntropyUnavailable),
+            Event::new(straumr_diagnostics::EntropyEvent::EntropyUnavailable),
         ),
         (
             log::Level::Warn,
@@ -238,14 +238,14 @@ fn each_event_level_can_enable_diagnostics() {
     assert!(straumr_tls::telemetry::Event::judgement_enabled());
     assert!(!straumr_server::telemetry::Event::identity_enabled());
     straumr_diagnostics::set_observer(|event| {
-        if event == straumr_crypto::telemetry::Event::EntropyUnavailable {
+        if event == straumr_diagnostics::EntropyEvent::EntropyUnavailable {
             panic!("observer");
         }
     })
     .unwrap();
     log::set_max_level(log::LevelFilter::Warn);
     assert!(
-        std::panic::catch_unwind(|| emit(straumr_crypto::telemetry::Event::EntropyUnavailable))
+        std::panic::catch_unwind(|| emit(straumr_diagnostics::EntropyEvent::EntropyUnavailable))
             .is_err()
     );
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Warn));

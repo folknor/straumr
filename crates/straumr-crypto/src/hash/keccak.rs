@@ -144,16 +144,16 @@ pub(crate) trait Parameters<const RATE: usize> {
 
 #[derive(Clone)]
 pub struct SpongePad<P>(
-    crate::Zeroizing<[u64; 25]>,
+    straumr_base::wipe::Zeroizing<[u64; 25]>,
     core::marker::PhantomData<fn() -> P>,
 );
-impl<P> crate::ZeroizeOnDrop for SpongePad<P> {}
+impl<P> straumr_base::wipe::ZeroizeOnDrop for SpongePad<P> {}
 
 /// Absorption owns a single rate block. Finalization consumes it.
 #[derive(Clone)]
 pub(super) struct Keccak<P: Parameters<R>, const R: usize> {
-    state: crate::Zeroizing<[u64; 25]>,
-    buf: crate::Zeroizing<[u8; R]>,
+    state: straumr_base::wipe::Zeroizing<[u64; 25]>,
+    buf: straumr_base::wipe::Zeroizing<[u8; R]>,
     buf_len: usize,
     algorithm: core::marker::PhantomData<fn() -> P>,
 }
@@ -165,27 +165,27 @@ pub(super) fn pad_block<P: Parameters<R>, const R: usize>(block: &mut [u8; R], u
     block[R - 1] ^= 0x80;
 }
 
-impl<P: Parameters<R>, const R: usize> crate::ZeroizeOnDrop for Keccak<P, R> {}
-impl<const R: usize> crate::ZeroizeOnDrop for KeccakReader<R> {}
+impl<P: Parameters<R>, const R: usize> straumr_base::wipe::ZeroizeOnDrop for Keccak<P, R> {}
+impl<const R: usize> straumr_base::wipe::ZeroizeOnDrop for KeccakReader<R> {}
 impl<P: Parameters<R>, const R: usize> Keccak<P, R> {
     pub(super) fn new() -> Self {
-        Self::from_state(crate::Zeroizing::new([0; 25]))
+        Self::from_state(straumr_base::wipe::Zeroizing::new([0; 25]))
     }
 
     pub(super) fn resume(pad: &SpongePad<P>) -> Self {
         Self::from_state(pad.0.clone())
     }
-    fn from_state(state: crate::Zeroizing<[u64; 25]>) -> Self {
+    fn from_state(state: straumr_base::wipe::Zeroizing<[u64; 25]>) -> Self {
         Self {
             state,
-            buf: crate::Zeroizing::new([0; R]),
+            buf: straumr_base::wipe::Zeroizing::new([0; R]),
             buf_len: 0,
             algorithm: core::marker::PhantomData,
         }
     }
 
     pub(super) fn keyed(block: &[u8; R]) -> SpongePad<P> {
-        let mut state = crate::Zeroizing::new([0; 25]);
+        let mut state = straumr_base::wipe::Zeroizing::new([0; 25]);
         Self::absorb_block(&mut state, block);
         SpongePad(state, core::marker::PhantomData)
     }
@@ -240,7 +240,7 @@ impl<P: Parameters<R>, const R: usize> Keccak<P, R> {
 /// A finalized sponge can only squeeze.
 #[derive(Clone)]
 pub struct KeccakReader<const R: usize> {
-    state: crate::Zeroizing<[u64; 25]>,
+    state: straumr_base::wipe::Zeroizing<[u64; 25]>,
     squeeze_offset: usize,
 }
 

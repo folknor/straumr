@@ -3,8 +3,8 @@
 
 use std::{fmt, io, sync::Arc};
 
+use straumr_base::entropy::EntropyError;
 use straumr_base::{Known, Shown};
-use straumr_crypto::rng::RngError;
 
 use crate::{PolicyRefusal, close::CloseCode, message::MessageKind};
 
@@ -53,9 +53,7 @@ fn known<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<Known<'a>> 
     #[cfg(all(feature = "tls", not(feature = "dial")))]
     let known = known.or_else(|| straumr_tls::known(error));
     #[cfg(not(feature = "tls"))]
-    let known = known
-        .or_else(|| straumr_crypto::known(error))
-        .or_else(|| straumr_time::known(error));
+    let known = known.or_else(|| straumr_time::known(error));
     known
 }
 
@@ -233,7 +231,7 @@ mod tests {
             Error::from(io::Error::from(io::ErrorKind::BrokenPipe)),
             Error::from(WsError::InvalidUtf8),
             Error::from(SendRefusal::Busy),
-            Error::Setup(RngError::Unavailable),
+            Error::Setup(EntropyError::Unavailable),
             Error::Response(ResponseRejected::AllocationFailed),
             Error::from(RequestRefusal::NotGet),
             Error::from(ResponseRejected::AcceptMismatch),

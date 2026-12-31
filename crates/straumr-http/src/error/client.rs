@@ -82,7 +82,7 @@ pub(crate) enum Unbuilt {
     /// A header map cannot hold the field.
     HeaderMap,
     /// There was no random boundary for a multipart form.
-    Random(straumr_crypto::rng::RngError),
+    Random(straumr_base::entropy::EntropyError),
 }
 impl From<Unbuilt> for Error {
     fn from(why: Unbuilt) -> Self {

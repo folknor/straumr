@@ -8,8 +8,8 @@ fn client_reports_entropy_failure_during_key_generation() {
 
     struct Unavailable;
     impl EntropySource for Unavailable {
-        fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
-            Err(RngError::Unavailable)
+        fn try_fill(&self, _: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
+            Err(straumr_base::entropy::EntropyError::Unavailable)
         }
     }
 
@@ -29,7 +29,9 @@ fn client_reports_entropy_failure_during_key_generation() {
         let config = config.build().unwrap();
         assert!(matches!(
             Connection::client(&config),
-            Err(Error::Entropy(RngError::Unavailable))
+            Err(Error::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            )))
         ));
     }
 }
@@ -42,7 +44,7 @@ fn a_source_that_gives_nothing_usable_is_not_called_unavailable() {
 
     struct Zeros;
     impl EntropySource for Zeros {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
             dest.fill(0);
             Ok(())
         }
@@ -73,13 +75,13 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
         fail_at_seeds: bool,
     }
     impl EntropySource for Script {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
             match self.draws.fetch_add(1, Ordering::Relaxed) {
                 0 => assert_eq!(dest.len(), 48), // P-384 scalar
                 1 => {
                     assert_eq!(dest.len(), 64); // ML-KEM seeds
                     if self.fail_at_seeds {
-                        return Err(RngError::Unavailable);
+                        return Err(straumr_base::entropy::EntropyError::Unavailable);
                     }
                 }
                 2 => assert_eq!(dest.len(), 32), // client random
@@ -122,7 +124,9 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
     };
     assert!(matches!(
         start(true),
-        Err(Error::Entropy(RngError::Unavailable))
+        Err(Error::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        )))
     ));
     let mut client = start(false).unwrap();
     let own = Identity::new(vec![leaf], crate::tls::SigningKey::Ecdsa(key)).unwrap();
@@ -152,8 +156,12 @@ fn server_drives_handshake_from_injected_entropy_source() {
             clippy::unwrap_in_result,
             reason = "a poisoned lock is a bug of the test"
         )]
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
-            self.0.lock().unwrap().try_fill_bytes(dest)
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
+            self.0
+                .lock()
+                .unwrap()
+                .try_fill_bytes(dest)
+                .map_err(|_| straumr_base::entropy::EntropyError::Unavailable)
         }
     }
 

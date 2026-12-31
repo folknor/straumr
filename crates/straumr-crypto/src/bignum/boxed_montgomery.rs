@@ -18,8 +18,8 @@ use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
 use super::uint::{Limb, adc, sbb};
 use crate::bignum::{PublicExponent, SecretInt};
 use crate::ct::{Choice, ConstantTimeEq};
-use crate::zeroize::Zeroizing;
 use alloc::sync::Arc;
+use straumr_base::wipe::Zeroizing;
 
 #[cfg(target_arch = "x86_64")]
 use super::ifma::{self, IfmaModulus, Job};
@@ -129,7 +129,7 @@ impl core::fmt::Debug for BoxedMontModulus {
     }
 }
 
-impl crate::zeroize::ZeroizeOnDrop for BoxedMontModulus {}
+impl straumr_base::wipe::ZeroizeOnDrop for BoxedMontModulus {}
 
 /// Cloning a context preserves its identity. Even a same-width modulus built
 /// independently is a different context. Comparing identities reads no limbs.

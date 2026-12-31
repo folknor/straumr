@@ -66,7 +66,7 @@ limits.
   elsewhere).
 - **`straumr-sftp`:** SFTP version 3 client over the system `ssh` binary. The
   external `ssh` process performs SSH key exchange, authentication and
-  encryption. This crate uses `straumr-crypto` for the random bytes in the names
+  encryption. This crate uses `straumr-base` for the random bytes in the names
   of temporary files.
 - **`straumr-host`** owns thread creation and child supervision for the family.
 - **`straumr-time` and `straumr-diagnostics`:** shared deadline/timeout rules
@@ -74,8 +74,8 @@ limits.
   only (connection IDs, stages, counts, error kinds) and omit peer-provided
   text, credentials, URLs, paths, bodies, and raw errors.
 - **`straumr-base`:** the rule for what `Debug` shows of an error that somebody else
-  made, the wiping of memory, Base64, the calendar, and other code that every crate shares. It depends on
-  nothing.
+  made, wiping memory, Base64 and the calendar. It has no dependencies by default.
+  Its optional `entropy` feature draws OS randomness through `getrandom`.
 
 ## Secure defaults and policies
 
@@ -427,12 +427,12 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   `freeaddrinfo` for system lookups with the `dns` feature (`src/dns.rs`).
 - **`straumr-base` (`#![deny(unsafe_code)]`):** memory wiping, with an empty block of inline assembly (`src/wipe.rs`),
   which the other crates use from safe code, and the Core Foundation bindings that the macOS
-  adapters share (`src/cf.rs`).
+  adapters share (`src/cf.rs`). Tests inspect wiped spare capacity in `src/wipe/zeroize.rs`.
 - **`straumr-crypto` (`#![deny(unsafe_code)]`):** runtime CPU feature dispatch and
   wide x86 AES/GCM/GHASH vector loads/stores (`src/cpu.rs` and
   `src/cipher/`), wiping of vector registers (`src/cpu/memory.rs`), inline-assembly constant-time barrier
   (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
-  (`src/memcheck.rs`) and checks of wiped spare capacity (`src/zeroize.rs`).
+  (`src/memcheck.rs`).
   See [CPU.md](../crates/straumr-crypto/CPU.md).
 - **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
   macOS Security.framework bindings (`src/system/`), and the owner and permissions of a key log
@@ -451,7 +451,7 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
 
 Third-party Rust dependencies such as `getrandom`, `rustix`, `socket2`, `tokio`,
 `windows-sys`, and `boa_engine` contain `unsafe` of their own. TLS uses
-`straumr_crypto::rng::OsRng` by default, which draws from `getrandom`.
+`straumr_base::entropy::OsRng` by default, which draws from `getrandom`.
 Applications can supply their own `EntropySource`.
 
 ## What is wiped

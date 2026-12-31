@@ -1,5 +1,5 @@
 // The limb layout and carry chain follow poly1305-donna via purecrypto (see NOTICE).
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// Reads four bytes as a little-endian `u32`.
 #[inline]

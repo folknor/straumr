@@ -3,7 +3,8 @@
 use super::{Oid, tag};
 use alloc::vec::Vec;
 
-use crate::{SecretBytes, Zeroizing};
+use crate::SecretBytes;
+use straumr_base::wipe::Zeroizing;
 
 /// A single sized emission into the final destination. The sign octet is
 /// part of the encoded length, including when it changes the header width.

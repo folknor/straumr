@@ -9,7 +9,7 @@ use crate::bignum::Uint;
 use crate::ct::ConstantTimeEq;
 use crate::ec::values::Order;
 use crate::hash::Digest;
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 #[cfg(test)]
 type Integer = Uint<4>;

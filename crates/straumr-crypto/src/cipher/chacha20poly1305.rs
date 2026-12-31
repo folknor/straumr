@@ -22,7 +22,7 @@ use super::poly1305::{Backend, Poly1305};
 use super::{AeadError, AeadLengthError, AeadTag, Nonce96, TagMismatch};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{self, Avx512Ifma};
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// Per-message Poly1305 key. In production only the AEAD key derivation
 /// constructs it. A bench build has [`ChaChaPoly1305Parts`] beside that.
@@ -354,7 +354,7 @@ only one tip for the future, sunscreen would be it.",
     fn rfc8439_seal() {
         let (key, nonce, aad, plaintext) = vector();
         let mut buf = plaintext;
-        let tag = ChaCha20Poly1305::new(&crate::Zeroizing::new(key))
+        let tag = ChaCha20Poly1305::new(&straumr_base::wipe::Zeroizing::new(key))
             .try_encrypt(Nonce96(nonce), &aad, &mut buf)
             .unwrap();
         let expected_ct = from_hex::<114>(
@@ -397,8 +397,8 @@ only one tip for the future, sunscreen would be it.",
         use alloc::vec::Vec;
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
-        let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new(key));
-        let cipher = ChaCha20::new(&crate::Zeroizing::new(key));
+        let aead = ChaCha20Poly1305::new(&straumr_base::wipe::Zeroizing::new(key));
+        let cipher = ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key));
         let reference = |aad: &[u8], pt: &[u8]| -> (Vec<u8>, [u8; 16]) {
             let mut ct = pt.to_vec();
             cipher.apply_keystream(Nonce96(nonce), BlockCounter::PAYLOAD, &mut ct);
@@ -477,7 +477,7 @@ only one tip for the future, sunscreen would be it.",
     /// A failed open preserves the ciphertext for a retry with the correct tag.
     #[test]
     fn try_encrypt_decrypt_roundtrip() {
-        let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new([3u8; 32]));
+        let aead = ChaCha20Poly1305::new(&straumr_base::wipe::Zeroizing::new([3u8; 32]));
         let nonce = [4u8; 12];
         let pt = [0x6Bu8; 300];
         let mut buf = pt;
@@ -498,7 +498,7 @@ only one tip for the future, sunscreen would be it.",
     #[test]
     fn roundtrip_and_reject() {
         let (key, nonce, aad, plaintext) = vector();
-        let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new(key));
+        let aead = ChaCha20Poly1305::new(&straumr_base::wipe::Zeroizing::new(key));
 
         let mut buf = plaintext;
         let tag = aead.try_encrypt(Nonce96(nonce), &aad, &mut buf).unwrap();

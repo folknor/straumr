@@ -3,6 +3,8 @@
 
 use super::Error;
 use alloc::vec::Vec;
+#[cfg(test)]
+use straumr_base::entropy::OsRng;
 use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey, PssRestriction};
@@ -12,7 +14,7 @@ use straumr_crypto::signature::{SelfCheck, SignError, SignatureAlgorithm};
 use straumr_crypto::{
     algorithm_oid,
     hash::{Digest, Sha256},
-    rng::{OsRng, RngCore},
+    rng::RngCore,
 };
 
 use straumr_crypto::rsa::RsaPrivateKey;
@@ -48,7 +50,8 @@ pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 /// such as [`create_with_rng`](super::CertificationRequest::create_with_rng).
 ///
 /// ```
-/// use straumr_crypto::{ec::{EcdsaPrivateKey, CurveId}, rng::EntropySource};
+/// use straumr_base::entropy::EntropySource;
+/// use straumr_crypto::ec::{EcdsaPrivateKey, CurveId};
 /// use straumr_tls::x509::{CertSigner, Certificate, DeclaredRole, DistinguishedName, Error, Issuer, Profile, IssueError, Validity};
 ///
 /// fn root(mut source: &dyn EntropySource, validity: &Validity) -> Result<Certificate, IssueError> {
@@ -62,7 +65,7 @@ pub(super) fn check_issuance(algorithm: SignatureAlgorithm) -> Result<(), Error>
 /// }
 /// # let hour = Validity::new(
 /// #     straumr_tls::x509::Time::from_unix(0), straumr_tls::x509::Time::from_unix(3600)).unwrap();
-/// # assert!(root(&straumr_crypto::rng::OsRng, &hour).is_ok());
+/// # assert!(root(&straumr_base::entropy::OsRng, &hour).is_ok());
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy)]
@@ -234,7 +237,9 @@ mod tests {
         impl RngCore for Source {
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.1 += 1;
-                dest.fill(self.0.ok_or(RngError::Os(5))?);
+                dest.fill(self.0.ok_or(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Os(5),
+                ))?);
                 Ok(())
             }
         }
@@ -270,7 +275,13 @@ mod tests {
             .unwrap();
         for (key, expected, draws) in [
             (&other, Error::KeyMismatch, 0),
-            (&signer, Error::Entropy(RngError::Os(5)), 1),
+            (
+                &signer,
+                Error::Entropy(RngError::Entropy(straumr_base::entropy::EntropyError::Os(
+                    5,
+                ))),
+                1,
+            ),
         ] {
             let mut dry = Source(None, 0);
             assert_eq!(
@@ -319,7 +330,9 @@ mod tests {
             let mut dry = Source(None, 0);
             let refused = signer.sign_with_rng(b"document", &mut dry);
             assert_eq!(dry.1, draws, "{algorithm:?}");
-            let failed = (draws > 0).then_some(Error::Entropy(RngError::Os(5)));
+            let failed = (draws > 0).then_some(Error::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Os(5),
+            )));
             assert_eq!(refused.err(), failed, "{algorithm:?}");
 
             let [one, other] = [1, 2].map(|byte| {

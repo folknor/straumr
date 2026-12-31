@@ -37,7 +37,7 @@ impl NistKatDrbg {
     }
 
     fn update(&mut self, provided: Option<&[u8; 48]>) {
-        let aes = AesKey::from(Aes256::new(&crate::Zeroizing::new(self.key)));
+        let aes = AesKey::from(Aes256::new(&straumr_base::wipe::Zeroizing::new(self.key)));
         let mut temp = [0u8; 48];
         for chunk in temp.as_chunks_mut::<16>().0 {
             self.increment_v();
@@ -60,7 +60,7 @@ impl RngCore for NistKatDrbg {
     /// must request bytes in exactly the same call pattern as the reference
     /// implementation to reproduce its outputs.
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        let aes = AesKey::from(Aes256::new(&crate::Zeroizing::new(self.key)));
+        let aes = AesKey::from(Aes256::new(&straumr_base::wipe::Zeroizing::new(self.key)));
         for chunk in dest.chunks_mut(16) {
             self.increment_v();
             let mut block = self.v;

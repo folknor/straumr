@@ -11,7 +11,7 @@ use crate::{
     tuning::handshake::HANDSHAKE_READ_SIZE,
 };
 use std::sync::Arc;
-use straumr_crypto::rng::EntropySource;
+use straumr_base::entropy::EntropySource;
 use straumr_http_core::{ClientConn, ClientEvent, HttpRule};
 
 pub(super) struct Connect {

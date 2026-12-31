@@ -8,7 +8,7 @@ use super::{
     AeadError, AeadLengthError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96,
     TagMismatch,
 };
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// An exact-length key import was given the wrong number of bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use straumr_base::entropy::EntropySource;
 use straumr_bench::figure::field;
 use straumr_bench::procfs::threads_with_prefix;
-use straumr_crypto::rng::EntropySource;
 use straumr_tls::TlsStream;
 use straumr_tls::signature_registry::SignatureScheme;
 use straumr_tls::tls::{

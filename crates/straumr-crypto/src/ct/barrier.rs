@@ -41,7 +41,7 @@ pub(crate) fn opaque(x: u64) -> u64 {
 /// A set mask picks the first operand.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Mask(u64);
-impl crate::zeroize::DefaultIsZeroes for Mask {}
+impl straumr_base::wipe::DefaultIsZeroes for Mask {}
 impl Mask {
     #[inline(always)]
     pub(crate) const fn word(self) -> u64 {

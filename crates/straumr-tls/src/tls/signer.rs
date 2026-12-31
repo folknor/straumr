@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 #[cfg(all(test, unix))]
 use core::time::Duration;
 use straumr_base::Shown;
-use straumr_crypto::rng::EntropySource;
+use straumr_base::entropy::EntropySource;
 
 use super::SigningKey;
 use super::error::Error;

@@ -146,7 +146,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | Crate | Purpose |
 | --- | --- |
 | [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
-| [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, randomness and key formats |
+| [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, deterministic generators and key formats |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well |
 | [straumr-ws](crates/straumr-ws) | WebSocket framing, handshakes, dialing, and drivers |
@@ -156,7 +156,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 | [straumr-time](crates/straumr-time) | Timeout and deadline rules shared by the stack, plus a blocking timed socket |
 | [straumr-diagnostics](crates/straumr-diagnostics) | Structured events from the networking crates, for an observer or the `log` crate |
 | [straumr-host](crates/straumr-host) | Named threads, child process supervision and reaping |
-| [straumr-base](crates/straumr-base) | The printing of an error with its causes, and what else the other crates share |
+| [straumr-base](crates/straumr-base) | OS randomness, wiping memory, printing errors with their causes, and what else the other crates share |
 
 ## Guides
 
@@ -239,7 +239,7 @@ license texts are in its `LICENSES/`.
 
 | Project | License | Used in |
 | --- | --- | --- |
-| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-crypto: base of all of it, straumr-tls: TLS and X.509 base |
+| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-base: Base64, wiping and entropy, straumr-crypto: base of all of it, straumr-tls: TLS and X.509 base |
 | [BearSSL](https://www.bearssl.org/), Thomas Pornin | MIT | straumr-crypto: circuit of the constant-time AES S-box |
 | [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-crypto: SHA-512 with AArch64 instructions |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: ureq connector |

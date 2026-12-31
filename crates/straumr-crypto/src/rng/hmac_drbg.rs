@@ -3,7 +3,7 @@
 
 use super::{CryptoRng, RngCore, RngError};
 use crate::hash::{Digest, PreparedHmac};
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// Inputs to a reproducible stream. No guarantee of entropy is implied.
 pub struct DrbgInput<'a> {
@@ -13,7 +13,7 @@ pub struct DrbgInput<'a> {
 }
 
 /// Deterministic SP 800-90A state. A clone repeats the stream. Use
-/// [`SecureDrbg`] or [`super::OsRng`] for secrets. The request limit
+/// [`SecureDrbg`] or [`straumr_base::entropy::OsRng`] for secrets. The request limit
 /// applies to deterministic and secure generators alike.
 #[derive(Clone)]
 pub struct HmacDrbg<D: Digest> {
@@ -108,7 +108,7 @@ impl<D: Digest> HmacDrbg<D> {
     /// Reseeds with fresh `entropy` and optional `additional` input.
     ///
     /// For production use, supply enough fresh entropy to meet the intended
-    /// security strength, typically by drawing from [`OsRng`][super::OsRng].
+    /// security strength, typically by drawing from [`OsRng`][straumr_base::entropy::OsRng].
     /// The caller is responsible for the quality and amount of entropy.
     ///
     /// # Errors
@@ -226,7 +226,7 @@ pub struct TrustedSeed<'a> {
 pub struct SecureDrbg<D: Digest>(HmacDrbg<D>);
 impl<D: Digest> SecureDrbg<D> {
     pub fn new(
-        source: &(impl super::EntropySource + ?Sized),
+        source: &(impl straumr_base::entropy::EntropySource + ?Sized),
         personalization: &[u8],
     ) -> Result<Self, RngError> {
         let mut entropy = Zeroizing::new([0; 32]);
@@ -254,7 +254,7 @@ impl<D: Digest> SecureDrbg<D> {
     }
     pub fn reseed(
         &mut self,
-        source: &(impl super::EntropySource + ?Sized),
+        source: &(impl straumr_base::entropy::EntropySource + ?Sized),
         additional: &[u8],
     ) -> Result<(), RngError> {
         let mut entropy = Zeroizing::new([0; 32]);
@@ -316,11 +316,13 @@ mod tests {
 
     #[test]
     fn secure_generator_draws_fresh_seed_and_preserves_state_on_source_failure() {
-        let source = super::super::entropy_source(|bytes| {
+        let source = straumr_base::entropy::entropy_source(|bytes| {
             bytes.fill(13);
             Ok(())
         });
-        let broken = super::super::entropy_source(|_| Err(RngError::Unavailable));
+        let broken = straumr_base::entropy::entropy_source(|_| {
+            Err(straumr_base::entropy::EntropyError::Unavailable)
+        });
         let mut secure = SecureDrbg::<Sha256>::new(&*source, b"context").unwrap();
         let mut reference = HmacDrbg::<Sha256>::new(DrbgInput {
             seed: &[13; 32],
@@ -328,7 +330,12 @@ mod tests {
             personalization: b"context",
         })
         .unwrap();
-        assert_eq!(secure.reseed(&*broken, &[]), Err(RngError::Unavailable));
+        assert_eq!(
+            secure.reseed(&*broken, &[]),
+            Err(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            ))
+        );
         for reseed in [false, true] {
             if reseed {
                 secure.reseed(&*source, b"more").unwrap();

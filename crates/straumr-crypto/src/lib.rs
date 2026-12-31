@@ -53,10 +53,10 @@ pub mod probe;
 compile_error!("the probe counts inside the kernels that a benchmark measures");
 pub mod rng;
 pub mod rsa;
+mod secret;
 pub mod signature;
 mod tuning;
-mod zeroize;
-pub use zeroize::{SecretBytes, SecretPem, SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
+pub use secret::{SecretBytes, SecretPem, SharedSecret};
 
 /// Compiles the examples of the README.
 #[cfg(doctest)]
@@ -75,17 +75,17 @@ macro_rules! secret_type {
         const _: () = <$ty as $crate::secret_debug::Check<_>>::OK;
     };
     (redacted $ty:ident => |$value:ident, $wipes:ident| $check:block) => {
-        impl $crate::ZeroizeOnDrop for $ty {}
+        impl straumr_base::wipe::ZeroizeOnDrop for $ty {}
         const _: fn(&$ty) = |$value| {
-            fn $wipes<T: $crate::ZeroizeOnDrop>(_: &T) {}
+            fn $wipes<T: straumr_base::wipe::ZeroizeOnDrop>(_: &T) {}
             $check
         };
     };
     ($ty:ident<$d:ident>, $($field:tt),+ $(,)?) => {
-        impl<$d: $crate::hash::Digest> $crate::ZeroizeOnDrop for $ty<$d> {}
+        impl<$d: $crate::hash::Digest> straumr_base::wipe::ZeroizeOnDrop for $ty<$d> {}
         const _: () = {
             fn check<$d: $crate::hash::Digest>(value: &$ty<$d>) {
-                fn wipes<T: $crate::ZeroizeOnDrop>(_: &T) {}
+                fn wipes<T: straumr_base::wipe::ZeroizeOnDrop>(_: &T) {}
                 $(wipes(&value.$field);)+
             }
             let _ = check::<$crate::hash::Sha256>;
@@ -94,7 +94,7 @@ macro_rules! secret_type {
     };
     (drop $ty:ident, |$this:ident| $body:block) => {
         impl Drop for $ty { fn drop(&mut $this) $body }
-        impl $crate::ZeroizeOnDrop for $ty {}
+        impl straumr_base::wipe::ZeroizeOnDrop for $ty {}
         const _: () = <$ty as $crate::secret_debug::Check<_>>::OK;
     };
 }

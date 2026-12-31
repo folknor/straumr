@@ -7,7 +7,7 @@ use crate::{
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
 use std::{fmt, ptr};
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 use windows_sys::Win32::{
     Foundation::{SEC_E_LOGON_DENIED, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
     Security::{Authentication::Identity::*, Credentials::SecHandle},

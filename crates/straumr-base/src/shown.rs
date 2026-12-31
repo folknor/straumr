@@ -66,7 +66,7 @@ macro_rules! plain {
 /// Errors of this crate that show only counts and names of our own.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    crate::plain!(error; crate::BadCount, crate::SaidByPeer)
+    crate::plain!(error; crate::BadCount, crate::SaidByPeer, #[cfg(feature = "entropy")] crate::entropy::EntropyError)
 }
 
 /// What is there to show of an error.

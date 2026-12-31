@@ -49,7 +49,7 @@ impl Crl<'_> {
     pub fn sign(self) -> Result<CertificateRevocationList, IssueError> {
         let signer = self.issuer.signer();
         self.prepare()?
-            .sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+            .sign_with_rng(signer, &mut straumr_base::entropy::OsRng) // system source: Prepared::sign_with_rng accepts another
     }
     pub fn prepare(self) -> Result<Prepared<CertificateRevocationList, IssueError>, IssueError> {
         let cert = self.issuer.certificate();
@@ -220,7 +220,7 @@ pub(super) mod fixtures {
 
         pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
             // system source: `sign_with_rng` takes another
-            self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+            self.sign_with_rng(signer, &mut straumr_base::entropy::OsRng)
         }
 
         pub fn sign_with_rng(

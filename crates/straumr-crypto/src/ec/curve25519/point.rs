@@ -21,7 +21,7 @@
 
 use super::base_table::{ED25519_BASE_2_256, ED25519_BASE_TABLE};
 use super::field::{Fe, eq_mask, mask_from_bit};
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// Both combs need the magnitude and the same opaque sign mask.
 #[inline]

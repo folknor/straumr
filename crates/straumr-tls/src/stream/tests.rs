@@ -25,7 +25,7 @@ use std::{
     string::ToString,
     vec,
 };
-use straumr_crypto::rng::EntropySource;
+use straumr_base::entropy::EntropySource;
 use straumr_test_support::HandClock;
 use straumr_time::{Deadline, TransportWaits, Until, Way};
 

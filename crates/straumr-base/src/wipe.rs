@@ -9,7 +9,10 @@
 //! large WebSocket messages almost three times as slow. They are what is left where there is no such block.
 //!
 //! What was copied elsewhere before, by a move, a growing `Vec`, the compiler or the system, is
-//! not reached.
+//! not reached. Reserve enough capacity before putting secrets into a growable buffer.
+//!
+//! [`Zeroize`] overwrites a value, leaving it valid for reuse or drop. [`Zeroizing`] calls it
+//! on drop. [`ZeroizeOnDrop`] marks types that already wipe their own secrets when dropped.
 #![allow(unsafe_code)]
 
 use std::{
@@ -39,7 +42,6 @@ macro_rules! plain {
 }
 
 /// Applies a callback macro to the primitive types supported by [`crate::wipe::slice`].
-#[macro_export]
 macro_rules! for_each_wipe_primitive {
     ($callback:ident) => {
         $callback!(
@@ -49,6 +51,9 @@ macro_rules! for_each_wipe_primitive {
 }
 
 for_each_wipe_primitive!(plain);
+
+mod zeroize;
+pub use zeroize::{DefaultIsZeroes, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Puts `value` into `dst`.
 #[inline]

@@ -44,7 +44,7 @@ use crate::cpu::{Avx, Avx2, Avx512f, Ssse3};
 /// little-endian words (RFC 8439 §2.3).
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// The ChaCha20 quarter-round on four words of the state (RFC 8439 §2.1).
 #[inline]

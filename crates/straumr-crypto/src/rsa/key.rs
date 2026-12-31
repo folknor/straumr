@@ -125,7 +125,7 @@ impl core::fmt::Debug for RsaPrivateKey {
 }
 
 // Each field with a secret in it wipes itself.
-impl crate::zeroize::ZeroizeOnDrop for RsaPrivateKey {}
+impl straumr_base::wipe::ZeroizeOnDrop for RsaPrivateKey {}
 
 /// Check sizes on the borrowed DER before allocating either bignum.
 pub(super) fn check_public_sizes(

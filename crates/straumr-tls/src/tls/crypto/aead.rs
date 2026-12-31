@@ -232,7 +232,7 @@ impl Drop for RecordCrypter {
     /// `KeyUpdate`, which drops the superseded crypter). The AEAD's own
     /// expanded key schedule is owned by `straumr_crypto::cipher` and wiped there.
     fn drop(&mut self) {
-        straumr_crypto::Zeroize::zeroize(&mut self.iv);
+        straumr_base::wipe::Zeroize::zeroize(&mut self.iv);
     }
 }
 

@@ -28,7 +28,7 @@ impl Drop for FilePath {
         let bytes = std::mem::take(&mut self.0)
             .into_os_string()
             .into_encoded_bytes();
-        drop(straumr_crypto::Zeroizing::new(bytes));
+        drop(straumr_base::wipe::Zeroizing::new(bytes));
     }
 }
 impl Deref for ScriptLocation {

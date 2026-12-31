@@ -321,7 +321,7 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
         };
         // `block` holds the last padded input in the clear (e.g. ML-KEM's
         // `sigma || nonce`): wiped before returning.
-        let mut block = crate::Zeroizing::new([0u8; RATE]);
+        let mut block = straumr_base::wipe::Zeroizing::new([0u8; RATE]);
         for (l, msg) in msgs.iter().enumerate() {
             block[..msg.len()].copy_from_slice(msg);
             super::keccak::pad_block::<P, RATE>(&mut block, msg.len());
@@ -354,7 +354,7 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> Drop for KeccakXn<K, L, R
     fn drop(&mut self) {
         // Only the `25 * L` prefix is ever written; the rest of the
         // widest-kernel-sized array stays at its initial zero.
-        crate::zeroize::Zeroize::zeroize(&mut self.state[..25 * L]);
+        straumr_base::wipe::Zeroize::zeroize(&mut self.state[..25 * L]);
     }
 }
 

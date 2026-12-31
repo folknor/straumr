@@ -17,7 +17,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     use super::{filler, put_kernels, seed, to_usize};
     use crate::common::Phases;
     use std::hint::black_box;
-    use straumr_crypto::Zeroizing;
+    use straumr_base::wipe::Zeroizing;
     use straumr_crypto::bench::ChaChaPoly1305Parts;
     use straumr_crypto::cipher::{Aead, AeadKey, Nonce96};
 

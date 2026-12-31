@@ -159,10 +159,10 @@ impl SecretInt {
         Self(BoxedUint::from_be_bytes(bytes))
     }
     /// Writes exactly the requested length into a buffer guarded even on error.
-    pub fn to_be_bytes(&self, len: usize) -> Result<crate::zeroize::SecretBytes, WidthError> {
-        let mut out = crate::zeroize::Zeroizing::new(vec![0u8; len]);
+    pub fn to_be_bytes(&self, len: usize) -> Result<crate::secret::SecretBytes, WidthError> {
+        let mut out = straumr_base::wipe::Zeroizing::new(vec![0u8; len]);
         self.0.write_be_bytes(&mut out)?;
-        Ok(crate::zeroize::SecretBytes::new(out))
+        Ok(crate::secret::SecretBytes::new(out))
     }
     pub(crate) fn arithmetic(&self) -> &BoxedUint {
         &self.0
@@ -189,7 +189,7 @@ impl BoxedUint {
     }
 }
 
-impl crate::zeroize::ZeroizeOnDrop for SecretInt {}
+impl straumr_base::wipe::ZeroizeOnDrop for SecretInt {}
 
 impl BoxedUint {
     #[cfg(test)]
@@ -598,7 +598,7 @@ impl core::ops::Deref for LimbsAt<'_> {
 }
 
 // Its `Limbs` see to it.
-impl crate::zeroize::ZeroizeOnDrop for BoxedUint {}
+impl straumr_base::wipe::ZeroizeOnDrop for BoxedUint {}
 
 #[cfg(test)]
 mod tests {
@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn secret_exports_are_guarded_and_exact() {
         let d = SecretInt::from_be_bytes(&[1, 2]);
-        let bytes: crate::zeroize::SecretBytes = d.to_be_bytes(3).unwrap();
+        let bytes: crate::secret::SecretBytes = d.to_be_bytes(3).unwrap();
         assert_eq!(&*bytes, &[0, 1, 2]);
         assert!(d.to_be_bytes(1).is_err());
         assert_eq!(d.declassify(), BoxedUint::from_u64(258));

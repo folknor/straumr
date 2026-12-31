@@ -1,7 +1,7 @@
 use super::imp;
 use crate::cpu::{self, Avx2};
-use crate::zeroize::Zeroize;
 use core::arch::x86_64::__m256i;
+use straumr_base::wipe::Zeroize;
 
 /// Below this many bytes the scalar path wins (power precomputation and
 /// vector setup cost more than they save).

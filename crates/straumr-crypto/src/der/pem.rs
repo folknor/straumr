@@ -1,10 +1,11 @@
 //! Base64 and PEM encoding (RFC 4648 / RFC 7468).
 
 use super::Error;
-use crate::zeroize::{SecretBytes, SecretPem, Zeroizing};
+use crate::secret::{SecretBytes, SecretPem};
 use alloc::string::String;
 use alloc::vec::Vec;
 use straumr_base::base64;
+use straumr_base::wipe::Zeroizing;
 
 mod blocks;
 pub(crate) use blocks::private_candidate;

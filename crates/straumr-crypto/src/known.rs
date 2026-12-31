@@ -49,6 +49,6 @@ reviewed! {
     crate::keys::PublicKeyError => crate::keys::PublicKeyError::Der(crate::der::Error::Truncated),
     crate::mldsa::Error => crate::mldsa::Error::InvalidKey { set: crate::mldsa::ParameterSet::MlDsa44, form: crate::mldsa::KeyForm::Public, fault: crate::mldsa::ImportFault::Length },
     crate::mlkem::KeyValidationError => crate::mlkem::KeyValidationError{set:crate::mlkem::ParameterSet::MlKem768,form:crate::mlkem::KeyForm::Decapsulation,fault:crate::mlkem::ImportFault::DigestMismatch},
-    crate::rng::RngError => crate::rng::RngError::Os(1),
+    crate::rng::RngError => crate::rng::RngError::Entropy(straumr_base::entropy::EntropyError::Os(1)),
     crate::rsa::Error => crate::rsa::Error::EvenModulus,
 }

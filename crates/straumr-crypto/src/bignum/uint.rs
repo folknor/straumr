@@ -8,7 +8,7 @@ use crate::ct::{
     Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
 };
 
-use crate::zeroize::DefaultIsZeroes;
+use straumr_base::wipe::DefaultIsZeroes;
 
 /// A single limb of a [`Uint`].
 pub(crate) type Limb = u64;

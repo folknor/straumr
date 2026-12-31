@@ -227,7 +227,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),
         // The system does not fail to order.
         (
-            Unbuilt::Random(straumr_crypto::rng::RngError::Unavailable).into(),
+            Unbuilt::Random(straumr_base::entropy::EntropyError::Unavailable).into(),
             None,
         ),
     ] {

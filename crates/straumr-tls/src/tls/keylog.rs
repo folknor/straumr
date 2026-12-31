@@ -181,7 +181,7 @@ fn report_failure(sink: KeyLogId, failure: KeyLogFailure) {
     straumr_diagnostics::report!(crate::telemetry::Event::TlsKeyLogFailed { sink, failure });
 }
 
-type Line = straumr_crypto::Zeroizing<alloc::string::String>;
+type Line = straumr_base::wipe::Zeroizing<alloc::string::String>;
 
 pub(crate) struct Output<W> {
     sink: Option<W>,
@@ -511,15 +511,15 @@ use unix::{check_owner, check_private, same_entry};
 
 /// Formats one `SSLKEYLOGFILE` line: `<label> <hex client_random> <hex
 /// secret>\n`. The line carries the secret in hex, so it is built in a
-/// [`Zeroizing`](straumr_crypto::Zeroizing) buffer reserved at its exact
+/// [`Zeroizing`](straumr_base::wipe::Zeroizing) buffer reserved at its exact
 /// final length up front - no reallocation leaves an unwiped partial copy
 /// behind - and wiped once the writer has it.
 fn keylog_line(
     label: &str,
     client_random: &[u8; 32],
     secret: &[u8],
-) -> straumr_crypto::Zeroizing<alloc::string::String> {
-    let mut line = straumr_crypto::Zeroizing::new(alloc::string::String::with_capacity(
+) -> straumr_base::wipe::Zeroizing<alloc::string::String> {
+    let mut line = straumr_base::wipe::Zeroizing::new(alloc::string::String::with_capacity(
         label.len() + 1 + 64 + 1 + secret.len() * 2 + 1,
     ));
     line.push_str(label);
@@ -984,14 +984,14 @@ mod tests {
     /// is exact, so no reallocation copied the secret elsewhere first.
     #[test]
     fn keylog_line_is_wiped_and_never_reallocated() {
-        fn wipes_on_drop<T: straumr_crypto::ZeroizeOnDrop>(_: &T) {}
+        fn wipes_on_drop<T: straumr_base::wipe::ZeroizeOnDrop>(_: &T) {}
         let line = keylog_line("CLIENT_TRAFFIC_SECRET_0", &[0x01; 32], &[0xfe; 48]);
         wipes_on_drop(&line);
         assert_eq!(line.len(), line.capacity(), "reservation must be exact");
         assert!(line.ends_with(&alloc::format!(" {}\n", "fe".repeat(48))));
 
         let mut line = line;
-        straumr_crypto::Zeroize::zeroize(&mut line);
+        straumr_base::wipe::Zeroize::zeroize(&mut line);
         assert!(line.is_empty());
     }
 

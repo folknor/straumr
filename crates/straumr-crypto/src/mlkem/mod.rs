@@ -20,10 +20,11 @@ mod memcheck;
 mod poly;
 mod sampling;
 
+use crate::SharedSecret;
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::SecretArray;
-use crate::{SharedSecret, Zeroizing};
+use crate::secret::SecretArray;
 use core::ops::Range;
+use straumr_base::wipe::Zeroizing;
 
 struct Params<const K: usize, const DU: usize, const DV: usize>;
 

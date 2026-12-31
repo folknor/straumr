@@ -14,10 +14,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering::Relaxed},
 };
-use straumr_crypto::{
-    hash::{Digest, Sha256, legacy::Md5},
-    rng::{EntropySource, RngError},
-};
+use straumr_base::entropy::{EntropyError, EntropySource};
+use straumr_crypto::hash::{Digest, Sha256, legacy::Md5};
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_proxy::{
     Exchange, Handshake, HandshakeError as Error, HandshakeInput, HttpViolation, Limits,
@@ -169,7 +167,7 @@ impl Exchange for Steps {
 #[derive(Default)]
 struct Draws(AtomicU8);
 impl EntropySource for Draws {
-    fn try_fill(&self, out: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, out: &mut [u8]) -> Result<(), EntropyError> {
         out.fill(self.0.fetch_add(1, Relaxed));
         Ok(())
     }

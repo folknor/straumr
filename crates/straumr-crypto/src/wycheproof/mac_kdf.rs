@@ -268,7 +268,7 @@ macro_rules! pbes2_tests {
                 $(
                     pbes2_pkcs8_check($prf, case);
                 )?
-                pbes2_case::<$digest, $n>(|k| <$cipher>::new(&crate::Zeroizing::new(*k)).into(), case)
+                pbes2_case::<$digest, $n>(|k| <$cipher>::new(&straumr_base::wipe::Zeroizing::new(*k)).into(), case)
             });
         }
     )*};
@@ -316,12 +316,12 @@ fn aes_cbc_pkcs5() {
         let key = c.hex("key");
         match key.len() {
             16 => cbc_case(
-                Aes128::new(&crate::Zeroizing::new(key.try_into().unwrap())).into(),
+                Aes128::new(&straumr_base::wipe::Zeroizing::new(key.try_into().unwrap())).into(),
                 g,
                 c,
             ),
             32 => cbc_case(
-                Aes256::new(&crate::Zeroizing::new(key.try_into().unwrap())).into(),
+                Aes256::new(&straumr_base::wipe::Zeroizing::new(key.try_into().unwrap())).into(),
                 g,
                 c,
             ),

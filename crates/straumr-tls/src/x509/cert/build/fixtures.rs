@@ -39,7 +39,7 @@ impl FixtureTbs {
 
     fn signed_by(self, signer: &CertSigner) -> Result<Certificate, Error> {
         // system source: prepared certificates accept another RNG
-        self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+        self.sign_with_rng(signer, &mut straumr_base::entropy::OsRng)
     }
 }
 

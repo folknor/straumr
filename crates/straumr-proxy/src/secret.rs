@@ -2,7 +2,7 @@
 //! overwritten with zeros when it is dropped, replaced or outgrown.
 use std::{fmt, ops::Deref};
 use straumr_base::base64;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// A setting that can have a login in it, such as the URL of a proxy. `Debug` shows
 /// nothing of it. The text is overwritten with zeros when this is dropped. That does

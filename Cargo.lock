@@ -1512,6 +1512,7 @@ name = "straumr-base"
 version = "0.0.2"
 dependencies = [
  "base64",
+ "getrandom",
  "straumr-test-wait",
 ]
 
@@ -1525,6 +1526,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "straumr-base",
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-host",
@@ -1545,7 +1547,6 @@ dependencies = [
 name = "straumr-crypto"
 version = "0.0.2"
 dependencies = [
- "getrandom",
  "straumr-base",
  "straumr-diagnostics",
  "straumr-test-support",
@@ -1595,6 +1596,7 @@ dependencies = [
  "mbrotli",
  "mzstd",
  "serde_json",
+ "straumr-base",
  "straumr-crypto",
  "straumr-fuzz-engine",
  "straumr-http",
@@ -1748,7 +1750,6 @@ dependencies = [
  "proptest",
  "rustix",
  "straumr-base",
- "straumr-crypto",
  "straumr-diagnostics",
  "straumr-host",
  "straumr-test-support",
@@ -1785,6 +1786,7 @@ dependencies = [
 name = "straumr-test-tls"
 version = "0.0.2"
 dependencies = [
+ "straumr-base",
  "straumr-crypto",
  "straumr-test-support",
  "straumr-tls",

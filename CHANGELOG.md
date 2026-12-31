@@ -136,6 +136,14 @@ compiler comes first. After that each crate has what replaces what, and what els
 
 ### straumr-base
 
+- **Breaking changes**. Import `Zeroize`, `ZeroizeOnDrop` and `Zeroizing` from
+  `straumr_base::wipe`. The `entropy` feature provides `straumr_base::entropy` with
+  `OsRng`, `EntropySource`, `entropy_source` and `EntropyError`. Sources return
+  `EntropyError` directly. Generators wrap it in `straumr_crypto::rng::RngError::Entropy`.
+  Observe shared failures as `straumr_diagnostics::EntropyEvent::EntropyUnavailable`.
+  HTTP, SFTP and WebSocket now export `entropy` in place of `straumr_crypto`.
+  SFTP no longer builds the cryptography crate.
+
 - `BadCount`, `Capacity` for limits that never wait, `OperatorError` and `StreamId` are new and documented.
 
 ### straumr-time

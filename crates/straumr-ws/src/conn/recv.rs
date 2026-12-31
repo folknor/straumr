@@ -15,7 +15,7 @@ use crate::{
     memory::{WipedText, WipedVec},
     tuning::{INPUT_MIN, MOVE_MIN},
 };
-use straumr_crypto::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// A data frame whose payload is being read.
 #[derive(Clone, Copy, Debug)]

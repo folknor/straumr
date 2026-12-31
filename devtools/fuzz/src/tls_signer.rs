@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use straumr_crypto::rng::EntropySource;
+use straumr_base::entropy::EntropySource;
 use straumr_fuzz_engine::{
     Marks, Seed, Target,
     wire::{End, Wire},

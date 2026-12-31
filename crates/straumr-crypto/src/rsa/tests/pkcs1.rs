@@ -132,7 +132,9 @@ mod tests {
         impl RngCore for Fails {
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.0.push(dest.len());
-                Err(RngError::Os(5))
+                Err(RngError::Entropy(straumr_base::entropy::EntropyError::Os(
+                    5,
+                )))
             }
         }
         impl CryptoRng for Fails {}
@@ -156,7 +158,9 @@ mod tests {
             )
         );
         let signed = key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut source);
-        let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
+        let failed = Err(crate::rsa::SignError::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Os(5),
+        )));
         assert_eq!((signed, &source.0[..]), (failed, &[16][..]));
     }
 }

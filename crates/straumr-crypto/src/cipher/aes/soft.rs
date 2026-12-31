@@ -1,6 +1,6 @@
 //! Table-free portable AES.
 use super::{Schedule, gf::sub_words};
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 // The state is one little-endian `u128` per block (byte `4·col + row` at bits
 // `8·(4·col + row)`), so ShiftRows, MixColumns and AddRoundKey are a handful of

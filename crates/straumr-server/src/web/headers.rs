@@ -2,7 +2,8 @@
 use crate::RequestMessage;
 use std::io;
 use straumr_base::base64;
-use straumr_crypto::{Zeroizing, ct::ConstantTimeEq};
+use straumr_base::wipe::Zeroizing;
+use straumr_crypto::ct::ConstantTimeEq;
 use straumr_http_core::grammar::is_token;
 
 use super::field::unique;

@@ -208,7 +208,7 @@ impl ResponseData {
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
         let prepared = self.prepare(signer.algorithm())?;
         // system source: prepared responses accept another RNG
-        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+        prepared.sign_with_rng(signer, &mut straumr_base::entropy::OsRng)
     }
 
     /// The signed response with these extensions beside its status and beside all of it,
@@ -666,7 +666,7 @@ impl<'a> Response<'a> {
     pub fn sign(self) -> Result<OcspResponse, IssueError> {
         let signer = self.responder.unwrap_or(self.authority).signer();
         self.prepare()?
-            .sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+            .sign_with_rng(signer, &mut straumr_base::entropy::OsRng) // system source: Prepared::sign_with_rng accepts another
     }
     pub fn prepare(self) -> Result<Prepared<OcspResponse, IssueError>, IssueError> {
         let now = self.data.produced_at.unwrap_or(self.data.this_update);

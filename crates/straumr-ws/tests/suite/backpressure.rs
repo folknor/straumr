@@ -469,7 +469,7 @@ fn control_payload_checks_the_wire_limit_before_queueing() {
 #[test]
 fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
+    use straumr_base::entropy::{EntropyError, entropy_source};
 
     let draws = AtomicUsize::new(0);
     let batch = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -477,7 +477,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     let source = entropy_source(move |bytes| {
         first.get_or_init(|| bytes.len());
         if draws.fetch_add(1, Ordering::Relaxed) == 1 {
-            return Err(RngError::Unavailable);
+            return Err(EntropyError::Unavailable);
         }
         bytes.fill(7);
         Ok(())
@@ -494,7 +494,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     assert!(frames > 1);
     assert_eq!(
         client.send_binary(&vec![0; frames * 125]),
-        Err(SendRefusal::RandomUnavailable(RngError::Unavailable))
+        Err(SendRefusal::RandomUnavailable(EntropyError::Unavailable))
     );
     assert_eq!(client.output(), before);
     assert_eq!(client.stats().messages_out, 0);

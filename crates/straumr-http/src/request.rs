@@ -3,7 +3,7 @@ use crate::error::Unbuilt;
 use bytes::Bytes;
 use std::time::{Duration, SystemTime};
 use straumr_base::base64;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 pub use straumr_http_core::HeaderInput;
 

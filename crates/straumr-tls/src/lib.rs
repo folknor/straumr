@@ -20,7 +20,7 @@ mod locks;
 pub use known::known;
 pub mod signature_registry;
 pub use straumr_base::WithCauses;
-/// The cryptography, for the keys, digests and sources of randomness that this crate takes
+/// The cryptography, for the keys and digests that this crate takes
 /// and returns.
 pub use straumr_crypto;
 // The two roles share the connection state machine.

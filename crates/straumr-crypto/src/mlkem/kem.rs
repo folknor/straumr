@@ -1,9 +1,9 @@
 //! FIPS 203 §§6 and 7. Re-encryption calls the same operation as encapsulation.
 
 use super::{ImportFault, Params, poly};
-use crate::Zeroizing;
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 use crate::hash::{ExtendableOutput, Shake256, XofReader, sha3_256, sha3_512};
+use straumr_base::wipe::Zeroizing;
 
 pub(super) struct Public<'a> {
     pub(super) ek: &'a [u8],

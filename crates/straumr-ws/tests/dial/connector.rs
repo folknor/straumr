@@ -74,14 +74,14 @@ fn test_invalid_requests_dial_nothing() {
 
 #[test]
 fn nonce_and_mask_failures_precede_connect() {
-    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
+    use straumr_base::entropy::{EntropyError, entropy_source};
     let wrong = Wrong::default();
     let asked = Arc::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     for fail_at in [16, 1024] {
         let dialer = dialer.clone().with_entropy(entropy_source(move |bytes| {
             if bytes.len() == fail_at {
-                return Err(RngError::Unavailable);
+                return Err(EntropyError::Unavailable);
             }
             bytes.fill(1);
             Ok(())
@@ -92,7 +92,7 @@ fn nonce_and_mask_failures_precede_connect() {
             &dialer,
             |e| {
                 assert!(
-                    matches!(e, DialError::ConnectionSetup(RngError::Unavailable)),
+                    matches!(e, DialError::ConnectionSetup(EntropyError::Unavailable)),
                     "{e:?}"
                 );
             },

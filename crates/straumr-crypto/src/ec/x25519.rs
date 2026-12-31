@@ -13,7 +13,8 @@
 use crate::algorithm_oid;
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::{Fe, mask_from_bit};
-use crate::zeroize::{SecretArray, Zeroize, ZeroizeOnDrop, Zeroizing};
+use crate::secret::SecretArray;
+use straumr_base::wipe::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Agreement failed because the peer supplied a small-order point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +252,7 @@ impl X25519PrivateKey {
         &self,
         peer: &X25519PublicKey,
     ) -> Result<crate::SharedSecret<X25519PublicKey, 32>, X25519Error> {
-        let out = crate::SharedSecret::new(crate::Zeroizing::new(x25519(self, peer)));
+        let out = crate::SharedSecret::new(straumr_base::wipe::Zeroizing::new(x25519(self, peer)));
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
         if out.0.ct_eq(&[0u8; 32]).declassify() {

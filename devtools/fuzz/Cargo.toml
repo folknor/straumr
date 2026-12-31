@@ -13,6 +13,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+straumr-base = { workspace = true, features = ["entropy"] }
 straumr-fuzz-engine.workspace = true
 straumr-crypto.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io", "tokio"] }

@@ -22,7 +22,7 @@ impl crate::Credentials {
         {
             return Err(Error::Invalid(crate::HandshakeInput::BasicCredentials));
         }
-        let mut pair = straumr_crypto::Zeroizing::new(Vec::with_capacity(
+        let mut pair = straumr_base::wipe::Zeroizing::new(Vec::with_capacity(
             self.user.len() + 1 + self.password.len(),
         ));
         pair.extend_from_slice(&self.user);

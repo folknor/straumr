@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use straumr_crypto::rng::{EntropySource, OsRng};
+use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_time::Clock;
 
 use crate::error::{Error, Result, Setting, SettingFault};

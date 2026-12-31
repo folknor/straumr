@@ -1,6 +1,6 @@
 //! One snapshot for desktop and proxy settings.
 use std::ffi::OsString;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// The value of any of them can be a secret, a login of a proxy or something that has
 /// nothing to do with proxies. So each is held as its encoded bytes, which are wiped, also

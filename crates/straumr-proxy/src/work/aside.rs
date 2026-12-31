@@ -171,8 +171,8 @@ pub(crate) mod bounded {
         source: impl io::Read,
         limit: usize,
         end: &Cutoff,
-    ) -> Result<straumr_crypto::Zeroizing<Vec<u8>>, Unread> {
-        let mut out = straumr_crypto::Zeroizing::new(vec![0; limit + 1]);
+    ) -> Result<straumr_base::wipe::Zeroizing<Vec<u8>>, Unread> {
+        let mut out = straumr_base::wipe::Zeroizing::new(vec![0; limit + 1]);
         let len = straumr_host::process::output::bounded(source, &mut out, || end.expired())?;
         out.truncate(len);
         Ok(out)

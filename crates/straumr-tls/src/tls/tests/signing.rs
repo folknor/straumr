@@ -224,8 +224,8 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     use straumr_crypto::rng::RngError;
     struct Unavailable;
     impl EntropySource for Unavailable {
-        fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
-            Err(RngError::Unavailable)
+        fn try_fill(&self, _: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
+            Err(straumr_base::entropy::EntropyError::Unavailable)
         }
     }
     let manual = SigningKey::External {
@@ -262,7 +262,9 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
             .and_then(|failure| core::error::Error::source(&failure)?
                 .downcast_ref::<Error>()
                 .cloned()),
-        Some(Error::Entropy(RngError::Unavailable))
+        Some(Error::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        )))
     );
 }
 
@@ -344,7 +346,11 @@ fn drive_with_device_signer_round_trips() {
     // Retain a reactor token past the lifetime of the device operation.
     let device = DeviceKey { key: key.clone() };
     let op = device
-        .start_sign(ECDSA_SECP256R1_SHA256, b"test", &straumr_crypto::rng::OsRng)
+        .start_sign(
+            ECDSA_SECP256R1_SHA256,
+            b"test",
+            &straumr_base::entropy::OsRng,
+        )
         .unwrap();
     let token = op.readiness().unwrap();
     drop(op);

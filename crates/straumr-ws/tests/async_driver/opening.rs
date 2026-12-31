@@ -123,7 +123,7 @@ async fn test_async_handshake_bytewise() {
 async fn test_async_client_limits_hold_from_the_first_byte() {
     let (mut peer, stream) = duplex(4096);
     let hs = ClientHandshake::template()
-        .with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+        .with_entropy(straumr_base::entropy::entropy_source(|bytes| {
             if bytes.len() == 16 {
                 bytes.copy_from_slice(b"the sample nonce");
             } else {

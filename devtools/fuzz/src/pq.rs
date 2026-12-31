@@ -6,12 +6,12 @@ use std::sync::{Arc, LazyLock};
 #[path = "../../../crates/straumr-crypto/src/fixture_drbg.rs"]
 pub(crate) mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
+use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
     der::{Reader, encode_integer, encode_octet_string, encode_sequence, encode_tlv},
     hash::Sha256,
     keys::AnyPublicKey,
     mldsa::{ParameterSet, PrivateKey, PublicKey},
-    rng::{EntropySource, RngError},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_tls::{
@@ -237,7 +237,7 @@ fn der(data: &[u8], marks: &mut Marks) {
 // Reproducible hellos only. No traffic leaves this process.
 struct Fixed;
 impl EntropySource for Fixed {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         dest.fill(1);
         Ok(())
     }

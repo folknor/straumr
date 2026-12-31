@@ -56,6 +56,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-base/entropy",
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
@@ -118,6 +119,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-base/entropy",
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
@@ -324,8 +326,8 @@ name = "system-entropy-owner"
 pattern = '\bgetrandom\b|\bgetentropy\b|\barc4random\w*|\bProcessPrng\b|\bRtlGenRandom\b|\bBCryptGenRandom\b|\bCCRandomGenerateBytes\b|\bSecRandomCopyBytes\b|/dev/u?random\b'
 require_live_paths = true
 paths = ["crates/**/*.rs", "devtools/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/rng/mod.rs"]
-message = "draw from straumr_crypto::rng::OsRng, or from the EntropySource that the caller gave"
+exclude = ["crates/straumr-base/src/entropy.rs"]
+message = "draw from straumr_base::entropy::OsRng, or from the EntropySource that the caller gave"
 
 # What draws randomness takes the source, so that the caller's governs all of it. A
 # convenience that takes none stands beside a form that does, which its marker names. This
@@ -505,7 +507,7 @@ region = "code"
 test_code = "skip"
 allow_marker = "// opaque:"
 allow_marker_above = 1
-message = "wipe with straumr_crypto::Zeroizing or straumr_base::wipe, or say with // opaque: on the line above what else it is for"
+message = "wipe with straumr_base::wipe::Zeroizing or straumr_base::wipe, or say with // opaque: on the line above what else it is for"
 
 # A secret here is in a type that wipes itself on drop: `BoxedUint`, `Limbs` or `Zeroizing`.
 # A wipe by hand reads as if to forget one were a leak, and a panic skips it. The kernels in
@@ -666,6 +668,20 @@ packages = ["straumr-http"]
 features = ["blocking", "connector"]
 no_default_features = true
 
+# SSH handles the cryptography, including when all SFTP drivers are enabled.
+[[dependency_rule]]
+name = "sftp-without-crypto"
+sweep = "all"
+from = "straumr-sftp"
+forbid = "straumr-crypto"
+
+# TLS brings crypto transitively. Only the HTTP tests handle keys directly.
+[[dependency_rule]]
+name = "http-crypto-through-tls"
+from = "straumr-http"
+forbid = "straumr-crypto"
+kinds = ["normal", "build"]
+
 [[dependency_rule]]
 name = "http-connector-without-bodies"
 sweep = "http-connector"
@@ -727,7 +743,7 @@ packages = [
     "straumr-ws",
 ]
 features = [
-    "blocking", "client", "compression", "connector", "dial", "dns", "extract", "files", "form", "futures-io",
+    "blocking", "client", "compression", "connector", "dial", "dns", "entropy", "extract", "files", "form", "futures-io",
     "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
     "system-trust", "tcp", "tls", "tokio", "tokio-socket", "ureq", "web", "webpki-roots",
@@ -791,6 +807,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-base/entropy",
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",
@@ -860,6 +877,7 @@ packages = [
     "straumr-ws-fuzz",
 ]
 features = [
+    "straumr-base/entropy",
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
     "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-host/process", "straumr-host/observer", "straumr-host/tokio",

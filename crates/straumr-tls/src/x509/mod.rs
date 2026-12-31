@@ -93,11 +93,11 @@ impl<'a> CertificateRef<'a> {
 }
 
 pub use cert::{CaStatus, Certificate, CertificateInspection};
+#[cfg(test)]
+pub(crate) use crl::CrlFixture;
 pub use crl::{
     CertificateRevocationList, Crl, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
 };
-#[cfg(test)]
-pub(crate) use crl::CrlFixture;
 pub use csr::{AuthorizedRequest, CertificationRequest, RequestReview, VerifiedRequest};
 pub use extension::{
     ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyIdentifier,
@@ -110,12 +110,12 @@ pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,
 };
+#[cfg(test)]
+pub(crate) use ocsp::ResponseData;
 pub use ocsp::{
     OcspCertId, OcspCertStatus, OcspError, OcspErrorStatus, OcspHash, OcspRequest,
     OcspRequestBuilder, OcspResponse, OcspResponseType, OcspSingleResponse, Response,
 };
-#[cfg(test)]
-pub(crate) use ocsp::ResponseData;
 pub use sct::{
     CheckedScts, CtLog, CtLogError, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct, SctList,
     SctVerification,
@@ -398,7 +398,9 @@ mod error_tests {
         impl CryptoRng for Unavailable {}
         impl RngCore for Unavailable {
             fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
-                Err(RngError::Unavailable)
+                Err(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                ))
             }
         }
         let make = || -> Result<_, Error> {
@@ -407,7 +409,12 @@ mod error_tests {
                 &mut Unavailable,
             )?)
         };
-        assert_eq!(make().err(), Some(Error::Entropy(RngError::Unavailable)));
+        assert_eq!(
+            make().err(),
+            Some(Error::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            )))
+        );
         let short = straumr_crypto::rsa::SignError::PssCapacity {
             available: 64,
             digest: 32,

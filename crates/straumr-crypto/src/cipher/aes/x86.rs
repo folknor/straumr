@@ -209,13 +209,17 @@ mod tests {
             Stream::seeded(16).fill(&mut k16);
             Stream::seeded(32).fill(&mut k32);
             $body(
-                &AesKey::from(Aes128::new(&crate::Zeroizing::new(k16))),
-                &AesKey::from(Aes128::new_software(&crate::Zeroizing::new(k16))),
+                &AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(k16))),
+                &AesKey::from(Aes128::new_software(&straumr_base::wipe::Zeroizing::new(
+                    k16,
+                ))),
                 "AES-128",
             );
             $body(
-                &AesKey::from(Aes256::new(&crate::Zeroizing::new(k32))),
-                &AesKey::from(Aes256::new_software(&crate::Zeroizing::new(k32))),
+                &AesKey::from(Aes256::new(&straumr_base::wipe::Zeroizing::new(k32))),
+                &AesKey::from(Aes256::new_software(&straumr_base::wipe::Zeroizing::new(
+                    k32,
+                ))),
                 "AES-256",
             );
         }};

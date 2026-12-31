@@ -85,7 +85,7 @@ fn authenticated() {
 fn chained_blocks() {
     check("cipher::memcheck::chained_blocks", || {
         at_every_level("CBC", || {
-            let mut key = crate::Zeroizing::new([0x42; 32]);
+            let mut key = straumr_base::wipe::Zeroizing::new([0x42; 32]);
             hide(&mut key[..]);
             let cbc = || Cbc::new(Aes256::new(&key), &[9; 16]);
             for (len, pad) in [(16, 16), (48, 1), (400, 7), (400, 0), (400, 17)] {

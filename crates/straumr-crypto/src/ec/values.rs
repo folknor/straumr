@@ -7,11 +7,12 @@ use super::weierstrass::{CurveParams, Engine, MAX_LIMBS};
 use crate::bignum::Uint;
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess, declassify_mut};
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::{SecretBytes, Zeroizing};
+use crate::secret::SecretBytes;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+use straumr_base::wipe::Zeroizing;
 
 /// Geometry only. The coordinates still need to be checked on their curve.
 #[derive(Clone, Copy)]

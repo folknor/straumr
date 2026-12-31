@@ -25,7 +25,7 @@ use crate::bignum::{Limb, MontModulus, Uint, adc, inv_mod_2_64, mac, sbb};
 use crate::ct::barrier::mask_from_bit;
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::ec::values::{Multiplier, Order};
-use crate::zeroize::{Zeroize, Zeroizing};
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 mod ladder;
 pub(crate) use ladder::Entry;

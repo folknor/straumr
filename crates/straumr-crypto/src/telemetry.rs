@@ -1,13 +1,10 @@
 //! Structured observations of crypto operations.
 use straumr_diagnostics::{
-    Level::{Debug, Error, Warn},
+    Level::{Debug, Error},
     Metadata as Meta,
 };
 
 straumr_diagnostics::events! {Event {
-    /// A request for random bytes failed. The caller may recover or return an
-    /// error.
-    EntropyUnavailable => Meta::new(Warn, None),
     /// Another thread was at work with the same RSA key, so this operation made a blinding
     /// pair of its own. That is slower and as safe.
     RsaBlindingCacheBusy => Meta::new(Debug, None),

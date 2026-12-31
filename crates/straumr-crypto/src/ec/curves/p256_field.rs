@@ -50,7 +50,7 @@ use super::{CurveParams, P256Params};
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::barrier::mask_from_bit;
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// A 256-bit base-field element in Montgomery form (`a·R mod p`, `R = 2²⁵⁶`),
 /// four little-endian 64-bit limbs in `[0, p)`.

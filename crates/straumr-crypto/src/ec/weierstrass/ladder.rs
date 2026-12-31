@@ -2,7 +2,7 @@
 use super::{CurveParams, Engine, Field, MAX_NAF, Multiplier, Point, Uint};
 use crate::ct::ConditionallySelectable;
 use crate::ct::barrier::{eq_mask, mask_from_bit};
-use crate::zeroize::{Zeroize, Zeroizing};
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     fn window(i: usize) -> &'static [Entry<C, L>] {
@@ -442,7 +442,7 @@ struct Digit {
 
 impl<C: CurveParams<L>, const L: usize> Jacobian<C, L> {
     pub(super) fn projective(&self, c: &Engine<C, L>) -> Point<C, L> {
-        let z2 = crate::zeroize::Zeroizing::new(c.sqr(&self.z));
+        let z2 = straumr_base::wipe::Zeroizing::new(c.sqr(&self.z));
         Point {
             x: c.mul(&self.x, &self.z),
             y: self.y,

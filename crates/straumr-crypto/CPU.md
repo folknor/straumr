@@ -75,7 +75,7 @@ compiler's check, and on building for the baseline.
 | hash/keccak_batch | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. The types fix the rate, and a message that leaves no room for padding does not compile. |
 | bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers copy fixed arrays of eight or four u64 lanes respectively. |
 | ct/barrier | x86-64 and AArch64 use empty assembly to constrain register optimization. Other targets use `core::hint::black_box` as a best-effort barrier. |
-| zeroize | No unsafe code. The stores are in `straumr_base::wipe`: exclusive slices provide the extent, which is filled at once and then given to an empty block of assembly that may read it. Other platforms than x86-64 and AArch64 take volatile stores: bytes up to word alignment, whole words within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
+| secret | No unsafe code. The stores are in `straumr_base::wipe`: exclusive slices provide the extent, which is filled at once and then given to an empty block of assembly that may read it. Other platforms than x86-64 and AArch64 take volatile stores: bytes up to word alignment, whole words within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
 
 ## Secret-dependent work
 

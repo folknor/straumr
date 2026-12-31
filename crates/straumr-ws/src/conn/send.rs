@@ -14,7 +14,7 @@ use crate::{
     tuning::OUT_COMPACT,
 };
 use core::{fmt, num::NonZeroUsize};
-use straumr_crypto::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// The largest control frame: 2 header bytes, a 4-byte mask for a client, 125
 /// bytes of payload.
@@ -122,7 +122,7 @@ impl<'a> Data<'a> {
 // A mandatory reply and a voluntary send have different consequences.
 #[derive(Clone, Copy)]
 pub(super) enum QueueError {
-    Mask(straumr_crypto::rng::RngError),
+    Mask(straumr_base::entropy::EntropyError),
     Allocation,
 }
 impl From<crate::AllocationFailed> for QueueError {

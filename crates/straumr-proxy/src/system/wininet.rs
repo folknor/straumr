@@ -5,7 +5,7 @@ use crate::{Bypass, Proxy, ProxySlot, RouteSlot, Scheme, SecretText, proxy::Voca
 /// Reject unpaired surrogates. A replacement character could change a
 /// destination or a password. Wipe even the prefix on a decoding failure.
 pub(super) fn decoded(units: &[u16]) -> crate::LookupResult<SecretText> {
-    let mut text = straumr_crypto::Zeroizing::new(String::with_capacity(units.len() * 3));
+    let mut text = straumr_base::wipe::Zeroizing::new(String::with_capacity(units.len() * 3));
     for c in char::decode_utf16(units.iter().copied()) {
         text.push(c.map_err(|_| {
             crate::LookupError::InvalidSystemSettings(crate::SystemProblem {

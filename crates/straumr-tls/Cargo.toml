@@ -39,7 +39,7 @@ tokio = ["dep:tokio", "straumr-time/tokio"]
 futures-io = ["dep:futures-io"]
 
 [dependencies]
-straumr-base.workspace = true
+straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-diagnostics.workspace = true
 straumr-host.workspace = true

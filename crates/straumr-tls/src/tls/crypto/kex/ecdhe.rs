@@ -3,7 +3,7 @@
 
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use alloc::vec::Vec;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
 use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
 use straumr_crypto::rng::CryptoRng;

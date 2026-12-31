@@ -26,7 +26,9 @@ fn encrypt_reports_partial_entropy_failure() {
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             if self.0 == 0 {
                 dest[0] = 1;
-                return Err(RngError::Unavailable);
+                return Err(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                ));
             }
             self.0 -= 1;
             dest.fill(42);
@@ -43,7 +45,9 @@ fn encrypt_reports_partial_entropy_failure() {
                     &params,
                     &mut FailsAfter(successes)
                 ),
-                Err(EncryptError::Entropy(RngError::Unavailable))
+                Err(EncryptError::Entropy(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable
+                )))
             );
         }
     }

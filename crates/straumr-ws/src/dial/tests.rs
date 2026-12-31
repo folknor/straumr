@@ -61,7 +61,7 @@ fn dial_template_draws_nonce_then_mask_batch_from_one_source() {
     let expected = [16, OS_BATCH, 16, OS_BATCH];
     let draws = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&draws);
-    let dialer = Dialer::new().with_entropy(straumr_crypto::rng::entropy_source(move |bytes| {
+    let dialer = Dialer::new().with_entropy(straumr_base::entropy::entropy_source(move |bytes| {
         let index = observed.fetch_add(1, Ordering::Relaxed);
         assert_eq!(bytes.len(), expected[index]);
         bytes.fill(u8::try_from(index).unwrap());

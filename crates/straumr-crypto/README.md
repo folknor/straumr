@@ -48,7 +48,7 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 | `cipher` | `Aead`: AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 with a 96-bit nonce and a detached tag |
 | `hash` | SHA-1, SHA-2, SHA-3 and SHAKE, HMAC, and `with_digest!` for a digest known only at run time |
 | `kdf` | HKDF and PBKDF2 |
-| `rng` | `OsRng`, entropy-backed `SecureDrbg`, deterministic `HmacDrbg`, and `EntropySource` for a source of your own |
+| `rng` | `RngCore`, `CryptoRng`, entropy-backed `SecureDrbg` and deterministic `HmacDrbg` |
 | `ec` | ECDSA and ECDH over P-256, P-384 and P-521, and X25519 |
 | `rsa` | PKCS#1 v1.5 and PSS signatures, key generation, and the sizes a caller accepts |
 | `mlkem`, `mldsa` | ML-KEM-768 and ML-KEM-1024, and the three sets of ML-DSA |
@@ -61,8 +61,8 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 | `bignum` | The numbers in an RSA key, `BoxedUint` for the public and `SecretInt` for the private ones, without arithmetic |
 | `telemetry` | The events that this crate reports to diagnostics |
 
-At the root are `Zeroizing` and the traits behind it, which wipe a value when it
-is dropped, and `Choice`, a truth value that is not branched on. An exported
+`straumr_base::wipe` provides `Zeroizing` and the traits behind it. This crate exports
+`Choice`, a truth value that is not branched on. An exported
 private key is a `SecretBytes` or a `SecretPem`. Both wipe themselves too, and can
 be read and written to a file but not changed.
 
@@ -70,7 +70,8 @@ be read and written to a file but not changed.
 
 ```rust
 use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96};
-use straumr_crypto::rng::{OsRng, RngCore, RngError};
+use straumr_base::entropy::OsRng;
+use straumr_crypto::rng::RngCore;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = AeadAlgorithm::Aes256Gcm.derive_key(|out| OsRng.try_fill_bytes(out))?;
@@ -94,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 use straumr_crypto::ec::{EcdsaPrivateKey, CurveId};
 use straumr_crypto::hash::Sha384;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_crypto::rng::OsRng;
+use straumr_base::entropy::OsRng;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng)?;
@@ -130,7 +131,7 @@ The kernels for a CPU's own instructions are chosen at run time, and a portable
 one stands behind each. [CPU.md](CPU.md) says what is chosen when, which sizes of
 RSA keys are taken, and what is done to keep secrets out of the timing.
 
-`OsRng` asks the operating system through
+`straumr_base::entropy::OsRng` asks the operating system through
 [`getrandom`](https://docs.rs/getrandom). `wasm32-unknown-unknown` has none, so
 there the application has to choose a
 [backend](https://docs.rs/getrandom/latest/getrandom/#webassembly-support) of that

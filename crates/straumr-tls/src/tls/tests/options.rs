@@ -2,7 +2,7 @@
 //! policy knobs: the RSA key-size floor, server cipher-suite selection and
 //! the fatal alerts a rejected certificate produces.
 //!
-//! The harness draws entropy from `rng::OsRng`, so the module needs `std`.
+//! The harness draws entropy from `straumr_base::entropy::OsRng`, so the module needs `std`.
 
 pub(super) use crate::test_dates::validity;
 use crate::tls::refusal::expect::*;

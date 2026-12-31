@@ -18,8 +18,8 @@ use crate::bignum::prime::{TrialDivision, miller_rabin};
 use crate::ct::{Choice, ConstantTimeLess};
 use crate::rng::sample::DrawError;
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
+use straumr_base::wipe::Zeroizing;
 
 const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
 
@@ -43,7 +43,8 @@ impl RsaPrivateKey {
     /// * [`Error::SelfCheck`] if the finished key does not pass its check.
     ///
     /// ```no_run
-    /// use straumr_crypto::{rng::OsRng, rsa::RsaPrivateKey};
+    /// use straumr_base::entropy::OsRng;
+    /// use straumr_crypto::rsa::RsaPrivateKey;
     /// let key = RsaPrivateKey::try_generate(3072, &mut OsRng)?;
     /// # Ok::<_, straumr_crypto::rsa::GenerationError>(())
     /// ```
@@ -185,8 +186,8 @@ mod tests {
     use super::*;
     use crate::bignum::prime::is_prime;
     use crate::hash::Sha256;
-    use crate::rng::OsRng;
     use crate::test_util::FixtureDrbg;
+    use straumr_base::entropy::OsRng;
 
     #[test]
     fn sieve_matches_trial_division_at_window_end() {
@@ -229,7 +230,9 @@ mod tests {
                 return self.drbg.try_fill_bytes(dest);
             }
             match self.then {
-                Then::Fail => Err(RngError::Unavailable),
+                Then::Fail => Err(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                )),
                 Then::Repeat(byte) => {
                     dest.fill(byte);
                     Ok(())
@@ -277,7 +280,9 @@ mod tests {
     /// Miller-Rabin bases or later, that is the error.
     #[test]
     fn a_failing_source_is_reported() {
-        let expected = Some(Error::Entropy(RngError::Unavailable));
+        let expected = Some(Error::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable,
+        )));
         for good in [0, 1, 15, 16, 40, 100] {
             let mut source = Source::new(good, Then::Fail);
             let key = RsaPrivateKey::try_generate(2048, &mut source);
@@ -294,7 +299,12 @@ mod tests {
         assert_eq!(whole.asked.last(), Some(&16));
         let mut short = Source::new(whole.asked.len() - 1, Then::Fail);
         let key = RsaPrivateKey::try_generate(2048, &mut short);
-        assert_eq!(key.err(), Some(Error::Entropy(RngError::Unavailable)));
+        assert_eq!(
+            key.err(),
+            Some(Error::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            )))
+        );
         assert_eq!(short.asked, whole.asked);
     }
 

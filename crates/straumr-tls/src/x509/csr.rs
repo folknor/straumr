@@ -14,6 +14,7 @@ use super::extension::{self, Extension, Extensions, GeneralName};
 use super::fault::{ExtensionsField, NameField};
 use super::signed::{Envelope, KeptSignature, Signed};
 use super::{CertSigner, Error, Fault, Name, ToName, oid};
+use straumr_base::entropy::OsRng;
 #[cfg(test)]
 use straumr_crypto::der::encode_bit_string;
 use straumr_crypto::der::{
@@ -21,7 +22,7 @@ use straumr_crypto::der::{
     pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_crypto::rng::{CryptoRng, OsRng};
+use straumr_crypto::rng::CryptoRng;
 
 const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 

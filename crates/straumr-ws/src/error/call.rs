@@ -13,7 +13,7 @@ pub enum SendRefusal {
     /// Invalid control payload, Close code or reason.
     Invalid(InvalidControl),
     /// The mask source failed. No frames from the send were committed.
-    RandomUnavailable(RngError),
+    RandomUnavailable(EntropyError),
     /// Drain queued output or finish the pending send before retrying.
     Busy,
     /// Even an empty queue cannot hold this send.

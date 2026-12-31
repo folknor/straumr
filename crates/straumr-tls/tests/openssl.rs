@@ -276,10 +276,7 @@ fn openssl_servers_meet_the_groups_of_a_public_client() {
         let addr = accept_addr(&mut peer);
         for (policy, reaches) in [
             (ClientPolicy::public(), true),
-            (
-                ClientPolicy::public().no_256_bit_key_exchange(),
-                narrow_too,
-            ),
+            (ClientPolicy::public().no_256_bit_key_exchange(), narrow_too),
         ] {
             let what = format!("{flag} {group} {policy:?}");
             let config = ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
@@ -856,9 +853,9 @@ fn openssl_staples_for_the_whole_chain() {
     else {
         return;
     };
+    use straumr_base::entropy::OsRng;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::keys::AnyPublicKey;
-    use straumr_crypto::rng::OsRng;
     use straumr_tls::tls::{Error, RootCertStore};
     use straumr_tls::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspCertStatus, Time,

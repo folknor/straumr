@@ -5,7 +5,7 @@ use super::{Origin, PacSource, SystemSettings};
 use crate::RouteSlot;
 use crate::{Bypass, Dialect, LookupResult as Result};
 use std::collections::BTreeMap;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 mod gnome;
 mod kde;

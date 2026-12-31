@@ -36,13 +36,14 @@
 use crate::locks::OffersLock;
 use aging::Aging;
 use std::{error::Error, io, net::TcpStream, sync::Arc};
+use straumr_base::entropy::OsRng;
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
 /// takes, and for keys.
 pub use straumr_crypto;
 use straumr_crypto::{
     der::{PemBlock, PemLabel, pem_blocks, pem_encode},
     keys::{AnyPrivateKey, PrivateKeyReadOptions},
-    rng::{CryptoRng, OsRng},
+    rng::CryptoRng,
 };
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
@@ -272,7 +273,7 @@ impl Identity {
                 ) {
                     // diagnostics only: no server has this identity yet.
                     straumr_diagnostics::report!(
-                        straumr_crypto::telemetry::Event::EntropyUnavailable
+                        straumr_diagnostics::EntropyEvent::EntropyUnavailable
                     );
                 }
             })
@@ -937,7 +938,7 @@ mod tests {
             &self,
             _: straumr_tls::signature_registry::SignatureScheme,
             _: &[u8],
-            _: &dyn straumr_crypto::rng::EntropySource,
+            _: &dyn straumr_base::entropy::EntropySource,
         ) -> Result<Box<dyn tls::SignOp>, tls::SignerFailure> {
             Err(tls::SignerFailure::new(tls::Error::InappropriateState))
         }

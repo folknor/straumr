@@ -38,6 +38,11 @@
 #![forbid(unsafe_code)]
 
 mod event;
+
+events! {EntropyEvent {
+    /// A request for random bytes failed.
+    EntropyUnavailable => Metadata::new(Level::Warn, None),
+}}
 #[doc(hidden)]
 pub use event::line;
 pub use event::{Event, EventRef, EventSubject, Level, Metadata, Report};

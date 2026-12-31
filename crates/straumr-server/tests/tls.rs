@@ -968,10 +968,8 @@ fn truncated_upload_and_disconnects() {
 
 #[test]
 fn client_certificates_reach_the_handler() {
-    use straumr_crypto::{
-        ec::{CurveId, EcdsaPrivateKey},
-        rng::OsRng,
-    };
+    use straumr_base::entropy::OsRng;
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_tls::x509::{CertSigner, DistinguishedName};
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Issuer::self_signed(

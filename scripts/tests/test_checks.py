@@ -80,7 +80,7 @@ class Checks(unittest.TestCase):
     def test_workspace_has_one_owner_of_system_entropy(self):
         # Under another name, and in the tests of a crate as well.
         dep = dict(name="getrandom", kind="dev", rename="random", optional=False)
-        for name, expected in (("straumr-crypto", 0), ("app", 1)):
+        for name, expected in (("straumr-base", 0), ("straumr-crypto", 1), ("app", 1)):
             pkg = dict(name=name, dependencies=[dict(dep, name="libc"), dep])
             self.assertEqual(len(list(workspace.entropy_errors(pkg))), expected)
 

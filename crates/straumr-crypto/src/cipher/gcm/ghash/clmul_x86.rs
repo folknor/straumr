@@ -25,7 +25,7 @@ const HTAB_LEN: usize = G * 4;
 /// powers with one load.
 #[derive(Clone)]
 pub(in crate::cipher) struct HTable([u128; HTAB_LEN]);
-impl crate::Zeroize for HTable {
+impl straumr_base::wipe::Zeroize for HTable {
     fn zeroize(&mut self) {
         self.0.zeroize();
     }
@@ -232,7 +232,7 @@ fn table_from(isa: WideXmm, k1: u128) -> HTable {
             t[i] = k;
             k = dot(isa, k, k1);
         }
-        crate::zeroize::Zeroize::zeroize(&mut k);
+        straumr_base::wipe::Zeroize::zeroize(&mut k);
         HTable(t)
     }
 }

@@ -60,7 +60,7 @@ use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 // The asm barrier, not `black_box`: on the serial divstep chain the
 // `black_box` memory round-trip nearly doubles the inversion time.
 use crate::ct::barrier::{Mask, mask_from_bit};
-use crate::zeroize::{Zeroize, Zeroizing};
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 /// The low-62-bit mask.
 const M62: u64 = u64::MAX >> 2;

@@ -209,7 +209,7 @@ mod polled {
 /// here as well: over a stream that keeps to no time it reads nothing.
 fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Error, usize)> {
     let handshake =
-        ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+        ClientHandshake::template().with_entropy(straumr_base::entropy::entropy_source(|bytes| {
             if bytes.len() == 16 {
                 bytes.copy_from_slice(b"the sample nonce");
             } else {

@@ -187,7 +187,7 @@ impl Admitted {
         mut self,
         method: &http::Method,
         uri: &str,
-        entropy: &dyn straumr_crypto::rng::EntropySource,
+        entropy: &dyn straumr_base::entropy::EntropySource,
     ) -> Result<(Option<http::HeaderValue>, Forwarded)> {
         let Prepared {
             login: used,
@@ -369,7 +369,11 @@ mod tests {
             .unwrap();
         let request = || {
             let (header, request) = block_on(admitted(&routes, &proxy))
-                .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
+                .authorize(
+                    &http::Method::GET,
+                    "http://o/",
+                    &straumr_base::entropy::OsRng,
+                )
                 .unwrap();
             assert_eq!(header.unwrap(), "Bearer chosen");
             request
@@ -403,7 +407,11 @@ mod tests {
             let anonymous = async || {
                 let (header, login) = admitted(&routes, &proxy)
                     .await
-                    .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
+                    .authorize(
+                        &http::Method::GET,
+                        "http://o/",
+                        &straumr_base::entropy::OsRng,
+                    )
                     .unwrap();
                 assert!(header.is_none());
                 login
@@ -445,7 +453,7 @@ mod tests {
                 block_on(admitted(&routes, &proxy)).authorize(
                     &http::Method::GET,
                     "http://o/",
-                    &straumr_crypto::rng::OsRng,
+                    &straumr_base::entropy::OsRng,
                 )
             };
             let (header, login) = prepare().unwrap();
@@ -482,7 +490,11 @@ mod tests {
         let proxy = Proxy::parse("http://u:p@p").unwrap();
         let another = || {
             block_on(admitted(&routes, &proxy))
-                .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
+                .authorize(
+                    &http::Method::GET,
+                    "http://o/",
+                    &straumr_base::entropy::OsRng,
+                )
                 .unwrap()
                 .1
         };
@@ -496,7 +508,11 @@ mod tests {
             .expect("a proven login no longer waits for its turn");
         let nonces = Arc::clone(&forward.nonces);
         let (header, mut forward) = forward
-            .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
+            .authorize(
+                &http::Method::GET,
+                "http://o/",
+                &straumr_base::entropy::OsRng,
+            )
             .unwrap();
         assert!(header.unwrap().as_bytes().starts_with(b"Basic "));
         let [mut connect, mut begun] = [(); 2].map(|()| {
@@ -505,7 +521,7 @@ mod tests {
                 &Target::parse("http://o/").unwrap(),
                 Limits::default(),
                 crate::auth::RouteLogin::select(&proxy, None),
-                Arc::new(straumr_crypto::rng::OsRng),
+                Arc::new(straumr_base::entropy::OsRng),
                 Arc::clone(&nonces),
             )
             .unwrap()

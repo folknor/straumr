@@ -165,7 +165,9 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             self.0 += 1;
             if self.0 == 3 {
-                return Err(RngError::Unavailable);
+                return Err(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                ));
             }
             out.fill(7);
             Ok(())
@@ -176,7 +178,7 @@ fn loopback_draws_signing_randomness_from_the_supplied_rng() {
         assert!(matches!(
             make(set, &validity(), &[], &mut LastDraw(0)),
             Err(super::IssueError::Invalid(Error::Entropy(
-                RngError::Unavailable
+                RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable)
             )))
         ));
         let (cert, key) = Certificate::loopback_mldsa_with_rng(

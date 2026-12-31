@@ -445,7 +445,7 @@ pub enum HandshakeError {
     /// The proxy wants a login and none is configured that it accepts.
     AuthenticationRequired,
     /// Could not obtain entropy for proxy authentication.
-    Entropy(straumr_crypto::rng::RngError),
+    Entropy(straumr_base::entropy::EntropyError),
     /// The caller's Proxy-Authorization header was refused. Never remembered.
     HeaderRejected,
     /// The exchange failed without evidence against a configured password.

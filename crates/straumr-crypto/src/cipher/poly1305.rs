@@ -30,7 +30,7 @@
 use super::chacha20poly1305::OneTimeKey;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{Avx2, Avx512Ifma};
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// A Poly1305 authenticator state.
 ///

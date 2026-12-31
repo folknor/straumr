@@ -24,7 +24,7 @@ use crate::der::{Reader, SecretWriter, tag};
 use crate::ec::{EcdsaPrivateKey, X25519PrivateKey};
 use crate::mldsa;
 use crate::rsa::RsaPrivateKey;
-use crate::zeroize::SecretBytes;
+use crate::secret::SecretBytes;
 
 /// Why a private key cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

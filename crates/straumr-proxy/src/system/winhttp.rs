@@ -16,7 +16,7 @@ use crate::{
 };
 use std::{collections::HashMap, ffi::c_void, ptr};
 use straumr_base::RankedGuard;
-use straumr_crypto::Zeroize;
+use straumr_base::wipe::Zeroize;
 use windows_sys::Win32::{
     Foundation::{GetLastError, GlobalFree},
     Networking::WinHttp::*,
@@ -247,7 +247,7 @@ impl Session {
         budget: &straumr_time::Cutoff,
     ) -> Result<Pac> {
         let url = match source {
-            Source::Location(url) => Some(straumr_crypto::Zeroizing::new(wide(url))),
+            Source::Location(url) => Some(straumr_base::wipe::Zeroizing::new(wide(url))),
             Source::Detect => None,
         };
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {

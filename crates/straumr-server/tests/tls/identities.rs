@@ -81,7 +81,7 @@ impl straumr_tls::tls::HandshakeSigner for Device {
         &self,
         scheme: straumr_tls::signature_registry::SignatureScheme,
         message: &[u8],
-        entropy: &dyn straumr_crypto::rng::EntropySource,
+        entropy: &dyn straumr_base::entropy::EntropySource,
     ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::SignerFailure> {
         let signature = Some(self.key.start_sign(scheme, message, entropy)?);
         let wait = Duration::from_millis(120);
@@ -288,10 +288,8 @@ fn a_device_takes_over_while_the_server_runs() {
 /// The key stays where it is, and so does the certificate.
 #[test]
 fn a_staple_is_renewed_under_the_same_device() {
-    use straumr_crypto::{
-        ec::{CurveId, EcdsaPrivateKey},
-        rng::OsRng,
-    };
+    use straumr_base::entropy::OsRng;
+    use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_tls::x509::{CertSigner, Time};
     // Nobody here checks who has signed the response.
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
@@ -355,10 +353,10 @@ fn a_staple_is_renewed_under_the_same_device() {
 /// Whoever is in stays in, and the server is who it was.
 #[test]
 fn new_crls_count_for_clients_that_come_later() {
+    use straumr_base::entropy::OsRng;
     use straumr_crypto::{
         ec::{CurveId, EcdsaPrivateKey},
         keys::AnyPublicKey,
-        rng::OsRng,
     };
     use straumr_tls::{
         tls::CrlStore,

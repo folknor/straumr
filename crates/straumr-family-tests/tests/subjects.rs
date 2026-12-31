@@ -307,7 +307,7 @@ mod tests {
             assert_eq!(event.level(), Level::Debug);
         }
         assert_eq!(
-            Event::new(straumr_crypto::telemetry::Event::EntropyUnavailable).fact::<Negotiated>(),
+            Event::new(straumr_diagnostics::EntropyEvent::EntropyUnavailable).fact::<Negotiated>(),
             None
         );
     }

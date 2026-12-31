@@ -7,13 +7,14 @@ use crate::tls::codec::{RawExtension, extension};
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use crate::tls::{NamedGroup as Group, groups::Exchange};
 use alloc::vec::Vec;
+use straumr_base::wipe::Zeroizing;
+use straumr_crypto::SharedSecret;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
     KeySeeds, MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
     MlKem1024DecapsKey, MlKem1024EncapsKey,
 };
 use straumr_crypto::rng::CryptoRng;
-use straumr_crypto::{SharedSecret, Zeroizing};
 
 /// One independent scalar per offered group, even when two use the
 /// same curve. Draw all entropy before CH1 so a retry needs no RNG.

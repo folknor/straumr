@@ -192,7 +192,7 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
             assert_eq!(&request.message[64..hash_at], context);
             assert!(matches!(request.message.len() - hash_at, 32 | 48));
             let mut sig = key
-                .try_sign(&mut straumr_crypto::rng::OsRng, &request.message)
+                .try_sign(&mut straumr_base::entropy::OsRng, &request.message)
                 .unwrap()
                 .into_bytes();
             if bad == Some(is_server) {
@@ -223,17 +223,17 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
 #[test]
 fn mldsa_signing_entropy_is_fallible_on_either_side() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_crypto::rng::EntropySource;
+    use straumr_base::entropy::EntropySource;
     use straumr_crypto::rng::RngError;
     struct FailOnSignature(AtomicUsize);
     impl EntropySource for FailOnSignature {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
             // The client draws scalar, seeds, random. The server draws
             // random, scalar and encapsulation randomness. Signing follows.
             if self.0.fetch_add(1, Ordering::Relaxed) == 3 {
                 assert_eq!(dest.len(), 32);
                 dest[..16].fill(3);
-                return Err(RngError::Unavailable);
+                return Err(straumr_base::entropy::EntropyError::Unavailable);
             }
             dest.fill(1);
             Ok(())
@@ -257,7 +257,9 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
     .rng(fail())
     .build()
     .unwrap();
-    let error = Error::Entropy(RngError::Unavailable);
+    let error = Error::Entropy(RngError::Entropy(
+        straumr_base::entropy::EntropyError::Unavailable,
+    ));
     assert_eq!(
         Connection::client(&c.to_builder().rng(fail()).build().unwrap()).err(),
         Some(error.clone())

@@ -142,7 +142,7 @@ pub(crate) fn client(
         options,
         destination,
         // budget: fixed: one source per connection
-        std::sync::Arc::new(straumr_crypto::rng::OsRng),
+        std::sync::Arc::new(straumr_base::entropy::OsRng),
         crate::conn::fresh_id(),
     )?)
 }

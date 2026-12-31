@@ -18,7 +18,7 @@ cpu::entry! { ArmAes =>
 /// The eight powers H through H^8 in GCM order.
 #[derive(Clone)]
 pub(in crate::cipher) struct HTable([u128; 8]);
-impl crate::Zeroize for HTable {
+impl straumr_base::wipe::Zeroize for HTable {
     fn zeroize(&mut self) {
         self.0.zeroize();
     }

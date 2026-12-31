@@ -1,4 +1,4 @@
-//! The `Connection` loopback harness seeds its configs from `rng::OsRng` and
+//! The `Connection` loopback harness seeds its configs from `straumr_base::entropy::OsRng` and
 //! the external-signer cases model a device over unix fds, so the suite as a
 //! whole needs `std`. The engine itself does not.
 use super::*;

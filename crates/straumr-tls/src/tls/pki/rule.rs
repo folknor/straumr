@@ -21,7 +21,9 @@ fn a_verifiers_crypto_faults_keep_the_original_error() {
         }),
         Error::Rsa(rsa::VerifyError::Verification),
         Error::RsaSigning(rsa::SignError::SelfCheck),
-        Error::RsaSigning(rsa::SignError::Entropy(RngError::Os(5))),
+        Error::RsaSigning(rsa::SignError::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Os(5),
+        ))),
         Error::Ec(ec::VerificationFailed),
         Error::MlDsa(mldsa::VerifyError::MalformedSignature),
         Error::MlDsa(mldsa::VerifyError::Verification),

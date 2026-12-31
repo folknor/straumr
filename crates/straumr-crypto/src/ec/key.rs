@@ -8,7 +8,7 @@ use super::ecdsa;
 use super::values::{Affine, Sec1Point, SecretScalar, Signature};
 use crate::hash::Digest;
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::SecretBytes;
+use crate::secret::SecretBytes;
 use alloc::vec::Vec;
 
 /// A validated affine point for ECDSA verification or ECDH.
@@ -271,9 +271,9 @@ impl EcdsaSignature {
     }
 }
 
-impl crate::ZeroizeOnDrop for EcdsaPrivateKey {}
+impl straumr_base::wipe::ZeroizeOnDrop for EcdsaPrivateKey {}
 
-impl crate::ZeroizeOnDrop for EcdhPrivateKey {}
+impl straumr_base::wipe::ZeroizeOnDrop for EcdhPrivateKey {}
 
 mod sec1;
 mod signature;
@@ -314,7 +314,7 @@ impl EcdhPrivateKey {
     pub fn diffie_hellman(
         &self,
         peer: &EcPublicKey,
-    ) -> Result<crate::Zeroizing<Vec<u8>>, super::CurveMismatch> {
+    ) -> Result<straumr_base::wipe::Zeroizing<Vec<u8>>, super::CurveMismatch> {
         on_curve!(both SecretOn(&self.0), PointOn(&peer.0),
             |c, d, peer| Ok(d.ecdh(c,peer)),
             else Err(super::CurveMismatch))

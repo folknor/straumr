@@ -10,9 +10,9 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 use straumr_proxy::{
     TlsPolicy,
-    straumr_crypto::rng::{EntropySource, OsRng, RngError},
     straumr_tls::{
         TlsStream,
         tls::{Connection, ServerConfig, ServerPolicy},
@@ -49,13 +49,13 @@ pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
 #[derive(Default)]
 pub struct Halting(pub AtomicBool);
 impl EntropySource for Halting {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         if self.0.load(SeqCst) {
             return OsRng.try_fill(dest);
         }
         let half = dest.len() / 2;
         dest[..half].fill(7);
-        Err(RngError::Os(5))
+        Err(EntropyError::Os(5))
     }
 }
 /// Answers each head with what `reply` makes of it. When the client has gone, it

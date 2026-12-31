@@ -7,7 +7,7 @@
 use super::Digest;
 use super::block::{Compress, MdBuffer};
 use super::rounds::rounds8;
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// SHA-256 initial hash value.
 pub(crate) const H256: [u32; 8] = [

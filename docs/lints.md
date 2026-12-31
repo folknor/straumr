@@ -270,6 +270,12 @@ A lock that is held for code of others on purpose, or that nobody ever locks, st
 comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not
 checked either.
 
+## Randomness and cryptography
+
+The dependency rules keep `straumr-crypto` out of the entire SFTP build, including its tests.
+HTTP reaches it through TLS. Only HTTP tests may depend on it directly. The shared
+`straumr_base::entropy` module supplies operating system randomness to both clients.
+
 ## unsafe
 
 `unsafe_code` is set crate by crate in each `lib.rs`, not in the workspace
@@ -281,7 +287,7 @@ the operating system that have no safe wrapper. [Security](security.md) says whi
 crate has which. A new exception is as narrow as those, never crate-wide.
 
 Wiping memory needs none of its own. `straumr_base::wipe` has safe functions whose stores the
-compiler cannot leave out, and `Zeroizing` of `straumr-crypto` is a guard on top of them. The
+compiler cannot leave out, and `Zeroizing` in the same module is a guard on top of them. The
 rule `wipe-owner` refuses `write_volatile`, `write_bytes` and `black_box` anywhere else in the
 sources, but for the few files that use them for another reason and one line with a comment `// opaque:` above it.
 
@@ -340,7 +346,7 @@ compiles it. For the guides that is in the library of `straumr-family-tests`.
 It also checks dependency inheritance, production
 features that mention dev-only dependencies, that Tokio is optional in every published
 crate and no default feature turns it on even through sibling features, that
-`straumr-crypto` alone depends on `getrandom`, that a crate's own `clippy.toml` has the
+`straumr-base` alone depends on `getrandom`, that a crate's own `clippy.toml` has the
 root's list, that the two fuzz packages build and run alike, that the table in
 [test environment](test-environment.md) has the variables that tests read, and that the sweeps with every
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all

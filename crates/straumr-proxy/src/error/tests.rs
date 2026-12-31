@@ -284,7 +284,7 @@ fn a_message_does_not_repeat_its_source() {
     use straumr_http_core::HttpRule;
     for error in [
         H::Protocol(ProxyViolation::HttpResponse(HttpRule::InvalidStatus)),
-        H::Entropy(straumr_crypto::rng::RngError::Unavailable),
+        H::Entropy(straumr_base::entropy::EntropyError::Unavailable),
     ] {
         check(&R::Handshake(error));
     }

@@ -129,7 +129,7 @@ pub(super) fn key_with_primes<const N: usize>(bits: [usize; N]) -> RsaPrivateKey
 #[track_caller]
 pub(super) fn assert_crt(key: &RsaPrivateKey, c: &BoxedUint) -> BoxedUint {
     let plain = key.public.mont.pow(c, &key.d);
-    for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
+    for salt in [[0; 16], [7; 16]].map(straumr_base::wipe::Zeroizing::new) {
         let nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
         let pair = Blinder::draw(key, nonce, &salt, c).unwrap();
         assert!(crt_for_test(key, c, &pair) == plain, "c = {c:?}");
@@ -199,7 +199,7 @@ pub(super) fn raw_private(
     input: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let c = raw_input(key.public.k, key.public.modulus(), input)?;
-    let m = raw_private_checked(key, &c, &crate::Zeroizing::new(*salt))?;
+    let m = raw_private_checked(key, &c, &straumr_base::wipe::Zeroizing::new(*salt))?;
     m.to_be_bytes(key.public.k).map_err(|_| Error::SelfCheck)
 }
 

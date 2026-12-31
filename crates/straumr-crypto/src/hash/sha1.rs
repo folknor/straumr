@@ -9,7 +9,7 @@
 
 use super::Digest;
 use super::block::{Compress, MdBuffer};
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 const IV: [u32; 5] = [
     0x6745_2301,

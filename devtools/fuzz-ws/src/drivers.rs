@@ -271,7 +271,7 @@ impl AsyncWrite for Peer {
 
 fn local(host: &str, line: Option<Line>, opens: bool) -> straumr_ws::Dialer {
     straumr_ws::Dialer::new()
-        .with_entropy(straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
+        .with_entropy(straumr_ws::entropy::entropy_source(|bytes| {
             bytes.fill(0);
             Ok(())
         }))

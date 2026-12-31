@@ -3,11 +3,8 @@
 use super::*;
 use crate::tls::OcspCheckError;
 use alloc::{boxed::Box, vec::Vec};
-use straumr_crypto::{
-    keys::AnyPublicKey,
-    rng::{CryptoRng, OsRng},
-    signature::Signature,
-};
+use straumr_base::entropy::OsRng;
+use straumr_crypto::{keys::AnyPublicKey, rng::CryptoRng, signature::Signature};
 
 type Assemble<D, E> = Box<dyn FnOnce(Vec<u8>) -> Result<D, E> + Send + Sync>;
 

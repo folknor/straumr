@@ -4,13 +4,11 @@ use crate::{
     Credentials, LoginToken, Proxy,
     auth::{Exchange, LoginError as Error, LoginPolicy, LoginProvider, LoginScheme, Proof},
 };
-use straumr_crypto::{
-    Zeroizing,
-    hash::{
-        Digest, Hmac, HmacKey,
-        legacy::{Md4, Md5},
-    },
-    rng::{EntropySource, OsRng},
+use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_base::wipe::Zeroizing;
+use straumr_crypto::hash::{
+    Digest, Hmac, HmacKey,
+    legacy::{Md4, Md5},
 };
 use straumr_time::{SystemClock, WallClock};
 

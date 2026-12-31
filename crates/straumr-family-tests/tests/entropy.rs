@@ -10,7 +10,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
 };
-use straumr_crypto::rng::{EntropySource, RngError, entropy_source};
+use straumr_base::entropy::{EntropyError, EntropySource, entropy_source};
 use straumr_http::{Body, Dispatch, Multipart, Request};
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
@@ -115,7 +115,7 @@ fn exercise() {
         // What a source has written by then is not to be used.
         dest.fill(7);
         if is_dry.load(Ordering::Relaxed) {
-            return Err(RngError::Os(5));
+            return Err(EntropyError::Os(5));
         }
         Ok(())
     });
@@ -146,37 +146,40 @@ fn exercise() {
     let http = request().multipart(form).err().unwrap();
     assert_eq!(
         told(),
-        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+        [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
     );
     assert_eq!(http.dispatch(), Some(Dispatch::NotSent));
     let nonce = open().err().unwrap();
     assert_eq!(
         told(),
-        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+        [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
     );
     let masks = straumr_ws::Connection::try_client_with_entropy(Arc::clone(&source)).unwrap_err();
     assert_eq!(
         told(),
-        [straumr_crypto::telemetry::Event::EntropyUnavailable]
+        [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
     );
-    assert_eq!(masks, RngError::Os(5));
+    assert_eq!(masks, EntropyError::Os(5));
     let (session, name) = upload(&source);
     assert_eq!(told(), [Event::SftpUploadEntropyUnavailable { session }]);
-    let error: [&(dyn StdError + 'static); 4] = [&http, &nonce, &masks, &name];
+    let tls = hello(&source).err().unwrap();
+    assert_eq!(
+        tls,
+        straumr_tls::tls::Error::Entropy(EntropyError::Os(5).into())
+    );
+    assert_eq!(
+        told(),
+        [straumr_diagnostics::EntropyEvent::EntropyUnavailable]
+    );
+
+    let error: [&(dyn StdError + 'static); 5] = [&http, &nonce, &masks, &name, &tls];
     for error in error {
         let mut next = Some(error);
         let mut causes = 0;
         while let Some(cause) = next {
-            causes += usize::from(cause.downcast_ref() == Some(&RngError::Os(5)));
+            causes += usize::from(cause.downcast_ref() == Some(&EntropyError::Os(5)));
             next = cause.source();
         }
         assert_eq!(causes, 1, "{error:?}");
     }
-
-    let tls = hello(&source).err().unwrap();
-    assert_eq!(tls, straumr_tls::tls::Error::Entropy(RngError::Os(5)));
-    assert_eq!(
-        told(),
-        [straumr_crypto::telemetry::Event::EntropyUnavailable]
-    );
 }

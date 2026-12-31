@@ -18,9 +18,9 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
 
     struct CountingEntropy(AtomicUsize);
     impl EntropySource for CountingEntropy {
-        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            straumr_crypto::rng::OsRng.try_fill_bytes(dest)
+            straumr_base::entropy::OsRng.try_fill(dest)
         }
     }
 

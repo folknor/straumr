@@ -5,10 +5,10 @@
 
 use std::sync::{Arc, LazyLock};
 
+use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
     hash::Sha256,
     mldsa::{ParameterSet, PrivateKey as MlDsaKey},
-    rng::{EntropySource, RngError},
     rsa::RsaPrivateKey,
 };
 use straumr_tls::{
@@ -200,7 +200,7 @@ fn roots(ca: &[u8]) -> RootCertStore {
 struct Fixed(u8);
 
 impl EntropySource for Fixed {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         dest.fill(self.0);
         Ok(())
     }

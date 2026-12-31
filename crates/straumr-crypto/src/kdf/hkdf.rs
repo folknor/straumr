@@ -2,7 +2,7 @@
 
 use super::Salt;
 use crate::hash::{Digest, Hmac, PreparedHmac};
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// Error returned by the fallible HKDF entry point [`hkdf_expand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

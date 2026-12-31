@@ -125,7 +125,7 @@ fn keepalive() -> Keepalive {
 fn options() -> straumr_ws::ClientOptions {
     ClientHandshake::template()
         .with_keepalive(keepalive())
-        .with_entropy(straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
+        .with_entropy(straumr_ws::entropy::entropy_source(|bytes| {
             bytes.fill(0);
             Ok(())
         }))

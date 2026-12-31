@@ -280,7 +280,7 @@ fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
 /// A request that cannot have its login is not sent without one either.
 #[test]
 fn a_forwarded_request_without_random_numbers_is_not_sent() {
-    use straumr_crypto::rng::{EntropySource, RngError};
+    use straumr_base::entropy::{EntropyError, EntropySource};
     use straumr_http::{Dispatch, ErrorKind, LocalKind};
     let (addr, heads) = until_gone(|head| {
         if head.contains("proxy-authorization: Digest ") {
@@ -312,7 +312,7 @@ fn a_forwarded_request_without_random_numbers_is_not_sent() {
     assert!(matches!(
         own(&error),
         Some(straumr_proxy::RouteError::Handshake(
-            straumr_proxy::HandshakeError::Entropy(RngError::Os(5))
+            straumr_proxy::HandshakeError::Entropy(EntropyError::Os(5))
         ))
     ));
     assert_eq!(error.dispatch(), Some(Dispatch::NotSent));

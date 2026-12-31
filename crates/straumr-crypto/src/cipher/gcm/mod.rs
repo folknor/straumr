@@ -31,7 +31,7 @@ impl Initial {
         GcmCounter(self.0).advance(1)
     }
 }
-struct Mask(crate::Zeroizing<u128>);
+struct Mask(straumr_base::wipe::Zeroizing<u128>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LengthBlock(u128);
@@ -164,7 +164,7 @@ impl Gcm {
     /// hardware AES backend pipelines them; the per-block counter sequence is
     /// identical to the scalar form.
     fn gctr(&self, mut counter: GcmCounter, buf: &mut [u8]) {
-        use crate::zeroize::Zeroize;
+        use straumr_base::wipe::Zeroize;
         const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS.count();
         let mut ks = [[0u8; 16]; crate::tuning::GCTR_BLOCKS.count()];
         for chunk in buf.chunks_mut(WINDOW) {
@@ -245,8 +245,8 @@ impl Gcm {
     fn tag_mask(&self, j0: Initial) -> Mask {
         let mut ej0 = j0.0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
-        let mask = Mask(crate::Zeroizing::new(u128::from_be_bytes(ej0)));
-        crate::zeroize::Zeroize::zeroize(&mut ej0);
+        let mask = Mask(straumr_base::wipe::Zeroizing::new(u128::from_be_bytes(ej0)));
+        straumr_base::wipe::Zeroize::zeroize(&mut ej0);
         mask
     }
 
@@ -492,7 +492,9 @@ mod tests {
     }
 
     fn gcm128(key_hex: &str) -> Gcm {
-        Gcm::new(Aes128::new(&crate::Zeroizing::new(from_hex::<16>(key_hex))))
+        Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(
+            from_hex::<16>(key_hex),
+        )))
     }
 
     /// Independent serial-software GHASH reference: `X = 0`, then fold each
@@ -539,17 +541,17 @@ mod tests {
             return;
         }
         let key = from_hex::<16>("feffe9928665731c6d6a8f9467308308");
-        let g = Gcm::new(Aes128::new(&crate::Zeroizing::new(key)));
+        let g = Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(key)));
         // H = E_K(0¹²⁸) and J0 for a 12-byte nonce, reconstructed as the code does.
         let mut h = [0u8; 16];
-        AesKey::from(Aes128::new(&crate::Zeroizing::new(key))).encrypt_block(&mut h);
+        AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(key))).encrypt_block(&mut h);
         let h = u128::from_be_bytes(h);
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(&nonce);
         j0[15] = 1;
         let mut ej0 = j0;
-        AesKey::from(Aes128::new(&crate::Zeroizing::new(key))).encrypt_block(&mut ej0);
+        AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(key))).encrypt_block(&mut ej0);
         let ej0 = u128::from_be_bytes(ej0);
 
         // msg lengths 0..=200 span 0..12+ blocks → every group/remainder residue
@@ -587,12 +589,16 @@ mod tests {
         let key128 = from_hex::<16>("feffe9928665731c6d6a8f9467308308");
         let key256 =
             from_hex::<32>("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
-        let fused128 = Gcm::new(Aes128::new(&crate::Zeroizing::new(key128)));
-        let plain128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(key128)));
-        let fused256 = Gcm::new(crate::cipher::Aes256::new(&crate::Zeroizing::new(key256)));
-        let plain256 = Gcm::new(crate::cipher::Aes256::new_software(&crate::Zeroizing::new(
-            key256,
+        let fused128 = Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(key128)));
+        let plain128 = Gcm::new(Aes128::new_software(&straumr_base::wipe::Zeroizing::new(
+            key128,
         )));
+        let fused256 = Gcm::new(crate::cipher::Aes256::new(
+            &straumr_base::wipe::Zeroizing::new(key256),
+        ));
+        let plain256 = Gcm::new(crate::cipher::Aes256::new_software(
+            &straumr_base::wipe::Zeroizing::new(key256),
+        ));
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
 
         let mut lens: Vec<usize> = (0..=300).collect();
@@ -669,7 +675,10 @@ mod tests {
             crate::cpu::levels::Level::HOST,
         ] {
             let (tier, key) = with_level(level, || {
-                (Tier::get(), Aes256::new(&crate::Zeroizing::new([42; 32])))
+                (
+                    Tier::get(),
+                    Aes256::new(&straumr_base::wipe::Zeroizing::new([42; 32])),
+                )
             });
             let gcm = with_level(crate::cpu::levels::Level::PORTABLE, || Gcm::new(key));
             assert_eq!(
@@ -752,12 +761,15 @@ mod tests {
         Stream::seeded(9).fill(&mut k);
         for t in Tier::all("gcm kernel") {
             run(
-                &AesKey::from(Aes128::new(&crate::Zeroizing::new(
+                &AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new(
                     k[..16].try_into().unwrap(),
                 ))),
                 t,
             );
-            run(&AesKey::from(Aes256::new(&crate::Zeroizing::new(k))), t);
+            run(
+                &AesKey::from(Aes256::new(&straumr_base::wipe::Zeroizing::new(k))),
+                t,
+            );
         }
     }
 
@@ -805,16 +817,18 @@ mod tests {
         Stream::seeded(11).fill(&mut k);
         let k16: [u8; 16] = k[..16].try_into().unwrap();
         // The reference is portable end to end (software AES and GHASH).
-        let s128 = Gcm::new(Aes128::new_software(&crate::Zeroizing::new(k16)));
-        let s256 = Gcm::new(Aes256::new_software(&crate::Zeroizing::new(k)));
+        let s128 = Gcm::new(Aes128::new_software(&straumr_base::wipe::Zeroizing::new(
+            k16,
+        )));
+        let s256 = Gcm::new(Aes256::new_software(&straumr_base::wipe::Zeroizing::new(k)));
         let ran = crate::cpu::levels::at_every_level("gcm", || {
             run(
-                &Gcm::new(Aes128::new(&crate::Zeroizing::new(k16))),
+                &Gcm::new(Aes128::new(&straumr_base::wipe::Zeroizing::new(k16))),
                 &s128,
                 "AES-128",
             );
             run(
-                &Gcm::new(Aes256::new(&crate::Zeroizing::new(k))),
+                &Gcm::new(Aes256::new(&straumr_base::wipe::Zeroizing::new(k))),
                 &s256,
                 "AES-256",
             );
@@ -1002,9 +1016,11 @@ mod tests {
     /// schedule) with a 96-bit IV, without and with AAD.
     #[test]
     fn tc15_tc16_aes256() {
-        let g = Gcm::new(crate::cipher::Aes256::new(&crate::Zeroizing::new(
-            from_hex::<32>("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"),
-        )));
+        let g = Gcm::new(crate::cipher::Aes256::new(
+            &straumr_base::wipe::Zeroizing::new(from_hex::<32>(
+                "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            )),
+        ));
         let nonce = from_hex::<12>("cafebabefacedbaddecaf888");
 
         // TC15: 64-byte plaintext, no AAD.

@@ -588,7 +588,7 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
 fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
     let salt: Vec<u8> = (0..8 + rng.below(9)).map(|_| rng.byte()).collect();
     let nonce = [(); 12].map(|()| rng.byte());
-    let mut key = straumr_crypto::Zeroizing::new([0; 32]);
+    let mut key = straumr_base::wipe::Zeroizing::new([0; 32]);
     let count = core::num::NonZeroU32::new(iterations).expect("positive iterations");
     let hash = if rng.below(2) == 0 {
         pbkdf2_array::<Sha256, 32>(PASSWORD, Salt(&salt), count, &mut key);

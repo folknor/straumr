@@ -195,7 +195,7 @@ fn apply<'a>(
         for _ in 0..10 {
             double_round(isa, &mut a, tbl);
         }
-        let mut ks = crate::Zeroizing::new([0u8; 256]);
+        let mut ks = straumr_base::wipe::Zeroizing::new([0u8; 256]);
         emit4::<false>(isa, &a, &ia, &mut ks);
         for (dst, k) in rest.iter_mut().zip(ks.iter()) {
             *dst ^= *k;

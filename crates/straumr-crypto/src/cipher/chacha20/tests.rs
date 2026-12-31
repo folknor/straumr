@@ -8,7 +8,7 @@ use straumr_test_support::from_hex;
 #[test]
 fn vector_state_is_wiped() {
     crate::cpu::levels::at_every_level("chacha20 wipes", || {
-        let cipher = ChaCha20::new(&crate::Zeroizing::new([0; 32]));
+        let cipher = ChaCha20::new(&straumr_base::wipe::Zeroizing::new([0; 32]));
         let minimum = match cipher.backend.kernel(192) {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512f(_) | Kernel::Avx2(_) => 16,
@@ -32,7 +32,7 @@ fn rfc8439_block_function() {
     // RFC 8439 §2.3.2.
     let key = from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     let nonce = from_hex::<12>("000000090000004a00000000");
-    let c = ChaCha20::new(&crate::Zeroizing::new(key));
+    let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key));
     let block = c.block(Nonce96(nonce), BlockCounter::PAYLOAD);
     assert_eq!(
         block,
@@ -51,7 +51,7 @@ fn rfc8439_encryption() {
     let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you \
 only one tip for the future, sunscreen would be it.";
     let mut buf = plaintext.to_vec();
-    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(
+    ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key)).apply_keystream(
         Nonce96(nonce),
         BlockCounter::PAYLOAD,
         &mut buf,
@@ -65,7 +65,7 @@ only one tip for the future, sunscreen would be it.";
     assert_eq!(buf, expected);
 
     // Keystream is its own inverse: re-applying recovers the plaintext.
-    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(
+    ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key)).apply_keystream(
         Nonce96(nonce),
         BlockCounter::PAYLOAD,
         &mut buf,
@@ -90,7 +90,7 @@ fn ietf_matches_libsodium() {
     let (key, nonce, msg) = xcheck_inputs();
     let n12: [u8; 12] = nonce[..12].try_into().unwrap();
     let mut buf = msg;
-    ChaCha20::new(&crate::Zeroizing::new(key))
+    ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key))
         .try_apply_keystream(Nonce96(n12), BlockCounter(7), &mut buf)
         .unwrap();
     assert_eq!(
@@ -115,7 +115,7 @@ fn ietf_overflow() {
     assert_eq!(capacity(BlockCounter(u64::from(u32::MAX))), 64);
     let (key, nonce, msg) = xcheck_inputs();
     let n12: [u8; 12] = nonce[..12].try_into().unwrap();
-    let c = ChaCha20::new(&crate::Zeroizing::new(key));
+    let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key));
 
     // The last block of the 32-bit range is fine ...
     let mut buf = [0u8; 64];
@@ -215,7 +215,7 @@ fn every_kernel_matches_scalar() {
 
     let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
     let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
-    let c = ChaCha20::new(&crate::Zeroizing::new(key));
+    let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new(key));
     // Finishes `w[done..]` block by block from counter `ctr`.
     let scalar = |w: &mut [u8], done: usize, mut ctr: BlockCounter| {
         for block in w[done..].chunks_mut(64) {
@@ -265,7 +265,7 @@ fn dispatch_matches_scalar_at_every_level() {
     let ran = crate::cpu::levels::at_every_level("chacha20", || {
         rfc8439_encryption();
         ietf_matches_libsodium();
-        let c = ChaCha20::new(&crate::Zeroizing::new([7; 32]));
+        let c = ChaCha20::new(&straumr_base::wipe::Zeroizing::new([7; 32]));
         let nonce = [9; 12];
         for len in [
             0, 63, 64, 65, 128, 129, 192, 256, 257, 511, 512, 513, 640, 1023, 1024, 1089, 4133,

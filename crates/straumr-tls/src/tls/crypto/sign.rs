@@ -20,7 +20,7 @@ use crate::x509::Error as X509Error;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 #[cfg(test)]
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::Sha256;

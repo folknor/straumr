@@ -12,7 +12,8 @@ use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use straumr_crypto::rng::{CryptoRng, EntropySource, RngCore};
+use straumr_base::entropy::EntropySource;
+use straumr_crypto::rng::{CryptoRng, RngCore};
 
 #[cfg(test)]
 use super::config::ClientConfig;
@@ -70,7 +71,7 @@ impl ConfigRng {
 
 impl RngCore for ConfigRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
-        EntropySource::try_fill(self, dest)
+        EntropySource::try_fill(self, dest).map_err(Into::into)
     }
 }
 
@@ -78,9 +79,9 @@ impl RngCore for ConfigRng {
 /// failure is reported where it was asked for bytes: an error that a signer returns need
 /// not be about this source, and one that copes without it returns none.
 impl EntropySource for ConfigRng {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_crypto::rng::RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
         self.0.try_fill(dest).inspect_err(|_| {
-            straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
+            straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
         })
     }
 }

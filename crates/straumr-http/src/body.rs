@@ -9,10 +9,10 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use straumr_base::entropy::{EntropySource, OsRng};
 #[cfg(feature = "blocking")]
 use straumr_base::wakers::QuietWaker;
 use straumr_base::{nothing_locked, panics::Contained};
-use straumr_crypto::rng::{EntropySource, OsRng};
 #[cfg(feature = "blocking")]
 use straumr_host::{NamedThread, ThreadRole};
 
@@ -84,10 +84,9 @@ impl Content {
     pub(crate) fn open(self) -> Option<Producer> {
         Some(Producer(match self {
             Self::Bytes(b) if !b.is_empty() => Producing::Bytes(Cursor::new(b)),
-            Self::Stream(source, n) => Producing::Stream(Checked::new(
-                source,
-                n.map(std::num::NonZeroU64::get),
-            )),
+            Self::Stream(source, n) => {
+                Producing::Stream(Checked::new(source, n.map(std::num::NonZeroU64::get)))
+            }
             _ => return None,
         }))
     }
@@ -641,7 +640,7 @@ impl Multipart {
         self.entropy
             .try_fill(&mut salt)
             .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
+                straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
             })
             .map_err(Unbuilt::Random)?;
         let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
@@ -848,12 +847,7 @@ mod stream_tests {
         use straumr_test_support::multipart as plain;
         for (name, sent, filename, file) in [
             ("a", "a", "b.txt", "b.txt"),
-            (
-                "a\"; filename=\"x",
-                "a%22; filename=%22x",
-                "\"\"",
-                "%22%22",
-            ),
+            ("a\"; filename=\"x", "a%22; filename=%22x", "\"\"", "%22%22"),
             ("a\\", "a\\", "C:\\b\\", "C:\\b\\"),
             ("a\\\"", "a\\%22", "%22%", "%22%"),
             (

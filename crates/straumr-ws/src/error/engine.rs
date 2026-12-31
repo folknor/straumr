@@ -63,7 +63,7 @@ pub enum WsError {
     /// A mandatory reply could not be masked. The connection failed
     /// without a Close frame (abnormal closure, 1006). Flush what was
     /// queued before, then close the transport.
-    ReplyMaskUnavailable(RngError),
+    ReplyMaskUnavailable(EntropyError),
     /// No byte arrived for the keepalive's idle timeout. A Close with 1001
     /// (Going Away) was queued; flush it with a short write deadline, then
     /// close the transport.

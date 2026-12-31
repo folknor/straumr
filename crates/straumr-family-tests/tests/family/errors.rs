@@ -321,7 +321,7 @@ fn websocket_opening_errors_read_well() {
     let rule = HttpRule::BareLf;
     reads_well(&ws::RequestRefusal::HttpHead(rule));
     reads_well(&ws::ResponseRejected::HttpHead(rule));
-    let entropy = straumr_crypto::rng::RngError::Unavailable;
+    let entropy = straumr_base::entropy::EntropyError::Unavailable;
     reads_well(&ws::SendRefusal::RandomUnavailable(entropy));
     reads_well(&ws::WsError::ReplyMaskUnavailable(entropy));
     reads_well(&straumr_sftp::Error::RandomUnavailable(entropy));
@@ -374,11 +374,15 @@ fn a_printed_chain_has_every_cause() {
     let text = straumr_base::WithCauses(&ended).to_string();
     assert_eq!(text.matches("silence").count(), 1, "{text}");
 
-    let entropy = ws::SendRefusal::RandomUnavailable(straumr_crypto::rng::RngError::Unavailable);
+    let entropy =
+        ws::SendRefusal::RandomUnavailable(straumr_base::entropy::EntropyError::Unavailable);
     let text = ws::WithCauses(&entropy).to_string();
     assert_eq!(
         text,
-        format!("{entropy}: {}", straumr_crypto::rng::RngError::Unavailable)
+        format!(
+            "{entropy}: {}",
+            straumr_base::entropy::EntropyError::Unavailable
+        )
     );
 }
 

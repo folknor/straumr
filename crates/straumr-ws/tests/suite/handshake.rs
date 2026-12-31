@@ -13,9 +13,9 @@ use straumr_ws::{
 
 #[test]
 fn entropy_failure_is_reported_at_construction() {
-    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
+    use straumr_base::entropy::{EntropyError, entropy_source};
 
-    let cause = RngError::Os(42);
+    let cause = EntropyError::Os(42);
     let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
         ClientHandshake::try_with_entropy(std::sync::Arc::clone(&fail)),
@@ -419,7 +419,7 @@ connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
 
 #[test]
 fn test_client_handshake_raw_heads_round_trip() {
-    let source = straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
+    let source = straumr_base::entropy::entropy_source(|bytes| {
         bytes.copy_from_slice(b"the sample nonce");
         Ok(())
     });

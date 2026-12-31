@@ -185,7 +185,7 @@ fn body<'a>(
         *init = init4(isa, key, &n, ctr);
         *v = *init;
         rounds(isa, &mut v);
-        let mut ks = crate::Zeroizing::new([0u8; 256]);
+        let mut ks = straumr_base::wipe::Zeroizing::new([0u8; 256]);
         emit4::<false>(isa, &v, &init, &mut ks);
         for (dst, k) in rest.iter_mut().zip(ks.iter()) {
             *dst ^= *k;

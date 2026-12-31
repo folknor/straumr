@@ -222,7 +222,7 @@ pub(super) fn poly_basemul(a: &Ntt, b: &Ntt) -> Product {
     r
 }
 
-impl<Form> crate::Zeroize for Polynomial<Form> {
+impl<Form> straumr_base::wipe::Zeroize for Polynomial<Form> {
     fn zeroize(&mut self) {
         self.c.zeroize();
     }

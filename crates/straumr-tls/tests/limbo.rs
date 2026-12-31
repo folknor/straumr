@@ -15,11 +15,11 @@ use judge::{Ledger, Refusal, Report, compare, input};
 use run::{Cause, Input};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
+use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     der,
     ec::{CurveId, EcdsaPrivateKey},
     hash::sha256,
-    rng::OsRng,
 };
 use straumr_tls::{
     tls::{CertificateReason, PathLimit, StoreError},

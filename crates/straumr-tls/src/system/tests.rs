@@ -17,10 +17,10 @@ use crate::{
     },
 };
 use alloc::{string::ToString, vec, vec::Vec};
+use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     der::Oid,
     ec::{CurveId, EcdsaPrivateKey},
-    rng::OsRng,
 };
 use straumr_test_support::observed_as;
 

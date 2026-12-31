@@ -6,8 +6,8 @@ use std::{fmt, sync::Arc};
 /// with zeros when this is dropped, but not the copies that others made.
 #[derive(Clone)]
 pub struct Credentials {
-    pub(crate) user: straumr_crypto::Zeroizing<Vec<u8>>,
-    pub(crate) password: straumr_crypto::Zeroizing<Vec<u8>>,
+    pub(crate) user: straumr_base::wipe::Zeroizing<Vec<u8>>,
+    pub(crate) password: straumr_base::wipe::Zeroizing<Vec<u8>>,
 }
 impl PartialEq for Credentials {
     fn eq(&self, other: &Self) -> bool {
@@ -19,14 +19,14 @@ impl Credentials {
     /// A Windows account is written `DOMAIN\user` or `user@REALM`.
     pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
         Self {
-            user: straumr_crypto::Zeroizing::new(user.into()),
-            password: straumr_crypto::Zeroizing::new(password.into()),
+            user: straumr_base::wipe::Zeroizing::new(user.into()),
+            password: straumr_base::wipe::Zeroizing::new(password.into()),
         }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct SocksUser(straumr_crypto::Zeroizing<Vec<u8>>);
+pub(crate) struct SocksUser(straumr_base::wipe::Zeroizing<Vec<u8>>);
 impl PartialEq for SocksUser {
     fn eq(&self, other: &Self) -> bool {
         *self.0 == *other.0

@@ -25,8 +25,7 @@ blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "de
 tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio-socket","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
-straumr-base.workspace = true
-straumr-crypto.workspace = true
+straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 straumr-host.workspace = true
 straumr-time = { workspace = true, optional = true, features = ["socket", "dns"] }
@@ -56,6 +55,7 @@ serde_urlencoded = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
+straumr-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 async-channel.workspace = true

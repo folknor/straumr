@@ -2,9 +2,9 @@
 use crate::cipher::aes::AesKey;
 #[cfg(target_arch = "x86_64")]
 use crate::cipher::wide_x86::Tier;
-use crate::zeroize::Zeroize;
 #[cfg(target_arch = "x86_64")]
 use alloc::boxed::Box;
+use straumr_base::wipe::Zeroize;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) mod clmul_x86;
@@ -54,7 +54,7 @@ impl Ghash {
     pub(super) fn new(cipher: &AesKey) -> Self {
         let mut block = [0; 16];
         cipher.encrypt_block(&mut block);
-        let h = crate::Zeroizing::new(u128::from_be_bytes(block));
+        let h = straumr_base::wipe::Zeroizing::new(u128::from_be_bytes(block));
         block.zeroize();
         #[cfg(target_arch = "x86_64")]
         if let super::Plan::Clmul(tier) = cipher.plan() {
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn bulk_kernel_wipes_its_powers() {
         use crate::cipher::{Aes128, AesKey};
-        let key = AesKey::from(Aes128::new(&crate::Zeroizing::new([7; 16])));
+        let key = AesKey::from(Aes128::new(&straumr_base::wipe::Zeroizing::new([7; 16])));
         let ghash = super::Ghash::new(&key);
         if !crate::cpu::report_kernel(
             "ghash",

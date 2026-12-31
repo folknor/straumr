@@ -80,7 +80,7 @@ pub enum LoginError {
     Unsupported(Incompatibility),
     /// What the proxy sent breaks the rules of the scheme.
     Protocol(ProxyViolation),
-    Entropy(straumr_crypto::rng::RngError),
+    Entropy(straumr_base::entropy::EntropyError),
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
 impl fmt::Debug for LoginError {
@@ -264,11 +264,11 @@ pub(crate) fn begins_ntlm(token: &[u8]) -> bool {
 }
 
 fn draw(
-    source: &dyn straumr_crypto::rng::EntropySource,
+    source: &dyn straumr_base::entropy::EntropySource,
     bytes: &mut [u8],
-) -> std::result::Result<(), straumr_crypto::rng::RngError> {
+) -> std::result::Result<(), straumr_base::entropy::EntropyError> {
     source.try_fill(bytes).inspect_err(|_| {
-        straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
+        straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
     })
 }
 

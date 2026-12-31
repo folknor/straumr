@@ -143,7 +143,7 @@ fn registered_sha2_identifiers() {
 }
 
 mod sealed {
-    pub trait Array: AsRef<[u8]> + AsMut<[u8]> + Copy + crate::Zeroize {
+    pub trait Array: AsRef<[u8]> + AsMut<[u8]> + Copy + straumr_base::wipe::Zeroize {
         const LEN: usize;
         const ZERO: Self;
     }
@@ -154,7 +154,7 @@ mod sealed {
 
     // The chaining value immediately after a normalized HMAC pad.
     pub trait Implementation<O, B>: Sized {
-        type Keyed: Clone + crate::ZeroizeOnDrop;
+        type Keyed: Clone + straumr_base::wipe::ZeroizeOnDrop;
         fn absorb_pad(block: &B) -> Self::Keyed;
         fn resume(key: &Self::Keyed) -> Self;
         fn short(&self, outer: &Self::Keyed, parts: &[&[u8]]) -> Option<O>;
@@ -171,12 +171,12 @@ use sealed::Array;
 ///
 /// Sealed to hashers that wipe their state on drop.
 pub trait Digest:
-    crate::ZeroizeOnDrop
+    straumr_base::wipe::ZeroizeOnDrop
     + Clone
     + sealed::Implementation<<Self as Digest>::Output, <Self as Digest>::Block>
 {
     /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
-    /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
+    /// secret, such as a derived key, in [`Zeroizing`](straumr_base::wipe::Zeroizing), which wipes it.
     type Output: Array;
 
     /// A block-sized byte buffer (`[u8; BLOCK_LEN]`), used by block-oriented
@@ -232,9 +232,9 @@ pub trait Digest:
 /// Feed data with [`update`](ExtendableOutput::update), then call
 /// [`finalize_xof`](ExtendableOutput::finalize_xof) to obtain a
 /// [`XofReader`] from which any number of output bytes can be squeezed.
-pub trait ExtendableOutput: crate::ZeroizeOnDrop + Clone {
+pub trait ExtendableOutput: straumr_base::wipe::ZeroizeOnDrop + Clone {
     /// The reader that squeezes output bytes after finalization.
-    type Reader: XofReader + crate::ZeroizeOnDrop;
+    type Reader: XofReader + straumr_base::wipe::ZeroizeOnDrop;
 
     /// Internal block length (rate), in bytes - the unit HMAC-style
     /// constructions key on.
@@ -277,7 +277,7 @@ mod drop_tests {
 
     #[test]
     fn unfinished_hashes_and_keyed_states_wipe_on_drop() {
-        fn wipes<T: crate::ZeroizeOnDrop>() {
+        fn wipes<T: straumr_base::wipe::ZeroizeOnDrop>() {
             assert!(core::mem::needs_drop::<T>());
         }
         fn check<D: Digest>() {

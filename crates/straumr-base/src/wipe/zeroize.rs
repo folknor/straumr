@@ -1,32 +1,5 @@
-//! Secret wiping: the [`Zeroize`] trait, the [`ZeroizeOnDrop`] marker and the
-//! [`Zeroizing`] guard.
-//!
-//! This module mirrors the API of the `zeroize` crate (minus its derive macro)
-//! so that users of this crate need not pull in a second dependency to wipe
-//! key material. The crate's own secret-holding types are wiped through it. The stores
-//! themselves are in `straumr_base::wipe`, which crates without cryptography use too.
-//!
-//! # Contract
-//!
-//! [`Zeroize::zeroize`] overwrites the memory that holds a secret with zeros, even when it is
-//! never read again (the usual situation in a destructor): the optimizer cannot treat the
-//! writes as dead stores and drop them. `straumr_base::wipe` says how. Plain values are zero
-//! afterwards. A container stays valid, empty if it can be, and keeps its allocation.
-//!
-//! What it does *not* do, and honestly cannot: reach copies of the secret the
-//! compiler or operating system made elsewhere. Values that lived in registers,
-//! were spilled to the stack by the compiler, were moved (a Rust move is a
-//! bit-copy that leaves the source intact), were copied by a reallocating
-//! `Vec`, or were paged out to swap are outside its reach. Treat wiping as
-//! hygiene that shrinks the window in which secrets linger, not as a guarantee
-//! against an attacker who can read process memory.
-//!
-//! [`Zeroizing`] lends its value to be changed, and a `Vec` or `String` in it that grows leaves
-//! its old buffer behind. So a private key that is written or read here comes out as
-//! [`SecretBytes`] or [`SecretPem`], which cannot be changed.
-//!
-use alloc::{boxed::Box, string::String, vec::Vec};
-use straumr_base::wipe;
+#![deny(unsafe_code)]
+use crate::wipe;
 
 /// Types whose contents can be overwritten with zeros.
 ///
@@ -78,7 +51,8 @@ pub trait ZeroizeOnDrop {}
 /// pattern, which is the only thing needed to wipe them.
 ///
 /// Implemented for every primitive integer, `bool`, `char`, `f32` and `f64`.
-/// This marker is private to the crate. Its slice hook lets primitives
+/// Implement only for values whose secrets are entirely in their bytes.
+/// The slice hook lets primitives
 /// and fixed-width integers share the blanket implementation while each
 /// is wiped as one range of bytes.
 pub trait DefaultIsZeroes: Copy + Default {
@@ -104,7 +78,7 @@ macro_rules! impl_default_is_zeroes {
     )+};
 }
 
-straumr_base::for_each_wipe_primitive!(impl_default_is_zeroes);
+for_each_wipe_primitive!(impl_default_is_zeroes);
 
 impl<Z: DefaultIsZeroes> Zeroize for Z {
     #[inline]
@@ -216,83 +190,16 @@ impl Zeroize for Box<str> {
     }
 }
 
-/// Fixed private material. Allocate before filling, including on clone.
-/// Moves then copy only a pointer and a failed fill still runs the guard.
-pub(crate) struct SecretArray<T: Zeroize, const N: usize>(Box<Zeroizing<[T; N]>>);
-
-impl<T: Zeroize + Copy + Default, const N: usize> SecretArray<T, N> {
-    pub(crate) fn new() -> Self {
-        Self(Box::new(Zeroizing::new([T::default(); N])))
-    }
-
-    pub(crate) fn copy_from(source: &[T; N]) -> Self {
-        let mut out = Self::new();
-        out.copy_from_slice(source);
-        out
-    }
-}
-
-impl<T: Zeroize + Copy + Default, const N: usize> Clone for SecretArray<T, N> {
-    fn clone(&self) -> Self {
-        Self::copy_from(self)
-    }
-}
-
-impl<T: Zeroize, const N: usize> core::ops::Deref for SecretArray<T, N> {
-    type Target = [T; N];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T: Zeroize, const N: usize> core::ops::DerefMut for SecretArray<T, N> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl<T: Zeroize, const N: usize> ZeroizeOnDrop for SecretArray<T, N> {}
-
-// Here because both `ec::x25519` and `mlkem` return it.
-/// A key agreement result. Its bytes are wiped on drop, including
-/// when another contribution to a hybrid exchange fails.
-#[derive(Debug)]
-pub struct SharedSecret<Agreement, const N: usize>(
-    pub(crate) Zeroizing<[u8; N]>,
-    core::marker::PhantomData<fn() -> Agreement>,
-);
-impl<A, const N: usize> SharedSecret<A, N> {
-    pub(crate) fn new(bytes: Zeroizing<[u8; N]>) -> Self {
-        Self(bytes, core::marker::PhantomData)
-    }
-}
-
-impl<A, const N: usize> ZeroizeOnDrop for SharedSecret<A, N> {}
-
-impl<A, const N: usize> core::ops::Deref for SharedSecret<A, N> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0[..]
-    }
-}
-
-impl<A, const N: usize> core::ops::DerefMut for SharedSecret<A, N> {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0[..]
-    }
-}
-
 /// A guard that wipes the wrapped value when dropped.
 ///
 /// `Zeroizing<Z>` dereferences to `Z`, so it can be used wherever the plain
 /// value would be, and calls [`Zeroize::zeroize`] on it in `Drop`. Its
 /// [`Debug`](core::fmt::Debug) output is always `Zeroizing([REDACTED])` and it
 /// deliberately implements no equality trait: compare the contents through
-/// [`ct::ConstantTimeEq`](crate::ct::ConstantTimeEq) instead.
+/// a constant-time comparison instead.
 ///
 /// ```
-/// use straumr_crypto::Zeroizing;
+/// use straumr_base::wipe::Zeroizing;
 ///
 /// let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(64));
 /// buf.extend_from_slice(b"shared secret");
@@ -382,126 +289,6 @@ impl<Z: Zeroize> core::fmt::Debug for Zeroizing<Z> {
     }
 }
 
-/// Secret octets that cannot be changed: a private key as it is exported, or what was read from
-/// PEM, Base64 or an encrypted file. That they are a key, or even DER, is not implied.
-///
-/// The buffer is wiped on drop. It is only lent for reading, so nothing makes it grow and
-/// leave its old contents behind, and it cannot be moved into an ordinary container. A copy that
-/// you make of what is lent, as with `to_vec`, is yours to wipe. A [`Clone`] is wiped like
-/// the original.
-///
-/// It can be given to whatever reads bytes, such as `std::fs::write`. There is no `==`, as for
-/// [`Zeroizing`], and `Debug` shows nothing of the contents.
-///
-/// ```compile_fail,E0596
-/// fn append(mut key: straumr_crypto::SecretBytes) {
-///     key.reverse();
-/// }
-/// ```
-///
-/// ```compile_fail,E0599
-/// fn append(mut key: straumr_crypto::SecretBytes) {
-///     key.push(0);
-/// }
-/// ```
-#[derive(Clone)]
-pub struct SecretBytes(Zeroizing<Vec<u8>>);
-
-impl SecretBytes {
-    /// Takes a buffer that has been guarded since before the secret was in it.
-    #[inline]
-    pub(crate) const fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
-        Self(bytes)
-    }
-}
-
-impl core::ops::Deref for SecretBytes {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for SecretBytes {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self
-    }
-}
-
-impl ZeroizeOnDrop for SecretBytes {}
-
-impl core::fmt::Debug for SecretBytes {
-    /// Always prints `SecretBytes([REDACTED])`, never the contents.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SecretBytes([REDACTED])")
-    }
-}
-
-/// A PEM document with a secret in it, such as a private key. It is to text what
-/// [`SecretBytes`] is to octets, with the same promises.
-///
-/// ```no_run
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// # let key = straumr_crypto::ec::X25519PrivateKey::from_bytes(&[7; 32]);
-/// std::fs::write("key.pem", key.to_pkcs8_pem())?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// ```compile_fail,E0596
-/// fn change(mut key: straumr_crypto::SecretPem) {
-///     key.make_ascii_lowercase();
-/// }
-/// ```
-///
-/// ```compile_fail,E0599
-/// fn append(mut key: straumr_crypto::SecretPem) {
-///     key.push('\n');
-/// }
-/// ```
-#[derive(Clone)]
-pub struct SecretPem(Zeroizing<String>);
-
-impl SecretPem {
-    /// Takes a buffer that has been guarded since before the secret was in it.
-    #[inline]
-    pub(crate) const fn new(pem: Zeroizing<String>) -> Self {
-        Self(pem)
-    }
-
-    /// The document, for whatever does not take a reference to this type.
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl core::ops::Deref for SecretPem {
-    type Target = str;
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl AsRef<[u8]> for SecretPem {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl ZeroizeOnDrop for SecretPem {}
-
-impl core::fmt::Debug for SecretPem {
-    /// Always prints `SecretPem([REDACTED])`, never the contents.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SecretPem([REDACTED])")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,13 +358,13 @@ mod tests {
         unsafe { v.set_len(cap) };
         assert!(v.iter().all(|&b| b == 0));
 
-        let mut words = alloc::vec![0xDEAD_BEEFu32; 10];
+        let mut words = std::vec![0xDEAD_BEEFu32; 10];
         words.zeroize();
         assert!(words.is_empty());
         words.push(1);
         assert_eq!(words, [1]);
 
-        let mut nested: Vec<[u8; 4]> = alloc::vec![[0xFF; 4]; 3];
+        let mut nested: Vec<[u8; 4]> = std::vec![[0xFF; 4]; 3];
         nested.zeroize();
         assert!(nested.is_empty());
 
@@ -639,7 +426,7 @@ mod tests {
         assert_eq!(bs.len(), 6);
         assert!(bs.bytes().all(|b| b == 0));
 
-        let mut b: Box<[u16]> = alloc::vec![0xFFFF; 7].into_boxed_slice();
+        let mut b: Box<[u16]> = std::vec![0xFFFF; 7].into_boxed_slice();
         b.zeroize();
         assert_eq!(b.len(), 7);
         assert!(b.iter().all(|&w| w == 0));
@@ -662,7 +449,7 @@ mod tests {
         assert!(!Vec::<u8>::is_only_bytes());
         assert!(!<[Zeroizing<u8>; 2]>::is_only_bytes());
         let wipes = Cell::new(0);
-        let mut spies = alloc::vec![[Spy(&wipes), Spy(&wipes)], [Spy(&wipes), Spy(&wipes)]];
+        let mut spies = std::vec![[Spy(&wipes), Spy(&wipes)], [Spy(&wipes), Spy(&wipes)]];
         spies.zeroize();
         assert!(spies.is_empty());
         assert_eq!(wipes.get(), 4);
@@ -709,20 +496,6 @@ mod tests {
         write!(out, "{z:?}").unwrap();
         assert_eq!(out.as_str(), "Zeroizing([REDACTED])");
         assert!(!out.as_str().contains("170"));
-    }
-
-    #[test]
-    fn exported_secrets_are_lent_and_redacted() {
-        fn check<T: Clone + ZeroizeOnDrop + AsRef<[u8]> + core::fmt::Debug>(secret: &T) -> String {
-            assert_eq!(secret.clone().as_ref(), b"abc");
-            alloc::format!("{secret:?}")
-        }
-        let bytes = SecretBytes::new(Zeroizing::new(b"abc".to_vec()));
-        let pem = SecretPem::new(Zeroizing::new("abc".into()));
-        assert_eq!(check(&bytes), "SecretBytes([REDACTED])");
-        assert_eq!(check(&pem), "SecretPem([REDACTED])");
-        let (bytes, pem): (&[u8], &str) = (&bytes, &pem);
-        assert_eq!((bytes, pem), (&b"abc"[..], "abc"));
     }
 
     /// A tiny fixed-capacity `fmt::Write` sink, so the redaction test checks

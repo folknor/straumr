@@ -70,8 +70,8 @@ pub use select::ConditionallySelectable;
 pub(crate) use select::limb_mask;
 pub(crate) use select::{assign_limbs, select_limbs_into};
 
-use crate::zeroize::DefaultIsZeroes;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
+use straumr_base::wipe::DefaultIsZeroes;
 
 /// A boolean that can be combined and consumed without secret-dependent
 /// branching.
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn choice_zeroize() {
-        use crate::zeroize::Zeroize;
+        use straumr_base::wipe::Zeroize;
 
         let mut c = Choice::from(1);
         c.zeroize();

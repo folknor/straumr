@@ -8,8 +8,7 @@ only Base64 is reached from one of them.
 
 What every crate of the straumr networking stack does with errors, panics and locks, how it
 wipes memory, its Base64 and calendar, and the numbers that connect events and errors, with no
-dependencies. `unsafe` code is in the wiping and in the Core Foundation bindings for macOS. The crate opens
-nothing, reports nothing and starts nothing.
+dependencies by default. `unsafe` code is in the wiping and in the Core Foundation bindings for macOS. The crate reports nothing and starts no threads.
 
 Use this crate directly to mark errors from your own TLS implementation as described below, or to
 name the types of the numbers in diagnostic events, which are in `ids`.
@@ -61,7 +60,11 @@ release:
   that is taken out of order, or with one of another crate held, ends the process with a message on
   standard error, and so does code of others that would run with one held.
 - `wipe` overwrites memory with zeros by stores that the compiler cannot leave out.
-  `straumr-crypto` has the types for secrets on top of it.
+  Use `wipe::Zeroizing` to call `wipe::Zeroize` on drop. Reserve space before filling a
+  buffer with secrets because growing it can leave a copy in the old allocation.
+- The optional `entropy` feature enables `entropy::OsRng`, which draws through `getrandom`.
+  Use `entropy::EntropySource` to supply a shared source, or `entropy::entropy_source` to
+  wrap a function. On `EntropyError`, discard the entire output buffer.
 - `base64` writes Base64 into whatever the caller has for it, and reads the canonical form alone.
 - `calendar` turns a date into days since 1970 and back, and knows which dates exist.
 

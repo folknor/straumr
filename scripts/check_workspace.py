@@ -113,11 +113,11 @@ def check_tokio_policy():
 def entropy_errors(pkg):
     # The random bytes of the system come from one place, so what holds of them holds in
     # every crate, and a source of the application's own takes the place of all.
-    if pkg["name"] == "straumr-crypto":
+    if pkg["name"] == "straumr-base":
         return
     for dep in pkg["dependencies"]:
         if dep["name"] == "getrandom":
-            yield f"{pkg['name']}: draw from straumr_crypto::rng::OsRng, not from getrandom"
+            yield f"{pkg['name']}: draw from straumr_base::entropy::OsRng, not from getrandom"
 
 
 def leaf_errors(inventory):

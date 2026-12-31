@@ -4,7 +4,7 @@ use crate::{
 };
 use core::time::Duration;
 use std::vec;
-use straumr_crypto::rng::{RngError, entropy_source};
+use straumr_base::entropy::{EntropyError, entropy_source};
 
 use super::*;
 

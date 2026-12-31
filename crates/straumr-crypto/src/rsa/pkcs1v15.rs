@@ -1,7 +1,8 @@
 use super::{Pkcs1Digest, RsaPrivateKey, RsaPublicKey, emsa};
 use crate::ct::ConstantTimeEq;
-use crate::rng::{CryptoRng, OsRng};
+use crate::rng::CryptoRng;
 use alloc::vec::Vec;
+use straumr_base::entropy::OsRng;
 
 impl RsaPublicKey {
     /// Whether the modulus is long enough for a PKCS#1 v1.5 signature with `D`. Signing

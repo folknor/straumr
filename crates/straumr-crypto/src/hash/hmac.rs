@@ -10,8 +10,8 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 use super::Digest;
-use crate::Zeroizing;
 use crate::ct::{Choice, ConstantTimeEq};
+use straumr_base::wipe::Zeroizing;
 
 const IPAD: u8 = 0x36;
 const OPAD: u8 = 0x5c;

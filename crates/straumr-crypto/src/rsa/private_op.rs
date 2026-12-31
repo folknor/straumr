@@ -178,7 +178,7 @@ fn the_full_width_path_is_the_plain_power() {
         for value in [0, 1, 2, u64::MAX] {
             let c = BoxedUint::from_u64(value);
             let plain = key.public.mont.pow(&c, &key.d);
-            for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
+            for salt in [[0; 16], [7; 16]].map(straumr_base::wipe::Zeroizing::new) {
                 let pair = Blinder::draw(key, 3, &salt, &c).unwrap();
                 let m = raw_private_full_width(key, &c, &pair);
                 assert!(m == plain, "{value}");

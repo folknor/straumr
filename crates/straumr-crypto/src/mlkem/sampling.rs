@@ -4,11 +4,11 @@
     reason = "at most 16 matrix entries and nine noise streams"
 )]
 use super::poly::{self, N, Ntt, Poly};
-use crate::Zeroizing;
 use crate::hash::batches::{Batch, plan};
 #[cfg(target_arch = "x86_64")]
 use crate::hash::keccak_batch::{KeccakXn, LANES, LANES8, Permute};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};
+use straumr_base::wipe::Zeroizing;
 
 /// SHAKE128 rate, the matrix-XOF squeeze block (divisible by 3).
 const XOF_BLOCK: usize = Shake128::BLOCK_LEN;

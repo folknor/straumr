@@ -4,7 +4,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use straumr_ws::{Connection, straumr_crypto::rng::entropy_source};
+use straumr_ws::Connection;
+use straumr_ws::entropy::entropy_source;
 
 /// A client whose masks follow from `seed`, and are the same in every run. For tests and fuzzing
 /// only: a mask that can be foreseen protects nobody.

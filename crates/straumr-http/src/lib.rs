@@ -7,7 +7,7 @@
 )]
 #![forbid(unsafe_code)]
 pub use straumr_base::WithCauses;
-pub use straumr_crypto;
+pub use straumr_base::entropy;
 pub use straumr_tls;
 
 #[cfg(all(

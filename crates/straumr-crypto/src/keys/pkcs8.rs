@@ -21,7 +21,7 @@
 //! themselves, whatever its type.
 
 use crate::der::{AlgorithmIdentifier, Error, Reader, encode_integer, tag};
-use crate::zeroize::SecretBytes;
+use crate::secret::SecretBytes;
 
 /// What is in the envelope. The octets of the private key stay in the caller's buffer until
 /// the reader for the algorithm imports them.

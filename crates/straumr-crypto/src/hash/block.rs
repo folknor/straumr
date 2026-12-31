@@ -1,6 +1,6 @@
 //! Shared streaming and padding for Merkle-Damgård digests.
 
-use crate::{Zeroize, Zeroizing};
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 // Parts may alias, so their total can exceed usize even though every
 // slice is individually addressable (in particular on 32-bit targets).
@@ -32,7 +32,7 @@ pub(super) trait Compress<const B: usize>: Clone {
 /// SHA-384 and SHA-512 separate even though they share the same words.
 #[derive(Clone)]
 pub struct Pad<D, T: Zeroize>(Zeroizing<T>, core::marker::PhantomData<fn() -> D>);
-impl<D, T: Zeroize> crate::ZeroizeOnDrop for Pad<D, T> {}
+impl<D, T: Zeroize> straumr_base::wipe::ZeroizeOnDrop for Pad<D, T> {}
 
 #[derive(Clone)]
 pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
@@ -42,7 +42,7 @@ pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
     msg_len: u128,
 }
 
-impl<const B: usize, S: Compress<B>> crate::ZeroizeOnDrop for MdBuffer<B, S> {}
+impl<const B: usize, S: Compress<B>> straumr_base::wipe::ZeroizeOnDrop for MdBuffer<B, S> {}
 impl<const B: usize, S: Compress<B>> Drop for MdBuffer<B, S> {
     fn drop(&mut self) {
         self.state.zeroize();

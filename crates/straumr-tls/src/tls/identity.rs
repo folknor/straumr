@@ -779,9 +779,9 @@ mod tests {
     use crate::x509::{CertSigner, DistinguishedName, Extension, Time, Validity};
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
     use alloc::vec;
+    use straumr_base::entropy::EntropySource;
     use straumr_crypto::der::{algorithm_identifier, encode_bit_string, encode_sequence};
     use straumr_crypto::ec::CurveId;
-    use straumr_crypto::rng::EntropySource;
 
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = crate::test_dates::validity();

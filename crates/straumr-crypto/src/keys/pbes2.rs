@@ -47,8 +47,9 @@ use crate::der::{
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::{Salt, pbkdf2_array};
 use crate::rng::{CryptoRng, RngError};
-use crate::zeroize::{SecretBytes, Zeroizing};
+use crate::secret::SecretBytes;
 use core::num::NonZeroU32;
+use straumr_base::wipe::Zeroizing;
 
 macro_rules! prfs {
     ($($hash:ident $oid:ident),+) => {
@@ -452,7 +453,7 @@ fn open_envelope(
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
             // Constant-time PKCS#7 padding validation, then strip the padding.
             let len = crate::cipher::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
-            crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
+            straumr_base::wipe::Zeroize::zeroize(&mut buf[len..]);
             buf.truncate(len);
             Ok((SecretBytes::new(buf), CipherChoice::Aes256Cbc))
         }

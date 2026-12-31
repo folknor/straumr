@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{HandshakeError as Error, HandshakeResult as Result, Proxy};
 use std::sync::Arc;
-use straumr_crypto::rng::EntropySource;
+use straumr_base::entropy::EntropySource;
 type Password = Arc<crate::Credentials>;
 
 /// What the next write would disclose. Only the last case spends

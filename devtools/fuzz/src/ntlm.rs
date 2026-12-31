@@ -3,12 +3,10 @@
 //! its sums again.
 use std::{sync::Arc, time::Duration};
 
-use straumr_crypto::{
-    hash::{
-        Digest, Hmac, HmacKey,
-        legacy::{Md4, Md5},
-    },
-    rng::entropy_source,
+use straumr_base::entropy::entropy_source;
+use straumr_crypto::hash::{
+    Digest, Hmac, HmacKey,
+    legacy::{Md4, Md5},
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit, turn};
 use straumr_proxy::{LoginPolicy, LoginProvider, LoginScheme, Ntlm, Proof, Proxy, WallClock};

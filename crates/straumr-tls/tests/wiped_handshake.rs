@@ -7,6 +7,7 @@ mod party;
 
 use party::{Party, client, connect, server};
 use std::sync::{Arc, Mutex};
+use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_crypto::{
     ec::X25519PrivateKey,
     hash::{Sha256, sha256},
@@ -14,7 +15,6 @@ use straumr_crypto::{
     mlkem::{
         EncapsulationRandomness, KeySeeds, MlKem768DecapsKey, MlKem1024DecapsKey, SeedMaterial,
     },
-    rng::{EntropySource, RngError},
 };
 use straumr_test_support::freed::{Freed, search};
 use straumr_tls::tls::{
@@ -34,7 +34,7 @@ const D: [u8; 32] = [0x73; 32];
 const Z: [u8; 32] = [0x94; 32];
 
 impl EntropySource for Script {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         if dest.len() == 64 {
             dest[..32].copy_from_slice(&D);
             dest[32..].copy_from_slice(&Z);

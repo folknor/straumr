@@ -1,8 +1,8 @@
 //! Where the arithmetic at a width known only at run time keeps its limbs.
 
 use super::Limb;
-use crate::zeroize::Zeroizing;
 use alloc::boxed::Box;
+use straumr_base::wipe::Zeroizing;
 
 /// A buffer of limbs that is wiped on drop, on an unwind too. Its length is fixed: a
 /// `Vec` that grows frees its old buffer unwiped. Every number of such a width and the
@@ -42,9 +42,9 @@ impl core::ops::DerefMut for Limbs {
 /// What the drop does, short of the drop: the memory cannot be looked at after it.
 #[test]
 fn a_wipe_reaches_every_limb() {
-    fn wipes_on_drop<T: crate::ZeroizeOnDrop>(_: &T) {}
+    fn wipes_on_drop<T: straumr_base::wipe::ZeroizeOnDrop>(_: &T) {}
     let mut limbs = Limbs::copied(&[1, 2, Limb::MAX]);
     wipes_on_drop(&limbs.0);
-    crate::Zeroize::zeroize(&mut limbs.0);
+    straumr_base::wipe::Zeroize::zeroize(&mut limbs.0);
     assert_eq!(*limbs, [0; 3]);
 }

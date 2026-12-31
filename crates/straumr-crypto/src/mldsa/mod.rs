@@ -20,15 +20,15 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-use crate::zeroize::SecretArray;
+use crate::secret::SecretArray;
 use crate::{
-    Zeroize, Zeroizing,
     ct::ConstantTimeEq,
     hash::{ExtendableOutput, Shake256},
     rng::{CryptoRng, RngError},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use poly::{Acc, N, Ntt, Poly, Q, canonical, power2round, vector};
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 mod params;
 pub use params::ParameterSet;

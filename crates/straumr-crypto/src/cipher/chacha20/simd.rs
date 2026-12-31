@@ -165,7 +165,7 @@ fn apply<'a>(
             for (d, k) in tail.iter_mut().zip(tmp.iter()) {
                 *d ^= *k;
             }
-            crate::zeroize::Zeroize::zeroize(&mut tmp);
+            straumr_base::wipe::Zeroize::zeroize(&mut tmp);
         }
         ctr = ctr.advance(rest_len.div_ceil(64) as u32);
         rest = &mut [];

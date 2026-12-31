@@ -201,7 +201,7 @@ fn unverifiable_private_op_fails_closed() {
     let key = wrong_on_both_paths();
     let c = BoxedUint::from_u64(0x1234_5678);
     assert_eq!(
-        raw_private_checked(&key, &c, &crate::Zeroizing::new([0; 16])),
+        raw_private_checked(&key, &c, &straumr_base::wipe::Zeroizing::new([0; 16])),
         Err(crate::rsa::SignError::SelfCheck)
     );
     let mut rng = crate::test_util::drbg(b"broken key", b"nonce");
@@ -323,7 +323,10 @@ fn raw_private_releases_nothing_on_a_fault() {
 #[test]
 fn private_keys_have_the_traits_they_promise() {
     use std::panic::{RefUnwindSafe, UnwindSafe};
-    fn holds<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + crate::ZeroizeOnDrop>() {}
+    fn holds<
+        T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + straumr_base::wipe::ZeroizeOnDrop,
+    >() {
+    }
     holds::<BoxedUint>();
     holds::<RsaPrivateKey>();
     holds::<crate::ec::EcdsaPrivateKey>();
@@ -452,12 +455,16 @@ fn no_signature_is_made_without_randomness() {
     impl RngCore for Dry {
         fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
             self.0 += 1;
-            Err(RngError::Os(5))
+            Err(RngError::Entropy(straumr_base::entropy::EntropyError::Os(
+                5,
+            )))
         }
     }
     type Pss = PssSpec<Mgf1Scheme<Sha256>>;
     let key = rsa_test_key_a();
-    let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
+    let failed = Err(crate::rsa::SignError::Entropy(RngError::Entropy(
+        straumr_base::entropy::EntropyError::Os(5),
+    )));
     let mut dry = Dry(0);
     let signed = Pss::sign_with_salt(&key, b"m", &[7; 300], &mut dry);
     assert_eq!(

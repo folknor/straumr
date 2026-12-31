@@ -434,7 +434,9 @@ fn mlkem1024_rng_errors() {
     impl RngCore for FailAfter {
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             out.fill(0x55);
-            self.0 = self.0.checked_sub(1).ok_or(RngError::Unavailable)?;
+            self.0 = self.0.checked_sub(1).ok_or(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable,
+            ))?;
             Ok(())
         }
     }
@@ -447,7 +449,9 @@ fn mlkem1024_rng_errors() {
     for n in [0, 1] {
         assert!(matches!(
             MlKem1024DecapsKey::try_generate(&mut FailAfter(n)),
-            Err(RngError::Unavailable)
+            Err(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            ))
         ));
     }
     let (_, ek) = MlKem1024DecapsKey::from_seeds(&KeySeeds::import(SeedMaterial {
@@ -456,7 +460,9 @@ fn mlkem1024_rng_errors() {
     }));
     assert!(matches!(
         ek.try_encapsulate(&mut FailAfter(0)),
-        Err(RngError::Unavailable)
+        Err(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        ))
     ));
 }
 

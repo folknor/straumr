@@ -1,9 +1,10 @@
 //! Certificates for loopback servers and TLS integration tests.
 #![forbid(unsafe_code)]
 
+use straumr_base::entropy::OsRng;
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
-    rng::{CryptoRng, OsRng},
+    rng::CryptoRng,
     rsa::RsaPrivateKey,
 };
 use straumr_test_support::{FIXTURE, UnixValidity};
@@ -218,7 +219,9 @@ fn certificate_builders_propagate_entropy_failure() {
     impl CryptoRng for NoneAvailable {}
     impl straumr_crypto::rng::RngCore for NoneAvailable {
         fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
-            Err(RngError::Unavailable)
+            Err(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable,
+            ))
         }
     }
     for result in [
@@ -228,7 +231,7 @@ fn certificate_builders_propagate_entropy_failure() {
         assert!(matches!(
             result,
             Err(straumr_tls::x509::IssueError::Invalid(Error::Entropy(
-                RngError::Unavailable
+                RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable)
             )))
         ));
     }

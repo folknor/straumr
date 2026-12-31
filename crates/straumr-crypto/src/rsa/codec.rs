@@ -4,7 +4,8 @@ use super::{RsaPolicy, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
-use crate::{SecretBytes, Zeroizing};
+use crate::SecretBytes;
+use straumr_base::wipe::Zeroizing;
 
 /// PKCS#1 DER for runtime-sized keys.
 impl RsaPublicKey {

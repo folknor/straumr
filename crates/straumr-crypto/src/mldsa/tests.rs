@@ -341,16 +341,22 @@ fn entropy_failure() {
     impl RngCore for Fail {
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
             out[0] = 1;
-            Err(RngError::Unavailable)
+            Err(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable,
+            ))
         }
     }
     assert!(matches!(
         PrivateKey::try_generate(SETS[0], &mut Fail),
-        Err(RngError::Unavailable)
+        Err(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        ))
     ));
     assert_eq!(
         PrivateKey::from_seed(SETS[0], &[0; 32]).try_sign(&mut Fail, b""),
-        Err(SignError::Entropy(RngError::Unavailable))
+        Err(SignError::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        )))
     );
 }
 

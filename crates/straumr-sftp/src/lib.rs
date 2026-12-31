@@ -64,8 +64,8 @@ pub use ssh::{
     SshConfigFile, User, ValidatedSshConfig,
 };
 pub use straumr_base::WithCauses;
-/// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.
-pub use straumr_crypto;
+/// For `entropy::EntropySource`, which [`SessionOptions::entropy`] takes.
+pub use straumr_base::entropy;
 pub use straumr_host::ProcessId;
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;

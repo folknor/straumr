@@ -14,7 +14,7 @@ use std::{
 use straumr_time::Timeout;
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
-use straumr_crypto::rng::{EntropySource, OsRng};
+use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_http::{
     ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
     Error as HttpError, Protocol, Resolver, Target, TlsPeer, TunnelParts,
@@ -587,7 +587,7 @@ pub enum DialError {
     /// The request cannot be sent. Nothing was dialled.
     Config(ConfigError),
     /// The WebSocket connection could not be initialized.
-    ConnectionSetup(straumr_crypto::rng::RngError),
+    ConnectionSetup(straumr_base::entropy::EntropyError),
     /// The name lookup or the connection failed, that of a proxy included. The kind
     /// of the error is `Local` if it failed on this host.
     Connect(ConnectError),

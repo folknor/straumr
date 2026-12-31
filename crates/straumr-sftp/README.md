@@ -7,7 +7,7 @@ fuzzers in this repository.
 
 An SFTP version 3 client that runs over the system's `ssh` binary, with a
 sans-I/O core and blocking and Tokio drivers. The external `ssh` process performs
-SSH key exchange, authentication and encryption. This crate uses `straumr-crypto`
+SSH key exchange, authentication and encryption. This crate uses `straumr-base`
 for the random bytes in the names of temporary files. Requires OpenSSH 8.5 or later (8.7 or later to read SSH
 configuration files or classify host-key and authentication failures).
 

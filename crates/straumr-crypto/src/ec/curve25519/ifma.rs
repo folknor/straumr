@@ -285,7 +285,7 @@ fn ladder_body(isa: Avx512IfmaVl, k: &crate::ec::x25519::ClampedScalar, x1: &Fe)
     // lanes and the final vector state (lanes 2, 3 hold `(x₃, z₃)`, the
     // other ladder point, which the caller never sees), as
     // the comb does for its accumulator.
-    crate::zeroize::Zeroize::zeroize(&mut lanes);
+    straumr_base::wipe::Zeroize::zeroize(&mut lanes);
     cpu::wipe(&mut v.0);
     cpu::wipe(&mut fin.0);
     (x2, z2)
@@ -399,7 +399,7 @@ mod edwards {
             z: coord(2),
             t: coord(3),
         };
-        crate::zeroize::Zeroize::zeroize(&mut lanes);
+        straumr_base::wipe::Zeroize::zeroize(&mut lanes);
         out
     }
 

@@ -3,7 +3,7 @@
 
 use crate::AllocationFailed;
 use core::ops::{Deref, DerefMut};
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 #[derive(Clone, Default)]
 pub(crate) struct WipedVec(Zeroizing<Vec<u8>>);

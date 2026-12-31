@@ -176,8 +176,8 @@ pub use message::{Message, MessageKind, Received, Stats};
 pub use prepared::PreparedMessage;
 pub use refusal::Refusal;
 pub use straumr_base::WithCauses;
-/// For `rng::EntropySource`, which the functions that take a source of randomness take.
-pub use straumr_crypto;
+/// For `entropy::EntropySource`, which the functions that take a source of randomness take.
+pub use straumr_base::entropy;
 pub use straumr_time::NonZeroDuration;
 pub use straumr_time::{
     Clock, Cutoff, Deadline, Reading, Remaining, Sleep, TimeBase, TimeSource, Timeout,

@@ -12,6 +12,8 @@ mod causes;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod cf;
+#[cfg(feature = "entropy")]
+pub mod entropy;
 mod line;
 mod lock;
 #[doc(hidden)]
@@ -20,7 +22,6 @@ mod peer;
 mod shown;
 #[doc(hidden)]
 pub mod wakers;
-#[doc(hidden)]
 pub mod wipe;
 
 /// Every error type of the family says in its impl that it crosses threads. The compiler

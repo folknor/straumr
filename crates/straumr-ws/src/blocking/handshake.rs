@@ -682,7 +682,7 @@ mod tests {
         assert!(Instant::now() >= soon);
     }
     fn sample_options() -> crate::ClientOptions {
-        ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+        ClientHandshake::template().with_entropy(straumr_base::entropy::entropy_source(|bytes| {
             if bytes.len() == 16 {
                 bytes.copy_from_slice(b"the sample nonce");
             } else {

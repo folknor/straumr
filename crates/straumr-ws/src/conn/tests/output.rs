@@ -140,7 +140,7 @@ fn client_with_one_batch() -> Connection {
     let first = std::sync::atomic::AtomicBool::new(true);
     Connection::try_client_with_entropy(entropy_source(move |buf| {
         if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Err(RngError::Os(9));
+            return Err(EntropyError::Os(9));
         }
         buf.fill(1);
         Ok(())
@@ -233,7 +233,7 @@ fn ping_mask_failure_is_visible_and_does_not_spin() {
     assert_eq!(
         conn.on_time(Millis(1)),
         Ok(Tick::PingFailed(SendRefusal::RandomUnavailable(
-            RngError::Os(9)
+            EntropyError::Os(9)
         )))
     );
     assert!(conn.is_open());
@@ -249,7 +249,7 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         conn.release_memory();
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();
-        assert_eq!(error, WsError::ReplyMaskUnavailable(RngError::Os(9)));
+        assert_eq!(error, WsError::ReplyMaskUnavailable(EntropyError::Os(9)));
         assert_eq!(error.close_code(), CloseCode::ABNORMAL);
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());

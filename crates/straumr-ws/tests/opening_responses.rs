@@ -676,7 +676,7 @@ fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
         .with_protocols(&["chat"])
         .unwrap()
         .with_limits(Limits::new().with_max_message(512));
-    let source = straumr_ws::straumr_crypto::rng::entropy_source(|dest| {
+    let source = straumr_base::entropy::entropy_source(|dest| {
         if dest.len() == 16 {
             dest.copy_from_slice(b"the sample nonce");
         } else {
@@ -752,18 +752,21 @@ fn client_opening_terminal_results_and_budget() {
     assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
 
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use straumr_ws::straumr_crypto::rng::{RngError, entropy_source};
+    use straumr_base::entropy::{EntropyError, entropy_source};
     for fail_at in 0..2 {
         let draws = AtomicUsize::new(0);
         let source = entropy_source(move |dest| {
             if draws.fetch_add(1, Ordering::Relaxed) == fail_at {
-                return Err(RngError::Unavailable);
+                return Err(EntropyError::Unavailable);
             }
             dest.fill(1);
             Ok(())
         });
         let result = ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", source);
-        assert!(matches!(result, Err(Error::Setup(RngError::Unavailable))));
+        assert!(matches!(
+            result,
+            Err(Error::Setup(EntropyError::Unavailable))
+        ));
     }
 }
 
@@ -1261,7 +1264,7 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
 }
 
 fn sample_options() -> straumr_ws::ClientOptions {
-    ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(|bytes| {
+    ClientHandshake::template().with_entropy(straumr_base::entropy::entropy_source(|bytes| {
         if bytes.len() == 16 {
             bytes.copy_from_slice(b"the sample nonce");
         } else {
@@ -1288,7 +1291,7 @@ fn test_request_size_is_checked_before_cloning_or_entropy() {
         small.clone().with_header("cookie", &[b'a'; 256]),
         Err(RequestTooLarge { limit: 256, .. })
     ));
-    let source = straumr_crypto::rng::entropy_source(|_| panic!("size precedes entropy"));
+    let source = straumr_base::entropy::entropy_source(|_| panic!("size precedes entropy"));
     let path = format!("/{}", "a".repeat(256));
     assert!(matches!(
         straumr_ws::ClientOpening::with_entropy(&small, "a", &path, source),
@@ -1301,7 +1304,7 @@ fn test_stream_options_draw_nonce_then_masks_each_time() {
     use std::sync::{Arc, Mutex};
     let draws = Arc::new(Mutex::new(Vec::new()));
     let observed = std::sync::Arc::clone(&draws);
-    let options = ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(
+    let options = ClientHandshake::template().with_entropy(straumr_base::entropy::entropy_source(
         move |bytes| {
             let mut log = observed.lock().unwrap();
             log.push(bytes.len());

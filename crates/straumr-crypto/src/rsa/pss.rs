@@ -608,7 +608,9 @@ mod tests {
             fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
                 self.asked.push(dest.len());
                 if self.asked.len() == self.fails_at {
-                    return Err(RngError::Os(5));
+                    return Err(RngError::Entropy(straumr_base::entropy::EntropyError::Os(
+                        5,
+                    )));
                 }
                 dest.fill(7);
                 Ok(())
@@ -617,7 +619,9 @@ mod tests {
         impl CryptoRng for Source {}
 
         let key = rsa_test_key_a();
-        let failed = Err(crate::rsa::SignError::Entropy(RngError::Os(5)));
+        let failed = Err(crate::rsa::SignError::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Os(5),
+        )));
         for (salt, fails_at, asked, expected) in [
             (
                 223,

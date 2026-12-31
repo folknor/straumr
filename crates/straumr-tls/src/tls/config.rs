@@ -30,7 +30,7 @@ pub use evidence::{
     CertificateVerification, CertificateVerifier, PeerCertificates, PeerCheckError, PeerKind,
 };
 pub(crate) use evidence::{PeerRole, ServerEvidence};
-use straumr_crypto::rng::{EntropySource, OsRng};
+use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_time::{SystemClock, WallClock};
 
 /// What a client and a server can both be told.
@@ -759,7 +759,7 @@ macro_rules! common_settings {
 
             /// Draws all randomness, for keys, randoms and signature salts, from `source`
             /// (e.g. a TPM/HSM RNG) instead of the system's
-            /// [`OsRng`][straumr_crypto::rng::OsRng]. See [`EntropySource`].
+            /// [`OsRng`][straumr_base::entropy::OsRng]. See [`EntropySource`].
             pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
                 self.settings.common.rng = source;
                 self

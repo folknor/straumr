@@ -25,7 +25,7 @@
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::{Choice, ConstantTimeEq};
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// The saturated 4×u64 integer the inversion works on.
 pub(crate) type ScalarInt = Uint<4>;
@@ -480,7 +480,7 @@ impl ConstantTimeEq for Fe {
     }
 }
 
-impl crate::zeroize::Zeroize for Fe {
+impl straumr_base::wipe::Zeroize for Fe {
     /// Wipes the limbs: ladder and point intermediates are as secret as the
     /// scalar that produced them.
     #[inline]
@@ -494,7 +494,7 @@ mod tests {
     use super::*;
     use crate::bignum::MontModulus;
     type Encoded = crate::bignum::MontValue<Fe, 4>;
-    use crate::zeroize::Zeroize as _;
+    use straumr_base::wipe::Zeroize as _;
 
     /// `Fe`'s `Zeroize` must clear every unsaturated limb: ladder and point
     /// intermediates are wiped through it.

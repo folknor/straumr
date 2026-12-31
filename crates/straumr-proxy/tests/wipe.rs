@@ -6,15 +6,13 @@
 //! values to look for besides those computed here. The second time `freed::search` looks
 //! at every block freed in the child process.
 use std::sync::{Arc, LazyLock};
+use straumr_base::entropy::{EntropySource, entropy_source};
 use straumr_proxy::{
     Credentials, Handshake, Limits, LoginPolicy, LoginProvider, Ntlm, Origin, Proxy, ProxyConfig,
     ProxySlot, Resolver, Route, Scheme, SettingsSource, Step, SystemRules, Target,
-    straumr_crypto::{
-        hash::{
-            Digest, Hmac, HmacKey,
-            legacy::{Md4, Md5},
-        },
-        rng::{EntropySource, entropy_source},
+    straumr_crypto::hash::{
+        Digest, Hmac, HmacKey,
+        legacy::{Md4, Md5},
     },
 };
 use straumr_test_support::freed::{Freed, search};

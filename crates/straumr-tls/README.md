@@ -271,7 +271,7 @@ body readers) to classify failures across DNS, TCP, TLS, and certificate checks.
 The keys that this crate takes are those of `straumr-crypto`, which it exports whole as
 `straumr_tls::straumr_crypto`. There `keys::AnyPrivateKey` reads plaintext and
 PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), `keys::AnyPublicKey` reads and
-writes `SubjectPublicKeyInfo`, and `rng::EntropySource` is the trait for randomness of your
+writes `SubjectPublicKeyInfo`, and `straumr_base::entropy::EntropySource` is the trait for randomness of your
 own. The module `x509` has the certificates:
 
 - `x509::Certificate` supports DER/PEM parsing (`from_der`,

@@ -43,7 +43,7 @@ macro_rules! keccak_hash {
                 for _ in 0..rounds {
                     let mut hash = Self::resume(inner);
                     hash.update(u);
-                    let digest = crate::Zeroizing::new(hash.finalize());
+                    let digest = straumr_base::wipe::Zeroizing::new(hash.finalize());
                     let mut hash = Self::resume(outer);
                     hash.update(&digest[..]);
                     *u = hash.finalize();

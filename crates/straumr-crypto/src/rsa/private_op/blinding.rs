@@ -2,10 +2,11 @@ use super::{BoxedMontModulus, BoxedUint, ConstantTimeEq, PublicExponent, RsaPriv
 use crate::bignum::{Digit, Montgomery, MontgomeryPowers};
 use crate::hash::HmacSha256;
 use crate::locks::BlindingLock;
-use crate::zeroize::{SecretArray, Zeroizing};
+use crate::secret::SecretArray;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, Ordering};
+use straumr_base::wipe::Zeroizing;
 
 use crate::bignum::safegcd::invert_odd;
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 use crate::SessionTimeout;
 use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};

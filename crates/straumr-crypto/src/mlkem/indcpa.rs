@@ -22,7 +22,7 @@ use super::poly::{self, Ntt, POLYBYTES, Poly, Product};
 #[cfg(test)]
 use super::sampling::gen_matrix_entry;
 use super::sampling::{Orientation, fill_noise, gen_matrix, getnoise};
-use crate::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 /// Forward NTT on every component of a module vector.
 fn vec_ntt<const K: usize>(input: &[Poly; K]) -> Zeroizing<[Ntt; K]> {

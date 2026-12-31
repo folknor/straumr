@@ -18,7 +18,8 @@ fn rsa_contract_blinding_retries_non_units() {
             key.blinding.cache.held_during(|| {
                 for i in 0..32 {
                     assert_eq!(
-                        raw_private_checked(&key, &c, &crate::Zeroizing::new([i; 16])).unwrap(),
+                        raw_private_checked(&key, &c, &straumr_base::wipe::Zeroizing::new([i; 16]))
+                            .unwrap(),
                         expected
                     );
                 }
@@ -26,7 +27,8 @@ fn rsa_contract_blinding_retries_non_units() {
             assert!(key.blinding.counter.load(Ordering::Relaxed) - before > 32);
             for i in 0..200 {
                 assert_eq!(
-                    raw_private_checked(&key, &c, &crate::Zeroizing::new([i; 16])).unwrap(),
+                    raw_private_checked(&key, &c, &straumr_base::wipe::Zeroizing::new([i; 16]))
+                        .unwrap(),
                     expected
                 );
             }
@@ -54,7 +56,7 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
     let n = BoxedUint::from_be_bytes(&nb);
     let mont = BoxedMontModulus::new(&n);
     let seed = [0x5au8; 32];
-    let salt = crate::Zeroizing::new([0x3cu8; 16]);
+    let salt = straumr_base::wipe::Zeroizing::new([0x3cu8; 16]);
     let c = BoxedUint::from_u64(7);
     let r0 = derive_blinder(&mont, &seed, k, 0, &salt, &c);
     let r1 = derive_blinder(&mont, &seed, k, 1, &salt, &c);
@@ -94,7 +96,7 @@ fn blinding_seed_differs_across_keys() {
 fn blinder_differs_between_operations_on_the_same_ciphertext() {
     let sk = gen_small_key(b"rsa-blind-nonce");
     let c = BoxedUint::from_u64(0x1234_5678_9abc_def0);
-    let salt = crate::Zeroizing::new([0u8; 16]);
+    let salt = straumr_base::wipe::Zeroizing::new([0u8; 16]);
     let r0 = derive_blinder(
         &sk.public.mont,
         &sk.blinding.seed,
@@ -118,7 +120,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     );
     // ...and on the random salt, which is what makes the sequence
     // unpredictable (the counter is public and replayable).
-    let other_salt = crate::Zeroizing::new([0xa5u8; 16]);
+    let other_salt = straumr_base::wipe::Zeroizing::new([0xa5u8; 16]);
     let r0b = derive_blinder(
         &sk.public.mont,
         &sk.blinding.seed,
@@ -228,7 +230,7 @@ fn a_refresh_that_fails_leaves_no_walk() {
     assert!(key.blinding.cache.is_empty());
 
     let pair = blinding_pair(&key, crate::bignum::Digit::low(0), || {
-        Blinder::draw(&key, 9, &crate::Zeroizing::new([1; 16]), &c)
+        Blinder::draw(&key, 9, &straumr_base::wipe::Zeroizing::new([1; 16]), &c)
     });
     assert!(pair.unwrap().is_some());
     assert!(!key.blinding.cache.is_empty());
@@ -287,7 +289,7 @@ fn cached_blinding_pairs_are_consistent() {
     let c = BoxedUint::from_u64(12345);
     let mut prev: Option<BoxedUint> = None;
     for i in 0..REFRESH_INTERVAL as usize + 20 {
-        let salt = crate::Zeroizing::new([i as u8; 16]);
+        let salt = straumr_base::wipe::Zeroizing::new([i as u8; 16]);
         let Blinder { a, b } = blinding_pair(&key, crate::bignum::Digit::low(i % 16), || {
             Blinder::draw(&key, i as u32, &salt, &c)
         })
@@ -362,14 +364,14 @@ fn blinded_and_unblinded_raw_results_agree() {
     let of_small = assert_crt(&key, &small);
     without_a_fault(|| {
         for k in [&key, &key.clone()] {
-            for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
+            for salt in [[0; 16], [7; 16]].map(straumr_base::wipe::Zeroizing::new) {
                 assert_eq!(raw_private_checked(k, &c, &salt).unwrap(), expected);
             }
         }
         // A number that is not below the modulus is reduced.
         let wide = key.public.modulus().add(&small);
         assert_eq!(
-            raw_private_checked(&key, &wide, &crate::Zeroizing::new([7; 16])).unwrap(),
+            raw_private_checked(&key, &wide, &straumr_base::wipe::Zeroizing::new([7; 16])).unwrap(),
             of_small
         );
     });

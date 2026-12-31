@@ -20,7 +20,8 @@ fn sign_in_tls12(
 #[test]
 fn rsa_signing_keeps_the_local_cause() {
     use straumr_crypto::rsa::SignError as Rsa;
-    let rng = straumr_crypto::rng::RngError::Unavailable;
+    let rng =
+        straumr_crypto::rng::RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable);
     assert_eq!(rsa_signing_error(Rsa::Entropy(rng)), Error::Entropy(rng));
     assert_eq!(
         rsa_signing_error(Rsa::SelfCheck),

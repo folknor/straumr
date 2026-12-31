@@ -10,7 +10,7 @@ mod timers;
 
 use crate::frame::ControlPayload;
 use std::sync::Arc;
-use straumr_crypto::rng::{EntropySource, OsRng};
+use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_http_core::Hidden;
 
 use crate::{AllocationFailed, CloseFrame, Limits, Message, Role, Stats, keys::MaskGen};
@@ -288,17 +288,17 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`straumr_crypto::rng::RngError`] when it cannot supply the first batch.
+    /// [`straumr_base::entropy::EntropyError`] when it cannot supply the first batch.
     pub fn try_client_with_entropy(
         source: Arc<dyn EntropySource>,
-    ) -> Result<Self, straumr_crypto::rng::RngError> {
+    ) -> Result<Self, straumr_base::entropy::EntropyError> {
         Self::numbered_client(source, fresh_id())
     }
 
     pub(crate) fn numbered_client(
         source: Arc<dyn EntropySource>,
         id: Id,
-    ) -> Result<Self, straumr_crypto::rng::RngError> {
+    ) -> Result<Self, straumr_base::entropy::EntropyError> {
         let masks = MaskGen::from_source(source)?;
         Ok(Self::with_endpoint(Endpoint::Client(masks), id))
     }
@@ -308,7 +308,7 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`straumr_crypto::rng::RngError`] when the OS random source cannot
+    /// [`straumr_base::entropy::EntropyError`] when the OS random source cannot
     /// supply the first batch of masking keys.
     ///
     /// # Examples
@@ -318,7 +318,7 @@ impl Connection {
     /// assert_eq!(conn.role(), straumr_ws::Role::Client);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_client() -> Result<Self, straumr_crypto::rng::RngError> {
+    pub fn try_client() -> Result<Self, straumr_base::entropy::EntropyError> {
         // budget: fixed
         Self::try_client_with_entropy(Arc::new(OsRng))
     }

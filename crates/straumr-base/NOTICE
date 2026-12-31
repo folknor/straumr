@@ -13,3 +13,6 @@ Copyright (c) 2026 Karpelès Lab Inc.
 src/base64.rs. Changed: the output is written by the caller, the reader refuses
 whitespace and the spare bits of the last character, and a text of fixed size
 needs no allocation.
+src/wipe/zeroize.rs and src/entropy.rs, adapted from the wiping and RNG
+modules via straumr-crypto. The guards use this crate's wipe primitives.
+The OS source uses getrandom and has a separate fallible shared interface.

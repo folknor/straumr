@@ -438,7 +438,9 @@ mod tests {
             ),
             (Error::ExtendedMasterSecretRequired, true),
             (
-                Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
+                Error::Entropy(straumr_crypto::rng::RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                )),
                 false,
             ),
             (Error::NoVerificationTime, false),
@@ -543,7 +545,9 @@ mod tests {
             assert!(!shown.contains("secret"), "{shown}");
         }
         // One that only passes a TLS error on is no link of its own.
-        let tls = Error::Entropy(straumr_crypto::rng::RngError::Unavailable);
+        let tls = Error::Entropy(straumr_crypto::rng::RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable,
+        ));
         let failure = Failure::Stream(tls.clone().into_io());
         assert_eq!(failure.to_string(), tls.to_string());
         assert_eq!(

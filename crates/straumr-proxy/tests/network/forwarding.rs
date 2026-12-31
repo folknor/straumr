@@ -69,10 +69,10 @@ fn a_forwarded_refusal_without_a_socket() {
 /// soon as the login fails, though the connection is still held.
 #[test]
 fn a_login_that_cannot_be_made_gives_up_its_turn() {
+    use straumr_base::entropy::EntropySource;
     use straumr_http::{
         Connector, Cutoff, Driver, LocalKind, OriginHost, Protocol, TransportParts,
     };
-    use straumr_proxy::straumr_crypto::rng::EntropySource;
     let (fake, _) =
         Fake::peers(|| Peer::new(support::asks("Digest realm=r, nonce=n, qop=auth").as_bytes()));
     let source = Arc::new(support::Halting::default());

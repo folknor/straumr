@@ -169,7 +169,7 @@ fn checked(vars: Variables) -> std::result::Result<crate::input::Variables, Inva
                 .filter(|dir| dir.is_absolute())
                 .peekable();
             searches = dirs.peek().is_some();
-            straumr_crypto::Zeroizing::new(
+            straumr_base::wipe::Zeroizing::new(
                 std::env::join_paths(dirs)
                     .map_err(|_| InvalidInput::HelperPath)?
                     .into_encoded_bytes(),

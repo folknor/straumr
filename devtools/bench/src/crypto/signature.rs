@@ -23,13 +23,13 @@ use straumr_bench::figure::field;
 #[path = "../../../../crates/straumr-crypto/src/fixture_drbg.rs"]
 mod fixture_drbg;
 use fixture_drbg::FixtureDrbg;
+use straumr_base::entropy::{EntropyError, EntropySource, OsRng};
 use straumr_crypto::ec::{
     CurveId, EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, X25519PrivateKey, X25519PublicKey,
 };
 use straumr_crypto::hash::Sha256;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
-use straumr_crypto::rng::{EntropySource, OsRng, RngError};
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::EventRef;
 use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
@@ -100,10 +100,10 @@ struct Drawn<'a> {
 }
 
 impl EntropySource for Drawn<'_> {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         let at = self.at.fetch_add(dest.len(), Ordering::Relaxed);
         let from = self.bytes.get(at..at + dest.len());
-        dest.copy_from_slice(from.ok_or(RngError::Unavailable)?);
+        dest.copy_from_slice(from.ok_or(EntropyError::Unavailable)?);
         Ok(())
     }
 }

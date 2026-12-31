@@ -16,7 +16,7 @@ use crate::ct::barrier::mask_from_bit;
 
 use super::Uint;
 use crate::ct::{Choice, ConstantTimeEq};
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 /// A Montgomery residue for the modulus named by C. Only the field kernels and the
 /// precomputed tables construct it from an already encoded representative.
 #[repr(transparent)]
@@ -428,7 +428,7 @@ impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     fn raw_product(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         // The scratch ends as the product before its final subtraction, so of a
         // secret product it is another copy.
-        let mut t = crate::zeroize::Zeroizing::new([0 as Limb; LIMBS]);
+        let mut t = straumr_base::wipe::Zeroizing::new([0 as Limb; LIMBS]);
         let mut out = [0 as Limb; LIMBS];
         mont_mul_kernel(
             self.modulus.as_limbs(),
@@ -483,7 +483,7 @@ impl<const LIMBS: usize, Domain> MontModulus<LIMBS, Domain> {
     pub(crate) fn mul_mod(&self, a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
         // mont_mul(a, b) = ab·R^-1; multiplying by R^2 (·R^-1) restores ab.
         // In r·d of ECDSA the first product is as secret as d: r is public.
-        let t = crate::zeroize::Zeroizing::new(self.raw_product(a, b));
+        let t = straumr_base::wipe::Zeroizing::new(self.raw_product(a, b));
         self.raw_product(&t, &self.r2)
     }
 }

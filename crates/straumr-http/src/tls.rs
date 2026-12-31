@@ -63,7 +63,7 @@ impl Default for TlsPolicy {
 struct Overrides {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
-    entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
+    entropy: Option<Arc<dyn straumr_base::entropy::EntropySource>>,
     clock: Option<Arc<dyn straumr_time::WallClock>>,
 }
 impl fmt::Debug for TlsPolicy {
@@ -211,7 +211,7 @@ impl TlsPolicy {
         self.override_settings(|settings| settings.ems = Some(required))
     }
     /// Overrides the TLS entropy source for any trust policy.
-    pub fn with_entropy(self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
+    pub fn with_entropy(self, entropy: Arc<dyn straumr_base::entropy::EntropySource>) -> Self {
         self.override_settings(|settings| settings.entropy = Some(entropy))
     }
 
@@ -832,8 +832,8 @@ mod tests {
 
     #[test]
     fn entropy_alone_reaches_built_in_and_factory_configurations() {
-        let entropy: Arc<dyn straumr_crypto::rng::EntropySource> =
-            Arc::new(straumr_crypto::rng::OsRng);
+        let entropy: Arc<dyn straumr_base::entropy::EntropySource> =
+            Arc::new(straumr_base::entropy::OsRng);
         for policy in [
             TlsPolicy::with_trust(a_root()),
             TlsPolicy::custom(|_, _| {
@@ -882,10 +882,8 @@ mod tests {
     #[test]
     #[cfg(feature = "blocking")]
     fn issuers_are_judged_by_the_client_policy_alone() {
-        use straumr_crypto::{
-            ec::{CurveId, EcdsaPrivateKey},
-            rng::OsRng,
-        };
+        use straumr_base::entropy::OsRng;
+        use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
         use straumr_tls::{
             tls::{CertificateReason, IssuerPolicy},
             x509::{CertSigner, DistinguishedName, Issuer, Profile},

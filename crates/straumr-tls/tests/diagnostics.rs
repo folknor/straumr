@@ -4,10 +4,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use straumr_crypto::{
-    rng::{EntropySource, OsRng, RngError},
-    rsa::RsaPrivateKey,
-};
+use straumr_base::entropy::{EntropySource, OsRng};
+use straumr_crypto::{rng::RngError, rsa::RsaPrivateKey};
 use straumr_test_support::observed;
 use straumr_tls::model::TlsRole;
 use straumr_tls::telemetry::Event;
@@ -24,9 +22,9 @@ use straumr_tls::{
 #[derive(Default)]
 struct Well(AtomicBool);
 impl EntropySource for Well {
-    fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), straumr_base::entropy::EntropyError> {
         if self.0.load(Ordering::Relaxed) {
-            return Err(RngError::Unavailable);
+            return Err(straumr_base::entropy::EntropyError::Unavailable);
         }
         OsRng.try_fill(dest)
     }
@@ -57,12 +55,15 @@ impl HandshakeSigner for Signer {
             Device::Relies => self.0.start_sign(scheme, message, entropy),
             Device::Copes => {
                 for _ in 0..2 {
-                    assert_eq!(entropy.try_fill(&mut [0; 8]), Err(RngError::Unavailable));
+                    assert_eq!(
+                        entropy.try_fill(&mut [0; 8]),
+                        Err(straumr_base::entropy::EntropyError::Unavailable)
+                    );
                 }
                 self.0.start_sign(scheme, message, &OsRng)
             }
             Device::Ignores => Err(straumr_tls::tls::SignerFailure::new(Error::Entropy(
-                RngError::Unavailable,
+                RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable),
             ))),
         }
     }
@@ -102,7 +103,7 @@ fn draws<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let (outcome, events) = observed(work);
     assert_eq!(
         events,
-        vec![straumr_crypto::telemetry::Event::EntropyUnavailable; events.len()]
+        vec![straumr_diagnostics::EntropyEvent::EntropyUnavailable; events.len()]
     );
     (outcome, events.len())
 }
@@ -130,7 +131,9 @@ fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
         (well, Connection::server(&config))
     };
     let local = || LocalSigner::new(SigningKey::Rsa(key())).unwrap();
-    let unavailable = Error::Entropy(RngError::Unavailable);
+    let unavailable = Error::Entropy(RngError::Entropy(
+        straumr_base::entropy::EntropyError::Unavailable,
+    ));
 
     // The engine draws by itself.
     let (well, mut conn) = server(Identity::new(chain.clone(), SigningKey::Rsa(key())).unwrap());

@@ -11,11 +11,9 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
 };
-use straumr_crypto::{
-    Zeroizing,
-    hash::{Digest, Sha256, legacy::Md5},
-    rng::EntropySource,
-};
+use straumr_base::entropy::EntropySource;
+use straumr_base::wipe::Zeroizing;
+use straumr_crypto::hash::{Digest, Sha256, legacy::Md5};
 use straumr_http_core::grammar::{is_field_value, trim_ows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,10 +474,10 @@ mod tests {
         let expected = Hash::Md5.hex(&[format!("{}:n:0000000a:c:auth:{}", *ha1, *ha2).as_bytes()]);
         let v = s.answer(&login, "CONNECT", "h:443", 10, "c").unwrap();
         assert_eq!(field(&v, "response"), *expected);
-        s.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
+        s.authorization(&login, "GET", "/", &straumr_base::entropy::OsRng)
             .unwrap();
         let v = s
-            .authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
+            .authorization(&login, "GET", "/", &straumr_base::entropy::OsRng)
             .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
@@ -503,7 +501,10 @@ mod tests {
     struct UnexpectedDraw;
 
     impl EntropySource for UnexpectedDraw {
-        fn try_fill(&self, _: &mut [u8]) -> std::result::Result<(), straumr_crypto::rng::RngError> {
+        fn try_fill(
+            &self,
+            _: &mut [u8],
+        ) -> std::result::Result<(), straumr_base::entropy::EntropyError> {
             panic!("a session already has its client nonce")
         }
     }
@@ -518,12 +519,12 @@ mod tests {
             let first = pick();
             let again = pick().counting_with(&first);
             let a = first
-                .authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng)
+                .authorization(&login, "GET", "/", &straumr_base::entropy::OsRng)
                 .unwrap();
             let entropy: &dyn EntropySource = if same {
                 &UnexpectedDraw
             } else {
-                &straumr_crypto::rng::OsRng
+                &straumr_base::entropy::OsRng
             };
             let b = again.authorization(&login, "GET", "/", entropy).unwrap();
             assert_eq!(field(&a, "cnonce") == field(&b, "cnonce"), same);
@@ -537,7 +538,7 @@ mod tests {
             fn try_fill(
                 &self,
                 bytes: &mut [u8],
-            ) -> std::result::Result<(), straumr_crypto::rng::RngError> {
+            ) -> std::result::Result<(), straumr_base::entropy::EntropyError> {
                 bytes.fill(self.0);
                 Ok(())
             }
@@ -589,7 +590,7 @@ mod tests {
         let (session, _) = Session::pick(&offers).unwrap();
         session.shared.count.store(u32::MAX - 1, Relaxed);
         let login = Credentials::new("u", "p");
-        let header = || session.authorization(&login, "GET", "/", &straumr_crypto::rng::OsRng);
+        let header = || session.authorization(&login, "GET", "/", &straumr_base::entropy::OsRng);
         assert!(header().unwrap().to_str().unwrap().contains("nc=ffffffff"));
         for _ in 0..2 {
             assert!(matches!(header(), Err(Error::DigestCountExhausted)));

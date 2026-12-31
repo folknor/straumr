@@ -32,7 +32,7 @@ use super::aead::RecordCrypter;
 use super::suite::Suite13;
 use crate::tls::{Error, ExporterFault};
 use alloc::vec::Vec;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 use straumr_crypto::hash::{Digest, HashId, Hmac, HmacKey, IdentifiedDigest};
 use straumr_crypto::kdf::{Prk, Salt, hkdf_expand, hkdf_extract};

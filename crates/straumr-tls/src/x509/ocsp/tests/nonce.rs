@@ -260,7 +260,9 @@ fn random_nonce_reports_a_partial_draw() {
     impl RngCore for Interrupted {
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             dest[0] = 42;
-            Err(RngError::Unavailable)
+            Err(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable,
+            ))
         }
     }
 
@@ -268,6 +270,8 @@ fn random_nonce_reports_a_partial_draw() {
     let builder = OcspRequestBuilder::new(&leaf, &issuer);
     assert_eq!(
         builder.random_nonce(&mut Interrupted).unwrap_err(),
-        Error::Entropy(RngError::Unavailable)
+        Error::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable
+        ))
     );
 }

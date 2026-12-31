@@ -4,10 +4,11 @@ use super::{
 };
 use alloc::{string::ToString, vec, vec::Vec};
 use core::net::Ipv4Addr;
+use straumr_base::entropy::OsRng;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
-    rng::{CryptoRng, OsRng},
+    rng::CryptoRng,
 };
 
 impl Certificate {

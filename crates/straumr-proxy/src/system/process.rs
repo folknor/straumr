@@ -17,7 +17,7 @@ use std::{
 use super::HelperEnvironment;
 use crate::model::HelperInvocation;
 use crate::telemetry::Event;
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 use straumr_diagnostics::report;
 use straumr_host::{
     ProcessOwner,
@@ -183,11 +183,8 @@ fn supervise(
     // this does.
 
     let reaper = straumr_host::process::reaper().map_err(reaper_failure)?;
-    let (child, streams) = match reaper.spawn(
-        &mut command,
-        owner(helper),
-        Some(Arc::clone(&slot)),
-    ) {
+    let (child, streams) = match reaper.spawn(&mut command, owner(helper), Some(Arc::clone(&slot)))
+    {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::Spawn(error)),

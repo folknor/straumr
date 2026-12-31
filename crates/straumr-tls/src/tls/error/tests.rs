@@ -62,7 +62,9 @@ fn every_error() -> alloc::vec::Vec<Error> {
         Error::CertificateRequired,
         Error::NoVerificationTime,
         Error::MissingServerName,
-        Error::Entropy(RngError::Unavailable),
+        Error::Entropy(RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable,
+        )),
         Error::SignerFailed(SignerFailure::new("no token")),
         Error::OwnSignatureInvalid,
         Error::ManualSignatureRequired,
@@ -81,7 +83,9 @@ fn no_error_repeats_itself_as_its_cause() {
     let config = ConfigError::InvalidServerName(ReferenceNameError::InvalidDns);
     let check = PeerCheckError::Certificate(Reason::Expired.into());
     let hello = crate::tls::RejectedHello {
-        error: Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
+        error: Error::Entropy(straumr_crypto::rng::RngError::Entropy(
+            straumr_base::entropy::EntropyError::Unavailable,
+        )),
         outgoing: vec![],
     };
     let mut errors: alloc::vec::Vec<alloc::boxed::Box<dyn core::error::Error>> =
@@ -282,7 +286,12 @@ fn the_kind_of_an_io_error_blames_no_peer_for_this_side() {
         (Error::ExtendedMasterSecretRequired, InvalidData),
         (Error::SignerFailed(SignerFailure::new("no token")), Other),
         (Error::OwnSignatureInvalid, Other),
-        (Error::Entropy(RngError::Unavailable), Other),
+        (
+            Error::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable,
+            )),
+            Other,
+        ),
         (Error::NoVerificationTime, Other),
         (
             Error::VerifierUnavailable(VerifierUnavailable::new("busy")),

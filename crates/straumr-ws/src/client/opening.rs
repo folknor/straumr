@@ -3,7 +3,8 @@ use crate::{
     memory::WipedVec,
 };
 use std::sync::Arc;
-use straumr_crypto::{Zeroizing, rng::EntropySource};
+use straumr_base::entropy::EntropySource;
+use straumr_base::wipe::Zeroizing;
 use straumr_http_core::{Method, Parsed};
 
 /// Incremental verifier bound to one challenge and response budget.
@@ -167,7 +168,7 @@ impl core::fmt::Debug for Opened<'_> {
 
 pub(crate) enum Preparation {
     Config(crate::ConfigError),
-    Setup(straumr_crypto::rng::RngError),
+    Setup(straumr_base::entropy::EntropyError),
 }
 impl From<Preparation> for Error {
     fn from(error: Preparation) -> Self {
@@ -260,7 +261,9 @@ impl ClientOpening {
     fn prepare(
         handshake: ClientHandshake,
         destination: crate::Destination<'_>,
-        connect: impl FnOnce(&ClientHandshake) -> Result<Connection, straumr_crypto::rng::RngError>,
+        connect: impl FnOnce(
+            &ClientHandshake,
+        ) -> Result<Connection, straumr_base::entropy::EntropyError>,
     ) -> Result<Self, Preparation> {
         let mut request = Zeroizing::default();
         handshake

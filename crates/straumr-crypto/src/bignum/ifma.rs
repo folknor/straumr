@@ -57,10 +57,10 @@ use super::limbs::Limbs;
 use super::montgomery::{inv_mod_2_64, mont_final_sub};
 use super::uint::Limb;
 use crate::cpu::{self, Avx512Ifma};
-use crate::zeroize::{Zeroize, Zeroizing};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::arch::x86_64::*;
+use straumr_base::wipe::{Zeroize, Zeroizing};
 
 /// Digit mask: 52 bits.
 const M52: u64 = (1 << 52) - 1;

@@ -3,7 +3,7 @@
 use crate::hash::Sha256;
 use crate::keys::AnyPublicKey;
 use crate::keys::{PrivateKeyError, PrivateKeyReadOptions};
-use crate::rng::{CryptoRng, OsRng};
+use crate::rng::CryptoRng;
 use crate::rsa::{Error, RsaPolicy, RsaPrivateKey, RsaPublicKey};
 #[cfg(test)]
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
     rsa::{Mgf1Scheme, PssSalt, PssSpec},
 };
 use alloc::vec::Vec;
+use straumr_base::entropy::OsRng;
 
 use crate::signature::{SelfCheck, Signature, SignatureAlgorithm};
 
@@ -198,7 +199,9 @@ mod tests {
         impl CryptoRng for Dry {}
         impl crate::rng::RngCore for Dry {
             fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
-                Err(RngError::Unavailable)
+                Err(RngError::Entropy(
+                    straumr_base::entropy::EntropyError::Unavailable,
+                ))
             }
         }
         let key = rsa_test_key_a();
@@ -206,7 +209,9 @@ mod tests {
         let signer = Ps256Signer::new(key).unwrap();
         assert_eq!(
             signer.sign_with_rng(b"m", &mut Dry),
-            Err(crate::rsa::SignError::Entropy(RngError::Unavailable))
+            Err(crate::rsa::SignError::Entropy(RngError::Entropy(
+                straumr_base::entropy::EntropyError::Unavailable
+            )))
         );
         verifier
             .verify(

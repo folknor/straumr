@@ -10,7 +10,7 @@ repository.workspace = true
 [dev-dependencies]
 log.workspace = true
 futures-lite.workspace = true
-straumr-base.workspace = true
+straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-host.workspace = true
 straumr-diagnostics = { workspace = true, features = ["log"] }

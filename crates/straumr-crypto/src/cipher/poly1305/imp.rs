@@ -1,5 +1,5 @@
 // The limb layout and carry chain follow poly1305-donna via purecrypto (see NOTICE).
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 const M44: u64 = 0x0fff_ffff_ffff;
 const M42: u64 = 0x03ff_ffff_ffff;

@@ -2,7 +2,7 @@
 use super::{RngCore, RngError};
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
-use crate::zeroize::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum DrawError {

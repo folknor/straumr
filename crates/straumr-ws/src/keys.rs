@@ -9,11 +9,9 @@
 use std::{fmt, sync::Arc, vec::Vec};
 
 use straumr_base::base64;
-use straumr_crypto::{
-    Zeroize, Zeroizing,
-    hash::{Digest, Sha1},
-    rng::{EntropySource, RngError},
-};
+use straumr_base::entropy::{EntropyError, EntropySource};
+use straumr_base::wipe::{Zeroize, Zeroizing};
+use straumr_crypto::hash::{Digest, Sha1};
 
 use crate::tuning::OS_BATCH;
 
@@ -114,14 +112,14 @@ impl EncodedNonce {
     }
 }
 
-fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {
+fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), EntropyError> {
     source.try_fill(dest).inspect_err(|_| {
         // It has no connection: a source can be asked before there is one, and by others.
         crate::reports::entropy_unavailable();
     })
 }
 
-pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, RngError> {
+pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, EntropyError> {
     let mut nonce = Nonce::default();
     fill_entropy(source, &mut nonce)?;
     Ok(nonce)
@@ -134,7 +132,7 @@ pub(crate) struct MaskGen {
 }
 
 impl MaskGen {
-    pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, RngError> {
+    pub(crate) fn from_source(source: Arc<dyn EntropySource>) -> Result<Self, EntropyError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = Zeroizing::new(std::vec![0u8; OS_BATCH]);
         fill_entropy(&*source, &mut pool)?;
@@ -163,7 +161,7 @@ impl MaskGen {
     }
 
     /// The next key, or an error when the source fails on a refill.
-    pub(crate) fn next_key(&mut self) -> Result<Mask, RngError> {
+    pub(crate) fn next_key(&mut self) -> Result<Mask, EntropyError> {
         let Self { pool, used, source } = self;
         if *used + WIDTH > pool.len() {
             if pool.len() < OS_BATCH {
@@ -179,9 +177,9 @@ impl MaskGen {
         }
         let spent: &mut Mask = pool
             .get_mut(*used..*used + WIDTH)
-            .ok_or(RngError::Unavailable)?
+            .ok_or(EntropyError::Unavailable)?
             .try_into()
-            .map_err(|_| RngError::Unavailable)?;
+            .map_err(|_| EntropyError::Unavailable)?;
         let key = *spent;
         spent.zeroize();
         *used += WIDTH;
@@ -194,7 +192,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use straumr_crypto::rng::{OsRng, entropy_source};
+    use straumr_base::entropy::{OsRng, entropy_source};
 
     #[test]
     fn test_os_keys_distinct_across_refills() {
@@ -222,7 +220,7 @@ mod tests {
             let call = calls.fetch_add(1, Ordering::Relaxed);
             bytes.fill(call + 1);
             if (1..=2).contains(&call) {
-                Err(RngError::Os(7))
+                Err(EntropyError::Os(7))
             } else {
                 Ok(())
             }
@@ -231,8 +229,8 @@ mod tests {
         for _ in 0..OS_BATCH / 4 {
             assert_eq!(masks.next_key(), Ok([1; 4]));
         }
-        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
-        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
+        assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
+        assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
         assert_eq!(masks.next_key(), Ok([4; 4]));
         // A wiped batch gives none of its keys either.
         masks.wipe();
@@ -248,7 +246,7 @@ mod tests {
             let call = calls.fetch_add(1, Ordering::Relaxed);
             bytes.fill(call + 1);
             if call == 1 {
-                Err(RngError::Os(7))
+                Err(EntropyError::Os(7))
             } else {
                 Ok(())
             }
@@ -256,7 +254,7 @@ mod tests {
         .unwrap();
         assert_eq!(masks.next_key(), Ok([1; 4]));
         masks.release();
-        assert_eq!(masks.next_key(), Err(RngError::Os(7)));
+        assert_eq!(masks.next_key(), Err(EntropyError::Os(7)));
         assert_eq!(masks.next_key(), Ok([3; 4]));
     }
 }

@@ -13,7 +13,7 @@ use crate::{
     work::aside::{Unanswered, aside},
 };
 use std::{ffi::c_void, ptr};
-use straumr_crypto::Zeroizing;
+use straumr_base::wipe::Zeroizing;
 
 use straumr_base::cf::*;
 const SINT32: isize = 3;

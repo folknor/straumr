@@ -6,8 +6,9 @@
 //! refuse: damage never allows a block to be decoded, and never hides one.
 
 use super::{PemError, PemLabel, base64_decode_into, check_base64};
-use crate::zeroize::{SecretBytes, Zeroizing};
+use crate::secret::SecretBytes;
 use alloc::vec::Vec;
+use straumr_base::wipe::Zeroizing;
 
 pub(super) const BEGIN: &str = "-----BEGIN ";
 pub(super) const END: &str = "-----END ";

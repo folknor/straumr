@@ -9,12 +9,10 @@ use std::{
     },
     time::Duration,
 };
+use straumr_base::entropy::{EntropyError, EntropySource};
 use straumr_proxy::{
     LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
-    straumr_crypto::{
-        hash::{Digest, Sha256},
-        rng::{EntropySource, RngError},
-    },
+    straumr_crypto::hash::{Digest, Sha256},
 };
 use straumr_test_support::{Peer, patience};
 use support::*;
@@ -366,7 +364,7 @@ fn halts(c: &ProxyConnector) {
         matches!(
             e.route_error().unwrap(),
             straumr_proxy::RouteError::Handshake(straumr_proxy::HandshakeError::Entropy(
-                RngError::Os(5)
+                EntropyError::Os(5)
             ))
         ),
         "{e:?}"

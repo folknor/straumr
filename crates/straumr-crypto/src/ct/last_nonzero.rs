@@ -2,7 +2,7 @@
 
 use super::barrier::Mask;
 use super::declassify;
-use crate::zeroize::Zeroize;
+use straumr_base::wipe::Zeroize;
 
 /// Released result of scanning for a nonzero byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

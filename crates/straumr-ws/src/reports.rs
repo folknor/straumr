@@ -75,7 +75,7 @@ impl Notice {
         match self {
             Self::Connected(id, report) => straumr_diagnostics::report!(report.event(id)),
             Self::EntropyUnavailable => {
-                straumr_diagnostics::report!(straumr_crypto::telemetry::Event::EntropyUnavailable);
+                straumr_diagnostics::report!(straumr_diagnostics::EntropyEvent::EntropyUnavailable);
             }
         }
     }
@@ -129,7 +129,7 @@ mod deferred {
             match *self {
                 Self::Connected(id, report) => report.event(id).level(),
                 Self::EntropyUnavailable => {
-                    straumr_crypto::telemetry::Event::EntropyUnavailable.level()
+                    straumr_diagnostics::EntropyEvent::EntropyUnavailable.level()
                 }
             }
         }
@@ -224,7 +224,7 @@ mod deferred {
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0],
-            straumr_crypto::telemetry::Event::EntropyUnavailable
+            straumr_diagnostics::EntropyEvent::EntropyUnavailable
         );
         assert_eq!(events[1], Event::WsEntropyUnavailable { connection });
     }
