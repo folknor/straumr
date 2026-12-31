@@ -64,7 +64,7 @@ use path::judge;
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
 /// chain. A program with raised privileges must not take these from whoever starts it.
 /// There it names its files itself, with
-/// [`RootCertStore::add_native_roots_from`](crate::RootCertStore::add_native_roots_from),
+/// [`RootPlan::with_overrides`](crate::RootPlan::with_overrides),
 /// and selects its own trust store. On
 /// Windows and macOS the issuer policy is after the system has accepted, on the path it chose,
 /// and a refusal is final even if another path would have done. The keys of that
@@ -132,7 +132,7 @@ impl SystemTrust {
             Ok(Self(Backend::Platform(Arc::new(machine))))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        Self::built_in(extras, RootCertStore::add_native_roots_reporting)
+        Self::built_in(extras, |store| crate::RootPlan::from_env().load(store))
     }
 
     /// The built-in verifier over what `installed` loads.
@@ -320,7 +320,7 @@ impl SystemTrust {
     pub fn fixture_installed(file: &std::path::Path) -> Self {
         #[cfg(not(any(windows, target_os = "macos")))]
         return Self::built_in(Vec::new(), |store| {
-            store.add_native_roots_from(Some(file), Some(&[]))
+            crate::RootPlan::with_overrides(Some(file), Some(&[])).load(store)
         })
         .unwrap();
         #[cfg(any(windows, target_os = "macos"))]

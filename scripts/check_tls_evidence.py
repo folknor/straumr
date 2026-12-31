@@ -39,7 +39,7 @@ TIMEOUTS = "docs/timeouts-and-errors.md"
 # without commas, `kib` and `size` are of bytes, and `hours` of seconds.
 EVENTS = "crates/straumr-tls/src/telemetry.rs"
 ABANDONED = "crates/straumr-tls/tests/abandoned_checks.rs"
-ROOTS = "crates/straumr-pki/src/roots.rs"
+ROOTS = "crates/straumr-pki/src/roots/installed/load.rs"
 POLICY = "crates/straumr-tls/src/tls/policy.rs"
 WORDING = [
     ("DEFAULT_MIN_RSA_BITS", POLICY, "RSA from {plain} bits, P-256"),

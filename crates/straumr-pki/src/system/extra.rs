@@ -90,7 +90,8 @@ where
 /// Every extra root comes through here, whoever verifies with it. Subject and issuer have
 /// to be the same name, which a `RootCertStore` does not ask of a pin.
 fn parse_extra(input: RootInput<'_>) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
-    input.anchor(Origin::MANUAL, |parsed| {
+    let imposed = Origin::Manual.imposed(input.digest());
+    input.anchor(imposed, |parsed| {
         if !parsed.fields.self_issued() {
             return Err(ExtraRootFault::NotSelfIssued);
         }

@@ -557,7 +557,8 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
     std::fs::write(&bundle, bad.repeat(2)).unwrap();
     let (count, told) = straumr_test_support::observed(|| {
         let mut roots = straumr_pki::RootCertStore::new();
-        let report = roots.add_native_roots_from(Some(&bundle), Some(&[]));
+        let report =
+            straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut roots);
         report.skipped().len()
     });
     assert_eq!(count, 2);
@@ -586,20 +587,21 @@ fn installed_roots_report_duplicates_and_rollback() {
     store.add_pem(&pem).unwrap();
     std::fs::write(&bundle, "").unwrap();
     assert!(
-        store
-            .add_native_roots_from(Some(&bundle), Some(&[]))
+        straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[]))
+            .load(&mut store)
             .outcome()
             .is_err()
     );
     std::fs::write(&bundle, &pem).unwrap();
-    let duplicate = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    let duplicate =
+        straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
     assert_eq!((duplicate.accepted(), duplicate.outcome().unwrap()), (1, 0));
     std::fs::write(
         &bundle,
         format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
     )
     .unwrap();
-    let mixed = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    let mixed = straumr_pki::RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
     assert_eq!(
         (
             mixed.accepted(),
@@ -608,8 +610,11 @@ fn installed_roots_report_duplicates_and_rollback() {
         ),
         (1, 1, 0)
     );
-    let failed =
-        store.add_native_roots_from(Some(&bundle), Some(&[scratch.path().join("missing")]));
+    let failed = straumr_pki::RootPlan::with_overrides(
+        Some(&bundle),
+        Some(&[scratch.path().join("missing")]),
+    )
+    .load(&mut store);
     assert!(failed.outcome().is_err());
     assert_eq!(
         (failed.loaded(), failed.accepted(), failed.rolled_back()),

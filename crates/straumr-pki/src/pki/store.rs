@@ -2,6 +2,7 @@
 
 use super::error::{CertificateReason, StoreError};
 use super::keys::IssuerKey;
+use super::origin::Origin;
 use crate::pki::profile::CaRole;
 use crate::x509::cert::{CaConstraints, CertificateRef};
 use crate::x509::{Certificate, KeyUsage, NameConstraints};
@@ -55,22 +56,6 @@ pub(crate) struct RootInput<'a> {
     digest: CertSha256,
 }
 
-/// The source of an anchor determines its grant from the certificate fingerprint.
-pub(crate) struct Origin(fn(CertSha256) -> Option<NameConstraints>);
-impl Origin {
-    pub(crate) const MANUAL: Self = Self(|_| None);
-    #[cfg(any(
-        feature = "native-roots",
-        feature = "system-trust",
-        feature = "webpki-roots"
-    ))]
-    pub(crate) const BUNDLE: Self = Self(crate::roots::imposed_names);
-
-    fn grant(self, digest: CertSha256) -> Option<NameConstraints> {
-        (self.0)(digest)
-    }
-}
-
 /// How adding one root changed trust.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Admission {
@@ -94,9 +79,10 @@ impl<'a> RootInput<'a> {
         self.digest
     }
 
+    /// `imposed` is what its [`Origin`] says of it.
     pub(crate) fn anchor<T, E: From<StoreError>>(
         self,
-        origin: Origin,
+        imposed: Option<NameConstraints>,
         inspect: impl FnOnce(&CertificateRef<'_>) -> Result<T, E>,
     ) -> Result<(TrustAnchor, T), E> {
         use crate::x509::cert::AdmissionError;
@@ -105,10 +91,7 @@ impl<'a> RootInput<'a> {
             error => StoreError::Certificate(error.x509()),
         })?;
         let value = inspect(&parsed)?;
-        Ok((
-            TrustAnchor::new(parsed, self.digest, origin.grant(self.digest))?,
-            value,
-        ))
+        Ok((TrustAnchor::new(parsed, self.digest, imposed)?, value))
     }
 }
 
@@ -293,7 +276,7 @@ impl RootCertStore {
     /// [`StoreError`] distinguishes invalid certificates, unsupported critical
     /// extensions and key usages that the kind of key rules out.
     pub fn add_der(&mut self, der: impl AsRef<[u8]>) -> Result<Admission, StoreError> {
-        self.admit(der.as_ref(), Origin::MANUAL)
+        self.admit(der.as_ref(), Origin::Manual)
     }
 
     /// Adds a PEM root with the same trust and outcome as [`Self::add_der`].
@@ -303,17 +286,27 @@ impl RootCertStore {
         self.add_der(cert.to_der())
     }
 
-    /// Probe before parsing so that repeated roots never decode their keys twice.
     pub(crate) fn admit(&mut self, der: &[u8], origin: Origin) -> Result<Admission, StoreError> {
         let input = RootInput::new(der);
+        let imposed = origin.imposed(input.digest);
+        self.admit_within(input, imposed)
+    }
+
+    /// Probe before parsing so that repeated roots never decode their keys twice.
+    fn admit_within(
+        &mut self,
+        input: RootInput<'_>,
+        imposed: Option<NameConstraints>,
+    ) -> Result<Admission, StoreError> {
         if let Some(&index) = self.anchors.by_fingerprint.get(&input.digest) {
-            return Ok(self.merge(index, origin.grant(input.digest).is_none()));
+            return Ok(self.merge(index, imposed.is_none()));
         }
-        self.insert(input.anchor::<_, StoreError>(origin, |_| Ok(()))?.0);
+        self.insert(input.anchor::<_, StoreError>(imposed, |_| Ok(()))?.0);
         Ok(Admission::Inserted)
     }
 
-    /// Grants combine by union. A limited grant cannot narrow existing authority.
+    /// Grants combine by union. A limited grant cannot narrow existing authority. Two limited
+    /// ones for the same certificate are the same, since [`Origin`] has one rule for all bundles.
     fn merge(&mut self, index: usize, unrestricted: bool) -> Admission {
         if unrestricted && self.anchors.list[index].imposed.is_some() {
             Arc::make_mut(&mut self.anchors).list[index].imposed = None;
@@ -512,14 +505,12 @@ mod tests {
             ]
         };
         let imposed = || {
-            Origin(|_| {
-                Some(NameConstraints {
-                    permitted: NameSubtrees {
-                        dns: alloc::vec![DnsSubtree::from(".tr")],
-                        ..NameSubtrees::default()
-                    },
-                    ..NameConstraints::default()
-                })
+            Some(NameConstraints {
+                permitted: NameSubtrees {
+                    dns: alloc::vec![DnsSubtree::from(".tr")],
+                    ..NameSubtrees::default()
+                },
+                ..NameConstraints::default()
             })
         };
         // The root's own constraint permits what follows, or a part of it.
@@ -586,11 +577,18 @@ mod tests {
             };
             let der = root.to_der();
             let mut limited = RootCertStore::new();
-            assert_eq!(limited.admit(der, imposed()).unwrap(), Admission::Inserted);
+            assert_eq!(
+                limited
+                    .admit_within(RootInput::new(der), imposed())
+                    .unwrap(),
+                Admission::Inserted
+            );
             let before = limited.clone();
             // Once more with the limit changes nothing.
             assert_eq!(
-                limited.admit(der, imposed()).unwrap(),
+                limited
+                    .admit_within(RootInput::new(der), imposed())
+                    .unwrap(),
                 Admission::AlreadyGranted
             );
             let mut last = limited.clone();
@@ -601,7 +599,7 @@ mod tests {
             let mut first = RootCertStore::new();
             assert_eq!(first.add_der(der).unwrap(), Admission::Inserted);
             assert_eq!(
-                first.admit(der, imposed()).unwrap(),
+                first.admit_within(RootInput::new(der), imposed()).unwrap(),
                 Admission::AlreadyGranted
             );
             for (store, is_limited) in [

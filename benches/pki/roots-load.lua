@@ -4,7 +4,7 @@
 -- --source:
 --   bundled    the Mozilla roots compiled into the crate, with add_webpki_roots.
 --              RootCertStore::mozilla() does this on its first call
---   pem        a file with 120 roots, with add_native_roots_from
+--   pem        a file with 120 roots, with a RootPlan
 --   directory  the same 120, a file each, named as c_rehash does. Setup writes
 --              them to the scratch directory. That call also wants a bundle file
 --              named, or it reads the system's, so it gets the first of them: one

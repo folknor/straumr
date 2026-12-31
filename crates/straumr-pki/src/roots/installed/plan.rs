@@ -1,67 +1,5 @@
-use super::Certificates;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootLimit {
-    Entries,
-    Bytes,
-    Certificates,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootRequirement {
-    /// One usable certificate anywhere in the selection suffices.
-    Aggregate,
-    /// Also require one from each explicitly named file and directory.
-    EachNamed,
-}
-
-#[derive(Clone, Copy)]
-struct Budget {
-    entries: usize,
-    bytes: u64,
-    certificates: usize,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        use crate::x509::limits::*;
-        Self {
-            entries: ROOT_LOAD_ENTRIES,
-            bytes: ROOT_LOAD_BYTES,
-            certificates: ROOT_LOAD_CERTIFICATES,
-        }
-    }
-}
-
-impl NativeRoots {
-    #[cfg(all(test, feature = "system-trust", not(any(windows, target_os = "macos"))))]
-    pub(crate) fn record_unreadable_files(&mut self, path: &Path, count: usize) {
-        for _ in 0..count {
-            self.skip(path, None, SkipReason::NotAFile);
-        }
-    }
-    fn skip(&mut self, path: &Path, index: Option<crate::PemIndex>, reason: SkipReason) {
-        match reason {
-            SkipReason::Io(_)
-            | SkipReason::NotAFile
-            | SkipReason::NoHashedFiles
-            | SkipReason::TooLarge { .. } => self.summary.unreadable += 1,
-            SkipReason::Refused(_) => self.summary.refused += 1,
-            _ => self.summary.malformed += 1,
-        }
-        if self.skipped.len() < crate::x509::limits::ROOT_LOAD_DETAILS {
-            self.skipped.push(Skipped {
-                path: path.to_path_buf(),
-                index,
-                reason,
-            });
-        }
-    }
-}
-
-use super::{LoadStop, NativeRoots, RootCertStore, RootSetting, SkipReason, Skipped};
-use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
-use alloc::{borrow::Cow, sync::Arc, vec::Vec};
+//! Where installed roots are looked for. Nothing here opens a file.
+use alloc::{borrow::Cow, vec::Vec};
 use std::{
     ffi::{OsStr, OsString},
     io::ErrorKind,
@@ -69,6 +7,12 @@ use std::{
 };
 
 pub(super) const HAS_KNOWN_LOCATIONS: bool = cfg!(unix);
+/// What there is to say where no source exists.
+pub(in crate::roots) const NOT_INSTALLED: &str = if HAS_KNOWN_LOCATIONS {
+    "no root certificate bundle or directory installed"
+} else {
+    "no known root file locations on this platform"
+};
 pub(super) const ENV_FILE: &str = "SSL_CERT_FILE";
 pub(super) const ENV_DIR: &str = "SSL_CERT_DIR";
 
@@ -112,7 +56,7 @@ const UNIX_DIRS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Selection<T> {
+pub(super) enum Selection<T> {
     Usual(Vec<PathBuf>),
     Environment(T),
     Supplied(T),
@@ -123,8 +67,8 @@ enum Selection<T> {
 /// without opening a file. Loading the plan again reads the files again.
 #[derive(Clone)]
 pub struct RootPlan {
-    files: Selection<PathBuf>,
-    dirs: Selection<Vec<PathBuf>>,
+    pub(super) files: Selection<PathBuf>,
+    pub(super) dirs: Selection<Vec<PathBuf>>,
 }
 
 impl core::fmt::Debug for RootPlan {
@@ -211,37 +155,40 @@ impl RootPlan {
         Ok(self)
     }
 
-    /// Load this selection into a store. Resolve relative paths with
-    /// [Self::relative_to] first to keep them fixed across reloads.
-    pub fn load_with(
-        &self,
-        store: &mut RootCertStore,
-        requirement: RootRequirement,
-    ) -> NativeRoots {
-        transaction::run(store, self, requirement, Budget::default())
-    }
-
-    /// Require a usable certificate anywhere in the selection.
-    pub fn load(&self, store: &mut RootCertStore) -> NativeRoots {
-        load(store, self)
+    /// The plan with absolute paths alone, by the current directory if one is relative.
+    pub(super) fn pinned(&self) -> std::io::Result<Cow<'_, Self>> {
+        let mut paths = self.files().iter().chain(self.directories());
+        if paths.all(|path| path.is_absolute()) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let base = std::env::current_dir()?;
+        self.clone().relative_to(&base).map(Cow::Owned)
     }
 }
 
 /// The directories in a value of `SSL_CERT_DIR`. An empty entry, as before a
 /// variable that was not set, names none.
-fn listed_dirs(value: &OsStr) -> Vec<PathBuf> {
+pub(super) fn listed_dirs(value: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(value)
         .filter(|dir| !dir.as_os_str().is_empty())
         .collect()
 }
 
 impl RootPlan {
-    /// Read the two environment variables once, falling back independently.
+    /// Read the two environment variables once, falling back independently:
+    /// `SSL_CERT_FILE` for the bundle, and `SSL_CERT_DIR` for the hashed directories
+    /// (separated as in `PATH`: by `:`, on Windows by `;`). An empty entry of the latter
+    /// names no directory.
+    ///
+    /// Unlike OpenSSL, this heeds the two variables in a program with raised
+    /// privileges (setuid) as well, where whoever starts it says with them whom
+    /// it trusts. Such a program names its sources itself, with
+    /// [`with_overrides`](Self::with_overrides).
     pub fn from_env() -> Self {
         Self::resolve(|name| std::env::var_os(name))
     }
 
-    fn resolve(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+    pub(super) fn resolve(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         let var = |name| lookup(name).filter(|v| !v.is_empty());
         let file = var(ENV_FILE).map(PathBuf::from);
         let dirs = var(ENV_DIR).map(|dirs| listed_dirs(&dirs));
@@ -259,6 +206,7 @@ impl RootPlan {
 
     /// Choose explicit locations without consulting the environment.
     /// Each omitted override selects the platform defaults independently.
+    /// An empty slice of directories disables their loading.
     pub fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
         Self {
             files: file.map_or_else(
@@ -273,39 +221,16 @@ impl RootPlan {
     }
 }
 
-/// [`load`], where a system without any place to look has nothing to add
-/// and nothing missing. That is decided by the sources, not by what was
-/// read: places that turn out empty are a broken installation.
-#[cfg(any(feature = "native-roots", test))]
-pub(super) fn add_if_expected(
-    store: &mut RootCertStore,
-    sources: &RootPlan,
-) -> Result<(), super::RootsError> {
-    if sources.files().is_empty() && sources.directories().is_empty() {
-        return Ok(());
-    }
-    load(store, sources).outcome().map(|_| ())
+/// Which setting named a source of roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RootSetting {
+    /// The environment variable `SSL_CERT_FILE`.
+    EnvFile,
+    /// The environment variable `SSL_CERT_DIR`.
+    EnvDirs,
+    /// The file handed to [`RootPlan::with_overrides`].
+    File,
+    /// The directories handed to it.
+    Dirs,
 }
-
-mod file;
-mod transaction;
-#[cfg(test)]
-use file::{add_file, read_root_file};
-#[cfg(all(test, unix))]
-use file::{open_root, read_with};
-pub(super) use transaction::load;
-
-/// `c_rehash` names: eight hex digits, a dot, a decimal counter. An `r`
-/// after the dot names a CRL, which is no root.
-fn hashed(name: &str) -> bool {
-    let Some((hash, n)) = name.split_once('.') else {
-        return false;
-    };
-    hash.len() == 8
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(test)]
-mod tests;

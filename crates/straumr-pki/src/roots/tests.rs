@@ -1,5 +1,7 @@
-use super::{PemError, PemLabel, PemRootsError, StoreError};
+use super::PemRootsError;
+use crate::StoreError;
 use crate::test_dates::validity;
+use straumr_crypto::der::{PemError, PemLabel};
 
 /// A fresh self-signed certificate, a new key every call.
 pub(super) fn pem() -> alloc::string::String {
@@ -35,11 +37,11 @@ fn a_text_of_roots_is_added_with_a_report() {
         let file = scratch.path().join("bundle");
         std::fs::write(&file, &text).unwrap();
         let mut native = super::RootCertStore::new();
-        let installed = native.add_native_roots_from(Some(&file), Some(&[]));
-        assert_eq!((installed.accepted, installed.outcome().unwrap()), (3, 2));
+        let installed = super::RootPlan::with_overrides(Some(&file), Some(&[])).load(&mut native);
+        assert_eq!((installed.accepted(), installed.outcome().unwrap()), (3, 2));
         assert!(
             installed
-                .skipped
+                .skipped()
                 .iter()
                 .map(|skip| skip.index)
                 .eq(indices.iter().copied().map(Some))
@@ -76,11 +78,12 @@ fn a_text_of_roots_is_added_with_a_report() {
 #[cfg(feature = "webpki-roots")]
 #[test]
 fn a_root_that_is_added_by_hand_loses_the_limit_of_mozilla() {
+    use crate::{CertSha256, pki::Origin};
     let mut store = super::RootCertStore::mozilla();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
     let limited = roots
         .map(AsRef::<[u8]>::as_ref)
-        .find(|der| super::imposed_names(super::CertSha256::of_der(der)).is_some())
+        .find(|der| Origin::Bundle.imposed(CertSha256::of_der(der)).is_some())
         .unwrap();
     let text = straumr_crypto::der::pem_encode(PemLabel::Certificate, limited);
     let subject = crate::x509::Certificate::decode_checked(limited)
@@ -123,7 +126,7 @@ fn mozilla_bundle() {
     let mut expected = REFUSED.to_vec();
     for root in &report.skipped {
         let why = why(&root.reason);
-        let print = format!("{}", super::CertSha256::of_der(root.der));
+        let print = format!("{}", crate::CertSha256::of_der(root.der));
         let known = expected
             .iter()
             .position(|expected| *expected == (print.as_str(), why.as_str()));
@@ -150,14 +153,11 @@ fn mozilla_bundle() {
 
 /// `webpki-roots` publishes the same roots with the name constraints that Mozilla
 /// imposes on some, which no certificate says. A new one there, or one that is
-/// lifted, fails here. Mend `imposed_names`.
+/// lifted, fails here. Mend `mozilla_names`.
 #[cfg(feature = "webpki-roots")]
 #[test]
 fn bundled_roots_have_the_constraints_of_mozilla() {
-    use crate::{
-        pki::{Origin, RootInput},
-        x509::NameConstraints,
-    };
+    use crate::{pki::RootInput, x509::NameConstraints};
     use alloc::{collections::BTreeMap, vec::Vec};
     use straumr_crypto::der::encode_sequence;
     // By subject and key, as often as there are certificates for them.
@@ -178,7 +178,7 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
     let mut constrained = 0;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         let (bare, ()) = RootInput::new(der)
-            .anchor::<_, crate::StoreError>(Origin::MANUAL, |_| Ok(()))
+            .anchor::<_, crate::StoreError>(None, |_| Ok(()))
             .unwrap();
         let loaded = store
             .anchors_with_subject(bare.subject_der.borrow())
@@ -257,8 +257,9 @@ fn configured_includes_the_named_bundle() {
     let file = straumr_test_support::TEST_ROOT;
     let test = "roots::tests::configured_includes_the_named_bundle";
     straumr_test_support::with_bundle(test, file.as_ref(), || {
-        let native = super::RootCertStore::native().unwrap(); // machine trust
-        assert_eq!(native.len(), 1);
+        let mut native = super::RootCertStore::new();
+        let plan = super::RootPlan::from_env(); // machine trust
+        assert_eq!(plan.load(&mut native).outcome().unwrap(), 1);
         let mut union = super::RootCertStore::configured().unwrap(); // machine trust
         #[cfg(feature = "webpki-roots")]
         let bundled = super::RootCertStore::mozilla().len();
@@ -304,6 +305,7 @@ fn configured_requires_the_named_bundle() {
 #[ignore = "reads the trusted roots of the host"]
 fn native_bundle() {
     let mut store = super::RootCertStore::new();
-    let loaded = store.add_native_roots().unwrap(); // machine trust
+    let plan = super::RootPlan::from_env(); // machine trust
+    let loaded = plan.load(&mut store).outcome().unwrap();
     assert!(loaded > 0, "loaded {loaded} native certificates");
 }

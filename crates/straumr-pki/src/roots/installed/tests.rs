@@ -1,9 +1,35 @@
+use super::load::{Budget, Failure, decode, hashed, open_root, read, run};
+use super::plan::{ENV_DIR, ENV_FILE, HAS_KNOWN_LOCATIONS, Selection, listed_dirs};
+use super::report::Place;
 use super::*;
-use crate::roots::RootsError;
 use crate::roots::tests::pem;
 use crate::test_dates::validity;
-use alloc::string::ToString;
+use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
+use crate::{RootCertStore, RootsError};
+use alloc::{string::ToString, vec::Vec};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use straumr_crypto::der::PemError;
+
+fn read_with(
+    path: &Path,
+    limit: u64,
+    open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> Result<Vec<u8>, SkipReason> {
+    read(path, limit, &mut Budget::default(), open).map_err(|failure| match failure {
+        Failure::Entry(reason) => reason,
+        Failure::Stop(_) => panic!("test exceeds aggregate limit"),
+    })
+}
+
+fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {
+    read_with(path, limit, open_root)
+}
+
+fn add_file(store: &mut RootCertStore, report: &mut NativeRoots, path: &Path, bytes: &[u8]) {
+    let left = &mut Budget::default();
+    decode(store, report, left, Place::Bundle, path, bytes).unwrap();
+}
 
 #[test]
 fn aborted_load_reports_all_skips_once() {
@@ -13,12 +39,13 @@ fn aborted_load_reports_all_skips_once() {
     let scratch = straumr_test_support::Scratch::new("aborted-roots");
     let missing = scratch.path().join("missing");
     let mut store = RootCertStore::new();
-    let (report, events) = observed(|| store.add_native_roots_from(Some(&missing), Some(&[])));
+    let (report, events) =
+        observed(|| RootPlan::with_overrides(Some(&missing), Some(&[])).load(&mut store));
     assert!(matches!(
         report.stopped(),
         Some(LoadStop::Unreadable { .. })
     ));
-    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped().len(), 1);
     assert_eq!(
         events,
         [PkiInstalledRootsSkipped {
@@ -35,14 +62,14 @@ fn aborted_load_reports_all_skips_once() {
     let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     std::fs::write(&bundle, pem() + bad).unwrap();
     let (report, events) =
-        observed(|| store.add_native_roots_from(Some(&bundle), Some(&[missing])));
+        observed(|| RootPlan::with_overrides(Some(&bundle), Some(&[missing])).load(&mut store));
     assert!(matches!(
         report.stopped(),
         Some(LoadStop::Unreadable { .. })
     ));
     assert_eq!(report.loaded(), 0);
     assert!(store.is_empty());
-    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(report.skipped().len(), 2);
     assert_eq!(
         events,
         [PkiInstalledRootsSkipped {
@@ -65,13 +92,14 @@ fn explicitly_named_directory_needs_hash_names() {
     let bundle = dir.join("corp-ca.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+    let report =
+        RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()])).load(&mut store);
     assert_eq!(report.loaded(), 1);
-    assert_eq!(report.skipped.len(), 1);
-    assert_eq!(report.skipped[0].path, dir);
-    assert_eq!(report.skipped[0].index, None);
+    assert_eq!(report.skipped().len(), 1);
+    assert_eq!(report.skipped()[0].path, dir);
+    assert_eq!(report.skipped()[0].index, None);
     assert!(matches!(
-        report.skipped[0].reason,
+        report.skipped()[0].reason,
         SkipReason::NoHashedFiles
     ));
 }
@@ -113,12 +141,12 @@ fn skips_and_reports() {
         dirs: Selection::Usual(alloc::vec![hashed_dir.clone(), dir.join("nowhere")]),
     };
     let mut store = RootCertStore::new();
-    let report = load(&mut store, &sources);
+    let report = sources.load(&mut store);
     assert_eq!(report.loaded(), 2, "{report:?}");
     assert_eq!(store.len(), 2);
-    assert_eq!(report.sources, [bundle.clone(), hashed_dir.clone()]);
+    assert_eq!(report.sources(), [bundle.clone(), hashed_dir.clone()]);
     let skipped: Vec<_> = report
-        .skipped
+        .skipped()
         .iter()
         .map(|s| (s.path.clone(), s.index))
         .collect();
@@ -144,8 +172,8 @@ fn an_installed_root_has_the_constraint_of_mozilla() {
         .collect();
     std::fs::write(&bundle, pem).unwrap();
     let mut store = RootCertStore::new();
-    store
-        .add_native_roots_from(Some(&bundle), Some(&[]))
+    RootPlan::with_overrides(Some(&bundle), Some(&[]))
+        .load(&mut store)
         .into_result()
         .unwrap();
     let bundled = RootCertStore::mozilla();
@@ -173,9 +201,10 @@ fn a_dangling_hash_link_reports_the_read_error() {
     let bundle = dir.join("bundle.pem");
     std::fs::write(&bundle, pem()).unwrap();
     let mut store = RootCertStore::new();
-    let report = store.add_native_roots_from(Some(&bundle), Some(&[dir.to_path_buf()]));
+    let report =
+        RootPlan::with_overrides(Some(&bundle), Some(&[dir.to_path_buf()])).load(&mut store);
     assert_eq!(report.loaded(), 1);
-    let [skipped] = &report.skipped[..] else {
+    let [skipped] = report.skipped() else {
         panic!("{report:?}");
     };
     assert_eq!(skipped.path, link);
@@ -191,15 +220,15 @@ fn an_installed_root_already_in_the_store_is_usable_once() {
     let mut store = RootCertStore::new();
     store.add_pem(&root).unwrap();
     std::fs::write(&bundle, &root).unwrap();
-    let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
-    assert!(report.skipped.is_empty());
+    let report = RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
+    assert!(report.skipped().is_empty());
     assert_eq!(report.outcome().unwrap(), 0);
     assert_eq!((report.accepted(), report.rolled_back()), (1, 0));
     assert_eq!(store.len(), 1);
 
     // A different certificate with the very same subject still counts.
     std::fs::write(&bundle, alloc::format!("{root}{}", pem())).unwrap();
-    let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    let report = RootPlan::with_overrides(Some(&bundle), Some(&[])).load(&mut store);
     assert_eq!(report.into_result().unwrap(), 1);
     assert_eq!(store.len(), 2);
 }
@@ -228,7 +257,7 @@ fn a_broken_block_does_not_consume_the_next_certificate() {
     ] {
         let report = read_bundle(&bundle);
         assert_eq!(report.loaded(), loaded);
-        let [skipped] = &report.skipped[..] else {
+        let [skipped] = report.skipped() else {
             panic!("{report:?}");
         };
         assert_eq!(skipped.index, Some(crate::PemIndex(index)));
@@ -238,7 +267,7 @@ fn a_broken_block_does_not_consume_the_next_certificate() {
     for prefix in ["", broken] {
         let report = read_bundle(&alloc::format!("{prefix}# {good}"));
         assert_eq!(report.loaded(), 0);
-        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped().len(), 1);
     }
 }
 
@@ -248,7 +277,7 @@ fn a_block_can_follow_another_in_its_line() {
     let (first, second) = (pem(), pem());
     let report = read_bundle(&[first.trim_end(), &second].concat());
     assert_eq!(report.loaded(), 2, "{report:?}");
-    assert!(report.skipped.is_empty());
+    assert!(report.skipped().is_empty());
 }
 
 /// The comments of a bundle are of no concern, and neither is their encoding.
@@ -269,7 +298,7 @@ fn text_that_is_not_utf8_costs_no_certificate() {
     let bundle = [latin1, first.as_bytes(), latin1, second.as_bytes()].concat();
     let report = read(&bundle);
     assert_eq!(report.loaded(), 2, "{report:?}");
-    assert!(report.skipped.is_empty());
+    assert!(report.skipped().is_empty());
 
     // Inside a certificate it does count.
     let broken = first.replace("MI", "??").into_bytes();
@@ -277,12 +306,12 @@ fn text_that_is_not_utf8_costs_no_certificate() {
     let report = read(&broken.collect::<Vec<_>>());
     assert_eq!(report.loaded(), 0);
     assert!(matches!(
-        report.skipped[0].reason,
+        report.skipped()[0].reason,
         SkipReason::Pem(PemError::Base64)
     ));
     for (bytes, text) in [(latin1, false), (&b"# nothing"[..], true)] {
         let report = read(bytes);
-        let [skipped] = &report.skipped[..] else {
+        let [skipped] = report.skipped() else {
             panic!("{report:?}");
         };
         assert_eq!(matches!(skipped.reason, SkipReason::NoCertificate), text);
@@ -304,9 +333,9 @@ fn text_can_begin_with_the_digit_0_and_der_is_never_text() {
         assert_eq!(store.len(), report.loaded());
         let loaded = report.loaded();
         let skipped = report
-            .skipped
-            .into_iter()
-            .map(|s| (s.index.map(|i| i.0), s.reason));
+            .skipped()
+            .iter()
+            .map(|s| (s.index.map(|i| i.0), s.reason.clone()));
         (loaded, skipped.collect::<Vec<_>>())
     };
     let good = pem();
@@ -406,7 +435,8 @@ fn root_file_limits() {
         ));
     }
     let sources = RootPlan::with_overrides(Some(&path), Some(&[]));
-    let error = load(&mut RootCertStore::new(), &sources)
+    let error = sources
+        .load(&mut RootCertStore::new())
         .into_result()
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
@@ -431,8 +461,8 @@ fn each_refused_root_is_reported_where_it_was_found() {
         straumr_crypto::der::pem_encode(straumr_crypto::der::PemLabel::Certificate, &[0x30, 0]);
     let report = read_bundle(&bad.repeat(2));
     assert_eq!(report.loaded(), 0);
-    assert_eq!(report.skipped.len(), 2);
-    for (index, skipped) in report.skipped.iter().enumerate() {
+    assert_eq!(report.skipped().len(), 2);
+    for (index, skipped) in report.skipped().iter().enumerate() {
         assert_eq!(skipped.index, Some(crate::PemIndex(index)));
         assert!(matches!(skipped.reason, SkipReason::Refused(_)));
     }
@@ -449,7 +479,7 @@ fn named_directory_missing_rolls_back_bundle() {
         dirs: Selection::Supplied(alloc::vec![dir.path().to_path_buf(), missing.clone()]),
     };
     let mut store = RootCertStore::new();
-    let report = load(&mut store, &sources);
+    let report = sources.load(&mut store);
     assert_eq!(
         (report.accepted(), report.loaded(), report.rolled_back()),
         (0, 0, 1)
@@ -516,7 +546,7 @@ fn native_roots_are_left_out_only_with_nowhere_to_look() {
     ] {
         let mut store = RootCertStore::new();
         store.add_pem(&pem()).unwrap();
-        let result = add_if_expected(&mut store, sources);
+        let result = sources.load_if_expected(&mut store);
         assert_eq!(
             result.map(|()| store.len() - 1).map_err(|e| e.kind()),
             expected
@@ -526,7 +556,7 @@ fn native_roots_are_left_out_only_with_nowhere_to_look() {
         }
     }
     // Asked for alone they are never left out.
-    let alone = load(&mut RootCertStore::new(), &nowhere).into_result();
+    let alone = nowhere.load(&mut RootCertStore::new()).into_result();
     assert_eq!(alone.unwrap_err().kind(), ErrorKind::NotFound);
 }
 
@@ -563,7 +593,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
     let file = scratch.path().join("roots.pem");
     std::fs::write(&file, known.to_pem()).unwrap();
     let mut roots = RootCertStore::new();
-    let report = roots.add_native_roots_from(Some(&file), Some(&[]));
+    let report = RootPlan::with_overrides(Some(&file), Some(&[])).load(&mut roots);
     assert_eq!((report.into_result().unwrap(), roots.len()), (1, 1));
     let policy = crate::CertificatePolicy::new(roots);
     let now = Time::fixture();
@@ -576,7 +606,7 @@ fn a_named_file_is_all_that_is_trusted_on_every_system() {
 
     let absent = scratch.path().join("absent.pem");
     let mut roots = RootCertStore::new();
-    let report = roots.add_native_roots_from(Some(&absent), Some(&[]));
+    let report = RootPlan::with_overrides(Some(&absent), Some(&[])).load(&mut roots);
     let error = report.into_result().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
     assert!(roots.is_empty());
@@ -592,9 +622,9 @@ fn named_file_missing() {
     };
     std::fs::write(dir.path().join("00000000.0"), pem()).unwrap();
     let mut store = RootCertStore::new();
-    let report = load(&mut store, &sources);
+    let report = sources.load(&mut store);
     assert_eq!(store.len(), 0);
-    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped().len(), 1);
     let e = report.into_result().unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
     assert!(e.to_string().contains("given file"), "{e}");
@@ -620,8 +650,8 @@ fn an_unusable_named_file_says_why() {
             },
             dirs: Selection::Disabled,
         };
-        let report = load(&mut RootCertStore::new(), &sources);
-        assert!(matches!(report.skipped[0].reason, SkipReason::NotAFile));
+        let report = sources.load(&mut RootCertStore::new());
+        assert!(matches!(report.skipped()[0].reason, SkipReason::NotAFile));
         let error = report.into_result().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         let RootsError::Stopped {
@@ -650,9 +680,9 @@ fn a_parse_error_does_not_hide_the_first_read_error() {
         ..RootPlan::with_overrides(Some(&bundle), None)
     };
     let system = std::fs::read_dir(&bundle).unwrap_err();
-    let report = load(&mut RootCertStore::new(), &sources);
+    let report = sources.load(&mut RootCertStore::new());
     assert!(matches!(
-        report.skipped[0].reason,
+        report.skipped()[0].reason,
         SkipReason::NoCertificate
     ));
     let error = report.into_result().unwrap_err();
@@ -678,7 +708,8 @@ fn an_unreadable_usual_place_is_not_called_missing() {
         ]),
         ..RootPlan::with_overrides(None, Some(&[]))
     };
-    let error = load(&mut RootCertStore::new(), &sources)
+    let error = sources
+        .load(&mut RootCertStore::new())
         .into_result()
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
@@ -701,8 +732,8 @@ fn nothing_from_a_file_is_quoted() {
     let body = alloc::format!("-----BEGIN {label}-----\nAA==\n-----END {label}-----\n");
     std::fs::write(&file, body).unwrap();
     let sources = RootPlan::with_overrides(Some(&file), Some(&[]));
-    let report = load(&mut RootCertStore::new(), &sources);
-    let skipped = &report.skipped[0];
+    let report = sources.load(&mut RootCertStore::new());
+    let skipped = &report.skipped()[0];
     let other = PemError::OtherLabel { found: None };
     assert!(matches!(skipped.reason, SkipReason::Pem(cause) if cause == other));
     assert_eq!(skipped.index, Some(crate::PemIndex(0)));
@@ -733,7 +764,8 @@ fn an_empty_directory_holds_no_usable_root() {
                 Selection::Usual(alloc::vec![dir.path().to_path_buf()])
             },
         };
-        let error = load(&mut RootCertStore::new(), &sources)
+        let error = sources
+            .load(&mut RootCertStore::new())
             .into_result()
             .unwrap_err();
         let cause = cause(&error);
@@ -854,12 +886,12 @@ fn aggregate_limits_roll_back_after_a_good_bundle() {
         ),
     ] {
         let mut store = RootCertStore::new();
-        let out = transaction::run(&mut store, &plan, RootRequirement::Aggregate, budget);
-        assert!(matches!(out.stopped,Some(LoadStop::Limit(got)) if got==limit));
+        let out = run(&mut store, &plan, RootRequirement::Aggregate, budget);
+        assert!(matches!(out.stopped(),Some(LoadStop::Limit(got)) if *got==limit));
         assert!(store.is_empty() && out.outcome().is_err());
         assert_eq!((out.rolled_back(), out.accepted(), out.loaded()), (1, 0, 0));
     }
-    let out = transaction::run(
+    let out = run(
         &mut RootCertStore::new(),
         &plan,
         RootRequirement::EachNamed,
@@ -882,18 +914,18 @@ fn named_sources_can_be_required_and_failure_samples_are_bounded() {
     let mut store = RootCertStore::new();
     let plan = RootPlan::with_overrides(Some(&bad), Some(&[dir.to_path_buf()]));
     let out = plan.load_with(&mut store, RootRequirement::EachNamed);
-    assert!(matches!(out.stopped, Some(LoadStop::Required { .. })));
+    assert!(matches!(out.stopped(), Some(LoadStop::Required { .. })));
     assert!(store.is_empty());
     let out = plan.load(&mut store);
     assert_eq!(out.outcome().unwrap(), 1);
     assert_eq!(out.skipped_count(), count);
-    assert_eq!(out.skipped.len(), crate::x509::limits::ROOT_LOAD_DETAILS);
+    assert_eq!(out.skipped().len(), crate::x509::limits::ROOT_LOAD_DETAILS);
     assert_eq!((out.summary().bundle, out.summary().directories), (0, 1));
     let usual = RootPlan {
         files: Selection::Usual(alloc::vec![bad, good]),
         dirs: Selection::Disabled,
     };
     let out = usual.load(&mut RootCertStore::new());
-    assert_eq!(out.sources.len(), 1);
+    assert_eq!(out.sources().len(), 1);
     assert!(out.outcome().is_err());
 }

@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_pki::RootCertStore;
 use straumr_pki::x509::{CertSigner, Certificate};
+use straumr_pki::{RootCertStore, RootPlan};
 
 /// Where `roots-load` takes the roots from.
 enum Source {
@@ -38,14 +38,14 @@ impl Source {
                 let skipped = store.add_webpki_roots().skipped.len();
                 return Ok((store, skipped));
             }
-            Self::Pem(file) => store.add_native_roots_from(Some(file), Some(&[])),
+            Self::Pem(file) => RootPlan::with_overrides(Some(file), Some(&[])).load(&mut store),
             Self::Again { file, held } => {
                 store = held.clone();
-                store.add_native_roots_from(Some(file), Some(&[]))
+                RootPlan::with_overrides(Some(file), Some(&[])).load(&mut store)
             }
             Self::Directory { first, directory } => {
                 let directories = std::slice::from_ref(directory);
-                store.add_native_roots_from(Some(first), Some(directories))
+                RootPlan::with_overrides(Some(first), Some(directories)).load(&mut store)
             }
         };
         if let Err(e) = loaded.outcome() {
