@@ -20,20 +20,48 @@ impl ChainBudget {
     }
 }
 
+/// The purpose of a server path check, including its configured name policy.
+#[derive(Debug)]
+pub enum ServerAuth {}
+/// The purpose of a client path check.
+#[derive(Debug)]
+pub enum ClientAuth {}
+
 /// Only successful path validation produces this pairing of a key with its evidence.
 ///
 /// ```compile_fail,E0423
-/// use straumr_pki::{Checked, VerifiedPath};
-/// fn substitute(key: straumr_crypto::keys::AnyPublicKey, path: VerifiedPath) -> Checked {
-///     Checked(key, path)
+/// use straumr_pki::{Checked, ServerAuth, VerifiedPath};
+/// fn substitute(key: straumr_crypto::keys::AnyPublicKey, path: VerifiedPath) -> Checked<ServerAuth> {
+///     Checked(key, path, core::marker::PhantomData)
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use straumr_pki::{Checked, ClientAuth, ServerAuth};
+/// fn wrong_purpose(key: Checked<ClientAuth>) -> Checked<ServerAuth> {
+///     key
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use straumr_pki::{Checked, ServerAuth, UncheckedKey};
+/// fn bypass(key: UncheckedKey) -> Checked<ServerAuth> {
+///     key
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use straumr_pki::{Checked, ServerAuth, DelegateLeaf};
+/// fn before_verdict(leaf: DelegateLeaf<'_>) -> Checked<ServerAuth> {
+///     leaf.into_key()
 /// }
 /// ```
 #[derive(Debug)]
-pub struct Checked(AnyPublicKey, VerifiedPath);
-impl Checked {
-    /// The key of the leaf. The peer still has to prove that it holds the private one.
-    pub fn into_key(self) -> AnyPublicKey {
-        self.0
+pub struct Checked<P>(AnyPublicKey, VerifiedPath, core::marker::PhantomData<P>);
+impl<P> Checked<P> {
+    /// The peer still has to prove possession of the corresponding private key.
+    pub fn key(&self) -> &AnyPublicKey {
+        &self.0
     }
     /// What is known of the path that was accepted.
     pub fn path(&self) -> VerifiedPath {
@@ -51,7 +79,7 @@ impl Trust<'_> {
         check: NameCheck,
         time: &Time,
         judgement: Judgement,
-    ) -> Result<Checked, CertificateError> {
+    ) -> Result<Checked<ServerAuth>, CertificateError> {
         judgement.certificate(
             Presentation::peer(chain)
                 .and_then(|sent| {
@@ -64,7 +92,7 @@ impl Trust<'_> {
                         judgement,
                     )
                 })
-                .map(|(key, path)| Checked(key, path)),
+                .map(|(key, path)| Checked(key, path, core::marker::PhantomData)),
         )
     }
     /// Authenticate a client at the supplied time. Authorization remains
@@ -74,11 +102,29 @@ impl Trust<'_> {
         chain: &CertChain,
         time: &Time,
         judgement: Judgement,
-    ) -> Result<Checked, CertificateError> {
+    ) -> Result<Checked<ClientAuth>, CertificateError> {
         judgement.certificate(
             super::verify_client(self, chain.as_slice(), time, judgement)
-                .map(|(key, path)| Checked(key, path)),
+                .map(|(key, path)| Checked(key, path, core::marker::PhantomData)),
         )
+    }
+}
+
+/// A parsed key with no trust decision.
+#[doc(hidden)]
+pub struct UncheckedKey(AnyPublicKey);
+impl UncheckedKey {
+    pub fn key(&self) -> &AnyPublicKey {
+        &self.0
+    }
+}
+
+/// The intrinsic leaf checks passed. This carries no verdict from the delegate.
+#[doc(hidden)]
+pub struct DelegateKey(AnyPublicKey);
+impl DelegateKey {
+    pub fn key(&self) -> &AnyPublicKey {
+        &self.0
     }
 }
 
@@ -89,8 +135,8 @@ impl DelegateLeaf<'_> {
     pub fn key(&self) -> &AnyPublicKey {
         self.0.key()
     }
-    pub fn into_key(self) -> AnyPublicKey {
-        self.0.into_key()
+    pub fn into_key(self) -> DelegateKey {
+        DelegateKey(self.0.into_key())
     }
     /// An untrusted chain or leaf with no more specific explanation can
     /// sometimes be diagnosed as a self-signed leaf.
@@ -132,9 +178,9 @@ impl CertChain {
     pub fn unchecked_key(
         &self,
         policy: &SignaturePolicy,
-    ) -> Result<AnyPublicKey, CertificateError> {
+    ) -> Result<UncheckedKey, CertificateError> {
         super::decode_peer(self.leaf(), crate::x509::cert::PeerRole::Unchecked(policy))
-            .map(|leaf| leaf.key)
+            .map(|leaf| UncheckedKey(leaf.key))
             .map_err(|reason| super::Fault::at(reason, ChainIndex(0)).into())
     }
 }

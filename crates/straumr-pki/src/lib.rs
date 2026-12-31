@@ -48,15 +48,16 @@ pub use model::{ChainIndex, ExtraRootIndex, IdentityIndex, OcspIndex, PlatformCo
 pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub use pki::{
     Admission, CertChain, CertificatePolicy, CertificateReason, CertificateRejection, ChainRules,
-    Checked, CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy,
-    Judgement, NameForm, OcspRefusal, PathLimit, PemBlockIndex, PemCrls, PemCrlsError,
-    PresentedEntry, RootCertStore, StoreError, Trust, VerifiedPath, registry_suffix,
+    Checked, ClientAuth, CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore,
+    IssuerPolicy, Judgement, NameForm, OcspRefusal, PathLimit, PemBlockIndex, PemCrls,
+    PemCrlsError, PresentedEntry, RootCertStore, ServerAuth, StoreError, Trust, VerifiedPath,
+    registry_suffix,
 };
 /// What straumr-tls asks for while a handshake is under way.
 #[doc(hidden)]
 pub use pki::{
-    ChainBudget, DelegateLeaf, MAX_CERTIFICATE_BYTES, MAX_CERTIFICATE_ENTRIES, MAX_CHAIN_BYTES,
-    MAX_SIGNATURE_CHECKS, StapledCrl,
+    ChainBudget, DelegateKey, DelegateLeaf, MAX_CERTIFICATE_BYTES, MAX_CERTIFICATE_ENTRIES,
+    MAX_CHAIN_BYTES, MAX_SIGNATURE_CHECKS, StapledCrl, UncheckedKey,
 };
 pub use refusal::{CertificateError, Classification};
 pub use roots::{

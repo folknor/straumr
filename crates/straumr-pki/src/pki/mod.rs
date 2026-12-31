@@ -324,7 +324,9 @@ mod tests {
 }
 
 mod check;
-pub use check::{ChainBudget, Checked, DelegateLeaf};
+pub use check::{
+    ChainBudget, Checked, ClientAuth, DelegateKey, DelegateLeaf, ServerAuth, UncheckedKey,
+};
 #[doc(hidden)]
 pub const MAX_SIGNATURE_CHECKS: usize = VERIFY_LIMITS.signatures;
 #[doc(hidden)]

@@ -259,11 +259,20 @@ pub struct Prepared<'a> {
     rules: &'a crate::ChainRules,
     leaf: crate::pki::JudgedLeaf<'a>,
 }
+/// The machine accepted the path and the local checks passed on that path.
+#[derive(Debug)]
+pub struct SystemKey(straumr_crypto::keys::AnyPublicKey);
+impl SystemKey {
+    pub fn key(&self) -> &straumr_crypto::keys::AnyPublicKey {
+        &self.0
+    }
+}
+
 impl Prepared<'_> {
     pub fn key(&self) -> &straumr_crypto::keys::AnyPublicKey {
         self.leaf.key()
     }
-    pub fn verify(self) -> Result<straumr_crypto::keys::AnyPublicKey, VerifierError> {
+    pub fn verify(self) -> Result<SystemKey, VerifierError> {
         let server = Server::of(&self.peer)?;
         let path = self
             .machine
@@ -286,6 +295,6 @@ impl Prepared<'_> {
             })?;
         let key = self.leaf.key().clone();
         super::judge(&server, &path, self.leaf, self.rules)?;
-        Ok(key)
+        Ok(SystemKey(key))
     }
 }

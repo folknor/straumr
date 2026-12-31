@@ -11,6 +11,7 @@ use crate::signature_registry::{
 };
 use crate::tls::Role;
 use crate::tls::codec::SignatureScheme;
+use crate::tls::conn::peer::ProofKey;
 use crate::tls::opts::EngineIdentity;
 use crate::tls::{
     Error, HandshakeMessage, InternalFault, ProtocolFault, ProtocolVersion, SigningKey,
@@ -278,16 +279,14 @@ pub(crate) fn verify_signature(
     version: ProtocolVersion,
     signed: HandshakeMessage,
     scheme: SignatureScheme,
-    key: &AnyPublicKey,
+    key: ProofKey<'_>,
     message: &[u8],
     signature: straumr_crypto::signature::Signature<'_>,
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
     let algorithm = find_by_tls_scheme(version, Use::Proof, scheme)
         .ok_or(ProtocolFault::SchemeVersion(signed))?;
-    let pair = algorithm
-        .with_key(key)
-        .ok_or(ProtocolFault::SchemeKey(signed))?;
+    let pair = key.fit(algorithm).ok_or(ProtocolFault::SchemeKey(signed))?;
     if policy.check(Use::Proof, pair).is_err() {
         return Err(Error::DisallowedSignature {
             scheme,

@@ -94,6 +94,25 @@ impl ServerAuth {
     }
 }
 
+/// Only the verifier that saw the chain can release its leaf for handshake proofs.
+pub(crate) enum Accepted {
+    Caller(CallerAccepted),
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    System(straumr_pki::system::SystemKey),
+}
+
+pub(crate) struct CallerAccepted(straumr_pki::DelegateKey);
+
+impl Accepted {
+    pub(crate) fn key(&self) -> &straumr_crypto::keys::AnyPublicKey {
+        match self {
+            Self::Caller(accepted) => accepted.0.key(),
+            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+            Self::System(key) => key.key(),
+        }
+    }
+}
+
 impl PlatformVerifier {
     /// The answer of a verifier that cannot say that a leaf signed itself. Look at the
     /// certificate then, but only for an answer that is about the chain as a whole or about
@@ -129,7 +148,7 @@ impl PlatformVerifier {
         peer: &super::PeerCertificates<'_>,
         rules: &straumr_pki::ChainRules,
         admit: impl FnOnce(&straumr_crypto::keys::AnyPublicKey) -> Result<(), Error>,
-    ) -> Result<straumr_crypto::keys::AnyPublicKey, Error> {
+    ) -> Result<Accepted, Error> {
         let server = peer
             .server()
             .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
@@ -143,7 +162,7 @@ impl PlatformVerifier {
                 verifier
                     .verify(peer)
                     .map_err(|error| Self::explained(&leaf, rules, error).verdict())?;
-                Ok(leaf.into_key())
+                Ok(Accepted::Caller(CallerAccepted(leaf.into_key())))
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::System(machine) => {
@@ -161,12 +180,15 @@ impl PlatformVerifier {
                 if server.time.is_none() {
                     return Err(VerifierError::unavailable(Error::NoVerificationTime).verdict());
                 }
-                prepared.verify().map_err(|error| match error {
-                    straumr_pki::system::VerifierError::Refused(error) => Error::from(error),
-                    straumr_pki::system::VerifierError::Unavailable(error) => {
-                        VerifierError::unavailable(error).verdict()
-                    }
-                })
+                prepared
+                    .verify()
+                    .map(Accepted::System)
+                    .map_err(|error| match error {
+                        straumr_pki::system::VerifierError::Refused(error) => Error::from(error),
+                        straumr_pki::system::VerifierError::Unavailable(error) => {
+                            VerifierError::unavailable(error).verdict()
+                        }
+                    })
             }
         }
     }

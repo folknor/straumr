@@ -285,17 +285,20 @@ impl<'a> PeerCertificates<'a> {
     ) -> Result<crate::tls::VerifiedPath, PeerCheckError> {
         let trust = policy.trust();
         match self.role {
-            PeerRole::Client(time) => trust.client(self.chain, time, self.judgement),
-            PeerRole::Server(server) => trust.server(
-                self.chain,
-                server.crl,
-                server.name.ok_or(PeerCheckError::MissingServerName)?,
-                server.check,
-                server.time.ok_or(PeerCheckError::NoVerificationTime)?,
-                self.judgement,
-            ),
+            PeerRole::Client(time) => trust
+                .client(self.chain, time, self.judgement)
+                .map(|checked| checked.path()),
+            PeerRole::Server(server) => trust
+                .server(
+                    self.chain,
+                    server.crl,
+                    server.name.ok_or(PeerCheckError::MissingServerName)?,
+                    server.check,
+                    server.time.ok_or(PeerCheckError::NoVerificationTime)?,
+                    self.judgement,
+                )
+                .map(|checked| checked.path()),
         }
-        .map(|result| result.path())
         .map_err(|error| PeerCheckError::Certificate(error.into()))
     }
 }

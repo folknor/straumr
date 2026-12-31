@@ -30,6 +30,7 @@ use straumr_pki::{CertificateReason, Judgement, RootCertStore};
 
 mod evaluate;
 mod presented;
+pub(crate) use evaluate::ProofKey;
 pub(super) use evaluate::{judge_client, judge_server};
 pub(crate) use presented::ServerCertificates;
 use presented::certificate_list;
@@ -90,7 +91,7 @@ impl ServerCertificates {
             ProtocolVersion::TLSv1_3,
             HandshakeMessage::CertificateVerify,
             scheme,
-            &key,
+            ProofKey::Server(&key),
             &certificate_verify_content(Role::Server, &transcript.current_hash()),
             straumr_crypto::signature::Signature(signature),
             common.rules.signatures(),
@@ -154,7 +155,7 @@ impl ServerCertificates {
             ProtocolVersion::TLSv1_2,
             THIS,
             exchange.scheme,
-            &key,
+            ProofKey::Server(&key),
             &signed_message(hello.randoms(), exchange.group, &exchange.point),
             straumr_crypto::signature::Signature(&exchange.signature),
             common.rules.signatures(),
@@ -286,7 +287,7 @@ pub(crate) struct JudgedClient {
     common: Arc<ServerCommon>,
     chain: CertChain,
     /// Of the leaf.
-    key: Box<AnyPublicKey>,
+    key: Box<evaluate::ClientKey>,
 }
 
 impl JudgedClient {
@@ -351,7 +352,7 @@ impl JudgedClient {
             version,
             HandshakeMessage::CertificateVerify,
             scheme,
-            &self.key,
+            ProofKey::Client(&self.key),
             content,
             signature,
             self.common.rules.signatures(),

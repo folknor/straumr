@@ -308,6 +308,7 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
 /// A policy says no to a signature that is good, and nothing else gets as far as a policy.
 #[test]
 fn a_signature_counts_by_scheme_key_and_version() {
+    use crate::tls::conn::peer::ProofKey;
     use crate::tls::crypto::verify_signature;
     use straumr_crypto::hash::HashId;
     use straumr_crypto::keys::PssRestriction;
@@ -431,7 +432,7 @@ fn a_signature_counts_by_scheme_key_and_version() {
                             version,
                             SIGNED,
                             scheme,
-                            public,
+                            ProofKey::Fixture(public),
                             b"message",
                             straumr_crypto::signature::Signature(signed),
                             &policy,

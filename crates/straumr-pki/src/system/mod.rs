@@ -37,7 +37,7 @@ mod windows {
 
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 #[doc(hidden)]
-pub use machine::{Machine, ServerInput};
+pub use machine::{Machine, ServerInput, SystemKey};
 #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 use path::judge;
 
