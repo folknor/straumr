@@ -20,40 +20,37 @@ impl ChainBudget {
     }
 }
 
-/// The purpose of a server path check, including its configured name policy.
+/// The purpose of a [`Checked`] path that [`Trust::server`] accepted. The name was compared
+/// unless the caller chose [`NameCheck::Exempt`]. There are no values of it.
 #[derive(Debug)]
-pub enum ServerAuth {}
-/// The purpose of a client path check.
+pub enum ServerPurpose {}
+/// The purpose of a [`Checked`] path that [`Trust::client`] accepted. There are no values of it.
 #[derive(Debug)]
-pub enum ClientAuth {}
+pub enum ClientPurpose {}
 
 /// Only successful path validation produces this pairing of a key with its evidence.
 ///
 /// ```compile_fail,E0423
-/// use straumr_pki::{Checked, ServerAuth, VerifiedPath};
-/// fn substitute(key: straumr_crypto::keys::AnyPublicKey, path: VerifiedPath) -> Checked<ServerAuth> {
+/// use straumr_pki::{Checked, ServerPurpose, VerifiedPath};
+/// fn substitute(
+///     key: straumr_crypto::keys::AnyPublicKey,
+///     path: VerifiedPath,
+/// ) -> Checked<ServerPurpose> {
 ///     Checked(key, path, core::marker::PhantomData)
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use straumr_pki::{Checked, ClientAuth, ServerAuth};
-/// fn wrong_purpose(key: Checked<ClientAuth>) -> Checked<ServerAuth> {
+/// use straumr_pki::{Checked, ClientPurpose, ServerPurpose};
+/// fn wrong_purpose(key: Checked<ClientPurpose>) -> Checked<ServerPurpose> {
 ///     key
 /// }
 /// ```
 ///
-/// ```compile_fail,E0308
-/// use straumr_pki::{Checked, ServerAuth, UncheckedKey};
-/// fn bypass(key: UncheckedKey) -> Checked<ServerAuth> {
-///     key
-/// }
-/// ```
-///
-/// ```compile_fail,E0308
-/// use straumr_pki::{Checked, ServerAuth, DelegateLeaf};
-/// fn before_verdict(leaf: DelegateLeaf<'_>) -> Checked<ServerAuth> {
-///     leaf.into_key()
+/// ```compile_fail,E0277
+/// use straumr_pki::{Checked, ClientPurpose, ServerPurpose};
+/// fn converted(key: Checked<ClientPurpose>) -> Checked<ServerPurpose> {
+///     key.into()
 /// }
 /// ```
 #[derive(Debug)]
@@ -79,7 +76,7 @@ impl Trust<'_> {
         check: NameCheck,
         time: &Time,
         judgement: Judgement,
-    ) -> Result<Checked<ServerAuth>, CertificateError> {
+    ) -> Result<Checked<ServerPurpose>, CertificateError> {
         judgement.certificate(
             Presentation::peer(chain)
                 .and_then(|sent| {
@@ -102,7 +99,7 @@ impl Trust<'_> {
         chain: &CertChain,
         time: &Time,
         judgement: Judgement,
-    ) -> Result<Checked<ClientAuth>, CertificateError> {
+    ) -> Result<Checked<ClientPurpose>, CertificateError> {
         judgement.certificate(
             super::verify_client(self, chain.as_slice(), time, judgement)
                 .map(|(key, path)| Checked(key, path, core::marker::PhantomData)),
@@ -111,6 +108,13 @@ impl Trust<'_> {
 }
 
 /// A parsed key with no trust decision.
+///
+/// ```compile_fail,E0277
+/// use straumr_pki::{Checked, ServerPurpose, UncheckedKey};
+/// fn converted(key: UncheckedKey) -> Checked<ServerPurpose> {
+///     key.into()
+/// }
+/// ```
 #[doc(hidden)]
 pub struct UncheckedKey(AnyPublicKey);
 impl UncheckedKey {
@@ -119,7 +123,15 @@ impl UncheckedKey {
     }
 }
 
-/// The intrinsic leaf checks passed. This carries no verdict from the delegate.
+/// The key of a leaf that passed the checks here and that its delegate then accepted. Only
+/// [`DelegateLeaf::accepted_if`] makes one.
+///
+/// ```compile_fail,E0423
+/// use straumr_pki::{DelegateKey, DelegateLeaf};
+/// fn without_a_verdict(leaf: &DelegateLeaf<'_>) -> DelegateKey {
+///     DelegateKey(leaf.key().clone())
+/// }
+/// ```
 #[doc(hidden)]
 pub struct DelegateKey(AnyPublicKey);
 impl DelegateKey {
@@ -130,13 +142,18 @@ impl DelegateKey {
 
 /// A leaf checked for delegation. The delegate still has to authenticate its path.
 #[doc(hidden)]
-pub struct DelegateLeaf<'a>(pub(crate) super::JudgedLeaf<'a>);
+pub struct DelegateLeaf<'a>(super::JudgedLeaf<'a>);
 impl DelegateLeaf<'_> {
     pub fn key(&self) -> &AnyPublicKey {
         self.0.key()
     }
-    pub fn into_key(self) -> DelegateKey {
-        DelegateKey(self.0.into_key())
+    /// Asks the delegate, and releases the key only if it has no objection.
+    pub fn accepted_if<E>(
+        self,
+        verdict: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<DelegateKey, E> {
+        verdict(&self)?;
+        Ok(DelegateKey(self.0.into_key()))
     }
     /// An untrusted chain or leaf with no more specific explanation can
     /// sometimes be diagnosed as a self-signed leaf.

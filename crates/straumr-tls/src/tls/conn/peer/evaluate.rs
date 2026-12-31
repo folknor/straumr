@@ -7,13 +7,13 @@ use straumr_pki::{Checked, UncheckedKey};
 /// An additional verifier cannot change the source of trust.
 pub(crate) struct ServerKey(Source);
 enum Source {
-    Builtin(Checked<straumr_pki::ServerAuth>),
+    Builtin(Checked<straumr_pki::ServerPurpose>),
     Platform(Accepted),
     Unchecked(UncheckedKey),
 }
 
 /// Client certificates always require a path for client authentication.
-pub(crate) struct ClientKey(Checked<straumr_pki::ClientAuth>);
+pub(crate) struct ClientKey(Checked<straumr_pki::ClientPurpose>);
 
 pub(crate) enum ProofKey<'a> {
     Server(&'a ServerKey),

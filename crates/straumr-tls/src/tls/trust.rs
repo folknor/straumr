@@ -94,19 +94,17 @@ impl ServerAuth {
     }
 }
 
-/// Only the verifier that saw the chain can release its leaf for handshake proofs.
+/// The key of a leaf that a verifier in place of the built-in one accepted, by which it was.
 pub(crate) enum Accepted {
-    Caller(CallerAccepted),
+    Caller(straumr_pki::DelegateKey),
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     System(straumr_pki::system::SystemKey),
 }
 
-pub(crate) struct CallerAccepted(straumr_pki::DelegateKey);
-
 impl Accepted {
     pub(crate) fn key(&self) -> &straumr_crypto::keys::AnyPublicKey {
         match self {
-            Self::Caller(accepted) => accepted.0.key(),
+            Self::Caller(key) => key.key(),
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::System(key) => key.key(),
         }
@@ -159,10 +157,12 @@ impl PlatformVerifier {
                     .chain
                     .for_delegate(name, server.check, rules.signatures())?;
                 admit(leaf.key())?;
-                verifier
-                    .verify(peer)
-                    .map_err(|error| Self::explained(&leaf, rules, error).verdict())?;
-                Ok(Accepted::Caller(CallerAccepted(leaf.into_key())))
+                leaf.accepted_if(|leaf| {
+                    verifier
+                        .verify(peer)
+                        .map_err(|error| Self::explained(leaf, rules, error).verdict())
+                })
+                .map(Accepted::Caller)
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::System(machine) => {

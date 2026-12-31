@@ -48,9 +48,9 @@ pub use model::{ChainIndex, ExtraRootIndex, IdentityIndex, OcspIndex, PlatformCo
 pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
 pub use pki::{
     Admission, CertChain, CertificatePolicy, CertificateReason, CertificateRejection, ChainRules,
-    Checked, ClientAuth, CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore,
+    Checked, ClientPurpose, CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore,
     IssuerPolicy, Judgement, NameForm, OcspRefusal, PathLimit, PemBlockIndex, PemCrls,
-    PemCrlsError, PresentedEntry, RootCertStore, ServerAuth, StoreError, Trust, VerifiedPath,
+    PemCrlsError, PresentedEntry, RootCertStore, ServerPurpose, StoreError, Trust, VerifiedPath,
     registry_suffix,
 };
 /// What straumr-tls asks for while a handshake is under way.
