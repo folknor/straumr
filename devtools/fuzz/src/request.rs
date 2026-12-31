@@ -810,9 +810,10 @@ fn conditional(data: &[u8], marks: &mut Marks) {
             .unwrap_or(Plan::Full)
     };
     let expected = expected();
+    let selected_tag = own.map(|own| EntityTag::parse(own).expect("a tag"));
     let read = fields::request_with(method, &sent, |head| {
         let selected = Selected {
-            tag: own.map(|own| EntityTag::parse(own).expect("a tag")),
+            tag: selected_tag.as_ref(),
             modified: modified.map(Modified),
             extent: len.map(Extent),
         };

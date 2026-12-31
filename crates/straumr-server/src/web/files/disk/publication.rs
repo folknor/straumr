@@ -1,4 +1,4 @@
-use super::{Attempt, FileOperation, Read, SystemTime, io};
+use super::{Attempt, ContentCoding, FileOperation, Read, StrongTag, SystemTime, io};
 
 #[derive(Clone, Copy)]
 pub struct Revision(pub u64);
@@ -26,10 +26,16 @@ impl Publication {
             Self::Release(_) => true,
         }
     }
-    pub(super) fn tag(self, mut source: impl Read, coding: &str) -> io::Result<String> {
+    /// A revision has 16 digits and a digest 64, so neither can be taken for the other when
+    /// a directory goes from one kind of publication to the other.
+    pub(super) fn tag(
+        self,
+        mut source: impl Read,
+        coding: ContentCoding,
+    ) -> io::Result<StrongTag<'static>> {
         use straumr_crypto::hash::{Digest, Sha256};
         match self {
-            Self::Release(Revision(id)) => Ok(format!("\"{coding}-{id:016x}\"")),
+            Self::Release(Revision(id)) => Ok(StrongTag::for_coding(coding, &id.to_be_bytes())),
             Self::Local => {
                 let mut digest = Sha256::new();
                 let mut block = [0; crate::tuning::BLOCK];
@@ -41,15 +47,7 @@ impl Publication {
                         Err(e) => return Err(e),
                     }
                 }
-                let bytes = digest.finalize();
-                let mut tag = format!("\"{coding}-local-");
-                const HEX: &[u8] = b"0123456789abcdef";
-                for b in bytes {
-                    tag.push(char::from(HEX[usize::from(b >> 4)]));
-                    tag.push(char::from(HEX[usize::from(b & 15)]));
-                }
-                tag.push('"');
-                Ok(tag)
+                Ok(StrongTag::for_coding(coding, &digest.finalize()))
             }
         }
     }
@@ -59,7 +57,7 @@ fn equal_timestamps_and_sizes_do_not_identify_a_publication() {
     let t = Some(SystemTime::UNIX_EPOCH);
     let local = Publication::Local;
     assert!(!local.fresh(t, t));
-    let tag = |policy: Publication, data: &[u8]| policy.tag(data, "identity").unwrap();
+    let tag = |policy: Publication, data: &[u8]| policy.tag(data, ContentCoding::Identity).unwrap();
     assert_ne!(tag(local, b"app-1.js"), tag(local, b"app-2.js"));
     assert_eq!(tag(local, b"page"), tag(local, b"page"));
     assert_ne!(
@@ -68,10 +66,28 @@ fn equal_timestamps_and_sizes_do_not_identify_a_publication() {
     );
 }
 #[test]
+fn tags_tell_codings_and_kinds_of_publication_apart() {
+    let release = Publication::Release(Revision(0x2a));
+    let mut tags = Vec::new();
+    for coding in ContentCoding::ALL {
+        let tag = release.tag(&b"page"[..], coding).unwrap();
+        let expected = format!("\"{}-000000000000002a\"", coding.token());
+        assert_eq!(tag.as_bytes(), expected.as_bytes());
+        tags.push(tag);
+        let tag = Publication::Local.tag(&b"page"[..], coding).unwrap();
+        let digits = tag.as_bytes().len() - coding.token().len() - "\"-\"".len();
+        assert_eq!(digits, 64);
+        tags.push(tag);
+    }
+    for (n, tag) in tags.iter().enumerate() {
+        assert!(!tags[..n].iter().any(|other| other.weak_eq(tag)));
+    }
+}
+#[test]
 fn only_local_publication_requires_modification_time() {
     let attempt = Attempt {
         tail_bytes: 1,
-        representation: straumr_http_core::ContentCoding::Br,
+        representation: ContentCoding::Br,
         component: 1,
     };
     for kind in [io::ErrorKind::Unsupported, io::ErrorKind::PermissionDenied] {

@@ -9,7 +9,7 @@ use straumr_http::{
     http::HeaderValue,
     resume::{ByteOffset, CompleteLength, Prefix, download, next_expected, parse_acknowledgement},
 };
-use straumr_http_core::EntityTag;
+use straumr_http_core::StrongTag;
 
 use crate::fields;
 
@@ -112,7 +112,7 @@ fn resume(data: &[u8], marks: &mut Marks) {
         return;
     };
     let strong = is_strong(tag);
-    assert_eq!(EntityTag::strong(tag).is_some(), strong);
+    assert_eq!(StrongTag::parse(tag).is_some(), strong);
     let request = download("https://a.example/", ByteOffset(total), *tag);
     assert_eq!(request.is_ok(), strong);
     if let Ok(request) = request {

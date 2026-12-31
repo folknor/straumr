@@ -29,7 +29,7 @@ pub struct Modified(pub u64);
 /// Metadata of one selected representation. Times are in Unix seconds.
 #[derive(Clone, Copy)]
 pub struct Selected<'a> {
-    pub tag: Option<EntityTag<'a>>,
+    pub tag: Option<&'a EntityTag<'a>>,
     pub modified: Option<Modified>,
     pub extent: Option<Extent>,
 }
@@ -104,7 +104,7 @@ pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<SystemTi
         // tag authorizes combining bytes from separate responses.
         let matches = tag
             .zip(EntityTag::parse(value))
-            .is_some_and(|(tag, candidate)| tag.strong_eq(candidate));
+            .is_some_and(|(tag, candidate)| tag.strong_eq(&candidate));
         if !matches || if_range.next().is_some() {
             return Plan::Full;
         }
@@ -169,7 +169,7 @@ enum Condition {
     NoneMatch,
 }
 
-fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<EntityTag<'_>>) -> Option<bool> {
+fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<&EntityTag<'_>>) -> Option<bool> {
     let field = match condition {
         Condition::Match => "if-match",
         Condition::NoneMatch => "if-none-match",
@@ -202,8 +202,8 @@ fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<EntityTag<'_>>
             }
             let candidate = EntityTag::parse(value)?;
             matched |= tag.is_some_and(|tag| match condition {
-                Condition::Match => tag.strong_eq(candidate),
-                Condition::NoneMatch => tag.weak_eq(candidate),
+                Condition::Match => tag.strong_eq(&candidate),
+                Condition::NoneMatch => tag.weak_eq(&candidate),
             });
         }
     }
@@ -292,7 +292,7 @@ mod tests {
                 plan(
                     &req,
                     Selected {
-                        tag,
+                        tag: tag.as_ref(),
                         modified: None,
                         extent: Some(Extent(3))
                     },

@@ -9,8 +9,7 @@ use super::{
 use crate::{Head, Method, MethodSet, RequestMessage};
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
-use straumr_http_core::ContentCoding;
-use straumr_http_core::EntityTag;
+use straumr_http_core::{ContentCoding, StrongTag};
 
 // Check the method before choosing a coding. The resource supports the
 // same methods even when none of its representations is acceptable.
@@ -38,8 +37,7 @@ impl Delivery {
 }
 struct Meta<'a> {
     len: u64,
-    tag: &'a str,
-    parsed: EntityTag<'a>,
+    tag: &'a StrongTag<'a>,
     modified: Option<SystemTime>,
     encoding: ContentCoding,
     mime: ContentType<'a>,
@@ -64,7 +62,7 @@ impl Meta<'_> {
             r
         };
         let selected = conditional::Selected {
-            tag: Some(self.parsed),
+            tag: Some(self.tag),
             modified: m.map(conditional::Modified),
             extent: Some(conditional::Extent(self.len)),
         };
@@ -101,13 +99,25 @@ impl Meta<'_> {
         }
     }
 }
-/// Supply a distinct, quoted strong entity tag for each immutable variant.
+/// Supply a distinct entity tag for each immutable variant.
 /// Supported codings include identity, gzip, br and zstd.
-#[derive(Clone, Copy)]
+///
+/// ```
+/// use straumr_http_core::{ContentCoding, StrongTag};
+/// use straumr_server::web::files::{Asset, Embedded};
+///
+/// const PAGE: [Asset; 1] = [Asset {
+///     data: b"<p>hello</p>",
+///     encoding: ContentCoding::Identity,
+///     etag: StrongTag::parse(b"\"page-1\"").unwrap(),
+/// }];
+/// assert!(Embedded::new("text/html", PAGE).is_ok());
+/// ```
+#[derive(Clone)]
 pub struct Asset {
     pub data: &'static [u8],
     pub encoding: ContentCoding,
-    pub etag: &'static str,
+    pub etag: StrongTag<'static>,
 }
 /// A media type for the `Content-Type` of a file, checked when it is made. So a mistake shows
 /// at setup, and not as a 500 for each request.
@@ -170,7 +180,6 @@ fn a_content_type_is_one_well_formed_media_type() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetError {
     InvalidContentType,
-    InvalidStrongTag,
     DuplicateCoding,
     DuplicateTag,
 }
@@ -178,7 +187,6 @@ impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidContentType => "invalid media type for Content-Type",
-            Self::InvalidStrongTag => "expected a quoted strong entity tag",
             Self::DuplicateCoding => "duplicate embedded content coding",
             Self::DuplicateTag => "embedded variants share an entity tag",
         })
@@ -190,27 +198,26 @@ impl std::error::Error for AssetError where Self: Send + Sync + 'static {}
 /// a tag whenever the bytes it identifies change.
 pub struct Embedded<'a> {
     mime: ContentType<'a>,
-    variants: Vec<(Asset, EntityTag<'static>)>,
+    variants: Vec<Asset>,
 }
 impl<'a> Embedded<'a> {
-    /// Check the [media type](ContentType), codings and validators once before serving.
-    pub fn new(mime: &'a str, assets: &[Asset]) -> Result<Self, AssetError> {
+    /// Check the [media type](ContentType), and that no two assets share a coding or a tag,
+    /// once before serving.
+    pub fn new(mime: &'a str, assets: impl IntoIterator<Item = Asset>) -> Result<Self, AssetError> {
         let mut set = Self {
             mime: ContentType::new(mime)?,
             variants: Vec::new(),
         };
-        for &asset in assets {
-            let tag =
-                EntityTag::strong(asset.etag.as_bytes()).ok_or(AssetError::InvalidStrongTag)?;
-            for (other, parsed) in &set.variants {
+        for asset in assets {
+            for other in &set.variants {
                 if other.encoding == asset.encoding {
                     return Err(AssetError::DuplicateCoding);
                 }
-                if *parsed == tag {
+                if other.etag == asset.etag {
                     return Err(AssetError::DuplicateTag);
                 }
             }
-            set.variants.push((asset, tag));
+            set.variants.push(asset);
         }
         Ok(set)
     }
@@ -222,15 +229,14 @@ impl<'a> Embedded<'a> {
         if let Some(reply) = method_refusal(h) {
             return reply;
         }
-        let Some((asset, parsed)) =
-            ranked(h).find_map(|coding| self.variants.iter().find(|(a, _)| a.encoding == coding))
+        let Some(asset) =
+            ranked(h).find_map(|coding| self.variants.iter().find(|a| a.encoding == coding))
         else {
             return unavailable();
         };
         let meta = Meta {
             len: asset.data.len() as u64,
-            tag: asset.etag,
-            parsed: *parsed,
+            tag: &asset.etag,
             modified: None,
             encoding: asset.encoding,
             mime: self.mime,

@@ -4,35 +4,34 @@ use super::*;
 #[test]
 fn embedded_rejects_invalid_or_ambiguous_metadata() {
     use files::{Asset, AssetError::*, Embedded};
-    use straumr_http_core::ContentCoding::{Gzip, Identity};
+    use straumr_http_core::{
+        ContentCoding::{Gzip, Identity},
+        StrongTag,
+    };
     let plain = Asset {
         data: b"plain",
         encoding: Identity,
-        etag: "\"plain\"",
+        etag: StrongTag::parse(b"\"plain\"").unwrap(),
     };
     for mime in ["", "  ", "text", "text/plain\r\nx: y"] {
         assert_eq!(
-            Embedded::new(mime, &[plain]).err(),
+            Embedded::new(mime, [plain.clone()]).err(),
             Some(InvalidContentType)
         );
     }
-    for etag in ["bare", "W/\"weak\"", "\"bad tag\""] {
-        assert_eq!(
-            Embedded::new("text/plain", &[Asset { etag, ..plain }]).err(),
-            Some(InvalidStrongTag)
-        );
-    }
-    let duplicate = |other| Embedded::new("text/plain", &[plain, other]).err();
+    let duplicate = |other| Embedded::new("text/plain", [plain.clone(), other]).err();
     assert_eq!(
         duplicate(Asset {
-            etag: "\"other\"",
-            ..plain
+            etag: StrongTag::parse(b"\"other\"").unwrap(),
+            ..plain.clone()
         }),
         Some(DuplicateCoding)
     );
     assert_eq!(
         duplicate(Asset {
             encoding: Gzip,
+            // The same tag, whoever has its bytes.
+            etag: plain.etag.clone().into_owned(),
             ..plain
         }),
         Some(DuplicateTag)
@@ -46,10 +45,10 @@ fn validators_before_ranges() {
     let get = |fields: &str| {
         Embedded::new(
             "text/plain",
-            &[Asset {
+            [Asset {
                 data: b"abcdef",
                 encoding: straumr_http_core::ContentCoding::Identity,
-                etag: "\"v1\"",
+                etag: straumr_http_core::StrongTag::parse(b"\"v1\"").unwrap(),
             }],
         )
         .unwrap()
@@ -96,23 +95,26 @@ fn validators_before_ranges() {
 #[test]
 fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
     use files::*;
-    use straumr_http_core::ContentCoding::{self, *};
+    use straumr_http_core::{
+        ContentCoding::{self, *},
+        StrongTag,
+    };
     let asset = |encoding: ContentCoding| {
-        let (data, etag): (&[u8], _) = match encoding {
-            Zstd => (b"zstd", "\"z\""),
-            Br => (b"br", "\"b\""),
-            Gzip => (b"gzip", "\"g\""),
-            Identity => (b"plain", "\"i\""),
+        let (data, etag): (&[u8], &[u8]) = match encoding {
+            Zstd => (b"zstd", b"\"z\""),
+            Br => (b"br", b"\"b\""),
+            Gzip => (b"gzip", b"\"g\""),
+            Identity => (b"plain", b"\"i\""),
         };
         Asset {
             data,
             encoding,
-            etag,
+            etag: StrongTag::parse(etag).unwrap(),
         }
     };
     let get = |fields: &str, stored: &[ContentCoding]| {
         let variants: Vec<_> = stored.iter().copied().map(asset).collect();
-        Embedded::new("text/plain", &variants)
+        Embedded::new("text/plain", variants)
             .unwrap()
             .serve(&head(fields).view())
     };
@@ -318,7 +320,7 @@ fn disk_ranges_resume_only_the_selected_representation() {
     };
     let tag = |reply: &Reply| {
         let value = reply.response().header_value("etag").unwrap();
-        assert!(straumr_http_core::EntityTag::strong(value).is_some());
+        assert!(straumr_http_core::StrongTag::parse(value).is_some());
         std::str::from_utf8(value).unwrap().to_owned()
     };
     let local = Directory::open(root.path()).unwrap();
@@ -435,10 +437,10 @@ fn web_contract_file_method_precedes_negotiation() {
     check(
         files::Embedded::new(
             "text/plain",
-            &[files::Asset {
+            [files::Asset {
                 data: b"file",
                 encoding: straumr_http_core::ContentCoding::Identity,
-                etag: "\"file\"",
+                etag: straumr_http_core::StrongTag::parse(b"\"file\"").unwrap(),
             }],
         )
         .unwrap()
@@ -579,32 +581,32 @@ fn web_contract_file_names_at_the_filesystem_limit() {
 #[test]
 fn representation_selection_ignores_storage_order() {
     use files::{Asset, Embedded};
-    use straumr_http_core::ContentCoding::*;
+    use straumr_http_core::{ContentCoding::*, StrongTag};
     let mut assets = [
         Asset {
             data: b"plain",
             encoding: Identity,
-            etag: r#""p""#,
+            etag: StrongTag::parse(br#""p""#).unwrap(),
         },
         Asset {
             data: b"br",
             encoding: Br,
-            etag: r#""b""#,
+            etag: StrongTag::parse(br#""b""#).unwrap(),
         },
         Asset {
             data: b"gzip",
             encoding: Gzip,
-            etag: r#""g""#,
+            etag: StrongTag::parse(br#""g""#).unwrap(),
         },
         Asset {
             data: b"zstd",
             encoding: Zstd,
-            etag: r#""z""#,
+            etag: StrongTag::parse(br#""z""#).unwrap(),
         },
     ];
     for _ in 0..assets.len() {
         assets.rotate_left(1);
-        let files = Embedded::new("text/plain", &assets).unwrap();
+        let files = Embedded::new("text/plain", assets.clone()).unwrap();
         for (offers, bytes, tag) in [
             ("", "plain", "p"),
             ("*", "zstd", "z"),

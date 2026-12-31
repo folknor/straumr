@@ -273,11 +273,10 @@ impl Reply {
         });
         // A weak tag can describe equivalent encodings. A date has no
         // explicit strength and a recipient may use it to resume a download.
-        // Only a strong tag compares strongly equal to itself.
         let mut tags = r.header_all("etag");
         let allows_encoding = tags.next().is_none_or(|value| {
             tags.next().is_none()
-                && EntityTag::parse(trim_ows(value)).is_some_and(|tag| !tag.strong_eq(tag))
+                && EntityTag::parse(trim_ows(value)).is_some_and(|tag| tag.is_weak())
         });
         let allowed = !self.takes_over()
             && !self.has_trailers()

@@ -51,7 +51,7 @@ mod chunked;
 mod coding;
 mod entity_tag;
 pub use coding::ContentCoding;
-pub use entity_tag::EntityTag;
+pub use entity_tag::{EntityTag, StrongTag};
 #[cfg(feature = "client")]
 mod client;
 mod date;

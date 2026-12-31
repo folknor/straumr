@@ -102,10 +102,10 @@ async fn portal_over_unix() {
             assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
             files::Embedded::new(
                 "text/html",
-                &[files::Asset {
+                [files::Asset {
                     data: b"<p>hello</p>",
                     encoding: straumr_http_core::ContentCoding::Identity,
-                    etag: "\"page\"",
+                    etag: straumr_http_core::StrongTag::parse(b"\"page\"").unwrap(),
                 }],
             )
             .unwrap()

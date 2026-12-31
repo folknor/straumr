@@ -167,7 +167,7 @@ fn pinned(
     let etag = etag
         .header_value()
         .ok()
-        .filter(|v| straumr_http_core::EntityTag::strong(v.as_bytes()).is_some())
+        .filter(|v| straumr_http_core::StrongTag::parse(v.as_bytes()).is_some())
         .ok_or(Unbuilt::Invalid(BuildError::EntityTag))?;
     let mut r = Request::get(url)?
         .range(offset.0, None)?

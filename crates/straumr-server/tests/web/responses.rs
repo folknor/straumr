@@ -197,11 +197,12 @@ fn web_contract_nested_miss_has_no_route_parameters() {
 fn web_contract_conditional_fields_are_one_list() {
     use conditional::{Plan, plan};
     use straumr_http_core::EntityTag;
+    let tag = EntityTag::parse(b"\"v,1\"").unwrap();
     let evaluate = |fields: &str| {
         plan(
             &head(fields).view(),
             conditional::Selected {
-                tag: EntityTag::parse(b"\"v,1\""),
+                tag: Some(&tag),
                 modified: None,
                 extent: None,
             },

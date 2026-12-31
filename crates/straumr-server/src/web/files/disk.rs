@@ -308,15 +308,11 @@ impl Directory {
             };
             let tag = self
                 .publication
-                .tag(&mut file, encoding.token())
+                .tag(&mut file, encoding)
                 .map_err(|e| attempt.error(FileOperation::Validate, e))?;
-            let parsed = EntityTag::strong(tag.as_bytes()).ok_or_else(|| {
-                attempt.error(FileOperation::Validate, io::ErrorKind::InvalidData.into())
-            })?;
             let delivery = Meta {
                 len: meta.len(),
                 tag: &tag,
-                parsed,
                 modified,
                 encoding,
                 mime,

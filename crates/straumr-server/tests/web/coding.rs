@@ -597,22 +597,22 @@ fn a_trickle_that_never_pauses_comes_out() {
 #[test]
 fn coding_aliases_exclusions_and_ties_agree() {
     use files::{Asset, Embedded};
-    use straumr_http_core::ContentCoding::*;
+    use straumr_http_core::{ContentCoding::*, StrongTag};
     let mut variants = [
         Asset {
             encoding: Zstd,
             data: b"z",
-            etag: "\"z\"",
+            etag: StrongTag::parse(b"\"z\"").unwrap(),
         },
         Asset {
             encoding: Gzip,
             data: b"g",
-            etag: "\"g\"",
+            etag: StrongTag::parse(b"\"g\"").unwrap(),
         },
         Asset {
             encoding: Identity,
             data: b"i",
-            etag: "\"i\"",
+            etag: StrongTag::parse(b"\"i\"").unwrap(),
         },
     ];
     for (offers, status, selected) in [
@@ -641,7 +641,7 @@ fn coding_aliases_exclusions_and_ties_agree() {
         );
         for _ in 0..2 {
             check(
-                Embedded::new("text/plain", &variants)
+                Embedded::new("text/plain", variants.clone())
                     .unwrap()
                     .serve(&h.view()),
             );
