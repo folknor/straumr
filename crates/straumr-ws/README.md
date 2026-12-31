@@ -105,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The timers cannot interrupt a bare `TcpStream`.
         let (stream, policy) = (TimedSocket::new(stream?)?, policy.clone());
         thread::spawn(move || -> Result<(), straumr_ws::Error> {
-            // It has 10 seconds. `accept_until` takes any other `Deadline`, or none.
+            // It has 10 seconds. `accept_until` takes a `Cutoff` for any other time, or for none.
             let (mut ws, _request) = blocking::accept_with(stream, &policy)?;
             while let Ok(message) = ws.read() {
                 if message.is_data() {

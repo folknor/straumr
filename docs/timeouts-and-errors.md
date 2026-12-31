@@ -552,7 +552,7 @@ Put the socket into one of these before anything else is done with it, and TLS o
 try again every tenth of a second, and the write fails with `BrokenPipe`:
 
 - On Tokio `straumr_time::UnixStream` (enable `straumr-time` with
-  `features = ["socket", "tokio"]`; also re-exported as `straumr_ws::tokio::UnixStream` and
+  `features = ["tokio-socket"]`; also re-exported as `straumr_ws::tokio::UnixStream` and
   `straumr_server::web::runtime::UnixStream`).
 - On async-io `straumr_http::socket::AsyncIoUnixStream`, for a connector of your own on the
   blocking driver.
@@ -796,7 +796,8 @@ connection ends with all that is open on it.
 ## Telling a timeout from a lost connection
 
 On a blocking stream, a write, flush, or close can be repeated only after
-`WouldBlock`; a read can be repeated after `WouldBlock` or `TimedOut`. Any
+`WouldBlock`; a read can be repeated after `WouldBlock` or `TimedOut`, except that
+on Unix a `TimedOut` with a code of the system is a dead connection. Any
 other error ends that direction. Whenever a timeout ends a stream (for example,
 an OS-reported timeout on a dead connection, a polled stream returning
 `TimedOut`, or a write timeout on `TlsStream`), `straumr_time::over` wraps it as

@@ -99,7 +99,10 @@ further. Any other failure of the transport is the end of that direction. A
 original as its source: `straumr_time::over` does that, and `ended_by` finds the original
 again. `TlsStream` does the same with what its transport says to a write, a flush or a
 close, and there `transport_error` finds it. A read that can be made again gives
-`WouldBlock` or `TimedOut`. An answer to one call alone
+`WouldBlock` or `TimedOut`. Only on Unix is a `TimedOut` with a code of the system final for a read
+as well: the timeout of a socket is `WouldBlock` there, so the connection is dead, and the next read
+would pass that off as an ordinary end. `straumr_time::blocking_retry` decides it for the blocking
+drivers. An answer to one call alone
 ends nothing: the rustdoc of `TlsStream` names the two it has.
 
 `Interrupted` says nothing: not that anything moved, nor that there is no input or no room. It

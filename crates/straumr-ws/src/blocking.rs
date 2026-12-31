@@ -62,7 +62,8 @@
 //! Apart from deferral, a write error other than `WouldBlock` ends the connection.
 //! This includes `TimedOut`. The timeout is then the source of a `ConnectionAborted`. That is what
 //! a socket on Windows does. There it can fail for good after the timeout of a
-//! read as well, although that looks like one to go on from. Nor do the timeouts of a
+//! read as well, although that looks like one to go on from. On Unix a `TimedOut` of the
+//! system itself is a dead connection, which ends a read too. Nor do the timeouts of a
 //! socket hold on Linux if signals come more often than they pass: a call that is
 //! interrupted is made again, with the whole timeout, in the opening handshake as well.
 //! On an open WebSocket, a whole turn of interrupted reads returns a deferral.

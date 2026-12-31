@@ -254,6 +254,9 @@ breaking: raise the requirements on all straumr crates together.
   for a request with a body. A server without memory for the opening answers 503 and returns `RequestRefusal::AllocationFailed`. It said nothing to the client.
 - **straumr-ws**: The idle, `Ping` and message timers no longer fire up to a millisecond early. `flush` of the Tokio driver always flushes the stream, as that of the blocking
   driver does, also if the WebSocket has nothing to send.
+- **straumr-time**, **straumr-tls**, **straumr-ws**: On Unix a blocking read of a bare socket whose connection the system has given up is the end of the
+  stream, with `ConnectionAborted` and the `TimedOut` as its source. It passed for a timeout to go on from, and the next read
+  said only that the input had ended. A `TimedSocket` told it already.
 - **straumr-time**: **Breaking change**: `foreign` and `discard_foreign` are gone. A waker that is cloned, called or dropped inside of a poll can no longer have that
   poll taken for one that was put off, or tell it of an output that another stream has lost. That held for some of the drivers only.
 - **straumr-tls**: Received data is wiped from memory: the buffers in which records are decrypted, and what a stream keeps until it is read. `docs/security.md` says where that ends.

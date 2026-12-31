@@ -1,7 +1,7 @@
 use super::*;
 
-/// Why a Tokio driver retired after a panic. This is the inner error of
-/// the I/O error delivered to the surviving half.
+/// Why a driver retired after a panic. This is the inner error of the I/O
+/// error that later calls get, and the surviving half on Tokio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverAborted {
     /// A poll unwound while the driver held the connection.

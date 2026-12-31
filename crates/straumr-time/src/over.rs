@@ -63,14 +63,26 @@ pub fn timed_out(error: &io::Error) -> bool {
 
 /// Blocking reads can resume after a timeout. A timed out write can have
 /// lost an unknown suffix. A polled transport signals waiting with Pending.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
     Input,
     Room,
     Deferred,
     Final,
 }
+
+/// Whether the system itself says that the connection is dead, such as after unanswered
+/// keepalive probes. On Unix the timeout of a socket is `WouldBlock`, so `TimedOut` with a code of
+/// the system is never that. It is told once, and the next read says that the input has ended.
+/// Windows has one code for both.
+fn died(error: &io::Error) -> bool {
+    cfg!(unix) && error.kind() == ErrorKind::TimedOut && error.raw_os_error().is_some()
+}
+
 pub fn blocking_retry(error: &io::Error, way: crate::Way) -> Retry {
+    if died(error) {
+        return Retry::Final;
+    }
     match (error.kind(), way) {
         (ErrorKind::WouldBlock | ErrorKind::TimedOut, crate::Way::Read) => Retry::Input,
         (ErrorKind::WouldBlock, crate::Way::Write) => Retry::Room,
@@ -225,6 +237,32 @@ mod tests {
         assert_eq!(lasting(ErrorKind::TimedOut), ErrorKind::TimedOut);
         assert_eq!(lasting(ErrorKind::Interrupted), ErrorKind::Other);
         assert_eq!(lasting(ErrorKind::WouldBlock), ErrorKind::Other);
+    }
+
+    #[test]
+    fn a_connection_that_the_system_gave_up_is_no_silence() {
+        use crate::Way::{Read, Write};
+        let timeout = || io::Error::from(ErrorKind::TimedOut);
+        assert_eq!(blocking_retry(&timeout(), Read), Retry::Input);
+        assert_eq!(blocking_retry(&timeout(), Write), Retry::Final);
+        assert_eq!(blocking_retry(&crate::recalled(), Read), Retry::Input);
+        for way in [Read, Write] {
+            assert_eq!(
+                blocking_retry(&crate::deferred(), way),
+                Retry::Deferred,
+                "{way:?}"
+            );
+        }
+        #[cfg(all(unix, feature = "socket"))]
+        {
+            use rustix::io::Errno;
+            let dead = io::Error::from(Errno::TIMEDOUT);
+            assert_eq!(dead.kind(), ErrorKind::TimedOut);
+            assert_eq!(blocking_retry(&dead, Read), Retry::Final);
+            let quiet = io::Error::from(Errno::AGAIN);
+            assert_eq!(blocking_retry(&quiet, Read), Retry::Input);
+            assert_eq!(blocking_retry(&quiet, Write), Retry::Room);
+        }
     }
 
     #[test]

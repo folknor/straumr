@@ -442,6 +442,41 @@ fn test_blocking_write_that_times_out_ends_the_connection() {
     assert!(matches!(ws.read(), Err(Error::Closed)));
 }
 
+/// The keepalive of a bare socket has given the connection up. The system says so once, and then
+/// only that the input has ended.
+#[cfg(unix)]
+#[test]
+fn test_blocking_read_of_a_dead_connection_is_no_timeout() {
+    struct Dead(bool, i32);
+    impl Read for Dead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Ok(0);
+            }
+            Err(io::Error::from_raw_os_error(self.1))
+        }
+    }
+    impl Write for Dead {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let code = if cfg!(target_os = "linux") { 110 } else { 60 };
+    let stream = blocking::Untimed(Dead(false, code));
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    let error = ws.read().unwrap_err();
+    assert!(!error.is_timeout() && error.interruption().is_none());
+    let Error::Io(error) = error else {
+        panic!("{error:?}")
+    };
+    let first = straumr_time::ended_by(&error).unwrap();
+    assert_eq!(first.raw_os_error(), Some(code));
+    assert!(matches!(ws.read(), Err(Error::Closed)));
+}
+
 /// The peer's Close is returned once its echo is out, or given up.
 #[test]
 fn test_blocking_close_waits_for_its_echo() {
