@@ -431,6 +431,13 @@ impl Side for Client13 {
     }
 }
 
+#[cfg_attr(
+    target_pointer_width = "32",
+    expect(
+        clippy::boxed_local,
+        reason = "it is in the box already, and too large to pass by value elsewhere"
+    )
+)]
 fn on_server_hello(
     cx: &mut Cx<'_, Client13>,
     offered: Box<Offered>,

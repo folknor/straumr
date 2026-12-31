@@ -153,7 +153,7 @@ already runs in the gate.
 
 | Change | Command and prerequisites |
 |---|---|
-| Platform code, features or toolchain | `brokkr clippy --sweep NAME` for each affected target. Use `windows`, `windows-all`, `macos`, `macos-all`, `aarch64` and `riscv64`. Run all six for toolchain changes. |
+| Platform code, features or toolchain | `brokkr clippy --sweep NAME` for each affected target. Use `windows`, `windows-all`, `macos`, `macos-all`, `aarch64` and `riscv64`, and `wasm` with `--lib`. Run all of them for toolchain changes. |
 | Parsers and protocol engines | From the root run `devtools/fuzz-runner/fuzz_runner.py general run --all` and `devtools/fuzz-runner/fuzz_runner.py ws run --all` for the affected packages (10 seconds per target). It skips the targets that have passed since their code last changed, and adds a line for each run to [the log](fuzzes.md): commit those. Save failing seeds and corpora. |
 | WebSocket framing or drivers | `brokkr build autobahn --features straumr-ws/tokio`, then `brokkr run autobahn-suite CASES BINARY` with upstream cases and the printed binary. Run `brokkr test -p straumr-ws test_soak_memory_bounded_no_growth` for allocation changes. |
 | Certificate validation or suffix data | `STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo` for validation. For suffix updates use `python3 crates/straumr-tls/src/tls/pki/public_suffix_list.py --check public_suffix_list.dat` with the recorded input. |

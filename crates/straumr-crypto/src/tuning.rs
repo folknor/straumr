@@ -4,13 +4,15 @@
 //! wide_x86::G (vectors per group), gcm::fused_x86::LAG (groups between
 //! AES and GHASH), and the 128-byte Poly1305 SIMD groups.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_pointer_width = "64"))]
 #[derive(Clone, Copy)]
 pub(crate) struct MinBytes(usize);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_pointer_width = "64"))]
 impl MinBytes {
     pub(crate) const fn admits(self, bytes: usize) -> bool {
         bytes >= self.0
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) const fn bytes(self) -> usize {
         self.0
     }

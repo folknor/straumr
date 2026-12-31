@@ -143,6 +143,7 @@ macro_rules! with_schedule {
 pub(super) use with_schedule;
 
 impl AesKey {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(super) fn plan(&self) -> Plan {
         with_schedule!(self, |s| s.backend.plan())
     }
