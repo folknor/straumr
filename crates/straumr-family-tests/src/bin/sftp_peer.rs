@@ -9,6 +9,7 @@ use std::time::Duration;
 use std::{io, thread};
 
 use straumr_family_tests::sftp_contract::*;
+use straumr_sftp::proto::{StatusCode, kinds};
 
 fn main() -> ExitCode {
     let Some(Invocation { role, life }) = Invocation::parse(std::env::args_os().skip(1)) else {
@@ -116,21 +117,14 @@ fn refuse_everything(mut input: impl Read, mut stdout: impl Write) -> io::Result
             Ok(_) => {}
         }
         input.read_exact(&mut length[1..])?;
-        let size = u32::from_be_bytes(length);
-        if !(5..=1024 * 1024).contains(&size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid SFTP packet length",
-            ));
-        }
-        let mut body = vec![0; size as usize];
+        let mut body = vec![0; request_length(length)?];
         input.read_exact(&mut body)?;
-        if body[0] == 1 {
+        if body[0] == kinds::INIT {
             stdout.write_all(VERSION)?;
         } else {
-            stdout.write_all(&[0, 0, 0, 17, 101])?;
+            stdout.write_all(&[0, 0, 0, 17, kinds::STATUS])?;
             stdout.write_all(&body[1..5])?;
-            stdout.write_all(&[0, 0, 0, 2])?;
+            stdout.write_all(&StatusCode::NoSuchFile.as_raw().to_be_bytes())?;
             stdout.write_all(&[0; 8])?;
         }
         stdout.flush()?;
@@ -139,14 +133,23 @@ fn refuse_everything(mut input: impl Read, mut stdout: impl Write) -> io::Result
 
 #[test]
 fn sftp_peer_requires_complete_frames() {
+    use straumr_sftp::proto::MAX_PACKET;
+    let max = u32::try_from(MAX_PACKET).unwrap();
     let init = [0u8, 0, 0, 5, 1, 0, 0, 0, 3];
     for end in 1..init.len() {
         assert!(refuse_everything(&init[..end], io::sink()).is_err());
     }
-    for size in [0u32, 4, u32::MAX] {
+    for size in [0u32, 4, max + 1, u32::MAX] {
         let error = refuse_everything(&size.to_be_bytes()[..], io::sink()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
+    let mut largest = max.to_be_bytes().to_vec();
+    largest.push(kinds::STAT);
+    largest.extend_from_slice(&[0; 4]);
+    largest.extend_from_slice(&(max - 9).to_be_bytes());
+    largest.resize(4 + MAX_PACKET, b'p');
+    refuse_everything(&largest[..], io::sink()).unwrap();
+
     let mut out = Vec::new();
     refuse_everything(&init[..], &mut out).unwrap();
     assert_eq!(out, [0, 0, 0, 5, 2, 0, 0, 0, 3]);

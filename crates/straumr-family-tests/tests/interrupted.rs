@@ -289,13 +289,13 @@ async fn answers(
 
 /// One SFTP message with its length in front.
 fn sftp_message(heard: &[u8]) -> Option<usize> {
-    let n = 4 + u32::from_be_bytes(*heard.first_chunk()?) as usize;
+    let n = 4 + straumr_family_tests::sftp_contract::request_length(*heard.first_chunk()?).unwrap();
     (heard.len() >= n).then_some(n)
 }
 
 #[tokio::test]
 async fn sftp_goes_on() {
-    use straumr_sftp::{RemotePath, SessionOptions, tokio::Sftp};
+    use straumr_sftp::{RemotePath, SessionOptions, proto::kinds, tokio::Sftp};
     let options = |clock: &Arc<HandClock>| SessionOptions {
         clock: Some(clock.handle()),
         ..SessionOptions::default()
@@ -310,11 +310,11 @@ async fn sftp_goes_on() {
     let (near, far) = tokio::io::duplex(1024);
     with_peers(async |peers| {
         peers.start(answers(far, sftp_message, |request| {
-            if request[4] == 1 {
-                return b"\0\0\0\x05\x02\0\0\0\x03".to_vec();
+            if request[4] == kinds::INIT {
+                return straumr_family_tests::sftp_contract::VERSION.to_vec();
             }
             // The attributes, which are a size of 9.
-            let mut reply = b"\0\0\0\x11\x69".to_vec();
+            let mut reply = vec![0, 0, 0, 17, kinds::ATTRS];
             reply.extend_from_slice(&request[5..9]);
             reply.extend_from_slice(b"\0\0\0\x01\0\0\0\0\0\0\0\x09");
             reply

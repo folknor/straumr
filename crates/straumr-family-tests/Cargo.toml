@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+straumr-sftp.workspace = true
+
 [dev-dependencies]
 straumr-pki.workspace = true
 straumr-dial.workspace = true
@@ -29,6 +32,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 ureq.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [lints]

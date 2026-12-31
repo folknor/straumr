@@ -1,16 +1,12 @@
 //! Signals that come far more often than a timeout passes, and a peer that says
 //! nothing: every blocking driver over a `TimedSocket` still gets its timeout.
-// Others number their signals differently.
-#![cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#![cfg(target_os = "linux")]
 
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
-    ffi::{c_int, c_ulong},
     io::{self, BufRead, Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::thread::JoinHandleExt,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -33,28 +29,21 @@ use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking}
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 const STOPPED: Duration = Duration::from_millis(2);
-const SIGUSR1: c_int = 10;
 
-unsafe extern "C" {
-    // It installs the handler with SA_RESTART.
-    fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
-    safe fn pthread_self() -> c_ulong;
-    fn pthread_kill(thread: c_ulong, signal: c_int) -> c_int;
-}
-extern "C" fn nothing(_: c_int) {}
+extern "C" fn nothing(_: libc::c_int) {}
 
 /// Do `work` in a thread that gets a signal all the time until it is done. If that
 /// does not happen, the test fails with the signals still coming.
 fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     // SAFETY: the handler does nothing, so it can interrupt anything.
-    unsafe { signal(SIGUSR1, nothing) };
+    let previous =
+        unsafe { libc::signal(libc::SIGUSR1, nothing as *const () as libc::sighandler_t) };
+    assert_ne!(previous, libc::SIG_ERR);
     let done = Arc::new(AtomicBool::new(false));
-    let (started, start) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let worker = thread::spawn({
         let done = Arc::clone(&done);
         move || {
-            started.send(pthread_self()).unwrap();
             let result = work();
             done.store(true, Ordering::SeqCst);
             // The thread has to be there for as long as anybody signals it.
@@ -62,13 +51,13 @@ fn under_signals<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
             result
         }
     });
-    let id = start.recv().unwrap();
+    let id = worker.as_pthread_t();
     eventually("the timeout", || {
         if done.load(Ordering::SeqCst) || worker.is_finished() {
             return true;
         }
         // SAFETY: the thread is not joined, and so its ID is valid, before this ends.
-        assert_eq!(unsafe { pthread_kill(id, SIGUSR1) }, 0);
+        assert_eq!(unsafe { libc::pthread_kill(id, libc::SIGUSR1) }, 0);
         false
     });
     drop(release);
