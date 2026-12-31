@@ -13,6 +13,8 @@ use straumr_time::{Deadline, LAST_ANSWER_TIME, Reading};
 mod execute;
 #[cfg(any(feature = "dial", feature = "tokio"))]
 pub(crate) use execute::drive_polled;
+#[cfg(all(test, any(feature = "dial", feature = "tokio")))]
+mod tests;
 
 /// Default time for the entire opening handshake in both drivers.
 pub const OPENING_TIMEOUT: Duration = crate::tuning::OPENING_TIMEOUT;

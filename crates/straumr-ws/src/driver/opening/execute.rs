@@ -97,7 +97,8 @@ pub(crate) async fn drive_polled<P: Phase, S: port::Stream>(
         loop {
             let request = match session.next(true, alarm.reading(), |end| {
                 let expired = if armed == Some(end) {
-                    alarm.cutoff().expired()
+                    // The alarm can still be set for an earlier end, to be moved when it wakes.
+                    end.passed(alarm.reading()).expect("one opening clock")
                 } else {
                     armed = Some(end);
                     alarm.poll_until(cx, end).is_ready()
