@@ -217,7 +217,7 @@ fn accept_by<S: Punctual>(
 /// let mut ws = blocking::connect(stream, &addr, "/")?;
 /// ws.send_text("hello")?;
 /// assert_eq!(ws.read()?, Message::Text("hello".into()));
-/// ws.close(straumr_ws::CloseCode::NORMAL, "")?;
+/// ws.close(straumr_ws::CloseCode::NORMAL)?;
 /// # assert!(matches!(ws.read()?, Message::Close(_)));
 /// # assert!(matches!(ws.read(), Err(Error::Closed)));
 /// # server.join().unwrap();

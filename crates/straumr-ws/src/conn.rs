@@ -31,7 +31,7 @@ use timers::Clock;
 ///
 /// let mut conn = Connection::server();
 /// assert_eq!(conn.state(), State::Open);
-/// conn.close(CloseCode::GOING_AWAY, "restart").unwrap();
+/// conn.close(CloseCode::GOING_AWAY).unwrap();
 /// assert_eq!(conn.state(), State::Closing);
 /// ```
 #[non_exhaustive]
@@ -400,7 +400,7 @@ impl Connection {
     /// ```
     /// let mut conn = straumr_ws::Connection::server();
     /// assert!(conn.is_open());
-    /// conn.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    /// conn.close(straumr_ws::CloseCode::NORMAL).unwrap();
     /// assert!(!conn.is_open());
     /// ```
     #[must_use]

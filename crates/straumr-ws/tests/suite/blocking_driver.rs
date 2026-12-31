@@ -548,7 +548,7 @@ fn test_blocking_nothing_is_written_after_the_close_deadline() {
         let mut script = Script::reads([]);
         script.then = Some(io::ErrorKind::WouldBlock);
         let (mut ws, clock) = closing(script);
-        assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+        assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
         clock.advance(CLOSING * 2);
         ws.get_mut().then = None;
         ws.get_mut().reads.push_back(if answered {
@@ -650,7 +650,7 @@ fn test_blocking_deadline_within_a_write_still_finds_the_close() {
     script.then = Some(io::ErrorKind::WouldBlock);
     let (mut ws, clock) = closing(Slow(script, None));
     ws.get_mut().1 = Some(clock);
-    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+    assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
     ws.get_mut().0.then = None;
     assert!(ws.read().unwrap().is_close());
     assert_eq!(ws.get_ref().0.written.len(), 1);

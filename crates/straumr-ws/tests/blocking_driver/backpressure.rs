@@ -610,7 +610,7 @@ fn test_blocking_read_waits_for_nothing_where_that_is_forbidden() {
 fn test_blocking_close_deadline_ends_stuck_output() {
     let (ws, wire) = stuck(FOREVER);
     let (mut ws, clock) = closing(ws.into_inner());
-    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+    assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
     let before = wire.written.borrow().len();
     events(
         &wire,
@@ -635,7 +635,7 @@ fn test_blocking_close_deadline_within_a_stuck_write_ends_the_reading() {
         .with_limits(Limits::new().with_close_search(0))
         .with_keepalive(Keepalive::new().with_close_timeout(CLOSING));
     let mut ws = WebSocket::from_upgraded_with_clock(ws.into_inner(), &[], conn, time.handle());
-    assert!(ws.close(CloseCode::NORMAL, "").unwrap_err().is_timeout());
+    assert!(ws.close(CloseCode::NORMAL).unwrap_err().is_timeout());
     let close = client_frame(8, true, &close_payload(1000, ""));
     wire.input.borrow_mut().push_back(close);
     *wire.in_write.borrow_mut() = Some(Box::new(move |_| clock.advance(CLOSING * 2)));

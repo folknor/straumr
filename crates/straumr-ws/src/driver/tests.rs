@@ -30,7 +30,7 @@ fn closing(allowance: usize, leftover: &[u8]) -> Session {
     let mut driver = Session::new(conn, leftover);
     let turn = &mut Attempts::polled();
     assert!(matches!(
-        driver.close(NOW, turn, CloseCode::NORMAL, ""),
+        driver.close(NOW, turn, CloseCode::NORMAL.into()),
         Err(Request::Output(OutputOp::Write, _))
     ));
     driver.wrote(NOW, turn, Ok(4));
@@ -610,7 +610,7 @@ fn late_search_passes_an_overdue_partial_frame() {
     let t = &mut Attempts::blocking(false);
     assert!(matches!(receive(&mut d, NOW, t), Err(Request::Read(_, _))));
     assert!(matches!(
-        d.close(NOW, t, CloseCode::NORMAL, ""),
+        d.close(NOW, t, CloseCode::NORMAL.into()),
         Err(Request::Output(OutputOp::Write, _))
     ));
     d.wrote(NOW, t, Ok(4));
@@ -651,7 +651,7 @@ fn close_starts_one_deadline_without_ticking_idle_time() {
     let mut d = Session::new(conn, &[]);
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
-        d.close(start, t, CloseCode::NORMAL, ""),
+        d.close(start, t, CloseCode::NORMAL.into()),
         Err(Request::Output(OutputOp::Write, _))
     ));
     assert_eq!(d.phase.conn.close_deadline(), Some(Millis(102)));
@@ -1419,7 +1419,7 @@ fn a_withdrawn_pong_does_not_start_the_write_timeout_over() {
     let mut d = Session::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
     let t = &mut Attempts::blocking(false);
     assert!(matches!(
-        d.close(NOW, t, CloseCode::NORMAL, ""),
+        d.close(NOW, t, CloseCode::NORMAL.into()),
         Err(Request::Output(OutputOp::Write, _))
     ));
     d.wrote(NOW, t, Ok(4));

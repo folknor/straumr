@@ -101,7 +101,7 @@ fn test_async_a_panic_in_one_half_ends_the_wait_of_the_other() {
         assert_io(told.map(|told| told.expect("the failure comes first")));
         assert!(matches!(pin!(recv.recv()).poll(&mut cx), Poll::Ready(None)));
         assert_io(pin!(send.send("y")).poll(&mut cx));
-        assert_io(pin!(send.close(CloseCode::NORMAL, "")).poll(&mut cx));
+        assert_io(pin!(send.close(CloseCode::NORMAL)).poll(&mut cx));
         assert_io(Poll::Ready(send.start_send_unpin(Message::text("z"))));
         assert!(matches!(
             pin!(recv.finish()).poll(&mut cx),

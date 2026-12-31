@@ -3,22 +3,24 @@
 use core::fmt;
 use straumr_http_core::Hidden;
 
-/// A Close frame status code.
+/// A status code that may appear in a Close frame on the wire: 1000 to 1003,
+/// 1007 to 1014, and 3000 to 4999.
 ///
-/// Any `u16` can be represented; [`is_sendable`](CloseCode::is_sendable)
-/// says whether it may appear in a Close frame on the wire. Codes 1005,
-/// 1006, and 1015 are reserved for reporting and never sent; codes below
-/// 1000, 1004, 1016 to 2999, and 5000 and above are not assigned.
+/// No other number can be held. 1005 (no status), 1006 (no Close at all) and
+/// 1015 (TLS failure) only report a condition: this crate reports a Close
+/// without a status as `None` in its place, and a failure as
+/// [`WsError`](crate::WsError).
 ///
 /// # Examples
 ///
 /// ```
 /// use straumr_ws::CloseCode;
 ///
-/// assert!(CloseCode::NORMAL.is_sendable());
-/// assert!(CloseCode::new(4000).is_sendable()); // private use
-/// assert!(!CloseCode::NO_STATUS.is_sendable());
-/// assert_eq!(CloseCode::GOING_AWAY.as_u16(), 1001);
+/// const LOGGED_OUT: CloseCode = CloseCode::new(4000).unwrap(); // private use
+///
+/// assert_eq!(LOGGED_OUT.as_u16(), 4000);
+/// assert_eq!(CloseCode::new(1001), Some(CloseCode::GOING_AWAY));
+/// assert_eq!(CloseCode::new(1006), None);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CloseCode(u16);
@@ -32,10 +34,6 @@ impl CloseCode {
     pub const PROTOCOL_ERROR: Self = Self(1002);
     /// 1003: a data type the endpoint cannot accept.
     pub const UNSUPPORTED_DATA: Self = Self(1003);
-    /// 1005: no status code was present (reporting only, never sent).
-    pub const NO_STATUS: Self = Self(1005);
-    /// 1006: the connection closed without a Close frame (reporting only).
-    pub const ABNORMAL: Self = Self(1006);
     /// 1007: data inconsistent with the message type (invalid UTF-8).
     pub const INVALID_PAYLOAD: Self = Self(1007);
     /// 1008: a message violates the endpoint's policy.
@@ -43,6 +41,7 @@ impl CloseCode {
     /// 1009: a message too big to process.
     pub const MESSAGE_TOO_BIG: Self = Self(1009);
     /// 1010: the client expected an extension the server did not negotiate.
+    /// A server may echo it but not start a Close with it.
     pub const MANDATORY_EXTENSION: Self = Self(1010);
     /// 1011: the server hit an unexpected condition.
     pub const INTERNAL_ERROR: Self = Self(1011);
@@ -52,19 +51,40 @@ impl CloseCode {
     pub const TRY_AGAIN_LATER: Self = Self(1013);
     /// 1014: a gateway received an invalid response.
     pub const BAD_GATEWAY: Self = Self(1014);
-    /// 1015: TLS handshake failure (reporting only, never sent).
-    pub const TLS_HANDSHAKE: Self = Self(1015);
 
-    /// Wraps any code.
+    /// The code with this number, or `None` if it may not be in a Close frame.
     ///
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_ws::CloseCode::new(1000), straumr_ws::CloseCode::NORMAL);
+    /// use straumr_ws::CloseCode;
+    /// assert_eq!(CloseCode::new(1000), Some(CloseCode::NORMAL));
+    /// assert!(CloseCode::new(1004).is_none() && CloseCode::new(2999).is_none());
     /// ```
     #[must_use]
-    pub const fn new(code: u16) -> Self {
-        Self(code)
+    pub const fn new(code: u16) -> Option<Self> {
+        let code = Self(code);
+        if matches!(
+            code,
+            Self::NORMAL
+                | Self::GOING_AWAY
+                | Self::PROTOCOL_ERROR
+                | Self::UNSUPPORTED_DATA
+                | Self::INVALID_PAYLOAD
+                | Self::POLICY_VIOLATION
+                | Self::MESSAGE_TOO_BIG
+                | Self::MANDATORY_EXTENSION
+                | Self::INTERNAL_ERROR
+                | Self::SERVICE_RESTART
+                | Self::TRY_AGAIN_LATER
+                | Self::BAD_GATEWAY
+        ) || code.is_registered()
+            || code.is_private_use()
+        {
+            Some(code)
+        } else {
+            None
+        }
     }
 
     /// The numeric code.
@@ -79,44 +99,14 @@ impl CloseCode {
         self.0
     }
 
-    /// Whether the code may be sent in a Close frame: 1000 to 1003, 1007 to
-    /// 1014, and 3000 to 4999.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::CloseCode;
-    /// assert!(CloseCode::new(3000).is_sendable());
-    /// assert!(!CloseCode::new(1004).is_sendable());
-    /// assert!(!CloseCode::new(2999).is_sendable());
-    /// ```
-    #[must_use]
-    pub const fn is_sendable(&self) -> bool {
-        matches!(
-            *self,
-            Self::NORMAL
-                | Self::GOING_AWAY
-                | Self::PROTOCOL_ERROR
-                | Self::UNSUPPORTED_DATA
-                | Self::INVALID_PAYLOAD
-                | Self::POLICY_VIOLATION
-                | Self::MESSAGE_TOO_BIG
-                | Self::MANDATORY_EXTENSION
-                | Self::INTERNAL_ERROR
-                | Self::SERVICE_RESTART
-                | Self::TRY_AGAIN_LATER
-                | Self::BAD_GATEWAY
-        ) || self.is_registered()
-            || self.is_private_use()
-    }
-
     /// Whether the code is for private use by applications (4000-4999).
     ///
     /// # Examples
     ///
     /// ```
     /// use straumr_ws::CloseCode;
-    /// assert!(CloseCode::new(4001).is_private_use() && !CloseCode::new(3001).is_private_use());
+    /// assert!(CloseCode::new(4001).unwrap().is_private_use());
+    /// assert!(!CloseCode::new(3001).unwrap().is_private_use());
     /// ```
     #[must_use]
     pub const fn is_private_use(&self) -> bool {
@@ -129,28 +119,11 @@ impl CloseCode {
     /// # Examples
     ///
     /// ```
-    /// assert!(straumr_ws::CloseCode::new(3000).is_registered());
+    /// assert!(straumr_ws::CloseCode::new(3000).unwrap().is_registered());
     /// ```
     #[must_use]
     pub const fn is_registered(&self) -> bool {
         matches!(self.0, 3000..=3999)
-    }
-
-    /// Whether the code only reports a condition and is never sent on the
-    /// wire: 1005 (no status), 1006 (abnormal closure), 1015 (TLS failure).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::CloseCode;
-    /// assert!(CloseCode::ABNORMAL.is_reporting_only() && !CloseCode::NORMAL.is_reporting_only());
-    /// ```
-    #[must_use]
-    pub const fn is_reporting_only(&self) -> bool {
-        matches!(
-            *self,
-            Self::NO_STATUS | Self::ABNORMAL | Self::TLS_HANDSHAKE
-        )
     }
 }
 
@@ -166,39 +139,37 @@ impl From<CloseCode> for u16 {
     }
 }
 
-/// The status code and reason of a received Close frame.
+/// The status code and reason of a Close frame, received or to be sent. Both
+/// may be on the wire: the reason is at most 123 bytes.
+///
+/// A [`CloseCode`] alone converts into a frame without a reason.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_ws::{CloseCode, Connection, Event};
+/// use straumr_ws::{CloseCode, CloseFrame, Connection, Event};
 ///
 /// let mut client = Connection::try_client().unwrap();
 /// assert_eq!(client.feed(&[0x88, 0x05, 0x03, 0xE8, b'b', b'y', b'e']), 7);
 /// match client.poll().unwrap() {
 ///     Event::Close(Some(frame)) => {
-///         assert_eq!(frame.code(), CloseCode::NORMAL);
-///         assert_eq!(frame.reason(), "bye");
+///         assert_eq!(frame, CloseFrame::new(CloseCode::NORMAL, "bye").unwrap());
 ///     }
 ///     other => panic!("{other:?}"),
 /// }
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CloseFrame<'a> {
-    /// The status code (always sendable: invalid codes fail the connection).
-    pub(crate) code: CloseCode,
-    /// The reason, validated as UTF-8 (at most 123 bytes).
-    pub(crate) reason: &'a str,
+    code: CloseCode,
+    reason: &'a str,
 }
 
-/// The owned status and reason of a [`Message::Close`](crate::Message::Close).
-/// Sending checks that the code is sendable and the reason fits in 123 bytes.
+/// The owned status and reason of a [`Message::Close`](crate::Message::Close),
+/// under the same rules as a [`CloseFrame`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedCloseFrame {
-    /// WebSocket close status.
-    pub(crate) code: CloseCode,
-    /// UTF-8 reason following the status.
-    pub(crate) reason: String,
+    code: CloseCode,
+    reason: String,
 }
 
 fn debug(name: &str, code: CloseCode, reason: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -221,39 +192,45 @@ impl fmt::Debug for OwnedCloseFrame {
 }
 
 impl<'a> CloseFrame<'a> {
-    /// Validate a status and reason for the wire. Initiation also checks the endpoint role.
+    /// A status with a reason. Whether this end may start a Close with it
+    /// depends on its role, and is checked by the call that sends it.
     ///
     /// # Errors
     ///
-    /// Reporting-only or invalid codes and reasons longer than 123 bytes are refused.
-    pub fn new(code: CloseCode, reason: &'a str) -> Result<Self, crate::InvalidControl> {
-        if !code.is_sendable() {
-            return Err(crate::InvalidControl::CloseCodeNotSendable);
-        }
+    /// [`InvalidControl::ReasonTooLong`](crate::InvalidControl::ReasonTooLong)
+    /// for more than 123 bytes.
+    pub const fn new(code: CloseCode, reason: &'a str) -> Result<Self, crate::InvalidControl> {
         if reason.len() > crate::frame::MAX_CLOSE_REASON {
             return Err(crate::InvalidControl::ReasonTooLong);
         }
         Ok(Self { code, reason })
     }
-    /// The validated wire status.
+    /// The status.
     #[must_use]
-    pub fn code(&self) -> CloseCode {
+    pub const fn code(&self) -> CloseCode {
         self.code
     }
     /// The UTF-8 reason, at most 123 bytes.
     #[must_use]
-    pub fn reason(&self) -> &'a str {
+    pub const fn reason(&self) -> &'a str {
         self.reason
     }
-    pub(crate) fn initiate(self, role: crate::Role) -> Result<Self, crate::InvalidControl> {
-        if role == crate::Role::Server && self.code == CloseCode::MANDATORY_EXTENSION {
-            return Err(crate::InvalidControl::CloseCodeNotSendable);
+}
+impl From<CloseCode> for CloseFrame<'static> {
+    fn from(code: CloseCode) -> Self {
+        Self { code, reason: "" }
+    }
+}
+impl<'a> From<&'a OwnedCloseFrame> for CloseFrame<'a> {
+    fn from(frame: &'a OwnedCloseFrame) -> Self {
+        Self {
+            code: frame.code,
+            reason: &frame.reason,
         }
-        Ok(self)
     }
 }
 impl OwnedCloseFrame {
-    /// Copy a validated status and bounded reason.
+    /// Copies a status and its reason.
     ///
     /// # Errors
     ///
@@ -261,7 +238,7 @@ impl OwnedCloseFrame {
     pub fn new(code: CloseCode, reason: &str) -> Result<Self, crate::ValueError> {
         Self::try_from(CloseFrame::new(code, reason)?).map_err(Into::into)
     }
-    /// The validated status.
+    /// The status.
     #[must_use]
     pub fn code(&self) -> CloseCode {
         self.code
@@ -294,53 +271,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_all_wire_statuses() {
+    fn only_codes_of_the_wire_can_be_held() {
         for n in 0..=u16::MAX {
-            let code = CloseCode::new(n);
+            let on_wire = matches!(n, 1000..=1003 | 1007..=1014 | 3000..=4999);
             assert_eq!(
-                code.is_sendable(),
-                matches!(n, 1000..=1003 | 1007..=1014 | 3000..=4999)
+                CloseCode::new(n).map(|code| code.as_u16()),
+                on_wire.then_some(n)
             );
-            assert_eq!(code.is_reporting_only(), matches!(n, 1005 | 1006 | 1015));
-        }
-    }
-
-    #[test]
-    fn test_close_code_sendable_ranges_at_boundaries() {
-        for (code, ok) in [
-            (0, false),
-            (999, false),
-            (1000, true),
-            (1003, true),
-            (1004, false),
-            (1005, false),
-            (1006, false),
-            (1007, true),
-            (1014, true),
-            (1015, false),
-            (1016, false),
-            (2999, false),
-            (3000, true),
-            (4999, true),
-            (5000, false),
-            (u16::MAX, false),
-        ] {
-            assert_eq!(CloseCode::new(code).is_sendable(), ok, "{code}");
         }
         assert_eq!(u16::from(CloseCode::NORMAL), 1000);
         assert_eq!(std::format!("{}", CloseCode::NORMAL), "1000");
     }
-}
 
-#[test]
-fn test_wire_close_construction() {
-    assert_eq!(
-        OwnedCloseFrame::new(CloseCode::ABNORMAL, &"a".repeat(124)),
-        Err(crate::ValueError::Invalid(
-            crate::InvalidControl::CloseCodeNotSendable
-        ))
-    );
-    assert!(OwnedCloseFrame::new(CloseCode::ABNORMAL, "").is_err());
-    assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(124)).is_err());
-    assert!(OwnedCloseFrame::new(CloseCode::NORMAL, &"a".repeat(123)).is_ok());
+    #[test]
+    fn a_frame_bounds_its_reason() {
+        let (most, over) = ("a".repeat(123), "a".repeat(124));
+        let code = CloseCode::NORMAL;
+        assert_eq!(
+            OwnedCloseFrame::new(code, &over),
+            Err(crate::ValueError::Invalid(
+                crate::InvalidControl::ReasonTooLong
+            ))
+        );
+        let owned = OwnedCloseFrame::new(code, &most).unwrap();
+        assert_eq!(
+            CloseFrame::from(&owned),
+            CloseFrame::new(code, &most).unwrap()
+        );
+        assert_eq!(CloseFrame::from(code), CloseFrame::new(code, "").unwrap());
+    }
 }

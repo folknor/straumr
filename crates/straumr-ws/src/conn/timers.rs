@@ -440,7 +440,7 @@ impl Connection {
     /// use std::time::Duration;
     /// use straumr_ws::{CloseCode, Connection, Millis};
     /// let mut conn = Connection::server();
-    /// conn.at(Duration::from_secs(10)).close(CloseCode::NORMAL, "")?;
+    /// conn.at(Duration::from_secs(10)).close(CloseCode::NORMAL)?;
     /// assert_eq!(conn.next_deadline(), Some(Millis(15_000)));
     /// # Ok::<(), straumr_ws::SendRefusal>(())
     /// ```

@@ -136,7 +136,7 @@ fn a_connection_that_fails_tells_why_and_once() {
     let mut server = tells(
         || {
             let mut server = Connection::server();
-            server.close(CloseCode::NORMAL, "").unwrap();
+            server.close(CloseCode::NORMAL).unwrap();
             assert!(server.send_text("late").is_err());
             server
         },

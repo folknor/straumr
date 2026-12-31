@@ -293,7 +293,7 @@ fn run_test_memory_per_connection_matches_formula() {
     assert_eq!(reassembly_error, WsError::AllocationFailed);
     assert_eq!(
         WsError::AllocationFailed.close_code(),
-        CloseCode::INTERNAL_ERROR
+        Some(CloseCode::INTERNAL_ERROR)
     );
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF3]);
     assert_eq!(FAILURES.load(Relaxed), 2);
@@ -392,7 +392,7 @@ fn run_test_memory_per_connection_matches_formula() {
     let sends: [Send; 3] = [
         |conn, _| conn.send_ping(b"abc"),
         |conn, prepared| conn.send_prepared(prepared),
-        |conn, _| conn.close(CloseCode::NORMAL, "abc"),
+        |conn, _| conn.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "abc").unwrap()),
     ];
     for send in sends {
         let mut conn = Connection::server();

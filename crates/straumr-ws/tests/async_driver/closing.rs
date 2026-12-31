@@ -81,7 +81,7 @@ async fn test_async_deadline_survives_every_budget_boundary() {
         ws.feed(vec![0u8; calls - 6]).await.unwrap();
         let start = Instant::now();
         assert!(matches!(
-            ws.close(CloseCode::NORMAL, "").await,
+            ws.close(CloseCode::NORMAL).await,
             Err(Error::Protocol(WsError::CloseTimeout))
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(5), "{calls}");
@@ -225,7 +225,7 @@ async fn test_async_close_behind_a_full_queue_times_out() {
     let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server()).unwrap();
     ws.feed(vec![0u8; 1 << 20]).await.unwrap();
     let start = Instant::now();
-    let closed = paused::within(Duration::from_secs(60), ws.close(CloseCode::NORMAL, "")).await;
+    let closed = paused::within(Duration::from_secs(60), ws.close(CloseCode::NORMAL)).await;
     assert!(matches!(
         closed.expect("the close waits for ever"),
         Err(Error::Protocol(WsError::CloseTimeout))
@@ -407,7 +407,7 @@ async fn test_async_late_search_waits_for_a_stream_that_yields() {
     let stream = Eager::default();
     stream.set(|s| s.write_at_most = 64);
     let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
-    ws.close(CloseCode::NORMAL, "").await.unwrap();
+    ws.close(CloseCode::NORMAL).await.unwrap();
     stream.set(|s| {
         s.yielding_reads = true;
         s.input = client_frame(0x8, true, &close_payload(1000, ""));
@@ -433,7 +433,7 @@ async fn test_async_late_search_is_bounded() {
         let stream = Eager::default();
         stream.set(|s| s.write_at_most = 64);
         let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server()).unwrap();
-        ws.close(CloseCode::NORMAL, "").await.unwrap();
+        ws.close(CloseCode::NORMAL).await.unwrap();
         stream.set(flood);
         paused::pass(Duration::from_secs(6)).await;
         assert!(matches!(
@@ -533,9 +533,9 @@ async fn test_async_unanswered_close_times_out() {
     let (stream, mut peer) = duplex(1024);
     let (mut recv, mut send) = client(stream).split();
     let start = Instant::now();
-    send.close(CloseCode::GOING_AWAY, "").await.unwrap();
+    send.close(CloseCode::GOING_AWAY).await.unwrap();
     assert!(matches!(
-        send.close(CloseCode::NORMAL, "").await,
+        send.close(CloseCode::NORMAL).await,
         Err(Error::Closed)
     ));
     // What was on its way still arrives, and does not extend the wait.
@@ -563,7 +563,7 @@ async fn test_async_close_into_a_full_pipe_times_out() {
     drop(recv);
     let start = Instant::now();
     assert!(matches!(
-        send.close(CloseCode::NORMAL, "").await,
+        send.close(CloseCode::NORMAL).await,
         Err(Error::Protocol(WsError::CloseTimeout))
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(5));

@@ -629,7 +629,7 @@ proptest! {
                 Op::Text(n) => conn.send_text(&"t".repeat(n)),
                 Op::Binary(n) => conn.send_binary(&vec![0; n]),
                 Op::Ping => conn.send_ping(b"p"),
-                Op::Close => conn.close(straumr_ws::CloseCode::NORMAL, "bye"),
+                Op::Close => conn.close(straumr_ws::CloseFrame::new(straumr_ws::CloseCode::NORMAL, "bye").unwrap()),
                 Op::Drain(n) => {
                     written.extend_from_slice(&before[..n.min(before.len())]);
                     conn.advance_output(n.min(before.len())).unwrap();

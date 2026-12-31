@@ -50,16 +50,25 @@ fn send_after_eof_reports_failure_without_a_close_frame() {
 fn protocol_contract_only_client_initiates_extension_close() {
     let mut server = Connection::server();
     assert_eq!(
-        server.close(CloseCode::MANDATORY_EXTENSION, ""),
-        Err(crate::SendRefusal::Invalid(
-            crate::InvalidControl::CloseCodeNotSendable
-        ))
+        server.close(CloseCode::MANDATORY_EXTENSION),
+        Err(SendRefusal::ServerCannotInitiateMandatoryExtension)
     );
     assert!(server.output().is_empty());
+    // What the connection has come to is told before the role.
+    let mut closing = Connection::server();
+    closing.close(CloseCode::NORMAL).unwrap();
+    assert_eq!(
+        closing.close(CloseCode::MANDATORY_EXTENSION),
+        Err(SendRefusal::CloseAlreadySent)
+    );
     let mut client = Connection::try_client().unwrap();
-    client.close(CloseCode::MANDATORY_EXTENSION, "foo").unwrap();
+    client
+        .close(crate::CloseFrame::new(CloseCode::MANDATORY_EXTENSION, "foo").unwrap())
+        .unwrap();
     server.feed_all(client.output());
     assert!(matches!(server.poll(), Ok(Event::Close(Some(_)))));
+    // The echo has the code, and not the reason.
+    assert_eq!(server.output(), [0x88, 2, 0x03, 0xf2]);
     client.feed_all(server.output());
     assert!(matches!(client.poll(), Ok(Event::Close(Some(_)))));
 }
@@ -89,8 +98,49 @@ fn protocol_contract_early_close_errors() {
     conn.feed_all(&frame[9..]);
     assert!(matches!(
         conn.poll(),
-        Ok(Event::Close(Some(CloseFrame { reason: "é", .. })))
+        Ok(Event::Close(Some(frame))) if frame.reason() == "é"
     ));
+}
+
+/// 1002 for the code and not 1007 for the reason, wherever the input is cut.
+#[test]
+fn a_bad_close_code_is_told_before_a_bad_reason() {
+    let frame = masked(8, true, b"\x03\xeea\xff");
+    for cut in 0..=frame.len() {
+        for eof in [false, true] {
+            let mut conn = Connection::server();
+            conn.feed_all(&frame[..cut]);
+            let early = conn.poll().map(drop);
+            // The code is all here from the eighth byte on.
+            assert_eq!(early.is_err(), cut >= 8);
+            let error = early.err().unwrap_or_else(|| {
+                if eof {
+                    conn.feed_eof();
+                } else {
+                    conn.feed_all(&frame[cut..]);
+                }
+                conn.poll().unwrap_err()
+            });
+            if eof && cut < 8 {
+                assert_eq!(error, WsError::UnexpectedEof);
+                assert!(conn.output().is_empty());
+            } else {
+                assert_eq!(error, WsError::InvalidCloseCode);
+                assert_eq!(conn.output(), [0x88, 2, 0x03, 0xea]);
+            }
+        }
+    }
+}
+
+/// No status is an empty Close, sent or echoed. It is not the absence of one.
+#[test]
+fn a_close_without_a_status_is_sent_and_echoed() {
+    let mut client = Connection::try_client().unwrap();
+    let mut server = Connection::server();
+    client.send(&crate::Message::Close(None)).unwrap();
+    server.feed_all(client.output());
+    assert!(matches!(server.poll(), Ok(Event::Close(None))));
+    assert_eq!(server.output(), [0x88, 0]);
 }
 
 #[test]
@@ -135,7 +185,7 @@ fn unflushed_echo_expires_without_a_shutdown_that_might_flush_it() {
 #[test]
 fn a_later_pong_does_not_hide_a_flushed_close() {
     let mut conn = Connection::server();
-    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.close(CloseCode::NORMAL).unwrap();
     conn.advance_output(conn.buffered_output()).unwrap();
     assert!(conn.close_pending());
     conn.feed_all(&masked(9, true, b"one"));

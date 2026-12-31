@@ -7,7 +7,7 @@ use std::{io, time::Duration};
 use straumr_host::{LAST_ANSWER_TIME, conclude};
 
 use crate::{
-    IoFailure, IoOperation, OwnedCloseFrame, Resume,
+    CloseFrame, IoFailure, IoOperation, OwnedCloseFrame, Resume,
     close::CloseCode,
     conn::{Connection, GiveUp, OutputLoss, Polled},
     error::{Error, WsError, explanation},
@@ -473,11 +473,10 @@ impl Session {
         &mut self,
         now: Duration,
         turn: &mut Attempts<B>,
-        code: CloseCode,
-        reason: &str,
+        frame: CloseFrame<'_>,
     ) -> Suspension<()> {
         if self.sendable(now).is_ok()
-            && let Err(e) = self.phase.conn.close(code, reason)
+            && let Err(e) = self.phase.conn.close(frame)
         {
             return Ok(Err(Error::from(e)));
         }

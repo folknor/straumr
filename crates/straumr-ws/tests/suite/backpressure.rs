@@ -38,7 +38,7 @@ fn test_output_budget_close_and_pong_use_headroom() {
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     assert_eq!(conn.buffered_output(), 1000 + 127);
     // A Close with the longest reason still fits.
-    conn.close(CloseCode::TRY_AGAIN_LATER, &"r".repeat(123))
+    conn.close(straumr_ws::CloseFrame::new(CloseCode::TRY_AGAIN_LATER, &"r".repeat(123)).unwrap())
         .unwrap();
     assert_eq!(conn.buffered_output(), 1000 + 127 + 127);
     let frames = decode_frames(conn.output());
@@ -585,7 +585,8 @@ fn test_client_full_output_fits_masked_pong_and_close() {
     let _feed_result = conn.feed(&ping);
     let _ = conn.poll().unwrap();
     assert_eq!(conn.buffered_output(), 1131);
-    conn.close(CloseCode::NORMAL, &"x".repeat(123)).unwrap();
+    conn.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, &"x".repeat(123)).unwrap())
+        .unwrap();
     assert_eq!(conn.buffered_output(), 1262);
 }
 

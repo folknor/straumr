@@ -15,22 +15,9 @@ fn test_send_wrong_state_refused() {
         Err(SendRefusal::OtherKindInProgress)
     ));
     conn.send_text_fragment("c", true).unwrap();
+    conn.close(CloseCode::NORMAL).unwrap();
     assert!(matches!(
-        conn.close(CloseCode::NO_STATUS, ""),
-        Err(crate::SendRefusal::Invalid(
-            crate::InvalidControl::CloseCodeNotSendable
-        ))
-    ));
-    let long = "x".repeat(124);
-    assert!(matches!(
-        conn.close(CloseCode::NORMAL, &long),
-        Err(crate::SendRefusal::Invalid(
-            crate::InvalidControl::ReasonTooLong
-        ))
-    ));
-    conn.close(CloseCode::NORMAL, "").unwrap();
-    assert!(matches!(
-        conn.close(CloseCode::NORMAL, ""),
+        conn.close(CloseCode::NORMAL),
         Err(SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
@@ -175,7 +162,7 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
     let wire = [masked(9, true, b"p"), masked(8, true, b"\x03\xe8")].concat();
     for (written, left) in [(0, &b""[..]), (1, b"\x01p")] {
         let mut conn = Connection::server();
-        conn.close(CloseCode::NORMAL, "").unwrap();
+        conn.close(CloseCode::NORMAL).unwrap();
         conn.advance_output(conn.output().len()).unwrap();
         conn.feed_all(&wire);
         assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"p"));
@@ -250,7 +237,7 @@ fn protocol_contract_automatic_mask_failure_is_terminal() {
         conn.feed_all(&[opcode, 0]);
         let error = conn.poll().unwrap_err();
         assert_eq!(error, WsError::ReplyMaskUnavailable(EntropyError::Os(9)));
-        assert_eq!(error.close_code(), CloseCode::ABNORMAL);
+        assert_eq!(error.close_code(), None);
         assert!(conn.output().is_empty());
         assert!(conn.should_close_transport());
         assert!(matches!(conn.poll(), Ok(Event::Closed)));

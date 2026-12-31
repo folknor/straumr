@@ -5,7 +5,8 @@ use super::{
     lifecycle::{ClosedBy, InputEnd, Phase},
 };
 use crate::{
-    AdvanceError, CloseCode, Limits, Message, MessageKind, PreparedMessage, SendRefusal, WsError,
+    AdvanceError, CloseCode, CloseFrame, Limits, Message, MessageKind, PreparedMessage,
+    SendRefusal, WsError,
     frame::{
         Control, ControlRef, Fragments, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Piece, apply_mask,
         header_len, masks,
@@ -671,13 +672,16 @@ impl Writer {
         self.control(room, opcode, payload).map_err(Into::into)
     }
 
-    fn close(&mut self, frame: Option<(CloseCode, &str)>) -> Result<(), SendRefusal> {
+    /// Starts a Close, one without a status for `None`.
+    fn close(&mut self, frame: Option<CloseFrame<'_>>) -> Result<(), SendRefusal> {
         self.check_can_send()?;
-        // Use the same validation order as OwnedCloseFrame before the
-        // role check. A peer's echo bypasses initiation via queue_close.
-        let frame = frame
-            .map(|(code, reason)| crate::CloseFrame::new(code, reason)?.initiate(self.role()))
-            .transpose()?;
+        // Only of a Close that this end starts. The echo of a peer's goes
+        // through queue_close.
+        if self.role() == Role::Server
+            && frame.is_some_and(|frame| frame.code() == CloseCode::MANDATORY_EXTENSION)
+        {
+            return Err(SendRefusal::ServerCannotInitiateMandatoryExtension);
+        }
         self.queue_close(frame)?;
         self.transition(super::lifecycle::Transition::SentClose);
         Ok(())
@@ -719,10 +723,8 @@ impl Writer {
         self.end(ClosedBy::Wiped);
     }
 
-    pub(super) fn queue_close(
-        &mut self,
-        frame: Option<crate::CloseFrame<'_>>,
-    ) -> Result<(), QueueError> {
+    /// `None` queues a Close without a status, not nothing.
+    pub(super) fn queue_close(&mut self, frame: Option<CloseFrame<'_>>) -> Result<(), QueueError> {
         let mut payload = [0u8; MAX_CONTROL_PAYLOAD];
         let payload = ControlRef::close(frame, &mut payload);
         // The sole Close has a dedicated CONTROL_MAX slot. ControlRef
@@ -731,22 +733,23 @@ impl Writer {
         self.control(room, Control::Close, payload)
     }
 
-    /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
-    /// error's code unless one was sent or the transport is already gone.
+    /// Fails the connection (RFC 6455 section 7.1.7): queue the
+    /// Close that the error calls for, unless one was sent or the transport
+    /// is already gone.
     pub(super) fn fail(&mut self, e: WsError) -> WsError {
-        let (code, cause) = e.disposition();
+        let crate::error::Disposition { close, cause } = e.disposition();
         // A terminal transition must only report the first failure.
         if matches!(self.session.phase, Phase::Closed { .. }) {
             return e;
         }
-        if self.transport.loss.is_none()
-            && code.is_sendable()
+        if let Some(code) = close
+            && self.transport.loss.is_none()
             && matches!(self.session.phase, Phase::Open(_))
         {
             // A client may fail to obtain a mask for this Close, and then
             // ends without one. The original failure stands, and what was
             // accepted before it still goes out: its sender was told so.
-            let queued = self.queue_close(Some(crate::CloseFrame { code, reason: "" }));
+            let queued = self.queue_close(Some(code.into()));
             // A mask failure already emits the connection's entropy event.
             if matches!(queued, Err(QueueError::Allocation)) {
                 crate::reports::Report::Cleanup(crate::model::WsCleanup::CloseAllocation)
@@ -887,29 +890,29 @@ impl Connection {
             .send_control(Control::Pong, payload, Budget::Queue)
     }
 
-    /// Starts the closing handshake with `code` and `reason` (at most 123
-    /// bytes of UTF-8). Keep polling: the peer's Close completes the
+    /// Starts the closing handshake with a [`CloseCode`], or with a
+    /// [`CloseFrame`] to give a reason as well. Keep polling: the peer's Close completes the
     /// handshake ([`crate::Event::Close`], then [`crate::State::Closed`]).
     ///
     /// # Errors
     ///
-    /// [`SendRefusal`] for a code that may not be sent (1005,
-    /// 1006, 1015, unassigned codes, or 1010 on a server) or a
-    /// reason over 123 bytes; [`SendRefusal`] if a Close frame was
-    /// already sent. A refused call sends nothing.
+    /// [`SendRefusal::ServerCannotInitiateMandatoryExtension`] for code 1010
+    /// on a server; [`SendRefusal`] if a Close frame was already sent. A
+    /// refused call sends nothing.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{CloseCode, Connection};
+    /// use straumr_ws::{CloseCode, CloseFrame, Connection};
     ///
     /// let mut conn = Connection::server();
-    /// conn.close(CloseCode::NORMAL, "done").unwrap();
+    /// conn.close(CloseFrame::new(CloseCode::NORMAL, "done")?)?;
     /// assert_eq!(conn.output(), [0x88, 0x06, 0x03, 0xE8, b'd', b'o', b'n', b'e']);
     /// assert!(conn.send_text("late").is_err());
+    /// # Ok::<(), straumr_ws::SendRefusal>(())
     /// ```
-    pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), SendRefusal> {
-        self.writer.close(Some((code, reason)))
+    pub fn close<'a>(&mut self, frame: impl Into<CloseFrame<'a>>) -> Result<(), SendRefusal> {
+        self.writer.close(Some(frame.into()))
     }
 
     /// The bytes waiting to be written to the transport (including queued
@@ -1031,8 +1034,7 @@ impl Connection {
                 self.writer
                     .send_control(Control::Pong, payload.as_ref(), budget)
             }
-            Message::Close(Some(frame)) => self.close(frame.code, &frame.reason),
-            Message::Close(None) => self.writer.close(None),
+            Message::Close(frame) => self.writer.close(frame.as_ref().map(CloseFrame::from)),
         }
     }
 
@@ -1160,16 +1162,16 @@ impl Sender<'_> {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::CloseCode;
+    /// use straumr_ws::{CloseCode, CloseFrame};
     ///
     /// let mut conn = straumr_ws::Connection::server();
     /// let (_, mut sender) = conn.poll_split()?;
-    /// sender.close(CloseCode::POLICY_VIOLATION, "session ended")?;
+    /// sender.close(CloseFrame::new(CloseCode::POLICY_VIOLATION, "session ended")?)?;
     /// assert_eq!(conn.state(), straumr_ws::State::Closing);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), SendRefusal> {
-        self.writer.close(Some((code, reason)))
+    pub fn close<'a>(&mut self, frame: impl Into<CloseFrame<'a>>) -> Result<(), SendRefusal> {
+        self.writer.close(Some(frame.into()))
     }
 
     /// As [`Connection::send_prepared`].

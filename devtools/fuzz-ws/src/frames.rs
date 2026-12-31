@@ -8,8 +8,8 @@ use std::{
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_test_ws::client;
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, State, WsError,
-    frame::FrameHeader,
+    CloseCode, CloseFrame, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, State,
+    WsError, frame::FrameHeader,
 };
 
 /// Every header that decodes encodes to the same bytes, and every prefix of it
@@ -196,9 +196,20 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
                 .map_err(straumr_ws::Error::Send),
             4 => conn.send_ping(arg).map_err(straumr_ws::Error::Send),
             5 => conn.send_pong(arg).map_err(straumr_ws::Error::Send),
-            6 => conn
-                .close(CloseCode::new(u16::from(op) * 37 + 990), "bye")
-                .map_err(straumr_ws::Error::Send),
+            6 => {
+                // The operation is told by `op % 14`, so its parity says nothing.
+                let code = if (op / 14) & 1 == 0 {
+                    1000 + u16::from(arg.last().copied().unwrap_or(0) % 16)
+                } else {
+                    u16::from_be_bytes([op, arg.last().copied().unwrap_or(0)])
+                };
+                match CloseCode::new(code) {
+                    Some(code) => conn
+                        .close(CloseFrame::new(code, "bye").unwrap())
+                        .map_err(straumr_ws::Error::Send),
+                    None => Ok(()),
+                }
+            }
             7 => conn
                 .send_prepared(&prepared)
                 .map_err(straumr_ws::Error::Send),

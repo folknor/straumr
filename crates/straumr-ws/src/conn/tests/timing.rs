@@ -31,7 +31,7 @@ fn test_ending_starts_once_and_rounds_up() {
     assert_eq!(conn.close_deadline(), None);
     assert!(!conn.ending_expired(Duration::MAX));
     conn.at(Duration::from_micros(1_500))
-        .close(CloseCode::NORMAL, "")
+        .close(CloseCode::NORMAL)
         .unwrap();
     conn.at(Duration::from_millis(50));
     conn = conn.with_keepalive(Keepalive::new());
@@ -54,7 +54,7 @@ fn test_ending_starts_once_and_rounds_up() {
 fn test_ending_without_a_timeout_never_expires() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
-    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.close(CloseCode::NORMAL).unwrap();
 
     assert_eq!(conn.close_deadline(), None);
     assert_eq!(conn.next_deadline(), None);
@@ -67,7 +67,7 @@ fn a_close_timeout_set_while_ending_starts_then() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(straumr_base::time::Timeout::Off));
     conn.at(Duration::from_millis(5))
-        .close(CloseCode::NORMAL, "")
+        .close(CloseCode::NORMAL)
         .unwrap();
     assert_eq!(conn.close_deadline(), None);
 
@@ -84,7 +84,7 @@ fn test_ending_retains_a_saturated_deadline() {
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));
     conn.at(Duration::from_millis(u64::MAX))
-        .close(CloseCode::NORMAL, "")
+        .close(CloseCode::NORMAL)
         .unwrap();
     conn.at(Duration::ZERO);
 
@@ -156,7 +156,7 @@ fn protocol_contract_positive_timers_never_truncate_to_zero() {
     assert_eq!(conn.on_time(Millis(1)), Err(WsError::MessageTimeout));
 
     let mut conn = Connection::server().with_keepalive(Keepalive::new().with_close_timeout(short));
-    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.close(CloseCode::NORMAL).unwrap();
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     assert_eq!(conn.on_time(Millis(1)), Err(WsError::CloseTimeout));
     assert!(conn.output().is_empty());

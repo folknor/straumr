@@ -144,7 +144,9 @@ impl End {
     }
 
     fn close(&mut self) {
-        self.call(|conn| conn.close(CloseCode::NORMAL, "soak"));
+        self.call(|conn| {
+            conn.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "soak").unwrap())
+        });
     }
 
     /// Whether a call may be refused goes by the state before.

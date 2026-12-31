@@ -44,7 +44,9 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         next(&mut ws).await,
         Message::Pong(ControlPayload::new(b"p").unwrap())
     );
-    ws.close(CloseCode::NORMAL, "done").await.unwrap();
+    ws.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "done").unwrap())
+        .await
+        .unwrap();
     assert!(matches!(ws.send("late").await, Err(Error::Closed)));
     assert_eq!(next(&mut ws).await, normal());
     assert!(ws.recv().await.is_none());

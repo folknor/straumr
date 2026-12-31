@@ -7,8 +7,7 @@ fn session(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
             Ok(message) if message.is_data() => ws.send(&message).map_err(io::Error::other)?,
             Ok(_) => {}
             Err(e) if e.is_timeout() && up.info.stop.stopping() => {
-                ws.close(CloseCode::GOING_AWAY, "")
-                    .map_err(io::Error::other)?;
+                ws.close(CloseCode::GOING_AWAY).map_err(io::Error::other)?;
                 ws.finish().map_err(io::Error::other)?;
                 return ws.get_mut().close();
             }
@@ -133,7 +132,7 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
                     match event {
                         Event::Notified => ws.send_text("news").map_err(failed)?,
                         Event::Stopping => {
-                            ws.close(CloseCode::GOING_AWAY, "").map_err(failed)?;
+                            ws.close(CloseCode::GOING_AWAY).map_err(failed)?;
                         }
                         Event::Readable => {}
                     }

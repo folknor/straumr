@@ -23,7 +23,7 @@
 //! let mut ws = blocking::connect(stream, &addr.to_string(), "/")?;
 //! ws.send_text("hello")?;
 //! assert_eq!(ws.read()?, Message::Text("hello".into()));
-//! ws.close(CloseCode::NORMAL, "")?;
+//! ws.close(CloseCode::NORMAL)?;
 //! // The peer's answer, then the end of the closing handshake.
 //! assert_eq!(ws.read()?, Message::Close(Some(straumr_ws::OwnedCloseFrame::new(CloseCode::NORMAL,"").unwrap())));
 //! assert!(matches!(ws.read(), Err(Error::Closed)));
@@ -167,7 +167,6 @@ pub use straumr_host::{Socket, TimedSocket};
 
 use crate::{
     AcceptPolicy, ClientHandshake, Connection,
-    close::CloseCode,
     driver::{
         Attempts, Goodbye, OutputOp, ReadFeedback, ReadPlan, Request, Session, Step, Suspension,
     },
@@ -492,7 +491,8 @@ impl<S: BoundedIo> WebSocket<S> {
         self.queue(|conn| conn.send_ping(payload))
     }
 
-    /// Starts the closing handshake. Complete it with
+    /// Starts the closing handshake with a [`CloseCode`](crate::CloseCode), or with a
+    /// [`CloseFrame`](crate::CloseFrame) to give a reason as well. Complete it with
     /// [`finish`](Self::finish), or keep calling [`read`](Self::read) until it
     /// returns [`Error::Closed`]: the peer may still be sending.
     ///
@@ -507,20 +507,21 @@ impl<S: BoundedIo> WebSocket<S> {
     /// use straumr_ws::{CloseCode, Connection, blocking::WebSocket};
     ///
     /// let mut ws = WebSocket::from_upgraded(straumr_ws::blocking::Untimed(Cursor::new(Vec::new())), &[], Connection::server());
-    /// ws.close(CloseCode::NORMAL, "")?;
+    /// ws.close(CloseCode::NORMAL)?;
     /// assert_eq!(ws.get_ref().get_ref(), &[0x88, 0x02, 0x03, 0xE8]);
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
+    pub fn close<'a>(&mut self, frame: impl Into<crate::CloseFrame<'a>>) -> Result<(), Error> {
+        let frame = frame.into();
         self.driver.sendable(self.elapsed())?;
         self.pump(
             &mut Attempts::blocking(self.stream.bounded()),
-            |driver, now, turn| driver.close(now, turn, code, reason),
+            |driver, now, turn| driver.close(now, turn, frame),
         )
     }
 
     /// Completes the closing handshake, starting it with
-    /// [`CloseCode::NORMAL`] if nobody has: reads and drops messages until the
+    /// [`CloseCode::NORMAL`](crate::CloseCode::NORMAL) if nobody has: reads and drops messages until the
     /// peer's Close. The stream is still there after that. [`shutdown`](Self::shutdown) for a
     /// [`Punctual`] one, and [`shutdown_with`](Self::shutdown_with) for any other, do this and
     /// then end the stream.

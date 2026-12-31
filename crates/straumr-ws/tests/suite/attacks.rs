@@ -250,7 +250,7 @@ fn test_attack_http_bytes_after_upgrade_fail_1002() {
     let mut conn = Connection::server();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: chat.example\r\n\r\n");
     let e = conn.poll().unwrap_err();
-    assert_eq!(e.close_code(), CloseCode::PROTOCOL_ERROR);
+    assert_eq!(e.close_code(), Some(CloseCode::PROTOCOL_ERROR));
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
     // The Close with 1002 is queued.
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEA]);
@@ -451,7 +451,7 @@ fn test_attack_slow_message_idle_and_close_hang_time_out() {
     assert_eq!(idle.on_time(Millis(60_000)), Err(WsError::IdleTimeout));
     let mut hang = Connection::server().with_keepalive(k);
     let _on_time_result = hang.on_time(Millis(0));
-    hang.close(CloseCode::NORMAL, "").unwrap();
+    hang.close(CloseCode::NORMAL).unwrap();
     let _on_time_result = hang.on_time(Millis(1));
     assert_eq!(hang.on_time(Millis(5_001)), Err(WsError::CloseTimeout));
     assert!(hang.should_close_transport());
@@ -467,7 +467,8 @@ fn test_attack_slow_consumer_refused_at_budget_close_still_fits() {
         conn.send_binary(&[0; 100]),
         Err(straumr_ws::SendRefusal::Busy)
     );
-    conn.close(CloseCode::TRY_AGAIN_LATER, "slow").unwrap();
+    conn.close(straumr_ws::CloseFrame::new(CloseCode::TRY_AGAIN_LATER, "slow").unwrap())
+        .unwrap();
     assert!(conn.buffered_output() as u64 <= 4096 + Limits::CONTROL_HEADROOM);
 }
 
@@ -534,7 +535,7 @@ fn test_attack_invalid_utf8_fails_1007() {
         let e = conn.poll().unwrap_err();
         assert_eq!(
             (e, e.close_code()),
-            (WsError::InvalidUtf8, CloseCode::INVALID_PAYLOAD)
+            (WsError::InvalidUtf8, Some(CloseCode::INVALID_PAYLOAD))
         );
     }
 }
@@ -558,7 +559,7 @@ fn test_attack_extreme_arguments_never_panic() {
     assert!(conn.advance_output(usize::MAX).is_err());
     let _on_time_result = conn.on_time(Millis(u64::MAX));
     let _send_binary_result = conn.send_binary(&[]);
-    let _close_result = conn.close(CloseCode::new(u16::MAX), "");
+    let _close_result = conn.close(CloseCode::new(4999).unwrap());
     drop(conn.poll());
     frame::apply_mask(&mut [0; 7], [1, 2, 3, 4], usize::MAX);
 }
@@ -570,7 +571,7 @@ fn test_attack_revoked_session_close_1008_mid_message_then_input_ignored() {
     let mut conn = Connection::server();
     let _feed_result = conn.feed(&client_frame(0x1, false, b"half"));
     drop(conn.poll());
-    conn.close(CloseCode::POLICY_VIOLATION, "session ended")
+    conn.close(straumr_ws::CloseFrame::new(CloseCode::POLICY_VIOLATION, "session ended").unwrap())
         .unwrap();
     assert_eq!(&conn.output()[..4], [0x88, 0x0F, 0x03, 0xF0]);
     conn.wipe();
@@ -585,7 +586,7 @@ fn test_attack_revoked_session_close_1008_mid_message_then_input_ignored() {
 fn test_attack_allocation_failure_closes_1011() {
     assert_eq!(
         WsError::AllocationFailed.close_code(),
-        CloseCode::INTERNAL_ERROR
+        Some(CloseCode::INTERNAL_ERROR)
     );
 }
 

@@ -186,7 +186,8 @@ fn test_echo_localhost_socket_round_trip() {
         Got::Text("fragmented \u{2713}".into())
     );
 
-    conn.close(CloseCode::NORMAL, "bye").unwrap();
+    conn.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "bye").unwrap())
+        .unwrap();
     flush(&mut conn, &mut stream);
     assert_eq!(next(&mut conn, &mut stream), Got::Close(Some(1000)));
     assert_eq!(next(&mut conn, &mut stream), Got::Closed);

@@ -2,7 +2,7 @@
 //! `TcpStream`, a TLS stream, an in-memory pipe.
 //!
 //! ```
-//! use straumr_ws::{CloseCode, Message, tokio as ws};
+//! use straumr_ws::{CloseCode, CloseFrame, Message, tokio as ws};
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,7 +20,7 @@
 //! let mut ws = ws::connect(client, "a.example", "/").await?;
 //! ws.send("hello").await?;
 //! assert_eq!(ws.recv().await.transpose()?, Some(Message::text("hello")));
-//! ws.close(CloseCode::NORMAL, "bye").await?;
+//! ws.close(CloseFrame::new(CloseCode::NORMAL, "bye")?).await?;
 //! ws.finish().await?;
 //! server.await??;
 //! # Ok(())
@@ -598,11 +598,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn poll_close(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        code: CloseCode,
-        reason: &str,
+        frame: crate::CloseFrame<'_>,
     ) -> Poll<Result<(), Error>> {
         self.pump(turn, |driver, now, attempts| {
-            driver.close(now, attempts, code, reason)
+            driver.close(now, attempts, frame)
         })
     }
 
@@ -1100,20 +1099,26 @@ macro_rules! sending {
                 self.flush().await
             }
 
-            /// Starts the closing handshake: queues a Close and writes it. The
+            /// Starts the closing handshake: queues a Close with a [`CloseCode`],
+            /// or with a [`CloseFrame`](crate::CloseFrame) to give a reason as
+            /// well, and writes it. The
             /// close timeout runs from this call. The peer may still be
             /// sending: keep receiving until `None`, or call `finish`.
             ///
             /// # Errors
             ///
             /// [`Error::Closed`] if the connection is already closing;
-            /// [`Error::Send`] for a code or reason that may not be sent;
+            /// [`Error::Send`] for code 1010 on a server;
             /// [`Error::Io`].
             ///
             /// # Examples
             ///
             /// See the [module](self).
-            pub async fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
+            pub async fn close<'a>(
+                &mut self,
+                frame: impl Into<crate::CloseFrame<'a>>,
+            ) -> Result<(), Error> {
+                let frame = frame.into();
                 let mut started = false;
                 poll_fn(|cx| {
                     self.access().send(cx, |core, turn| {
@@ -1123,7 +1128,7 @@ macro_rules! sending {
                             core.driver.sendable(now)?;
                             started = true;
                         }
-                        core.poll_close(turn, code, reason)
+                        core.poll_close(turn, frame)
                     })
                 })
                 .await
@@ -1157,7 +1162,7 @@ macro_rules! sending {
             /// not wait for the peer's.
             fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
                 self.get_mut().access().send(cx, |core, turn| {
-                    core.poll_close(turn, CloseCode::NORMAL, "")
+                    core.poll_close(turn, CloseCode::NORMAL.into())
                 })
             }
         }

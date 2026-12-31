@@ -151,7 +151,7 @@ impl Controls {
                     Ok(frame) => frame,
                     Err(e) => return Err(writer.fail(e)),
                 };
-                writer.peer_close(frame.map(|f| f.code))?;
+                writer.peer_close(frame.map(|f| f.code()))?;
                 Ok(Event::Close(frame))
             }
         }
@@ -719,7 +719,7 @@ impl Connection {
     }
 
     /// Records that the transport closed. Before the closing handshake
-    /// completed this is [`WsError::UnexpectedEof`] (close code 1006).
+    /// completed this is [`WsError::UnexpectedEof`] (which calls for no Close).
     ///
     /// # Examples
     ///
@@ -738,7 +738,7 @@ impl Connection {
     /// # Errors
     ///
     /// A protocol violation fails the connection: a Close frame with the
-    /// error's [`close_code`](WsError::close_code) is queued in the output,
+    /// error's [`close_code`](WsError::close_code), if it has one, is queued in the output,
     /// the error is returned once, and later polls report
     /// [`Event::Closed`].
     ///
@@ -1081,10 +1081,7 @@ fn poll_inner<'r>(
 }
 
 fn close_status(hi: u8, lo: u8) -> Result<CloseCode, WsError> {
-    let code = CloseCode::new(u16::from_be_bytes([hi, lo]));
-    code.is_sendable()
-        .then_some(code)
-        .ok_or(WsError::InvalidCloseCode)
+    CloseCode::new(u16::from_be_bytes([hi, lo])).ok_or(WsError::InvalidCloseCode)
 }
 /// Reject a known-invalid prefix immediately. A split UTF-8 scalar may still complete.
 fn check_close_prefix(prefix: &[u8], declared: usize) -> Result<(), WsError> {
@@ -1103,10 +1100,15 @@ fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
     match payload {
         [] => Ok(None),
         [_] => Err(WsError::InvalidClosePayload),
-        [hi, lo, reason @ ..] => Ok(Some(CloseFrame {
-            code: close_status(*hi, *lo)?,
-            reason: core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?,
-        })),
+        [hi, lo, reason @ ..] => {
+            // The status first, as for a prefix, so that the error does not
+            // depend on how the input was cut.
+            let code = close_status(*hi, *lo)?;
+            let reason = core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?;
+            CloseFrame::new(code, reason)
+                .map(Some)
+                .map_err(|_| WsError::ControlTooLong)
+        }
     }
 }
 

@@ -362,7 +362,7 @@ impl Limits {
     /// let mut conn = Connection::server().with_limits(Limits::new().with_max_output(1024));
     /// conn.send_binary(&[0; 1000])?;
     /// assert_eq!(conn.send_binary(&[0; 100]), Err(SendRefusal::Busy));
-    /// conn.close(straumr_ws::CloseCode::GOING_AWAY, "slow reader")?; // the headroom
+    /// conn.close(straumr_ws::CloseFrame::new(straumr_ws::CloseCode::GOING_AWAY, "slow reader")?)?; // the headroom
     /// # Ok::<(), SendRefusal>(())
     /// ```
     #[must_use]

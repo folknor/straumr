@@ -30,7 +30,7 @@ fn test_async_split_uses_one_injected_clock() {
     let mut rx = Context::from_waker(&reader);
     let mut tx = Context::from_waker(&writer);
     let mut receive = pin!(recv.recv());
-    let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+    let mut close = pin!(send.close(CloseCode::NORMAL));
     assert!(receive.as_mut().poll(&mut rx).is_pending());
     clock.set(origin + Duration::from_micros(1500));
     assert!(close.as_mut().poll(&mut tx).is_pending());
@@ -93,7 +93,7 @@ fn test_async_distant_deadline_is_waited_for_in_steps() {
     assert_eq!(alarm(&clock), ping);
     {
         // The step of a half that then gives up is still the other's timer.
-        let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+        let mut close = pin!(send.close(CloseCode::NORMAL));
         let mut tx = Context::from_waker(&sender);
         assert!(close.as_mut().poll(&mut tx).is_pending());
     }
@@ -199,7 +199,7 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
             WebSocket::from_upgraded_with_clock(stream, &[], conn, Arc::new(clock)).split();
         let woken = Arc::new(Count(AtomicUsize::new(0)));
         let sender = Waker::from(Arc::clone(&woken));
-        let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+        let mut close = pin!(send.close(CloseCode::NORMAL));
         let mut tx = Context::from_waker(&sender);
         assert!(close.as_mut().poll(&mut tx).is_pending());
         assert_eq!(Arc::strong_count(&armed), 3);
@@ -231,7 +231,7 @@ fn test_async_halves_on_two_runtimes_have_one_time() {
     let (mut recv, mut send) =
         one.block_on(async { WebSocket::from_upgraded(stream, &[], conn).unwrap().split() });
     let mut receive = pin!(recv.recv());
-    let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+    let mut close = pin!(send.close(CloseCode::NORMAL));
     // Whose hour ahead would be past the close timeout of the first poll.
     for runtime in [&one, &two] {
         assert!(runtime.block_on(once(close.as_mut())).is_pending());
@@ -263,7 +263,7 @@ fn a_close_that_expires_while_arming_needs_no_timer_wake() {
     let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], Connection::server(), clock);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
-        pin!(ws.close(CloseCode::NORMAL, "")).poll(&mut cx),
+        pin!(ws.close(CloseCode::NORMAL)).poll(&mut cx),
         Poll::Ready(Err(Error::Protocol(WsError::CloseTimeout)))
     ));
 }
@@ -283,7 +283,7 @@ fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_secs(2)));
     let mut ws = WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle());
-    let mut close = pin!(ws.close(CloseCode::NORMAL, ""));
+    let mut close = pin!(ws.close(CloseCode::NORMAL));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(close.as_mut().poll(&mut cx).is_pending());
     assert_eq!(alarm(&clock), last);
@@ -374,7 +374,7 @@ async fn test_async_abandoned_receive_does_not_spin_the_sender() {
     assert!(once(pin!(recv.recv())).await.is_pending());
     let start = Instant::now();
     assert!(matches!(
-        send.close(CloseCode::NORMAL, "").await,
+        send.close(CloseCode::NORMAL).await,
         Err(Error::Protocol(WsError::CloseTimeout))
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(5));
@@ -391,7 +391,7 @@ async fn test_async_sender_keeps_the_receivers_timer() {
         .with_idle_timeout(Duration::from_secs(10));
     let conn = Connection::server().with_keepalive(keepalive);
     let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).unwrap().split();
-    let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+    let mut close = pin!(send.close(CloseCode::NORMAL));
     assert!(once(close.as_mut()).await.is_pending());
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&count));

@@ -1,7 +1,7 @@
 use super::*;
 
 /// A terminal WebSocket failure. Flush any queued output if the transport
-/// still permits it, then close the socket. Status 1006 is never sent.
+/// still permits it, then close the socket.
 /// Sends return [`SendRefusal`]. Copying a validated event can only return [`AllocationFailed`].
 ///
 /// # Examples
@@ -14,7 +14,7 @@ use super::*;
 /// assert_eq!(conn.feed(&[0x81, 0x02, b'h', b'i']), 4);
 /// let err = conn.poll().unwrap_err();
 /// assert_eq!(err, WsError::UnmaskedFrame);
-/// assert_eq!(err.close_code(), CloseCode::PROTOCOL_ERROR);
+/// assert_eq!(err.close_code(), Some(CloseCode::PROTOCOL_ERROR));
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,10 +58,10 @@ pub enum WsError {
     /// (1005, 1006, 1015, or an unassigned code). Close code 1002.
     InvalidCloseCode,
     /// The peer closed the transport without a closing handshake. No Close
-    /// frame can be sent; the status is 1006 (abnormal closure).
+    /// is sent.
     UnexpectedEof,
     /// A mandatory reply could not be masked. The connection failed
-    /// without a Close frame (abnormal closure, 1006). Flush what was
+    /// without a Close frame. Flush what was
     /// queued before, then close the transport.
     ReplyMaskUnavailable(EntropyError),
     /// No byte arrived for the keepalive's idle timeout. A Close with 1001
@@ -69,8 +69,7 @@ pub enum WsError {
     /// close the transport.
     IdleTimeout,
     /// The closing handshake, a final write or transport shutdown ran out of time.
-    /// Nothing more is sent (1006 is reported, never sent); close the
-    /// transport.
+    /// Nothing more is sent; close the transport.
     CloseTimeout,
     /// A data message, a frame header, or a control frame stayed incomplete
     /// past the message timeout (a slow peer holds its memory). A Close with 1008 was queued; flush it,
@@ -78,7 +77,7 @@ pub enum WsError {
     MessageTimeout,
     /// The transport took no output for the write timeout
     /// ([`Connection::with_write_timeout`](crate::Connection::with_write_timeout)), though
-    /// there was some all the time. Nothing more is sent (1006 is reported, never sent);
+    /// there was some all the time. Nothing more is sent;
     /// close the transport.
     WriteTimeout,
     /// A connection buffer could not grow for input or for a reply, which ends
@@ -88,29 +87,40 @@ pub enum WsError {
     AllocationFailed,
 }
 
+/// What a failure calls for. The two are independent: transport deadlines
+/// have their own diagnostics in the driver.
+pub(crate) struct Disposition {
+    /// The status of the Close to send, or `None` to send no Close at all.
+    pub(crate) close: Option<CloseCode>,
+    pub(crate) cause: Option<crate::model::WsFailure>,
+}
+
 impl WsError {
-    /// For a connection failure, its status code: the code of the Close
-    /// frame to send if possible, or 1006 for abnormal closure (EOF,
-    /// close or write timeout, or failure to obtain a mandatory reply's mask).
+    /// The status code of the Close that this failure calls for, if one can
+    /// still be sent. `None` if it calls for none: the transport ended or no
+    /// longer takes output, or the reply that failed could not be masked.
+    /// Other APIs report 1006 for these.
+    ///
+    /// It does not say whether a Close was queued: one may have been sent
+    /// before the failure.
     ///
     /// # Examples
     ///
     /// ```
     /// use straumr_ws::{CloseCode, WsError};
     ///
-    /// assert_eq!(WsError::InvalidUtf8.close_code(), CloseCode::INVALID_PAYLOAD);
-    /// assert_eq!(WsError::FrameTooLarge.close_code(), CloseCode::MESSAGE_TOO_BIG);
-    /// assert_eq!(WsError::UnexpectedEof.close_code(), CloseCode::ABNORMAL);
+    /// assert_eq!(WsError::InvalidUtf8.close_code(), Some(CloseCode::INVALID_PAYLOAD));
+    /// assert_eq!(WsError::FrameTooLarge.close_code(), Some(CloseCode::MESSAGE_TOO_BIG));
+    /// assert_eq!(WsError::UnexpectedEof.close_code(), None);
     /// ```
     #[must_use]
-    pub const fn close_code(&self) -> CloseCode {
-        self.disposition().0
+    pub const fn close_code(&self) -> Option<CloseCode> {
+        self.disposition().close
     }
 
-    // Transport deadlines have their own diagnostics in the driver.
-    pub(crate) const fn disposition(self) -> (CloseCode, Option<crate::model::WsFailure>) {
+    pub(crate) const fn disposition(self) -> Disposition {
         use crate::model::WsFailure as Cause;
-        let (status, cause) = match self {
+        let (close, cause) = match self {
             Self::ReservedBits
             | Self::ReservedOpcode
             | Self::FragmentedControl
@@ -121,18 +131,27 @@ impl WsError {
             | Self::UnexpectedContinuation
             | Self::ExpectedContinuation
             | Self::InvalidClosePayload
-            | Self::InvalidCloseCode => (CloseCode::PROTOCOL_ERROR, Cause::Protocol),
-            Self::InvalidUtf8 => (CloseCode::INVALID_PAYLOAD, Cause::InvalidUtf8),
-            Self::FrameTooLarge => (CloseCode::MESSAGE_TOO_BIG, Cause::FrameTooLarge),
-            Self::MessageTooLarge => (CloseCode::MESSAGE_TOO_BIG, Cause::MessageTooLarge),
-            Self::UnexpectedEof => (CloseCode::ABNORMAL, Cause::UnexpectedEof),
-            Self::ReplyMaskUnavailable(_) => (CloseCode::ABNORMAL, Cause::ReplyMaskUnavailable),
-            Self::IdleTimeout => (CloseCode::GOING_AWAY, Cause::IdleTimeout),
-            Self::MessageTimeout => (CloseCode::POLICY_VIOLATION, Cause::MessageTimeout),
-            Self::AllocationFailed => (CloseCode::INTERNAL_ERROR, Cause::AllocationFailed),
-            Self::CloseTimeout | Self::WriteTimeout => return (CloseCode::ABNORMAL, None),
+            | Self::InvalidCloseCode => (Some(CloseCode::PROTOCOL_ERROR), Some(Cause::Protocol)),
+            Self::InvalidUtf8 => (Some(CloseCode::INVALID_PAYLOAD), Some(Cause::InvalidUtf8)),
+            Self::FrameTooLarge => (Some(CloseCode::MESSAGE_TOO_BIG), Some(Cause::FrameTooLarge)),
+            Self::MessageTooLarge => (
+                Some(CloseCode::MESSAGE_TOO_BIG),
+                Some(Cause::MessageTooLarge),
+            ),
+            Self::IdleTimeout => (Some(CloseCode::GOING_AWAY), Some(Cause::IdleTimeout)),
+            Self::MessageTimeout => (
+                Some(CloseCode::POLICY_VIOLATION),
+                Some(Cause::MessageTimeout),
+            ),
+            Self::AllocationFailed => (
+                Some(CloseCode::INTERNAL_ERROR),
+                Some(Cause::AllocationFailed),
+            ),
+            Self::UnexpectedEof => (None, Some(Cause::UnexpectedEof)),
+            Self::ReplyMaskUnavailable(_) => (None, Some(Cause::ReplyMaskUnavailable)),
+            Self::CloseTimeout | Self::WriteTimeout => (None, None),
         };
-        (status, Some(cause))
+        Disposition { close, cause }
     }
 }
 

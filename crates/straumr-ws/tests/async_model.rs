@@ -142,7 +142,7 @@ async fn send_all(
     }
     send.flush().await.unwrap();
     if close {
-        send.close(CloseCode::NORMAL, "").await.unwrap();
+        send.close(CloseCode::NORMAL).await.unwrap();
     }
 }
 
@@ -310,7 +310,7 @@ fn run(seed: u64, constrained: bool) -> bool {
             }
             _ => match script.pop_front() {
                 Some(m) => peer.send(&m).unwrap(),
-                None => peer.close(CloseCode::NORMAL, "").unwrap(),
+                None => peer.close(CloseCode::NORMAL).unwrap(),
             },
         }
     }

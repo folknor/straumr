@@ -385,7 +385,7 @@ fn a_departing_client_can_reset_the_socket_or_truncate_tls() {
                 });
                 let mut client = server.connect();
                 if client_first {
-                    client.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+                    client.close(straumr_ws::CloseCode::NORMAL).unwrap();
                 }
                 assert!(client.read().unwrap().is_close());
                 drop(client);

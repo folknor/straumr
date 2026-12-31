@@ -56,7 +56,8 @@ fn test_blocking_echo_round_trip_and_close() {
     let big = "x".repeat(300_000);
     ws.send_text(&big).unwrap();
     assert_eq!(ws.read().unwrap(), Message::Text(big));
-    ws.close(CloseCode::NORMAL, "done").unwrap();
+    ws.close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "done").unwrap())
+        .unwrap();
     assert_eq!(
         ws.read().unwrap(),
         Message::Close(Some(OwnedCloseFrame::new(CloseCode::NORMAL, "").unwrap()))

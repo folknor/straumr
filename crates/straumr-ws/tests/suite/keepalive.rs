@@ -78,7 +78,7 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
     let e = conn.on_time(Millis(10_000)).unwrap_err();
     assert_eq!(
         (e, e.close_code()),
-        (WsError::IdleTimeout, CloseCode::GOING_AWAY)
+        (WsError::IdleTimeout, Some(CloseCode::GOING_AWAY))
     );
     assert_eq!(drain(&mut conn), [(Opcode::Close, true, vec![0x03, 0xE9])]);
     assert_eq!(conn.state(), State::Closed);
@@ -93,7 +93,7 @@ fn test_keepalive_close_timeout_sends_nothing_more() {
     let mut conn = straumr_test_ws::client([1; 32]).with_keepalive(Keepalive::new());
     let _on_time_result = conn.on_time(Millis(100));
     conn.at(Duration::from_millis(200))
-        .close(CloseCode::NORMAL, "")
+        .close(CloseCode::NORMAL)
         .unwrap();
     let _ = drain(&mut conn);
     // The Close is first seen at 200 ms: due 5 s later, inclusive.
@@ -122,7 +122,7 @@ fn test_keepalive_slow_message_fails_1008() {
     let e = conn.on_time(Millis(11_000)).unwrap_err();
     assert_eq!(
         (e, e.close_code()),
-        (WsError::MessageTimeout, CloseCode::POLICY_VIOLATION)
+        (WsError::MessageTimeout, Some(CloseCode::POLICY_VIOLATION))
     );
     assert_eq!(drain(&mut conn), [(Opcode::Close, true, vec![0x03, 0xF0])]);
 }
@@ -268,7 +268,7 @@ fn test_close_wait_starts_at_failed_read() {
 #[test]
 fn test_close_timeout_without_keepalive() {
     let mut conn = Connection::server();
-    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.close(CloseCode::NORMAL).unwrap();
     let n = conn.output().len();
     conn.advance_output(n).unwrap();
     assert_eq!(conn.on_time(Millis(0)), Ok(straumr_ws::Tick::Nothing));
@@ -312,7 +312,7 @@ fn test_set_keepalive_counts_from_its_time() {
     assert_eq!(conn.on_time(first), Ok(Tick::PingQueued));
     conn.set_keepalive(editor_tool(), first);
     assert_eq!(conn.on_time(Millis(first.0 * 2)), Ok(Tick::PingQueued));
-    conn.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    conn.close(straumr_ws::CloseCode::NORMAL).unwrap();
     conn.on_time(Millis(first.0 * 2)).unwrap();
     let end = conn.next_deadline();
     let k = Keepalive::new().with_close_timeout(secs(1));

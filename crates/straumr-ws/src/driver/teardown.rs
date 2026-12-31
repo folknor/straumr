@@ -51,7 +51,7 @@ impl Session {
     fn closing<const B: bool>(&mut self, now: Duration, turn: &mut Attempts<B>) -> Suspension<()> {
         turn.call = Call::Finish;
         if self.sendable(now).is_ok()
-            && let Err(e) = self.phase.conn.close(CloseCode::NORMAL, "")
+            && let Err(e) = self.phase.conn.close(CloseCode::NORMAL)
         {
             return Ok(Err(Error::from(e)));
         }

@@ -10,7 +10,9 @@ use straumr_ws::{CloseCode, Connection, Event, Limits, State, WsError, frame::Op
 #[test]
 fn test_close_server_initiated_completes() {
     let mut server = Connection::server();
-    server.close(CloseCode::GOING_AWAY, "restart").unwrap();
+    server
+        .close(straumr_ws::CloseFrame::new(CloseCode::GOING_AWAY, "restart").unwrap())
+        .unwrap();
     assert_eq!(server.state(), State::Closing);
     assert_eq!(
         decode_frames(server.output()),
@@ -35,7 +37,7 @@ fn test_close_server_initiated_completes() {
         Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     assert!(matches!(
-        server.close(CloseCode::NORMAL, ""),
+        server.close(CloseCode::NORMAL),
         Err(straumr_ws::SendRefusal::CloseAlreadySent)
     ));
     // The peer may still send data and pings before its Close: data is
@@ -99,7 +101,9 @@ fn buffered_peer_close_survives_eof_until_echo_drains() {
 fn test_close_client_initiated_completes() {
     let mut client = straumr_test_ws::client([5; 32]);
     let mut server = Connection::server();
-    client.close(CloseCode::NORMAL, "done").unwrap();
+    client
+        .close(straumr_ws::CloseFrame::new(CloseCode::NORMAL, "done").unwrap())
+        .unwrap();
     let wire = client.output().to_vec();
     client.advance_output(wire.len()).unwrap();
     let (events, reply) = drive(&mut server, &[&wire], false);
@@ -118,7 +122,7 @@ fn test_close_during_outgoing_fragments_allowed() {
     // A Close may interrupt our own fragmented message; nothing may follow.
     let mut server = Connection::server();
     server.send_text_fragment("par", false).unwrap();
-    server.close(CloseCode::NORMAL, "").unwrap();
+    server.close(CloseCode::NORMAL).unwrap();
     assert!(matches!(
         server.send_text_fragment("t", true),
         Err(straumr_ws::SendRefusal::CloseAlreadySent)
@@ -134,7 +138,7 @@ fn test_pong_pending_written_before_close() {
     let mut server = Connection::server();
     let _feed_result = server.feed(&client_frame(0x9, true, b"hb"));
     assert!(matches!(server.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"hb"));
-    server.close(CloseCode::NORMAL, "").unwrap();
+    server.close(CloseCode::NORMAL).unwrap();
     let frames = decode_frames(server.output());
     assert_eq!(
         frames,
@@ -148,7 +152,7 @@ fn test_pong_pending_written_before_close() {
 #[test]
 fn test_eof_while_closing_reports_1006() {
     let mut server = Connection::server();
-    server.close(CloseCode::NORMAL, "").unwrap();
+    server.close(CloseCode::NORMAL).unwrap();
     server.advance_output(server.output().len()).unwrap();
     let (events, out) = drive(&mut server, &[], true);
     assert_eq!(events, [Ev::Err(WsError::UnexpectedEof)]);
@@ -170,7 +174,7 @@ fn test_failure_after_close_sent_queues_nothing() {
     // Once this end has sent its Close, a protocol error must not queue a
     // second Close frame.
     let mut server = Connection::server();
-    server.close(CloseCode::NORMAL, "").unwrap();
+    server.close(CloseCode::NORMAL).unwrap();
     server.advance_output(server.output().len()).unwrap();
     let (events, out) = drive(&mut server, &[&server_frame(0x1, true, b"x")], false);
     assert_eq!(events, [Ev::Err(WsError::UnmaskedFrame)]);
@@ -258,13 +262,8 @@ fn test_usage_errors_no_close_code() {
     assert_eq!(err, SendRefusal::Invalid(InvalidControl::ControlTooLong));
     let err = conn.send_pong(&[0; 126]).unwrap_err();
     assert_eq!(err, SendRefusal::Invalid(InvalidControl::ControlTooLong));
-    let err = conn.close(CloseCode::NO_STATUS, "").unwrap_err();
-    assert_eq!(
-        err,
-        SendRefusal::Invalid(InvalidControl::CloseCodeNotSendable)
-    );
-    let err = conn.close(CloseCode::NORMAL, &"x".repeat(124)).unwrap_err();
-    assert_eq!(err, SendRefusal::Invalid(InvalidControl::ReasonTooLong));
+    let err = conn.close(CloseCode::MANDATORY_EXTENSION).unwrap_err();
+    assert_eq!(err, SendRefusal::ServerCannotInitiateMandatoryExtension);
     assert_eq!(conn.state(), State::Open);
     assert!(conn.output().is_empty());
     conn.send_text("still open").unwrap();

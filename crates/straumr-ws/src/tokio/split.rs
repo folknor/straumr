@@ -281,7 +281,7 @@ impl<S> Shared<S> {
         if !matches!(parked.admission, Admission::Vacant) {
             return Err(Error::Send(crate::SendRefusal::Busy));
         }
-        // OwnedCloseFrame already checked the code and reason, in that order,
+        // An OwnedCloseFrame has a code and a reason of the wire
         // and fits the Close headroom. Only the writer checks initiation
         // for this role, so a server's 1010 refusal can still be deferred.
         self.limits.check_reservation(self.role, message)?;
@@ -655,9 +655,9 @@ mod tests {
                     .receive(&mut cx, |_, _| {
                         assert!(matches!(
                             send.start_send_unpin(Message::text("refused")),
-                            Err(Error::Send(crate::SendRefusal::Invalid(
-                                crate::InvalidControl::CloseCodeNotSendable
-                            )))
+                            Err(Error::Send(
+                                crate::SendRefusal::ServerCannotInitiateMandatoryExtension
+                            ))
                         ));
                         Poll::Ready(())
                     })
@@ -666,6 +666,55 @@ mod tests {
             send.send("next").await.unwrap();
             assert_eq!(recv.stats().messages_out, 1);
         }
+    }
+
+    /// A Close of the peer in the same turn ends the connection first, and that is told and not
+    /// the role.
+    #[tokio::test]
+    async fn a_peer_close_goes_before_a_deferred_role_refusal() {
+        let (stream, _peer) = ::tokio::io::duplex(64);
+        let wire = [0x88, 0x80, 0, 0, 0, 0];
+        let (recv, mut send) = WebSocket::from_upgraded(stream, &wire, Connection::server())
+            .unwrap()
+            .split();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            send.poll_ready_unpin(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            recv.access()
+                .receive(&mut cx, |core, _| {
+                    let frame = crate::OwnedCloseFrame::new(CloseCode::MANDATORY_EXTENSION, "");
+                    send.start_send_unpin(Message::Close(Some(frame.unwrap())))
+                        .unwrap();
+                    let conn = &mut core.driver.phase.conn;
+                    assert!(matches!(conn.poll(), Ok(crate::Event::Close(None))));
+                    Poll::Ready(())
+                })
+                .is_ready()
+        );
+        assert!(matches!(send.send("next").await, Err(Error::Closed)));
+    }
+
+    #[test]
+    fn closing_is_send_for_every_form_of_a_frame() {
+        fn is_send<T: Send>(_: T) {}
+        fn check<'a>(
+            socket: &mut WebSocket<::tokio::io::DuplexStream>,
+            half: &mut SendHalf<::tokio::io::DuplexStream>,
+            reason: &'a str,
+            owned: &'a crate::OwnedCloseFrame,
+        ) {
+            let frame = crate::CloseFrame::new(CloseCode::NORMAL, reason).unwrap();
+            is_send(socket.close(CloseCode::NORMAL));
+            is_send(socket.close(frame));
+            is_send(socket.close(owned));
+            is_send(half.close(CloseCode::NORMAL));
+            is_send(half.close(frame));
+            is_send(half.close(owned));
+        }
+        let _ = check;
     }
 
     /// Each half makes every other call, so it is always the receiver whose flush is done. That is

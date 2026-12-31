@@ -10,7 +10,7 @@ use super::*;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SendRefusal {
-    /// Invalid control payload, Close code or reason.
+    /// A control payload or a Close reason too long for its frame.
     Invalid(InvalidControl),
     /// The mask source failed. No frames from the send were committed.
     RandomUnavailable(EntropyError),
@@ -34,6 +34,10 @@ pub enum SendRefusal {
     },
     /// A fragmented message of the other type is being sent.
     OtherKindInProgress,
+    /// Only a client starts a Close with
+    /// [`CloseCode::MANDATORY_EXTENSION`](crate::CloseCode::MANDATORY_EXTENSION)
+    /// (1010). A server that receives one still echoes it.
+    ServerCannotInitiateMandatoryExtension,
     /// A client masks every frame; prepared messages are for servers.
     ClientCannotSendPrepared,
     /// A prepared frame exceeds this recipient's outgoing frame limit.
@@ -58,6 +62,9 @@ impl fmt::Display for SendRefusal {
             }
             Self::OtherKindInProgress => {
                 f.write_str("a fragmented message of the other type is being sent")
+            }
+            Self::ServerCannotInitiateMandatoryExtension => {
+                f.write_str("only a client starts a Close with code 1010")
             }
             Self::ClientCannotSendPrepared => {
                 f.write_str("a client masks every frame; prepared messages are for servers")
@@ -84,7 +91,7 @@ where
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ValueError {
-    /// The control payload or Close status was invalid.
+    /// The control payload or Close reason was too long.
     Invalid(InvalidControl),
     /// Preparing the message would exceed the caller's wire byte ceiling.
     TooLarge,
@@ -136,13 +143,11 @@ where
     }
 }
 
-/// A control payload or Close status cannot be used on the wire.
+/// A control payload or Close reason does not fit its frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidControl {
     /// A control payload exceeds 125 bytes.
     ControlTooLong,
-    /// This endpoint may not send the code.
-    CloseCodeNotSendable,
     /// A Close reason exceeds 123 bytes.
     ReasonTooLong,
 }
@@ -150,7 +155,6 @@ impl fmt::Display for InvalidControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ControlTooLong => "control frame payload over 125 bytes",
-            Self::CloseCodeNotSendable => "close code may not be sent by this endpoint",
             Self::ReasonTooLong => "close reason over 123 bytes",
         })
     }

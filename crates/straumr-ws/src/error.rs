@@ -16,6 +16,7 @@ pub use call::{AdvanceError, AllocationFailed, InvalidControl, SendRefusal, Valu
 pub use driver::{
     DriverAborted, Error, Interruption, InterruptionCause, IoFailure, IoOperation, Resume,
 };
+pub(crate) use engine::Disposition;
 pub use engine::WsError;
 pub use opening::{ConfigError, HeadReadError, RequestRefusal, ResponseRejected, UrlError};
 
@@ -201,20 +202,24 @@ mod tests {
     fn test_ws_error_protocol_errors_map_to_close_codes() {
         assert_eq!(
             WsError::ReservedOpcode.close_code(),
-            CloseCode::PROTOCOL_ERROR
+            Some(CloseCode::PROTOCOL_ERROR)
         );
         assert_eq!(
             WsError::MessageTooLarge.close_code(),
-            CloseCode::MESSAGE_TOO_BIG
+            Some(CloseCode::MESSAGE_TOO_BIG)
         );
         for error in [
             WsError::UnexpectedEof,
             WsError::CloseTimeout,
             WsError::WriteTimeout,
         ] {
-            assert_eq!(error.close_code(), CloseCode::ABNORMAL);
+            assert_eq!(error.close_code(), None);
         }
         assert!(matches!(Error::from(SendRefusal::Busy), Error::Send(_)));
+        assert!(matches!(
+            Error::from(InvalidControl::ReasonTooLong),
+            Error::Send(SendRefusal::Invalid(InvalidControl::ReasonTooLong))
+        ));
     }
 
     #[test]

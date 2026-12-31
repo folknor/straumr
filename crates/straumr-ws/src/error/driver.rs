@@ -263,6 +263,11 @@ impl From<EntropyError> for Error {
         Self::Setup(e)
     }
 }
+impl From<crate::InvalidControl> for Error {
+    fn from(e: crate::InvalidControl) -> Self {
+        Self::Send(e.into())
+    }
+}
 impl From<SendRefusal> for Error {
     fn from(e: SendRefusal) -> Self {
         match e {

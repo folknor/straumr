@@ -193,7 +193,7 @@ impl Socket for Polled<'_> {
         counted(self.1, self.0.flush()).await
     }
     async fn close(&mut self) -> Result<(), Error> {
-        counted(self.1, self.0.close(CloseCode::NORMAL, "")).await
+        counted(self.1, self.0.close(CloseCode::NORMAL)).await
     }
     async fn finish(&mut self) -> Result<(), Error> {
         counted(self.1, self.0.finish()).await
@@ -249,7 +249,7 @@ impl Socket for Dialled<'_> {
         self.resumed(Resume::FlushAccepted, sent, blocking::WebSocket::flush)
     }
     async fn close(&mut self) -> Result<(), Error> {
-        let closed = self.0.close(CloseCode::NORMAL, "");
+        let closed = self.0.close(CloseCode::NORMAL);
         self.resumed(Resume::FlushAccepted, closed, blocking::WebSocket::flush)
     }
     async fn finish(&mut self) -> Result<(), Error> {
@@ -366,7 +366,7 @@ fn halves(log: &Log<'_>, socket: ws::WebSocket<Line>, plan: Plan, clock: &Virtua
         }
         if plan.closes {
             let begun = log.begin();
-            let closed = counted(log.line, sender.close(CloseCode::NORMAL, "")).await;
+            let closed = counted(log.line, sender.close(CloseCode::NORMAL)).await;
             log.add(begun, What::Closed(closed.map_err(|e| why(&e))));
         }
     };
