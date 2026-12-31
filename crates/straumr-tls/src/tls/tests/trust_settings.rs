@@ -5,11 +5,12 @@ use crate::tls::pair::run;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
     AlertDescription, CertificatePolicy, CertificateVerifier, ClientAuth, ClientAuthMode,
-    ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Identity, PeerCertificates,
+    ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, DistrustList, Error, Identity,
+    PeerCertificates,
     ProtocolVersion::{self, TLSv1_2, TLSv1_3},
     RootCertStore, RootTrust, ServerConfigBuilder, SoleVerifier, Trust, VerifierError, WallClock,
 };
-use crate::x509::Time;
+use crate::x509::{CertSigner, Certificate, DeclaredRole, Profile, Time, extension};
 use alloc::{sync::Arc, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
@@ -160,6 +161,85 @@ fn other_roots_keep_the_rest_of_the_demands_on_clients() {
             let fresh = ClientAuth::new(ca.roots(), ClientAuthMode::Optional).unwrap();
             let next = config.to_builder().without_client_auth().client_auth(fresh);
             assert_eq!(both(shows(), next).1, Ok(()), "{v:?} {what}");
+        }
+    }
+}
+
+/// Roots that are loaded again bring no distrusted issuer back, neither in handshakes nor in the
+/// policy that a configuration gives away. The entry matches nothing until they come.
+#[test]
+fn other_roots_keep_what_is_distrusted() {
+    let (old, new) = (stranger(), CaFixture::new(b"settings-new"));
+    let middle = CaFixture::new(b"settings-middle");
+    let public = CertSigner::Ecdsa(&middle.ca_key).public_key();
+    let role = extension::basic_constraints(DeclaredRole::Ca { path_len: None });
+    let between = Certificate::fixture(
+        &CertSigner::Ecdsa(&new.ca_key),
+        &new.ca_name,
+        Ok(Profile::from_extensions(
+            &middle.ca_name,
+            &public,
+            &validity(),
+            2,
+            &[role],
+        )),
+    )
+    .unwrap();
+    let (leaf, key) = middle.issue(b"settings-below", HOST, 70, &validity());
+    let chain = vec![leaf, between.to_der().to_vec()];
+    let name = crate::tls::ReferenceName::parse(HOST).unwrap();
+    let shown = || Identity::new(chain.clone(), key.clone()).unwrap();
+    let mut by_key = DistrustList::new();
+    by_key.add_spki_sha256(between.spki_der().fingerprint());
+    let mut by_cert = DistrustList::new();
+    by_cert.add_cert_sha256(between.fingerprint());
+    let distrusted = || Reason::RejectedIssuerCandidate(Reason::Distrusted.into());
+
+    for v in [TLSv1_2, TLSv1_3] {
+        let server = server_builder(v, v, chain.clone(), key.clone()).dated(now());
+        let server = server.build().unwrap();
+        let of_server = |trust: &RootTrust| {
+            let config = client(v, trust.clone()).dated(now());
+            let policy = config.build().unwrap().server_policy().unwrap();
+            let offline = policy.verify_server_chain(&chain, &name, &now()).err();
+            let live = both(client(v, trust.clone()).dated(now()), server.to_builder()).0;
+            let live = live.is_err().then(|| why(live));
+            assert_eq!(live, offline);
+            live.map(|refusal| refusal.reason().clone())
+        };
+        let of_client = |auth: &ClientAuth| {
+            let config = server.to_builder().client_auth(auth.clone());
+            let policy = config.build().unwrap().client_policy().unwrap();
+            let offline = policy.verify_client_chain(&chain, &now()).err();
+            let config = server.to_builder().client_auth(auth.clone());
+            let live = both(unverifying_client(v, v).identity(shown()), config).1;
+            let live = live.is_err().then(|| why(live));
+            assert_eq!(live, offline);
+            live.map(|refusal| refusal.reason().clone())
+        };
+        for list in [&by_key, &by_cert] {
+            let trust = RootTrust::new(old.clone()).unwrap();
+            assert_eq!(of_server(&trust), Some(Reason::UnknownIssuer));
+            let trust = trust.distrust(list.clone());
+            let trust = trust.with_roots(new.roots()).unwrap();
+            assert_eq!(of_server(&trust), Some(distrusted()));
+            assert!(trust.distrusted().is_distrusted(&chain[1]).unwrap());
+            // Another list takes the place of this one.
+            let trust = trust.distrust(DistrustList::new());
+            assert_eq!(of_server(&trust), None);
+            let trust = trust.with_roots(old.clone()).unwrap();
+            assert_eq!(of_server(&trust), Some(Reason::UnknownIssuer));
+
+            let auth = ClientAuth::new(old.clone(), ClientAuthMode::Required).unwrap();
+            assert_eq!(of_client(&auth), Some(Reason::UnknownIssuer));
+            let auth = auth.distrust(list.clone());
+            let auth = auth.with_roots(new.roots()).unwrap();
+            assert_eq!(of_client(&auth), Some(distrusted()));
+            assert!(auth.distrusted().is_distrusted(&chain[1]).unwrap());
+            let auth = auth.distrust(DistrustList::new());
+            assert_eq!(of_client(&auth), None);
+            let auth = auth.with_roots(old.clone()).unwrap();
+            assert_eq!(of_client(&auth), Some(Reason::UnknownIssuer));
         }
     }
 }

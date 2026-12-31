@@ -16,6 +16,7 @@
 
 #[cfg(test)]
 use super::CrlStore;
+use super::DistrustList;
 use super::crls::{Coverage, Expiry, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal};
 use super::ocsp::CandidateSigner;
@@ -83,6 +84,7 @@ pub(super) struct IssuerView<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Rules<'a> {
     pub(super) roots: &'a RootCertStore,
+    pub(super) distrust: &'a DistrustList,
     pub(super) crls: Lists<'a>,
     pub(super) time: &'a Time,
     pub(super) policy: &'a SignaturePolicy,
@@ -96,7 +98,7 @@ pub(super) struct Rules<'a> {
 /// certificate that never passed through the chain validator, so it is
 /// held to what the path would have asked of it:
 ///
-/// * the store's distrust list, by fingerprint and by public key;
+/// * the distrust list, by fingerprint and by public key;
 /// * revocation, per RFC 6960 §4.2.2.2.1. A responder certificate carrying
 ///   `id-pkix-ocsp-nocheck` is exempt, as the CA asked. Otherwise it is
 ///   checked against `crls` exactly as the certificate it speaks for: no CRL
@@ -147,8 +149,8 @@ pub(super) fn check_staple(
         let refused = |reason| Refused(OcspRefusal::Responder(Box::new(reason)));
         let responder = embedded.checked(opts.now).map_err(check)?;
         rules
-            .roots
-            .check_distrust(
+            .distrust
+            .check(
                 responder.to_der(),
                 responder.spki_der(),
                 &super::keys::IssuerKey::new(responder.decoded_key().clone()),

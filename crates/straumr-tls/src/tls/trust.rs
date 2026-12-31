@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use super::CertificateVerifier;
 use super::config::CertificateMessageLimit;
 use crate::x509::Time;
-use straumr_pki::{CertificatePolicy, ChainRules, CrlStore, RootCertStore};
+use straumr_pki::{CertificatePolicy, ChainRules, CrlStore, DistrustList, RootCertStore};
 
 /// A trust store must have at least one anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl ServerAuth {
     /// could sign one. A server that staples it unasked breaks the protocol.
     pub(crate) fn requests_ocsp(&self) -> bool {
         match self {
-            Self::Builtin(trust) => trust.anchored.roots.has_issuer(),
+            Self::Builtin(trust) => trust.anchored.has_issuer(),
             _ => true,
         }
     }
@@ -115,7 +115,8 @@ impl ServerAuth {
 #[derive(Clone)]
 pub(crate) struct Anchored {
     /// With at least one anchor.
-    pub(crate) roots: RootCertStore,
+    roots: RootCertStore,
+    distrust: DistrustList,
     crls: CrlStore,
     /// Asked after the check, and can only refuse more.
     pub(crate) verifier: Option<Check>,
@@ -127,24 +128,34 @@ impl Anchored {
     fn over(roots: RootCertStore) -> Self {
         Self {
             roots,
+            distrust: DistrustList::new(),
             crls: CrlStore::new(),
             verifier: None,
             time: None,
         }
+    }
+    fn has_issuer(&self) -> bool {
+        self.roots.has_issuer(&self.distrust)
     }
     pub(crate) fn blocks(&self) -> bool {
         self.verifier.as_ref().is_some_and(|v| v.blocks())
     }
     /// For the check of a chain that was received.
     pub(crate) fn under<'a>(&'a self, rules: &'a ChainRules) -> straumr_pki::Trust<'a> {
-        straumr_pki::Trust::new(&self.roots, &self.crls, rules)
+        straumr_pki::Trust::new(&self.roots, &self.distrust, &self.crls, rules)
     }
     /// The same to give away.
     pub(crate) fn policy(&self, rules: &ChainRules) -> CertificatePolicy {
-        CertificatePolicy::configured(self.roots.clone(), self.crls.clone(), rules.clone())
+        CertificatePolicy::configured(
+            self.roots.clone(),
+            self.distrust.clone(),
+            self.crls.clone(),
+            rules.clone(),
+        )
     }
     fn show(&self, f: &mut core::fmt::DebugStruct<'_, '_>) {
-        f.field("crls", &!self.crls.is_empty())
+        f.field("distrust", &!self.distrust.is_empty())
+            .field("crls", &!self.crls.is_empty())
             .field("certificate_verifier", &self.verifier.is_some())
             .field("verification_time", &self.time.is_some());
     }
@@ -154,12 +165,21 @@ impl Anchored {
 macro_rules! anchored_settings {
     ($trust:ident) => {
         impl $trust {
-            /// Other roots, with the distrust list of that store in place of the one before.
-            /// Everything else stays: CRLs, verifier, time and the other settings. This is how
-            /// to exchange the roots of a running program. A new value has only what it is given.
+            /// Other roots and pins in place of all those before. Everything else stays: the
+            /// distrust list, CRLs, verifier, time and the other settings. This is how to
+            /// exchange the roots of a running program. A new value has only what it is given.
             pub fn with_roots(mut self, roots: RootCertStore) -> Result<Self, EmptyRoots> {
                 self.anchored.roots = anchored(roots)?;
                 Ok(self)
+            }
+
+            /// Refuses the keys and certificates on this list, wherever they are in the peer's
+            /// chain, in place of those before. To add an entry, start from a clone of
+            /// [`distrusted`](Self::distrusted).
+            #[must_use = "it returns the changed trust"]
+            pub fn distrust(mut self, list: DistrustList) -> Self {
+                self.anchored.distrust = list;
+                self
             }
 
             /// Installs CRLs, consulted when the peer's chain is validated, in place of those
@@ -205,9 +225,14 @@ macro_rules! anchored_settings {
                 self.anchored.time
             }
 
-            /// The roots, pins and distrust that it was given.
+            /// The roots and pins that it was given.
             pub fn root_store(&self) -> &RootCertStore {
                 &self.anchored.roots
+            }
+
+            /// What is refused whatever the roots say, see [`distrust`](Self::distrust).
+            pub fn distrusted(&self) -> &DistrustList {
+                &self.anchored.distrust
             }
         }
     };
@@ -245,10 +270,9 @@ pub struct RootTrust {
 }
 
 impl RootTrust {
-    /// The verification of this crate with these roots and pins, and with what the store
-    /// distrusts.
+    /// The verification of this crate with these roots and pins.
     ///
-    /// A store that holds no certificate is [`EmptyRoots`], whatever it distrusts.
+    /// A store that holds no certificate is [`EmptyRoots`].
     pub fn new(roots: RootCertStore) -> Result<Self, EmptyRoots> {
         Ok(Self::over(anchored(roots)?))
     }
@@ -339,7 +363,7 @@ impl From<SoleVerifier> for Trust {
 }
 
 /// Fails for a store without an anchor, by which every peer would be of an unknown issuer.
-/// Whether the store distrusts those that it has is not asked.
+/// Whether those that it has are distrusted is not asked.
 fn anchored(roots: RootCertStore) -> Result<RootCertStore, EmptyRoots> {
     if roots.is_empty() {
         return Err(EmptyRoots);
@@ -392,10 +416,10 @@ impl Trust {
         Self::roots(RootCertStore::configured()?).map_err(|_| straumr_pki::RootsError::NoSource)
     }
 
-    /// The verification of this crate, with these roots and pins, and with what the store
-    /// distrusts: a [`RootTrust`] that nothing else is set on.
+    /// The verification of this crate, with these roots and pins: a [`RootTrust`] that nothing
+    /// else is set on.
     ///
-    /// A store that holds no certificate is [`EmptyRoots`], whatever it distrusts.
+    /// A store that holds no certificate is [`EmptyRoots`].
     pub fn roots(roots: RootCertStore) -> Result<Self, EmptyRoots> {
         RootTrust::new(roots).map(Self::from)
     }
@@ -625,29 +649,16 @@ impl Trust {
 mod tests {
     use super::*;
 
-    /// Not one that distrusts something either, which is no reason to trust anybody.
     #[test]
     fn a_store_without_an_anchor_is_no_trust() {
-        let mut distrusting = RootCertStore::new();
-        distrusting.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));
-        for empty in [RootCertStore::new(), distrusting] {
-            let refused = Some(EmptyRoots);
-            assert_eq!(Trust::roots(empty.clone()).err(), refused);
-            for required in [true, false] {
-                assert_eq!(
-                    ClientAuth::new(
-                        empty.clone(),
-                        if required {
-                            crate::tls::ClientAuthMode::Required
-                        } else {
-                            crate::tls::ClientAuthMode::Optional
-                        }
-                    )
-                    .err(),
-                    refused
-                );
-            }
+        let refused = Some(EmptyRoots);
+        assert_eq!(Trust::roots(RootCertStore::new()).err(), refused);
+        for mode in [ClientAuthMode::Required, ClientAuthMode::Optional] {
+            assert_eq!(ClientAuth::new(RootCertStore::new(), mode).err(), refused);
         }
+        // Nor is that an exchange.
+        let trust = RootTrust::new(a_strangers_root()).unwrap();
+        assert_eq!(trust.with_roots(RootCertStore::new()).err(), refused);
     }
 
     /// Two settings that the user of a program may both have chosen come to the same,

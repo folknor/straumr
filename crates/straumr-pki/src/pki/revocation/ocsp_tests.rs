@@ -32,7 +32,25 @@ fn check_stapled_ocsp(
     policy: &SignaturePolicy,
     now: &Time,
 ) -> Result<(), Error> {
-    check_with_crls(store, &CrlStore::new(), chain, ocsp_der, policy, now)
+    check_distrusting(&DistrustList::new(), store, chain, ocsp_der, policy, now)
+}
+
+fn check_distrusting(
+    list: &DistrustList,
+    store: &RootCertStore,
+    chain: &[Vec<u8>],
+    ocsp_der: &[u8],
+    policy: &SignaturePolicy,
+    now: &Time,
+) -> Result<(), Error> {
+    Verifier::new(store, &CrlStore::new(), now, policy, ChainPurpose::Server)
+        .distrusting(list)
+        .presented(&crate::pki::Presentation::fixture(
+            chain,
+            &[Some(ocsp_der.to_vec())],
+        )?)
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 fn check_with_crls(
@@ -153,6 +171,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     let no_lists = CrlStore::new();
     let rules = Rules {
         roots: &roots(&[&allowed, &restricted]),
+        distrust: &DistrustList::new(),
         crls: Lists::of(&no_lists),
         time: &time,
         policy: &policy,
@@ -543,7 +562,7 @@ fn staple_against_in_chain_intermediate() {
 }
 
 /// Regression: a delegated OCSP responder certificate never went through
-/// the store's distrust list, so a distrusted responder key could keep
+/// the distrust list, so a distrusted responder key could keep
 /// vouching for revoked leaves. It is now refused by fingerprint and by
 /// public key; a staple the issuer signed itself is unaffected by a
 /// distrusted certificate merely embedded in it.
@@ -584,18 +603,18 @@ fn distrusted_delegated_responder_is_refused() {
     let delegated = staple(true, &CertSigner::Ecdsa(&responder_key));
     let direct = staple(false, &CertSigner::Rsa(&p.root_key));
     let chain = vec![der(&p.leaf)];
-    let run = |store: &RootCertStore, ocsp: &[u8]| {
-        check_stapled_ocsp(store, &chain, ocsp, &policy, &now())
+    let run = |list: &DistrustList, ocsp: &[u8]| {
+        check_distrusting(list, &p.store, &chain, ocsp, &policy, &now())
     };
     // The leaf and the responder are each read once, and one that is only embedded is not.
     for (ocsp, expected) in [(&delegated, 2), (&direct, 1)] {
         let before = crate::x509::cert::STRICT_READS.get();
-        run(&p.store, ocsp).unwrap();
+        run(&DistrustList::new(), ocsp).unwrap();
         assert_eq!(crate::x509::cert::STRICT_READS.get() - before, expected);
     }
 
-    let mut by_cert = p.store.clone();
-    by_cert.distrust_cert_sha256(crate::CertSha256::of_der(responder.to_der()));
+    let mut by_cert = DistrustList::new();
+    by_cert.add_cert_sha256(crate::CertSha256::of_der(responder.to_der()));
     assert_eq!(
         why(run(&by_cert, &delegated)),
         why_err(stapled(
@@ -606,8 +625,8 @@ fn distrusted_delegated_responder_is_refused() {
     );
     run(&by_cert, &direct).unwrap();
 
-    let mut by_key = p.store.clone();
-    by_key.distrust_spki_sha256(responder.spki_der().fingerprint());
+    let mut by_key = DistrustList::new();
+    by_key.add_spki_sha256(responder.spki_der().fingerprint());
     assert_eq!(
         why(run(&by_key, &delegated)),
         why_err(stapled(
@@ -618,8 +637,8 @@ fn distrusted_delegated_responder_is_refused() {
     );
     run(&by_key, &direct).unwrap();
 
-    let mut compressed = p.store.clone();
-    compressed.distrust_spki_sha256(
+    let mut compressed = DistrustList::new();
+    compressed.add_spki_sha256(
         crate::x509::SpkiRef::from_der(&responder_key.public_key().compressed_spki_der())
             .unwrap()
             .fingerprint(),

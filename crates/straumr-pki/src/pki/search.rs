@@ -26,7 +26,7 @@ use super::limits::VERIFY_LIMITS;
 use super::policy::PolicyState;
 use super::verify::*;
 #[cfg(test)]
-use super::{CrlStore, RootCertStore};
+use super::{CrlStore, DistrustList, RootCertStore};
 use super::{issuers::IssuerPolicy, store::Grant};
 use super::{
     name_constraints::check_names,
@@ -116,6 +116,7 @@ impl<'a> Verifier<'a> {
         Self {
             rules: Rules {
                 roots,
+                distrust: trust.distrust,
                 crls: Lists::of(crls),
                 time,
                 policy,
@@ -147,6 +148,11 @@ impl<'a> Verifier<'a> {
     ) -> Self {
         let trust = Trust::implicit(roots, crls, policy);
         Self::of(&trust, time, purpose, Judgement::begin())
+    }
+
+    pub(crate) fn distrusting(mut self, list: &'a DistrustList) -> Self {
+        self.rules.distrust = list;
+        self
     }
 }
 
@@ -801,10 +807,7 @@ impl Verifier<'_> {
             fields: cert, key, ..
         } = parsed;
         let key = IssuerKey::new(key);
-        let fingerprint = self
-            .rules
-            .roots
-            .check_distrust(cert.der, cert.spki_der(), &key)?;
+        let fingerprint = self.rules.distrust.check(cert.der, cert.spki_der(), &key)?;
         Ok(Candidate {
             fingerprint,
             id,
@@ -1081,12 +1084,7 @@ impl Verifier<'_> {
                 leaf.id.position(),
             ));
         }
-        if self.rules.roots.anchor_cert_distrusted(anchor) {
-            return Err(CertificateReason::Distrusted.into());
-        }
-        self.rules
-            .roots
-            .check_distrust_spki(anchor.spki_der.borrow(), &anchor.key)?;
+        self.rules.distrust.check_anchor(anchor)?;
         let mut state = PathState::anchor(grant, self.purpose, anchor)?;
         if grant != Grant::Issue {
             // Preserve signature and CRL checks for self-issued pins.

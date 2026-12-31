@@ -827,6 +827,14 @@ fn verify_chain_now(
     store: &RootCertStore,
     chain: &[alloc::vec::Vec<u8>],
 ) -> Result<(), CertificateError> {
+    verify_distrusting(store, &DistrustList::new(), chain)
+}
+
+fn verify_distrusting(
+    store: &RootCertStore,
+    list: &DistrustList,
+    chain: &[alloc::vec::Vec<u8>],
+) -> Result<(), CertificateError> {
     let now = Time::fixture();
     Verifier::new(
         store,
@@ -835,6 +843,7 @@ fn verify_chain_now(
         &policy(),
         ChainPurpose::Server,
     )
+    .distrusting(list)
     .verify(chain)
     .map(|_| ())
     .map_err(Into::into)
@@ -848,7 +857,7 @@ fn intermediate_with_no_eku_is_unconstrained() {
     verify_chain_now(&store, &chain).unwrap();
 }
 
-/// The store's distrust list refuses a chain through a distrusted
+/// The distrust list refuses a chain through a distrusted
 /// intermediate (by key or by fingerprint), a distrusted leaf, and a
 /// chain anchored on a distrusted root key. Entries that match nothing
 /// in the path leave verification untouched.
@@ -861,59 +870,57 @@ fn distrust_list_refuses_listed_keys_and_certificates() {
     let root = store.anchors_with_subject(int.issuer_der()).next().unwrap();
     let root_spki_hash = root.spki_der.borrow().fingerprint();
 
-    let with = |f: &dyn Fn(&mut RootCertStore)| {
-        let mut s = store.clone();
-        f(&mut s);
-        s
+    let with = |f: &dyn Fn(&mut DistrustList)| {
+        let mut list = DistrustList::new();
+        f(&mut list);
+        list
     };
     let candidate = Reason::RejectedIssuerCandidate(Reason::Distrusted.into());
     for (what, s, expected) in [
         (
             "intermediate key",
             with(&|s| {
-                s.distrust_spki_sha256(int.spki_der().fingerprint());
+                s.add_spki_sha256(int.spki_der().fingerprint());
             }),
             Fault::at(candidate.clone(), crate::ChainIndex(1)),
         ),
         (
             "intermediate cert",
-            with(&|s| s.distrust_cert_sha256(crate::CertSha256::of_der(&chain[1]))),
+            with(&|s| s.add_cert_sha256(crate::CertSha256::of_der(&chain[1]))),
             Fault::at(candidate, crate::ChainIndex(1)),
         ),
         (
             "leaf key",
             with(&|s| {
-                s.distrust_spki_sha256(leaf.spki_der().fingerprint());
+                s.add_spki_sha256(leaf.spki_der().fingerprint());
             }),
             Fault::at(Reason::Distrusted, crate::ChainIndex(0)),
         ),
         (
             "root key",
-            with(&|s| s.distrust_spki_sha256(root_spki_hash)),
+            with(&|s| s.add_spki_sha256(root_spki_hash)),
             Fault::from(Reason::Distrusted),
         ),
     ] {
         assert_eq!(
-            why(verify_chain_now(&s, &chain)),
+            why(verify_distrusting(&store, &s, &chain)),
             expected,
             "{what} not refused"
         );
     }
 
-    // Unrelated entries change nothing; the original store is untouched
-    // by the clones above (copy-on-write).
+    // Unrelated entries change nothing.
     let s = with(&|s| {
-        s.distrust_spki_sha256("11".repeat(32).parse().unwrap());
-        s.distrust_cert_sha256(crate::CertSha256::of_der(&[0x22; 32]));
+        s.add_spki_sha256("11".repeat(32).parse().unwrap());
+        s.add_cert_sha256(crate::CertSha256::of_der(&[0x22; 32]));
     });
-    verify_chain_now(&s, &chain).unwrap();
-    verify_chain_now(&store, &chain).unwrap();
+    verify_distrusting(&store, &s, &chain).unwrap();
 
     // `is_distrusted` reports the same thing for a single certificate.
-    let s = with(&|s| s.distrust_cert_sha256(crate::CertSha256::of_der(&chain[1])));
+    let s = with(&|s| s.add_cert_sha256(crate::CertSha256::of_der(&chain[1])));
     assert!(s.is_distrusted(&chain[1]).unwrap());
     assert!(!s.is_distrusted(&chain[0]).unwrap());
-    assert!(!store.is_distrusted(&chain[1]).unwrap());
+    assert!(!DistrustList::new().is_distrusted(&chain[1]).unwrap());
 }
 
 #[test]
@@ -946,14 +953,14 @@ fn distrust_ec_key_in_either_point_encoding() {
         ),
         (root.spki_der.borrow(), Fault::from(Reason::Distrusted)),
     ] {
-        let mut listed = store.clone();
-        listed.distrust_spki_sha256(
+        let mut listed = DistrustList::new();
+        listed.add_spki_sha256(
             crate::x509::SpkiRef::from_der(&compressed(spki.as_bytes()))
                 .unwrap()
                 .fingerprint(),
         );
-        assert_eq!(why(verify_chain_now(&listed, &chain)), fault);
-        assert_eq!(listed.has_issuer(), spki != root.spki_der.borrow());
+        assert_eq!(why(verify_distrusting(&store, &listed, &chain)), fault);
+        assert_eq!(store.has_issuer(&listed), spki != root.spki_der.borrow());
         assert_eq!(
             listed.is_distrusted(&chain[0]).unwrap(),
             spki == leaf.spki_der()
@@ -985,9 +992,9 @@ fn distrust_ec_key_in_either_point_encoding() {
     let chain = [encode_sequence(
         &[tbs, alg, encode_bit_string(&signature)].concat(),
     )];
-    let mut listed = RootCertStore::new();
-    listed.add_der(chain[0].clone()).unwrap();
-    verify_chain_now(&listed, &chain).unwrap();
+    let mut store = RootCertStore::new();
+    store.add_der(chain[0].clone()).unwrap();
+    verify_chain_now(&store, &chain).unwrap();
     // A reissued pin still needs exact certificate trust. The same
     // key in the store rules out a namesake with a different key.
     let reissued = Certificate::fixture_self_hosts(
@@ -1000,14 +1007,15 @@ fn distrust_ec_key_in_either_point_encoding() {
     )
     .unwrap();
     assert_eq!(
-        why(verify_chain_now(&listed, &[reissued.to_der().to_vec()])),
+        why(verify_chain_now(&store, &[reissued.to_der().to_vec()])),
         Fault::from(Reason::ExactAnchorRequired)
     );
 
-    listed.distrust_spki_sha256(crate::x509::SpkiRef::from_der(&spki).unwrap().fingerprint());
+    let mut listed = DistrustList::new();
+    listed.add_spki_sha256(crate::x509::SpkiRef::from_der(&spki).unwrap().fingerprint());
     assert!(listed.is_distrusted(&chain[0]).unwrap());
     assert_eq!(
-        why(verify_chain_now(&listed, &chain)),
+        why(verify_distrusting(&store, &listed, &chain)),
         Fault::at(Reason::Distrusted, crate::ChainIndex(0))
     );
 }
@@ -1083,50 +1091,82 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     verify_chain_now(&store, &chain).unwrap();
     verify_chain_now(&store, &with_root).unwrap();
 
-    // Distrusted after it was added.
-    let mut s = store.clone();
-    s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
-    assert!(s.is_distrusted(&root_der).unwrap());
-    assert_eq!(
-        why(verify_chain_now(&s, &chain)),
-        Fault::from(Reason::Distrusted)
-    );
-    assert_eq!(
-        why(verify_chain_now(&s, &with_root)),
-        Fault::from(Reason::Distrusted)
-    );
+    let mut list = DistrustList::new();
+    list.add_cert_sha256(crate::CertSha256::of_der(&root_der));
+    assert!(list.is_distrusted(&root_der).unwrap());
+    for chain in [&chain, &with_root] {
+        assert_eq!(
+            why(verify_distrusting(&store, &list, chain)),
+            Fault::from(Reason::Distrusted)
+        );
+    }
     // A certificate issued directly by the distrusted root has no
     // issuer to resolve either.
-    assert!(verify_chain_now(&s, &chain[1..]).is_err());
+    assert!(verify_distrusting(&store, &list, &chain[1..]).is_err());
     assert!(verify_chain_now(&store, &chain[1..]).is_err()); // CA cannot be a TLS leaf
-
-    // Distrusted before it was added: the order does not matter.
-    let mut s = RootCertStore::new();
-    s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
-    s.add_der(root_der.clone()).unwrap();
-    assert_eq!(
-        why(verify_chain_now(&s, &chain)),
-        Fault::from(Reason::Distrusted)
-    );
 
     // A fingerprint names one certificate, not its key: a re-issued
     // root for the same key that is also in the store still anchors
     // the chain, whichever of the two was added first.
-    for first_is_distrusted in [true, false] {
-        let mut s = RootCertStore::new();
-        s.distrust_cert_sha256(crate::CertSha256::of_der(&root_der));
-        if first_is_distrusted {
-            s.add_der(root_der.clone()).unwrap();
-            s.add_der(reissued_root_der.clone()).unwrap();
-        } else {
-            s.add_der(reissued_root_der.clone()).unwrap();
-            s.add_der(root_der.clone()).unwrap();
+    for roots in [
+        [&root_der, &reissued_root_der],
+        [&reissued_root_der, &root_der],
+    ] {
+        let mut both = RootCertStore::new();
+        for root in roots {
+            both.add_der(root).unwrap();
         }
-        verify_chain_now(&s, &chain).unwrap();
+        verify_distrusting(&both, &list, &chain).unwrap();
     }
+}
 
-    // The original store is untouched.
-    verify_chain_now(&store, &chain).unwrap();
+/// Roots that are loaded again take their place in a policy and nothing else's: not that of the
+/// distrust list, though its entry matched nothing before, and not that of the rules.
+#[test]
+fn other_roots_keep_the_rest_of_a_policy() {
+    let (roots, chain) = build_chain_with_int_eku(&[]);
+    let now = Time::fixture();
+    let strange = || {
+        let key = crate::test_util::p384_key(b"stranger");
+        let root = Certificate::fixture_self_hosts(
+            &crate::x509::CertSigner::Ecdsa(&key),
+            &DistinguishedName::common_name("stranger"),
+            &validity(),
+            1,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+            &[],
+        )
+        .unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(root.to_der()).unwrap();
+        roots
+    };
+    let verdict = |policy: &CertificatePolicy| {
+        let verdict = policy.verify_server_path(&chain, &now);
+        verdict
+            .map(|_| ())
+            .map_err(|refusal| refusal.reason().clone())
+    };
+    let base = || CertificatePolicy::new(strange());
+    let mut list = DistrustList::new();
+    list.add_cert_sha256(crate::CertSha256::of_der(&chain[1]));
+    let distrusted = Err(Reason::RejectedIssuerCandidate(Reason::Distrusted.into()));
+
+    assert_eq!(verdict(&base()), Err(Reason::UnknownIssuer));
+    let reloaded = base().with_distrust(list).with_roots(roots.clone());
+    assert_eq!(verdict(&reloaded), distrusted);
+    let reloaded = reloaded.with_distrust(DistrustList::new());
+    assert_eq!(verdict(&reloaded), Ok(()));
+    assert_eq!(
+        verdict(&reloaded.with_roots(strange())),
+        Err(Reason::UnknownIssuer)
+    );
+
+    // The keys of this chain are on P-256.
+    let strict = base()
+        .with_issuer_policy(IssuerPolicy::refuse_p256())
+        .unwrap();
+    assert_eq!(verdict(&strict.with_roots(roots)), Err(Reason::P256Issuer));
 }
 
 #[test]

@@ -193,7 +193,7 @@ certificate_reasons! {
     Policy,
     /// The path is longer than this crate follows.
     PathDepth,
-    /// Its key or the certificate itself is on the store's distrust list.
+    /// Its key or the certificate itself is on the distrust list.
     /// From the built-in verification that is a local trust anchor if it has no
     /// position.
     Distrusted,

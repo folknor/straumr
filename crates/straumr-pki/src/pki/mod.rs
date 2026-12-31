@@ -115,6 +115,7 @@ impl CertChain {
 }
 
 mod crls;
+mod distrust;
 mod error;
 mod identity;
 mod issuers;
@@ -143,6 +144,7 @@ pub use crls::StapledCrl;
 pub use crls::{
     CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, PemBlockIndex, PemCrls, PemCrlsError,
 };
+pub use distrust::DistrustList;
 pub(crate) use error::Fault;
 pub use error::{
     CertificateReason, CertificateRejection, CrlSkips, NameForm, OcspRefusal, PathLimit, StoreError,

@@ -47,7 +47,7 @@ with `CertChain::presented` and give it to `policy.trust().server(..)`.
 | Where | Contents |
 | --- | --- |
 | `CertificatePolicy`, `Trust` | Path validation with name constraints, certificate policies and revocation |
-| `RootCertStore`, `CrlStore` | Trust anchors, exact pins and distrust entries, and revocation lists |
+| `RootCertStore`, `DistrustList`, `CrlStore` | Trust anchors and exact pins, what is refused whatever they say, and revocation lists |
 | `ReferenceName` | The host that is asked for, matched against the names of a certificate |
 | `IssuerPolicy`, `signature_registry` | Which keys may issue, and which signatures count |
 | `x509` | Reading, and issuing with `Issuer`: certificates, requests, CRLs, OCSP and SCTs |

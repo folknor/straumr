@@ -19,7 +19,7 @@ enabled features, `Trust::roots(store)?`,
 `Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. The stores, names and
 certificates are types of `straumr-pki`, which `straumr-tls` exports as `straumr_tls::straumr_pki`, so
 they take no dependency of your own. (The one that verifies nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
-`tls::EmptyRoots`, whatever it distrusts. To change the trust of a configuration that
+`tls::EmptyRoots`. To change the trust of a configuration that
 you have, give another one to `trust(...)` on its `to_builder()`, which replaces it whole.
 
 What goes with the built-in checks is set on a `tls::RootTrust`, which is what `Trust::roots` makes
@@ -27,15 +27,17 @@ when nothing is set:
 
 | `RootTrust::new(store)?` with | Effect |
 | --- | --- |
+| `distrust(list)` | Refuses the [keys and certificates](#private-roots-pins-and-client-authentication) on a `DistrustList` |
 | `crls(store)` | [Revocation lists](#crls-and-private-crl-stapling) of yours |
 | `certificate_verifier(verifier)` | Runs after the built-in checks and can only refuse more |
 | `request_stapled_crl(true)` | Asks a TLS 1.3 server of this crate for a CRL |
 | `verification_time(time)` | Checks as of that instant. No clock is asked then, nor one that a driver sets |
 
 It converts into a `Trust` wherever one is taken. To change some of it later, start from
-`config.trust().as_roots()`. `with_roots(store)?` on a clone exchanges the roots, along with the
-distrust list, which is a part of the store, and keeps everything else. A new `RootTrust` or
-`Trust::roots` has nothing of what the old one had, so do not exchange roots that way.
+`config.trust().as_roots()`. `with_roots(store)?` on a clone exchanges the roots and keeps
+everything else, the distrust list included. This is the way to go on with roots that were loaded
+again. It exchanges all of them, so add your pins and private roots to the new store as well. A new
+`RootTrust` or `Trust::roots` has nothing of what the old one had, so do not exchange roots that way.
 
 The other kinds of trust have no use for these settings and no place for them. `as_roots()` is
 `None` for them, and for `Trust::system` on Windows and macOS. Elsewhere `Trust::system` is
@@ -50,7 +52,7 @@ trust that needs one.
 | Bundled Mozilla roots (`RootCertStore::mozilla()`) | `webpki-roots` | All | Compiled in from `webpki-root-certs`. Consistent across machines; ignores local enterprise CAs and OS distrust lists. |
 | Installed OS files (`RootPlan::from_env()`) | `native-roots` (or `system-trust`) | Unix; elsewhere only via env vars | Reads the first readable Unix CA bundle and `c_rehash`-named hashed directories, plus `SSL_CERT_FILE` / `SSL_CERT_DIR`. Does not read the Windows certificate store or macOS keychains. |
 | OS verifier (`SystemTrust::new()`) | `system-trust` | All | Uses CryptoAPI on Windows, Security.framework on macOS, and the built-in verifier over the installed root bundle elsewhere. |
-| Private CAs and pins (`RootCertStore::new()`) | None | All | Starts empty. Add DER/PEM roots or exact leaf pins with `add_der` / `add_pem`, or all in one PEM text with `add_all_pem`, and optional distrust entries with `distrust_spki_sha256` / `distrust_cert_sha256`. |
+| Private CAs and pins (`RootCertStore::new()`) | None | All | Starts empty. Add DER/PEM roots or exact leaf pins with `add_der` / `add_pem`, or all in one PEM text with `add_all_pem`. |
 
 ### `webpki-roots`
 
@@ -86,7 +88,7 @@ Use `RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
 directories-only installation or `without_directories()` for a bundle alone.
 Call `relative_to(base)` with an absolute directory to pin relative locations.
 Each `plan.load(&mut store)` reads the files again and adds to the store.
-For a replacement, load a fresh store and check the report before switching.
+For a replacement, load a fresh store and check the report before switching with `with_roots`.
 
 Check `report.outcome()` even when `report.loaded()` is zero. A duplicate-only
 load succeeds. `accepted()` includes duplicates, and `rolled_back()` counts
@@ -215,10 +217,13 @@ are enforced, on every platform (see
   in their own `RootCertStore`: a pin beside ordinary roots adds a path rather
   than restricting the server to the pin (and interacts with OCSP stapling; see
   [Pins together with OCSP](#pins-together-with-ocsp)).
-- **Distrust lists:** `RootCertStore::distrust_spki_sha256` refuses a public key
+- **Distrust lists:** a `straumr_pki::DistrustList` has what is refused whatever the roots say. It is
+  no part of a `RootCertStore`, so exchanging roots leaves it alone. Give it to `distrust(...)` of a
+  `RootTrust` or `ClientAuth`, and to `CertificatePolicy::with_distrust`: each of them needs it. To add an entry
+  later, start from a clone of `distrusted()`. `add_spki_sha256` refuses a public key
   anywhere in a path (including anchors), matching both compressed and
   uncompressed encodings for EC keys and exact SPKI bytes for other keys.
-  `distrust_cert_sha256` refuses one exact certificate by DER SHA-256.
+  `add_cert_sha256` refuses one exact certificate by DER SHA-256.
   Use `SpkiSha256` for a key and `CertSha256` for a certificate. Both parse
   64 hexadecimal digits and display lowercase hex.
 - **Mutual TLS on `straumr-server`:** with the `tls` feature, pass a
@@ -226,7 +231,7 @@ are enforced, on every platform (see
   `straumr_server::tls::Acceptor::with_config`. Handlers read verified client
   certificates from `request.info().tls` or `Context::tls()`. Without a certificate in
   `roots` it is `tls::EmptyRoots`, also where clients may stay anonymous.
-  CRLs, a verifier of yours and a fixed time of verification are set on the `ClientAuth` too. For
+  A distrust list, CRLs, a verifier of yours and a fixed time of verification are set on the `ClientAuth` too. For
   newer CRLs or other roots, change a clone of `config.client_auth()` with `crls(...)` or
   `with_roots(...)?`, which keep the rest, and give the new configuration to
   `Acceptor::replace` while the server runs. They count

@@ -1078,6 +1078,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
             ] {
                 let rules = Rules {
                     roots: &RootCertStore::new(),
+                    distrust: &DistrustList::new(),
                     crls: Lists::of(&crls),
                     time: &now,
                     policy: &policy,

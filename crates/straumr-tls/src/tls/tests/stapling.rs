@@ -5,8 +5,9 @@ use super::options::*;
 use crate::tls::Identity;
 use crate::tls::refusal::expect::*;
 use crate::tls::{
-    CertificatePolicy, ClientTargetBuilder, Connection, Error, ExtensionRule, ExtensionType,
-    HandshakeMessage, ProtocolFault, ProtocolVersion, RootCertStore, ServerConfig, SigningKey,
+    CertificatePolicy, ClientTargetBuilder, Connection, DistrustList, Error, ExtensionRule,
+    ExtensionType, HandshakeMessage, ProtocolFault, ProtocolVersion, RootCertStore, RootTrust,
+    ServerConfig, SigningKey,
 };
 use crate::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspError, ResponseData,
@@ -431,7 +432,8 @@ fn staples_belong_to_certificates_of_the_path() {
 
 /// A leaf trusted as itself has no issuer that could sign a response, so a client
 /// whose trust is only of that kind does not ask for one. Nor does it for a
-/// certificate that is its own issuer: who has its key could vouch for it for ever.
+/// certificate that is its own issuer: who has its key could vouch for it for ever. The roots
+/// that count are those of the last exchange, with what was distrusted before it.
 #[test]
 fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let ca = Ca::root("staple pins ca");
@@ -443,25 +445,41 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
     let mut both = pins.clone();
     both.add_der(ca.der()).unwrap();
     // A CA that is distrusted signs nothing that counts.
-    let mut by_cert = both.clone();
-    by_cert.distrust_cert_sha256(crate::CertSha256::of_der(&ca.der()));
-    let mut by_key = both.clone();
-    by_key.distrust_spki_sha256(ca.cert.spki_der().fingerprint());
+    let mut by_cert = DistrustList::new();
+    by_cert.add_cert_sha256(crate::CertSha256::of_der(&ca.der()));
+    let mut by_key = DistrustList::new();
+    by_key.add_spki_sha256(ca.cert.spki_der().fingerprint());
     let staple = ca.says(&leaf, Says::Good).unwrap();
     for v in [ProtocolVersion::TLSv1_2, V13] {
-        for (name, chain, key, roots, asks) in [
-            ("pin", &der, key.clone(), pins.clone(), false),
-            ("no such CA", &der, key.clone(), by_cert.clone(), false),
-            ("no such key", &der, key.clone(), by_key.clone(), false),
+        let none = DistrustList::new;
+        for (name, chain, key, roots, list, asks) in [
+            ("pin", &der, key.clone(), pins.clone(), none(), false),
+            (
+                "no such CA",
+                &der,
+                key.clone(),
+                both.clone(),
+                by_cert.clone(),
+                false,
+            ),
+            (
+                "no such key",
+                &der,
+                key.clone(),
+                both.clone(),
+                by_key.clone(),
+                false,
+            ),
             (
                 "self-signed",
                 &own,
                 SigningKey::Ecdsa(own_key.clone()),
                 roots_of(&own),
+                none(),
                 false,
             ),
-            ("ca", &der, key.clone(), roots_of(&ca.der()), true),
-            ("both", &der, key.clone(), both.clone(), true),
+            ("ca", &der, key.clone(), roots_of(&ca.der()), none(), true),
+            ("both", &der, key.clone(), both.clone(), none(), true),
         ] {
             // The client of both versions hands its hello on to the TLS 1.2 engine.
             for highest in [V13, v] {
@@ -469,7 +487,11 @@ fn a_client_with_nothing_but_pins_asks_for_no_responses() {
                     .staple(|own| own.stapled_ocsp_response(staple.clone()))
                     .build()
                     .unwrap();
-                let client = verifying_client(ProtocolVersion::TLSv1_2, highest, roots.clone());
+                let before = crate::tls::trust::a_strangers_root();
+                let trust = RootTrust::new(before).unwrap().distrust(list.clone());
+                let trust = trust.with_roots(roots.clone()).unwrap();
+                let client =
+                    verifying_client(ProtocolVersion::TLSv1_2, highest, roots.clone()).trust(trust);
                 let (result, end) = connect(client, &server);
                 assert_eq!(result, Ok(()), "{name} {v:?}");
                 let got = asks.then_some(&staple[..]);

@@ -81,8 +81,8 @@ pub(crate) use straumr_pki::{
 };
 #[cfg(test)]
 pub(crate) use straumr_pki::{
-    CertificateReason, CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, IssuerPolicy,
-    PathLimit, RootCertStore,
+    CertificateReason, CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, DistrustList,
+    IssuerPolicy, PathLimit, RootCertStore,
 };
 pub(crate) use straumr_pki::{DnsName, ReferenceName, ReferenceNameError};
 pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, RootTrust, SoleVerifier, Trust};

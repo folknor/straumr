@@ -185,11 +185,13 @@ fn untrusted_self_signature_cannot_override_anchor_distrust() {
     .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(ca.to_der()).unwrap();
-    roots.distrust_cert_sha256(ca.fingerprint());
+    let mut list = DistrustList::new();
+    list.add_cert_sha256(ca.fingerprint());
     let crls = CrlStore::new();
     let policy = SignaturePolicy::modern();
     let now = now();
-    let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Server);
+    let verifier =
+        Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Server).distrusting(&list);
     let chain = [leaf.to_der().to_vec()];
     let refusal = verifier.build_path(&chain).unwrap_err();
     assert_eq!(refusal, CertificateReason::Distrusted.into());

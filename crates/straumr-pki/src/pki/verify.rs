@@ -21,7 +21,7 @@ use super::StapledCrl;
 use super::error::{CertificateReason, Fault, SignatureFault};
 use super::store::RootCertStore;
 use super::{
-    ChainRules, CrlStore, IssuerPolicy, Judgement,
+    ChainRules, CrlStore, DistrustList, IssuerPolicy, Judgement,
     search::{ChainPurpose, Verifier},
 };
 use crate::pki::profile::CaRole;
@@ -37,6 +37,7 @@ use straumr_crypto::keys::AnyPublicKey;
 #[derive(Clone, Copy)]
 pub struct Trust<'a> {
     pub(crate) roots: &'a RootCertStore,
+    pub(super) distrust: &'a DistrustList,
     /// The configured CRLs, without any the peer stapled.
     pub(crate) crls: &'a CrlStore,
     /// The one that whoever judges was given, and never what it has in common with
@@ -48,9 +49,15 @@ pub struct Trust<'a> {
 
 impl<'a> Trust<'a> {
     /// The engines and offline setters have validated the pair before storing it.
-    pub fn new(roots: &'a RootCertStore, crls: &'a CrlStore, rules: &'a ChainRules) -> Self {
+    pub fn new(
+        roots: &'a RootCertStore,
+        distrust: &'a DistrustList,
+        crls: &'a CrlStore,
+        rules: &'a ChainRules,
+    ) -> Self {
         Self {
             roots,
+            distrust,
             crls,
             policy: rules.signatures(),
             issuers: rules.issuers(),
@@ -69,8 +76,11 @@ impl<'a> Trust<'a> {
         crls: &'a CrlStore,
         policy: &'a SignaturePolicy,
     ) -> Self {
+        static NOTHING: std::sync::LazyLock<DistrustList> =
+            std::sync::LazyLock::new(DistrustList::new);
         Self {
             roots,
+            distrust: &NOTHING,
             crls,
             policy,
             issuers: IssuerPolicy::implicit(policy),
@@ -342,8 +352,9 @@ pub(crate) fn supplied_path(
 ) -> Result<(), CertificateError> {
     // The anchor comes with the path. A configuration with this trust has no lists.
     let roots = RootCertStore::new();
+    let distrust = DistrustList::new();
     let crls = CrlStore::new();
-    let trust = Trust::new(&roots, &crls, rules);
+    let trust = Trust::new(&roots, &distrust, &crls, rules);
     Verifier::of(&trust, time, ChainPurpose::Server, judgement)
         .verify_chosen(chosen, leaf)
         .map_err(CertificateError::from)
@@ -378,36 +389,57 @@ pub(crate) fn decode_peer<'a>(
     Ok(parsed)
 }
 
-/// What makes a certificate chain trusted: roots, CRLs, the signature
+/// What makes a certificate chain trusted: roots, the distrust list, CRLs, the signature
 /// algorithms and key sizes allowed, and which keys may issue certificates.
 ///
 /// The caller supplies the verification time. Checks perform no network I/O.
 #[derive(Clone)]
 pub struct CertificatePolicy {
     roots: RootCertStore,
+    distrust: DistrustList,
     crls: CrlStore,
     rules: ChainRules,
 }
 
 impl CertificatePolicy {
-    /// Trusts `roots` with these CRLs and rules. The rule for issuers stays as it is if the
+    /// Trusts `roots` but for what is on `distrust`, with these CRLs and rules. The rule for issuers stays as it is if the
     /// signatures are changed later.
-    pub fn configured(roots: RootCertStore, crls: CrlStore, rules: ChainRules) -> Self {
+    pub fn configured(
+        roots: RootCertStore,
+        distrust: DistrustList,
+        crls: CrlStore,
+        rules: ChainRules,
+    ) -> Self {
         Self {
             roots,
+            distrust,
             crls,
             rules: rules.fixed(),
         }
     }
 
-    /// Trusts `roots`, with no CRLs, [`SignaturePolicy::modern`] and the default
+    /// Trusts `roots`, with nothing distrusted, no CRLs, [`SignaturePolicy::modern`] and the default
     /// [`IssuerPolicy`].
     pub fn new(roots: RootCertStore) -> Self {
         Self {
             roots,
+            distrust: DistrustList::new(),
             crls: CrlStore::new(),
             rules: ChainRules::implicit(SignaturePolicy::modern()),
         }
+    }
+
+    /// Replaces the roots and pins, all of them, as after loading them again. What is
+    /// distrusted, the CRLs and the rules stay.
+    pub fn with_roots(mut self, roots: RootCertStore) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// Replaces the list of what is distrusted.
+    pub fn with_distrust(mut self, distrust: DistrustList) -> Self {
+        self.distrust = distrust;
+        self
     }
 
     /// Replaces the CRLs consulted.
@@ -436,7 +468,7 @@ impl CertificatePolicy {
     /// This policy for a chain with stapled evidence: see [`Trust::server`] and
     /// [`Trust::client`].
     pub fn trust(&self) -> Trust<'_> {
-        Trust::new(&self.roots, &self.crls, &self.rules)
+        Trust::new(&self.roots, &self.distrust, &self.crls, &self.rules)
     }
 
     fn judge_server(

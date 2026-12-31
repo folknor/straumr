@@ -1,17 +1,16 @@
 //! A store of trusted root certificates (trust anchors).
 
-use super::error::{CertificateReason, StoreError};
+use super::distrust::DistrustList;
+use super::error::StoreError;
 use super::keys::IssuerKey;
 use super::origin::Origin;
+use crate::CertSha256;
 use crate::pki::profile::CaRole;
 use crate::x509::cert::{CaConstraints, CertificateRef};
-use crate::x509::{Certificate, KeyUsage, NameConstraints};
-use crate::{CertSha256, SpkiSha256};
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::x509::{KeyUsage, NameConstraints};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-
-use straumr_crypto::keys::AnyPublicKey;
 
 /// A trust anchor: a root certificate's subject name (raw DER), its public
 /// key, and any `nameConstraints` the root declared. The name + key are the
@@ -35,7 +34,7 @@ pub(crate) struct TrustAnchor {
     pub(crate) spki_der: crate::x509::EncodedSpki<Vec<u8>>,
     /// SHA-256 of the root certificate's DER (its fingerprint), so a
     /// certificate-fingerprint distrust entry
-    /// ([`RootCertStore::distrust_cert_sha256`]) applies to a root that is in
+    /// ([`DistrustList::add_cert_sha256`]) applies to a root that is in
     /// the store: the root certificate itself is not part of the validated
     /// path and is otherwise never hashed.
     pub(crate) cert_sha256: CertSha256,
@@ -188,22 +187,19 @@ impl TrustAnchor {
 /// [`RootCertStore::add_der`] for the handling of constraint forms the
 /// validator cannot evaluate.
 ///
-/// A store can also carry a *distrust list*: public keys and certificates
-/// that must never be accepted, wherever they appear in a chain (a
-/// compromised intermediate, a disabled root reached through a cross-sign).
-/// See [`RootCertStore::distrust_spki_sha256`].
+/// What must never be accepted is no part of a store, so that roots can be loaded again and
+/// exchanged without a word about it. That is a [`DistrustList`].
 ///
 /// Cloning a store is cheap: the anchors are shared behind a reference
 /// count, and are copied only when a shared store is added to.
 ///
-/// Lookups are indexed (anchors by subject, distrust entries by hash), so a
+/// Lookups are indexed by subject, so a
 /// large store costs a handshake nothing per entry. The store is not capped:
 /// everything in it comes from the application, never from a peer, and how
 /// much it trusts is its own choice.
 #[derive(Clone, Default)]
 pub struct RootCertStore {
     anchors: Arc<Anchors>,
-    distrusted: Arc<Distrust>,
 }
 
 /// The anchors in the order in which they came, and where each is found.
@@ -215,20 +211,6 @@ struct Anchors {
     /// Indices into `list` by the SHA-256 of the certificate, which is what makes two roots the
     /// same one here. A renewal can share both name and key.
     by_fingerprint: BTreeMap<CertSha256, usize>,
-}
-
-/// The distrust list of a [`RootCertStore`]: SHA-256 hashes of refused
-/// `SubjectPublicKeyInfo`s and of refused whole certificates (DER).
-#[derive(Clone, Default)]
-struct Distrust {
-    spki_sha256: BTreeSet<SpkiSha256>,
-    cert_sha256: BTreeSet<CertSha256>,
-}
-
-impl Distrust {
-    fn is_empty(&self) -> bool {
-        self.spki_sha256.is_empty() && self.cert_sha256.is_empty()
-    }
 }
 
 impl RootCertStore {
@@ -339,7 +321,7 @@ impl RootCertStore {
         list.push(anchor);
     }
 
-    /// Whether anybody here may issue certificates and is not distrusted. All
+    /// Whether anybody here may issue certificates and is not on `distrust`. All
     /// others are trusted as themselves or not at all. It stops at the first one,
     /// so a bundle of roots costs no more than a small store.
     ///
@@ -347,14 +329,11 @@ impl RootCertStore {
     /// a mixed store would let adding one pin silence revocations on every
     /// ordinary CA path, including those unrelated to the pin.
     #[doc(hidden)]
-    pub fn has_issuer(&self) -> bool {
-        self.anchors.list.iter().any(|anchor| {
-            anchor.issues()
-                && !self.anchor_cert_distrusted(anchor)
-                && self
-                    .check_distrust_spki(anchor.spki_der.borrow(), &anchor.key)
-                    .is_ok()
-        })
+    pub fn has_issuer(&self, distrust: &DistrustList) -> bool {
+        self.anchors
+            .list
+            .iter()
+            .any(|anchor| anchor.issues() && distrust.check_anchor(anchor).is_ok())
     }
 
     /// The number of trust anchors held.
@@ -365,98 +344,6 @@ impl RootCertStore {
     /// Whether the store has no trust anchors.
     pub fn is_empty(&self) -> bool {
         self.anchors.list.is_empty()
-    }
-
-    /// Distrusts every certificate whose `SubjectPublicKeyInfo` (DER) has
-    /// this SHA-256 hash - the same value as an HPKP / `openssl x509
-    /// -pubkey | openssl pkey -pubin -outform der | sha256sum` pin. Chain
-    /// verification refuses such a certificate anywhere in the validated
-    /// path, and refuses a trust anchor carrying that key. For EC keys,
-    /// either the compressed or the uncompressed point encoding of the
-    /// same key matches an entry made with either encoding. Other key
-    /// types match the exact SPKI bytes, including algorithm restrictions.
-    pub fn distrust_spki_sha256(&mut self, spki_sha256: crate::SpkiSha256) {
-        Arc::make_mut(&mut self.distrusted)
-            .spki_sha256
-            .insert(spki_sha256);
-    }
-
-    /// Distrusts the one certificate whose DER encoding has this SHA-256
-    /// hash (its usual fingerprint). Chain verification refuses it anywhere
-    /// in the validated path, and stops using it as a trust anchor when it
-    /// is a root in this store (whether it was added before or after this
-    /// call): a chain that leads only to that root fails, while one that
-    /// also reaches another, still-trusted anchor - a re-issued root with
-    /// the same key, a cross-sign - keeps verifying through that one. Prefer
-    /// [`distrust_spki_sha256`](Self::distrust_spki_sha256) when the key
-    /// itself is compromised: it also catches re-issued certificates.
-    pub fn distrust_cert_sha256(&mut self, cert_sha256: crate::CertSha256) {
-        Arc::make_mut(&mut self.distrusted)
-            .cert_sha256
-            .insert(cert_sha256);
-    }
-
-    /// Whether the DER certificate `cert_der` is on this store's distrust
-    /// list, by its own fingerprint or by its public key. Returns the
-    /// decoding error for an unreadable certificate even on an empty list.
-    pub fn is_distrusted(&self, cert_der: &[u8]) -> Result<bool, crate::x509::Error> {
-        let cert = Certificate::decode_checked(cert_der)?;
-        if self.distrusted.is_empty() {
-            return Ok(false);
-        }
-        Ok(self
-            .check_distrust(cert_der, cert.fields.spki_der(), &IssuerKey::new(cert.key))
-            .is_err())
-    }
-
-    /// Refuses `cert` when its fingerprint or its public key is distrusted.
-    /// Return the checked fingerprint for exact-anchor matching.
-    pub(super) fn check_distrust(
-        &self,
-        der: &[u8],
-        spki: crate::x509::SpkiRef<'_>,
-        key: &IssuerKey,
-    ) -> Result<CertSha256, CertificateReason> {
-        self.check_distrust_spki(spki, key)?;
-        let fp = CertSha256::of_der(der);
-        if self.distrusted.cert_sha256.contains(&fp) {
-            return Err(CertificateReason::Distrusted);
-        }
-        Ok(fp)
-    }
-
-    /// EC has exactly two accepted point forms. The memo digest covers
-    /// the uncompressed one, even for a compressed key on the wire.
-    pub(super) fn check_distrust_spki(
-        &self,
-        spki_der: crate::x509::SpkiRef<'_>,
-        key: &IssuerKey,
-    ) -> Result<(), CertificateReason> {
-        let listed = &self.distrusted.spki_sha256;
-        if listed.is_empty() {
-            return Ok(());
-        }
-        let refused = match key.key() {
-            AnyPublicKey::Ecdsa(ec) => {
-                key.matches_pin(listed) || listed.contains(&SpkiSha256::compressed(ec))
-            }
-            // Listed as they were encoded, the restrictions of a PSS key included.
-            AnyPublicKey::Rsa(_)
-            | AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => listed.contains(&spki_der.fingerprint()),
-        };
-        if refused {
-            return Err(CertificateReason::Distrusted);
-        }
-        Ok(())
-    }
-
-    /// Whether `anchor`'s own certificate is distrusted by fingerprint. Such
-    /// an anchor terminates no path (its key is covered separately, by
-    /// [`check_distrust_spki`](Self::check_distrust_spki)).
-    pub(crate) fn anchor_cert_distrusted(&self, anchor: &TrustAnchor) -> bool {
-        self.distrusted.cert_sha256.contains(&anchor.cert_sha256)
     }
 
     /// Iterates over every trust anchor whose subject `Name` DER matches
@@ -478,7 +365,9 @@ impl RootCertStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::error::CertificateReason;
     use super::*;
+    use crate::x509::Certificate;
 
     /// A limit from outside of the certificate binds all below the root and holds beside
     /// the certificate's own. A root that is granted without it as well is free of it,
@@ -686,20 +575,5 @@ mod tests {
         damaged.push(0);
         let refused = || store.clone().add_der(&damaged).unwrap_err();
         assert_eq!(refused(), refused());
-    }
-
-    #[test]
-    fn malformed_certificate_cannot_answer_distrust() {
-        let mut store = RootCertStore::new();
-        for _ in 0..2 {
-            for der in [&[0x30, 0][..], &[0x30, 1]] {
-                assert_eq!(
-                    store.is_distrusted(der).unwrap_err(),
-                    Certificate::from_der((der).to_vec()).unwrap_err()
-                );
-            }
-            store.distrust_cert_sha256(crate::CertSha256::of_der(&[1; 32]));
-            store.distrust_spki_sha256("02".repeat(32).parse().unwrap());
-        }
     }
 }
