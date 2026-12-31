@@ -10,9 +10,10 @@ use straumr_crypto::{
     der::{Reader, tag},
     keys::AnyPublicKey,
 };
-/// What decides about algorithms in a certificate below an anchor of the machine. The rest
-/// is not read: whether this crate would take it is no question here, since the platform
-/// did. These parts are read as strictly as everywhere in this crate, so an RSA key without
+/// What decides about algorithms in a certificate below an anchor of the machine, and what a
+/// response about it is checked by. The rest is not read: whether this crate would take it is no
+/// question here, since the platform did. An intermediate that the peer sent has to pass the
+/// strict reader besides, see `refused_path` of the platform verifiers. These parts are read as strictly as everywhere in this crate, so an RSA key without
 /// its NULL parameters or a curve spelled out in full is refused.
 ///
 /// The elements are only found here. Whoever needs one reads it, and a fault in it is nobody

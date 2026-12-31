@@ -456,6 +456,10 @@ pub(crate) struct SubjectAltNames<'a> {
     pub emails: Vec<&'a str>,
     pub uris: Vec<&'a str>,
     pub directory: Vec<Name>,
+    /// There is a directoryName with an attribute that this crate does not read. A strict
+    /// reader refuses the certificate for it. Whoever issues one cannot hold that name to a
+    /// constraint.
+    pub unread_directory: bool,
 }
 
 impl core::fmt::Debug for SubjectAltNames<'_> {
@@ -477,7 +481,9 @@ impl<'a> SubjectAltNames<'a> {
         walk_general_names(der, |entry| {
             self.count = core::num::NonZeroUsize::new(self.len() + 1);
             self.forms.insert(entry.form);
-            match entry.decode()? {
+            let decoded = entry.decode();
+            self.unread_directory |= matches!(decoded, Err(Error::UnsupportedName));
+            match decoded? {
                 DecodedName::Dns(name) => self.dns.push(name),
                 DecodedName::Ip(ip) => self.ips.push(ip),
                 DecodedName::Email(name) => self.emails.push(name),
@@ -561,7 +567,7 @@ macro_rules! registry {
             fn decode(self, $out: &mut Contents<'a>, $value: &'a [u8]) -> Result<Processing, Error> {
                 match self {
                     $(Self::$kind => { $out.ca_only |= $ca; $decode },)+
-                    Self::Unknown(_) => Ok(Processing::Understood)
+                    Self::Unknown(_) => Ok(Processing::Unsupported),
                 }
             }
         }
@@ -734,8 +740,9 @@ impl CertificateInspection {
     /// An unrelated embedded certificate is never a verification key. Inspect
     /// the name and key bits before spending work on extensions and key import.
     ///
-    /// Beside the certificate comes the first fault in an extension that is not critical and
-    /// says nothing about a responder. It must not hide what the responder has revoked.
+    /// Beside the certificate comes the first fault that says nothing about the authority of a
+    /// responder: in an extension that is not critical, or a serial number of zero. It must
+    /// not hide what the responder has revoked.
     pub(in crate::x509) fn candidate<'a>(
         der: &'a [u8],
         named: impl FnOnce(NameRef<'a>, &'a [u8]) -> bool,
@@ -770,6 +777,11 @@ impl CertificateInspection {
         let cert = fields()
             .map_err(AdmissionError::Fields)
             .and_then(|fields| CertificateRef::with_key(fields, CertificateUse::Inspection));
-        Ok(Some(cert.map(|cert| (cert, fault))))
+        Ok(Some(cert.map(|cert| {
+            if let Err(serial) = CertificateUse::Peer.check_serial(&cert.fields.serial) {
+                fault.get_or_insert(serial.x509());
+            }
+            (cert, fault)
+        })))
     }
 }

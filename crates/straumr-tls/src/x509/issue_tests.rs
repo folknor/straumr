@@ -268,6 +268,66 @@ fn a_constrained_ca_can_delegate_its_status_responses() {
     );
 }
 
+/// Nobody can say that a name with an attribute that is not read here is inside of a
+/// constraint on such names. Where there is none, others may read it.
+#[test]
+fn an_unread_directory_name_is_not_granted_under_a_constraint_on_those() {
+    use straumr_crypto::der::{encode_integer, encode_oid, encode_sequence, encode_tlv, tag};
+    let a = key(11);
+    let signer = CertSigner::Ecdsa(&a);
+    let dates = validity();
+    let subject = DistinguishedName::common_name("inside");
+    let public = signer.public_key();
+    let unread = [
+        encode_oid(straumr_crypto::oid!(1, 2, 3, 4)),
+        encode_integer(&[1]),
+    ];
+    let unread = encode_sequence(&encode_tlv(tag::SET, &encode_sequence(&unread.concat())));
+    assert_eq!(Name::from_der(&unread).err(), Some(Error::UnsupportedName));
+    let names = Extension {
+        oid: oid::SUBJECT_ALT_NAME.into(),
+        critical: false,
+        value: encode_sequence(&encode_tlv(GeneralNameForm::Directory as u8, &unread)),
+    };
+    let elsewhere = DistinguishedName::common_name("elsewhere").to_name();
+    let elsewhere = [Subtree::Directory(elsewhere.unwrap())];
+    let hosts = [Subtree::Dns(DnsBase::parse("example.org").unwrap())];
+    for (excluded, granted) in [(&hosts, true), (&elsewhere, false)] {
+        let root = Issuer::self_signed(
+            signer,
+            Profile::from_extensions(
+                &DistinguishedName::common_name("root"),
+                &public,
+                &dates,
+                1,
+                &[
+                    basic_constraints(CA),
+                    name_constraints(ConstraintSet {
+                        permitted: &[],
+                        excluded,
+                    })
+                    .unwrap(),
+                ],
+            ),
+        )
+        .unwrap();
+        let ca = Issuer::from_certificate(&root, signer).unwrap();
+        let grant = |extensions: &[Extension]| {
+            ca.prepare(Profile::from_extensions(
+                &subject, &public, &dates, 2, extensions,
+            ))
+            .map(drop)
+        };
+        grant(&[]).unwrap();
+        let said = grant(core::slice::from_ref(&names));
+        if granted {
+            said.unwrap();
+        } else {
+            assert!(matches!(said, Err(IssueError::Constraints)), "{said:?}");
+        }
+    }
+}
+
 #[test]
 fn encoded_names_cannot_bypass_the_issuance_profile() {
     use straumr_crypto::der::{encode_sequence, encode_tlv};

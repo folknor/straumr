@@ -80,9 +80,10 @@ pub(in crate::system) struct Report<'a> {
     pub policy: Answer,
     /// Everything found wrong with the path.
     pub status: TrustBits,
-    /// Simple chains in the context. More than one means a trust list.
+    /// Whether the context has one simple chain. More than one means a trust list.
     pub single_chain: bool,
-    /// Certificates on the path, leaf and root included.
+    /// Whether the last simple chain has one certificate, which is both leaf and root
+    /// where it is the only chain.
     pub leaf_only: bool,
     /// DER of the last certificate on the path.
     pub last: &'a [u8],

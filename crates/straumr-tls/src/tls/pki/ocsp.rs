@@ -703,10 +703,9 @@ impl<'a> Embedded<'a> {
     }
 }
 
+/// A serial number of zero is among the faults of [`CandidateSigner::fault`]: it takes nothing
+/// from the authority to revoke.
 fn check_responder_fields(cert: &Certificate, now: &Time) -> Result<(), OcspCheckError> {
-    if !cert.serial_number().is_positive() {
-        return Err(crate::x509::cert::AdmissionError::Serial.x509().into());
-    }
     CaRole::OcspResponder
         .check_critical(cert.critical())
         .map_err(OcspCheckError::ResponderCriticalExtension)?;
@@ -832,6 +831,9 @@ pub(crate) fn authorize_response(
     now: &Time,
 ) -> Result<(), OcspCheckError> {
     if let Some(cert) = delegate {
+        if !cert.serial_number().is_positive() {
+            return Err(crate::x509::cert::AdmissionError::Serial.x509().into());
+        }
         check_responder_fields(cert, now)?;
         check_responder(cert, ca.subject_der())?;
         cert.verify_signature_with(ca.decoded_key())

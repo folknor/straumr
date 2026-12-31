@@ -55,6 +55,14 @@ pub(crate) fn permits_grant(
     server: bool,
     nc: &crate::x509::NameConstraints,
 ) -> bool {
+    // Not among the names below, so nothing there would find it outside.
+    if san.unread_directory
+        && [&nc.permitted, &nc.excluded]
+            .iter()
+            .any(|s| !s.directory.is_empty())
+    {
+        return false;
+    }
     let (common, emails) = subject.identities();
     let legacy_server = server && !san.present();
     let names = Names {

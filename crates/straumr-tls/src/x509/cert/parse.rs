@@ -362,7 +362,7 @@ impl CertificateInspection {
     /// restrictions too) - the key does belong to that certificate; the
     /// PSS restriction governs how it may be *used*, which is
     /// [`subject_public_key`](Self::subject_public_key)'s job to report.
-    /// Requires readable names and validity before decoding the SPKI.
+    /// Faults in other fields, such as the names, are no matter here.
     ///
     /// This is the check behind "does this private key belong to this
     /// certificate": derive the public key from the private key and pass it
@@ -709,8 +709,8 @@ impl CertificateInspection {
         Ok(critical.map(|e| e.id).collect())
     }
 
-    /// The certificate's extensions, whose own structure is in order. None of the names has
-    /// a fault then either, and nor does the validity.
+    /// The certificate's extensions, whose own structure is in order. That says nothing about
+    /// the names, the validity and the key.
     fn checked_extensions(&self) -> Result<IndexedExtensions<'_>, Error> {
         Ok(self.split_at_extensions()?.1)
     }

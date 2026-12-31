@@ -329,10 +329,11 @@ impl CertificationRequest {
     /// be read, a second `extensionRequest`, an extension that is there twice, and more extensions than
     /// [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows.
     ///
-    /// The key, the signature's algorithm and the values of the extensions are framed and not
-    /// looked into. They can be damaged, or of a kind that this crate does not know, and only
-    /// who asks for them hears of it. So it is with the values of any attribute other than the
-    /// `extensionRequest`, and those nobody can ask for here. Before
+    /// So it is for a key, parameters of the signature or a requested `subjectAltName` that are
+    /// damaged. That a key, an algorithm or a form of name is of a kind that this crate does not
+    /// know is no fault, and only who asks for it hears of it. The values of other extensions
+    /// are returned as they are, and those of any attribute other than the `extensionRequest`
+    /// are passed over. Before
     /// [`verify_self_signed`](Self::verify_self_signed) nobody
     /// has shown to hold the key, and what the accessors return is a claim.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {

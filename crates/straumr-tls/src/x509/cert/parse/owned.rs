@@ -317,6 +317,7 @@ impl Certificate {
             emails: self.0.emails.iter().map(String::as_str).collect(),
             uris: self.0.uris.iter().map(String::as_str).collect(),
             directory: self.0.directory.clone(),
+            unread_directory: false,
         }
     }
 }

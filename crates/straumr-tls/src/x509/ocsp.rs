@@ -296,7 +296,7 @@ struct NamedCertificate {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Responder {
     pub(crate) cert: Certificate,
-    /// The first fault in an extension that says nothing about a responder. With one the
+    /// The first fault that says nothing about the authority of a responder. With one the
     /// certificate can still revoke, and vouches for nobody.
     pub(crate) fault: Option<Error>,
 }

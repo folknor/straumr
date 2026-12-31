@@ -512,9 +512,9 @@ to every intermediate on the accepted path as well as the leaf.
   not critical or an unknown hash algorithm, is only checked for its framing. Of
   the certificates in it, only one that the response names as its signer is judged.
 - A nonce or an SCT list that is not critical has no part in the status, nor has an extension of
-  the responder's certificate that says nothing about its authority. If one cannot be read, a
-  revocation still counts, and any other status does not. The same goes for a path trusted by
-  the OS.
+  the responder's certificate that says nothing about its authority. If one cannot be read, or the
+  serial number of that certificate is zero, a revocation still counts, and any other status does
+  not. The same goes for a path trusted by the OS.
 - A delegated responder certificate is checked for issuer, validity,
   `id-kp-OCSPSigning` EKU, distrust, and CRLs (unless it carries
   `id-pkix-ocsp-nocheck`).
@@ -553,7 +553,7 @@ exact pin. `crl_checked` counts certificates whose status a current CRL
 established on that path. Attempts on discarded paths contribute nothing.
 
 Use `cert.fingerprint()` for a `CertSha256` and
-`cert.spki_der()?.fingerprint()` for a `SpkiSha256` over the original
+`cert.spki_der().fingerprint()` for a `SpkiSha256` over the original
 SubjectPublicKeyInfo. Both types parse 64 hexadecimal digits for configured
 pins. A key identifier in an SKI or AKI extension has its own type,
 `KeyIdentifier`.
@@ -703,7 +703,10 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   revocation was found before. `straumr-tls` also holds the path's issuers and signatures to the
   configuration's signature policy (whose rules for chains are always the public
   ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
-  and enforces `IssuerPolicy`. The rest, such as the limits that a root of the
+  and enforces `IssuerPolicy`. An intermediate on that path that the server sent has to be one
+  that the built-in verifier could use as well: readable, a CA that may sign certificates, and
+  without a critical extension that is not known here. One that only the OS had is read no further
+  than its key and algorithms. The rest, such as the limits that a root of the
   machine sets itself, is left to the OS. A post-verdict refusal is final even if
   another path might have worked.
 - **Below an extra root (Windows and macOS):** when a root that you supplied
@@ -723,10 +726,11 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   `no_256_bit_authentication()`, or a higher `min_rsa_bits`). A custom
   `platform_verifier` also conflicts with a restricting `IssuerPolicy`, because
   it does not report its accepted path.
-- **Before the OS is asked:** a missing time is `Error::NoVerificationTime` as the cause of
-  `Error::VerifierUnavailable`, and so is, as a `PlatformError`, a clock that is not between 1970 and
-  the end of 9999. A leaf that cannot be read or has a key outside the policy is refused before that,
-  and the limits on the chain, the leaf's profile and its name come after.
+- **Before the OS is asked:** the leaf is refused if it cannot be read, has a key outside the
+  policy, or does not have the profile or the name. After that a missing time is
+  `Error::NoVerificationTime` as the cause of `Error::VerifierUnavailable`, and so is, as a
+  `PlatformError`, a clock that is not between 1970 and the end of 9999. The limits on the chain
+  come last.
 - **Refusals vs. unavailable verifiers:** certificate faults report
   `Error::Certificate` (with `reason()`, `alert()`, and optional `position()`;
   platform-specific faults without a common reason use

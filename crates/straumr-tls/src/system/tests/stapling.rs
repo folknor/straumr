@@ -491,6 +491,7 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
         critical,
         value: straumr_crypto::der::encode_octet_string(&[]),
     };
+    let serial = core::cell::Cell::new(9);
     let ask =
         |revoked: bool, delegate: Option<Extension>, row: &[Extension], whole: &[Extension]| {
             let builder = if revoked {
@@ -514,7 +515,7 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
                         &Name::common_name("responder"),
                         &CertSigner::Ecdsa(&theirs).public_key(),
                         &current(),
-                        9,
+                        serial.get(),
                         &extensions,
                     );
                     builder
@@ -568,6 +569,18 @@ fn a_revocation_counts_beside_what_has_no_part_in_it() {
             "{id:?}"
         );
     }
+
+    // Nor does its serial number say what it may do.
+    serial.set(0);
+    let unknown = || {
+        Some(Extension {
+            oid: straumr_crypto::oid!(1, 2, 3, 4).into(),
+            critical: false,
+            value: Vec::new(),
+        })
+    };
+    assert_eq!(ask(true, unknown(), &[], &[]), counts(2));
+    assert_eq!(ask(false, unknown(), &[], &[]), signer(2));
 }
 
 /// Nobody can tell what a malformed response says, though it is signed and says "revoked". A

@@ -591,9 +591,8 @@ fn wire_len(len: usize, too_long: Fault) -> Result<[u8; 2], Error> {
 /// the embedded SCT we must reproduce the signed TBS by stripping BOTH
 /// extensions from the issued cert's TBS and re-encoding.
 ///
-/// Returns the re-encoded `TBSCertificate` DER. All that stays is copied as it is. A
-/// certificate that the other readers refuse for its names, its validity or the structure of
-/// its extensions is refused here as well.
+/// Returns the re-encoded `TBSCertificate` DER. All that stays is copied as it is. What a
+/// strict reader refuses is no [`Certificate`], so nothing is rebuilt of it.
 pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<PrecertTbs, Error> {
     let (fields, extensions) = cert.split_at_extensions();
     Ok(rebuild(fields, extensions.iter()))
@@ -624,7 +623,7 @@ pub(super) fn rebuild<'a>(
 /// certificate meet its policy (e.g. ≥ 2 distinct logs).
 ///
 /// Nothing is found if the certificate carries no embedded-SCT extension. One
-/// whose list cannot be read is an error.
+/// whose list cannot be read is no [`Certificate`].
 pub fn verify_embedded_scts(
     cert: &Certificate,
     issuer: &Certificate,
