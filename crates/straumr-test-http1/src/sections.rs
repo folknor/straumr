@@ -248,7 +248,9 @@ fn check_decoder_trailers(data: &[u8], section: &Section, limits: &Limits) {
         Section::Incomplete { .. } => Ok(ChunkStep::NeedMore { consumed: 3 }),
     };
     assert_eq!(
-        ChunkedDecoder::new(limits).decode(&wire, false),
+        ChunkedDecoder::new(limits)
+            .decode(&wire, false)
+            .map_err(fault),
         expected,
         "decoder"
     );

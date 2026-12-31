@@ -207,7 +207,7 @@ impl<'a> RequestMessage<'a> {
     /// ```
     #[must_use]
     pub fn method(&self) -> Method {
-        Method::from_bytes(self.info.method_span.get(self.head)).expect("validated method token")
+        Method::from_bytes(self.info.method_span.of(self.head)).expect("validated method token")
     }
 
     /// The method exactly as received.
@@ -443,7 +443,7 @@ impl<'a> RequestMessage<'a> {
         self.info
             .authority()
             .or(self.info.host)
-            .and_then(|s| std::str::from_utf8(s.get(self.head)).ok())
+            .and_then(|s| std::str::from_utf8(s.of(self.head)).ok())
     }
 
     /// Effective authority when it denotes a concrete endpoint.

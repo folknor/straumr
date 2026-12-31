@@ -257,6 +257,15 @@ pub enum ParseError {
     /// [`Limits::max_headers`](crate::Limits::max_headers) allows it. The peer is not
     /// at fault. Parse again with a longer slice.
     FewSlots,
+    /// [`ChunkedDecoder::decode`](crate::ChunkedDecoder::decode) got fewer bytes than
+    /// [`ChunkStep::NeedMore`](crate::ChunkStep::NeedMore) told the caller to keep. The
+    /// peer is not at fault, and the decoder is as it was before the call.
+    ShortInput {
+        /// How many bytes were to be kept.
+        kept: usize,
+        /// How many there are.
+        given: usize,
+    },
 }
 impl From<HttpRule> for ParseError {
     fn from(error: HttpRule) -> Self {
@@ -268,6 +277,10 @@ impl fmt::Display for ParseError {
         match self {
             Self::Peer(error) => fmt::Display::fmt(error, f),
             Self::FewSlots => f.write_str("the slice for the fields of a head is too short"),
+            Self::ShortInput { kept, given } => write!(
+                f,
+                "input of {given} bytes, where {kept} were left from the last call"
+            ),
         }
     }
 }
@@ -276,7 +289,9 @@ impl From<ParseError> for std::io::Error {
     fn from(error: ParseError) -> Self {
         match error {
             ParseError::Peer(error) => error.into(),
-            ParseError::FewSlots => Self::new(std::io::ErrorKind::InvalidInput, error),
+            ParseError::FewSlots | ParseError::ShortInput { .. } => {
+                Self::new(std::io::ErrorKind::InvalidInput, error)
+            }
         }
     }
 }

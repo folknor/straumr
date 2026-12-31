@@ -212,7 +212,6 @@ fn test_empty_lines_are_let_go_of() {
         assert_eq!(conn.feed(line), line.len());
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
         assert_eq!(conn.remaining_input().len(), unread);
-        assert_eq!(conn.buf.pin(), conn.buf.pos());
         conn.scanner.fields.reserve(1);
         conn.trailers.fields.reserve(1);
         assert!(conn.shrink_idle());

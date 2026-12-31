@@ -33,9 +33,9 @@ fn changed_length_is_interpreted_from_the_bytes() {
 #[test]
 fn test_span_get_and_len_never_panic() {
     let head = b"abc";
-    assert_eq!(Span { start: 0, end: 3 }.get(head), b"abc");
-    assert_eq!(Span { start: 2, end: 9 }.get(head), b"");
-    assert_eq!(Span { start: 3, end: 1 }.get(head), b"");
+    assert_eq!(Span { start: 0, end: 3 }.get(head), Some(&b"abc"[..]));
+    assert_eq!(Span { start: 2, end: 9 }.get(head), None);
+    assert_eq!(Span { start: 3, end: 1 }.get(head), None);
     assert_eq!(Span { start: 3, end: 1 }.len(), 0);
     assert_eq!(
         Span {
@@ -43,7 +43,7 @@ fn test_span_get_and_len_never_panic() {
             end: u32::MAX
         }
         .get(head),
-        b""
+        None
     );
     assert!(Span { start: 1, end: 1 }.is_empty());
 }
@@ -57,7 +57,7 @@ fn test_raw_head_spans_point_at_the_parts() {
         b"PUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n"
     );
     assert_eq!(fields.len(), 2);
-    assert_eq!(fields[0].value.get(&bytes), b"v");
+    assert_eq!(fields[0].value.of(&bytes), b"v");
     let mut conn = ServerConn::new();
     let _taken = conn.feed(&bytes);
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
@@ -65,8 +65,8 @@ fn test_raw_head_spans_point_at_the_parts() {
     };
     let raw = req.raw();
     assert_eq!(raw.bytes(), &bytes[..]);
-    assert_eq!(raw.start_line().get(raw.bytes()), b"PUT /f?q HTTP/1.0");
-    assert_eq!(raw.version().get(raw.bytes()), b"HTTP/1.0");
+    assert_eq!(raw.start_line().of(raw.bytes()), b"PUT /f?q HTTP/1.0");
+    assert_eq!(raw.version().of(raw.bytes()), b"HTTP/1.0");
     assert!(!format!("{raw:?}").contains("PUT"));
 }
 
@@ -504,7 +504,7 @@ fn a_built_head_has_the_budgets_of_the_parser() {
                         Ok(Parsed::Complete { head, .. }) => Ok(head.view().to_owned()),
                         Ok(Parsed::Partial) => panic!("a whole head"),
                         Err(ParseError::Peer(error)) => Err(error),
-                        Err(ParseError::FewSlots) => panic!("a slot for each field"),
+                        Err(error) => panic!("a slot for each field: {error}"),
                     };
                     let fields = fields.iter().copied();
                     let built = OwnedRequestHead::build(&method, &target, fields, &limits);

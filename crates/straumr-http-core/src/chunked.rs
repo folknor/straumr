@@ -9,7 +9,7 @@
 use crate::{
     BodyFraming,
     body::{Decoder, Step, TrailerMode},
-    error::HttpRule,
+    error::{HttpRule, ParseError},
     limits::Limits,
     parse::scanner::HeadScanner,
 };
@@ -106,9 +106,8 @@ pub struct ChunkedDecoder {
     limits: Limits,
     total: u64,
     failure: Option<HttpRule>,
-    /// The trailer section of the last step was handed to the caller, who
-    /// consumes it.
-    trailers_handed: bool,
+    /// How many bytes the caller was told to keep and add to.
+    kept: usize,
 }
 
 /// Shows progress and limits; never body bytes.
@@ -142,7 +141,7 @@ impl ChunkedDecoder {
             limits: *limits,
             total: 0,
             failure: None,
-            trailers_handed: false,
+            kept: 0,
         }
     }
 
@@ -151,7 +150,10 @@ impl ChunkedDecoder {
     ///
     /// # Errors
     ///
-    /// Every chunk error of the connections: [`HttpRule::InvalidChunkSize`],
+    /// [`ParseError::ShortInput`] if `input` has fewer bytes than the last
+    /// [`ChunkStep::NeedMore`] left. Call again with those and what follows them.
+    ///
+    /// As [`ParseError::Peer`], every chunk error of the connections: [`HttpRule::InvalidChunkSize`],
     /// [`HttpRule::InvalidChunkExtension`],
     /// [`HttpRule::InvalidChunkTerminator`], [`HttpRule::BareLf`],
     /// [`HttpRule::OverLimit`]; the field errors of the trailer section;
@@ -161,25 +163,29 @@ impl ChunkedDecoder {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, HttpRule, Limits};
+    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, HttpRule, Limits, ParseError};
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
     /// // A partial chunk-size line: nothing consumed, more needed.
     /// assert_eq!(d.decode(b"1", false)?, ChunkStep::NeedMore { consumed: 0 });
-    /// assert_eq!(d.decode(b"1", true), Err(HttpRule::UnexpectedEof));
+    /// assert_eq!(d.decode(b"1", true), Err(ParseError::Peer(HttpRule::UnexpectedEof)));
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
-    /// assert_eq!(d.decode(b"5\nhello", false), Err(HttpRule::BareLf));
+    /// assert_eq!(d.decode(b"5\nhello", false), Err(ParseError::Peer(HttpRule::BareLf)));
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, HttpRule> {
+    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, ParseError> {
         if let Some(error) = self.failure {
-            return Err(error);
+            return Err(error.into());
         }
-        if self.trailers_handed {
-            self.trailers_handed = false;
-            self.decoder.take_trailers();
+        if input.len() < self.kept {
+            return Err(ParseError::ShortInput {
+                kept: self.kept,
+                given: input.len(),
+            });
         }
+        self.kept = 0;
+        self.decoder.take_trailers();
         let crate::body::Progress { consumed, step } = self.decoder.step(
             input,
             eof,
@@ -196,15 +202,15 @@ impl ChunkedDecoder {
                     len,
                 }
             }
-            Step::Trailers(len) => {
-                self.trailers_handed = true;
-                ChunkStep::Trailers {
-                    skip: consumed,
-                    len,
-                }
-            }
+            Step::Trailers(len) => ChunkStep::Trailers {
+                skip: consumed,
+                len,
+            },
             Step::Done => ChunkStep::Done { consumed },
-            Step::NeedMore => ChunkStep::NeedMore { consumed },
+            Step::NeedMore => {
+                self.kept = input[consumed..].len();
+                ChunkStep::NeedMore { consumed }
+            }
         })
     }
 
@@ -229,7 +235,7 @@ impl ChunkedDecoder {
     /// ```
     #[must_use]
     pub fn is_done(&self) -> bool {
-        !self.trailers_handed && self.decoder.is_done()
+        self.decoder.is_done()
     }
 
     /// The body bytes delivered so far, after chunked decoding.
@@ -260,7 +266,7 @@ mod tests {
 
     /// Feeds `wire` in `piece`-sized appends, as a caller with its own buffer
     /// would.
-    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, HttpRule> {
+    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, ParseError> {
         let mut d = ChunkedDecoder::new(limits);
         let mut buf: Vec<u8> = Vec::new();
         let mut fed = 0;
@@ -311,16 +317,39 @@ mod tests {
         assert!(rest.is_empty());
     }
 
+    /// Bytes that the decoder has searched and the caller has lost would move
+    /// the framing. The call is refused, and the body can go on.
+    #[test]
+    fn input_without_the_bytes_to_keep_is_the_callers_fault() {
+        let mut d = ChunkedDecoder::new(&Limits::new());
+        for (input, step) in [
+            (&b"1;ab"[..], Ok(ChunkStep::NeedMore { consumed: 0 })),
+            (b"1;a", Err(ParseError::ShortInput { kept: 4, given: 3 })),
+            (b"", Err(ParseError::ShortInput { kept: 4, given: 0 })),
+            (b"1;ab", Ok(ChunkStep::NeedMore { consumed: 0 })),
+            (b"1;ab\r\nx", Ok(ChunkStep::Data { skip: 6, len: 1 })),
+            // Nothing is left of what was to be kept.
+            (b"", Ok(ChunkStep::NeedMore { consumed: 0 })),
+            (b"\r\n0\r\nT: ", Ok(ChunkStep::NeedMore { consumed: 5 })),
+            (b"T:", Err(ParseError::ShortInput { kept: 3, given: 2 })),
+            (b"T: v\r\n\r\n", Ok(ChunkStep::Trailers { skip: 0, len: 8 })),
+            (b"", Ok(ChunkStep::Done { consumed: 0 })),
+        ] {
+            assert_eq!(d.decode(input, false), step, "{input:?}");
+        }
+        assert!(d.is_done());
+    }
+
     #[test]
     fn chunk_failure_is_terminal() {
         let mut decoder = ChunkedDecoder::new(&Limits::new());
         assert_eq!(
             decoder.decode(b"x\r\n", false),
-            Err(HttpRule::InvalidChunkSize)
+            Err(HttpRule::InvalidChunkSize.into())
         );
         assert_eq!(
             decoder.decode(b"0\r\n\r\n", false),
-            Err(HttpRule::InvalidChunkSize)
+            Err(HttpRule::InvalidChunkSize.into())
         );
     }
 
@@ -342,19 +371,19 @@ mod tests {
         for (wire, err) in cases {
             assert_eq!(
                 run(wire, wire.len(), &Limits::new()).err(),
-                Some(*err),
+                Some((*err).into()),
                 "{wire:?}"
             );
         }
         let limits = Limits::new().with_max_body(crate::BodyLimit(4));
         assert_eq!(
             run(b"5\r\nhello\r\n0\r\n\r\n", 64, &limits).err(),
-            Some(crate::BodyLimit(4).exceeded())
+            Some(crate::BodyLimit(4).exceeded().into())
         );
         let limits = Limits::new().try_with_max_trailer_fields(1).unwrap();
         assert_eq!(
             run(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 64, &limits).err(),
-            Some(limits.over_trailer_fields().into())
+            Some(HttpRule::from(limits.over_trailer_fields()).into())
         );
     }
 

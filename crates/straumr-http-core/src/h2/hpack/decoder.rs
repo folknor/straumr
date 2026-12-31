@@ -24,7 +24,7 @@ impl Src<'_, '_> {
     fn bytes<'a>(&'a self, scratch: &'a [u8]) -> &'a [u8] {
         match self {
             Src::Given(bytes) | Src::Table(bytes) => bytes,
-            Src::Scratch(at) => scratch.get(at.clone()).unwrap_or_default(),
+            Src::Scratch(at) => &scratch[at.clone()],
         }
     }
 }
@@ -264,7 +264,7 @@ impl Decoder {
                     Src::Table(_) => table.insert_with_name_of(name_index, value),
                     Src::Given(name) => table.insert(name, value),
                     Src::Scratch(at) => {
-                        table.insert(scratch.get(at).unwrap_or_default(), value);
+                        table.insert(&scratch[at], value);
                     }
                 }
             }

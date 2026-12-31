@@ -1,5 +1,8 @@
 //! The bounded input buffer shared by the server and client connections.
 //!
+//! A range of it that is not there is a bug here, and panics. Fewer bytes, or
+//! others, would be read as the message.
+//!
 //! Layout: `data[pin_start..pin_end]` is the pinned head of the message in
 //! progress (kept so the caller can still read it while the body streams),
 //! `data[pos..filled]` is unread input, `data[filled..]` is spare space, and
@@ -132,66 +135,69 @@ impl Buffer {
     /// Unread input.
     #[inline]
     pub(crate) fn unread(&self) -> &[u8] {
-        self.data.get(self.pos..self.filled).unwrap_or(&[])
+        &self.data[self.pos..self.filled]
     }
 
-    /// Absolute offset of the read cursor.
-    #[inline]
-    pub(crate) const fn pos(&self) -> usize {
-        self.pos
-    }
-
-    /// Bytes from absolute `start` to the end of input.
-    #[inline]
-    pub(crate) fn from(&self, start: usize) -> &[u8] {
-        self.data.get(start..self.filled).unwrap_or(&[])
-    }
-
-    /// Bytes from absolute `start` to the end of input, writable: the
-    /// client's obs-fold leniency rewrites folds in place.
+    /// Unread input, writable: the client's obs-fold leniency rewrites folds
+    /// in place.
     #[cfg(feature = "client")]
     #[inline]
-    pub(crate) fn tail_mut(&mut self, start: usize) -> &mut [u8] {
-        let filled = self.filled;
-        self.data.get_mut(start..filled).unwrap_or(&mut [])
+    pub(crate) fn unread_mut(&mut self) -> &mut [u8] {
+        &mut self.data[self.pos..self.filled]
     }
 
-    /// Bytes in the absolute range `start..end`.
+    /// Input that [`take`](Self::take) consumed, or [`ahead`](Self::ahead) named.
+    /// The space behind the input can hold bytes of another connection, so no
+    /// range reaches into it.
     #[inline]
-    pub(crate) fn range(&self, start: usize, end: usize) -> &[u8] {
-        self.data.get(start..end).unwrap_or(&[])
+    pub(crate) fn range(&self, range: Range<usize>) -> &[u8] {
+        &self.data[..self.filled][range]
+    }
+
+    /// Where the first `n` unread bytes are, until the next
+    /// [`spare`](Self::spare).
+    #[inline]
+    pub(crate) fn ahead(&self, n: usize) -> Range<usize> {
+        assert!(n <= self.unread().len(), "more than the unread input");
+        self.pos..self.pos + n
     }
 
     /// Marks `n` unread bytes as consumed.
     #[inline]
     pub(crate) fn consume(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.filled);
+        self.pos = self.ahead(n).end;
     }
 
-    /// Pins the bytes from the read cursor on (the start of a message head).
+    /// Consumes `n` unread bytes, and says where they are as
+    /// [`ahead`](Self::ahead) does.
     #[inline]
-    pub(crate) fn pin_at_pos(&mut self) {
-        self.pin = Some((self.pos, self.pos));
+    pub(crate) fn take(&mut self, n: usize) -> Range<usize> {
+        let taken = self.ahead(n);
+        self.pos = taken.end;
+        taken
     }
 
-    /// Ends the pinned region at the read cursor (after the head is consumed).
+    /// Consumes the first `n` unread bytes, a complete message head, and keeps
+    /// them for [`head`](Self::head). The head before it has been
+    /// [`unpin`](Self::unpin)ned.
     #[inline]
-    pub(crate) fn extend_pin_to_pos(&mut self) {
-        if let Some((start, _)) = self.pin {
-            self.pin = Some((start, self.pos));
-        }
+    pub(crate) fn accept_head(&mut self, n: usize) {
+        assert!(self.pin.is_none(), "the previous head is still pinned");
+        let head = self.take(n);
+        self.pin = Some((head.start, head.end));
     }
 
-    /// Releases the pin: the previous message's head may be reclaimed.
+    /// The accepted head, and nothing of what came behind it.
+    #[inline]
+    pub(crate) fn head(&self) -> &[u8] {
+        let (start, end) = self.pin.expect("a head was accepted");
+        &self.data[start..end]
+    }
+
+    /// Lets go of the accepted head, if there is one: its bytes may be reclaimed.
     #[inline]
     pub(crate) fn unpin(&mut self) {
         self.pin = None;
-    }
-
-    /// Absolute offset of the pinned message start.
-    #[inline]
-    pub(crate) fn pin(&self) -> usize {
-        self.pin.map_or(self.pos, |(start, _)| start)
     }
 
     /// Bytes compaction would free.
@@ -277,7 +283,7 @@ impl Buffer {
             }
         }
         let filled = self.filled;
-        self.data.get_mut(filled..).unwrap_or(&mut [])
+        &mut self.data[filled..]
     }
 
     /// Records that `n` bytes were written into [`spare`](Self::spare),
@@ -355,19 +361,58 @@ mod tests {
     fn test_buffer_compaction_keeps_pinned_head() {
         let mut b = Buffer::new(8192);
         assert_eq!(b.feed(b"HEAD"), 4);
-        b.pin_at_pos();
-        b.consume(4);
-        b.extend_pin_to_pos();
+        b.accept_head(4);
         let fill = vec![1u8; 8188];
         assert_eq!(b.feed(&fill), 8188);
         b.consume(8188);
         // Full: the next spare() must compact everything but the pin.
         assert_eq!(b.spare().len(), 8188);
-        assert_eq!(b.pos(), 4);
-        assert_eq!(b.range(b.pin(), b.pin() + 4), b"HEAD");
-        assert_eq!(b.pin(), 0);
-        b.unpin();
-        assert_eq!(b.pin(), b.pos());
+        assert_eq!(b.ahead(0), 4..4);
+        assert_eq!(b.head(), b"HEAD");
+        assert_eq!(b.pin, Some((0, 4)));
+    }
+
+    /// What is asked for beyond the input is a bug of the caller, and is
+    /// neither cut short nor answered with old bytes from the spare space.
+    #[test]
+    fn bytes_that_are_not_there_are_refused() {
+        let refused = |act: fn(&mut Buffer)| {
+            let mut b = Buffer::new(8192);
+            assert_eq!(b.feed(b"old input"), 9);
+            b.reset();
+            assert_eq!(b.feed(b"HEADrest"), 8);
+            b.accept_head(4);
+            assert_eq!((b.head(), b.unread()), (&b"HEAD"[..], &b"rest"[..]));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(&mut b))).is_err()
+        };
+        assert!(!refused(|b| b.consume(4)));
+        assert!(refused(|b| b.consume(5)));
+        assert!(refused(|b| b.consume(usize::MAX)));
+        assert!(refused(|b| {
+            let _range = b.ahead(5);
+        }));
+        assert!(refused(|b| {
+            let _range = b.take(5);
+        }));
+        assert!(!refused(|b| assert_eq!(b.range(4..8), b"rest")));
+        assert!(refused(|b| {
+            let _bytes = b.range(4..9);
+        }));
+        assert!(!refused(|b| assert_eq!(b.ahead(4), 4..8)));
+        assert!(!refused(|b| assert_eq!(b.take(4), 4..8)));
+        assert!(refused(|b| b.accept_head(1)));
+        assert!(!refused(|b| {
+            b.unpin();
+            b.accept_head(1);
+        }));
+        assert!(refused(|b| {
+            b.unpin();
+            b.accept_head(5);
+        }));
+        assert!(refused(|b| {
+            b.unpin();
+            let _bytes = b.head();
+        }));
     }
 
     #[test]
@@ -433,10 +478,8 @@ mod tests {
         let mut b = Buffer::new(4096);
         assert_eq!(b.feed(&[1; 3000]), 3000);
         b.consume(3000);
-        b.pin_at_pos();
         assert_eq!(b.feed(&[2; 1096]), 1096);
-        b.consume(100);
-        b.extend_pin_to_pos();
+        b.accept_head(100);
         b.consume(996);
         assert_eq!(b.spare().len(), 3996);
         assert_eq!(b.compacted, 100);
@@ -444,7 +487,7 @@ mod tests {
         b.consume(3990);
         assert_eq!(b.spare().len(), 3990);
         assert_eq!(b.compacted, 106);
-        assert_eq!(b.range(0, 100), [2; 100]);
+        assert_eq!((b.pin, b.head()), (Some((0, 100)), &[2; 100][..]));
     }
 
     /// A peer that fills what it is given gets a window worth a read, and
@@ -453,10 +496,8 @@ mod tests {
     fn test_a_body_that_fills_the_buffer_gets_a_larger_window() {
         for head in [0, 100, 4094, 4095] {
             let mut b = Buffer::new(64 * 1024);
-            b.pin_at_pos();
             assert_eq!(b.feed(&vec![1; head]), head);
-            b.consume(head);
-            b.extend_pin_to_pos();
+            b.accept_head(head);
             let mut windows = Vec::new();
             for _ in 0..12 {
                 b.await_body();
@@ -469,7 +510,7 @@ mod tests {
             let large = windows.iter().filter(|n| **n >= BODY_WINDOW).count();
             assert!(large >= 8, "head of {head}: {windows:?}");
             assert!(b.storage_capacity() <= 32 * 1024, "head of {head}");
-            assert_eq!(b.range(b.pin(), b.pin() + head), vec![1; head]);
+            assert_eq!(b.head(), vec![1; head]);
         }
     }
 
@@ -478,9 +519,7 @@ mod tests {
     fn test_a_body_in_small_pieces_keeps_a_small_buffer() {
         let mut b = Buffer::new(64 * 1024);
         assert_eq!(b.feed(&[1; 100]), 100);
-        b.pin_at_pos();
-        b.consume(100);
-        b.extend_pin_to_pos();
+        b.accept_head(100);
         for _ in 0..1000 {
             b.await_body();
             assert!(b.spare().len() > 1900);

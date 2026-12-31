@@ -22,7 +22,7 @@ use crate::{
     parse::{
         interpret::{RequestInfo, check_target, interpret_request},
         parts,
-        scanner::{HeadKind, LineScan, Scan, SliceSink},
+        scanner::LineScan,
     },
     wire::{field_line_len, write_field},
 };
@@ -63,9 +63,9 @@ pub enum StartLine {
 /// let raw = req.raw();
 /// assert_eq!(raw.bytes(), b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
 /// let straumr_http_core::StartLine::Request {method,target,..}=raw.line() else {panic!()};
-/// assert_eq!(method.get(raw.bytes()), b"GET");
-/// assert_eq!(target.get(raw.bytes()), b"/a");
-/// assert_eq!(raw.version().get(raw.bytes()), b"HTTP/1.1");
+/// assert_eq!(method.get(raw.bytes()), Some(&b"GET"[..]));
+/// assert_eq!(target.get(raw.bytes()), Some(&b"/a"[..]));
+/// assert_eq!(raw.version().get(raw.bytes()), Some(&b"HTTP/1.1"[..]));
 /// assert_eq!(raw.fields().len(), 1);
 /// ```
 #[derive(Clone, Copy)]
@@ -98,7 +98,7 @@ impl<'a> RawHead<'a> {
     /// # let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     /// # let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
     /// let raw = req.raw();
-    /// assert_eq!(raw.start_line().get(raw.bytes()), b"GET / HTTP/1.1");
+    /// assert_eq!(raw.start_line().get(raw.bytes()), Some(&b"GET / HTTP/1.1"[..]));
     /// ```
     #[must_use]
     pub fn start_line(&self) -> Span {
@@ -114,7 +114,7 @@ impl<'a> RawHead<'a> {
     /// The exact minor digit on the wire, before HTTP/1.1 compatibility rules.
     #[must_use]
     pub fn wire_minor(&self) -> u8 {
-        self.version().get(self.bytes)[7] - b'0'
+        self.version().of(self.bytes)[7] - b'0'
     }
 
     /// The protocol version as received (`HTTP/1.0`, `HTTP/1.1`, or another
@@ -494,7 +494,7 @@ impl OwnedRequestHead {
         };
         // Not the length of the view's path: that is a slash where an
         // absolute-form target has none.
-        let origin = info.origin().get(bytes);
+        let origin = info.origin().of(bytes);
         let old = find_byte(b'?', origin).unwrap_or(origin.len());
         let start = info.origin().start as usize;
         let end = start + old;
@@ -583,7 +583,7 @@ impl OwnedRequestHead {
         let end = old.len() - b"\r\n".len();
         let kept: Vec<&[u8]> = (fields.iter().enumerate())
             .filter(|(_, field)| {
-                let name = field.name.get(old);
+                let name = field.name.of(old);
                 names
                     .binary_search_by(|n| cmp_ignore_case(n, name))
                     .is_err()
@@ -832,21 +832,14 @@ pub fn parse_request_head<'a>(
     fields: &'a mut [FieldSpan],
 ) -> Result<Parsed<ParsedRequest<'a>>, ParseError> {
     let mut lines = LineScan::new();
-    let mut sink = SliceSink::new(fields);
     let skipped = lines.skip_empty_lines(input, limits);
-    let input = &input[skipped..];
-    let len = match lines.advance(input, limits, HeadKind::Head, &mut sink)? {
-        Scan::Partial => return Ok(Parsed::Partial),
-        Scan::Done(len) => len,
+    let Some(scan) = lines.read_into(&input[skipped..], limits, fields)? else {
+        return Ok(Parsed::Partial);
     };
-    let (slots, count) = sink.into_parts();
-    let slots: &'a [FieldSpan] = slots;
-    let fields = slots.get(..count).unwrap_or(&[]);
-    let bytes = input.get(..len).unwrap_or(input);
-    let head = ParsedRequest::interpret(lines.finished(bytes, fields), limits)?;
+    let head = ParsedRequest::interpret(scan, limits)?;
     Ok(Parsed::Complete {
         head,
-        len: skipped + len,
+        len: skipped + scan.bytes().len(),
     })
 }
 

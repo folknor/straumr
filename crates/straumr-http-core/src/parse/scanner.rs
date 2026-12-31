@@ -33,10 +33,10 @@ use crate::{
 ///
 /// let head = b"GET / HTTP/1.1\r\n";
 /// let method = Span { start: 0, end: 3 };
-/// assert_eq!(method.get(head), b"GET");
+/// assert_eq!(method.get(head), Some(&b"GET"[..]));
 /// assert_eq!(method.len(), 3);
-/// // Out of range: an empty slice, never a panic.
-/// assert_eq!(Span { start: 10, end: 99 }.get(head), b"");
+/// // Out of range, as in another head.
+/// assert_eq!(Span { start: 10, end: 99 }.get(head), None);
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -61,27 +61,33 @@ impl Span {
         }
     }
 
-    /// The bytes of `head` the span covers; empty when the span lies
-    /// outside `head` or is reversed.
+    /// The bytes of `head` the span covers; `None` when the span lies
+    /// outside `head` or is reversed, so it is not one of this head.
     ///
     /// # Examples
     ///
     /// ```
     /// let span = straumr_http_core::Span { start: 4, end: 5 };
-    /// assert_eq!(span.get(b"GET / HTTP/1.1"), b"/");
+    /// assert_eq!(span.get(b"GET / HTTP/1.1"), Some(&b"/"[..]));
     /// ```
     #[inline]
     #[must_use]
-    // Callers can construct arbitrary public spans. Only parsed spans are validated.
-    pub fn get<'b>(&self, head: &'b [u8]) -> &'b [u8] {
+    pub fn get<'b>(&self, head: &'b [u8]) -> Option<&'b [u8]> {
         head.get(self.start as usize..self.end as usize)
-            .unwrap_or(&[])
+    }
+
+    /// The bytes of `head`, the one that this span was made for. With any other
+    /// this panics: a field without its name would be a field that nobody
+    /// obeys, a `Content-Length` too.
+    #[inline]
+    pub(crate) fn of<'b>(&self, head: &'b [u8]) -> &'b [u8] {
+        &head[self.start as usize..self.end as usize]
     }
 
     /// The method, target or field name that a validated head has here.
     #[inline]
     pub(crate) fn text<'b>(&self, head: &'b [u8]) -> &'b str {
-        std::str::from_utf8(self.get(head)).expect("validated ASCII text")
+        std::str::from_utf8(self.of(head)).expect("validated ASCII text")
     }
 
     /// The span's length in bytes (0 for a reversed span).
@@ -124,8 +130,8 @@ impl Span {
 /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
 /// let raw = req.raw();
 /// let host = raw.fields()[0];
-/// assert_eq!(host.name.get(raw.bytes()), b"Host");
-/// assert_eq!(host.value.get(raw.bytes()), b"a");
+/// assert_eq!(host.name.get(raw.bytes()), Some(&b"Host"[..]));
+/// assert_eq!(host.value.get(raw.bytes()), Some(&b"a"[..]));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FieldSpan {
@@ -142,7 +148,7 @@ pub(crate) type Field = FieldSpan;
 /// effect here. An application or a proxy that got them could act on them
 /// after the decision they are for.
 pub(crate) fn drop_forbidden_trailers(head: &[u8], fields: &mut Vec<Field>) {
-    fields.retain(|f| !is_trailer_forbidden(f.name.get(head)));
+    fields.retain(|f| !is_trailer_forbidden(f.name.of(head)));
 }
 
 /// Where scanned field records go: the connection's reusable vector, a
@@ -185,9 +191,9 @@ impl<'s> SliceSink<'s> {
         Self { slots, len: 0 }
     }
 
-    /// The slice back, and how many records were written to its front.
-    pub(crate) fn into_parts(self) -> (&'s mut [Field], usize) {
-        (self.slots, self.len)
+    /// The records that were written.
+    fn written(self) -> &'s [Field] {
+        &self.slots[..self.len]
     }
 }
 
@@ -227,6 +233,9 @@ std::thread_local! {
 /// nothing past it is looked at. The search resumes at `*scan`, which moves
 /// only when the line is not complete yet, so a caller that refuses the line
 /// has not stepped over it.
+///
+/// It resumes within the input, or panics. The budget can be used up before
+/// that point, if it is less than in the call before.
 pub(crate) fn find_line(
     msg: &[u8],
     line_start: usize,
@@ -236,7 +245,11 @@ pub(crate) fn find_line(
 ) -> Result<Option<usize>, HttpRule> {
     let limit = line_start.saturating_add(budget);
     let from = (*scan).max(line_start);
-    let hay = msg.get(from..msg.len().min(limit)).unwrap_or(&[]);
+    let rest = &msg[from..];
+    let Some(left) = limit.checked_sub(from) else {
+        return Err(too_long());
+    };
+    let hay = &rest[..rest.len().min(left)];
     #[cfg(test)]
     SEARCH_BYTES.with(|count| count.set(count.get() + hay.len()));
     match find_byte(b'\n', hay) {
@@ -281,23 +294,55 @@ impl<'a> ScannedHead<'a> {
     }
 }
 impl LineScan {
-    pub(crate) fn finished<'a>(&self, bytes: &'a [u8], fields: &'a [Field]) -> ScannedHead<'a> {
-        debug_assert_eq!(self.line_start, bytes.len());
-        debug_assert_eq!(self.section.count, fields.len());
-        debug_assert_eq!(
-            self.start_line.unwrap() + self.section.used() + 4,
-            bytes.len()
+    /// The head that was scanned to its end, from the start of `msg`, where it
+    /// was, with the `fields` that were stored. How long it is the scan alone
+    /// knows. A scan that has not ended, or other fields, would give a head that
+    /// nobody sent, so either panics in every build.
+    pub(crate) fn finished<'a>(&self, msg: &'a [u8], fields: &'a [Field]) -> ScannedHead<'a> {
+        let start_line = self.start_line.expect("a scanned start line");
+        assert_eq!(self.scan, self.line_start, "a line is still open");
+        assert_eq!(self.section.count, fields.len(), "every field is stored");
+        assert_eq!(
+            start_line + self.section.used() + 4,
+            self.line_start,
+            "the blank line ends the head"
         );
         ScannedHead {
-            bytes,
+            bytes: &msg[..self.line_start],
             fields,
-            start_line: self.start_line(),
+            start_line,
         }
+    }
+
+    /// Reads the head at the start of `msg` at once, with its fields in `slots`,
+    /// or gives `None` if it does not end there.
+    pub(crate) fn read_into<'a>(
+        mut self,
+        msg: &'a [u8],
+        limits: &Limits,
+        slots: &'a mut [Field],
+    ) -> Result<Option<ScannedHead<'a>>, ParseError> {
+        let mut sink = SliceSink::new(slots);
+        Ok(
+            match self.advance(msg, limits, HeadKind::Head, &mut sink)? {
+                Scan::Partial => None,
+                Scan::Done(_) => Some(self.finished(msg, sink.written())),
+            },
+        )
     }
 }
 impl HeadScanner {
-    pub(crate) fn finished<'a>(&'a self, bytes: &'a [u8]) -> ScannedHead<'a> {
-        self.lines.finished(bytes, &self.fields)
+    /// Reads on in the head at the start of `msg`, the bytes from there to the
+    /// end of input, and gives it once all of it is there.
+    pub(crate) fn read_head<'a>(
+        &'a mut self,
+        msg: &'a [u8],
+        limits: &Limits,
+    ) -> Result<Option<ScannedHead<'a>>, HttpRule> {
+        Ok(match self.advance(msg, limits, HeadKind::Head)? {
+            Scan::Partial => None,
+            Scan::Done(_) => Some(self.lines.finished(msg, &self.fields)),
+        })
     }
 
     pub(crate) const fn new() -> Self {
@@ -456,8 +501,8 @@ impl LineScan {
         {
             return Ok(Scan::Partial);
         }
-        let base =
-            (kind == HeadKind::Head).then(|| self.skipped + self.line_start - self.section.used());
+        let base = (kind == HeadKind::Head)
+            .then(|| self.skipped + self.start_line.expect("a scanned start line") + b"\r\n".len());
         loop {
             let allowance = self.section.allowance(limits, base);
             let budget = allowance.left;
@@ -472,8 +517,8 @@ impl LineScan {
             } else {
                 FieldScan::Incomplete
             };
-            let next = if let FieldScan::Complete(_, next) = seen {
-                next
+            let (field, next) = if let FieldScan::Complete(field, next) = seen {
+                (Ok(field), next)
             } else {
                 let too_long = || HttpRule::from(allowance.over);
                 let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
@@ -483,19 +528,19 @@ impl LineScan {
                     self.step_over(end + 2);
                     return Ok(Scan::Done(end + 2));
                 }
-                end + 2
+                // Where a line that is read ends the reader says, also if the
+                // bytes that were searched before are others now.
+                match complete_field(&msg[..end + 2], start) {
+                    Ok((field, next)) => (Ok(field), next),
+                    Err(error) => (Err(error), end + 2),
+                }
             };
             // Every field line must leave room for the blank line that ends
             // the section, so the section as a whole fits the budget.
             self.section
                 .admit(limits, base, next - start)
                 .map_err(HttpRule::from)?;
-            let field = if let FieldScan::Complete(field, _) = seen {
-                field
-            } else {
-                complete_field(&msg[..next], start)?
-            };
-            sink.put(field)?;
+            sink.put(field?)?;
 
             self.step_over(next);
         }
@@ -552,7 +597,7 @@ enum FieldScan {
 // per-field work.
 #[inline(always)]
 fn field_line(msg: &[u8], start: usize) -> FieldScan {
-    let line = msg.get(start..).unwrap_or(&[]);
+    let line = &msg[start..];
     let Some(colon) = line.iter().position(|&b| !is_tchar(b)) else {
         return FieldScan::Incomplete;
     };
@@ -582,15 +627,12 @@ fn field_line(msg: &[u8], start: usize) -> FieldScan {
     )
 }
 
-/// Reads a field line whose end is known (`msg` ends with its CR LF), and
-/// names the rule it breaks when it is refused.
+/// Reads a field line that ends in `msg`, which ends with a CR LF, and gives the
+/// offset behind it. Names the rule it breaks when it is refused.
 #[inline(never)]
-fn complete_field(msg: &[u8], start: usize) -> Result<Field, HttpRule> {
+fn complete_field(msg: &[u8], start: usize) -> Result<(Field, usize), HttpRule> {
     match field_line(msg, start) {
-        FieldScan::Complete(field, next) => {
-            debug_assert_eq!(next, msg.len(), "a line ends at its first LF");
-            Ok(field)
-        }
+        FieldScan::Complete(field, next) => Ok((field, next)),
         FieldScan::BadValue(first) => Err(field_value_error(first).into()),
         // A line that ends in CR LF is never incomplete.
         FieldScan::BadName | FieldScan::Incomplete => {

@@ -15,29 +15,27 @@ impl ResponseScanner {
         self.scanner.reset();
         self.folds = Folds::Undecided;
     }
-    pub(super) fn advance(
-        &mut self,
-        buf: &mut Buffer,
+    /// Reads the head at the start of the unread input, if all of it is there.
+    pub(super) fn read_head<'a>(
+        &'a mut self,
+        buf: &'a mut Buffer,
         limits: &Limits,
         leniency: ClientLeniency,
-    ) -> Result<Scan, HttpRule> {
-        let start = buf.pin();
-        if matches!(self.folds, Folds::Undecided) && !buf.from(start).is_empty() {
+    ) -> Result<Option<ScannedHead<'a>>, HttpRule> {
+        if matches!(self.folds, Folds::Undecided) && !buf.unread().is_empty() {
             self.folds = if leniency.obs_fold_in_responses {
                 Folds::Joined(Unfold::new())
             } else {
                 Folds::Refused
             };
         }
-        let visible = if let Folds::Joined(unfold) = &mut self.folds {
+        let msg = if let Folds::Joined(unfold) = &mut self.folds {
             let eof = buf.is_eof();
-            unfold.run(buf.tail_mut(start), eof)
+            unfold.run(buf.unread_mut(), eof)
         } else {
-            buf.from(start).len()
+            buf.unread()
         };
-        let msg = buf.from(start);
-        self.scanner
-            .advance(msg.get(..visible).unwrap_or(msg), limits, HeadKind::Head)
+        self.scanner.read_head(msg, limits)
     }
 }
 /// The in-place obs-fold rewrite of one response head. It walks the head's
@@ -68,16 +66,16 @@ impl Unfold {
         }
     }
 
-    /// Rewrites the folds found in `msg` (the head so far) and returns how
-    /// many of its bytes the head scanner may examine.
-    fn run(&mut self, msg: &mut [u8], eof: bool) -> usize {
+    /// Rewrites the folds found in `msg` (the head so far) and returns the part
+    /// of it that the head scanner may examine.
+    fn run<'a>(&mut self, msg: &'a mut [u8], eof: bool) -> &'a [u8] {
         if self.done {
-            return msg.len();
+            return msg;
         }
         loop {
-            let Some(off) = msg.get(self.scan..).and_then(|rest| find_byte(b'\n', rest)) else {
+            let Some(off) = find_byte(b'\n', &msg[self.scan..]) else {
                 self.scan = msg.len();
-                return msg.len();
+                return msg;
             };
             let lf = self.scan + off;
             if !self.past_status {
@@ -87,21 +85,21 @@ impl Unfold {
                 continue;
             }
             // line_start <= lf: it only ever moves to just past an LF.
-            let line = msg.get(self.line_start..lf).unwrap_or(&[]);
+            let line = &msg[self.line_start..lf];
             if line.is_empty() || line == b"\r" {
                 self.done = true;
-                return msg.len();
+                return msg;
             }
             let crlf = lf > 0 && msg.get(lf - 1) == Some(&b'\r');
             match msg.get(lf + 1) {
                 None if eof => {
                     self.scan = msg.len();
-                    return msg.len();
+                    return msg;
                 }
                 None => {
                     // Revisit this LF once its next byte arrives.
                     self.scan = lf;
-                    return lf;
+                    return &msg[..lf];
                 }
                 Some(&b) if crlf && (b == b' ' || b == b'\t') => {
                     // RFC 9112 section 5.2: replace the fold with SP. The

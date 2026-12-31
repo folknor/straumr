@@ -729,7 +729,7 @@ fn unpad(h: FrameHeader, payload: &[u8], fixed: usize) -> Result<(&[u8], Option<
     let variable = room
         .checked_sub(usize::from(pad.unwrap_or(0)))
         .ok_or(FrameError::Padding { kind: h.kind })?;
-    Ok((rest.get(..fixed + variable).unwrap_or_default(), pad))
+    Ok((&rest[..fixed + variable], pad))
 }
 
 // A push links a client request to a new server stream (RFC 9113
@@ -770,14 +770,6 @@ fn bad_length(h: FrameHeader) -> FrameError {
         kind: h.kind,
         len: h.len,
     }
-}
-
-fn be32(b: &[u8]) -> u32 {
-    let mut a = [0u8; 4];
-    if let Some(src) = b.get(..4) {
-        a.copy_from_slice(src);
-    }
-    u32::from_be_bytes(a)
 }
 
 fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
@@ -851,12 +843,10 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
             }
         }
         Some(KnownFrame::RstStream) => {
-            if payload.len() != 4 {
-                return Err(bad_length(h).into());
-            }
+            let code: [u8; 4] = payload.try_into().map_err(|_| bad_length(h))?;
             Frame::RstStream {
                 stream: stream()?,
-                code: ErrorCode::new(be32(payload)),
+                code: ErrorCode::new(u32::from_be_bytes(code)),
             }
         }
         Some(KnownFrame::Settings) => {
@@ -891,23 +881,24 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
             }
         }
         Some(KnownFrame::GoAway) => {
-            let (head, debug) = payload
-                .split_first_chunk::<8>()
+            let (last, rest) = payload
+                .split_first_chunk::<4>()
                 .ok_or_else(|| bad_length(h))?;
+            let (code, debug) = rest.split_first_chunk::<4>().ok_or_else(|| bad_length(h))?;
             Frame::GoAway {
-                last_stream: StreamId::masked(be32(&head[..4])),
-                code: ErrorCode::new(be32(&head[4..])),
+                last_stream: StreamId::masked(u32::from_be_bytes(*last)),
+                code: ErrorCode::new(u32::from_be_bytes(*code)),
                 debug,
             }
         }
         Some(KnownFrame::WindowUpdate) => {
-            if payload.len() != 4 {
-                return Err(bad_length(h).into());
-            }
+            let increment: [u8; 4] = payload.try_into().map_err(|_| bad_length(h))?;
             let increment =
-                Increment::new(be32(payload) & MAX_WINDOW).map_err(|error| match destination {
-                    FlowTarget::Connection => Fault::Connection(error),
-                    FlowTarget::Stream(id) => Fault::Stream(id, error),
+                Increment::new(u32::from_be_bytes(increment) & MAX_WINDOW).map_err(|error| {
+                    match destination {
+                        FlowTarget::Connection => Fault::Connection(error),
+                        FlowTarget::Stream(id) => Fault::Stream(id, error),
+                    }
                 })?;
             Frame::WindowUpdate {
                 stream: destination,

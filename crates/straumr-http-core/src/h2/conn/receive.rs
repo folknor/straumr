@@ -11,7 +11,7 @@ impl<R: Role> Connection<R> {
             return Ok(None);
         }
         if matches!(self.preface, Preface::Magic(_)) {
-            let have = self.input.bytes.get(self.input.start..).unwrap_or_default();
+            let have = self.input.pending();
             return match crate::h2_preface(have) {
                 crate::PrefaceMatch::Undecided => Ok(None),
                 crate::PrefaceMatch::Differs => Err(ConnErrorKind::Preface),
@@ -35,7 +35,7 @@ impl<R: Role> Connection<R> {
         input: &[u8],
         now: Option<straumr_base::time::Reading>,
     ) -> Result<Option<Step>, Fail> {
-        let rest = input.get(self.input.start..).unwrap_or_default();
+        let rest = &input[self.input.start..];
         let decoded =
             frame::decode(rest, self.config.get_max_frame_size()).map_err(ConnErrorKind::Frame)?;
         if matches!(decoded, Decoded::Incomplete { .. }) {

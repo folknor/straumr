@@ -88,7 +88,8 @@ pub(crate) enum Step {
 
 pub(crate) enum Received {
     Data(std::ops::Range<usize>),
-    Trailers,
+    /// The section stays unread until the next step.
+    Trailers(std::ops::Range<usize>),
     Done,
     NeedMore,
 }
@@ -170,12 +171,8 @@ impl Decoder {
             self.step(buf.unread(), buf.is_eof(), limits, trailers, mode);
         buf.consume(consumed);
         Ok(match step? {
-            Step::Data(n) => {
-                let start = buf.pos();
-                buf.consume(n);
-                Received::Data(start..start + n)
-            }
-            Step::Trailers(_) => Received::Trailers,
+            Step::Data(n) => Received::Data(buf.take(n)),
+            Step::Trailers(n) => Received::Trailers(buf.ahead(n)),
             Step::Done => Received::Done,
             Step::NeedMore => {
                 buf.await_body();
@@ -201,8 +198,8 @@ impl Decoder {
         }
     }
 
-    /// The caller consumed the reported trailer section itself: the body is
-    /// done without consuming it again on the next step.
+    /// If a trailer section was reported, the caller has consumed it itself: the
+    /// body is done without consuming it again on the next step.
     pub(crate) fn take_trailers(&mut self) {
         if let State::TrailersReady { .. } = self.state {
             self.state = State::Done;
@@ -239,7 +236,7 @@ impl Decoder {
         let step = (|| {
             let store = mode == TrailerMode::Store;
             loop {
-                let input = unread.get(consumed..).unwrap_or(&[]);
+                let input = &unread[consumed..];
                 match self.state {
                     State::Done => return Ok(Step::Done),
                     State::TrailersReady { len } => {
@@ -377,7 +374,7 @@ impl Decoder {
                                 self.state = State::TrailersReady { len: n };
                                 if store {
                                     crate::parse::scanner::drop_forbidden_trailers(
-                                        input,
+                                        &input[..n],
                                         &mut trailers.fields,
                                     );
                                     if trailers.fields.is_empty() {

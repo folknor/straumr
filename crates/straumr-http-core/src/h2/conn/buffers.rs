@@ -128,7 +128,12 @@ pub(super) struct Input {
     pub(super) deferred: usize,
 }
 impl Input {
+    /// What has not been read, and a lent frame at its start.
+    pub(super) fn pending(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
     pub(super) fn release(&mut self) {
+        assert!(self.deferred <= self.pending().len(), "a lent frame");
         self.start += std::mem::take(&mut self.deferred);
     }
     pub(super) fn feed(&mut self, bytes: &[u8], cap: usize) -> usize {
@@ -142,7 +147,7 @@ impl Input {
         n
     }
     pub(super) fn receiving(&self, block: BlockId) -> Option<Receiving> {
-        let input = self.bytes.get(self.start + self.deferred..)?;
+        let input = &self.pending()[self.deferred..];
         let stream = FrameHeader::parse(input).and_then(|header| header.stream.stream());
         let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
         if kind == FrameType::HEADERS.value() {

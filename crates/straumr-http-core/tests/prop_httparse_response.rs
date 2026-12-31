@@ -40,7 +40,7 @@ enum Ours {
 /// The head as this crate reports it, `len` bytes of input long.
 fn head_of(resp: &ResponseHead<'_>, len: usize) -> Head {
     let raw = resp.raw();
-    let line = raw.start_line().get(raw.bytes());
+    let line = raw.start_line().get(raw.bytes()).unwrap();
     Head {
         len,
         status: resp.status().as_u16(),

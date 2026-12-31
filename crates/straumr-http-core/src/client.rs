@@ -17,7 +17,7 @@ use crate::{
     out::{OutBody, request::Continue},
     parse::{
         interpret::{ResponseInfo, interpret_response},
-        scanner::{HeadKind, HeadScanner, Scan},
+        scanner::{HeadScanner, ScannedHead},
     },
     wire::{field_layout, push_framing, request_line_len, write_field, write_request_line},
 };
@@ -904,17 +904,15 @@ impl ClientConn {
 
     fn poll_head(&mut self) -> Result<ClientEvent<'_>, HttpRule> {
         loop {
-            let start = self.buf.pin();
-            let progress = self
+            let eof = self.buf.is_eof();
+            let head = match self
                 .head
-                .advance(&mut self.buf, &self.limits, self.leniency)
-                .map_err(|e| self.fail(e))?;
-            let len = match progress {
-                Scan::Partial if self.buf.is_eof() => {
-                    return Err(self.fail(HttpRule::UnexpectedEof));
-                }
-                Scan::Partial => return Ok(self.need_input()),
-                Scan::Done(len) => len,
+                .read_head(&mut self.buf, &self.limits, self.leniency)
+            {
+                Ok(Some(head)) => head,
+                Ok(None) if eof => return Err(self.fail(HttpRule::UnexpectedEof)),
+                Ok(None) => return Ok(self.need_input()),
+                Err(e) => return Err(self.fail(e)),
             };
             let State::Active(current, phase) = &mut self.state else {
                 unreachable!()
@@ -922,16 +920,12 @@ impl ClientConn {
             let ResponsePhase::Head(budget) = phase else {
                 unreachable!()
             };
-            let info = match interpret_response(
-                self.head.scanner.finished(&self.buf.from(start)[..len]),
-                &self.limits,
-                current.context,
-            ) {
+            let len = head.bytes().len();
+            let info = match interpret_response(head, &self.limits, current.context) {
                 Ok(info) => info,
                 Err(e) => return Err(self.fail(e)),
             };
-            self.buf.consume(len);
-            self.buf.extend_pin_to_pos();
+            self.buf.accept_head(len);
             // A close on any head, even a skipped 1xx, rules out another
             // request. A later head cannot undo it or the request's close.
             if current.persistence.is_keep_alive() {
@@ -940,8 +934,7 @@ impl ClientConn {
             if let crate::status::ResponseKind::HandOff(kind) = info.kind {
                 // RFC 9110 section 7.8 requires every selected protocol to
                 // have been offered. A handoff retires the HTTP upload.
-                let head =
-                    ResponseHead::new(self.buf.from(start), &self.head.scanner.fields, &info);
+                let head = ResponseHead::new(self.buf.head(), &self.head.scanner.fields, &info);
                 if kind == HandOff::Upgrade {
                     let switch = if current.upload.wire_complete() {
                         current.offer.switches_to_offered(head)
@@ -993,7 +986,6 @@ impl ClientConn {
     /// Drops the current (interim) head and waits for the next one.
     fn next_head(&mut self) {
         self.buf.unpin();
-        self.buf.pin_at_pos();
         self.head.reset();
     }
 
@@ -1039,9 +1031,9 @@ impl ClientConn {
             Err(e) => return Err(self.fail(e)),
         };
         match step {
-            Received::Data(range) => Ok(ClientEvent::Body(self.buf.range(range.start, range.end))),
-            Received::Trailers => Ok(ClientEvent::Trailers(Headers::new(
-                self.buf.unread(),
+            Received::Data(range) => Ok(ClientEvent::Body(self.buf.range(range))),
+            Received::Trailers(section) => Ok(ClientEvent::Trailers(Headers::new(
+                self.buf.range(section),
                 &self.trailers.fields,
             ))),
             Received::Done => {
@@ -1068,11 +1060,7 @@ impl ClientConn {
             | State::Upgraded(info) => info,
             _ => unreachable!("a head is pinned in this phase"),
         };
-        ResponseHead::new(
-            self.buf.from(self.buf.pin()),
-            &self.head.scanner.fields,
-            info,
-        )
+        ResponseHead::new(self.buf.head(), &self.head.scanner.fields, info)
     }
 
     /// The current response's head, from its arrival until the connection

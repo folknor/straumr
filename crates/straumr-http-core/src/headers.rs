@@ -67,7 +67,7 @@ impl FieldLines {
         self.fields.retain_mut(|field| {
             if field
                 .name
-                .get(&self.bytes)
+                .of(&self.bytes)
                 .eq_ignore_ascii_case(name.as_bytes())
             {
                 return false;
@@ -188,7 +188,7 @@ impl<'a> Iterator for Headers<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let field = self.fields.next()?;
-        Some((field.name.text(self.head), field.value.get(self.head)))
+        Some((field.name.text(self.head), field.value.of(self.head)))
     }
 
     #[inline]
@@ -207,7 +207,7 @@ impl fmt::Debug for Headers<'_> {
             f,
             self.fields
                 .clone()
-                .map(|field| (Name(field.name.get(head)), Hidden(field.value.get(head)))),
+                .map(|field| (Name(field.name.of(head)), Hidden(field.value.of(head)))),
         )
     }
 }
@@ -264,8 +264,8 @@ impl<'a> Iterator for HeaderValues<'a, '_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.lines
             .fields
-            .find(|f| f.name.get(self.lines.head).eq_ignore_ascii_case(self.name))
-            .map(|f| f.value.get(self.lines.head))
+            .find(|f| f.name.of(self.lines.head).eq_ignore_ascii_case(self.name))
+            .map(|f| f.value.of(self.lines.head))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -340,8 +340,8 @@ pub(crate) fn header_text(value: Option<&[u8]>) -> Result<Option<&str>, std::str
 pub(crate) fn find_header<'a>(head: &'a [u8], fields: &[Field], name: &str) -> Option<&'a [u8]> {
     fields
         .iter()
-        .find(|f| f.name.get(head).eq_ignore_ascii_case(name.as_bytes()))
-        .map(|f| f.value.get(head))
+        .find(|f| f.name.of(head).eq_ignore_ascii_case(name.as_bytes()))
+        .map(|f| f.value.of(head))
 }
 
 pub(crate) fn header_values<'a, 'n>(

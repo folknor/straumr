@@ -174,7 +174,7 @@ impl<'a> Scan<'a> {
         while self.peek().is_some_and(&f) {
             self.at += 1;
         }
-        self.b.get(start..self.at).unwrap_or_default()
+        &self.b[start..self.at]
     }
 
     /// `key = ( lcalpha / "*" ) *( lcalpha / DIGIT / "_" / "-" / "." / "*" )`

@@ -327,8 +327,8 @@ impl HeaderList {
             .iter()
             .zip(&self.marks)
             .map(|(f, &sensitive)| HeaderField {
-                name: f.name.get(&self.bytes),
-                value: f.value.get(&self.bytes),
+                name: f.name.of(&self.bytes),
+                value: f.value.of(&self.bytes),
                 sensitive,
             })
     }
@@ -339,7 +339,7 @@ impl HeaderList {
         let bytes = &self.bytes;
         let mut n = 0;
         for i in 0..self.fields.len() {
-            if keep(self.fields[i].name.get(bytes)) {
+            if keep(self.fields[i].name.of(bytes)) {
                 self.fields[n] = self.fields[i];
                 self.marks[n] = self.marks[i];
                 n += 1;

@@ -79,7 +79,7 @@ impl<'a> ReceivedRequest<'a> {
             fields::Controls::Extended(scheme, protocol) => RequestForm::ExtendedConnect {
                 head,
                 scheme,
-                protocol: Protocol(protocol.get(fields.indexed().0)),
+                protocol: Protocol(protocol.of(fields.indexed().0)),
             },
             fields::Controls::Ordinary(scheme) => RequestForm::Ordinary { head, scheme },
             fields::Controls::Connect => RequestForm::Connect { head },
@@ -152,7 +152,7 @@ impl<'a> ReceivedRequest<'a> {
     /// # Errors
     ///
     /// Extended CONNECT cannot be sent by this client. The authority must
-    /// also name a concrete endpoint.
+    /// also be an [`Authority`](crate::Authority).
     pub fn forward<'b>(
         &'b self,
         regular: &'b mut Vec<HeaderField<'a>>,

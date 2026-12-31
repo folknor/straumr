@@ -101,7 +101,7 @@ impl<R: Role> Connection<R> {
             SendState::ResponseDue | SendState::Ended => unreachable!("checked body"),
         };
         let all = n == data.len();
-        let taken = data.get(..n).unwrap_or_default();
+        let taken = &data[..n];
         s.send_window.debit(n);
         s.sending_mut().commit(n, false);
         if !data.is_empty() {

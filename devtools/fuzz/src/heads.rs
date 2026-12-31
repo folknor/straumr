@@ -303,7 +303,7 @@ impl Parts<'_> {
 fn assert_fields(bytes: &[u8], spans: &[FieldSpan], fields: &[NameValue<'_>]) {
     let read = spans
         .iter()
-        .map(|f| (f.name.get(bytes), f.value.get(bytes)));
+        .map(|f| (f.name.get(bytes).unwrap(), f.value.get(bytes).unwrap()));
     let given = fields.iter().map(|&(name, value)| (name.as_bytes(), value));
     assert!(read.eq(given), "other fields than were given");
 }

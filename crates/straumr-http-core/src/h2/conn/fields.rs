@@ -246,9 +246,9 @@ fn map(
         }
     }
     let method_span = p.method.ok_or(Malformed::MissingPseudo)?;
-    let method = method_span.get(storage);
+    let method = method_span.of(storage);
     if let Some(protocol) = p.protocol {
-        let protocol = protocol.get(storage);
+        let protocol = protocol.of(storage);
         // RFC 8441 section 4: only on CONNECT, a token, and with the
         // pseudo-headers of the request it replaces.
         if method != b"CONNECT" || protocol.is_empty() || !protocol.iter().all(|&b| is_tchar(b)) {
@@ -261,28 +261,24 @@ fn map(
     let form = Form::of(method, p.protocol.is_some());
     let connect = form == Form::Connect;
     let tunnel = form != Form::Ordinary;
-    let scheme = if connect {
-        if p.scheme.is_some() || p.path.is_some() || p.authority.is_none() {
+    let (scheme, target) = if connect {
+        let (None, None, Some(authority)) = (p.scheme, p.path, p.authority) else {
             return Err(Malformed::MissingPseudo);
-        }
-        None
+        };
+        (None, authority)
     } else {
-        let name = p.scheme.ok_or(Malformed::MissingPseudo)?.get(storage);
+        let name = p.scheme.ok_or(Malformed::MissingPseudo)?.of(storage);
         let name = core::str::from_utf8(name).map_err(|_| Malformed::Scheme)?;
-        Some(Scheme::parse(name).ok_or(Malformed::Scheme)?)
-    };
-    let target = if connect {
-        p.authority.unwrap_or_default()
-    } else {
+        let scheme = Scheme::parse(name).ok_or(Malformed::Scheme)?;
         let path = p.path.ok_or(Malformed::MissingPseudo)?;
-        let ok = crate::TargetForm::allows_path(Kind::from_bytes(method), path.get(storage));
+        let ok = crate::TargetForm::allows_path(Kind::from_bytes(method), path.of(storage));
         if !ok {
             return Err(Malformed::Path);
         }
-        path
+        (Some(scheme), path)
     };
     let authority = match (p.authority, host) {
-        (Some(a), Some(h)) if !same_authority(a.get(storage), h.get(storage), scheme) => {
+        (Some(a), Some(h)) if !same_authority(a.of(storage), h.of(storage), scheme) => {
             return Err(Malformed::Authority);
         }
         (Some(a), _) => Some(a),
@@ -290,7 +286,7 @@ fn map(
     };
     // An http or https URI without a host is invalid (RFC 9110 section 4.2.1).
     // The shared Host grammar also serves targets without an authority.
-    if authority.is_some_and(|a| a.is_empty() || a.get(storage).contains(&b'@')) {
+    if authority.is_some_and(|a| a.is_empty() || a.of(storage).contains(&b'@')) {
         return Err(Malformed::Authority);
     }
     let unmeasured = !tunnel && !end_stream && !has_content_length;
@@ -299,7 +295,7 @@ fn map(
         limits,
         method.len(),
         target.len() as usize,
-        authority.map(|a| a.get(storage)),
+        authority.map(|a| a.of(storage)),
         unmeasured,
     )
     .map_err(|e| Malformed::Http(e.into()))?;

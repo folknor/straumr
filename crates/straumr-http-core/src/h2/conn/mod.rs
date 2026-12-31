@@ -734,10 +734,7 @@ impl<R: Role> std::fmt::Debug for Connection<R> {
             .field("role", &self.side)
             .field("state", &self.state)
             .field("streams", &self.streams.len())
-            .field(
-                "buffered",
-                &self.input.bytes.len().saturating_sub(self.input.start),
-            )
+            .field("buffered", &self.input.pending().len())
             .field("output", &self.out.len())
             .field("send_window", &self.send_window)
             .field("recv_window", &self.recv_window)
@@ -981,7 +978,7 @@ impl<R: Role> Connection<R> {
     /// Empty tree indexes release their roots only at a zero threshold.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) {
         self.input.release();
-        if self.input.start >= self.input.bytes.len() {
+        if self.input.pending().is_empty() {
             self.input.bytes.clear();
             self.input.start = 0;
         }
@@ -1198,10 +1195,7 @@ impl<R: Role> Connection<R> {
             self.write_frame(&Frame::GoAway {
                 last_stream: last,
                 code: error.code(),
-                debug: debug
-                    .as_bytes()
-                    .get(..tuning::MAX_DEBUG)
-                    .unwrap_or(debug.as_bytes()),
+                debug: &debug.as_bytes()[..debug.len().min(tuning::MAX_DEBUG)],
             });
         }
         self.state = State::Closed;

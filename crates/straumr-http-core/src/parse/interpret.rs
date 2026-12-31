@@ -83,7 +83,7 @@ impl Transfer {
 impl HostField {
     fn checked(&self, bytes: &[u8]) -> Result<Option<Span>, HttpRule> {
         match self {
-            Self::One(span) if is_host_value(span.get(bytes)) => Ok(Some(*span)),
+            Self::One(span) if is_host_value(span.of(bytes)) => Ok(Some(*span)),
             Self::Duplicate | Self::One(_) => Err(HttpRule::InvalidHost),
             Self::Absent => Ok(None),
         }
@@ -152,8 +152,8 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
     let tunnel = message.response() == Some(ResponseKind::HandOff(crate::HandOff::Tunnel));
     use crate::fields::Role;
     for field in fields {
-        let name = field.name.get(head);
-        let value = field.value.get(head);
+        let name = field.name.of(head);
+        let value = field.value.of(head);
         match Role::of(name) {
             Role::Length if !tunnel => {
                 add_content_length(&mut facts.content_length, value)?;
@@ -293,7 +293,7 @@ impl Destination {
         target: Span,
         extended: bool,
     ) -> Result<Self, HttpRule> {
-        let value = target.get(bytes);
+        let value = target.of(bytes);
         let checked = if extended {
             if method != Kind::Connect || !crate::grammar::PathAndQuery::valid(value) {
                 return Err(HttpRule::InvalidTarget);
@@ -346,7 +346,7 @@ impl RequestData {
         let destination = Destination::check(
             bytes,
             controls.method,
-            Destination::method(controls.method.get(bytes))?,
+            Destination::method(controls.method.of(bytes))?,
             controls.target,
             controls.extended,
         )?;
@@ -356,7 +356,7 @@ impl RequestData {
         }
         let host = controls.authority.ok_or(HttpRule::MissingHost)?;
         facts.host.checked(bytes)?;
-        if !is_host_value(host.get(bytes)) {
+        if !is_host_value(host.of(bytes)) {
             return Err(HttpRule::InvalidHost);
         }
         let body = match facts.content_length {
@@ -497,7 +497,7 @@ pub(crate) fn interpret_request(
 ) -> Result<RequestInfo, HttpRule> {
     let (head, start_line, fields) = (scan.bytes(), scan.start(), scan.fields());
     let whole = Span::new(0, start_line);
-    let line = whole.get(head);
+    let line = whole.of(head);
     let sp1 = find_byte(b' ', line).ok_or(HttpRule::InvalidStartLine)?;
     let sp2 = line
         .iter()
@@ -573,7 +573,7 @@ pub(crate) fn interpret_response(
 ) -> Result<ResponseInfo, HttpRule> {
     let (head, start_line, fields) = (scan.bytes(), scan.start(), scan.fields());
     let whole = Span::new(0, start_line);
-    let line = whole.get(head);
+    let line = whole.of(head);
     // status-line = HTTP-version SP status-code SP [ reason-phrase ]
     // The SP after the code is required of senders, but some servers omit
     // it when the reason is empty (`HTTP/1.1 200`); accepting that cannot

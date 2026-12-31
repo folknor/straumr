@@ -174,7 +174,7 @@ pub(super) fn decode_bounded(
     let mut len = 0;
     decode_into(src, |piece| {
         let room = piece.len().min(limit.saturating_sub(len));
-        out.extend_from_slice(piece.get(..room).unwrap_or_default());
+        out.extend_from_slice(&piece[..room]);
         len += piece.len();
     })?;
     Ok(len)
@@ -197,7 +197,7 @@ fn decode_into(src: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), HpackError
         if let Some(word) = input.first_chunk::<8>() {
             acc |= u64::from_be_bytes(*word) >> bits;
             let whole = (63 - bits) / 8;
-            input = input.get(whole as usize..).unwrap_or_default();
+            input = &input[whole as usize..];
             bits += whole * 8;
         } else {
             while bits < 56
@@ -211,10 +211,7 @@ fn decode_into(src: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), HpackError
         let mut piece = [0; 8];
         let mut len = 0;
         for symbol in &mut piece {
-            let (short, code) = SHORT
-                .get(usize::from(acc.to_be_bytes()[0]))
-                .copied()
-                .unwrap_or_default();
+            let (short, code) = SHORT[usize::from(acc.to_be_bytes()[0])];
             let code = u32::from(code);
             if code == 0 || code > bits {
                 break;
@@ -225,7 +222,7 @@ fn decode_into(src: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), HpackError
             len += 1;
         }
         if len > 0 {
-            emit(piece.get(..len).unwrap_or_default());
+            emit(&piece[..len]);
             continue;
         }
         if bits == 0 {

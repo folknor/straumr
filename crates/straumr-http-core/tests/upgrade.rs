@@ -39,7 +39,10 @@ fn request_spans_and_length_at_every_cut() {
         };
         let request = head.view();
         let raw = request.raw();
-        assert_eq!(raw.start_line().get(raw.bytes()), b"GET /a HTTP/1.1");
+        assert_eq!(
+            raw.start_line().get(raw.bytes()),
+            Some(&b"GET /a HTTP/1.1"[..])
+        );
         assert_eq!(len, end);
         assert_eq!(
             request.headers().collect::<Vec<_>>(),

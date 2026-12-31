@@ -1,7 +1,7 @@
 //! Borrowed response views and stateless parsing.
 use super::{
     interpret::{ResponseInfo, interpret_response},
-    scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
+    scanner::{Field, LineScan},
 };
 use crate::{
     BodyFraming, FieldSpan, HttpRule, Limits, Method, ParseError, Persistence, Span, Version,
@@ -112,7 +112,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn reason(&self) -> &'a [u8] {
-        self.info.reason.get(self.message.head)
+        self.info.reason.of(self.message.head)
     }
 
     /// The protocol version.
@@ -281,18 +281,14 @@ pub fn parse_response_head<'a>(
     request_method: impl Into<ResponseContext>,
     fields: &'a mut [FieldSpan],
 ) -> Result<Parsed<ParsedResponse<'a>>, ParseError> {
-    let mut lines = LineScan::new();
-    let mut sink = SliceSink::new(fields);
-    let len = match lines.advance(input, limits, HeadKind::Head, &mut sink)? {
-        Scan::Partial => return Ok(Parsed::Partial),
-        Scan::Done(len) => len,
+    let Some(scan) = LineScan::new().read_into(input, limits, fields)? else {
+        return Ok(Parsed::Partial);
     };
-    let (slots, count) = sink.into_parts();
-    let slots: &'a [FieldSpan] = slots;
-    let fields = slots.get(..count).unwrap_or(&[]);
-    let bytes = input.get(..len).unwrap_or(input);
-    let head = ParsedResponse::interpret(lines.finished(bytes, fields), limits, request_method)?;
-    Ok(Parsed::Complete { head, len })
+    let head = ParsedResponse::interpret(scan, limits, request_method)?;
+    Ok(Parsed::Complete {
+        head,
+        len: scan.bytes().len(),
+    })
 }
 
 impl<'a> ParsedResponse<'a> {
@@ -315,6 +311,7 @@ mod tests {
     use crate::OwnedResponseHead;
 
     use super::*;
+    use crate::parse::scanner::{HeadKind, Scan};
 
     #[test]
     fn opaque_reason_bytes_are_preserved() {
@@ -588,7 +585,7 @@ mod tests {
                 StartLine::Response { status, .. } => status.get(head.view().raw().bytes()),
                 _ => panic!(),
             },
-            b"200"
+            Some(&b"200"[..])
         );
         let mut fields = [FieldSpan::default(); 4];
         let Ok(Parsed::Complete { head, .. }) =

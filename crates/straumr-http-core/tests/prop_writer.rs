@@ -9,8 +9,8 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, HttpDate, HttpRule, Limits, OutgoingBody, Response,
-    ResponseHeadRef, ServerConn, ServerEvent,
+    BodyPlan, ChunkStep, ChunkedDecoder, HttpDate, HttpRule, Limits, OutgoingBody, ParseError,
+    Response, ResponseHeadRef, ServerConn, ServerEvent,
 };
 
 #[derive(Clone, Debug)]
@@ -271,7 +271,7 @@ fn by_connection(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decod
     }
 }
 
-fn by_decoder(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, HttpRule> {
+fn by_decoder(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, ParseError> {
     let mut d = ChunkedDecoder::new(&limits);
     let pieces = split(chunked, cuts);
     let mut next = 0;
@@ -369,7 +369,7 @@ proptest! {
         } else {
             Limits::new()
         };
-        let a = by_connection(&chunked, limits, &cuts);
+        let a = by_connection(&chunked, limits, &cuts).map_err(ParseError::Peer);
         let b = by_decoder(&chunked, limits, &cuts);
         prop_assert_eq!(a, b, "{:?}", String::from_utf8_lossy(&chunked));
     }

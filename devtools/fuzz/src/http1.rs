@@ -5,7 +5,7 @@
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::{
-    BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, OverLimit, Request,
+    BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, OverLimit, ParseError, Request,
 };
 use straumr_test_http1::{
     Ev, Opts, drive_client_opts, drive_server_opts, observe_server, reference_input, sections,
@@ -83,12 +83,17 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
         let Some(size) = chunk_size(line) else {
             let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
             if digits > 16 {
-                assert_eq!(step, Err(HttpRule::OverLimit(OverLimit::CHUNK_DIGITS)));
+                assert_eq!(
+                    step,
+                    Err(HttpRule::OverLimit(OverLimit::CHUNK_DIGITS).into())
+                );
                 continue;
             }
             assert!(matches!(
                 step,
-                Err(HttpRule::InvalidChunkSize | HttpRule::InvalidChunkExtension)
+                Err(ParseError::Peer(
+                    HttpRule::InvalidChunkSize | HttpRule::InvalidChunkExtension
+                ))
             ));
             continue;
         };
@@ -107,7 +112,7 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
         let wire = [line, b"\n"].concat();
         assert_eq!(
             ChunkedDecoder::new(&limits).decode(&wire, false),
-            Err(HttpRule::BareLf)
+            Err(HttpRule::BareLf.into())
         );
     }
 }

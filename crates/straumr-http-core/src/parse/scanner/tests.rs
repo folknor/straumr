@@ -66,11 +66,11 @@ fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, HttpRule> {
     };
     let complete = complete_field(&input[..end + 2], 0);
     if let FieldScan::Complete(field, next) = seen {
-        assert_eq!((next, complete), (end + 2, Ok(field)), "{input:?}");
+        assert_eq!((next, complete), (end + 2, Ok((field, next))), "{input:?}");
     } else {
         assert!(complete.is_err(), "{input:?}");
     }
-    complete.map(|field| Some((field, end + 2)))
+    complete.map(Some)
 }
 
 /// Lines built from the bytes that decide field parsing, at random.
@@ -737,5 +737,66 @@ fn replaced_upgrade_storage_never_lends_stale_spans() {
                 HttpRule::InvalidHeaderName
             );
         }
+    }
+}
+
+/// Other bytes where the scan has been already can end a line earlier. The line
+/// ends where it is read to end, and is charged as that.
+#[test]
+fn replaced_upgrade_storage_can_end_a_line_earlier() {
+    let first = b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaa";
+    let second = b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\nY: 2\r\n\r\n";
+    for cut in first.len()..=second.len() {
+        let mut state = UpgradeHeadScan::default();
+        assert!(matches!(
+            state.request(first, 99),
+            Ok(crate::Parsed::Partial)
+        ));
+        let _ = state.request(&second[..cut], 99).unwrap();
+        let Ok(crate::Parsed::Complete { head, len }) = state.request(second, 99) else {
+            panic!("a valid head, {cut}");
+        };
+        assert_eq!((head.view().host(), len), (Some("a"), second.len()));
+        assert_eq!(head.view().headers().len(), 3);
+    }
+}
+
+/// The scan knows its head, and gives none before the end or with other fields.
+#[test]
+fn a_finished_head_is_the_one_that_was_scanned() {
+    let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nHost: b\r\n\r\n";
+    let given = |end: usize, msg: &[u8], stored: usize| {
+        let mut s = HeadScanner::new();
+        s.advance(&wire[..end], &Limits::new(), HeadKind::Head)
+            .unwrap();
+        s.fields.truncate(stored);
+        std::panic::catch_unwind(|| s.lines.finished(msg, &s.fields).bytes().len()).ok()
+    };
+    assert_eq!(given(wire.len(), wire, 1), Some(27));
+    assert_eq!(given(wire.len(), &wire[..27], 1), Some(27));
+    assert_eq!(given(wire.len(), &wire[..26], 1), None);
+    assert_eq!(given(wire.len(), wire, 0), None);
+    for end in [0, 9, 16, 20, 25, 26] {
+        assert_eq!(given(end, wire, 1), None, "{end}");
+    }
+}
+
+/// A search goes on within the input, whatever is left of the budget.
+#[test]
+fn a_search_does_not_resume_behind_the_input() {
+    let find = |msg: &[u8], mut scan: usize, budget: usize| {
+        std::panic::catch_unwind(move || {
+            find_line(msg, 0, &mut scan, budget, || HttpRule::InvalidStartLine)
+        })
+        .ok()
+    };
+    assert_eq!(find(b"abc\r\n", 3, 9), Some(Ok(Some(3))));
+    assert_eq!(find(b"abc", 3, 9), Some(Ok(None)));
+    for budget in [2, 3] {
+        let over = Some(Err(HttpRule::InvalidStartLine));
+        assert_eq!(find(b"abc", 3, budget), over);
+    }
+    for budget in [2, 9] {
+        assert_eq!(find(b"abc", 4, budget), None);
     }
 }

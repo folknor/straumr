@@ -11,7 +11,7 @@ use crate::{
     method::Kind,
     parse::{
         interpret::{RequestInfo, interpret_request, parse_version},
-        scanner::{FieldSpan, HeadKind, HeadScanner, Scan},
+        scanner::{FieldSpan, HeadScanner},
     },
     preface::h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
@@ -412,8 +412,7 @@ impl ServerConn {
         )
     }
 
-    fn from_buffer(mut buf: Buffer, limits: Limits) -> Self {
-        buf.pin_at_pos();
+    fn from_buffer(buf: Buffer, limits: Limits) -> Self {
         Self {
             buf,
             limits,
@@ -575,14 +574,13 @@ impl ServerConn {
     }
 
     fn poll_head(&mut self) -> Result<ServerEvent<'_>, HttpRule> {
-        let start = self.buf.pin();
         if matches!(self.state, RequestPhase::Preface) {
             // RFC 9113 section 3.4: prior-knowledge HTTP/2 starts the
             // connection with a fixed preface. Decide before the head is
             // scanned (its first 18 bytes are a complete HTTP/1.1-shaped
             // head), and wait while the input could still be the preface, so
             // the answer does not depend on how the bytes arrived.
-            match h2_preface(self.buf.from(start)) {
+            match h2_preface(self.buf.unread()) {
                 crate::PrefaceMatch::Matches => return Err(self.fail(HttpRule::Http2Preface)),
                 crate::PrefaceMatch::Differs => self.state = RequestPhase::Head,
                 crate::PrefaceMatch::Undecided if self.buf.is_eof() => {
@@ -592,38 +590,30 @@ impl ServerConn {
             }
         }
         // Empty lines before a request belong to no request. They are let go
-        // of here, so the head and its pin start with the request line.
-        let msg = self.buf.from(start);
-        let empty = self.scanner.skip_empty_lines(msg, &self.limits);
-        if empty > 0 {
-            self.buf.consume(empty);
-            self.buf.pin_at_pos();
-        }
-        let start = self.buf.pin();
-        let msg = self.buf.from(start);
-        let progress = self
+        // of here, so the head starts with the request line.
+        let empty = self
             .scanner
-            .advance(msg, &self.limits, HeadKind::Head)
-            .map_err(|e| self.fail(e))?;
-        let len = match progress {
-            Scan::Partial if self.buf.is_eof() => {
+            .skip_empty_lines(self.buf.unread(), &self.limits);
+        self.buf.consume(empty);
+        let head = match self.scanner.read_head(self.buf.unread(), &self.limits) {
+            Ok(Some(head)) => head,
+            Ok(None) if self.buf.is_eof() => {
                 // Empty lines ask for nothing, so nothing was cut off.
-                if !self.scanner.begun(self.buf.from(start)) {
+                if !self.scanner.begun(self.buf.unread()) {
                     self.state = RequestPhase::Closed(Persistence::CloseAfter(CloseReason::Eof));
                     return Ok(ServerEvent::Closed);
                 }
                 return Err(self.fail(HttpRule::UnexpectedEof));
             }
-            Scan::Partial => return Ok(self.need_input()),
-            Scan::Done(len) => len,
+            Ok(None) => return Ok(self.need_input()),
+            Err(e) => return Err(self.fail(e)),
         };
-        let info = interpret_request(
-            self.scanner.finished(&self.buf.from(start)[..len]),
-            &self.limits,
-        )
-        .map_err(|e| self.fail(e))?;
-        self.buf.consume(len);
-        self.buf.extend_pin_to_pos();
+        let len = head.bytes().len();
+        let info = match interpret_request(head, &self.limits) {
+            Ok(info) => info,
+            Err(e) => return Err(self.fail(e)),
+        };
+        self.buf.accept_head(len);
         self.state = RequestPhase::Active(Exchange::new(info));
         Ok(ServerEvent::Request(
             self.request().expect("just entered active exchange"),
@@ -649,10 +639,10 @@ impl ServerConn {
         match step {
             Received::Data(range) => {
                 *interim = ContinueState::BodyStarted;
-                Ok(ServerEvent::Body(self.buf.range(range.start, range.end)))
+                Ok(ServerEvent::Body(self.buf.range(range)))
             }
-            Received::Trailers => Ok(ServerEvent::Trailers(Headers::new(
-                self.buf.unread(),
+            Received::Trailers(section) => Ok(ServerEvent::Trailers(Headers::new(
+                self.buf.range(section),
                 &self.trailers.fields,
             ))),
             Received::Done => {
@@ -670,7 +660,7 @@ impl ServerConn {
             }
             _ => {
                 let line = Span::new(0, self.scanner.start_line());
-                let line = line.get(self.buf.from(self.buf.pin()));
+                let line = line.of(self.buf.unread());
                 let method = find_byte(b' ', line)
                     .filter(|&sp| crate::grammar::is_token(&line[..sp]))
                     .map(|sp| Kind::from_bytes(&line[..sp]));
@@ -689,7 +679,6 @@ impl ServerConn {
 
     fn next_exchange(&mut self) {
         self.buf.unpin();
-        self.buf.pin_at_pos();
         self.scanner.reset();
         self.state = RequestPhase::Head;
     }
@@ -715,7 +704,7 @@ impl ServerConn {
             _ => return None,
         };
         Some(RequestHead::new(
-            self.buf.from(self.buf.pin()),
+            self.buf.head(),
             &self.scanner.fields,
             info,
         ))
@@ -1001,7 +990,7 @@ impl ServerConn {
                 Progress::WritingBody
             }
             (RequestPhase::Preface | RequestPhase::Head, _) => {
-                if self.scanner.begun(self.buf.from(self.buf.pin())) {
+                if self.scanner.begun(self.buf.unread()) {
                     Progress::Head
                 } else {
                     Progress::Idle
@@ -1061,7 +1050,7 @@ impl ServerConn {
         // Whole empty lines, and then maybe the CR of another.
         let input = match &self.state {
             RequestPhase::Active(exchange) => self.behind(exchange),
-            _ => self.buf.from(self.buf.pin()),
+            _ => self.buf.unread(),
         };
         let rest = match (input.last(), more) {
             (_, []) => return progress,
@@ -1129,7 +1118,6 @@ impl ServerConn {
     /// ```
     pub fn reset(&mut self) {
         self.buf.reset();
-        self.buf.pin_at_pos();
         self.scanner.reset();
         self.trailers.reset();
         self.state = RequestPhase::Preface;
@@ -1190,9 +1178,7 @@ impl ServerConn {
         }
         let mut freed = false;
         if self.buf.storage_capacity() > retained_bytes {
-            self.buf.unpin();
             freed = self.buf.shrink();
-            self.buf.pin_at_pos();
         }
         for fields in [&mut self.scanner.fields, &mut self.trailers.fields] {
             if fields.capacity() * size_of::<FieldSpan>() > retained_bytes {

@@ -73,7 +73,11 @@ impl FieldSink for UpgradeFields {
 
 impl UpgradeFields {
     fn fields(&self) -> &[Field] {
-        self.inline.get(..self.len).unwrap_or(&self.spill)
+        if self.len <= self.inline.len() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
     }
 }
 
@@ -96,7 +100,7 @@ impl UpgradeHeadScan {
         let end = self.lines.skipped() + len;
         let head = crate::ParsedRequest::interpret(
             self.lines
-                .finished(&bytes[self.lines.skipped()..end], self.fields.fields()),
+                .finished(&bytes[self.lines.skipped()..], self.fields.fields()),
             &limits,
         )?;
         Ok(crate::Parsed::Complete { head, len: end })
@@ -125,7 +129,7 @@ impl UpgradeHeadScan {
             return Ok(crate::Parsed::Partial);
         };
         let head = crate::ParsedResponse::interpret(
-            self.lines.finished(&bytes[..len], self.fields.fields()),
+            self.lines.finished(bytes, self.fields.fields()),
             &limits,
             method,
         )?;
@@ -186,7 +190,7 @@ impl UpgradeHeadScan {
         let head = HeadKind::Head;
         let Scan::Done(len) = self.lines.advance(msg, limits, head, &mut self.fields)? else {
             // Refuse a bare CR as soon as its following byte arrives.
-            let new = msg.get(from..self.lines.scanned()).unwrap_or_default();
+            let new = &msg[from..self.lines.scanned()];
             if new.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') {
                 return Err(HttpRule::BareCr);
             }
