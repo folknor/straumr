@@ -16,7 +16,8 @@ pub enum WorkerFailure {
 impl WorkerFailure {
     pub(super) fn says(&self) -> Says {
         match self {
-            Self::Start(_) | Self::Capacity | Self::Stopped => Says::Here,
+            Self::Capacity => Says::Full,
+            Self::Start(_) | Self::Stopped => Says::Here,
         }
     }
     pub(super) fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {

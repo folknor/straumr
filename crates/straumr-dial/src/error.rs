@@ -275,6 +275,26 @@ pub struct DialFailure {
     diagnostic: ConnectFailure,
 }
 impl DialFailure {
+    /// Whose failure a dial was. One that was cut short by its deadline is a timeout and has
+    /// what it was waiting for. Every variant is decided about here, so whoever matches the
+    /// [`DialKind`] hears of a new one from the compiler.
+    pub fn of(error: &DialError) -> Result<Self, DialWait> {
+        let kind = match error {
+            DialError::Local(_) => DialKind::Local,
+            DialError::NoRoute(_) => DialKind::NoRoute,
+            DialError::Unreachable(_) => DialKind::Unreachable,
+            DialError::UnknownName(_) => DialKind::UnknownName,
+            DialError::Silent(_) => DialKind::Silent,
+            DialError::Retired => DialKind::Retired,
+            DialError::Invalid(e) => DialKind::Invalid(*e),
+            DialError::Expired(wait) => return Err(*wait),
+        };
+        Ok(Self {
+            kind,
+            io_kind: error.io_kind(),
+            diagnostic: error.diagnostic(),
+        })
+    }
     pub fn kind(&self) -> DialKind {
         self.kind
     }
@@ -314,26 +334,13 @@ pub enum ConnectReason {
 }
 impl ConnectReason {
     pub fn dial(error: &DialError, limit: ConnectLimit) -> Self {
-        let kind = match error {
-            DialError::Local(_) => DialKind::Local,
-            DialError::NoRoute(_) => DialKind::NoRoute,
-            DialError::Unreachable(_) => DialKind::Unreachable,
-            DialError::UnknownName(_) => DialKind::UnknownName,
-            DialError::Silent(_) => DialKind::Silent,
-            DialError::Retired => DialKind::Retired,
-            DialError::Invalid(e) => DialKind::Invalid(*e),
-            DialError::Expired(wait) => {
-                return Self::Timeout {
-                    limit,
-                    waiting: Some(*wait),
-                };
-            }
-        };
-        Self::Dial(DialFailure {
-            kind,
-            io_kind: error.io_kind(),
-            diagnostic: error.diagnostic(),
-        })
+        match DialFailure::of(error) {
+            Ok(failure) => Self::Dial(failure),
+            Err(wait) => Self::Timeout {
+                limit,
+                waiting: Some(wait),
+            },
+        }
     }
     pub fn kind(&self) -> ErrorKind {
         use ErrorKind as K;

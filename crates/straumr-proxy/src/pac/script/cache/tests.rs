@@ -512,14 +512,14 @@ fn a_failure_in_a_hurry_is_not_kept() {
             Says::Time,
         ),
         // A local limit says nothing about the source, even on a full budget.
-        (file(FileFailure::Worker(Worker::Capacity)), Says::Here),
-        (domain(FileFailure::Worker(Worker::Capacity)), Says::Here),
-        (lease(Program::Worker(Worker::Capacity)), Says::Here),
+        (file(FileFailure::Worker(Worker::Capacity)), Says::Full),
+        (domain(FileFailure::Worker(Worker::Capacity)), Says::Full),
+        (lease(Program::Worker(Worker::Capacity)), Says::Full),
         (domain(FileFailure::Worker(Worker::Start(io()))), Says::Here),
         (lease(Program::Worker(Worker::Start(io()))), Says::Here),
         (file(FileFailure::Worker(Worker::Start(io()))), Says::Here),
         (file(FileFailure::Worker(Worker::Stopped)), Says::Here),
-        (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Here),
+        (Cause::Evaluate(ScriptFailure::WorkerCapacity), Says::Full),
         (Cause::Evaluate(ScriptFailure::Engine), Says::Here),
         (Cause::Evaluate(ScriptFailure::ExecutionLimit), Says::Source),
         (
@@ -573,7 +573,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         );
         assert_eq!(
             failed.retention(Budget::Whole) == Retention::Keep,
-            says != Says::Here
+            matches!(says, Says::Source | Says::Time)
         );
     }
 }

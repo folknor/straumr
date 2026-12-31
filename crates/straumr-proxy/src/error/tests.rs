@@ -402,7 +402,7 @@ fn tls_setup_is_invalid_input_for_either_peer() {
 fn a_reader_cannot_attribute_local_capacity_failures_to_the_settings() {
     assert_eq!(
         Error::SystemRead(Arc::new(Error::LookupCapacity)).says(),
-        Says::Here
+        Says::Full
     );
 }
 
@@ -441,6 +441,40 @@ fn a_target_and_an_invalid_setting_have_different_lookup_causes() {
     ] {
         assert_eq!(Error::Invalid(input).cause(), cause);
     }
+}
+
+/// An answer with too many addresses is over a limit of this host. A port of zero is a setting.
+#[test]
+fn too_many_addresses_are_no_wrong_setting() {
+    use crate::model::ProxyRouteFailure as Cause;
+    use straumr_dial::socket::InvalidAddress::{Missing, TooMany, ZeroPort};
+    for (address, cause) in [
+        (TooMany, Cause::LocalSocket(io::ErrorKind::QuotaExceeded)),
+        (ZeroPort, Cause::Invalid),
+        (Missing, Cause::Invalid),
+    ] {
+        let error = R::Dial {
+            target: DialTarget::Proxy,
+            step: DialStep::Lookup,
+            source: crate::DialFailure::new(DialError::Invalid(address)),
+        };
+        let assessment = error.assess();
+        assert_eq!(assessment.cause, cause);
+        assert!(matches!(assessment.retry, Retry::Final));
+    }
+}
+
+/// A timeout that ended the stream must not look like one that can be waited out, and the
+/// diagnostics still say that it was one.
+#[test]
+fn an_ended_stream_has_the_kind_of_its_layer() {
+    use crate::model::ProxyRouteFailure as Cause;
+    let ended = straumr_host::over(io::ErrorKind::TimedOut.into());
+    assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
+    let error = H::Io(ended);
+    assert_eq!(error.io_kind(), io::ErrorKind::ConnectionAborted);
+    let cause = error.assess().0.cause;
+    assert_eq!(cause, Cause::Io(io::ErrorKind::TimedOut));
 }
 
 #[test]

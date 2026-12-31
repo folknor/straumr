@@ -9,8 +9,14 @@ use crate::model::{
 };
 
 impl LookupError {
+    /// The one judgement of a failed lookup. The HTTP client goes by it as well.
     pub(crate) fn cause(&self) -> Lookup {
-        match self {
+        let this = self.unshared();
+        // Whichever of its steps found no place: nothing is wrong with what it wanted to read.
+        if this.says().is_full() {
+            return Lookup::Capacity;
+        }
+        match this {
             Self::Invalid(InvalidInput::EmptyRouteList) => Lookup::EmptyRoutes,
             Self::Invalid(
                 InvalidInput::TargetScheme
@@ -59,8 +65,7 @@ impl LookupError {
 impl LookupError {
     /// Whose settings could not be read, and why.
     pub fn settings_summary(&self) -> (ProxySettingsOrigin, Failure) {
-        let (origin, cause) = match self {
-            Self::SystemRead(inner) => return inner.settings_summary(),
+        let (origin, cause) = match self.unshared() {
             Self::SettingsProgram { program, cause } => (program.origin(), of_program(cause)),
             Self::KdeSettings { cause, .. } => (Origin::Kde, of_file(cause)),
             Self::MacOsSettings(cause) => (Origin::MacOs, of_native(cause)),
@@ -84,6 +89,7 @@ impl LookupError {
             | Self::NamedSearch
             | Self::Script(_)
             | Self::PacLookup { .. }
+            | Self::SystemRead(_)
             | Self::MissingEngine => (Origin::Application, Failure::Other),
         };
         (origin.into(), cause)

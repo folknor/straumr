@@ -11,11 +11,10 @@ impl ScriptFailure {
             // A worker can panic during the initial load too.
             Self::Engine
             | Self::DiscoveryInputs
-            | Self::WorkerCapacity
             | Self::WorkerStart(_)
             | Self::Limit
-            | Self::BudgetSpent
-            | Self::CacheCapacity => Says::Here,
+            | Self::BudgetSpent => Says::Here,
+            Self::WorkerCapacity | Self::CacheCapacity => Says::Full,
             Self::TooLong
             | Self::Quarantined
             | Self::NoAnswer
@@ -85,13 +84,21 @@ pub(crate) enum Says {
     Time,
     /// Something of this process or this host alone, such as that it is out of descriptors.
     Here,
+    /// That all places which this crate has for such work are taken.
+    Full,
 }
 impl Says {
     pub(crate) fn retention(self, budget: crate::work::Budget) -> crate::work::Retention {
         use crate::work::{Budget, Retention::*};
         match (self, budget) {
             (Self::Source, _) | (Self::Time, Budget::Whole) => Keep,
-            (Self::Here, _) | (Self::Time, Budget::Shortened) => Retry,
+            (Self::Here | Self::Full, _) | (Self::Time, Budget::Shortened) => Retry,
+        }
+    }
+    fn is_full(self) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Source | Self::Time | Self::Here => false,
         }
     }
 }
@@ -365,15 +372,27 @@ where
     }
 }
 impl LookupError {
+    /// What failed, whether or not it was read for several lookups at once. Every classification
+    /// goes by this, or the same failure would be another one through the shared read.
+    fn unshared(&self) -> &Self {
+        let mut error = self;
+        while let Self::SystemRead(inner) = error {
+            error = inner;
+        }
+        error
+    }
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
-        match self {
+        let this = self.unshared();
+        if this.says().is_full() {
+            return io::ErrorKind::QuotaExceeded;
+        }
+        match this {
             Self::Io(e) => e.kind(),
             Self::Invalid(_)
             | Self::InvalidConnect(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_) => io::ErrorKind::InvalidInput,
             Self::Unsupported(_) | Self::MissingEngine => io::ErrorKind::Unsupported,
-            Self::LookupCapacity => io::ErrorKind::QuotaExceeded,
             // The detail is in the wrapped error; io has no kind for these.
             Self::SettingsProgram { .. }
             | Self::KdeSettings { .. }
@@ -381,6 +400,7 @@ impl LookupError {
             | Self::WinHttpSettings(_)
             | Self::SystemRead(_)
             | Self::SettingsThread(_)
+            | Self::LookupCapacity
             | Self::NamedSearch
             | Self::Script(_)
             | Self::PacLookup { .. } => io::ErrorKind::Other,
@@ -395,13 +415,13 @@ impl From<LookupError> for io::Error {
 
 impl LookupError {
     pub(crate) fn says(&self) -> Says {
-        match self {
-            Self::SystemRead(inner) => inner.says(),
+        match self.unshared() {
             Self::SettingsProgram { cause, .. } => cause.says(),
             Self::KdeSettings { cause, .. } => cause.says(),
             Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.says(),
             Self::Io(e) if exhausted(e) => Says::Here,
-            Self::SettingsThread(_) | Self::LookupCapacity => Says::Here,
+            Self::SettingsThread(_) => Says::Here,
+            Self::LookupCapacity => Says::Full,
             Self::PacLookup { cause, .. } => cause.says(),
             Self::Script(cause) => cause.says(),
             Self::Invalid(_)
@@ -411,12 +431,13 @@ impl LookupError {
             | Self::InvalidSystemSettings(_)
             | Self::NamedSearch
             | Self::Io(_)
+            | Self::SystemRead(_)
             | Self::MissingEngine => Says::Source,
         }
     }
     pub fn tls(&self) -> Option<(TlsPeer, &straumr_tls::tls::Error)> {
         #[cfg(feature = "pac")]
-        if let Self::PacLookup { cause, .. } = self {
+        if let Self::PacLookup { cause, .. } = self.unshared() {
             return cause
                 .http()?
                 .tls()

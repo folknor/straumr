@@ -1,6 +1,13 @@
 //! One judgement of a route, before considering the evidence of a reply.
+//!
+//! What the diagnostics, the HTTP client and `io::Error` say of a failure comes from here.
+//! There is no single word for whose fault it was: each of them needs more than that, such as the
+//! status of a refusal, and would have to look at the error again. Nor does it say whether the
+//! next route may be tried. That also depends on how far the proxy had come, so
+//! `Standing::leaves_next` decides it.
 use super::*;
 use crate::model::ProxyRouteFailure as Cause;
+use straumr_dial::{DialKind, socket::InvalidAddress};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retry {
@@ -31,27 +38,34 @@ impl RouteError {
                 source,
             } => {
                 let source = source.error();
-                let (cause, retry) = match source {
-                    DialError::Invalid(_) => (Cause::Invalid, Final),
+                let io = source.io_kind();
+                // `DialFailure::new` leaves no `Expired`, which would be a failure of this side.
+                let kind = straumr_dial::DialFailure::of(source)
+                    .map_or(DialKind::Local, |failure| failure.kind());
+                let (cause, retry) = match kind {
+                    // The answer of a resolver is over a limit of this host, and nobody set it.
+                    DialKind::Invalid(InvalidAddress::TooMany) => (Cause::LocalSocket(io), Final),
+                    DialKind::Invalid(InvalidAddress::ZeroPort | InvalidAddress::Missing) => {
+                        (Cause::Invalid, Final)
+                    }
                     // We gave up on it ourselves, to make room for a later address.
-                    DialError::Retired => (Cause::Io(source.io_kind()), Retry::Inconclusive),
-                    DialError::Local(e) => (
+                    DialKind::Retired | DialKind::UnknownName => {
+                        (Cause::Io(io), Retry::Inconclusive)
+                    }
+                    DialKind::Local => (
                         source
                             .socket_failure()
-                            .map_or_else(|| Cause::LocalSocket(e.kind()), Cause::Socket),
+                            .map_or(Cause::LocalSocket(io), Cause::Socket),
                         Final,
                     ),
-                    DialError::UnknownName(e) => (Cause::Io(e.kind()), Retry::Inconclusive),
-                    DialError::NoRoute(e) => (Cause::NoRoute(e.kind()), Retry::Inconclusive),
-                    DialError::Unreachable(e) | DialError::Silent(e) => (
+                    DialKind::NoRoute => (Cause::NoRoute(io), Retry::Inconclusive),
+                    DialKind::Unreachable | DialKind::Silent => (
                         match target {
-                            DialTarget::Origin => Cause::OriginUnreachable(e.kind()),
-                            DialTarget::Proxy => Cause::ProxyUnreachable(e.kind()),
+                            DialTarget::Origin => Cause::OriginUnreachable(io),
+                            DialTarget::Proxy => Cause::ProxyUnreachable(io),
                         },
                         Unreachable,
                     ),
-                    // Future dial failures require positive evidence before retry.
-                    _ => (Cause::LocalSocket(source.io_kind()), Final),
                 };
                 (Some(Step::Dial(*target, *step)), cause, retry)
             }
@@ -140,6 +154,8 @@ impl HandshakeError {
         let exchange = Some(RouteStep::Handshake);
         let (step, cause, retry, fault) = match self {
             Self::Io(e) => {
+                // The diagnostics name what the system said. An `io::Error` has to keep the outer
+                // kind, or a stream that a timeout has ended would seem to go on.
                 let transport = straumr_tls::transport_error(e).unwrap_or(e);
                 let kind = straumr_host::ended_by(transport)
                     .unwrap_or(transport)

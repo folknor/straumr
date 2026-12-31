@@ -1,9 +1,9 @@
 //! Routing and authentication for HTTP and WebSocket connectors.
-use crate::model::ProxyOriginTlsFailure;
+use crate::model::{ProxyLookupFailure as Lookup, ProxyOriginTlsFailure};
 use crate::telemetry::Event;
 use crate::{
-    ConnectError, ConnectFailure as Failure, ConnectStep, DialStep, LookupError, ProxyConnector,
-    RouteError, RouteStep, Target, TimeLimit, TlsPolicy,
+    ConnectError, ConnectFailure as Failure, ConnectStep, DialStep, ProxyConnector, RouteError,
+    RouteStep, Target, TimeLimit, TlsPolicy,
     connector::network::Means,
     connector::{Opened, Plan},
     forward::{
@@ -403,24 +403,20 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
         Failure::OriginTls { source, .. } => {
             Reason::Tls(straumr_dial::TlsFailure::new(TlsPeer::Origin, source))
         }
-        Failure::Lookup(e) => match e {
-            LookupError::LookupCapacity => Reason::Capacity,
-            LookupError::NamedSearch => Reason::Invariant,
-            LookupError::Invalid(_)
-            | LookupError::InvalidConnect(_)
-            | LookupError::Unsupported(_)
-            | LookupError::InvalidEnvironment(_)
-            | LookupError::InvalidSystemSettings(_) => Reason::InvalidSettings,
-            LookupError::SettingsProgram { .. }
-            | LookupError::KdeSettings { .. }
-            | LookupError::MacOsSettings(_)
-            | LookupError::SystemRead(_)
-            | LookupError::SettingsThread(_)
-            | LookupError::WinHttpSettings(_)
-            | LookupError::Script(_)
-            | LookupError::PacLookup { .. }
-            | LookupError::MissingEngine
-            | LookupError::Io(_) => Reason::Proxy,
+        Failure::Lookup(e) => match e.cause() {
+            Lookup::Capacity => Reason::Capacity,
+            Lookup::Internal => Reason::Invariant,
+            Lookup::EmptyRoutes
+            | Lookup::InvalidTarget
+            | Lookup::InvalidSettings
+            | Lookup::InvalidEnvironment => Reason::InvalidSettings,
+            Lookup::SettingsRead
+            | Lookup::MissingEngine
+            | Lookup::PacDiscovery
+            | Lookup::PacFetch
+            | Lookup::PacEvaluation
+            | Lookup::PacNative => Reason::Proxy,
+            Lookup::Timeout(limit) | Lookup::BeforeNextRoute(limit) => timeout(limit, None),
         },
         Failure::Route(failed) => match &failed.error {
             RouteError::BlockingSetup(_) => Reason::Socket,
@@ -464,7 +460,7 @@ fn map_error(error: ConnectError, end: Option<Deadline>) -> ConnectionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HandshakeError as Error;
+    use crate::{HandshakeError as Error, LookupError};
     use straumr_dial::{ErrorKind, LocalKind};
     fn failed(error: impl Into<RouteError>) -> ConnectError {
         ConnectError::before(Failure::Route(crate::FailedRoute {
@@ -483,6 +479,72 @@ mod tests {
             crate::UnsupportedFeature::SocksHeaders,
         ));
         assert_eq!(unstaged_error(settings).kind(), ErrorKind::Invalid);
+    }
+
+    /// A failure is the same one whether a lookup had it alone or through the shared read, and a
+    /// shortage of places is ours wherever it was found.
+    #[test]
+    fn a_shared_read_and_a_nested_shortage_change_no_classification() {
+        use crate::{FileFailure, InvalidInput, PacDiscovery, PacFailureCause, ScriptFailure};
+        use crate::{SettingsHelper, SettingsProgramFailure, WorkerFailure};
+        use std::io::ErrorKind as Io;
+        type Make = fn() -> LookupError;
+        let capacity = ErrorKind::Local(LocalKind::ProxyCapacity);
+        let rows: [(Make, ErrorKind, Io); 8] = [
+            (|| LookupError::LookupCapacity, capacity, Io::QuotaExceeded),
+            (
+                || LookupError::KdeSettings {
+                    root: None,
+                    cause: FileFailure::Worker(WorkerFailure::Capacity),
+                },
+                capacity,
+                Io::QuotaExceeded,
+            ),
+            (
+                || LookupError::SettingsProgram {
+                    program: SettingsHelper::Gsettings,
+                    cause: SettingsProgramFailure::Worker(WorkerFailure::Capacity),
+                },
+                capacity,
+                Io::QuotaExceeded,
+            ),
+            (
+                || LookupError::Script(ScriptFailure::WorkerCapacity),
+                capacity,
+                Io::QuotaExceeded,
+            ),
+            (
+                || LookupError::PacLookup {
+                    discovery: PacDiscovery::Inline,
+                    cause: PacFailureCause::Evaluate(ScriptFailure::CacheCapacity).into(),
+                },
+                capacity,
+                Io::QuotaExceeded,
+            ),
+            (
+                || LookupError::Invalid(InvalidInput::ProxyHost),
+                ErrorKind::Invalid,
+                Io::InvalidInput,
+            ),
+            (
+                || LookupError::Io(Io::PermissionDenied.into()),
+                ErrorKind::Proxy,
+                Io::PermissionDenied,
+            ),
+            (
+                || LookupError::Script(ScriptFailure::NotText),
+                ErrorKind::Proxy,
+                Io::Other,
+            ),
+        ];
+        for (make, kind, io) in rows {
+            let twice = LookupError::SystemRead(Arc::new(LookupError::SystemRead(make().into())));
+            for error in [make(), LookupError::SystemRead(make().into()), twice] {
+                assert_eq!(error.cause(), make().cause(), "{error:?}");
+                assert_eq!(error.io_kind(), io, "{error:?}");
+                assert_eq!(unstaged_error(ConnectError::lookup(error)).kind(), kind);
+            }
+        }
     }
 
     #[test]

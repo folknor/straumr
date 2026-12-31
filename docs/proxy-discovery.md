@@ -1161,6 +1161,11 @@ neither the proxy nor its settings are at fault:
 - `LocalKind::LoginProvider`: a `LoginProvider` failed for a reason of its own (`HandshakeError::LoginProvider`).
 - `LocalKind::ProxyCapacity`: there was no place for another login or lookup, or the count of a Digest
   nonce is used up (`HandshakeError::LoginCapacity`, `LookupError::LookupCapacity`, `HandshakeError::DigestCountExhausted`).
+  That includes a step of the lookup that found no place: `WorkerFailure::Capacity`,
+  `ScriptFailure::WorkerCapacity` and `ScriptFailure::CacheCapacity`, also within `LookupError::SystemRead`.
+
+A thread that the system refused for a lookup, or that ended without a result, is still
+`ErrorKind::Proxy`.
 
 The source of either is the `ConnectError`.
 
