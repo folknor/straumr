@@ -43,9 +43,13 @@ use straumr_crypto::hash::{
 };
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::mlkem::{MlKem768DecapsKey, MlKem1024DecapsKey};
-use straumr_tls::tls::{
-    self, ClientConfig, ClientPolicy, Connection, IssuerPolicy, NamedGroup, ProtocolVersion,
-    RootCertStore, ServerConfig, ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
+use straumr_pki::{IssuerPolicy, RootCertStore};
+use straumr_tls::{
+    tls,
+    tls::{
+        ClientConfig, ClientPolicy, Connection, NamedGroup, ProtocolVersion, ServerConfig,
+        ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
+    },
 };
 
 #[path = "generated/crypto.rs"]

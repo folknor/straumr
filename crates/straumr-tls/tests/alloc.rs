@@ -10,9 +10,13 @@ use std::cell::RefCell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::rc::Rc;
 use std::sync::LazyLock;
-use straumr_tls::tls::{
-    ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion, ProtocolVersion::*,
-    RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
+use straumr_pki::RootCertStore;
+use straumr_tls::{
+    tls::ProtocolVersion::*,
+    tls::{
+        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion, ServerConfig,
+        ServerPolicy, SigningKey, Trust,
+    },
 };
 
 use straumr_tls::TlsStream;
@@ -502,7 +506,7 @@ fn test_a_chain_is_held_once_by_whoever_received_it() {
 
 #[test]
 fn x509_document_budget_rejects_before_allocating() {
-    use straumr_tls::x509::{
+    use straumr_pki::x509::{
         Certificate, CertificateRevocationList, CertificationRequest, OcspResponse, ParseBudget,
     };
     let budget = ParseBudget {

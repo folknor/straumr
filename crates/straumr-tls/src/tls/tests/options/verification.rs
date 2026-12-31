@@ -353,7 +353,7 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
             }),
             judgement: crate::tls::pki::Judgement::begin(),
         };
-        assert_eq!(peer.verify_with(&policy).unwrap().ocsp_checked, 0);
+        assert_eq!(peer.verify_with(&policy).unwrap().ocsp_checked(), 0);
         let mut nameless = peer;
         let mut evidence = peer.server().unwrap();
         evidence.name = None;
@@ -438,7 +438,7 @@ fn a_configuration_gives_the_policies_it_uses() {
     }
     // So does the rule for issuers.
     let rule = crate::tls::IssuerPolicy::refuse_p256;
-    let refusal = Err(Fault::from(Reason::P256Issuer).into());
+    let refusal = Err(Fault::from(Reason::P256Issuer));
     let of_servers = build(roots().policy(|p| p.issuers(rule())))
         .server_policy()
         .unwrap();

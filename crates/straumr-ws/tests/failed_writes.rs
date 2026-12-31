@@ -166,7 +166,8 @@ mod polled {
     /// hears of the refusal only behind its handshake.
     #[tokio::test]
     async fn the_alert_behind_a_broken_pipe_is_told_over_tls() {
-        use straumr_tls::tls::{ClientAuth, RootCertStore};
+        use straumr_pki::RootCertStore;
+        use straumr_tls::tls::ClientAuth;
 
         let (server, client) = tls::configs();
         // Every client needs a certificate, and this one has none.

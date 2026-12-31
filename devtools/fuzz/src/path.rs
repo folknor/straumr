@@ -19,16 +19,15 @@ use straumr_crypto::{
     ec::EcdsaPrivateKey,
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
-use straumr_tls::{
-    tls::{CertificatePolicy, CertificateReason, RootCertStore},
+use straumr_pki::{
+    CertificatePolicy, CertificateReason, RootCertStore,
+    x509::extension::{
+        basic_constraints, certificate_policies, extended_key_usage, inhibit_any_policy, key_usage,
+        name_constraints, policy_constraints, policy_mappings, subject_alt_name,
+    },
     x509::{
         CertSigner, Certificate, DeclaredRole, DistinguishedName, Extension, GeneralName, Issuer,
-        KeyUsageBits, PolicyOid, Profile, SerialNumber, Subtree,
-        extension::{
-            basic_constraints, certificate_policies, extended_key_usage, inhibit_any_policy,
-            key_usage, name_constraints, policy_constraints, policy_mappings, subject_alt_name,
-        },
-        oid,
+        KeyUsageBits, PolicyOid, Profile, SerialNumber, Subtree, oid,
     },
 };
 
@@ -308,29 +307,29 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
         }
         3 | 4 => {
             let pairs: Vec<_> = (0..1 + rng.below(4))
-                .map(|_| straumr_tls::x509::extension::Mapping {
+                .map(|_| straumr_pki::x509::extension::Mapping {
                     issuer: &policies[rng.below(3)],
                     subject: &policies[rng.below(3)],
                 })
                 .collect();
             policy_mappings(&pairs)
         }
-        5 | 6 => policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+        5 | 6 => policy_constraints(straumr_pki::x509::extension::PolicyCounters {
             require_explicit: first,
             inhibit_mapping: second,
         }),
         7 => Ok(inhibit_any_policy(first.unwrap_or(3))),
         8 => Ok(basic_constraints(if first.is_some() || second.is_some() {
-            straumr_tls::x509::DeclaredRole::Ca { path_len: first }
+            straumr_pki::x509::DeclaredRole::Ca { path_len: first }
         } else {
-            straumr_tls::x509::DeclaredRole::EndEntity
+            straumr_pki::x509::DeclaredRole::EndEntity
         })),
         9 => {
             let some = |rng: &mut Rng| -> Vec<_> {
                 let count = rng.below(3);
                 (0..count).map(|_| some_base(rng)).collect()
             };
-            name_constraints(straumr_tls::x509::ConstraintSet {
+            name_constraints(straumr_pki::x509::ConstraintSet {
                 permitted: &some(rng),
                 excluded: &some(rng),
             })
@@ -355,12 +354,12 @@ fn some_base(rng: &mut Rng) -> Subtree {
     let host = HOSTS[rng.below(HOSTS.len())];
     let dot = if rng.below(3) == 0 { "." } else { "" };
     match rng.below(6) {
-        0 | 1 => Subtree::Dns(straumr_tls::x509::DnsBase::parse(&format!("{dot}{host}")).unwrap()),
+        0 | 1 => Subtree::Dns(straumr_pki::x509::DnsBase::parse(&format!("{dot}{host}")).unwrap()),
         2 if dot.is_empty() => {
-            Subtree::Email(straumr_tls::x509::EmailBase::parse(&format!("a@{host}")).unwrap())
+            Subtree::Email(straumr_pki::x509::EmailBase::parse(&format!("a@{host}")).unwrap())
         }
-        2 => Subtree::Email(straumr_tls::x509::EmailBase::parse(&format!("{dot}{host}")).unwrap()),
-        3 => Subtree::UriHost(straumr_tls::x509::UriBase::parse(&format!("{dot}{host}")).unwrap()),
+        2 => Subtree::Email(straumr_pki::x509::EmailBase::parse(&format!("{dot}{host}")).unwrap()),
+        3 => Subtree::UriHost(straumr_pki::x509::UriBase::parse(&format!("{dot}{host}")).unwrap()),
         kind => Subtree::try_from(&other_name(rng, kind)).unwrap(),
     }
 }
@@ -456,7 +455,7 @@ impl Party {
 fn issuing(more: &[Extension]) -> Vec<Extension> {
     let signs = key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN);
     let mut all = vec![
-        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+        basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
         signs.unwrap(),
     ];
     all.extend_from_slice(more);
@@ -466,7 +465,7 @@ fn issuing(more: &[Extension]) -> Vec<Extension> {
 /// What a server has, and these. Its names are among them.
 fn serving(more: &[Extension]) -> Vec<Extension> {
     let mut all = vec![
-        basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+        basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
         key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
@@ -497,31 +496,31 @@ fn seeds() -> Vec<Seed> {
         policy_mappings(
             &pairs
                 .iter()
-                .map(|&(issuer, subject)| straumr_tls::x509::extension::Mapping { issuer, subject })
+                .map(|&(issuer, subject)| straumr_pki::x509::extension::Mapping { issuer, subject })
                 .collect::<Vec<_>>(),
         )
         .unwrap()
     };
     let demand = || {
-        policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+        policy_constraints(straumr_pki::x509::extension::PolicyCounters {
             require_explicit: Some(0),
             inhibit_mapping: None,
         })
         .unwrap()
     };
-    let limits = name_constraints(straumr_tls::x509::ConstraintSet {
+    let limits = name_constraints(straumr_pki::x509::ConstraintSet {
         permitted: &[
-            Subtree::Dns(straumr_tls::x509::DnsBase::parse("fuzz.example").unwrap()),
-            Subtree::Email(straumr_tls::x509::EmailBase::parse("fuzz.example").unwrap()),
-            Subtree::UriHost(straumr_tls::x509::UriBase::parse(".fuzz.example").unwrap()),
-            Subtree::Ip(straumr_tls::x509::IpSubtree::new([192, 0, 2, 1].into(), 32).unwrap()),
+            Subtree::Dns(straumr_pki::x509::DnsBase::parse("fuzz.example").unwrap()),
+            Subtree::Email(straumr_pki::x509::EmailBase::parse("fuzz.example").unwrap()),
+            Subtree::UriHost(straumr_pki::x509::UriBase::parse(".fuzz.example").unwrap()),
+            Subtree::Ip(straumr_pki::x509::IpSubtree::new([192, 0, 2, 1].into(), 32).unwrap()),
             directory("fuzz"),
         ],
         excluded: &[
-            Subtree::Dns(straumr_tls::x509::DnsBase::parse("no.fuzz.example").unwrap()),
-            Subtree::Email(straumr_tls::x509::EmailBase::parse("b@fuzz.example").unwrap()),
-            Subtree::UriHost(straumr_tls::x509::UriBase::parse("no.fuzz.example").unwrap()),
-            Subtree::Ip(straumr_tls::x509::IpSubtree::new([192, 0, 2, 2].into(), 32).unwrap()),
+            Subtree::Dns(straumr_pki::x509::DnsBase::parse("no.fuzz.example").unwrap()),
+            Subtree::Email(straumr_pki::x509::EmailBase::parse("b@fuzz.example").unwrap()),
+            Subtree::UriHost(straumr_pki::x509::UriBase::parse("no.fuzz.example").unwrap()),
+            Subtree::Ip(straumr_pki::x509::IpSubtree::new([192, 0, 2, 2].into(), 32).unwrap()),
             directory("Other"),
         ],
     })
@@ -608,7 +607,7 @@ fn seeds() -> Vec<Seed> {
             three(
                 0,
                 &[
-                    policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+                    policy_constraints(straumr_pki::x509::extension::PolicyCounters {
                         require_explicit: Some(0),
                         inhibit_mapping: Some(0),
                     })
@@ -700,7 +699,7 @@ fn pinned(issuer: &Party, server: &Party, issues: bool) -> Vec<u8> {
     let extensions = if issues {
         let both = KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN;
         vec![
-            basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+            basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(both).unwrap(),
             host(),
         ]

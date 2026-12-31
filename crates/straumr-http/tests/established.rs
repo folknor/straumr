@@ -7,18 +7,22 @@ use straumr_diagnostics::{EventSubject, Level};
 use straumr_http::model::HttpProtocol;
 use straumr_http::telemetry::Event;
 use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
+use straumr_pki::RootCertStore;
 use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{
-    Connection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, Trust,
+    Connection, NamedGroup, ProtocolVersion, ServerConfig, ServerPolicy, Trust,
 };
 
 fn told() -> Vec<Event> {
     process_events::drain()
         .iter()
         // The untrusted handshake also reports its rejected TLS path.
-        .filter(|e| e.get::<straumr_tls::telemetry::Event>().is_none())
+        .filter(|e| {
+            e.get::<straumr_tls::telemetry::Event>().is_none()
+                && e.get::<straumr_pki::telemetry::Event>().is_none()
+        })
         .map(|e| e.get().unwrap_or_else(|| panic!("{e:?}")))
         .collect()
 }

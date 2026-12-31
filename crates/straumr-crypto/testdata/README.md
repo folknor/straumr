@@ -50,7 +50,7 @@ part between params- and .der for each ec-explicit/params-*.der.
     openssl genrsa -traditional -out rsa2048_test_b.pem 2048
 
 rsa512_selfsigned_key.pem comes from the command that makes its certificate, in the README
-beside that: crates/straumr-tls/testdata/README.md. Replace the two together.
+beside that: crates/straumr-pki/testdata/README.md. Replace the two together.
 
 For mlkem768_openssl_ct.hex use the ML-KEM-768 public key derived from
 two all-zero 32-byte seeds in the interop test, exported as public.pem.

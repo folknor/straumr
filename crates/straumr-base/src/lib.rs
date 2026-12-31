@@ -12,6 +12,7 @@ mod causes;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod cf;
+mod described;
 #[cfg(feature = "entropy")]
 pub mod entropy;
 mod line;

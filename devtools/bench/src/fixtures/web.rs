@@ -42,7 +42,7 @@ use straumr_crypto::hash::Sha256;
 use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
-use straumr_tls::x509::{
+use straumr_pki::x509::{
     Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, OcspCertStatus,
     PolicyOid, RevocationReason, Time, Validity, extension, oid,
 };
@@ -133,7 +133,7 @@ impl Authority {
         let name = name(common).with_organizational_unit("Public Root Authorities");
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
             extension::key_usage(
                 KeyUsageBits::KEY_CERT_SIGN
                     | KeyUsageBits::CRL_SIGN
@@ -141,7 +141,7 @@ impl Authority {
             )
             .map_err(failed("fixture usage"))?,
             extension::subject_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+                &straumr_pki::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
         ];
         let cert = key.issue(None, &name, &public, validity, serial, &extensions)?;
@@ -162,7 +162,7 @@ impl Authority {
         let name = name(common);
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(0) }),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: Some(0) }),
             extension::key_usage(
                 KeyUsageBits::KEY_CERT_SIGN
                     | KeyUsageBits::CRL_SIGN
@@ -176,7 +176,7 @@ impl Authority {
             ])
             .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+                &straumr_pki::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
             self.key_identifier()?,
             information_access(None, "http://pki.bench.example/certs/root.cer"),
@@ -206,13 +206,13 @@ impl Authority {
         let public = key.public();
         let names: Vec<_> = GeneralName::hosts(names).map_err(failed("names"))?;
         let extensions = [
-            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
                 .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+                &straumr_pki::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
             self.key_identifier()?,
             information_access(
@@ -241,13 +241,13 @@ impl Authority {
     fn responder(&self, key: &Key, serial: u64) -> Result<Certificate, Failure> {
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING])
                 .map_err(failed("fixture extension"))?,
             extension::subject_key_identifier(
-                &straumr_tls::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
+                &straumr_pki::x509::KeyIdentifier::of(&public).map_err(failed("key identifier"))?,
             ),
             self.key_identifier()?,
             Extension {
@@ -337,7 +337,7 @@ fn sct_list(serial: u64) -> Result<Extension, Failure> {
         scts.extend(prefixed(&sct)?);
     }
     let list =
-        straumr_tls::x509::sct::parse_sct_list(&prefixed(&scts)?).map_err(failed("SCT list"))?;
+        straumr_pki::x509::sct::parse_sct_list(&prefixed(&scts)?).map_err(failed("SCT list"))?;
     extension::sct_list(&list).map_err(failed("SCT list"))
 }
 
@@ -450,7 +450,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
         if i + 1 == CRL_ENTRIES {
             // The one that a leaf has, which a scan would find last.
             list.revoke(
-                straumr_tls::x509::SerialNumber::from_magnitude(&magnitude(REVOKED_SERIAL)),
+                straumr_pki::x509::SerialNumber::from_magnitude(&magnitude(REVOKED_SERIAL)),
                 revoked_at(i),
                 reason,
             );
@@ -465,7 +465,7 @@ fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
             return Err("a random serial came twice".to_owned());
         }
         list.revoke(
-            straumr_tls::x509::SerialNumber::from_magnitude(&serial),
+            straumr_pki::x509::SerialNumber::from_magnitude(&serial),
             revoked_at(i),
             reason,
         );

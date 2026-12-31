@@ -233,9 +233,9 @@ fn each_event_level_can_enable_diagnostics() {
     assert!(!enabled());
     log::set_max_level(log::LevelFilter::Warn);
     assert!(straumr_server::telemetry::Event::identity_enabled());
-    assert!(!straumr_tls::telemetry::Event::judgement_enabled());
+    assert!(!straumr_pki::telemetry::Event::judgement_enabled());
     log::set_max_level(log::LevelFilter::Debug);
-    assert!(straumr_tls::telemetry::Event::judgement_enabled());
+    assert!(straumr_pki::telemetry::Event::judgement_enabled());
     assert!(!straumr_server::telemetry::Event::identity_enabled());
     straumr_diagnostics::set_observer(|event| {
         if event == straumr_diagnostics::EntropyEvent::EntropyUnavailable {

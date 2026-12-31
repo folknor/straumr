@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace import ROOT, report
 
 TLS = ROOT / "crates/straumr-tls"
+PKI = ROOT / "crates/straumr-pki"
 TABLE = TLS / "HANDSHAKE.md"
 HEADING = "## Conformance evidence"
 # The section says that its paths are relative to this.
@@ -29,7 +30,7 @@ TEST = re.compile(r"""^[ ]*\#\[(?:\w+::)?test(?:\([^\]]*\))?\]\s*
                       (?:async\s+)?fn\s+(\w+)""", re.M | re.X)
 CODE = re.compile(r"`([^`]+)`")
 
-LIMITS = ("src/x509/limits.rs", "src/tls/limits.rs", "src/tls/pki/limits.rs")
+LIMITS = (PKI / "src/x509/limits.rs", TLS / "src/tls/limits.rs", PKI / "src/pki/limits.rs")
 CONSTANT = re.compile(r"\bconst (\w+): ([^=;]+?)\s*=\s*([^;]+);")
 FIELD = re.compile(r"^    (\w+): ([^,]+),$", re.M)
 TRUST = "docs/tls-trust.md"
@@ -38,7 +39,7 @@ TIMEOUTS = "docs/timeouts-and-errors.md"
 # without commas, `kib` and `size` are of bytes, and `hours` of seconds.
 EVENTS = "crates/straumr-tls/src/telemetry.rs"
 ABANDONED = "crates/straumr-tls/tests/abandoned_checks.rs"
-ROOTS = "crates/straumr-tls/src/roots.rs"
+ROOTS = "crates/straumr-pki/src/roots.rs"
 POLICY = "crates/straumr-tls/src/tls/policy.rs"
 WORDING = [
     ("DEFAULT_MIN_RSA_BITS", POLICY, "RSA from {plain} bits, P-256"),
@@ -47,7 +48,7 @@ WORDING = [
     ("DEFAULT_MIN_RSA_BITS", "docs/security.md", "RSA (>= {plain} bits)"),
     ("DEFAULT_MIN_RSA_BITS", TRUST, "requires RSA keys of at least {plain} bits"),
     ("DEFAULT_MIN_RSA_BITS", TRUST, "RSA below {plain} bits is refused"),
-    ("DETAILS", EVENTS, "more than {plain} of them."),
+    ("DETAILS", "crates/straumr-pki/src/telemetry.rs", "more than {plain} of them."),
     ("ROOT_BUNDLE_BYTES", ROOTS, "Bundles must be regular files of at most {size}"),
     ("HASHED_ROOT_BYTES", ROOTS, "hashed files /// regular files of at most {size}."),
     ("ABANDONED_VERIFIER_THREADS", ABANDONED, "const LIMIT: usize = {plain};"),
@@ -72,7 +73,7 @@ WORDING = [
     ("ROOT_BUNDLE_BYTES", TRUST, "Bundles must be regular files of at most {size}."),
     ("HASHED_ROOT_BYTES", TRUST, "Each hashed file must be a regular file of at most {size}."),
     ("REVOCATION_FETCH", TRUST, "with a {n}-second accumulative fetch timeout"),
-    ("DETAILS", TIMEOUTS, "`TlsDetailOmitted` if there are more than {n}, since"),
+    ("DETAILS", TIMEOUTS, "`PkiDetailOmitted` if there are more than {n}, since"),
     ("ABANDONED_VERIFIER_THREADS", TRUST, "While {plain} threads work for such handshakes"),
     ("CREW_THREADS", TRUST, "share {n} threads in the whole process"),
     ("GUARANTEED_THREADS", TRUST, "{plain} of them are kept for each"),
@@ -137,7 +138,7 @@ def words(value):
 def guide_errors():
     limits = {}
     for name in LIMITS:
-        source = (TLS / name).read_text(encoding="utf-8")
+        source = name.read_text(encoding="utf-8")
         for constant, kind, expression in CONSTANT.findall(source):
             fields = FIELD.findall(expression) if kind == "VerifyLimits" else [(constant, expression)]
             for limit, value in fields:
@@ -147,7 +148,7 @@ def guide_errors():
                     yield f"{name}: a second {limit}"
                 limits[limit] = value
     guides = {name: " ".join((ROOT / name).read_text(encoding="utf-8").split())
-              for name in {path for _, path, _ in WORDING}}
+              for name in {EVENTS, *(path for _, path, _ in WORDING)}}
     # Check units as well as the numbers. The comment on the pause has no digits in its fraction.
     for name, unit in [("SIGNER_FIRST_PAUSE", "micros"), ("SIGNER_LONGEST_PAUSE", "millis")]:
         if not limits[name].startswith(f"Duration::from_{unit}("):
@@ -169,7 +170,7 @@ def guide_errors():
     if (limits["WORKER_REFUSALS_QUIET"] != "Duration::from_secs(60)"
             or any("a minute or more" not in guides[path] for path in (EVENTS, TIMEOUTS))):
         yield "worker refusal notices must agree on one minute"
-    for path in (TLS / "src/x509").rglob("*.rs"):
+    for path in (PKI / "src/x509").rglob("*.rs"):
         if re.search(r"///.*\b\d+ extensions\b", path.read_text(encoding="utf-8")):
             yield f"{path}: refer to ParseLimit::Extensions"
     for name, guide, wording in WORDING:
@@ -187,8 +188,8 @@ def guide_errors():
 
 def main():
     tests = set()
-    for folder in ("src", "tests"):
-        for path in (TLS / folder).rglob("*.rs"):
+    for folder in (TLS / "src", TLS / "tests", PKI / "src", PKI / "tests"):
+        for path in folder.rglob("*.rs"):
             tests.update(TEST.findall(path.read_text(encoding="utf-8")))
     errors = list(guide_errors())
     rows = 0
@@ -211,7 +212,7 @@ def main():
             continue
         rows += 1
         for path in paths:
-            if not (SOURCES / path).exists():
+            if not ((PKI / "src" if path.startswith(("pki/", "system/")) else SOURCES) / path).exists():
                 errors.append(f"{place}: no file {path}")
         for name in names:
             if name not in tests:

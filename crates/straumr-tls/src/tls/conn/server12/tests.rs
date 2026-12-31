@@ -599,7 +599,7 @@ fn tls12_mtls_rejects_expired_client_cert() {
     // Expired cert must be rejected now that `now` is enforced (F1).
     assert_eq!(
         why(s.handle_handshake_for_test(&raw)),
-        Fault::at(Reason::Expired, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::Expired, crate::tls::ChainIndex(0))
     );
 }
 

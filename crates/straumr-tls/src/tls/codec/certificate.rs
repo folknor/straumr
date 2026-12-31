@@ -3,9 +3,9 @@
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
 use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
 use crate::tls::Role;
-use crate::tls::pki::Collection;
 use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
+use straumr_pki::ChainBudget;
 
 /// The sender determines which per-entry extensions we requested. TLS 1.2
 /// chains have no such field.
@@ -82,10 +82,10 @@ impl<'a> CertificateList<'a> {
         message.end(THIS.field(HandshakeField::Body))?;
 
         let mut entries = Vec::new();
-        let mut meter = Collection::default();
+        let mut meter = ChainBudget::default();
         while !list.is_empty() {
             // Bound entry work before parsing extensions or copying DER.
-            meter.room(1)?;
+            meter.room()?;
             let der = list.vec_u24(certificates)?;
             // Both versions allow an empty list but require at least one
             // byte in each entry. The handshake decides if it needs a leaf.
@@ -93,7 +93,7 @@ impl<'a> CertificateList<'a> {
                 return Err(certificates.breaks(FormRule::EmptyEntry));
             }
             // Not every kind of trust comes to the limits of a path, and all read the leaf.
-            meter.charge(der.len(), || Some(crate::model::ChainIndex(entries.len())))?;
+            meter.charge(der.len())?;
             let extensions = match format {
                 CertificateFormat::Tls12(_) => Vec::new(),
                 CertificateFormat::Tls13(Role::Server) => {
@@ -204,8 +204,8 @@ mod tests {
     #[test]
     fn a_certificate_has_its_limit_in_the_list() {
         use crate::tls::Error;
-        use crate::tls::pki::{CertificateReason, Fault, PathLimit};
-        let most = crate::tls::pki::limits::VERIFY_LIMITS.certificate_bytes;
+        use straumr_pki::{CertificateError as Fault, CertificateReason, PathLimit};
+        let most = straumr_pki::MAX_CERTIFICATE_BYTES;
         for format in [
             Tls12(Role::Server),
             Tls13(Role::Server),
@@ -221,7 +221,7 @@ mod tests {
                 let message = CertificateList::encode(Some(&chain), format, |_| Vec::new());
                 let list = CertificateList::decode(&message[4..], format).map(|list| list.len());
                 let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-                let over = Error::from(Fault::at(reason, crate::tls::ChainIndex(1)));
+                let over = Error::from(Fault::positioned(reason, crate::tls::ChainIndex(1)));
                 assert_eq!(list, if fits { Ok(3) } else { Err(over) });
             }
         }

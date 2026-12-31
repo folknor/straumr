@@ -1,6 +1,6 @@
 # TLS trust and certificates
 
-This guide is for developers using `straumr-tls`, `straumr-http`,
+This guide is for developers using `straumr-pki`, `straumr-tls`, `straumr-http`,
 `straumr-proxy`, `straumr-ws`, or the TLS listener of `straumr-server`. It
 covers how to choose trust roots per platform, how trust features combine across
 a dependency graph, what happens when no roots are enabled, and the certificate
@@ -14,7 +14,8 @@ Extended Master Secret, and record-layer limits, see
 ## Choosing whom to trust
 
 `ClientConfig::builder` of `straumr-tls` takes a `tls::Trust` beside the policy. A client that
-verifies servers has exactly one source for it: `Trust::roots(store)?`,
+uses the configured roots can pass `Trust::configured()?` without adding another dependency.
+For other sources choose one of `Trust::roots(store)?`,
 `Trust::system(&system_trust)`, or `Trust::platform_verifier(verifier)`. (The one that verifies
 nothing is under [opt-outs](#private-roots-pins-and-client-authentication).) A store without a certificate is refused with
 `tls::EmptyRoots`, whatever it distrusts. To change the trust of a configuration that
@@ -32,12 +33,12 @@ A `certificate_verifier` runs after built-in checks and can only refuse more.
 
 `RootCertStore::mozilla()` loads the bundled Mozilla server roots from
 `webpki-root-certs` (pinned by your `Cargo.lock`). Any root in the bundle that
-`straumr-tls` cannot use is skipped; `RootCertStore::add_webpki_roots` returns
+`straumr-pki` cannot use is skipped; `RootCertStore::add_webpki_roots` returns
 which roots were skipped and why, and `straumr-diagnostics` (if enabled) reports
 the skipped count on the first call to `mozilla()`.
 
 Mozilla trusts some roots only for certain names, such as that of the Turkish government for
-names below `.tr`. The certificate does not say so, and `straumr-tls` applies that limit when
+names below `.tr`. The certificate does not say so, and `straumr-pki` applies that limit when
 it loads the root from a bundle, whether compiled in or installed. A root that you add yourself
 with `add_der`, `add_pem` or `add_all_pem` is trusted as its certificate says, even if a bundle has it too.
 `add_der` and `add_pem` return an `Admission`: `Inserted` for a new anchor, `AlreadyGranted` if the store
@@ -56,7 +57,7 @@ and hash directories:
    standard hashed directories, reading only `c_rehash`-named files
    (`5ad8a5d6.0`).
 
-Use `straumr_tls::RootPlan::from_env()` to capture the locations at startup or
+Use `straumr_pki::RootPlan::from_env()` to capture the locations at startup or
 `RootPlan::with_overrides(file, dirs)` to ignore the environment. Inspect
 `files()` and `directories()` before loading. Use `without_bundle()` for a
 directories-only installation or `without_directories()` for a bundle alone.
@@ -94,7 +95,7 @@ to 65,536 locations and directory entries, reads up to 64 MiB and tries up to
 whole load.
 
 The report retains the first 64 failures. `skipped_count()` includes every skip.
-`TlsInstalledRootsSkipped` reports whether the load aborted, usable occurrences
+`PkiInstalledRootsSkipped` reports whether the load aborted, usable occurrences
 from bundles and directories, and counts of read, format and admission failures.
 
 A file is PEM text with any number of certificates, or one certificate in DER. A DER file that is damaged or
@@ -125,7 +126,8 @@ Enable `system-trust` when you want the machine's own trust and distrust
 settings on Windows and macOS, with one code path across platforms:
 
 ```rust
-use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, ClientTarget, Trust}};
+use straumr_pki::SystemTrust;
+use straumr_tls::tls::{ClientConfig, ClientPolicy, ClientTarget, Trust};
 
 fn config() -> Result<ClientTarget, Box<dyn std::error::Error>> {
     let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
@@ -168,10 +170,10 @@ are enforced, on every platform (see
   CA basic constraints and, if `keyUsage` is present, `keyCertSign`. An issuing
   anchor's own validity dates are not checked.
 - **Refused roots:** a root, pins included, is refused if it has a critical
-  extension that `straumr-tls` does not recognize on a trust anchor
+  extension that `straumr-pki` does not recognize on a trust anchor
   (`StoreError::UnsupportedCritical`). `certificatePolicies` and `policyMappings`
   are not recognized there, although a certificate that a peer sends may have them.
-  Where `straumr-tls` checks the critical extensions of a certificate, one with something in it that
+  Where `straumr-pki` checks the critical extensions of a certificate, one with something in it that
   it does not know counts as unsupported too (`CertificateReason::UnsupportedCritical`):
   `certificatePolicies` with a qualifier other than the two of RFC 5280, and a `subjectAltName` with an
   `otherName`, `x400Address`, `ediPartyName` or `registeredID`, whatever other names it has.
@@ -264,7 +266,7 @@ and returns a `ClientConfig`. HTTP binds the requested name itself.
 ## Features across crates and builds without defaults
 
 Cargo unifies features across the whole dependency graph. Enabling
-`webpki-roots` or `native-roots` on *any* crate that depends on `straumr-tls`
+`webpki-roots` or `native-roots` on *any* crate that enables these features of `straumr-pki`
 adds that source to `RootCertStore::configured()`, which is what the default
 `TlsPolicy` uses in `straumr-http`, `straumr-proxy`, and `straumr-ws`. If you
 want a fixed trust store regardless of other dependencies, construct it with
@@ -273,7 +275,8 @@ and pass it to `Trust::roots`, for `ClientConfig::builder` or `TlsPolicy::with_t
 
 | Crate | Default features | Trust-related features |
 | --- | --- | --- |
-| `straumr-tls` | `webpki-roots`, `public-suffix` | `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` |
+| `straumr-tls` | `webpki-roots`, `public-suffix` | Forwards all four to `straumr-pki` |
+| `straumr-pki` | `webpki-roots`, `public-suffix` | `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` |
 | `straumr-http` | `h2`, `blocking`, `high-level-client`, `webpki-roots`, `public-suffix` | Forwards all four to `straumr-tls` |
 | `straumr-proxy` | `http-connector`, `webpki-roots`, `public-suffix` | Forwards `webpki-roots`, `native-roots`, `public-suffix` to `straumr-tls`, and `public-suffix`, `system-trust` to `straumr-http` |
 | `straumr-ws` | `public-suffix` | `tls` enables `straumr-tls` with no default features; `dial` does too, and enables `straumr-http` without root features; `webpki-roots`, `native-roots`, `system-trust`, `public-suffix` forward to `straumr-http` when `dial` is on |
@@ -294,7 +297,7 @@ Because Cargo unifies features, omitting the list from a binary requires
 disabling `public-suffix` on every crate in the graph that enables it (using
 `default-features = false`). Without `public-suffix`, only single-label suffixes
 (`*.com`, `*.intranet`) are rejected; every other wildcard rule still applies.
-The data file still ships in the published `straumr-tls` package, so its licence
+The data file still ships in the published `straumr-pki` package, so its licence
 remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ### Building without default features
@@ -312,7 +315,7 @@ remains `(MIT OR Apache-2.0) AND MPL-2.0`.
 
 ## When no roots are enabled
 
-- **`straumr-tls`:** `RootCertStore::configured()` returns
+- In `straumr-pki`, `RootCertStore::configured()` returns
   `Err(RootsError::NoSource)` if no root source is enabled, or on non-Unix targets
   when only `native-roots` is enabled without `SSL_CERT_FILE` / `SSL_CERT_DIR`.
   Note also that with `native-roots` enabled on Unix (or with a file or
@@ -382,7 +385,7 @@ rest of the chain.
 For OCSP, start with `issuer.ocsp(&leaf, status, this_update, next_update)`.
 The issuer checks the leaf's issuer name and signature. Use `delegated` to
 supply a signing identity directly certified for OCSP by that CA. On receipt,
-`check_for_cert` returns a `tls::VerifiedStaple`. Call `require_good` to
+`check_for_cert` returns a `straumr_pki::VerifiedStaple`. Call `require_good` to
 obtain the authenticated signer only for a good status.
 
 For two-phase signing, prepare the document and sign `Prepared::tbs()` with
@@ -396,7 +399,7 @@ local signing with a supplied random source.
 
 - **SAN only:** server authentication requires a matching `subjectAltName`. The
   Common Name is never used.
-- **Normalization:** `tls::ReferenceName` normalizes DNS names with IDNA
+- **Normalization:** `straumr_pki::ReferenceName` normalizes DNS names with IDNA
   (UTS 46) and strips one trailing dot. Supply IP addresses without URL
   brackets; IP SANs are matched by address bytes and are never sent in SNI.
   IP-shaped strings (including `inet_aton` short forms such as `10.1` or
@@ -510,7 +513,7 @@ to every intermediate on the accepted path as well as the leaf.
 
 - The whole response has to be well-formed before any status in it counts, a revocation
   included: every row, every list of extensions, the name or key hash of the responder, and
-  a nonce that is marked critical. What `straumr-tls` does not know, such as an extension that is
+  a nonce that is marked critical. What `straumr-pki` does not know, such as an extension that is
   not critical or an unknown hash algorithm, is only checked for its framing. Of
   the certificates in it, only one that the response names as its signer is judged.
 - A nonce or an SCT list that is not critical has no part in the status, nor has an extension of
@@ -547,12 +550,15 @@ because an unchecked client always requests OCSP.
 
 ### Checking a certificate chain offline
 
+Depend on `straumr-pki` alone for [offline verification](../crates/straumr-pki/README.md#verify-a-server).
+Pass the original DER entries in presentation order and supply the time to check.
+
 `CertificatePolicy::verify_server_chain` checks the requested host as well as
 the path. `verify_server_path` alone cannot authenticate a host.
 `verify_client_chain` checks the client purpose and leaves authorization to
 the application. All three return `Result<VerifiedPath, CertificateError>`.
-On success, `anchor` is the certificate fingerprint of the selected root or
-exact pin. `crl_checked` counts certificates whose status a current CRL
+On success, `anchor()` is the certificate fingerprint of the selected root or
+exact pin. `crl_checked()` counts certificates whose status a current CRL
 established on that path. Attempts on discarded paths contribute nothing.
 
 Use `cert.fingerprint()` for a `CertSha256` and
@@ -632,13 +638,14 @@ still share the signature budget with path validation.
 
 Chrome and Firefox have [announced changes for 2027-03-15](crypto-transition.md)
 affecting P-256 authorities in public chains. A P-256 leaf key alone does
-not trigger those changes. `tls::IssuerPolicy::refuse_p256()` rejects P-256
+not trigger those changes. `straumr_pki::IssuerPolicy::refuse_p256()` rejects P-256
 issuer keys in every
 chain (including private roots and client certificates). The default is
 `IssuerPolicy::accept_p256()`. The project owner decides when to change it.
 
 ```rust
-use straumr_tls::tls::{ClientPolicy, IssuerPolicy};
+use straumr_tls::tls::ClientPolicy;
+use straumr_pki::IssuerPolicy;
 
 let policy = ClientPolicy::public().issuers(IssuerPolicy::refuse_p256());
 ```
@@ -665,7 +672,7 @@ checks `with_issuer_policy(...)` against `with_signature_policy(...)` in either 
 ### Windows and macOS verifiers (`SystemTrust` and `platform_verifier`)
 
 When `SystemTrust` delegates to Windows or macOS (or when you supply a custom
-`platform_verifier`), `straumr-tls` still checks the leaf's syntax, critical
+`platform_verifier`), `straumr-pki` still checks the leaf's syntax, critical
 extensions, usage, EKU, SAN (unless `dangerously_accept_invalid_hostnames()`),
 leaf key policy and handshake signature. Only an exact extra root may serve as
 a leaf with the CA flag set. Even then, name constraints, policy mappings and
@@ -699,13 +706,13 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
 - **Post-verdict checks (Windows and macOS):** macOS receives the responses
   separately. Windows receives each response with its certificate. If an
   intermediate cannot be imported, Windows also skips its response. A
-  `TlsSystemDetail` event identifies the skipped entry and response handling. After the OS accepts a path under its own trust, `straumr-tls`
+  `PkiSystemDetail` event identifies the skipped entry and response handling. After the OS accepts a path under its own trust, `straumr-pki`
   independently checks any stapled OCSP response along that path, refusing if it
   verifies as `revoked`. One that cannot be verified, is out of date or says
-  `unknown` is left to the OS, and the event `TlsStapleSkipped` tells why it was passed
+  `unknown` is left to the OS, and the event `PkiStapleSkipped` tells why it was passed
   over. These checks share an allowance of **64** signature verifications of their own.
   A server whose responses need more is refused with `PathLimit::Signatures`, unless a
-  revocation was found before. `straumr-tls` also holds the path's issuers and signatures to the
+  revocation was found before. `straumr-pki` also holds the path's issuers and signatures to the
   configuration's signature policy (whose rules for chains are always the public
   ones here: SHA-1 or RSA below 2048 bits is refused even if the OS accepted it),
   and enforces `IssuerPolicy`. Of an issuer on that path, whether the server sent it or the OS had
@@ -741,7 +748,7 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   `Error::VerifierUnavailable` with a `PlatformError` cause and says nothing
   about the certificate. If the OS had come to a verdict on a server that is refused, the
   [event](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics)
-  `TlsSystemVerdict` has it: the code of its refusal, or that it had accepted.
+  `PkiSystemVerdict` has it: the code of its refusal, or that it had accepted.
 
 ### Checks that hang
 
@@ -776,7 +783,7 @@ implement `CertificateVerifier` and pass it to `certificate_verifier(...)`,
 calling `PeerCertificates::verify_with(&policy)`. That re-evaluates the chain and its staples at
 the handshake's verification time against your `CertificatePolicy`, and can only
 refuse a peer that passed the preceding checks. The returned `VerifiedPath`
-counts authenticated responses in `ocsp_checked`, including separate responses
+counts authenticated responses in `ocsp_checked()`, including separate responses
 on duplicate entries. `PeerCheckError` distinguishes a missing name or time
 from a certificate refusal. Propagate the error with `?`.
 The server check needs a name and a verification time. It respects the explicit

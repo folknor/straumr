@@ -38,12 +38,12 @@ anchors needed beyond 2028. See [transition dates and primary sources](https://g
 ## Quick start
 
 ```rust,no_run
-use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust}};
+use straumr_tls::{TlsStream, tls::{ClientConfig, ClientPolicy, Connection, Trust}};
 use straumr_host::TimedSocket;
 use std::{io::Write, net::TcpStream, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let trust = Trust::roots(RootCertStore::configured()?)?;
+    let trust = Trust::configured()?;
     let target = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Connection::client` takes a `tls::ClientTarget`. The example binds the
 name during the build. To share one policy across hosts, omit `server_name`
-and call `config.with_server_name(name)` with a parsed `tls::ReferenceName`
+and call `config.with_server_name(name)` with a parsed `straumr_pki::ReferenceName`
 for each host. The reusable `ClientConfig` keeps the compiled policy.
 `config.unnamed()` fails if verification requires a name.
 
@@ -91,6 +91,8 @@ make a `tls::ServerIdentity` of it first. For tests,
 
 ## Certificate trust
 
+`Trust::configured()?` uses the enabled root sources. For custom roots and direct access to `SystemTrust`, add `straumr-pki` with the same version and root features.
+
 `ClientConfig::builder` takes a `tls::Trust`, which says whom to trust: `Trust::roots`,
 `Trust::system`, or `Trust::platform_verifier`. A store without a certificate is refused
 (`tls::EmptyRoots`). A `certificate_verifier` can only add restrictions.
@@ -110,7 +112,8 @@ keychain. Enable `system-trust` and use `SystemTrust` to delegate to the
 machine's trust store on every platform:
 
 ```rust
-use straumr_tls::{SystemTrust, tls::{ClientConfig, ClientPolicy, Trust}};
+use straumr_pki::SystemTrust;
+use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 
 fn config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
     let trust = Trust::system(&SystemTrust::new()?); // or with_extra_roots(ders)
@@ -124,7 +127,7 @@ Key verification rules:
   IP address without brackets); the common name is never used.
 - Stapled OCSP responses are verified when sent (including for intermediates in
   TLS 1.3). CRLs are opt-in per issuer via `CrlStore`.
-- `tls::IssuerPolicy` can restrict P-256 certificate authorities
+- `straumr_pki::IssuerPolicy` can restrict P-256 certificate authorities
   (`IssuerPolicy::refuse_p256()`, `IssuerPolicy::only_private_p256`). It is off
   by default for now.
 - `Trust::dangerously_accept_invalid_hostnames`, called on any of these, skips only the
@@ -231,7 +234,8 @@ too and select any extras such as `json` or `gzip`. `TlsConnector::agent`
 builds a complete agent:
 
 ```rust
-use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
+use straumr_pki::RootCertStore;
+use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, Trust}};
 use ureq::Agent;
 
 fn agent() -> Result<Agent, Box<dyn std::error::Error>> {
@@ -272,7 +276,7 @@ The keys that this crate takes are those of `straumr-crypto`, which it exports w
 `straumr_tls::straumr_crypto`. There `keys::AnyPrivateKey` reads plaintext and
 PBES2-encrypted PKCS#8 keys (RSA, ECDSA, ML-DSA, X25519), and `keys::AnyPublicKey` reads and
 writes `SubjectPublicKeyInfo`. `straumr_tls::entropy::EntropySource` is the trait for randomness of
-your own. The module `x509` has the certificates:
+your own. Add `straumr-pki` to work directly with certificates. Its `x509` module provides the following types.
 
 - `x509::Certificate` supports DER/PEM parsing (`from_der`,
   `from_pem`) and loopback test pairs.
@@ -295,11 +299,6 @@ your own. The module `x509` has the certificates:
 
 ## Licence and acknowledgements
 
-Licensed under `(MIT OR Apache-2.0) AND MPL-2.0`. The code is dual-licensed
-under MIT OR Apache-2.0; the embedded ICANN Public Suffix List data
-(`src/tls/pki/public_suffix_list.rs`) is MPL-2.0 and ships in the published
-package even when the `public-suffix` feature is disabled.
-
-See [NOTICE](NOTICE) and `LICENSES/` for provenance and upstream licences
-(including code and test data adapted from `purecrypto`, `ureq`,
-`rustls-platform-verifier`, `x509-limbo`, and the Public Suffix List).
+Licensed under MIT OR Apache-2.0. See [NOTICE](NOTICE) and `LICENSES/`
+for the adaptations of purecrypto and ureq. The Public Suffix List data and
+the platform trust bindings are in straumr-pki.

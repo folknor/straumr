@@ -464,9 +464,10 @@ fn a_shared_error_says_what_happened() {
 fn a_shared_error_of_the_transport_says_what_happened() {
     use std::io::Read;
     use straumr_base::Lock;
+    use straumr_pki::RootCertStore;
     use straumr_tls::{
         TlsStream,
-        tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+        tls::{ClientConfig, ClientPolicy, Connection, Trust},
     };
     /// Reads fail with the error, once there is one.
     struct Fails(std::net::TcpStream, Arc<Lock<Option<io::Error>>>);

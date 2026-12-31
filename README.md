@@ -131,13 +131,13 @@ See the [straumr-diagnostics README](crates/straumr-diagnostics/README.md).
 
 A build with no root source refuses every `https://` and `wss://` connection
 before dialing unless you supply roots or a verifier in code. `straumr-http`,
-`straumr-tls`, and `straumr-proxy` enable `webpki-roots` (bundled Mozilla roots)
+`straumr-tls`, `straumr-pki`, and `straumr-proxy` enable `webpki-roots` (bundled Mozilla roots)
 and `public-suffix` by default; `straumr-ws` enables only `public-suffix`.
 Alternatively, enable `native-roots` for installed Unix CA bundles (outside
 Unix, only `SSL_CERT_FILE` / `SSL_CERT_DIR`), or `system-trust` to opt into OS
 verification on Windows and macOS. For a `SystemTrust` value named `trust`, use
 `TlsPolicy::with_trust(Trust::system(&trust))`.
-Cargo combines features requested for the same version of `straumr-tls`.
+Cargo combines features requested for the same version of `straumr-pki`, including features forwarded by `straumr-tls`.
 Another dependency can add roots or enable wildcard checks. When disabling
 defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. See [docs/tls-trust.md](docs/tls-trust.md).
 
@@ -145,7 +145,8 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 
 | Crate | Purpose |
 | --- | --- |
-| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3, X.509 and trust roots, with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
+| [straumr-tls](crates/straumr-tls) | TLS 1.2 and 1.3 with hybrid post-quantum key exchange and opt-in ML-DSA authentication for private TLS 1.3 connections |
+| [straumr-pki](crates/straumr-pki) | X.509 certificates and requests, names, path validation, revocation, issuer policy and trust roots |
 | [straumr-crypto](crates/straumr-crypto) | The cryptography below TLS and X.509: ciphers, digests, key exchange, signatures, deterministic generators and key formats |
 | [straumr-http](crates/straumr-http) | Pooled HTTP/1.1 and HTTP/2 client |
 | [straumr-server](crates/straumr-server) | HTTP/1.1 server, and a web layer that speaks HTTP/2 as well with the feature `h2` |
@@ -222,7 +223,7 @@ Omit `--features FEATURES` when the example has no required features.
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option.
 
-`straumr-tls` also ships generated data from the Public Suffix List under
+`straumr-pki` also ships generated data from the Public Suffix List under
 MPL-2.0 (compiled in only when its `public-suffix` feature is enabled), so its
 package license is `(MIT OR Apache-2.0) AND MPL-2.0`.
 
@@ -238,11 +239,11 @@ license texts are in its `LICENSES/`.
 
 | Project | License | Used in |
 | --- | --- | --- |
-| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-base: Base64, wiping and entropy, straumr-crypto: base of all of it, straumr-tls: TLS and X.509 base |
+| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-base: Base64, wiping and entropy, straumr-crypto: base of all of it, straumr-pki: X.509, straumr-tls: TLS |
 | [BearSSL](https://www.bearssl.org/), Thomas Pornin | MIT | straumr-crypto: circuit of the constant-time AES S-box |
 | [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/), Simon Tatham | MIT | straumr-crypto: SHA-512 with AArch64 instructions |
 | [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: ureq connector |
-| [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
+| [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-pki: Windows certificate verification |
 | [Valgrind](https://sourceware.org/git/valgrind.git) headers, Julian Seward | BSD-style | straumr-crypto: constant-time test harness |
 | [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), [ws-net](https://github.com/jamesgober/ws-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-ws |
 | [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
@@ -250,7 +251,7 @@ license texts are in its `LICENSES/`.
 | [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
 | [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
 
-Test data in `straumr-crypto`, and test data and embedded data in `straumr-tls`:
+Test data in `straumr-crypto`, and test data in `straumr-tls` and test and embedded data in `straumr-pki`:
 
 - [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
   Wycheproof contributors (Apache-2.0), in `straumr-crypto`.
@@ -258,7 +259,7 @@ Test data in `straumr-crypto`, and test data and embedded data in `straumr-tls`:
   Technology ([ACVP-Server](https://github.com/usnistgov/ACVP-Server)), in
   `straumr-crypto`.
 - [x509-limbo](https://github.com/C2SP/x509-limbo) case identifiers, the
-  x509-limbo contributors (Apache-2.0), in `straumr-tls`.
+  x509-limbo contributors (Apache-2.0), in `straumr-pki`.
 - The [Public Suffix List](https://publicsuffix.org/), ICANN section, the
-  Public Suffix List contributors (MPL-2.0), in `straumr-tls` behind the
+  Public Suffix List contributors (MPL-2.0), in `straumr-pki` behind the
   `public-suffix` feature.

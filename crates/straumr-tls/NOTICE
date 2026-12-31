@@ -19,26 +19,4 @@ Further changes to the purecrypto and ureq adaptations include stricter
 certificate validation, bounded issuer search, identity and revocation
 checks, and trust configuration. Session resumption, pre-shared keys, early
 data and raw public keys were removed.
-
-CryptoAPI calls in src/system/windows/binding.rs adapted from
-https://github.com/rustls/rustls-platform-verifier 0.7.1, commit
-252e25161a91af476cbea620e29d277592d27ec7, src/verification/windows.rs.
-Copyright (c) 2022 1Password. MIT OR Apache-2.0, used under MIT, see
-LICENSES/rustls-platform-verifier-MIT. Removed rustls, the second chain engine
-for extra roots and long-lived handles. Extra roots are judged on the path
-Windows chose. Revocation is checked below the root, not for the leaf alone.
-
-Case identifiers in tests/limbo-policy.txt and tests/limbo/ledger.rs from
-https://github.com/C2SP/x509-limbo
-commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
-(see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.
-Only identifiers are retained. The outcomes and reasons are local observations.
-
-src/tls/pki/public_suffix_list.rs is generated data from the ICANN section of
-the Public Suffix List, https://publicsuffix.org/, Mozilla Public License 2.0
-(see LICENSES/PublicSuffixList-MPL-2.0). Copyright the Public Suffix List
-contributors. Rules are converted to lowercase A-labels and sorted. The
-generator, src/tls/pki/public_suffix_list.py, and the matcher are ours.
-Source: https://github.com/publicsuffix/list, file public_suffix_list.dat,
-commit fb7b2f6c14cfb03225337305b59adbc9a0fadc1e of 2026-12-23, input SHA-256
-7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041.
+Certificate validation and roots are in straumr-pki, whose NOTICE names them.

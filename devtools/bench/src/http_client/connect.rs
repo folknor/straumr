@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use straumr_bench::figure::field;
 use straumr_http::{Config, Direct, Resolve, Resolver, TlsPolicy};
-use straumr_tls::tls::{ClientPolicy, RootCertStore, Trust};
+use straumr_pki::RootCertStore;
+use straumr_tls::tls::{ClientPolicy, Trust};
 
 /// Connections opened in setup.
 const FIRST: u64 = 10;

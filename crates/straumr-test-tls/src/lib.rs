@@ -7,11 +7,12 @@ use straumr_crypto::{
     rng::CryptoRng,
     rsa::RsaPrivateKey,
 };
-use straumr_test_support::{FIXTURE, UnixValidity};
-use straumr_tls::{
-    tls::{Identity, RootCertStore, SigningKey, Trust},
+use straumr_pki::{
+    RootCertStore,
     x509::{CertSigner, Certificate, DistinguishedName, Error, Time, Validity},
 };
+use straumr_test_support::{FIXTURE, UnixValidity};
+use straumr_tls::tls::{Identity, SigningKey, Trust};
 
 /// For a certificate whose dates are not what a test is about.
 pub fn validity() -> Validity {
@@ -117,9 +118,9 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
             &signer.public_key(),
             &validity(),
             1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
         .unwrap(),
     )
     .unwrap();
@@ -143,7 +144,7 @@ impl ServerCertificate {
     pub fn localhost_with(
         dates: &Validity,
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, straumr_tls::x509::IssueError> {
+    ) -> Result<Self, straumr_pki::x509::IssueError> {
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let certificate = Issuer::self_signed(
             CertSigner::Ecdsa(&key),
@@ -152,9 +153,9 @@ impl ServerCertificate {
                 &CertSigner::Ecdsa(&key).public_key(),
                 dates,
                 1,
-                straumr_tls::x509::DeclaredRole::EndEntity,
+                straumr_pki::x509::DeclaredRole::EndEntity,
             )
-            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"])?)?,
+            .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"])?)?,
         )?;
         Ok(Self { certificate, key })
     }
@@ -168,8 +169,8 @@ impl ServerCertificate {
         names: &[&str],
         dates: &Validity,
         rng: &mut impl CryptoRng,
-    ) -> Result<Self, straumr_tls::x509::IssueError> {
-        let names = straumr_tls::tls::ReferenceName::parse_hosts(names)?;
+    ) -> Result<Self, straumr_pki::x509::IssueError> {
+        let names = straumr_pki::ReferenceName::parse_hosts(names)?;
         let (certificate, key) = Certificate::loopback_server_with_rng(dates, &names, rng)?;
         Ok(Self { certificate, key })
     }
@@ -230,11 +231,11 @@ fn certificate_builders_propagate_entropy_failure() {
     ] {
         assert!(matches!(
             result,
-            Err(straumr_tls::x509::IssueError::Invalid(Error::Entropy(
+            Err(straumr_pki::x509::IssueError::Invalid(Error::Entropy(
                 RngError::Entropy(straumr_base::entropy::EntropyError::Unavailable)
             )))
         ));
     }
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

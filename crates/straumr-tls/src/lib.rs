@@ -1,4 +1,4 @@
-//! Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core.
+//! Pure-Rust TLS 1.2 and 1.3 with X.509 path validation by [`straumr_pki`] and a sans-IO core.
 //!
 //! The keys and the DER that signatures here name are those of [`straumr_crypto`], and the
 //! sources of randomness are those of [`entropy`].
@@ -11,8 +11,7 @@ extern crate alloc;
 // Keep the built-in test attribute unambiguous for source scanners.
 #[cfg_attr(test, macro_use(vec, format))]
 extern crate std;
-mod described;
-mod ident;
+use straumr_pki::x509;
 mod known;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod locks;
@@ -60,7 +59,6 @@ pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 /// RFC 9113 §9.2.2 has P-256 alone. Servers select it only in TLS 1.3 because their
 /// configured identity and suites need not support that TLS 1.2 baseline.
 pub const ALPN_H2: &[u8] = b"h2";
-pub mod x509;
 
 // As `tls`.
 #[cfg_attr(
@@ -85,30 +83,12 @@ pub use stream::{
 pub use stream::{VerifierLimit, VerifierStats};
 #[cfg(feature = "ureq")]
 mod connector;
-mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::{
     Secured, TlsConnector, UreqBuffer, UreqFailure, UreqReport, UreqRole, UreqRouting, UreqStage,
 };
-pub use roots::{
-    CertSha1, CertSha256, InvalidFingerprint, PemIndex, PemRoots, PemRootsError, RootsError,
-    SkippedPem, SpkiSha256,
-};
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-pub use roots::{
-    LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, RootSourceIndex,
-    SkipReason, Skipped,
-};
-#[cfg(feature = "webpki-roots")]
-pub use roots::{SkippedRoot, WebpkiRoots};
-#[cfg(feature = "system-trust")]
-mod system;
-#[cfg(feature = "system-trust")]
-pub use system::{
-    ExtraRootError, ExtraRootFault, PlatformAnswer, PlatformCall, PlatformError, PlatformInput,
-    SystemTrust, SystemTrustError,
-};
-
+#[cfg(test)]
+use straumr_pki::CertSha256;
 #[cfg(test)]
 mod test_dates;
 // The same file as in straumr-crypto, over the public API alone.
@@ -116,8 +96,7 @@ mod test_dates;
 #[path = "../../straumr-crypto/src/test_util.rs"]
 mod test_util;
 
-pub use crate::model::ExtraRootIndex;
-pub use crate::model::PlatformCode;
+use straumr_pki::PlatformCode;
 
 pub mod telemetry;
 

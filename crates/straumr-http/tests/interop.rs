@@ -380,7 +380,8 @@ fn interop_curl_and_node() {
 #[test]
 fn interop_node_https() {
     use std::{io::Write, sync::Arc};
-    use straumr_tls::tls::{AlertDescription, RootCertStore};
+    use straumr_pki::RootCertStore;
+    use straumr_tls::tls::AlertDescription;
     let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };

@@ -169,7 +169,8 @@ fn takeover_waits_accumulate_until_all_is_taken_and_exclude_the_application() {
 #[test]
 fn takeover_waits_over_tls_accumulate_until_all_is_taken() {
     use crate::tls::{Acceptor, Identity};
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
+    use straumr_pki::RootCertStore;
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, Trust};
     waits_accumulate(|accepted, peer, clock, cfg| {
         let identity = Identity::self_signed(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();

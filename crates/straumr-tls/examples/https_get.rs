@@ -1,5 +1,6 @@
 use std::time::Duration;
-use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+use straumr_pki::RootCertStore;
+use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::args()

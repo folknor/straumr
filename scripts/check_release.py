@@ -180,7 +180,7 @@ def check_package(pkg, path, packages, graph, checksums, commit):
 
 
 def suffix_list_date():
-    table = ROOT / "crates/straumr-tls/src/tls/pki/public_suffix_list.rs"
+    table = ROOT / "crates/straumr-pki/src/pki/public_suffix_list.rs"
     dates = re.findall(r"^// publicsuffix/list date: (\S+)$", table.read_text(encoding="utf-8"), re.M)
     if len(dates) != 1:
         raise ValueError(f"expected one date in {table.name}, found {len(dates)}")

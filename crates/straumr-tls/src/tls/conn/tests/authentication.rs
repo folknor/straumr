@@ -74,7 +74,7 @@ fn rejects_wrong_hostname() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::BadCertificate)
         ),
-        Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::NameMismatch, crate::tls::ChainIndex(0))
     );
 }
 
@@ -99,7 +99,7 @@ fn rejects_not_yet_valid_certificate() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateExpired)
         ),
-        Fault::at(Reason::NotYetValid, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::NotYetValid, crate::tls::ChainIndex(0))
     );
 }
 
@@ -181,7 +181,7 @@ fn stapled_crl_revokes_leaf() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateRevoked)
         ),
-        Fault::at(Reason::Revoked, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::Revoked, crate::tls::ChainIndex(0))
     );
 }
 
@@ -689,7 +689,7 @@ fn tls12_chain_that_expires_before_the_judgement_is_refused() {
         client.read_tls(&records[2..].concat());
         assert_eq!(
             why(client.process_new_packets()),
-            Fault::at(Reason::Expired, crate::tls::ChainIndex(0)),
+            Fault::positioned(Reason::Expired, crate::tls::ChainIndex(0)),
             "{staple:?}"
         );
         assert!(verifier.0.lock().unwrap().is_empty(), "{staple:?}");
@@ -887,11 +887,11 @@ fn ed25519_is_refused_from_either_role() {
     for (chain, expected) in [
         (
             alloc::vec![leaf],
-            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
+            Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
         ),
         (
             alloc::vec![issued, intermediate],
-            Fault::at(
+            Fault::positioned(
                 Reason::RejectedIssuerCandidate(Reason::DisallowedKey.into()),
                 crate::tls::ChainIndex(1),
             ),

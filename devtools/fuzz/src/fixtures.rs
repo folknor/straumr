@@ -12,17 +12,19 @@ use straumr_crypto::{
     keys::{AnyPrivateKey, AnyPublicKey, PrivateKeyReadOptions},
     rsa::{RsaPolicy, RsaPrivateKey},
 };
-use straumr_tls::x509::{
-    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CtLog,
-    DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, ListedSct, OcspCertStatus,
-    OcspHash, PolicyOid, Profile, Response, RevocationReason, Sct, Subtree, Time, Validity,
-    extension::{
+use straumr_pki::{
+    x509::extension::{
         authority_key_identifier, basic_constraints, certificate_policies, crl_distribution_points,
         ct_poison, extended_key_usage, inhibit_any_policy, key_usage, name_constraints,
         policy_constraints, policy_mappings, sct_list, subject_alt_name, subject_key_identifier,
     },
-    oid,
-    sct::{parse_sct_list, reconstruct_precert_tbs},
+    x509::sct::{parse_sct_list, reconstruct_precert_tbs},
+    x509::{
+        CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CtLog,
+        DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits, ListedSct, OcspCertStatus,
+        OcspHash, PolicyOid, Profile, Response, RevocationReason, Sct, Subtree, Time, Validity,
+        oid,
+    },
 };
 
 /// Of every encrypted key.
@@ -52,7 +54,7 @@ const CLIENT_HELLO: &str =
     include_str!("../../../crates/straumr-tls/testdata/rfc8448_client_hello.hex");
 /// Signed by its own RSA key of 512 bits.
 const SMALL_CERTIFICATE: &str =
-    include_str!("../../../crates/straumr-tls/testdata/rsa512_selfsigned_cert.pem");
+    include_str!("../../../crates/straumr-pki/testdata/rsa512_selfsigned_cert.pem");
 
 pub fn now() -> Time {
     Time::utc_checked(2030, 1, 1, 0, 0, 0).expect("valid fixture date")
@@ -127,9 +129,9 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let signer = CertSigner::Ecdsa(&keys.ca);
     let ca = name("Fuzz CA").with_country("SE").with_organization("Fuzz");
     let identifier =
-        |key| subject_key_identifier(&straumr_tls::x509::KeyIdentifier::of(&public(key)).unwrap());
+        |key| subject_key_identifier(&straumr_pki::x509::KeyIdentifier::of(&public(key)).unwrap());
     let ca_key = identifier(&keys.ca);
-    let ca_identifier = straumr_tls::x509::KeyIdentifier::of(&public(&keys.ca)).unwrap();
+    let ca_identifier = straumr_pki::x509::KeyIdentifier::of(&public(&keys.ca)).unwrap();
     let dns = |name: &str| GeneralName::dns(name).unwrap();
 
     let signs = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
@@ -141,7 +143,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
             &validity(),
             1,
             &[
-                basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+                basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
                 // Permit direct OCSP signatures while keeping this CA unusable
                 // as a TLS client in the handshake seeds.
                 key_usage(signs | KeyUsageBits::NON_REPUDIATION).unwrap(),
@@ -181,7 +183,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
             &keys.leaf,
             2,
             &[
-                basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+                basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
                 key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap(),
                 names.clone(),
@@ -200,27 +202,27 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let leaf = server(sct_list(&parse_sct_list(&framed(&framed(&vouched))).unwrap()).unwrap());
 
     let limits = [
-        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
+        basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: Some(1) }),
         key_usage(signs).unwrap(),
-        name_constraints(straumr_tls::x509::ConstraintSet {
+        name_constraints(straumr_pki::x509::ConstraintSet {
             permitted: &[
-                Subtree::Dns(straumr_tls::x509::DnsBase::parse("fuzz.example").unwrap()),
-                Subtree::Email(straumr_tls::x509::EmailBase::parse("fuzz.example").unwrap()),
+                Subtree::Dns(straumr_pki::x509::DnsBase::parse("fuzz.example").unwrap()),
+                Subtree::Email(straumr_pki::x509::EmailBase::parse("fuzz.example").unwrap()),
             ],
             excluded: &[
-                Subtree::Dns(straumr_tls::x509::DnsBase::parse("no.fuzz.example").unwrap()),
-                Subtree::UriHost(straumr_tls::x509::UriBase::parse(".fuzz.example").unwrap()),
+                Subtree::Dns(straumr_pki::x509::DnsBase::parse("no.fuzz.example").unwrap()),
+                Subtree::UriHost(straumr_pki::x509::UriBase::parse(".fuzz.example").unwrap()),
                 Subtree::Directory(ca_certificate.subject()),
             ],
         })
         .unwrap(),
         certificate_policies(&[&own, &other]).unwrap(),
-        policy_mappings(&[straumr_tls::x509::extension::Mapping {
+        policy_mappings(&[straumr_pki::x509::extension::Mapping {
             issuer: &own,
             subject: &other,
         }])
         .unwrap(),
-        policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+        policy_constraints(straumr_pki::x509::extension::PolicyCounters {
             require_explicit: Some(0),
             inhibit_mapping: Some(2),
         })
@@ -313,7 +315,7 @@ pub fn standalone_sct() -> Vec<u8> {
 pub fn requests() -> [CertificationRequest; 3] {
     let signer = CertSigner::Ecdsa(&KEYS.leaf);
     let name = DistinguishedName::common_name("fuzz.example")
-        .with_email_address(straumr_tls::x509::Mailbox::parse("a@fuzz.example").unwrap());
+        .with_email_address(straumr_pki::x509::Mailbox::parse("a@fuzz.example").unwrap());
     let nobody = DistinguishedName::new();
     let names = ["fuzz.example", "192.0.2.1", "2001:db8::1"];
     let all = [
@@ -326,7 +328,7 @@ pub fn requests() -> [CertificationRequest; 3] {
         ])
         .unwrap(),
         // The CA does not go by these.
-        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+        basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     [
@@ -352,17 +354,17 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     let then = || Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date");
     let mut full = builder(300.into());
     full.revoke(
-        straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
+        straumr_pki::x509::SerialNumber::from_magnitude(&[2]),
         then(),
         Some(RevocationReason::KeyCompromise),
     )
     .revoke(
-        straumr_tls::x509::SerialNumber::from_magnitude(&[1; 20]),
+        straumr_pki::x509::SerialNumber::from_magnitude(&[1; 20]),
         then(),
         None,
     )
     .revoke(
-        straumr_tls::x509::SerialNumber::from_magnitude(&[0x80]),
+        straumr_pki::x509::SerialNumber::from_magnitude(&[0x80]),
         then(),
         Some(RevocationReason::CertificateHold),
     );

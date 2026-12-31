@@ -22,7 +22,7 @@ pub(super) fn certificate_list(
 fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error> {
     let list = certificate_list(body, CertificateFormat::Tls12(Role::Server))?;
     let chain = crate::tls::CertChain::new(list.into_chain());
-    let missing = || super::Fault::from(CertificateReason::Missing).into();
+    let missing = || crate::tls::CertificateError::from(CertificateReason::Missing).into();
     refused_unread(Role::Client, chain.ok_or_else(missing))
 }
 
@@ -30,7 +30,9 @@ fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error> {
 /// [`judge_server`] or [`judge_client`], so nothing is numbered here if there is no refusal.
 fn refused_unread<T>(role: Role, result: Result<T, Error>) -> Result<T, Error> {
     match result {
-        Err(refused @ Error::Certificate(_)) => Judgement::handshake().1.settle(role, Err(refused)),
+        Err(refused @ Error::Certificate(_)) => crate::tls::judgement::Finalizer::handshake()
+            .1
+            .settle(role, Err(refused)),
         other => other,
     }
 }

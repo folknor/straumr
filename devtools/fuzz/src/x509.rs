@@ -10,18 +10,17 @@ use straumr_crypto::{
     rsa::RsaPolicy,
 };
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
-use straumr_tls::{
+use straumr_pki::{
+    Admission, CrlStore, OcspCheckOptions, OcspSigner, RootCertStore, VerifiedStaple,
     signature_registry::SignaturePolicy,
-    tls::{Admission, CrlStore, RootCertStore},
-    tls::{OcspCheckOptions, OcspSigner, VerifiedStaple},
+    x509::sct::{
+        parse_sct_list, reconstruct_precert_tbs, sct_list_from_extension, serialize_sct_list,
+        verify_embedded_scts, verify_standalone_scts,
+    },
     x509::{
         CertSigner, Certificate, CertificateRevocationList, CertificationRequest, Extension,
         ListedSct, Name, OcspCertStatus, OcspError, OcspResponse, SctVerification, SerialNumber,
         extension, oid,
-        sct::{
-            parse_sct_list, reconstruct_precert_tbs, sct_list_from_extension, serialize_sct_list,
-            verify_embedded_scts, verify_standalone_scts,
-        },
     },
 };
 
@@ -179,7 +178,7 @@ fn certificates() -> Vec<Seed> {
 
 /// Compare independent inspection with complete decoding, including refusals.
 pub fn certificate(data: &[u8], marks: &mut Marks) {
-    use straumr_tls::x509::CertificateInspection;
+    use straumr_pki::x509::CertificateInspection;
     let all = Certificate::from_der(data.to_vec());
     let Ok(view) = CertificateInspection::from_der(data.to_vec()) else {
         assert!(all.is_err());
@@ -264,8 +263,8 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
 
 /// Asks for everything that [`Certificate::from_der`] has looked at.
 fn accessors(
-    cert: &straumr_tls::x509::CertificateInspection,
-) -> Result<(), straumr_tls::x509::Error> {
+    cert: &straumr_pki::x509::CertificateInspection,
+) -> Result<(), straumr_pki::x509::Error> {
     let mut first = Ok(());
     let mut keep = |result: Result<(), _>| {
         if first.is_ok() {
@@ -294,7 +293,7 @@ fn accessors(
 fn read_all(cert: &Certificate) {
     let spki = cert.spki_der();
     assert_eq!(
-        straumr_tls::x509::SpkiRef::from_der(spki.as_bytes()),
+        straumr_pki::x509::SpkiRef::from_der(spki.as_bytes()),
         Ok(spki)
     );
     for name in [cert.issuer(), cert.subject()] {
@@ -302,7 +301,7 @@ fn read_all(cert: &Certificate) {
             drop((attribute.value(), attribute.oid().to_string()));
         }
         assert_eq!(
-            straumr_tls::x509::NameRef::from_der(name.to_der()),
+            straumr_pki::x509::NameRef::from_der(name.to_der()),
             Ok(name.encoded())
         );
         assert_eq!(Name::from_der(name.to_der()), Ok(name));
@@ -414,15 +413,15 @@ fn request(data: &[u8], marks: &mut Marks) {
     let verified = request.verify_self_signed();
     let issued = verified
         .as_ref()
-        .map_err(|e| straumr_tls::x509::IssueError::Invalid(*e))
+        .map_err(|e| straumr_pki::x509::IssueError::Invalid(*e))
         .and_then(|proof| {
-            straumr_tls::x509::Issuer::from_certificate(
+            straumr_pki::x509::Issuer::from_certificate(
                 &CERTIFICATES.ca,
                 CertSigner::Ecdsa(&KEYS.ca),
             )?
-            .issue(straumr_tls::x509::Profile::from_request(
+            .issue(straumr_pki::x509::Profile::from_request(
                 proof
-                    .review(straumr_tls::x509::DeclaredRole::EndEntity)?
+                    .review(straumr_pki::x509::DeclaredRole::EndEntity)?
                     .authorize(|_| true)
                     .unwrap(),
                 &fixtures::validity(),
@@ -453,7 +452,7 @@ fn request(data: &[u8], marks: &mut Marks) {
     assert_eq!(issued.verify_signature_with(&ca), Ok(()));
     assert_eq!(issued.spki_der().as_bytes(), &key.to_spki_der()[..]);
     let mut expected = vec![extension::basic_constraints(
-        straumr_tls::x509::DeclaredRole::EndEntity,
+        straumr_pki::x509::DeclaredRole::EndEntity,
     )];
     expected.extend(
         request
@@ -466,7 +465,7 @@ fn request(data: &[u8], marks: &mut Marks) {
             }),
     );
     expected.push(extension::subject_key_identifier(
-        &straumr_tls::x509::KeyIdentifier::of(key).unwrap(),
+        &straumr_pki::x509::KeyIdentifier::of(key).unwrap(),
     ));
     expected.push(extension::authority_key_identifier(
         &CERTIFICATES.ca.subject_key_identifier().unwrap().unwrap(),
@@ -761,7 +760,7 @@ fn mutate_scts(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
             (_, Some(mut entry)) => {
                 edit(&mut entry, &[], SCT_WORDS, rng);
                 let leaf = CERTIFICATES.leaf.to_der();
-                let data = |sct: &straumr_tls::x509::Sct| {
+                let data = |sct: &straumr_pki::x509::Sct| {
                     sct.signed_data_for_x509(leaf).unwrap_or_default()
                 };
                 if rng.below(4) != 0

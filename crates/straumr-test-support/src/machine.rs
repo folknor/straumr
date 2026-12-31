@@ -48,7 +48,7 @@ pub fn on_test_machine(name: &str, test: impl FnOnce()) {
 macro_rules! test_trust {
     ($roots:expr) => {{
         assert!($crate::is_test_machine());
-        ::straumr_tls::SystemTrust::with_extra_roots($roots).unwrap()
+        ::straumr_pki::SystemTrust::with_extra_roots($roots).unwrap()
     }};
 }
 

@@ -38,14 +38,14 @@ loopback interface, and on Linux a TLS test needs `127.0.0.2`.
 Where trust comes from files, no test of the gate needs installed roots: those that take
 some `SystemTrust` bring the roots. Most run again in a process of their own, whose installed
 root is checked in. `straumr_test_support::on_test_machine` does that, and the trust is that of
-`straumr_test_support::test_trust!`. The unit tests of `straumr-tls` can also hand that
+`straumr_test_support::test_trust!`. The unit tests of `straumr-pki` can also hand that
 root to the verifier without a process, and the test of the shared proxy connector has a process
 whose bundle it makes, installs and removes. On Windows and macOS the tests of
 `SystemTrust` ask the system. The tests of `RootCertStore::configured` with
 `native-roots` use files on every platform. They set both `SSL_CERT_FILE` and
 `SSL_CERT_DIR` in child processes to select a checked-in bundle or an unusable
 file and disable the default certificate directories.
-`brokkr test -p straumr-tls native_bundle` loads the roots of a Linux host. The gate
+`brokkr test -p straumr-pki native_bundle` loads the roots of a Linux host. The gate
 leaves it out.
 
 Tests create private scratch directories under the OS temporary directory and
@@ -92,20 +92,20 @@ that model, and no guest or other CPU with the same features, is for whoever ran
 
 ## TLS comparisons
 
-`brokkr test -p straumr-tls pki_` compares the certificate checks with those of OpenSSL
+`brokkr test -p straumr-pki pki_` compares the certificate checks with those of OpenSSL
 and runs mutated chains. It also connects to public hosts, so it needs the Internet.
 
 All three x509-limbo comparisons require the default `public-suffix` feature to judge
 wildcards. `compare_limbo` checks the pinned corpus offline. Download
 [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
 to a place outside the source tree. Then run
-`STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls compare_limbo`. The test takes
-no other file than this one: `PIN` in `crates/straumr-tls/tests/limbo/corpus.rs` has its SHA-256.
+`STRAUMR_LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-pki compare_limbo`. The test takes
+no other file than this one: `PIN` in `crates/straumr-pki/tests/limbo/corpus.rs` has its SHA-256.
 It also has the instant at which the test judges the cases that leave the time to the clock, so the
 date of the run changes nothing.
 
-The test checks every outcome. `crates/straumr-tls/tests/limbo-policy.txt` has each divergence by
-ID, direction and reason, and `crates/straumr-tls/tests/limbo/ledger.rs` has the rest: the inputs that
+The test checks every outcome. `crates/straumr-pki/tests/limbo-policy.txt` has each divergence by
+ID, direction and reason, and `crates/straumr-pki/tests/limbo/ledger.rs` has the rest: the inputs that
 do not get to the verifier, such as a root that a store refuses or a name that is none, the cases
 with a request that the verifier has no option for, the cases that have to be refused for a
 certain reason, and how many are refused for which reason. A new difference from any of these
@@ -119,7 +119,7 @@ they print:
   it to the ledgers of the pinned one, so new cases that are rightly refused show as other numbers
   of refusals, and any change in the text of a case that a ledger names shows as well. To
   change over to it, read the cases it names, then update the ledgers, `PIN`, the URL above and
-  `crates/straumr-tls/NOTICE`. A test of the gate holds the last two to `PIN`.
+  `crates/straumr-pki/NOTICE`. A test of the gate holds the last two to `PIN`.
 - `limbo_live` compares the pinned file and judges the cases that leave the time to the clock at the
   present time of the machine, read once for the run.
 

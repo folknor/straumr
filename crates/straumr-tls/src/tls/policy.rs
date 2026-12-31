@@ -290,6 +290,7 @@ impl Requested {
         }
         // A public profile may have narrowed its chain signatures further.
         super::pki::ChainRules::new(self.signatures.clone(), self.issuers.clone())
+            .map_err(ConfigError::from)
     }
 
     /// The chosen shares are held against what the groups that are left share by default,

@@ -62,6 +62,7 @@ name = "shutdown"
 required-features = ["tls"]
 
 [dev-dependencies]
+straumr-pki.workspace = true
 # Test rejection of a connector that returns an HTTP/2 transport.
 straumr-http = { workspace = true, features = ["h2"] }
 straumr-diagnostics = { workspace = true, features = ["observer"] }

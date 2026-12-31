@@ -67,6 +67,7 @@ straumr-test-http1 = { path = "crates/straumr-test-http1" }
 straumr-test-tls = { path = "crates/straumr-test-tls" }
 straumr-test-wait = { path = "crates/straumr-test-wait" }
 straumr-test-ws = { path = "crates/straumr-test-ws" }
+straumr-pki = { version = "=0.0.2", path = "crates/straumr-pki", default-features = false }
 straumr-tls = { version = "=0.0.2", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "=0.0.2", path = "crates/straumr-ws", default-features = false }
 syn = { version = "3.0.12", default-features = false, features = ["full", "parsing", "visit"] }

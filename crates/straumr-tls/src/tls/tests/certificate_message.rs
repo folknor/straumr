@@ -204,7 +204,7 @@ impl CertificateVerifier for Anybody {
 #[test]
 fn a_raised_limit_lets_no_larger_certificate_through() {
     let own = LongChain::new(b"long-server");
-    let most = crate::tls::pki::limits::VERIFY_LIMITS.certificate_bytes;
+    let most = straumr_pki::MAX_CERTIFICATE_BYTES;
     let trusted = [
         Trust::dangerously_accept_invalid_certificates(),
         Trust::roots(roots_of(&own.chain[0])).unwrap(),
@@ -225,7 +225,7 @@ fn a_raised_limit_lets_no_larger_certificate_through() {
                     &mut Connection::server(&server),
                 );
                 let reason = Reason::Limit(PathLimit::CertificateBytes);
-                let expected = Err(Fault::at(reason, crate::tls::ChainIndex(place)).into());
+                let expected = Err(Fault::positioned(reason, crate::tls::ChainIndex(place)).into());
                 assert_eq!(out.client, expected, "{trust:?} {v:?}");
             }
         }

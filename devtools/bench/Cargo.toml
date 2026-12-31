@@ -31,6 +31,7 @@ pac = ["straumr-proxy/pac"]
 observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
+straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

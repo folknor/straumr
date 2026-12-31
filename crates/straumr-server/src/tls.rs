@@ -46,11 +46,12 @@ use straumr_crypto::{
     keys::{AnyPrivateKey, PrivateKeyReadOptions},
     rng::CryptoRng,
 };
+use straumr_pki::x509::{Certificate, Time, Validity};
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
 use straumr_tls::{
-    tls::{self, Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
-    x509::{Certificate, Time, Validity},
+    tls,
+    tls::{Connection, HandshakeInfo, ServerConfig, ServerPolicy, SigningKey},
 };
 
 mod aging;
@@ -83,7 +84,7 @@ pub enum IdentityField {
     MissingChain,
     LeafUsage,
     /// The certificate at this place in the chain. The leaf is at zero.
-    Certificate(straumr_tls::tls::IdentityIndex),
+    Certificate(straumr_pki::local::IdentityIndex),
     /// The chain as a whole exceeds the message limit.
     CertificateChain,
     PrivateKey,
@@ -195,7 +196,7 @@ impl Identity {
             .map(|(index, block)| {
                 block.decode_as(PemLabel::Certificate).map_err(|error| {
                     identity_input(
-                        IdentityField::Certificate(straumr_tls::tls::IdentityIndex(index)),
+                        IdentityField::Certificate(straumr_pki::local::IdentityIndex(index)),
                         error,
                     )
                 })
@@ -265,12 +266,12 @@ impl Identity {
             Time::from_unix(expires),
         )
         .map_err(io::Error::other)?;
-        let names = straumr_tls::tls::ReferenceName::parse_hosts(names).map_err(invalid)?;
+        let names = straumr_pki::ReferenceName::parse_hosts(names).map_err(invalid)?;
         let (cert, key) = Certificate::loopback_server_with_rng(&validity, &names, rng)
             .inspect_err(|error| {
                 if matches!(
                     error,
-                    straumr_tls::x509::IssueError::Invalid(straumr_tls::x509::Error::Entropy(_))
+                    straumr_pki::x509::IssueError::Invalid(straumr_pki::x509::Error::Entropy(_))
                 ) {
                     // diagnostics only: no server has this identity yet.
                     straumr_diagnostics::report!(
@@ -366,7 +367,7 @@ pub struct Info {
     /// The client's DER chain, leaf first. Only a certificate that passed the
     /// configured `ClientAuth` gets this far. `None` for an anonymous client. The connection
     /// has the same chain, and not another copy of it.
-    pub client_certificates: Option<tls::CertChain>,
+    pub client_certificates: Option<straumr_pki::CertChain>,
 }
 
 impl std::fmt::Debug for Info {
@@ -560,7 +561,8 @@ impl Acceptor {
     /// installed after it:
     ///
     /// ```no_run
-    /// use straumr_server::tls::{Acceptor, straumr_tls::tls::CertChain};
+    /// use straumr_server::tls::Acceptor;
+    /// use straumr_pki::CertChain;
     /// fn renew(
     ///     acceptor: &Acceptor,
     ///     ask_the_ca: impl Fn(&CertChain) -> std::io::Result<Vec<u8>>,
@@ -749,14 +751,14 @@ fn leaf(config: &ServerConfig) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_tls::x509::{Issuer, Profile};
+    use straumr_pki::x509::{Issuer, Profile};
 
     #[test]
     fn a_key_file_never_selects_between_private_keys() {
         let validity = straumr_test_tls::validity();
         let (leaf, key) = Certificate::loopback_server(
             &validity,
-            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
         )
         .unwrap();
         let cert = leaf.to_pem();
@@ -782,7 +784,7 @@ mod tests {
         let new = || {
             Certificate::loopback_server(
                 &validity,
-                &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+                &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
             )
             .unwrap()
         };
@@ -816,7 +818,7 @@ mod tests {
                 let error = IdentityError::of(&error).unwrap();
                 assert_eq!(
                     error.field(),
-                    IdentityField::Certificate(straumr_tls::tls::IdentityIndex(index))
+                    IdentityField::Certificate(straumr_pki::local::IdentityIndex(index))
                 );
                 assert_eq!(error.source().unwrap().downcast_ref(), Some(&expected));
             }
@@ -828,7 +830,7 @@ mod tests {
         let validity = straumr_test_tls::validity();
         let (leaf, key) = Certificate::loopback_server(
             &validity,
-            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
         )
         .unwrap();
         let der = leaf.to_der();
@@ -870,7 +872,7 @@ mod tests {
     /// One with a P-256 key, which the public profile takes and the private one does not.
     fn p256() -> Identity {
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-        use straumr_tls::x509::{CertSigner, DistinguishedName};
+        use straumr_pki::x509::{CertSigner, DistinguishedName};
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
         let validity = straumr_test_tls::validity();
         let name = DistinguishedName::common_name("localhost");
@@ -882,9 +884,9 @@ mod tests {
                 &signer.public_key(),
                 &validity,
                 1,
-                straumr_tls::x509::DeclaredRole::EndEntity,
+                straumr_pki::x509::DeclaredRole::EndEntity,
             )
-            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+            .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
             .unwrap(),
         )
         .unwrap();
@@ -1006,7 +1008,7 @@ mod tests {
         acceptor.set_identity(device).unwrap();
     }
 
-    fn named(acceptor: &Acceptor) -> tls::CertChain {
+    fn named(acceptor: &Acceptor) -> straumr_pki::CertChain {
         let now = acceptor.snapshot();
         now.config().identity().identity().chain().clone()
     }
@@ -1014,7 +1016,8 @@ mod tests {
     /// One chain for the connection and for whoever is told of it, which both can outlive.
     #[test]
     fn the_chain_of_a_client_is_kept_once() {
-        use tls::{ClientAuth, ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
+        use straumr_pki::RootCertStore;
+        use tls::{ClientAuth, ClientConfig, ClientPolicy, ProtocolVersion, Trust};
         // A generated one is for servers alone.
         let (server, client) = (generated(), p256());
         let store = |identity: &Identity| {

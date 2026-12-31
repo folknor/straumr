@@ -236,14 +236,17 @@ straumr-ws: CloseFrame::new OwnedCloseFrame::new ControlPayload::new ControlRef:
 # TLS and certificates
 
 = tls13_client: complete
-straumr-tls: Connection::feed Verifier::verify CertificatePolicy::verify_server_chain
+straumr-tls: Connection::feed
+straumr-pki: Verifier::verify CertificatePolicy::verify_server_chain
+straumr-pki/src/pki/
+straumr-pki/src/ident.rs
 straumr-tls/src/
 
 = tls13_server: mutual
-straumr-tls: CertificatePolicy::verify_client_chain
+straumr-pki: CertificatePolicy::verify_client_chain
 
 = path: accepted
-straumr-tls: CertificatePolicy::verify_server_path CertChain::new ReferenceName::parse
+straumr-pki: CertificatePolicy::verify_server_path CertChain::new ReferenceName::parse
 
 = client_hello: hello
 straumr-tls: ClientHelloPeeker::feed peek_client_hello
@@ -255,60 +258,68 @@ straumr-tls: TlsStream::new TlsStream::new_async TlsStream::new_futures
 straumr-tls: TlsStream::new_awaiting TlsStream::new_awaiting_on TlsStream::new_async_awaiting TlsStream::new_async_on TlsStream::new_futures_awaiting TlsStream::new_futures_on
 
 = x509: read
-straumr-tls: Certificate::from_der Certificate::from_der_with_budget Certificate::from_pem Certificate::from_pem_with_budget CertificateInspection::from_der CertificateInspection::from_der_with_budget CertificateInspection::from_pem CertificateInspection::from_pem_with_budget CertificateRef::read Name::from_der NameRef::from_der SpkiRef::from_der KeyIdentifier::from_bytes
-straumr-tls/src/x509/
+straumr-pki: Certificate::from_der Certificate::from_der_with_budget Certificate::from_pem Certificate::from_pem_with_budget CertificateInspection::from_der CertificateInspection::from_der_with_budget CertificateInspection::from_pem CertificateInspection::from_pem_with_budget CertificateRef::read Name::from_der NameRef::from_der SpkiRef::from_der KeyIdentifier::from_bytes
+straumr-pki/src/x509/
 
 = x509: anchor
-straumr-tls: RootCertStore::add_all_pem RootCertStore::add_der RootCertStore::add_pem
+straumr-pki: RootCertStore::add_all_pem RootCertStore::add_der RootCertStore::add_pem
 
 = csr: read
-straumr-tls: CertificationRequest::from_der CertificationRequest::from_der_with_budget CertificationRequest::from_pem CertificationRequest::from_pem_with_budget
-straumr-tls/src/x509/csr.rs
+straumr-pki: CertificationRequest::from_der CertificationRequest::from_der_with_budget CertificationRequest::from_pem CertificationRequest::from_pem_with_budget
+straumr-pki/src/x509/csr.rs
 
 = crl: read
-straumr-tls: CertificateRevocationList::from_der CertificateRevocationList::from_der_with_budget CertificateRevocationList::from_pem CertificateRevocationList::from_pem_with_budget CrlInspection::from_der CrlInspection::from_der_with_budget CrlInspection::from_pem CrlInspection::from_pem_with_budget
-straumr-tls/src/x509/crl.rs
+straumr-pki: CertificateRevocationList::from_der CertificateRevocationList::from_der_with_budget CertificateRevocationList::from_pem CertificateRevocationList::from_pem_with_budget CrlInspection::from_der CrlInspection::from_der_with_budget CrlInspection::from_pem CrlInspection::from_pem_with_budget
+straumr-pki/src/x509/crl.rs
 
 = crl: stored
-straumr-tls: CrlStore::add_all_pem CrlStore::add_all_pem_with_budget CrlStore::add_der CrlStore::add_der_with_budget CrlStore::add_pem CrlStore::add_pem_with_budget
+straumr-pki: CrlStore::add_all_pem CrlStore::add_all_pem_with_budget CrlStore::add_der CrlStore::add_der_with_budget CrlStore::add_pem CrlStore::add_pem_with_budget
 
 = ocsp: read
-straumr-tls: OcspResponse::from_der OcspResponse::from_der_with_budget OcspResponse::from_pem OcspResponse::from_pem_with_budget
-straumr-tls/src/x509/ocsp.rs
+straumr-pki: OcspResponse::from_der OcspResponse::from_der_with_budget OcspResponse::from_pem OcspResponse::from_pem_with_budget
+straumr-pki/src/x509/ocsp.rs
 
 = ocsp: nonce
-straumr-tls: OcspResponse::check_for_cert_with_nonce
+straumr-pki: OcspResponse::check_for_cert_with_nonce
 
 = sct: valid
-straumr-tls: parse_sct_list sct_list_from_extension verify_standalone_scts
-straumr-tls/src/x509/sct.rs
+straumr-pki: parse_sct_list sct_list_from_extension verify_standalone_scts
+straumr-pki/src/x509/sct.rs
 
 = keys: log
-straumr-tls: CtLog::from_spki_der
+straumr-pki: CtLog::from_spki_der
 
 = keys: algorithm
-straumr-tls: SignatureAlgorithmIdentifier::from_der
+straumr-pki: SignatureAlgorithmIdentifier::from_der
 
 = not: judges a signature. The target verified of x509 and the handshakes get here by the certificates and the messages that have one
-straumr-tls: verify
+straumr-pki: verify
 
 = not: what the application or the settings say of this end
-straumr-tls: ReferenceName::parse_hosts AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_signer SystemTrust::with_extra_roots
+straumr-pki: ReferenceName::parse_hosts SystemTrust::with_extra_roots ocsp_staple StapledCrl::check_for_server
+straumr-pki/src/local.rs
+straumr-tls: AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_signer
 straumr-tls/src/tls/config.rs
 straumr-tls/src/tls/config/
 straumr-tls/src/tls/identity.rs
 straumr-tls/src/tls/keylog.rs
-straumr-tls/src/roots.rs
-straumr-tls/src/roots/
+straumr-pki/src/roots.rs
+straumr-pki/src/roots/
 
 = not: gives a chain to the verifier of the system, and reads what that says in its own types
-straumr-tls/src/system/
+straumr-pki/src/system/
+
+= not: the same CRL reader as CrlInspection::from_der, for the staple on a peer's presentation
+straumr-pki: StapledCrl::from_der
+
+= not: fixture construction and assertions for tests of local identities
+straumr-pki: build_tbs_raw Certificate::fixture_self_hosts Certificate::fixture_private ShownChain::check_duplicate_budget
 
 = not: names for a certificate that is to be made. One that was read has its names from GeneralNames
-straumr-tls: GeneralName::dns GeneralName::email GeneralName::hosts GeneralName::uri DnsPattern::parse DnsBase::parse Mailbox::parse EmailBase::parse Uri::parse UriBase::parse crl_distribution_points
-straumr-tls/src/x509/names.rs
-straumr-tls/src/x509/crl/build.rs
-straumr-tls/src/x509/issue.rs
+straumr-pki: GeneralName::dns GeneralName::email GeneralName::hosts GeneralName::uri DnsPattern::parse DnsBase::parse Mailbox::parse EmailBase::parse Uri::parse UriBase::parse crl_distribution_points
+straumr-pki/src/x509/names.rs
+straumr-pki/src/x509/crl/build.rs
+straumr-pki/src/x509/issue.rs
 
 # Cryptography and its DER
 

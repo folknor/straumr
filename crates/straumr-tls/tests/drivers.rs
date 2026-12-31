@@ -3,13 +3,12 @@ use std::{
     net::TcpListener,
     thread,
 };
+use straumr_pki::RootCertStore;
 use straumr_test_support::{EXPIRED, Peer, VALID_FROM, VALID_UNTIL, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, ProtocolVersion::*, RootCertStore,
-        ServerConfig, ServerPolicy, Trust,
-    },
+    tls::ProtocolVersion::*,
+    tls::{ClientConfig, ClientPolicy, Connection, Identity, ServerConfig, ServerPolicy, Trust},
 };
 
 fn listen() -> TcpListener {
@@ -109,7 +108,7 @@ fn drivers_close_notify_mid_handshake_fails_the_constructor() {
 }
 #[test]
 fn drivers_reject_bad_name_and_dates() {
-    use straumr_tls::{tls::CertificateReason, x509::Time};
+    use straumr_pki::{CertificateReason, x509::Time};
     // Both endpoints are valid. Each side of the interval has its own refusal.
     for (name, seconds, reason) in [
         ("other.example", VALID_FROM, CertificateReason::NameMismatch),
@@ -184,13 +183,11 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
 fn drivers_tell_certificate_failures_apart() {
     use straumr_base::entropy::OsRng;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    use straumr_tls::{
-        tls::{
-            AlertDescription, CertificatePolicy, CertificateReason, Error, ReferenceName,
-            SigningKey,
-        },
+    use straumr_pki::{
+        CertificatePolicy, CertificateReason, ReferenceName,
         x509::{CertSigner, DistinguishedName, Time},
     };
+    use straumr_tls::tls::{AlertDescription, Error, SigningKey};
     let validity = straumr_test_tls::validity();
     let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
@@ -202,7 +199,7 @@ fn drivers_tell_certificate_failures_apart() {
             &ca_signer.public_key(),
             &validity,
             1,
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
         ),
     )
     .unwrap();
@@ -219,9 +216,9 @@ fn drivers_tell_certificate_failures_apart() {
                 &signer.public_key(),
                 &validity,
                 2,
-                straumr_tls::x509::DeclaredRole::EndEntity,
+                straumr_pki::x509::DeclaredRole::EndEntity,
             )
-            .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+            .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
             .unwrap(),
         )
         .unwrap();
@@ -232,9 +229,9 @@ fn drivers_tell_certificate_failures_apart() {
             &signer.public_key(),
             &validity,
             3,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
         .unwrap(),
     )
     .unwrap();
@@ -248,7 +245,7 @@ fn drivers_tell_certificate_failures_apart() {
             &CertSigner::Ecdsa(&stranger).public_key(),
             &validity,
             1,
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
         ),
     )
     .unwrap();
@@ -344,8 +341,9 @@ fn drivers_tell_certificate_failures_apart() {
 #[test]
 fn drivers_tell_platform_failures_apart() {
     use std::sync::Arc;
+    use straumr_pki::CertificateReason;
     use straumr_tls::tls::{
-        AlertDescription, CertificateReason, CertificateVerifier, PeerCertificates, VerifierError,
+        AlertDescription, CertificateVerifier, PeerCertificates, VerifierError,
     };
     struct Unknown;
     impl CertificateVerifier for Unknown {
@@ -1180,4 +1178,4 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
     });
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

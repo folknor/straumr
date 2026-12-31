@@ -29,6 +29,7 @@ native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
+straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto = { workspace = true, features = ["legacy-digests"] }
 straumr-diagnostics.workspace = true

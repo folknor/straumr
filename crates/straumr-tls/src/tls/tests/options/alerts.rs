@@ -173,7 +173,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         for good in [None, Some(staple(false))] {
             assert_eq!(
                 why(connect(strict(ca.roots()), &leaf, &key, good.clone()).0),
-                Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
+                Fault::positioned(Reason::NameMismatch, crate::tls::ChainIndex(0))
             );
             let (result, sni) = connect(exempt(ca.roots()), &leaf, &key, good);
             assert_eq!(result, Ok(()));
@@ -245,7 +245,7 @@ fn hostname_exemption_forgives_the_name_alone() {
         assert_eq!(connect(lax, &leaf, &key, None).0, Ok(()));
         assert_eq!(
             why(connect(base.to_builder(), &leaf, &key, None).0),
-            Fault::at(Reason::NameMismatch, crate::tls::ChainIndex(0))
+            Fault::positioned(Reason::NameMismatch, crate::tls::ChainIndex(0))
         );
     }
     assert!(matches!(
@@ -477,7 +477,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             why(out.client.clone()),
-            Fault::at(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
+            Fault::positioned(Reason::UnknownIssuer, crate::tls::ChainIndex(0))
         );
         assert_eq!(bystander.calls(), 0);
     }

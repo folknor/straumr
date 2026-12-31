@@ -569,7 +569,7 @@ pub enum Error {
     /// A local failure of the asynchronous driver. Maps to `internal_error`.
     Worker(crate::model::TlsWorkerFailure),
     /// The peer signed the handshake under a scheme that is refused by this
-    /// side's [`SignaturePolicy`](crate::signature_registry::SignaturePolicy).
+    /// side's [`SignaturePolicy`](straumr_pki::signature_registry::SignaturePolicy).
     /// Nothing is said about its certificate. In TLS 1.2 an ECDSA scheme
     /// stands for a hash with any curve, a different algorithm to the policy
     /// than the one with a fixed curve that TLS 1.3 knows by the same number.
@@ -768,8 +768,8 @@ impl From<super::CertificateError> for Error {
     }
 }
 
-impl From<super::pki::Fault> for Error {
-    fn from(fault: super::pki::Fault) -> Self {
+impl From<straumr_pki::CertificateError> for Error {
+    fn from(fault: straumr_pki::CertificateError) -> Self {
         Error::Certificate(fault.into())
     }
 }

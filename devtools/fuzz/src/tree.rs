@@ -8,7 +8,7 @@ use straumr_crypto::{
     der::{Oid, Reader, encode_tlv, tag},
 };
 use straumr_fuzz_engine::{Rng, edit};
-use straumr_tls::x509::oid;
+use straumr_pki::x509::oid;
 
 /// Deeper than anything that is read here.
 const DEPTH: u32 = 32;

@@ -197,9 +197,9 @@ fn every_server_key_type_round_trips_certificate_verify() {
         let scheme = key.schemes(version, pk, &policy)[0];
         assert_eq!(scheme, *want_scheme, "scheme for {want_scheme:?}");
         let sig = key.sign(version, scheme, &content, Some(&mut rng)).unwrap();
-        let algo = find_by_tls_scheme(version, Use::Handshake, scheme).expect("scheme in registry");
+        let algo = find_by_tls_scheme(version, Use::Proof, scheme).expect("scheme in registry");
         assert!(
-            policy.permits_name(Use::Handshake, algo, pk),
+            policy.permits_name(Use::Proof, algo, pk),
             "the policy must permit {algo}"
         );
         verify_signature(
@@ -294,7 +294,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
     ] {
         for v in [TLS12, TLS13] {
             for (scheme, pk) in [(rsae, &rsae_key), (pss, &pss_for(hash))] {
-                let id = find_by_tls_scheme(v, Use::Handshake, scheme).unwrap();
+                let id = find_by_tls_scheme(v, Use::Proof, scheme).unwrap();
                 assert_eq!(
                     id.with_key(pk).unwrap().algorithm(),
                     straumr_crypto::signature::SignatureAlgorithm::rsa_pss(hash)
@@ -302,9 +302,9 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
             }
         }
         for (s, key, other) in [(rsae, &rsae_key, &pss_any), (pss, &pss_any, &rsae_key)] {
-            let algo = find_by_tls_scheme(TLS13, Use::Handshake, s).unwrap();
-            assert!(policy.permits_name(Use::Handshake, algo, key), "{algo}");
-            assert!(!policy.permits_name(Use::Handshake, algo, other), "{algo}");
+            let algo = find_by_tls_scheme(TLS13, Use::Proof, s).unwrap();
+            assert!(policy.permits_name(Use::Proof, algo, key), "{algo}");
+            assert!(!policy.permits_name(Use::Proof, algo, other), "{algo}");
         }
         // One PSS signature serves both code points; the key form decides.
         let sig = sign_in_tls12(&rsa, rsae, &content, &mut rng).unwrap();
@@ -440,18 +440,18 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
         .unwrap();
     }
     assert_eq!(
-        find_by_tls_scheme(TLS13, Use::Handshake, SignatureScheme::ED25519),
+        find_by_tls_scheme(TLS13, Use::Proof, SignatureScheme::ED25519),
         None
     );
     let scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     assert_eq!(
-        find_by_tls_scheme(TLS13, Use::Handshake, scheme)
+        find_by_tls_scheme(TLS13, Use::Proof, scheme)
             .unwrap()
             .curve(),
         Some(CurveId::P256)
     );
     assert_eq!(
-        find_by_tls_scheme(TLS12, Use::Handshake, scheme)
+        find_by_tls_scheme(TLS12, Use::Proof, scheme)
             .unwrap()
             .curve(),
         None
@@ -575,7 +575,7 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
         |mask, len| straumr_crypto::rsa::PssParams::new(HashId::Sha256, mask, len).minimum();
     let accepts = |params| {
         policy.permits_name(
-            Use::Handshake,
+            Use::Proof,
             AlgorithmId::PssPssSha256,
             &AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Restricted(params)),
         )
@@ -700,7 +700,7 @@ fn tls12_skips_schemes_a_small_key_cannot_sign() {
     );
     assert_eq!(choose(&small, &s(&[0x0804, 0x0601])), None);
     let small_cert = straumr_crypto::der::pem_decode(
-        include_str!("../../../../testdata/rsa512_selfsigned_cert.pem"),
+        include_str!("../../../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem"),
         "CERTIFICATE",
     )
     .unwrap();

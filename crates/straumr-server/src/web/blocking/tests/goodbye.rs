@@ -5,10 +5,11 @@ use super::*;
 use crate::tls::{Acceptor, Identity};
 use std::cell::Cell;
 use straumr_base::time::Timeout;
+use straumr_pki::RootCertStore;
 use straumr_test_support::{Connection as Ends, patience, watched};
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
+    tls::{ClientConfig, ClientPolicy, Connection as Tls, Trust},
 };
 use straumr_ws::{Connection, Error, Keepalive, WsError, blocking::WebSocket};
 

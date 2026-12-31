@@ -7,12 +7,12 @@ mod tests {
     use straumr_diagnostics::{Event, EventSubject, Level};
     use straumr_http::model::HttpConnectionEnd;
     use straumr_http::model::{HttpFailure, HttpRetiredProtocol, HttpRetirement};
+    use straumr_pki::CertificateRejection;
     use straumr_proxy::model::{ProxyLookupFailure, ProxyOriginTlsFailure, ProxyRouteFailure};
     use straumr_proxy::model::{ProxyRoute, ProxyScheme};
     use straumr_server::FailureCause;
     use straumr_server::model::ServerConnection;
     use straumr_tls::model::{TlsCause, TlsFailure, TlsRole};
-    use straumr_tls::tls::CertificateRejection;
     use straumr_tls::tls::Negotiated;
 
     fn client(id: usize) -> ClientConnection {

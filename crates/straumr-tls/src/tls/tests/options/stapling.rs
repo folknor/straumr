@@ -186,12 +186,12 @@ fn an_unreadable_stapled_crl_is_refused() {
 fn an_undated_stapled_crl_vouches_for_nobody() {
     let s = Stapling::new(b"undated-crl-ca");
     let undetermined = || {
-        Fault::at(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips([(
-            crate::model::TlsCrl::Stapled,
-            crate::model::CrlRejection::MissingNextUpdate,
+        Fault::positioned(Reason::RevocationUndetermined, crate::tls::ChainIndex(0)).with_skips([(
+            straumr_pki::model::PkiCrl::Stapled,
+            straumr_pki::model::CrlRejection::MissingNextUpdate,
         )])
     };
-    let revoked = || Fault::at(Reason::Revoked, crate::tls::ChainIndex(0));
+    let revoked = || Fault::positioned(Reason::Revoked, crate::tls::ChainIndex(0));
     for (stapled, own, expected) in [
         (s.undated_crl(9), None, Some(undetermined())),
         (s.undated_crl(9), Some(s.crl(9)), None),

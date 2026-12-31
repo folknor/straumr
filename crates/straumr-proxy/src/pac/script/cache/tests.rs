@@ -545,7 +545,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
                 Connection::from_tls(
                     straumr_http::TlsPeer::Origin,
                     Io::other(straumr_tls::tls::Error::Certificate(
-                        straumr_tls::tls::CertificateReason::Expired.into(),
+                        straumr_pki::CertificateReason::Expired.into(),
                     )),
                 )
                 .into(),

@@ -27,6 +27,7 @@ blocking = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/socket", 
 tokio = ["dep:straumr-http-core", "straumr-host/dns", "straumr-host/tokio-socket","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
+straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-diagnostics.workspace = true
 straumr-host.workspace = true

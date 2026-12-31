@@ -10,6 +10,7 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_pki::x509::{Certificate, Time, Validity};
 use straumr_server::model::{ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
 use straumr_server::telemetry::Event;
 use straumr_server::{
@@ -21,10 +22,7 @@ use straumr_server::{
 };
 use straumr_test_support::process_events;
 use straumr_test_support::{HandClock, Peer, patience};
-use straumr_tls::{
-    tls::ServerPolicy,
-    x509::{Certificate, Time, Validity},
-};
+use straumr_tls::tls::ServerPolicy;
 
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
     process_events::snapshot()

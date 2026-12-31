@@ -4,11 +4,12 @@ use super::*;
 /// no way to ask it.
 #[test]
 fn a_local_signer_serves_every_listener() {
-    use straumr_tls::{tls::LocalSigner, x509::Certificate};
+    use straumr_pki::x509::Certificate;
+    use straumr_tls::tls::LocalSigner;
     let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(
         &validity,
-        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
     )
     .unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
@@ -136,11 +137,11 @@ fn device(
     Identity,
     mpsc::Receiver<DeviceEvent>,
 ) {
-    use straumr_tls::x509::Certificate;
+    use straumr_pki::x509::Certificate;
     let validity = straumr_test_tls::validity();
     let (leaf, key) = Certificate::loopback_server(
         &validity,
-        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
     )
     .unwrap();
     let id = Identity::from_pem(&leaf.to_pem(), &key.to_pkcs8_pem()).unwrap();
@@ -290,7 +291,7 @@ fn a_device_takes_over_while_the_server_runs() {
 fn a_staple_is_renewed_under_the_same_device() {
     use straumr_base::entropy::OsRng;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    use straumr_tls::x509::{CertSigner, Time};
+    use straumr_pki::x509::{CertSigner, Time};
     // Nobody here checks who has signed the response.
     let key = EcdsaPrivateKey::try_generate(CurveId::P384, &mut OsRng).unwrap();
     for kind in ALL {
@@ -306,7 +307,7 @@ fn a_staple_is_renewed_under_the_same_device() {
             assert_eq!(
                 shown
                     .peer_certificates()
-                    .map(straumr_tls::tls::CertChain::as_slice),
+                    .map(straumr_pki::CertChain::as_slice),
                 Some(
                     straumr_tls::tls::Identity::from(id.clone())
                         .chain()
@@ -314,7 +315,7 @@ fn a_staple_is_renewed_under_the_same_device() {
                 )
             );
             shown
-                .peer_ocsp_response(straumr_tls::tls::OcspIndex(0))
+                .peer_ocsp_response(straumr_pki::OcspIndex(0))
                 .map(<[u8]>::to_vec)
         };
         assert_eq!(stapled(), None);
@@ -326,17 +327,17 @@ fn a_staple_is_renewed_under_the_same_device() {
             let ca = Issuer::self_signed(
                 signer,
                 Profile::new(
-                    &straumr_tls::x509::DistinguishedName::common_name("status"),
+                    &straumr_pki::x509::DistinguishedName::common_name("status"),
                     &signer.public_key(),
                     &straumr_test_tls::validity(),
                     1,
-                    straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+                    straumr_pki::x509::DeclaredRole::Ca { path_len: None },
                 ),
             )
             .unwrap();
             let response = Issuer::from_certificate(&ca, signer)
                 .unwrap()
-                .ocsp(&ca, straumr_tls::x509::OcspCertStatus::Good, from, None)
+                .ocsp(&ca, straumr_pki::x509::OcspCertStatus::Good, from, None)
                 .unwrap()
                 .sign()
                 .unwrap();
@@ -358,8 +359,8 @@ fn new_crls_count_for_clients_that_come_later() {
         ec::{CurveId, EcdsaPrivateKey},
         keys::AnyPublicKey,
     };
-    use straumr_tls::{
-        tls::CrlStore,
+    use straumr_pki::{
+        CrlStore,
         x509::{CertSigner, DistinguishedName},
     };
     let validity = straumr_test_tls::validity();
@@ -375,7 +376,7 @@ fn new_crls_count_for_clients_that_come_later() {
             &ca_signer.public_key(),
             &validity,
             1,
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
         ),
     );
     let ca = ca.unwrap();
@@ -386,9 +387,9 @@ fn new_crls_count_for_clients_that_come_later() {
             &AnyPublicKey::Ecdsa(client_key.public_key()),
             &validity,
             2,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts(["client"]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts(["client"]).unwrap())
         .unwrap(),
     );
     let own = straumr_tls::tls::Identity::new(
@@ -437,4 +438,4 @@ fn new_crls_count_for_clients_that_come_later() {
     }
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

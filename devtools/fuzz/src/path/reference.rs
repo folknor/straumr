@@ -14,7 +14,7 @@ use straumr_crypto::{
     der::{Oid, Reader, integer_magnitude, tag},
     keys::AnyPublicKey,
 };
-use straumr_tls::{
+use straumr_pki::{
     signature_registry::{SignaturePolicy, Use},
     x509::{Certificate, Extension, Time, oid},
 };
@@ -756,7 +756,7 @@ impl Path<'_> {
             anchors && !leaf.ca
         };
         let role = Verdict::all(of_issuers)
-            .min(leaf.sound(Use::Handshake, now))
+            .min(leaf.sound(Use::Proof, now))
             .min(Verdict::of(profile && place && anchor.serves(true)));
 
         // For each that limits the path, those that count below it.

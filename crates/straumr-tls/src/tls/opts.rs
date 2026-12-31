@@ -163,7 +163,7 @@ impl EngineIdentity {
             signing,
             chain: identity.chain().clone(),
             key: Arc::clone(identity.key()),
-            needed: identity.shown().schemes(),
+            needed: super::shown::schemes(identity.shown()),
             #[cfg(test)]
             leaf: identity.leaf_key().cloned(),
             #[cfg(not(test))]
@@ -243,7 +243,7 @@ impl EngineIdentity {
         let leaf = &self.leaf;
         // Only TLS 1.3 waits for one. Whether the policy permits it was settled when the
         // scheme was chosen. The message has 16 bits for the length.
-        let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
+        let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Proof, scheme)
             .and_then(|algorithm| algorithm.with_key(leaf))
             .filter(|_| u16::try_from(signature.0.len()).is_ok())
             .ok_or(Error::OwnSignatureInvalid)?;

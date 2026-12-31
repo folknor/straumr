@@ -111,7 +111,8 @@ fn serve_tunnel(mut tls: TlsStream<impl Read + Write>) {
 /// Two handshakes over one socket, and each is told of by its name and port.
 #[test]
 fn ureq_goes_through_a_proxy_over_tls() {
-    use straumr_tls::{tls::SigningKey, x509::Certificate};
+    use straumr_pki::x509::Certificate;
+    use straumr_tls::tls::SigningKey;
     let validity = straumr_test_tls::validity();
     // The proxy is 127.0.0.1, which every loopback certificate names.
     let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
@@ -196,7 +197,7 @@ fn ureq_forwards_nothing_to_a_proxy_that_is_not_trusted() {
     let refusal = tls_error(&error).and_then(TlsError::certificate);
     assert_eq!(
         refusal.expect("a refusal").reason(),
-        &straumr_tls::tls::CertificateReason::SelfSigned
+        &straumr_pki::CertificateReason::SelfSigned
     );
     assert!(seen.lock().unwrap().is_empty());
 }

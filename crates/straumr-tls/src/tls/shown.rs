@@ -1,204 +1,15 @@
-//! What a certificate chain of our own shows of who signed it, worked out once for every
-//! configuration and connection that uses it.
-
-use super::{IdentityIndex, codec::SignatureScheme};
-use crate::signature_registry::SignaturePolicy;
-use crate::tls::pki::profile::CaRole;
-use crate::x509::cert::{AdmissionError, CertificateRef};
-#[cfg(test)]
-use crate::x509::{Certificate, Error};
-use crate::x509::{KeptAlgorithm, SignatureAlgorithmIdentifier};
+use super::codec::SignatureScheme;
 use alloc::vec::Vec;
-use straumr_crypto::keys::AnyPublicKey;
-
-/// One certificate, as far as it can be read. What cannot is `None`: peers can know more
-/// than this crate does.
-#[derive(Clone)]
-struct Link {
-    algorithm: KeptAlgorithm,
-    /// Without a floor for its size. That is for a policy to judge.
-    key: AnyPublicKey,
-    /// An issuer that verifiers accept as one.
-    authority: bool,
-    /// By its own key. The names alone do not say that: a certificate for the next key of an
-    /// authority has the same two.
-    self_signed: bool,
-    /// The places of those whose key made the signature.
-    signers: Vec<IdentityIndex>,
+use straumr_pki::local::ShownChain;
+pub fn schemes(chain: &ShownChain) -> Option<Vec<SignatureScheme>> {
+    let mut needed = chain.signatures(crate::signature_registry::tls12_names)?;
+    needed.sort_unstable_by_key(|scheme| scheme.codepoint());
+    needed.dedup();
+    Some(needed)
 }
-
-impl Link {
-    /// Of the signature on it.
-    fn algorithm(&self) -> SignatureAlgorithmIdentifier<'_> {
-        self.algorithm.get()
-    }
-}
-
-/// Reads each certificate of a chain of our own strictly, and keeps why one cannot be read.
-/// Whoever makes an identity does this once and takes everything from it.
-pub(crate) fn read_chain(chain: &[Vec<u8>]) -> Vec<Result<CertificateRef<'_>, AdmissionError>> {
-    chain
-        .iter()
-        .map(|der| CertificateRef::identity(der))
-        .collect()
-}
-
-pub(crate) struct ShownChain(Vec<Option<Link>>);
-
-impl ShownChain {
-    /// What [`read_chain`] made of the chain, with every certificate in its place.
-    pub(crate) fn of(
-        certs: &[Result<CertificateRef<'_>, AdmissionError>],
-    ) -> Result<Self, super::IdentityError> {
-        Self::with_limit(certs, super::limits::MAX_OWN_LINK_CHECKS)
-    }
-
-    fn with_limit(
-        certs: &[Result<CertificateRef<'_>, AdmissionError>],
-        maximum: usize,
-    ) -> Result<Self, super::IdentityError> {
-        use alloc::collections::BTreeMap;
-        let mut subjects = BTreeMap::<crate::x509::NameRef<'_>, Vec<IdentityIndex>>::new();
-        let mut first = BTreeMap::new();
-        for (at, cert) in certs.iter().enumerate() {
-            let at = IdentityIndex(at);
-            if let Ok(cert) = cert
-                && *first.entry(cert.fields.der).or_insert(at) == at
-            {
-                subjects
-                    .entry(cert.fields.subject_der())
-                    .or_default()
-                    .push(at);
-            }
-        }
-        let mut links: Vec<Option<Link>> = Vec::with_capacity(certs.len());
-        let mut remaining = maximum;
-        for (at, cert) in certs.iter().enumerate() {
-            let at = IdentityIndex(at);
-            let Ok(cert) = cert else {
-                links.push(None);
-                continue;
-            };
-            let fields = &cert.fields;
-            // Identical certificates have the same signers and authority.
-            // Keep each position, checking only the first copy in either role.
-            let original = first[fields.der];
-            if at != original {
-                links.push(links[original.0].clone());
-                continue;
-            }
-            let mut signers = Vec::new();
-            for &by in subjects.get(&fields.issuer_der()).into_iter().flatten() {
-                remaining = remaining
-                    .checked_sub(1)
-                    .ok_or(super::IdentityError::Links { maximum })?;
-                if certs[by.0]
-                    .as_ref()
-                    .is_ok_and(|issuer| fields.verify_signature_with(&issuer.key).is_ok())
-                {
-                    signers.push(by);
-                }
-            }
-            let issues = |role: CaRole| role.permits(fields.constraints.status, fields.usage);
-            links.push(Some(Link {
-                algorithm: fields.signed.algorithm().keep(),
-                key: cert.key.clone(),
-                authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
-                self_signed: signers.contains(&at),
-                signers,
-            }));
-        }
-        Ok(Self(links))
-    }
-
-    /// Such a signature vouches for nothing, and nobody relies on it.
-    pub(crate) fn is_self_signed(&self, at: IdentityIndex) -> bool {
-        self.link(at).is_some_and(|link| link.self_signed)
-    }
-
-    fn link(&self, at: IdentityIndex) -> Option<&Link> {
-        self.0.get(at.0)?.as_ref()
-    }
-
-    /// The certificate whose signature `policy` forbids, if every path from the leaf comes to
-    /// one.
-    ///
-    /// Only pairs of a certificate and its issuer are judged, and only if both are here. An
-    /// issuer that is left out, or that this crate cannot read, says nothing: peers can have
-    /// it, trust the certificate below it as itself, or know its algorithm. One that is no
-    /// authority is no way out, since no verifier goes over it. A loop leads nowhere and is
-    /// no way out either, but if nothing in it is forbidden, neither is the chain: that no
-    /// verifier gets anywhere with it is not for a policy to say.
-    pub(crate) fn forbidden_by(&self, policy: &SignaturePolicy) -> Option<IdentityIndex> {
-        let mut forbidden = None;
-        let mut paths = alloc::vec![IdentityIndex(0)];
-        let mut visited = alloc::vec![false; self.0.len()];
-        *visited.first_mut()? = true;
-        let mut next = 0;
-        while let Some(&at) = paths.get(next) {
-            next += 1;
-            let link = self.link(at)?;
-            let mut issuers = link
-                .signers
-                .iter()
-                .filter_map(|&by| Some((by, self.link(by).filter(|issuer| issuer.authority)?)))
-                .peekable();
-            if link.self_signed || issuers.peek().is_none() {
-                return None;
-            }
-            for (by, issuer) in issuers {
-                let verdict = policy.check_chain_signature(&issuer.key, &link.algorithm());
-                if verdict.is_err() {
-                    forbidden.get_or_insert(at);
-                } else if !core::mem::replace(&mut visited[by.0], true) {
-                    paths.push(by);
-                }
-            }
-        }
-        forbidden
-    }
-
-    /// The schemes that a TLS 1.2 server has to list for the signatures on these
-    /// certificates (RFC 5246 §7.4.4). `None` if one cannot be read as a whole or named:
-    /// its outer algorithm alone could name one that it does not have inside.
-    pub(crate) fn schemes(&self) -> Option<Vec<SignatureScheme>> {
-        let mut needed = Vec::new();
-        for link in &self.0 {
-            let link = link.as_ref()?;
-            if link.self_signed {
-                continue;
-            }
-            // Disclose the chain only if the peer accepts every possible
-            // authority form. A non-authority namesake cannot narrow the
-            // conservative list used when the issuer was omitted.
-            let mut known = false;
-            for issuer in link
-                .signers
-                .iter()
-                .filter_map(|&by| self.link(by))
-                .filter(|issuer| issuer.authority)
-            {
-                known = true;
-                needed.extend(crate::signature_registry::tls12_names(
-                    &link.algorithm(),
-                    Some(&issuer.key),
-                )?);
-            }
-            if !known {
-                needed.extend(crate::signature_registry::tls12_names(
-                    &link.algorithm(),
-                    None,
-                )?);
-            }
-        }
-        needed.sort_unstable_by_key(|scheme| scheme.codepoint());
-        needed.dedup();
-        Some(needed)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::IdentityIndex;
     use super::*;
     use crate::test_dates::validity;
     use crate::tls::{
@@ -208,6 +19,7 @@ mod tests {
     use crate::x509::cert::{build_tbs_raw, legacy_extensions};
     use crate::x509::extension::{basic_constraints, key_usage};
     use crate::x509::{CertSigner, DistinguishedName, Extension, KeyUsageBits};
+    use crate::x509::{Certificate, Error};
     use alloc::vec;
     use straumr_crypto::algorithm_oid;
     use straumr_crypto::der::{
@@ -284,23 +96,9 @@ mod tests {
         encode_sequence(&[tbs, algorithm.to_vec(), signature].concat())
     }
 
-    /// Every path has to be good to its end, or lead to where nothing is known.
     #[test]
     fn every_possible_pss_authority_must_be_acceptable() {
-        use straumr_crypto::{hash::HashId, keys::PssRestriction, rsa::PssParams};
         let key = rsa().public_key().clone();
-        let link = |key, authority, self_signed, signers| {
-            Some(Link {
-                algorithm: SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(
-                    HashId::Sha256,
-                ))
-                .keep(),
-                key,
-                authority,
-                self_signed,
-                signers,
-            })
-        };
         let rsae = SignatureScheme::RSA_PSS_RSAE_SHA256;
         let pss = SignatureScheme::RSA_PSS_PSS_SHA256;
         for (signers, expected) in [
@@ -311,22 +109,10 @@ mod tests {
             (vec![3, 1], vec![rsae]),
             (vec![2], vec![pss]),
         ] {
-            let restricted = || AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
-            let chain = ShownChain(vec![
-                link(
-                    AnyPublicKey::Rsa(key.clone()),
-                    false,
-                    false,
-                    signers.into_iter().map(IdentityIndex).collect(),
-                ),
-                link(AnyPublicKey::Rsa(key.clone()), true, true, vec![]),
-                link(restricted(), true, true, vec![]),
-                link(restricted(), false, true, vec![]),
-            ]);
-            assert_eq!(chain.schemes().unwrap(), expected);
+            let chain = ShownChain::pss_fixture(&key, signers);
+            assert_eq!(schemes(&chain).unwrap(), expected);
         }
     }
-
     #[test]
     fn duplicate_entries_share_the_link_budget() {
         let key = ecdsa(CurveId::P384, b"issuer");
@@ -338,13 +124,7 @@ mod tests {
             })],
         );
         let chain = vec![ca; super::super::limits::MAX_OWN_CERTIFICATES];
-        let parsed = read_chain(&chain);
-        assert!(matches!(
-            ShownChain::with_limit(&parsed, 0),
-            Err(IdentityError::Links { maximum: 0 })
-        ));
-        let shown = ShownChain::with_limit(&parsed, 1).unwrap();
-        assert!(shown.is_self_signed(IdentityIndex(chain.len() - 1)));
+        ShownChain::check_duplicate_budget(&chain);
     }
 
     #[test]

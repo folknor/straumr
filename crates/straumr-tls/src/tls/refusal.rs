@@ -1,6 +1,6 @@
 //! A refused certificate, and what a verifier can answer besides accepting.
 use super::error::{AlertDescription, Error};
-use super::pki::{CertificateReason, Fault};
+use super::pki::CertificateReason;
 use super::{ChainIndex, OcspIndex};
 use alloc::{boxed::Box, sync::Arc};
 use straumr_base::Shown;
@@ -13,83 +13,90 @@ use straumr_base::Shown;
 /// Two are equal if they say the same, whichever [judgement](Self::judgement) they are from.
 #[derive(Clone)]
 pub struct CertificateError {
-    detail: Arc<Detail>,
+    detail: straumr_pki::CertificateError,
+    alert: AlertDescription,
     judgement: Option<straumr_base::ids::JudgementId>,
 }
 
 impl PartialEq for CertificateError {
     fn eq(&self, other: &Self) -> bool {
-        self.detail == other.detail
+        self.alert == other.alert && self.detail.same_evidence(&other.detail)
     }
 }
 
 impl Eq for CertificateError {}
 
-#[derive(Clone, PartialEq, Eq)]
-struct Detail {
-    platform: Option<crate::PlatformCode>,
-    reason: CertificateReason,
-    skips: Option<Arc<super::CrlSkips>>,
-    position: Option<ChainIndex>,
-    ocsp_position: Option<OcspIndex>,
-    /// As chosen. What goes out is [`CertificateError::alert`].
-    alert: AlertDescription,
+impl From<straumr_pki::CertificateError> for CertificateError {
+    fn from(detail: straumr_pki::CertificateError) -> Self {
+        use AlertDescription as A;
+        use straumr_pki::Classification as C;
+        let alert = match detail.classification() {
+            C::Untrusted => A::UnknownCa,
+            C::Validity => A::CertificateExpired,
+            C::Revoked => A::CertificateRevoked,
+            C::Status => A::BadCertificateStatusResponse,
+            C::Invalid => A::BadCertificate,
+            C::Unsupported => A::UnsupportedCertificate,
+            C::Unknown => A::CertificateUnknown,
+        };
+        Self {
+            judgement: detail.judgement(),
+            detail,
+            alert,
+        }
+    }
 }
-
 impl CertificateError {
+    pub(super) fn detail(&self) -> &straumr_pki::CertificateError {
+        &self.detail
+    }
     /// A refusal for `reason`, with the alert the built-in verification sends
     /// for it and without a position.
     pub fn new(reason: CertificateReason) -> Self {
-        Fault::from(reason).into()
+        straumr_pki::CertificateError::new(reason).into()
     }
 
     /// Original platform code, also when a more specific reason is known.
     pub fn platform_code(&self) -> Option<crate::PlatformCode> {
-        self.detail.platform
+        self.detail.platform_code()
     }
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub(crate) fn with_platform_code(mut self, code: crate::PlatformCode) -> Self {
-        Arc::make_mut(&mut self.detail).platform = Some(code);
-        self
-    }
-
     /// The same refusal with another alert. The closure codes 0 and 90 cannot
     /// signal a failure, and `internal_error` is sent in their place. A verifier
     /// that chooses `internal_error` itself says that it could not check, see
     /// [`VerifierError`].
     pub fn with_alert(mut self, alert: AlertDescription) -> Self {
-        Arc::make_mut(&mut self.detail).alert = alert;
+        self.alert = alert;
         self
     }
 
     /// The same refusal about the certificate at `position`.
     pub fn at(mut self, position: ChainIndex) -> Self {
-        Arc::make_mut(&mut self.detail).position = Some(position);
+        self.detail = self.detail.at(position);
         self
     }
 
     /// The same refusal, alert and evidence, for another reason.
     pub fn with_reason(mut self, reason: CertificateReason) -> Self {
-        Arc::make_mut(&mut self.detail).reason = reason;
+        self.detail = self.detail.with_reason(reason);
         self
     }
 
     /// The same refusal over the OCSP response that came with `entry` of the
     /// chain.
     pub fn with_ocsp_position(mut self, entry: OcspIndex) -> Self {
-        Arc::make_mut(&mut self.detail).ocsp_position = Some(entry);
+        self.detail = self.detail.with_ocsp_position(entry);
         self
     }
 
     /// Which lists failed to establish status, when a CRL check was
     /// requested and none vouched for this certificate.
     pub fn crl_skips(&self) -> Option<&super::CrlSkips> {
-        self.detail.skips.as_deref()
+        self.detail.crl_skips()
     }
 
     /// Why.
     pub fn reason(&self) -> &CertificateReason {
-        &self.detail.reason
+        self.detail.reason()
     }
 
     /// Which certificate the failed check was about, counting from the leaf, 0,
@@ -102,7 +109,7 @@ impl CertificateError {
     /// trust anchor, and other certificates may be at fault too. `None` if the
     /// failure cannot be laid to a single certificate that the peer sent.
     pub fn position(&self) -> Option<ChainIndex> {
-        self.detail.position
+        self.detail.position()
     }
 
     /// The entry of the chain whose stapled OCSP response led to this, for
@@ -110,14 +117,14 @@ impl CertificateError {
     /// It differs from [`position`](Self::position) if a certificate was sent
     /// twice and the response came with the second one.
     pub fn ocsp_position(&self) -> Option<OcspIndex> {
-        self.detail.ocsp_position
+        self.detail.ocsp_position()
     }
 
     /// The alert that tells the peer. Verifiers can choose different ones for
     /// the same reason: Windows calls a wrong usage `unsupported_certificate`,
     /// the built-in verification `bad_certificate`.
     pub fn alert(&self) -> AlertDescription {
-        self.detail.alert.for_abort()
+        self.alert.for_abort()
     }
 
     /// The number that the events of `straumr-diagnostics` about the same judgement have, by
@@ -139,7 +146,7 @@ impl CertificateError {
     /// The refusal said `internal_error` itself. A closure code, which is only
     /// sent as one, does not.
     pub(crate) fn chose_internal_error(&self) -> bool {
-        self.detail.alert == AlertDescription::InternalError
+        self.alert == AlertDescription::InternalError
     }
 }
 
@@ -149,69 +156,13 @@ impl From<CertificateReason> for CertificateError {
     }
 }
 
-impl From<Fault> for CertificateError {
-    fn from(fault: Fault) -> Self {
-        use AlertDescription as A;
-        // Every certificate reason needs an explicit wire default. Verifiers
-        // may override it independently of the evidence reported locally.
-        let alert = match &fault.reason {
-            CertificateReason::UnknownIssuer | CertificateReason::SelfSigned => A::UnknownCa,
-            CertificateReason::Expired
-            | CertificateReason::NotYetValid
-            | CertificateReason::OutsideValidity => A::CertificateExpired,
-            CertificateReason::Revoked => A::CertificateRevoked,
-            CertificateReason::OcspResponse(_) => A::BadCertificateStatusResponse,
-            CertificateReason::Malformed(_)
-            | CertificateReason::InvalidSerial
-            | CertificateReason::DisallowedKey
-            | CertificateReason::P256Issuer
-            | CertificateReason::UnsupportedCritical(_)
-            | CertificateReason::RejectedIssuerCandidate(_)
-            | CertificateReason::NotCa
-            | CertificateReason::MissingKeyUsage(_)
-            | CertificateReason::ForbiddenKeyUsage(_)
-            | CertificateReason::Purpose
-            | CertificateReason::CaExtensionOnLeaf
-            | CertificateReason::ExactAnchorRequired
-            | CertificateReason::PathLen
-            | CertificateReason::NameConstraint(_)
-            | CertificateReason::Policy
-            | CertificateReason::PathDepth
-            | CertificateReason::Distrusted
-            | CertificateReason::RevocationUndetermined
-            | CertificateReason::UnsupportedAlgorithm
-            | CertificateReason::DisallowedAlgorithm
-            | CertificateReason::InvalidSignature(_)
-            | CertificateReason::Limit(_)
-            | CertificateReason::NameMismatch
-            | CertificateReason::Missing
-            | CertificateReason::StapledCrl(_)
-            | CertificateReason::Verifier { .. } => A::BadCertificate,
-        };
-        Self {
-            detail: Arc::new(Detail {
-                platform: match fault.reason {
-                    CertificateReason::Verifier { code } => code,
-                    _ => None,
-                },
-                reason: fault.reason,
-                skips: fault.skips,
-                position: fault.position,
-                ocsp_position: fault.ocsp_position,
-                alert,
-            }),
-            judgement: None,
-        }
-    }
-}
-
 impl core::fmt::Debug for CertificateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut out = f.debug_struct("CertificateError");
-        out.field("reason", &self.detail.reason)
-            .field("position", &self.detail.position)
-            .field("ocsp_position", &self.detail.ocsp_position)
-            .field("alert", &self.detail.alert);
+        out.field("reason", self.detail.reason())
+            .field("position", &self.detail.position())
+            .field("ocsp_position", &self.detail.ocsp_position())
+            .field("alert", &self.alert);
         if let Some(code) = self.platform_code() {
             out.field("platform", &code);
         }
@@ -231,7 +182,7 @@ impl core::fmt::Display for CertificateError {
         if let Some(OcspIndex(index)) = self.ocsp_position() {
             write!(f, " (OCSP entry index {index})")?;
         }
-        write!(f, ": {}", self.detail.reason)
+        write!(f, ": {}", self.detail.reason())
     }
 }
 
@@ -240,7 +191,7 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        self.detail.reason.source()
+        self.detail.reason().source()
     }
 }
 
@@ -280,6 +231,12 @@ impl VerifierError {
         cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>,
     ) -> Self {
         Self::Unavailable(VerifierUnavailable::new(cause))
+    }
+}
+
+impl From<straumr_pki::CertificateError> for VerifierError {
+    fn from(refusal: straumr_pki::CertificateError) -> Self {
+        Self::Refused(refusal.into())
     }
 }
 
@@ -590,11 +547,11 @@ pub(crate) mod expect {
     use super::*;
     pub(crate) use crate::tls::OcspCheckError;
     pub(crate) use crate::tls::pki::CertificateReason as Reason;
-    pub(crate) use crate::tls::pki::{Fault, OcspRefusal, PathLimit};
-
+    pub(crate) use straumr_pki::CertificateError as Fault;
+    pub(crate) use straumr_pki::{OcspRefusal, PathLimit};
     /// The refusal of the peer's own certificate.
     pub(crate) fn refused(reason: CertificateReason) -> Error {
-        Fault::at(reason, crate::tls::ChainIndex(0)).into()
+        Fault::positioned(reason, ChainIndex(0)).into()
     }
 
     /// The refusal over the response that came with `entry`.
@@ -603,11 +560,9 @@ pub(crate) mod expect {
         position: ChainIndex,
         entry: OcspIndex,
     ) -> Error {
-        Fault {
-            ocsp_position: Some(entry),
-            ..Fault::at(reason, position)
-        }
-        .into()
+        Fault::positioned(reason, position)
+            .with_ocsp_position(entry)
+            .into()
     }
 
     /// The refusal by a verifier that gave its alert and no more.
@@ -629,11 +584,6 @@ pub(crate) mod expect {
         let error = error.borrow();
         let refusal = error.certificate();
         let refusal = refusal.unwrap_or_else(|| panic!("no refusal: {error:?}"));
-        Fault {
-            reason: refusal.reason().clone(),
-            skips: refusal.crl_skips().cloned().map(Into::into),
-            position: refusal.position(),
-            ocsp_position: refusal.ocsp_position(),
-        }
+        refusal.detail.clone()
     }
 }

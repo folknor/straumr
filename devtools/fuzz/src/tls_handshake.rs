@@ -39,7 +39,8 @@ mod script;
 use std::sync::{Arc, LazyLock};
 
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target, edit};
-use straumr_tls::tls::{CertChain, Connection, Error, KeyLog, ProtocolFault, ProtocolVersion};
+use straumr_pki::CertChain;
+use straumr_tls::tls::{Connection, Error, KeyLog, ProtocolFault, ProtocolVersion};
 
 use self::scenarios::{CLIENT12, CLIENT13, Engine, SERVER12, SERVER13, Scenario};
 use self::script::{Change, Item, Own, Proof, Script, change};
@@ -1383,8 +1384,7 @@ impl<'a> Conversation<'a> {
         let carried = self.staple();
         if self.engine.client {
             assert_eq!(
-                self.subject
-                    .peer_ocsp_response(straumr_tls::tls::OcspIndex(0)),
+                self.subject.peer_ocsp_response(straumr_pki::OcspIndex(0)),
                 carried,
                 "the staple"
             );

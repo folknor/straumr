@@ -176,7 +176,7 @@ fn origin_certificates_and_address_overrides() {
     let mut untrusting = vec![
         other,
         TlsPolicy::with_trust(
-            straumr_tls::tls::Trust::roots(straumr_tls::tls::RootCertStore::mozilla()).unwrap(),
+            straumr_tls::tls::Trust::roots(straumr_pki::RootCertStore::mozilla()).unwrap(),
         ),
     ];
     // The default also wants the installed roots where `native-roots` is on. Windows

@@ -10,10 +10,13 @@ use straumr_crypto::{
     hash::{Sha256, sha256},
     mldsa::{ParameterSet, PrivateKey},
 };
-use straumr_tls::{
-    tls::{ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Trust},
-    tls::{Identity, RootCertStore, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey},
+use straumr_pki::{
+    RootCertStore,
     x509::{CertSigner, DistinguishedName, Time},
+};
+use straumr_tls::tls::{
+    ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, Error, Identity,
+    ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey, Trust,
 };
 
 pub const HOST: &str = "tls.example";
@@ -69,7 +72,7 @@ impl Party {
                 &signer.public_key(),
                 &validity(),
                 1,
-                straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+                straumr_pki::x509::DeclaredRole::Ca { path_len: None },
             ),
         )
         .unwrap();
@@ -84,12 +87,12 @@ impl Party {
                     &validity(),
                     serial,
                     if is_ca {
-                        straumr_tls::x509::DeclaredRole::Ca { path_len: None }
+                        straumr_pki::x509::DeclaredRole::Ca { path_len: None }
                     } else {
-                        straumr_tls::x509::DeclaredRole::EndEntity
+                        straumr_pki::x509::DeclaredRole::EndEntity
                     },
                 )
-                .with_names(&straumr_tls::x509::GeneralName::hosts(names).unwrap())
+                .with_names(&straumr_pki::x509::GeneralName::hosts(names).unwrap())
                 .unwrap(),
             )
             .unwrap()
@@ -168,4 +171,4 @@ fn flight(from: &mut Connection, to: &mut Connection) -> Result<usize, Error> {
     Ok(wire.len())
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

@@ -32,7 +32,8 @@ use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_diagnostics::EventRef;
-use straumr_tls::signature_registry::{Use, find_by_tls_scheme};
+use straumr_pki::signature_registry::Use;
+use straumr_tls::signature_registry::find_by_tls_scheme;
 use straumr_tls::tls::{
     HandshakeSigner as _, LocalSigner, ProtocolVersion, SignProgress, SigningKey,
 };
@@ -294,7 +295,7 @@ pub(super) fn signature(args: &mut Args, report: &mut Report, markers: &Markers)
             signing.scheme.codepoint()
         ));
     }
-    let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, signing.scheme)
+    let algorithm = find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Proof, signing.scheme)
         .ok_or("the scheme is not in the registry")?;
     let verify = |i: u64, signature: &[u8]| {
         algorithm

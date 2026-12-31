@@ -14,12 +14,12 @@ use std::hint::black_box;
 use std::sync::{Arc, Mutex, PoisonError};
 use straumr_bench::figure::field;
 use straumr_crypto::keys::AnyPrivateKey;
+use straumr_pki::x509::{Certificate, Time};
+use straumr_pki::{CertificatePolicy, CertificateReason, IssuerPolicy, OcspIndex, RootCertStore};
 use straumr_tls::tls::{
-    CertificateError, CertificatePolicy, CertificateReason, CertificateVerifier, ClientConfig,
-    ClientPolicy, Connection, Error, Identity, IssuerPolicy, OcspIndex, PeerCertificates,
-    RootCertStore, ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
+    CertificateError, CertificateVerifier, ClientConfig, ClientPolicy, Connection, Error, Identity,
+    PeerCertificates, ServerConfig, ServerIdentity, ServerPolicy, SigningKey, Trust, VerifierError,
 };
-use straumr_tls::x509::{Certificate, Time};
 
 pub fn verify(args: &mut Args, report: &mut Report, markers: &'static Markers) -> Outcome {
     let phases = Phases::start(markers);

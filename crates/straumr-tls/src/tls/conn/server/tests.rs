@@ -800,7 +800,7 @@ fn tls13_mtls_rejects_expired_client_cert() {
     let raw = encode_client_certificate_13(&cert_der);
     assert_eq!(
         why(s.handle_handshake_for_test(&raw)),
-        Fault::at(Reason::Expired, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::Expired, crate::tls::ChainIndex(0))
     );
 }
 

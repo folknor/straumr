@@ -414,8 +414,9 @@ async fn a_client_that_is_behind_gets_no_new_time_for_each_small_write() {
 async fn a_tls_client_that_has_taken_everything_has_the_time_anew() {
     use crate::tls::{Acceptor, AsyncStream, Identity};
     use std::{task::Waker, time::Duration};
+    use straumr_pki::RootCertStore;
     use straumr_test_support::Connection;
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let clock = straumr_test_support::HandClock::new();
     let second = Duration::from_secs(1);

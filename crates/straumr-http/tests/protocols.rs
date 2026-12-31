@@ -12,9 +12,10 @@ use std::{
     thread,
 };
 use straumr_http::*;
+use straumr_pki::RootCertStore;
 use straumr_test_support::{Peer, next_head as head, patience};
 use straumr_test_tls::ServerCertificate;
-use straumr_tls::tls::{Connection, RootCertStore, ServerConfig, ServerPolicy, Trust};
+use straumr_tls::tls::{Connection, ServerConfig, ServerPolicy, Trust};
 
 const OFFER: [&[u8]; 2] = [b"h2", b"http/1.1"];
 

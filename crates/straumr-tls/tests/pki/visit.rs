@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 use straumr_base::time::{Deadline, Reading, Remaining};
-use straumr_tls::tls::{Error, ReferenceName};
+use straumr_pki::ReferenceName;
+use straumr_tls::tls::Error;
 
 const VISIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_BYTES: usize = 256 * 1024;

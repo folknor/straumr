@@ -1,7 +1,6 @@
 use super::*;
-use straumr_tls::tls::{
-    AlertDescription as Alert, CertificateReason as Reason, Error as TlsError, VerifierUnavailable,
-};
+use straumr_pki::CertificateReason as Reason;
+use straumr_tls::tls::{AlertDescription as Alert, Error as TlsError, VerifierUnavailable};
 
 /// The payload of its panic can do the same, and stays here too.
 #[test]

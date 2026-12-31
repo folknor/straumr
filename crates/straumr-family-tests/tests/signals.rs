@@ -22,11 +22,12 @@ use std::{
 };
 use straumr_base::time::Deadline;
 use straumr_host::TimedSocket;
+use straumr_pki::RootCertStore;
 use straumr_server::tls::Acceptor;
 use straumr_test_support::{Peer, eventually, patience};
 use straumr_tls::{
     TlsStream,
-    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust},
+    tls::{ClientConfig, ClientPolicy, Connection, Trust},
 };
 use straumr_ws::{ClientHandshake, Keepalive, NonZeroDuration, WsError, blocking};
 

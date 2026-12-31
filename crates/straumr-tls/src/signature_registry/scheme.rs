@@ -1,7 +1,6 @@
 //! What the signature schemes of TLS stand for, in each version, for what is offered and for
 //! what is checked alike.
 
-use super::algorithm::{AlgorithmId, Binding, RsaForm};
 use super::{Use, find_by_oid};
 use crate::tls::ProtocolVersion;
 use crate::tls::codec::SignatureScheme;
@@ -10,6 +9,7 @@ use straumr_crypto::hash::HashId;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::ParameterSet;
 use straumr_crypto::rsa::PssParams;
+use straumr_pki::signature_registry::algorithm::{AlgorithmId, Binding, RsaForm};
 
 /// The schemes this crate can verify, in the order they are offered. An RSA key also signs in
 /// this order.
@@ -105,7 +105,7 @@ impl Defined {
     }
 
     const fn overlaps(self, other: Self) -> bool {
-        let uses = [Use::Handshake, Use::Chain];
+        let uses = [Use::Proof, Use::Chain];
         let mut at = 0;
         while at < uses.len() {
             if self.holds(ProtocolVersion::TLSv1_2, uses[at])
@@ -239,17 +239,15 @@ const _: () = {
     }
 };
 
-impl AlgorithmId {
-    /// The scheme that stands for this in `version`, or `None` if there is none.
-    pub(crate) fn tls_scheme(
-        self,
-        version: ProtocolVersion,
-        usage: Use,
-    ) -> Option<SignatureScheme> {
-        let scheme =
-            scheme(self).filter(|scheme| scheme.offered && scheme.defined.holds(version, usage))?;
-        Some(scheme.code)
-    }
+/// The scheme that stands for this in `version`, or `None` if there is none.
+pub(crate) fn tls_scheme(
+    id: AlgorithmId,
+    version: ProtocolVersion,
+    usage: Use,
+) -> Option<SignatureScheme> {
+    let scheme =
+        scheme(id).filter(|scheme| scheme.offered && scheme.defined.holds(version, usage))?;
+    Some(scheme.code)
 }
 
 /// The algorithm that a TLS signature scheme stands for in `version`, or `None`
@@ -266,7 +264,7 @@ pub fn find_by_tls_scheme(
     scheme: SignatureScheme,
 ) -> Option<AlgorithmId> {
     let mut all = AlgorithmId::ALL.iter().copied();
-    all.find(|id| id.tls_scheme(version, usage) == Some(scheme))
+    all.find(|id| tls_scheme(*id, version, usage) == Some(scheme))
 }
 
 /// Kinds of schemes, whether the version at hand defines them or not. One that nothing here

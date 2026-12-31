@@ -32,7 +32,8 @@ fn accepted_over(
     ends: Ends,
     version: straumr_tls::tls::ProtocolVersion,
 ) -> (Stream, TlsStream<Tap>) {
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+    use straumr_pki::RootCertStore;
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
@@ -381,7 +382,8 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
 #[cfg(feature = "web")]
 #[test]
 fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, RootCertStore, Trust};
+    use straumr_pki::RootCertStore;
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, ProtocolVersion, Trust};
     /// What each look is given, and is not to wait for.
     const LOOK_TIME: Duration = Duration::from_secs(10);
     let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
@@ -467,8 +469,9 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
 /// Whichever of the two clocks stands still, or is far from the other.
 #[test]
 fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
+    use straumr_pki::RootCertStore;
     use straumr_test_support::{HandClock, eventually, patience, watched};
-    use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
+    use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
     const HOUR: Duration = Duration::from_secs(3600);
     const SHORT: Duration = Duration::from_millis(20);
     watched(patience(), || {

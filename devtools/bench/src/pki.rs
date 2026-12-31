@@ -39,11 +39,13 @@ use std::path::Path;
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
 use straumr_crypto::rsa::RsaPrivateKey;
-use straumr_tls::tls::{
-    CertificateError, CertificatePolicy, CertificateReason, ClientPolicy, CrlStore, IssuerPolicy,
-    ReferenceName, RootCertStore, VerifiedPath,
+use straumr_pki::CertificateError;
+use straumr_pki::x509::{Certificate, CertificateRevocationList, Time};
+use straumr_pki::{
+    CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, ReferenceName, RootCertStore,
+    VerifiedPath,
 };
-use straumr_tls::x509::{Certificate, CertificateRevocationList, Time};
+use straumr_tls::tls::ClientPolicy;
 
 /// The load fixtures include a P-256 issuer. Keep runs comparable across
 /// changes to the TLS default while preserving each driver's version choices.
@@ -348,7 +350,7 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
 
 /// The entries `der` lists, refusing a CRL whose entries do not decode.
 fn crl_entries(der: &[u8], path: &Path) -> Result<usize, Failure> {
-    let refused = |e: straumr_tls::x509::CrlError| format!("{}: {e:?}", path.display());
+    let refused = |e: straumr_pki::x509::CrlError| format!("{}: {e:?}", path.display());
     let crl = CertificateRevocationList::from_der(der.to_vec()).map_err(refused)?;
     Ok(crl.entries().len())
 }

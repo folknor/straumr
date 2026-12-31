@@ -7,11 +7,11 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
+use straumr_pki::CertificateRejection;
 use straumr_test_support::process_events;
 use straumr_test_support::{eventually_async, patience, watched};
 use straumr_tls::model::{TlsRole, TlsVerifierLimit};
 use straumr_tls::telemetry::Event;
-use straumr_tls::tls::CertificateRejection;
 use straumr_tls::{
     TlsStream, VerifierLimit,
     tls::{
@@ -82,7 +82,7 @@ impl CertificateVerifier for Anyone {
 
 struct Ends {
     own: Identity,
-    roots: straumr_tls::tls::RootCertStore,
+    roots: straumr_pki::RootCertStore,
     version: ProtocolVersion,
 }
 impl Ends {

@@ -72,7 +72,7 @@ impl From<PeerCheckError> for crate::tls::VerifierError {
 /// [`VerifierError::Unavailable`]: crate::tls::VerifierError::Unavailable
 pub trait CertificateVerifier: Send + Sync {
     /// Checks `peer`. An [`AlertDescription`](crate::tls::AlertDescription) or a
-    /// [`CertificateReason`](crate::tls::CertificateReason) converts into a refusal,
+    /// [`CertificateReason`](straumr_pki::CertificateReason) converts into a refusal,
     /// and `?` passes on what
     /// [`verify_with`](PeerCertificates::verify_with) found.
     ///
@@ -254,7 +254,7 @@ impl<'a> PeerCertificates<'a> {
     ///
     /// A stapled CRL counts beside those of `policy`. One that cannot be read
     /// fails a check that nothing else fails, with
-    /// [`CertificateReason::StapledCrl`](crate::tls::CertificateReason::StapledCrl). Nothing
+    /// [`CertificateReason::StapledCrl`](straumr_pki::CertificateReason::StapledCrl). Nothing
     /// here requires the server to staple one: an issuer that neither it nor
     /// `policy` has a CRL of is not checked for revocation.
     ///
@@ -269,31 +269,19 @@ impl<'a> PeerCertificates<'a> {
         &self,
         policy: &crate::tls::CertificatePolicy,
     ) -> Result<crate::tls::VerifiedPath, PeerCheckError> {
-        let (trust, chain) = (policy.trust(), self.chain.as_slice());
+        let trust = policy.trust();
         match self.role {
-            PeerRole::Client(time) => self.judgement.certificate(
-                crate::tls::pki::verify_client(&trust, chain, time, self.judgement)
-                    .map(|(_, path)| path),
+            PeerRole::Client(time) => trust.client(self.chain, time, self.judgement),
+            PeerRole::Server(server) => trust.server(
+                self.chain,
+                server.crl,
+                server.name.ok_or(PeerCheckError::MissingServerName)?,
+                server.check,
+                server.time.ok_or(PeerCheckError::NoVerificationTime)?,
+                self.judgement,
             ),
-            PeerRole::Server(server) => {
-                let name = server.name.ok_or(PeerCheckError::MissingServerName)?;
-                let time = server.time.ok_or(PeerCheckError::NoVerificationTime)?;
-                self.judgement.certificate(
-                    crate::tls::pki::Presentation::peer(self.chain)
-                        .and_then(|sent| {
-                            crate::tls::pki::verify_server(
-                                &trust,
-                                &sent,
-                                server.crl,
-                                crate::tls::pki::ServerIdentityCheck::Named(name, server.check),
-                                time,
-                                self.judgement,
-                            )
-                        })
-                        .map(|(_, path)| path),
-                )
-            }
         }
-        .map_err(PeerCheckError::Certificate)
+        .map(|result| result.path())
+        .map_err(|error| PeerCheckError::Certificate(error.into()))
     }
 }

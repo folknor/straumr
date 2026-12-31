@@ -3,11 +3,12 @@
 //! ureq takes no other than that of the process.
 
 use std::{io::Write, net::TcpListener, thread};
+use straumr_pki::RootCertStore;
 use straumr_proxy::{Resolver, Route, SettingsSource, Target};
 use straumr_test_support::{Peer, child, patience, proxy_child, read_head};
 use straumr_tls::{
     TlsConnector,
-    tls::{ClientConfig, ClientPolicy, RootCertStore, Trust},
+    tls::{ClientConfig, ClientPolicy, Trust},
 };
 use ureq::http::Uri;
 

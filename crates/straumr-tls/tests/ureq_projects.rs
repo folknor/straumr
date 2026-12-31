@@ -12,12 +12,13 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use straumr_pki::RootCertStore;
 use straumr_test_support::{ClosedPort, Peer, patience, read_head};
 use straumr_tls::{
     TlsConnector, TlsStream, UreqFailure,
     tls::{
         ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity, NamedGroup,
-        RootCertStore, ServerConfig, ServerPolicy, Trust,
+        ServerConfig, ServerPolicy, Trust,
     },
 };
 use ureq::{
@@ -135,7 +136,8 @@ fn ok_peer(listener: &TcpListener, config: &ServerConfig) {
 
 #[test]
 fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
-    use straumr_tls::{tls::SigningKey, x509::Certificate};
+    use straumr_pki::x509::Certificate;
+    use straumr_tls::tls::SigningKey;
     use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 
     // Exercise URI parsing and TLS independently of host IPv6 support.
@@ -158,7 +160,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     let validity = straumr_test_tls::validity();
     let (cert, key) = Certificate::loopback_server(
         &validity,
-        &[straumr_tls::tls::ReferenceName::parse("::1").unwrap()],
+        &[straumr_pki::ReferenceName::parse("::1").unwrap()],
     )
     .unwrap();
     let mut roots = RootCertStore::new();
@@ -923,7 +925,7 @@ fn ureq_reports_a_retry_on_another_port() {
 /// For a client that is to meet no server, or none that it trusts.
 fn trusting_a_stranger() -> TlsConnector {
     let validity = straumr_test_tls::validity();
-    let (root, _) = straumr_tls::x509::Certificate::loopback_server(&validity, &[]).unwrap();
+    let (root, _) = straumr_pki::x509::Certificate::loopback_server(&validity, &[]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der()).unwrap();
     trusting(roots)
@@ -949,7 +951,7 @@ fn reject_peer(listener: &TcpListener, cfg: &ServerConfig) {
 
 #[test]
 fn ureq_projects_errors_and_trust() {
-    use straumr_tls::tls::CertificateReason;
+    use straumr_pki::CertificateReason;
     for wrong_name in [false, true] {
         let (url, roots, _, task) = peer(reject_peer);
         let (url, connector, expected) = if wrong_name {
@@ -1030,7 +1032,7 @@ fn ureq_projects_errors_and_trust() {
 #[test]
 fn ureq_projects_linux_roots_with_extra() {
     straumr_test_support::on_test_machine("ureq_projects_linux_roots_with_extra", || {
-        use straumr_tls::SystemTrust;
+        use straumr_pki::SystemTrust;
         let trusted = |system: &SystemTrust| {
             let config = ClientConfig::builder(ClientPolicy::public(), Trust::system(system));
             TlsConnector::new(&config.build().unwrap()).unwrap()
@@ -1044,7 +1046,7 @@ fn ureq_projects_linux_roots_with_extra() {
         let refusal = tls_error(&error).unwrap().certificate().unwrap();
         assert_eq!(
             refusal.reason(),
-            &straumr_tls::tls::CertificateReason::SelfSigned
+            &straumr_pki::CertificateReason::SelfSigned
         );
         straumr_test_support::joined("the task", patience(), task);
 

@@ -269,7 +269,7 @@ impl ClientSettings {
             Conflict::VerificationTime
         } else if !resolved.rules.signatures().has_public_chains() {
             Conflict::ChainSignatures
-        } else if resolved.rules.issuers().rule(None).restricts() && !verifier.tells_the_path() {
+        } else if resolved.rules.issuers().requires_path() && !verifier.tells_the_path() {
             Conflict::IssuerPathUnavailable
         } else if self.request_stapled_crl {
             Conflict::Tls13StapledCrl
@@ -892,7 +892,7 @@ impl<T, P> ClientConfigBuilder<T, P> {
     /// built-in verification counts one that is sent beside
     /// [`crls`](Self::crls), and refuses a server that passes every other check
     /// but sends one that cannot be read, with
-    /// [`CertificateReason::StapledCrl`](super::CertificateReason::StapledCrl).
+    /// [`CertificateReason::StapledCrl`](straumr_pki::CertificateReason::StapledCrl).
     pub fn request_stapled_crl(mut self, request: bool) -> Self {
         self.settings.request_stapled_crl = request;
         self
@@ -905,7 +905,7 @@ impl<T, P> ClientConfigBuilder<T, P> {
     ///
     /// A longer one ends the handshake with
     /// [`TlsLimit::CertificateMessage`](super::TlsLimit::CertificateMessage) as soon as the
-    /// server has said how long it is. The [limits](super::PathLimit) on the certificates
+    /// server has said how long it is. The [limits](straumr_pki::PathLimit) on the certificates
     /// themselves stay as they are. For the clients of a server see
     /// [`ClientAuth::max_certificate_message`].
     pub fn max_certificate_message(mut self, limit: CertificateMessageLimit) -> Self {

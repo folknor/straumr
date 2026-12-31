@@ -882,9 +882,14 @@ mod tests {
             let crew = checks(1, 1);
             let run = |index| {
                 let reserved = crew.reserve(Purpose::Check).unwrap();
-                let job = move || report!(Event::TlsBundledRootsSkipped { count: index });
+                let job = move || {
+                    report!(straumr_pki::telemetry::Event::PkiBundledRootsSkipped { count: index });
+                };
                 let ((), events) = gather(|| block_on(reserved.run(job)).unwrap());
-                assert_eq!(events, [Event::TlsBundledRootsSkipped { count: index }]);
+                assert_eq!(
+                    events,
+                    [straumr_pki::telemetry::Event::PkiBundledRootsSkipped { count: index }]
+                );
                 eventually("an idle thread", || crew.load().idle.len() == 1);
                 crew.load().idle[0].thread
             };

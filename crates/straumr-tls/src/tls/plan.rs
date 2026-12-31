@@ -74,13 +74,12 @@ impl Wanted<'_> {
     /// without a curve among them there is no such server.
     fn safe_in_tls12(&self, scheme: SignatureScheme) -> bool {
         let v12 = ProtocolVersion::TLSv1_2;
-        let Some(id) = find_by_tls_scheme(v12, Use::Handshake, scheme) else {
+        let Some(id) = find_by_tls_scheme(v12, Use::Proof, scheme) else {
             return false;
         };
         let mut curves = self.groups.iter().filter_map(|g| g.signing_curve());
         let permitted = |on: CurveId| {
-            operations(id)
-                .any(|op| op.curve() == Some(on) && self.signatures.has(Use::Handshake, op))
+            operations(id).any(|op| op.curve() == Some(on) && self.signatures.has(Use::Proof, op))
         };
         let first = curves.next();
         first.is_some_and(permitted) && curves.all(permitted)
@@ -106,8 +105,8 @@ impl Advice {
 }
 
 fn possible(policy: &SignaturePolicy, version: ProtocolVersion, scheme: SignatureScheme) -> bool {
-    find_by_tls_scheme(version, Use::Handshake, scheme)
-        .is_some_and(|id| policy.permits_some(Use::Handshake, id))
+    find_by_tls_scheme(version, Use::Proof, scheme)
+        .is_some_and(|id| policy.permits_some(Use::Proof, id))
 }
 
 fn handshake_schemes(policy: &SignaturePolicy, version: ProtocolVersion) -> Vec<SignatureScheme> {

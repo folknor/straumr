@@ -1124,11 +1124,11 @@ of the process of a session or of a settings helper, with the `owner` and the `p
 `owner` is the session, or a `Helper` with its number and the `name` of the program, `gsettings` or `nmcli`. Its `op` has the
 type of `straumr_sftp::StopOp`.
 
-A refused certificate is an event, since the handshake that finds it is often many layers below
-whoever would ask:
+To follow a certificate check, observe both `straumr_pki::telemetry::Event` for the search
+and `straumr_tls::telemetry::Event` for the handshake. The `judgement` number links them.
 
 - `TlsPeerRefused`: a handshake judged the certificate of its peer and refused it, whether that was
-  the built-in verification, Windows or macOS, a rule of `straumr-tls` on top of theirs, or a verifier of
+  the built-in verification, Windows or macOS, a rule of `straumr-pki` on top of theirs, or a verifier of
   yours. It has the kind of `cause`, the `alert`, and the places of the certificate that the failed check was
   about and of a stapled OCSP response in the chain that the peer sent, as `CertificateError` does. `role` is that of this
   side. It is the end of that judgement and says nothing of the connection: a check that hung can
@@ -1137,15 +1137,15 @@ whoever would ask:
   `OutsideValidity` is for a verifier that does not say which of the two it was. For an issuer
   certificate that the peer sent and that is unusable, `cause` is the fault of that certificate, at its
   own `index`.
-- `TlsSystemVerdict` comes before that if `SystemTrust` had an answer of Windows or macOS, with the
+- `PkiSystemVerdict` comes before that if `SystemTrust` had an answer of Windows or macOS, with the
   codes of its refusal. If the system trusted the server, or accepted it below an extra root, then one
   of the [checks after its verdict](tls-trust.md#windows-and-macos-verifiers-systemtrust-and-platform_verifier)
   has refused it.
-- `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` are details of a search for a path,
+- `PkiCertificateRejected`, `PkiPathRejected` and `PkiCrlSkipped` are details of a search for a path,
   which can still succeed. A list is named by its place in `CrlStore::iter`, or as the
   one that the server stapled. A search tells each different detail once, and then
-  `TlsDetailOmitted` if there are more than 32, since the peer decides how many there are.
-- `TlsStapleSkipped` is a detail of the checks after Windows or macOS has trusted a server by itself. A
+  `PkiDetailOmitted` if there are more than 32, since the peer decides how many there are.
+- `PkiStapleSkipped` is a detail of the checks after Windows or macOS has trusted a server by itself. A
   stapled OCSP response, named by its place in the chain, could not say whether a certificate is revoked,
   and `cause` says why. The built-in verification would have refused the server for it. Here the system
   decides, so it mostly comes for servers that are accepted. The number of these checks is their `search`.
@@ -1245,9 +1245,9 @@ Some events say what no error does:
   listener of it as well, as `NoThread`, once until a thread has started again.
 - `RsaFault`, at `Error`: a private RSA operation gave a wrong result, which was not
   released. The key is damaged in memory, or the machine miscomputed.
-- `TlsBundledRootsSkipped` reports how many Mozilla roots were refused when the
+- `PkiBundledRootsSkipped` reports how many Mozilla roots were refused when the
   shared bundle was initialized. `RootCertStore::mozilla_report()` retains the details.
-- `TlsInstalledRootsSkipped`: so many files or entries of the system's trust store could
+- `PkiInstalledRootsSkipped`: so many files or entries of the system's trust store could
   not be used. See [TLS trust](tls-trust.md#native-roots).
 - `TlsVerifierLimitReached`, at `Warn`: a handshake was refused a thread for a verifier that blocks,
   because of one of the limits on [checks that hang](tls-trust.md#checks-that-hang). That handshake

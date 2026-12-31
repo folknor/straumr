@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+straumr-pki.workspace = true
 straumr-base = { workspace = true, features = ["entropy"] }
 straumr-crypto.workspace = true
 straumr-test-support.workspace = true

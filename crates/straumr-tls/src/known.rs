@@ -9,54 +9,29 @@ use straumr_base::Known;
 /// by the same rule.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    use crate::{tls, x509};
+    use crate::tls;
     if let Some(known) = crate::stream::known(error) {
         return Some(known);
     }
     straumr_base::plain!(error;
         tls::Error,
         tls::ConfigError,
-        tls::ReferenceNameError,
         tls::NotSigningKey,
         tls::ManualSigner,
         tls::LocalKeyRequired,
         tls::IdentityError,
         tls::EmptyRoots,
         crate::model::TlsWorkerFailure,
-        crate::signature_registry::UnknownAlgorithm,
         tls::KeyLogRefusal,
-        tls::PemCrlsError,
-        tls::CrlRefreshError,
         tls::CertificateError,
         tls::PeerCheckError,
-        tls::CertificateReason,
-        tls::OcspRefusal,
         tls::SignerFailure,
-        tls::StoreError,
         tls::VerifierError,
         tls::VerifierUnavailable,
-        x509::Error,
-        x509::IssueError,
-        x509::Unverified,
-        x509::CrlError,
-        x509::CtLogError,
-        x509::OcspError,
-        tls::OcspCheckError,
-        crate::InvalidFingerprint,
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
         crate::VerifierLimit,
-        crate::PemRootsError,
-        crate::RootsError,
-        #[cfg(any(feature = "native-roots", feature = "system-trust"))]
-        crate::SkipReason,
-        #[cfg(feature = "system-trust")]
-        crate::ExtraRootError,
-        #[cfg(feature = "system-trust")]
-        crate::SystemTrustError,
-        #[cfg(feature = "system-trust")]
-        crate::PlatformError,
     )
-    .or_else(|| straumr_crypto::known(error))
+    .or_else(|| straumr_pki::known(error))
     .or_else(|| straumr_host::known(error))
 }
 
@@ -80,7 +55,7 @@ fn configuration_and_verification_errors_keep_their_reasons() {
         &crate::model::TlsWorkerFailure::Lost,
         &UnknownAlgorithm,
         &tls::KeyLogRefusal::Owner,
-        &tls::PemCrlsError { skipped: vec![] },
+        &tls::CrlStore::new().add_all_pem("").err().unwrap(),
         &tls::CrlRefreshError::Count {
             index: crate::tls::CrlInputIndex(3),
         },

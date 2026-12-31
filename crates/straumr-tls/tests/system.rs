@@ -6,14 +6,18 @@ use std::{
     thread,
     time::Duration,
 };
+use straumr_pki::{
+    CertificateReason, SystemTrust,
+    x509::{Certificate, Time, Validity},
+};
 use straumr_test_support::{Peer, on_test_machine, patience};
 use straumr_tls::{
-    SystemTrust, TlsStream,
+    TlsStream,
+    tls::ProtocolVersion::*,
     tls::{
-        AlertDescription, CertificateReason, ClientConfig, ClientPolicy, Connection, Error,
-        Identity, ProtocolVersion::*, ServerConfig, ServerPolicy, SigningKey, Trust,
+        AlertDescription, ClientConfig, ClientPolicy, Connection, Error, Identity, ServerConfig,
+        ServerPolicy, SigningKey, Trust,
     },
-    x509::{Certificate, Time, Validity},
 };
 
 fn system_limit() -> Duration {
@@ -35,7 +39,7 @@ fn serve_on(address: &str) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     .unwrap();
     let (cert, key) = Certificate::loopback_server(
         &valid,
-        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
     )
     .unwrap();
     let key = SigningKey::Ecdsa(key);

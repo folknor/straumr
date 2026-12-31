@@ -185,7 +185,7 @@ fn a_signature_outside_the_policy_names_the_algorithm() {
     let (told, refused) = asking_under(&ends, v, p384, server());
     assert_eq!(
         refused,
-        Err(Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)).into())
+        Err(Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0)).into())
     );
     told.unwrap_err();
 }
@@ -306,7 +306,8 @@ fn tls12_shows_a_self_signed_leaf_whatever_it_signed_itself_with() {
                 .unwrap();
             let mut server = Connection::server(&server);
             let out = run(&mut Connection::client(&client).unwrap(), &mut server);
-            let unlisted = Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0)).into();
+            let unlisted =
+                Fault::positioned(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0)).into();
             assert_eq!(out.server, Err(unlisted), "{listed:?} {required}");
         }
     }
@@ -804,7 +805,7 @@ fn an_expired_intermediate_is_named() {
         assert_eq!(server, hears(42));
         assert_eq!(
             why_err(&error),
-            Fault::at(
+            Fault::positioned(
                 Reason::RejectedIssuerCandidate(Reason::Expired.into()),
                 crate::tls::ChainIndex(1)
             )

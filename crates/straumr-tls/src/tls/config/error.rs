@@ -66,7 +66,7 @@ pub enum ConfigError {
     /// pinned verification time, a policy that permits other signatures on certificates
     /// than the public profile, a certificate verifier or, where TLS 1.3 is
     /// offered, a request for a stapled CRL. An
-    /// [`IssuerPolicy`](crate::tls::IssuerPolicy) that refuses anything is
+    /// [`IssuerPolicy`](straumr_pki::IssuerPolicy) that refuses anything is
     /// one too, except beside `SystemTrust`, which applies it.
     PlatformVerifierConflict(PlatformConflict),
     /// Local CRLs cannot be enforced when server certificates go unchecked.
@@ -223,4 +223,15 @@ pub enum Http2Baseline {
     Curve,
     Suite,
     Both,
+}
+
+impl From<straumr_pki::ConfigError> for ConfigError {
+    fn from(error: straumr_pki::ConfigError) -> Self {
+        use straumr_pki::ConfigError as E;
+        match error {
+            E::IssuerConflict => Self::NotInProfile(crate::tls::PolicySetting::Issuers),
+            E::StapledCrl(e) => Self::StapledCrl(e),
+            E::StapledCrlUndated => Self::StapledCrlUndated,
+        }
+    }
 }

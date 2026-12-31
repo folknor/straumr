@@ -21,10 +21,14 @@ use std::sync::Arc;
 #[cfg(straumr_bench)]
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_tls::tls::{
-    self, ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, HandshakeSigner,
-    IssuerPolicy, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConfigBuilder,
-    ServerPolicy, SigningKey, SupportedCipherSuite, Trust,
+use straumr_pki::{IssuerPolicy, RootCertStore};
+use straumr_tls::{
+    tls,
+    tls::{
+        ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, HandshakeSigner,
+        NamedGroup, ProtocolVersion, ServerConfig, ServerConfigBuilder, ServerPolicy, SigningKey,
+        SupportedCipherSuite, Trust,
+    },
 };
 
 #[path = "generated/tls_stream.rs"]

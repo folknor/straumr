@@ -790,19 +790,23 @@ fn judge_issuers(of_servers: bool) {
                 } else {
                     reason
                 };
-                Err(Fault::at(reason, at.map(crate::tls::ChainIndex)).into())
+                Err(Fault::positioned(reason, at.map(crate::tls::ChainIndex)).into())
             };
             match (policy, kind) {
                 (_, P384) | (Public, P256) => Ok(()),
-                (StrictIssuers, P256) => {
-                    Err(Fault::at(Reason::P256Issuer, at.map(crate::tls::ChainIndex)).into())
-                }
+                (StrictIssuers, P256) => Err(Fault::positioned(
+                    Reason::P256Issuer,
+                    at.map(crate::tls::ChainIndex),
+                )
+                .into()),
                 (Public | StrictIssuers | NoAuth | NoCurve256, P521 | Rsa) => Ok(()),
                 // The anchor is not looked at before it is tried, and then the algorithm
                 // comes first. None of these profiles permits ML-DSA or private RSA.
-                (_, MlDsa(_)) | (Private, Rsa) if !intermediate => {
-                    Err(Fault::at(Reason::DisallowedAlgorithm, crate::tls::ChainIndex(0)).into())
-                }
+                (_, MlDsa(_)) | (Private, Rsa) if !intermediate => Err(Fault::positioned(
+                    Reason::DisallowedAlgorithm,
+                    crate::tls::ChainIndex(0),
+                )
+                .into()),
                 _ => refused(Reason::DisallowedKey),
             }
         };
@@ -854,7 +858,7 @@ fn a_forbidden_issuer_costs_a_strict_client_nothing_else() {
     let crossed = vec![ca.leaf(&leaf), weak.ca(&ca), strong.ca(&ca)];
     let pinned = vec![weak.leaf(&leaf)];
     let pin = roots_of(&pinned[0]);
-    let anchor = |reason| Err(Fault::at(reason, None).into());
+    let anchor = |reason| Err(Fault::positioned(reason, None).into());
     let fine = || Ok(Some(0x0503));
     for (policy, refusal) in [
         (Public, fine()),

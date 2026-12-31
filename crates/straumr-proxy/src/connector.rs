@@ -281,7 +281,7 @@ pub struct ConnectorSettings {
 fn copy_trust_error(error: &std::io::Error) -> std::io::Error {
     if let Some(roots) = error
         .get_ref()
-        .and_then(|cause| cause.downcast_ref::<straumr_tls::RootsError>())
+        .and_then(|cause| cause.downcast_ref::<straumr_pki::RootsError>())
     {
         return roots.clone().into();
     }
@@ -396,7 +396,8 @@ impl ProxyConnector {
     /// to initialize both eagerly. To read it again, keeping what is known of the proxies:
     ///
     /// ```no_run
-    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::{SystemTrust, tls::Trust}};
+    /// use straumr_pki::SystemTrust;
+    /// use straumr_proxy::{ProxyConnector, TlsPolicy, straumr_tls::tls::Trust};
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let trust = TlsPolicy::with_trust(Trust::system(&SystemTrust::new()?));
@@ -414,7 +415,7 @@ impl ProxyConnector {
         // First, so that the environment is that of the first call even if this fails.
         let shared = Self::shared();
         let (trust, resolver) = TRUST.get(|| {
-            let read = straumr_tls::SystemTrust::new()?; // machine trust
+            let read = straumr_pki::SystemTrust::new()?; // machine trust
             let trust = TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read));
             #[cfg(feature = "pac")]
             let resolver = shared.resolver.trusting(trust.clone());
@@ -941,7 +942,7 @@ mod tests {
                     while Arc::strong_count(shared.attempt.lock().as_ref().unwrap()) < 3 {
                         std::thread::yield_now();
                     }
-                    Err(straumr_tls::RootsError::NoSource.into())
+                    Err(straumr_pki::RootsError::NoSource.into())
                 })
             });
             started.recv().unwrap();
@@ -951,8 +952,8 @@ mod tests {
                     error
                         .get_ref()
                         .unwrap()
-                        .downcast_ref::<straumr_tls::RootsError>(),
-                    Some(straumr_tls::RootsError::NoSource)
+                        .downcast_ref::<straumr_pki::RootsError>(),
+                    Some(straumr_pki::RootsError::NoSource)
                 ));
             }
         });

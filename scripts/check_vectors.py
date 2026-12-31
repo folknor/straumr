@@ -70,7 +70,7 @@ def inventory_errors(crate):
 
 
 if __name__ == "__main__":
-    problems = [*notice_errors(), *inventory_errors(crypto), *inventory_errors(crates / "straumr-tls")]
+    problems = [*notice_errors(), *inventory_errors(crypto), *inventory_errors(crates / "straumr-pki"), *inventory_errors(crates / "straumr-tls")]
     if problems:
         sys.exit("\n".join(problems))
     print("fixtures ok")

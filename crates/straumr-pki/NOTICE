@@ -1,0 +1,33 @@
+X.509 and associated tests and fixtures adapted from
+https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
+Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
+Selected modules and feature branches, renamed crate references, added root loading,
+bounded issuer search, identity and revocation checks.
+What was adapted of its cryptography is in straumr-crypto, whose NOTICE names it.
+
+tests/ and testdata/, of which this file names parts, are in the repository and
+not in the published package. Everything it names under src/ is in both, unit
+tests included.
+
+CryptoAPI calls in src/system/windows/binding.rs adapted from
+https://github.com/rustls/rustls-platform-verifier 0.7.1, commit
+252e25161a91af476cbea620e29d277592d27ec7, src/verification/windows.rs.
+Copyright (c) 2022 1Password. MIT OR Apache-2.0, used under MIT, see
+LICENSES/rustls-platform-verifier-MIT. Removed rustls, the second chain engine
+for extra roots and long-lived handles. Extra roots are judged on the path
+Windows chose. Revocation is checked below the root, not for the leaf alone.
+
+Case identifiers in tests/limbo-policy.txt and tests/limbo/ledger.rs from
+https://github.com/C2SP/x509-limbo
+commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
+(see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.
+Only identifiers are retained. The outcomes and reasons are local observations.
+
+src/pki/public_suffix_list.rs is generated data from the ICANN section of
+the Public Suffix List, https://publicsuffix.org/, Mozilla Public License 2.0
+(see LICENSES/PublicSuffixList-MPL-2.0). Copyright the Public Suffix List
+contributors. Rules are converted to lowercase A-labels and sorted. The
+generator, src/pki/public_suffix_list.py, and the matcher are ours.
+Source: https://github.com/publicsuffix/list, file public_suffix_list.dat,
+commit fb7b2f6c14cfb03225337305b59adbc9a0fadc1e of 2026-12-23, input SHA-256
+7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041.

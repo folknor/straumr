@@ -1,13 +1,13 @@
 # How the family should be sliced into crates
 
-Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 3 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
+Worked out on 31 December 2026 in a spar of Claude with Codex (hrafnar profile write-l4), at dbc3f548. Steps 1 to 4 are implemented. The remaining steps are proposals. Sizes are physical lines of Rust in `src`, blank lines and comments included, as production / tests inside of the
 sources, divided by a script. They are not to be compared with the code column of tokei. "~" marks an estimate, wherever a cut goes
 through files. Integration tests come on top.
 
 ## Result
 
-There are 11 publishable crates. Ten continue from 0.0.2, and `straumr-host` is new.
-The proposal adds `straumr-pki`, `straumr-dial` and `straumr-web` for a total of 14.
+There are 12 publishable crates. Ten continue from 0.0.2, and `straumr-host` and `straumr-pki` are new.
+The proposal adds `straumr-dial` and `straumr-web` for a total of 14.
 
 The edges are direct dependencies of the published code. In brackets is the feature that brings one.
 
@@ -56,22 +56,13 @@ inventory and by the transitive host ban. Tests can still use host through test 
   `Reading::system` takes `Instant::now()` itself. The host timer uses `TimeBase::of` to check
   runtime dependence and the existing `Reading::on(TimeBase::System)` for system instants.
   The locks of base must not take a `Clock` of a caller.
-- from `straumr-tls`: the macro `described!`, which both halves use.
+- Step 4 moved the `described!` macro shared by pki and tls to base.
 
 **host** now owns `SystemClock` with its keeper and its three events, `BlockingClock`, `Timer`, `Sleeper`, `TokioClock`, the
 stream waits, sockets, Unix streams, TCP options and DNS. The Tokio features are separate. `tokio` is the clock, `tokio-process` the
 watching of children with signals. The reaper must not come to depend on the keeper of the timers: the `reaper-without-keeper` lint covers the process module.
 
-**pki** gets from `straumr-tls` `x509`, `tls/pki`, `system`, `roots`, `ident`, the suffix table with its updater, notice and
-MPL licence, and the part of `signature_registry` that is about algorithms. To be cut first:
-- `AlertDescription`, `ProtocolVersion`, `SignatureScheme`, the order of the offer and `Finalizer` stay in tls. `AlgorithmId::tls_scheme` cannot stay an
-  inherent method, since its type is then foreign. It becomes an exhaustive mapping in tls, so that a new algorithm asks for an answer.
-- pki has its own errors in place of `tls::Error`, `ConfigError` and `PolicySetting`. tls makes `CertificateError` with its alert of them. The Windows
-  and macOS code names alerts today, and must give reasons exact enough to choose the alert from.
-- `Trust::system` is an inherent method on a type of tls, written in `system/mod.rs`. It stays in tls, and pki gives it an opaque
-  verifier that can say whether it blocks.
-- `ChainIndex`, `OcspIndex` and the types of the OCSP check go down with the presentation. `NameCheck` goes down. `telemetry::Event` and `model` are divided: details of a search to pki, the verdict on the peer stays.
-- `Fault`, `Collection`, `JudgedLeaf` and the search stay private. tls gets a checked presentation and a result with accessors.
+**pki** owns X.509, trust stores, name and issuer checks, revocation, the suffix table, the algorithm registry and local identity chain inspection. It returns a checked key and path, or a classified refusal. The platform verifier binds the prechecked leaf to its request. TLS keeps scheme negotiation, the protocol checks of a local identity, the alert mapping and the consuming finalizer. Its features forward to pki. Limbo runs in pki. Tests requiring a connection stay above the cut.
 
 **dial** gets from `straumr-http` `socket`, `tls`, `transport` (with `ForwardProxy`, `ForwardExchange`, `Routed`, `Dispatch`), `offload`, `clock`, the half
 of `error`, `reason`, `model`, `telemetry` that is about connecting, and from `straumr-host` `dns`. The features `connector` and
@@ -153,7 +144,7 @@ and scripts. `scripts/check_release.py`, `check_tls_evidence.py`, `check_vectors
 1. Done. Wiping and entropy to base, sftp off crypto.
 2. Done. Vocabulary of time to base, the rest into host, including DNS for now.
 3. Done. Feature `h2` in http-core and both drivers, including connector errors and ALPN.
-4. pki: divide registry, errors, telemetry and `Finalizer` inside of tls, then move.
+4. Done. Certificate verification, local chain inspection and trust sources to pki.
 5. dial: divide `error`, `reason`, `model`, `telemetry` inside of http, then move, with DNS from host. ws and proxy change over.
 6. server and web: the service contract inside of the crate first, with the router and the application half on it. Then move.
 

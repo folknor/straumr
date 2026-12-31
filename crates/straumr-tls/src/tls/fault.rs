@@ -11,7 +11,7 @@
 
 use super::codec::ExtensionType;
 use super::{AlertDescription, Error};
-use crate::described::described;
+use straumr_base::described;
 
 described! {
     /// A rule of TLS that the peer broke. [`alert`](Self::alert) is the alert for it.

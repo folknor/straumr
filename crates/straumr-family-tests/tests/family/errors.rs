@@ -10,9 +10,10 @@ use straumr_http::{
     ErrorKind, Request, TlsPeer, TlsPolicy, socket::DialError,
 };
 use straumr_http_core::HttpRule;
+use straumr_pki::{CertificateReason, RootCertStore};
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_test_support::{ClosedPort, patience, read_head};
-use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore, Trust};
+use straumr_tls::tls::{Error as TlsError, Trust};
 use straumr_ws as ws;
 
 use super::routes::{Way, serve, tunnel};
@@ -92,7 +93,7 @@ impl StdError for Foreign {}
 /// The `Debug` of the errors that anybody can put an I/O error into, in both forms, for one that
 /// holds this.
 fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
-    use straumr_tls::{RootSetting, RootsError, SkipReason};
+    use straumr_pki::{RootSetting, RootsError, SkipReason};
     let shared = || Arc::new(make());
     let errors: Vec<(&str, Box<dyn std::fmt::Debug>)> = vec![
         (
@@ -106,9 +107,9 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "unreadable",
             Box::new(RootsError::Stopped {
-                reason: straumr_tls::LoadStop::Unreadable {
+                reason: straumr_pki::LoadStop::Unreadable {
                     setting: RootSetting::File,
-                    ordinal: straumr_tls::RootSourceIndex(0),
+                    ordinal: straumr_pki::RootSourceIndex(0),
                     source: shared(),
                 },
                 report: Default::default(),
@@ -179,16 +180,28 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
 #[test]
 fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     let foreign = || io::Error::new(io::ErrorKind::NotFound, Foreign);
-    let layers: [&dyn Fn() -> io::Error; 5] = [
+    // PKI has neither the host runtime nor TLS below it. Their errors
+    // are foreign payloads there, even inside a root-loading error.
+    let pki = |name| matches!(name, "skipped" | "unreadable" | "unusable");
+    let layers: [&dyn Fn() -> io::Error; 4] = [
         &foreign,
         &|| io::Error::other(foreign()),
         &|| io::Error::other(Arc::new(foreign())),
         &|| io::Error::other(straumr_host::over(foreign())),
-        &|| straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, foreign())),
     ];
     for make in layers {
         for (name, shown) in debugs(make) {
             assert!(shown.contains("NotFound"), "{name}: {shown}");
+        }
+    }
+    let wrapped = || straumr_host::over(io::Error::new(io::ErrorKind::TimedOut, foreign()));
+    for (name, shown) in debugs(&wrapped) {
+        assert_eq!(shown.contains("NotFound"), !pki(name), "{name}: {shown}");
+        if pki(name) {
+            assert!(
+                shown.contains("ConnectionAborted") && shown.contains(".."),
+                "{name}: {shown}"
+            );
         }
     }
     let system = io::Error::from_raw_os_error(2);
@@ -199,11 +212,14 @@ fn no_debug_asks_a_foreign_error_and_every_one_shows_our_own() {
     }
     // Of the crates that these are made on top of, every one knows the errors.
     for (name, shown) in debugs(&|| straumr_host::over(io::ErrorKind::TimedOut.into())) {
-        assert!(shown.contains("Over"), "{name}: {shown}");
+        assert_eq!(shown.contains("Over"), !pki(name), "{name}: {shown}");
+    }
+    for (name, shown) in debugs(&|| io::Error::other(straumr_pki::ReferenceNameError::InvalidDns)) {
+        let knows_pki = !["time", "sftp"].contains(&name);
+        assert_eq!(shown.contains("InvalidDns"), knows_pki, "{name}: {shown}");
     }
     for (name, shown) in debugs(&|| io::Error::other(TlsError::BadRecordMac)) {
-        // These two are not made on top of TLS.
-        let without = ["time", "sftp"].contains(&name);
+        let without = pki(name) || ["time", "sftp"].contains(&name);
         assert_eq!(shown.contains("BadRecordMac"), !without, "{name}: {shown}");
     }
 }

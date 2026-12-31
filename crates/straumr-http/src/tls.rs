@@ -10,11 +10,12 @@ pub use roots::RootPool;
 
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
-pub use straumr_tls::TlsStream;
+use straumr_pki::ReferenceName;
 #[cfg(test)]
-use straumr_tls::tls::RootCertStore;
+use straumr_pki::RootCertStore;
+pub use straumr_tls::TlsStream;
 use straumr_tls::tls::{
-    AlpnOffer, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, ReferenceName, Trust,
+    AlpnOffer, ClientConfig, ClientConfigBuilder, ClientPolicy, Connection, Trust,
 };
 
 /// Whose TLS an error is about. A connection can have both: TLS with an `https`
@@ -34,7 +35,7 @@ type Make = dyn Fn(&ReferenceName, &AlpnOffer) -> io::Result<ClientConfig> + Sen
 /// Where the configuration comes from, and with it who is trusted.
 #[derive(Clone)]
 enum Source {
-    /// [`straumr_tls::tls::RootCertStore::configured`], once it is needed.
+    /// [`straumr_pki::RootCertStore::configured`], once it is needed.
     Configured(Arc<roots::Configured>, ClientPolicy),
     Trust(Trust, ClientPolicy),
     /// All of it is the caller's.
@@ -44,7 +45,7 @@ enum Source {
 }
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features and
-/// [`straumr_tls::tls::RootCertStore::configured`]. This policy and its clones share the first successful
+/// [`straumr_pki::RootCertStore::configured`]. This policy and its clones share the first successful
 /// load. One that fails is the failure of every connection that waited for it, and the next
 /// connection after that loads again, without a pause.
 #[derive(Clone)]
@@ -143,7 +144,8 @@ impl TlsPolicy {
     ///
     /// ```
     /// use straumr_http::tls::TlsPolicy;
-    /// use straumr_tls::tls::{ConfigError, RootCertStore, Trust};
+    /// use straumr_tls::tls::{ConfigError,Trust};
+    /// use straumr_pki::RootCertStore;
     /// fn private(root: &str) -> Result<TlsPolicy, Box<dyn std::error::Error>> {
     ///     let mut roots = RootCertStore::new();
     ///     roots.add_pem(root)?;
@@ -274,7 +276,7 @@ impl TlsPolicy {
         offer: &[&[u8]],
     ) -> Result<straumr_tls::tls::ClientTarget, TlsSetupError> {
         let parse = || {
-            straumr_tls::tls::ReferenceName::parse(name).map_err(|reason| {
+            straumr_pki::ReferenceName::parse(name).map_err(|reason| {
                 unusable(straumr_tls::tls::ConfigError::InvalidServerName(reason))
             })
         };
@@ -359,7 +361,7 @@ pub enum TlsSetupError {
     EmptyRoots(straumr_tls::tls::EmptyRoots),
     ManualSigner(straumr_tls::tls::ManualSigner),
     Config(straumr_tls::tls::ConfigError),
-    Roots(straumr_tls::RootsError),
+    Roots(straumr_pki::RootsError),
     Worker(io::Error),
     Factory(io::Error),
     Session(straumr_tls::tls::Error),
@@ -474,15 +476,13 @@ mod tests {
     use super::*;
     #[cfg(feature = "blocking")]
     use std::{net::TcpListener, sync::mpsc, thread};
+    use straumr_pki::x509::{Certificate, Time, Validity};
     #[cfg(feature = "blocking")]
     use straumr_tls::tls::{
         AlertDescription, CertificateVerifier, Error, PeerCertificates, ServerConfig, ServerPolicy,
         VerifierError,
     };
-    use straumr_tls::{
-        tls::{Identity, SigningKey},
-        x509::{Certificate, Time, Validity},
-    };
+    use straumr_tls::tls::{Identity, SigningKey};
 
     fn unchecked() -> Trust {
         Trust::dangerously_accept_invalid_certificates()
@@ -518,7 +518,7 @@ mod tests {
             first.get(load).await.unwrap();
             let again = || panic!("already loaded");
             second.get(again).await.unwrap();
-            let failed = || Err(straumr_tls::RootsError::NoSource);
+            let failed = || Err(straumr_pki::RootsError::NoSource);
             let Source::Configured(cache, _) = TlsPolicy::default().source else {
                 panic!()
             };
@@ -658,7 +658,7 @@ mod tests {
                 let target = futures_lite::future::block_on(policy.config(name, &[])).unwrap();
                 assert_eq!(
                     target.server_name(),
-                    Some(&straumr_tls::tls::ReferenceName::parse(name).unwrap())
+                    Some(&straumr_pki::ReferenceName::parse(name).unwrap())
                 );
             }
         }
@@ -905,8 +905,8 @@ mod tests {
     fn issuers_are_judged_by_the_client_policy_alone() {
         use straumr_base::entropy::OsRng;
         use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-        use straumr_tls::{
-            tls::{CertificateReason, IssuerPolicy},
+        use straumr_pki::{
+            CertificateReason, IssuerPolicy,
             x509::{CertSigner, DistinguishedName, Issuer, Profile},
         };
         let key = |curve| EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
@@ -922,7 +922,7 @@ mod tests {
                 &signer.public_key(),
                 &valid,
                 1,
-                straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+                straumr_pki::x509::DeclaredRole::Ca { path_len: None },
             ),
         )
         .unwrap();
@@ -934,9 +934,9 @@ mod tests {
                     &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
                     &valid,
                     2,
-                    straumr_tls::x509::DeclaredRole::EndEntity,
+                    straumr_pki::x509::DeclaredRole::EndEntity,
                 )
-                .with_names(&straumr_tls::x509::GeneralName::hosts(["a.test"]).unwrap())
+                .with_names(&straumr_pki::x509::GeneralName::hosts(["a.test"]).unwrap())
                 .unwrap(),
             )
             .unwrap();

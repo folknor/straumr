@@ -222,7 +222,20 @@ These have changed as well:
   secrets are wiped where they lie.
 - `SecureDrbg`, `Pbes2Limits::gcm_only` and `BoxedUint::into_secret` are new. Private exponents are a `SecretInt`.
 
+### straumr-pki
+
+- New crate for X.509, names, certificate policies, path verification, CRLs, OCSP and trust stores.
+  Import `x509` and certificate types such as `RootCertStore`, `ReferenceName` and `IssuerPolicy` from
+  `straumr_pki`. Algorithm names and policy live in its `signature_registry`. Signature schemes stay in TLS.
+- Offline checks return `straumr_pki::CertificateError`. Search details are reported by
+  `straumr_pki::telemetry::Event` with the same judgement number as the TLS refusal.
+  Certificate search and root events now have the prefix `Pki`. Read the anchor and revocation
+  counts on `VerifiedPath` with `anchor()`, `crl_checked()` and `ocsp_checked()`.
+
 ### straumr-tls
+
+- Use `Trust::configured()?` for the configured roots. Root features and defaults are unchanged.
+  TLS still chooses the wire alert and reports the final peer refusal.
 
 | Before | Now |
 |---|---|
@@ -1818,20 +1831,20 @@ These have changed as well:
 - **straumr-diagnostics** and **straumr-tls**: Whatever refuses the certificate of a peer in a
   handshake is told by one event, `TlsPeerRefused`: also a name that does not match, a stapled CRL
   that cannot be read, a verifier of yours, Windows, macOS, and the checks that come after those two.
-  `TlsSystemVerdict` tells what the system had said, with its codes, and that it had accepted a
+  `PkiSystemVerdict` tells what the system had said, with its codes, and that it had accepted a
   server that straumr-tls then refused. All events about one judgement have its number, which
   `CertificateError::judgement` gives as well, and those from a search for a path the number of that
-  search. `TlsCrlSkipped` says which list, by its place in the new `CrlStore::iter`. A search tells
-  each detail once and no more than 32, and then `TlsDetailOmitted`. **Breaking changes**:
+  search. `PkiCrlSkipped` says which list, by its place in the new `CrlStore::iter`. A search tells
+  each detail once and no more than 32, and then `PkiDetailOmitted`. **Breaking changes**:
   `TlsPathVerificationFailed` and `TlsWindowsTrustRejected` are gone for these, and so is
   `TlsExtraRootRejected`, which said the same as the error of `SystemTrust::with_extra_roots`.
-  `TlsCertificateRejected`, `TlsPathRejected` and `TlsCrlSkipped` have other fields. New is
+  `PkiCertificateRejected`, `PkiPathRejected` and `PkiCrlSkipped` have other fields. New is
   `enabled_for`, whether somebody hears of events of a level.
 - **straumr-tls**: The stapled OCSP responses that are checked after Windows or macOS has trusted a server
   share one allowance of 64 signature verifications. Each had its own, so a server could ask for thousands.
   One that needs more is refused with `PathLimit::Signatures`. A stapled revocation now also counts if the
   issuer's certificate has something that only the system tolerates, such as an odd date.
-- **straumr-diagnostics** and **straumr-tls**: The event `TlsStapleSkipped` tells which of these responses
+- **straumr-diagnostics** and **straumr-tls**: The event `PkiStapleSkipped` tells which of these responses
   could not say whether a certificate is revoked, and why, as a `StapleRejection`. The system still decides then.
 - **straumr-tls**: `OcspResponse::check_for_cert` and its variants give `OcspCheckError::SignatureLimit`
   whenever the verifications run out. Another certificate for the same responder could hide that.
@@ -2173,7 +2186,7 @@ These have changed as well:
   its keys is reported as `Event::TlsKeyLogEnabled`. `ServerConfig` also has `versions`,
   `key_exchange_groups`, `cipher_suites` and `requires_extended_master_secret`, both have
   `Debug`, and `ALPN_H2` names HTTP/2. Installed roots that are left out are reported as
-  `Event::TlsInstalledRootsSkipped`, and a directory that you named without hashed names in it
+  `Event::PkiInstalledRootsSkipped`, and a directory that you named without hashed names in it
   as `SkipReason::NoHashedFiles`. A client for TLS 1.2 alone makes keys only for the groups it
   offers.
 - **straumr-http-core**: **Breaking changes**: `HttpDate::parse_unix_seconds` and

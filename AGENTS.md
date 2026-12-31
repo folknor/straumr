@@ -48,7 +48,8 @@ So do not be timid:
 |---|---|
 | `crates/straumr-family-tests` | Unpublished cross-crate integration tests, and the doctests of the examples in `docs/` |
 | `crates/straumr-crypto` | AEADs, digests, ECDH and ML-KEM, ECDSA, RSA and ML-DSA, deterministic generators, constant time and vector register wiping, keys and their DER |
-| `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, trust roots, ureq connector |
+| `crates/straumr-pki` | X.509, names, certificate paths, issuer and signature policy, revocation and trust roots including the operating system |
+| `crates/straumr-tls` | TLS 1.2 + 1.3, streams and ureq connector |
 | `crates/straumr-server` | HTTP/1.1 server, web layer with optional HTTP/2 (`h2`), TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
 | `crates/straumr-http` | HTTP/1.1 client with HTTP/2 (`h2` by default) |

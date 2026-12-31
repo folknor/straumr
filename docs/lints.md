@@ -226,7 +226,7 @@ integers and the hex module in test support are outside the rule.
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
-for the engines and `src/x509/limits.rs` and `src/tls/pki/limits.rs` for trust. WebSocket keeps its public and private choices in
+for the engines. Trust limits live in `straumr-pki` in `src/x509/limits.rs` and `src/pki/limits.rs`. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
 `src/socket/tuning.rs` under `http-client-tuning-owner`. `straumr-sftp` has `src/limits.rs` and the rule
@@ -346,7 +346,7 @@ It checks the following rules:
   C build). Each entry must occur in a lockfile.
 - every licence expression satisfied by `[licenses] allow`, which lists only
   licences whose removal would reject a locked package, plus one per-crate exception each for `MPL-2.0` (the
-  Public Suffix List data in `straumr-tls`) and `CDLA-Permissive-2.0` (the
+  Public Suffix List data in `straumr-pki`) and `CDLA-Permissive-2.0` (the
   Mozilla roots in `webpki-root-certs`). An exception for a crate that has
   left the lockfile fails, so a stale one is removed.
 
@@ -372,7 +372,7 @@ root's list, that the two fuzz packages build and run alike, that the table in
 feature (`all`, `doctests`, `windows-all`, `macos-all`, and any other that names all
 packages) list every package and feature.
 
-The `fixtures` script compares the test data of `straumr-crypto` and of `straumr-tls` with their
+The `fixtures` script compares the test data of `straumr-crypto`, `straumr-pki` and `straumr-tls` with their
 lists of SHA-256 sums, and checks that some test of the same crate names each file.
 For both ML-DSA binaries it also checks the digest in the Rust tests against the
 checkout's list by filename. This keeps the expected digest independent of

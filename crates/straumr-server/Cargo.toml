@@ -14,6 +14,7 @@ exclude = ["/tests"]
 all-features = true
 
 [dev-dependencies]
+straumr-pki.workspace = true
 proptest = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
 zlib-rs.workspace = true
@@ -32,7 +33,7 @@ web = ["dep:futures-lite", "dep:async-channel", "dep:straumr-crypto"]
 # HTTP/2 for the servers of `web`. Without it they offer and take HTTP/1.1 alone.
 h2 = ["web", "straumr-http-core/h2"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio", "straumr-host/tokio-socket"]
-tls = ["straumr-base/entropy", "dep:straumr-crypto", "dep:straumr-tls"]
+tls = ["straumr-base/entropy", "dep:straumr-crypto", "dep:straumr-tls", "dep:straumr-pki"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
@@ -47,6 +48,7 @@ straumr-crypto = { workspace = true, optional = true }
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
 straumr-host = { workspace = true, features = ["socket", "tcp"] }
+straumr-pki = { workspace = true, optional = true }
 straumr-tls = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }

@@ -52,11 +52,11 @@ EVERYWHERE = [
 # The certificate checks of CryptoAPI and Security.framework. The fixtures give
 # SystemTrust their own roots.
 VERIFIERS = [
-    "straumr-tls system::tests::system_extra_root_limits",
-    "straumr-tls system::tests::system_hostname_exemption",
-    "straumr-tls system::tests::system_private_root",
-    "straumr-tls system::tests::system_self_signed_server",
-    "straumr-tls system::tests::system_stapled_response",
+    "straumr-pki system::tests::system_extra_root_limits",
+    "straumr-pki system::tests::system_hostname_exemption",
+    "straumr-pki system::tests::system_private_root",
+    "straumr-pki system::tests::system_self_signed_server",
+    "straumr-pki system::tests::system_stapled_response",
 ]
 
 # The one list of the programs that the tests run. The workflows install them and leave
@@ -74,7 +74,7 @@ REQUIRED = {
         "straumr-sftp::suite openssh::a_key_opens_a_working_session",
     ],
     "darwin": EVERYWHERE + PEERS + VERIFIERS + [
-        "straumr-tls system::macos::decision::status_codes_match_security_headers",
+        "straumr-pki system::macos::decision::status_codes_match_security_headers",
         # Only CFNetwork itself can say what an exception to the proxy covers.
         "straumr-proxy system::cfnetwork::tests::exceptions_cover_what_cfnetwork_says",
         # Nowhere else is a PAC script in the settings read and run.
@@ -90,8 +90,8 @@ REQUIRED = {
     "win32": EVERYWHERE + VERIFIERS + [
         "straumr-sftp::suite windows_openssh::closed_proxy_is_a_connection_failure",
         "straumr-sftp::suite windows_openssh::unknown_host_key_is_refused",
-        "straumr-tls system::tests::on_windows::system_many_checks",
-        "straumr-tls system::tests::on_windows::system_verification_time",
+        "straumr-pki system::tests::on_windows::system_many_checks",
+        "straumr-pki system::tests::on_windows::system_verification_time",
         # Nothing but the permissions of Windows can say who may read the file.
         "straumr-tls tls::keylog::windows::tests::effective_token_follows_impersonation",
         "straumr-tls tls::keylog::windows::tests::effective_token_matches_windows_sdk",

@@ -169,7 +169,7 @@ impl SigningKey {
         let mut usable: Vec<_> = schemes
             .iter()
             .copied()
-            .filter(|&s| find_by_tls_scheme(version, Use::Handshake, s).is_some_and(&accept))
+            .filter(|&s| find_by_tls_scheme(version, Use::Proof, s).is_some_and(&accept))
             .collect();
         if let (Self::Ecdsa(_), AnyPublicKey::Ecdsa(k)) = (self, public) {
             let preferred = ecdsa_scheme(k.curve().natural_hash());
@@ -186,7 +186,7 @@ impl SigningKey {
     ) -> Vec<SignatureScheme> {
         self.ordered(version, leaf, |id| {
             id.with_key(leaf)
-                .is_some_and(|pair| policy.permits(Use::Handshake, pair))
+                .is_some_and(|pair| policy.permits(Use::Proof, pair))
         })
     }
 
@@ -207,7 +207,7 @@ impl SigningKey {
             Self::MlDsa(k) => SigningKeyRef::MlDsa(k),
             Self::External { .. } | Self::Device { .. } => return Err(Error::UnsupportedKeyType),
         };
-        let id = find_by_tls_scheme(version, Use::Handshake, scheme)
+        let id = find_by_tls_scheme(version, Use::Proof, scheme)
             .ok_or(Error::UnsupportedSignatureScheme(scheme))?;
         let signer = id
             .algorithm()
@@ -283,12 +283,12 @@ pub(crate) fn verify_signature(
     signature: straumr_crypto::signature::Signature<'_>,
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    let algorithm = find_by_tls_scheme(version, Use::Handshake, scheme)
+    let algorithm = find_by_tls_scheme(version, Use::Proof, scheme)
         .ok_or(ProtocolFault::SchemeVersion(signed))?;
     let pair = algorithm
         .with_key(key)
         .ok_or(ProtocolFault::SchemeKey(signed))?;
-    if policy.check(Use::Handshake, pair).is_err() {
+    if policy.check(Use::Proof, pair).is_err() {
         return Err(Error::DisallowedSignature {
             scheme,
             algorithm: AlgorithmId::fitted(pair),

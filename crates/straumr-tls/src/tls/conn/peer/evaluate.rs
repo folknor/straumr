@@ -16,7 +16,7 @@ pub(in crate::tls::conn) fn judge_server(
     evidence: &ServerCertificates,
     admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
 ) -> Result<AnyPublicKey, Error> {
-    let (judgement, finish) = Judgement::handshake();
+    let (judgement, finish) = crate::tls::judgement::Finalizer::handshake();
     let verdict = server_verdict(common, name, evidence, admit, judgement);
     finish.settle(Role::Client, verdict)
 }
@@ -31,7 +31,7 @@ fn server_verdict(
     let policy = common.rules.signatures();
     let chain = evidence.chain();
     let crl = evidence.crl();
-    let now = crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock);
+    let now = verification_time(common.verification_time.as_ref(), &*common.clock);
     let peer = crate::tls::PeerCertificates {
         chain,
         role: PeerRole::Server(crate::tls::config::ServerEvidence {
@@ -49,24 +49,21 @@ fn server_verdict(
             return delegate.verify(&peer, &common.rules, admit);
         }
         VerificationPlan::Unchecked { extra } => {
-            let key = decode_peer(chain.leaf(), crate::x509::cert::PeerRole::Unchecked(policy))
-                .map_err(|reason| Error::from(Fault::at(reason, crate::tls::ChainIndex(0))))?
-                .key;
+            let key = chain.unchecked_key(policy)?;
             (key, extra)
         }
         VerificationPlan::Builtin { roots, extra, .. } => {
             let trust = Trust::new(roots, &common.crls, &common.rules);
-            let (key, _) = verify_server(
-                &trust,
-                &crate::tls::pki::Presentation::peer(chain)?,
-                crl,
-                ServerIdentityCheck::Named(
+            let key = trust
+                .server(
+                    chain,
+                    crl,
                     name.ok_or(Error::MissingServerName)?,
                     common.verification.names(),
-                ),
-                now.as_ref().map_err(Clone::clone)?,
-                judgement,
-            )?;
+                    now.as_ref().map_err(Clone::clone)?,
+                    judgement,
+                )?
+                .into_key();
             (key, extra)
         }
     };
@@ -86,7 +83,7 @@ pub(in crate::tls::conn) fn judge_client(
     roots: &RootCertStore,
     chain: &crate::tls::CertChain,
 ) -> Result<AnyPublicKey, Error> {
-    let (judgement, finish) = Judgement::handshake();
+    let (judgement, finish) = crate::tls::judgement::Finalizer::handshake();
     let verdict = client_verdict(common, roots, chain, judgement);
     finish.settle(Role::Server, verdict)
 }
@@ -97,10 +94,9 @@ fn client_verdict(
     chain: &crate::tls::CertChain,
     judgement: Judgement,
 ) -> Result<AnyPublicKey, Error> {
-    let now =
-        crate::tls::pki::verification_time(common.verification_time.as_ref(), &*common.clock)?;
+    let now = verification_time(common.verification_time.as_ref(), &*common.clock)?;
     let trust = Trust::new(roots, &common.crls, &common.rules);
-    let (key, _) = verify_client(&trust, chain.as_slice(), &now, judgement)?;
+    let key = trust.client(chain, &now, judgement)?.into_key();
     run_certificate_verifier(
         common.peer_verifier.as_ref(),
         &crate::tls::PeerCertificates {
@@ -122,4 +118,16 @@ fn run_certificate_verifier(
         return Ok(());
     };
     verifier.verify(peer).map_err(VerifierError::verdict)
+}
+
+fn verification_time(
+    pinned: Option<&crate::x509::Time>,
+    clock: &dyn crate::tls::WallClock,
+) -> Result<crate::x509::Time, Error> {
+    pinned
+        .copied()
+        .or_else(|| {
+            straumr_base::time::unix(clock).map(|now| crate::x509::Time::from_unix(now.as_secs()))
+        })
+        .ok_or(Error::NoVerificationTime)
 }

@@ -22,7 +22,7 @@ use straumr_crypto::{
     rsa::{PssParams, RsaPolicy, RsaPrivateKey, RsaPublicKey},
 };
 use straumr_fuzz_engine::{Marks, Rng, Seed, Target};
-use straumr_tls::x509::{CtLog, SignatureAlgorithmIdentifier};
+use straumr_pki::x509::{CtLog, SignatureAlgorithmIdentifier};
 
 use crate::{
     der::WORDS as DER_WORDS,

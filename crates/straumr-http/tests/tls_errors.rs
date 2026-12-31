@@ -7,11 +7,12 @@ use std::{
     thread,
 };
 use straumr_http::*;
+use straumr_pki::RootCertStore;
 use straumr_test_support::{Peer, patience, read_head};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{
     ClientAuth, ClientConfig, ClientPolicy, Connection, Error as TlsError, Identity,
-    ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, Trust,
+    ProtocolVersion, ServerConfig, ServerPolicy, Trust,
 };
 
 /// An identity, and the trust in it.

@@ -128,7 +128,7 @@ fn min_rsa_key_bits_admits_small_rsa_keys_per_config() {
         let out = run(&mut client, &mut server);
         assert_eq!(
             why(out.client.clone()),
-            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
+            Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
             "{v:?}: {:?}",
             out.client
         );
@@ -205,7 +205,7 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
                 let refusal = out.refused_by(End::Server, AlertDescription::BadCertificate);
                 assert_eq!(
                     why_err(refusal),
-                    Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
+                    Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
                     "{v:?}"
                 );
             }
@@ -342,7 +342,8 @@ impl CaFixture {
 /// OpenSSL-generated 512-bit RSA self-signed certificate for [`HOST`]
 /// (`openssl req -x509 -newkey rsa:512 -sha256`, CA:FALSE, serverAuth +
 /// clientAuth, valid 2026-10-29..2046-10-24) and its PKCS#8 key.
-const RSA512_CERT_PEM: &str = include_str!("../../../testdata/rsa512_selfsigned_cert.pem");
+const RSA512_CERT_PEM: &str =
+    include_str!("../../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem");
 const RSA512_KEY_PEM: &str = straumr_test_support::pem::RSA_512;
 
 /// End to end over TLS 1.2 (`ECDHE-RSA` with an `rsa_pkcs1_sha256`
@@ -398,7 +399,7 @@ fn min_rsa_key_bits_512_admits_openssl_512_bit_certificate() {
             } else {
                 assert_eq!(
                     why(out.client.clone()),
-                    Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
+                    Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0)),
                     "floor {floor:?} verify={verify}: {:?}",
                     out.client
                 );

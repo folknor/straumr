@@ -14,12 +14,10 @@ use straumr_crypto::{
     mldsa::{ParameterSet, PrivateKey, PublicKey},
 };
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_tls::{
-    tls::{
-        ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
-        RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
-    },
-    x509::Certificate,
+use straumr_pki::{RootCertStore, x509::Certificate};
+use straumr_tls::tls::{
+    ClientConfig, ClientPolicy, Connection, Identity, PrivateAuthentication, PrivateExchange,
+    ServerConfig, ServerPolicy, SigningKey, Trust,
 };
 
 pub(super) const TARGETS: &[Target] = &[
@@ -247,7 +245,7 @@ static PEERS: LazyLock<(straumr_tls::tls::ClientTarget, ServerConfig)> = LazyLoc
     let mut rng = FixtureDrbg::<Sha256>::new(b"fuzz hybrid", b"fixture").unwrap();
     let (cert, key) = Certificate::loopback_server_with_rng(
         &validity(),
-        &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+        &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
         &mut rng,
     )
     .unwrap();

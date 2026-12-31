@@ -48,7 +48,7 @@
 //! all of them.
 
 use super::{Error, TlsLimit};
-use crate::tls::pki::limits::VERIFY_LIMITS;
+
 mod sizes;
 pub use sizes::{
     CertificateMessageLimit, InvalidCertificateMessageLimit, InvalidRecordSizeLimit,
@@ -353,7 +353,7 @@ pub(crate) const DEFAULT_CERTIFICATE_MESSAGE: usize = 128 * 1024;
 pub(crate) const MIN_CERTIFICATE_MESSAGE: usize = 1024;
 
 /// The most that can be configured for it. The certificates of a peer may have as much together
-/// ([`VERIFY_LIMITS`]), which the framing and the staples keep them below.
+/// (the PKI chain and entry limits), which the framing and the staples keep them below.
 pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 512 * 1024;
 
 /// The bound that a [`CertificateMessageLimit`](super::CertificateMessageLimit) stands for.
@@ -397,7 +397,6 @@ pub(crate) const MIN_PSK_BINDER: usize = 32;
 /// Independent of the peer parser. Allow longer local paths and alternatives,
 /// but bound both the parse table and the expensive signature checks.
 pub(crate) const MAX_OWN_CERTIFICATES: usize = 256;
-pub(crate) const MAX_OWN_LINK_CHECKS: usize = 1024;
 
 /// The most of our own chain that a `Certificate` message can hold: a 24-bit length, less some
 /// room for what may be stapled. A peer may take far less.
@@ -487,8 +486,8 @@ const _: () = assert!(MAX_VERSION_SELECTION.max() <= MAX_HANDSHAKE_MESSAGE.max()
 // message, whatever is configured, and by default that on each of them cannot either: they are
 // parts of it. A chain that was not received in a handshake, or that a platform has put together,
 // can still go over both.
-const _: () = assert!(MAX_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.chain_bytes);
-const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE <= VERIFY_LIMITS.certificate_bytes);
+const _: () = assert!(MAX_CERTIFICATE_MESSAGE <= straumr_pki::MAX_CHAIN_BYTES);
+const _: () = assert!(DEFAULT_CERTIFICATE_MESSAGE <= straumr_pki::MAX_CERTIFICATE_BYTES);
 // An echoed cookie fits in one ClientHello.
 const _: () = assert!(MAX_HRR_COOKIE_LEN.max() < u16::MAX as usize);
 // Representative ticket allowance, independent of the plaintext record limit.

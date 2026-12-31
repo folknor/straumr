@@ -12,10 +12,11 @@ use std::{
 };
 use straumr_base::entropy::{EntropyError, EntropySource, entropy_source};
 use straumr_http::{Body, Dispatch, Multipart, Request};
+use straumr_pki::RootCertStore;
 use straumr_sftp::telemetry::Event;
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
 use straumr_test_support::process_events;
-use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
+use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, Trust};
 use straumr_ws::{ClientHandshake, ClientOpening};
 
 /// The version of an SFTP server once it is asked, and nothing more until the session is

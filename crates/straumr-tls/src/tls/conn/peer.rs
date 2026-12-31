@@ -17,8 +17,7 @@ use crate::tls::codec::{CertificateFormat, CertificateList, CertificateVerify, S
 use crate::tls::config::PeerRole;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
-use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
-use crate::tls::pki::{ServerIdentityCheck, Trust, verify_client, verify_server};
+use crate::tls::pki::{CertificateReason, Judgement, RootCertStore};
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Error, HandshakeMessage, ProtocolFault,
     ProtocolVersion, VerifierError,
@@ -27,6 +26,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
+use straumr_pki::Trust;
 
 mod evaluate;
 mod presented;

@@ -209,7 +209,7 @@ fn mtls_rejects_untrusted_client() {
         pair::run(&mut client, &mut server).refused_by(End::Server, AlertDescription::UnknownCa);
     assert_eq!(
         why_err(error),
-        Fault::at(Reason::SelfSigned, crate::tls::ChainIndex(0))
+        Fault::positioned(Reason::SelfSigned, crate::tls::ChainIndex(0))
     );
 }
 

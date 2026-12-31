@@ -2,7 +2,7 @@
 use crate::common::{Failure, read_fixture};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use straumr_tls::{tls::ReferenceName, x509::Time};
+use straumr_pki::{ReferenceName, x509::Time};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]

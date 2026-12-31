@@ -42,6 +42,7 @@ packages = [
     "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
+    "straumr-pki",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
@@ -73,6 +74,7 @@ features = [
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
+    "straumr-pki/native-roots", "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-pki/public-suffix",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -104,6 +106,7 @@ packages = [
     "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
+    "straumr-pki",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
@@ -135,6 +138,7 @@ features = [
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
+    "straumr-pki/native-roots", "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-pki/public-suffix",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -334,7 +338,7 @@ stage = "pre-test"
 name = "no-constant-cfg-predicates"
 pattern = '\b(?:all|any)\(\s*\)'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 message = "simplify empty cfg predicates and their enclosing conditions"
 
 # Differential tests report the kernels they ran through one helper, so a
@@ -353,7 +357,7 @@ message = "report kernel coverage with crate::cpu::report_kernel"
 name = "crypto-cpu-probe-owner"
 pattern = '\bis_(?:x86|aarch64)_feature_detected\b'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/cpu.rs"]
 region = "code"
 message = "take the kernel's token from crate::cpu of straumr-crypto"
@@ -377,7 +381,7 @@ message = "draw from straumr_base::entropy::OsRng, or from the EntropySource tha
 name = "crypto-system-source-is-a-convenience"
 pattern = '(?:&(?:mut\s+)?|[=(]\s*)(?:\w+::)*OsRng\b|\bOsRng\s*\.'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/ec/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/jose.rs", "crates/straumr-tls/src/x509/**/*.rs"]
+paths = ["crates/straumr-crypto/src/rsa/**/*.rs", "crates/straumr-crypto/src/ec/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-crypto/src/mlkem/**/*.rs", "crates/straumr-crypto/src/jose.rs", "crates/straumr-pki/src/x509/**/*.rs"]
 region = "code"
 test_code = "skip"
 allow_marker = "// system source:"
@@ -391,7 +395,7 @@ message = "take the source as a parameter, or call the form that does and name i
 name = "crypto-attributed-kernels-are-safe"
 pattern = '#\[target_feature\([^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?unsafe\s+fn|allow\([^)]*unused_unsafe'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 region = "code"
 multiline = true
 message = "make the kernel a safe fn and keep unsafe to the memory access"
@@ -415,7 +419,7 @@ message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 name = "ct-barrier-owner"
 pattern = '"/\* \{0\} \*/"|\bblack_box\(.*\bwrapping_neg\b'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/ct/barrier.rs"]
 message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}; TLS makes no masks"
 
@@ -431,7 +435,7 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['const PRIVATE_MODE: u32 = 0o600;', '\bconst (?:COLON|HTTPS_PORT): u16 =', '\bconst (?:USER_SIZE|ACL_SIZE|HANDSHAKE_HEADER_LEN|ENCODED_LEN|OVERHEAD|AEAD_TAG_LEN|P384_POINT): usize =', '\bconst (?:OCSP|NAMED_CURVE|RSA_SIGN|ECDSA_SIGN|PSK_KE): u8 =', '\bconst (?:HELLO_REQUEST|CLIENT_HELLO|SERVER_HELLO|NEW_SESSION_TICKET|END_OF_EARLY_DATA|ENCRYPTED_EXTENSIONS|CERTIFICATE|SERVER_KEY_EXCHANGE|CERTIFICATE_STATUS|CERTIFICATE_REQUEST|SERVER_HELLO_DONE|CERTIFICATE_VERIFY|CLIENT_KEY_EXCHANGE|FINISHED|KEY_UPDATE|COMPRESSED_CERTIFICATE): u8 =']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs", "crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
-exclude = ["crates/straumr-tls/src/tls/limits.rs", "crates/straumr-tls/src/tls/pki/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/limits.rs"]
 region = "code"
 test_code = "skip"
 message = "declare it in crates/straumr-tls/src/tls/limits.rs, or except it here if a wire format gives it"
@@ -444,8 +448,8 @@ name = "tls-trust-limits-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*(?:Duration|NonZeroU32)) ='
 except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/system/**/*.rs", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/roots/**/*.rs"]
-exclude = ["crates/straumr-tls/src/x509/limits.rs", "crates/straumr-tls/src/tls/pki/limits.rs"]
+paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-pki/src/signature_registry/**/*.rs","crates/straumr-pki/src/local.rs","crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-pki/src/pki/**/*.rs", "crates/straumr-pki/src/system/**/*.rs", "crates/straumr-pki/src/roots.rs", "crates/straumr-pki/src/roots/**/*.rs"]
+exclude = ["crates/straumr-pki/src/x509/limits.rs", "crates/straumr-pki/src/pki/limits.rs"]
 region = "code"
 test_code = "skip"
 message = "declare it in x509/limits.rs or tls/pki/limits.rs, or except it here if a format or a system gives it"
@@ -457,7 +461,7 @@ message = "declare it in x509/limits.rs or tls/pki/limits.rs, or except it here 
 name = "tls-pki-no-test-switches"
 pattern = '''[^\n][ \t]*#!?\[\s*cfg\b[^\]]*\btest\b|\bcfg_attr\s*\([^\]]*\btest\b|\bnot\s*\(\s*test\b|\bcfg!\s*\([^;{]*\btest\b'''
 require_live_paths = true
-paths = ["crates/straumr-tls/src/tls/pki/**/*.rs"]
+paths = ["crates/straumr-pki/src/pki/**/*.rs"]
 region = "code"
 multiline = true
 message = "put #[cfg(test)] at the left margin, on an item of its own, or tests run another verifier than ships"
@@ -480,7 +484,7 @@ message = "name the record-size constant from crates/straumr-tls/src/tls/limits.
 name = "tls-peer-share-owner"
 pattern = '\b(?:EcPublicKey|X25519PublicKey)\s*>?\s*::\s*\w|\bdiffie_hellman\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/crypto/kex/ecdhe.rs"]
 region = "code"
 test_code = "skip"
@@ -498,7 +502,7 @@ test_code = "skip"
 message = "read and write handshake messages through tls::codec"
 
 # Every object identifier is in one of two tables, those of algorithms and keys in straumr-crypto
-# and those that only certificates know in straumr-tls, so that a wrong arc has one place to be and a
+# and those that only certificates know in straumr-pki, so that a wrong arc has one place to be and a
 # reader one place to look. A known identifier is written with the macro `oid!`, or out of
 # numbers or bytes in brackets, and this goes by both. Tests write arcs out, since they check
 # the table too.
@@ -506,8 +510,8 @@ message = "read and write handshake messages through tls::codec"
 name = "oid-owner"
 pattern = '\boid\s*!\s*[(\[{]|\b(?:from_body|from_arcs|body_of)\s*\(\s*&\s*\[|\btag::OID\s*,\s*&\s*\['
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-crypto/src/algorithm_oid.rs", "crates/straumr-tls/src/x509/oid.rs"]
+paths = ["crates/straumr-crypto/src/**/*.rs", "crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+exclude = ["crates/straumr-crypto/src/algorithm_oid.rs", "crates/straumr-pki/src/x509/oid.rs"]
 region = "code"
 multiline = true
 test_code = "skip"
@@ -521,8 +525,8 @@ message = "add the identifier to straumr_crypto::algorithm_oid, or to straumr_tl
 name = "extension-list-owner"
 pattern = '\bread_boolean\b|\btag::BOOLEAN\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
-exclude = ["crates/straumr-tls/src/x509/extension.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
+exclude = ["crates/straumr-pki/src/x509/extension.rs"]
 region = "code"
 test_code = "skip"
 message = "read the list as crate::x509::extension::Extensions and go through its entries"
@@ -622,7 +626,7 @@ message = "say what the code has to do and why, without the label of an old revi
 name = "no-module-wide-casts"
 pattern = '#!\[\s*(?:cfg_attr\([^\]]*)?(?:allow|expect)\([^\]]*\bclippy::(?:cast_|pedantic\b)'
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
+paths = ["crates/straumr-crypto/src/der/**/*.rs", "crates/straumr-crypto/src/keys/**/*.rs", "crates/straumr-crypto/src/mldsa/**/*.rs", "crates/straumr-pki/src/x509/**/*.rs", "crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-sftp/src/**/*.rs"]
 exclude = ["crates/straumr-crypto/src/mldsa/poly.rs"]
 region = "code"
 multiline = true
@@ -719,6 +723,13 @@ from = "straumr-http-core"
 forbid = "straumr-host"
 kinds = ["normal", "build"]
 
+# Even the tests of the certificate verifier must stand alone.
+[[dependency_rule]]
+name = "pki-without-tls"
+sweep = "all"
+from = "straumr-pki"
+forbid = "straumr-tls"
+
 # SSH handles the cryptography, including when all SFTP drivers are enabled. For this rule and the
 # next, `scripts/tests/test_checks.py` has dependencies that they must reject.
 [[dependency_rule]]
@@ -793,7 +804,7 @@ features = ["tokio", "webpki-roots", "native-roots", "system-trust", "public-suf
 name = "ws-without-tls"
 sweep = "ws-without-tls"
 from = "straumr-ws"
-forbid = ["straumr-tls", "straumr-http", "idna", "icu_normalizer", "icu_properties"]
+forbid = ["straumr-pki", "straumr-tls", "straumr-http", "idna", "icu_normalizer", "icu_properties"]
 kinds = ["normal", "build"]
 
 # Every published crate with its own features alone. In the other sweeps a member
@@ -810,6 +821,7 @@ packages = [
     "straumr-host",
     "straumr-http",
     "straumr-http-core",
+    "straumr-pki",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
@@ -820,7 +832,7 @@ features = [
     "blocking", "client", "compression", "connector", "dial", "dns", "entropy", "extract", "files", "form", "futures-io",
     "h2", "high-level-client", "http-connector", "json", "legacy-digests", "log",
     "multipart", "native-roots", "observer", "pac", "process", "public-suffix", "socket", "stream", "stub",
-    "system-trust", "tcp", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
+    "system-trust", "tcp", "test-support", "tls", "tokio", "tokio-process", "tokio-socket", "ureq", "web", "webpki-roots",
 ]
 
 # The shape the script benches build (brokkr.d/benches.toml), with the CPU
@@ -867,6 +879,7 @@ packages = [
     "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
+    "straumr-pki",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
@@ -898,6 +911,7 @@ features = [
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
+    "straumr-pki/native-roots", "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-pki/public-suffix",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -936,6 +950,7 @@ packages = [
     "straumr-fuzz-engine",
     "straumr-http",
     "straumr-http-core",
+    "straumr-pki",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
@@ -967,6 +982,7 @@ features = [
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
     "straumr-host/dns", "straumr-host/socket", "straumr-host/tcp", "straumr-host/tokio-process", "straumr-host/stream", "straumr-host/tokio-socket",
+    "straumr-pki/native-roots", "straumr-pki/system-trust", "straumr-pki/test-support", "straumr-pki/webpki-roots", "straumr-pki/public-suffix",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -994,7 +1010,7 @@ when = "off"
 name = "wasm"
 target = "wasm32-unknown-unknown"
 when = "off"
-packages = ["straumr-base", "straumr-crypto", "straumr-http-core", "straumr-tls"]
+packages = ["straumr-base", "straumr-crypto", "straumr-http-core", "straumr-pki", "straumr-tls"]
 no_default_features = true
 rustflags = ["--cfg", 'getrandom_backend="unsupported"']
 
@@ -1508,7 +1524,7 @@ name = "test-validity-owner"
 pattern = 'Validity::new\(\s*(?:\w+::)*Time::utc\(2024, 1, 1,[^)]*\),\s*(?:\w+::)*Time::utc\(20[34]'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs", "crates/*/tests/**/*.rs"]
-exclude = ["crates/straumr-tls/src/x509/time.rs"]
+exclude = ["crates/straumr-pki/src/x509/time.rs"]
 region = "code"
 multiline = true
 test_code = "only"
@@ -1521,7 +1537,7 @@ message = "take validity() of straumr_test_tls, or within straumr-tls that of te
 name = "tls-tests-one-pump"
 pattern = '\b(?:for\s+\w+\s+in\s+\d+\.\.[^{;]*|while\b[^{;]*|loop\s*)\{\s*(?:loop\s*\{\s*)?(?:(?:let\s+(?:mut\s+)?\w+\s*=|drop\(|match)\s*)?\w+\.(?:write_tls|pop|drive|outgoing)\(\)'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/tls/tests/pair.rs"]
 region = "code"
 multiline = true
@@ -1533,7 +1549,7 @@ message = "run both ends with tls::pair, and put what has to be seen or changed 
 name = "tls-tests-keep-errors"
 pattern = '\b(?:drop\(|let\s+_\s*=)\s*[\w.\[\]]+\.(?:process_new_packets|feed|drive|incoming)\s*\(|\.(?:process_new_packets|feed|drive|incoming)\([^;{}]*\)\s*\.ok\(\)\s*;'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "only"
@@ -1545,7 +1561,7 @@ message = "unwrap it or compare it, or say with // dropped: on the line above wh
 name = "test-rsa-key-owner"
 pattern = '\brsa2048_test_[ab]\.pem\b'
 require_live_paths = true
-paths = ["crates/straumr-tls/src/**/*.rs"]
+paths = ["crates/straumr-tls/src/**/*.rs", "crates/straumr-pki/src/**/*.rs"]
 region = "string"
 message = "take rsa_test_key_a() or rsa_test_key_b() of crate::test_util"
 
@@ -2003,7 +2019,7 @@ name = "tls-platform-owners"
 pattern = '\bconst \w+: (?:i32|isize|&\[(?:isize|&str)\]) =|\b(?:Duration::from_(?:secs|millis)|with_capacity)\(\d'
 except = ['const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;', 'const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
 require_live_paths = true
-paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/roots/**/*.rs","crates/straumr-tls/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
+paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-pki/src/roots/**/*.rs","crates/straumr-pki/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
 region = "code"
 test_code = "skip"
 message = "keep native locations in roots/native, OSStatus codes in system/macos/decision.rs and budgets in limits.rs"

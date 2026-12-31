@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_bench::figure::field;
 use straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions};
-use straumr_tls::tls::RootCertStore;
-use straumr_tls::x509::{CertSigner, Certificate};
+use straumr_pki::RootCertStore;
+use straumr_pki::x509::{CertSigner, Certificate};
 
 /// Where `roots-load` takes the roots from.
 enum Source {
@@ -207,7 +207,7 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let validity = template.validity();
     let mut extensions = template.extensions();
     let signer = CertSigner::try_from(&key).map_err(|e| format!("key: {e:?}"))?;
-    use straumr_tls::x509::{DeclaredRole, Issuer, Profile};
+    use straumr_pki::x509::{DeclaredRole, Issuer, Profile};
     let ca = Issuer::self_signed(
         signer,
         Profile::new(
@@ -222,8 +222,8 @@ pub fn issue(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome
     let authority = Issuer::from_certificate(&ca, signer).map_err(|e| format!("issuer: {e:?}"))?;
     // The benchmark rotates the signing key independently of the template.
     for e in &mut extensions {
-        if e.oid == straumr_tls::x509::oid::AUTHORITY_KEY_IDENTIFIER {
-            *e = straumr_tls::x509::extension::authority_key_identifier(
+        if e.oid == straumr_pki::x509::oid::AUTHORITY_KEY_IDENTIFIER {
+            *e = straumr_pki::x509::extension::authority_key_identifier(
                 &ca.subject_key_identifier()
                     .map_err(|e| format!("CA identifier: {e:?}"))?
                     .ok_or("missing CA identifier")?,

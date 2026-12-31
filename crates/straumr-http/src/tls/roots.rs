@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use straumr_diagnostics::report;
-use straumr_tls::{RootsError, tls::RootCertStore};
+use straumr_pki::{RootCertStore, RootsError};
 
 static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socket::tuning::LOADS));
 
@@ -424,13 +424,13 @@ mod tests {
     );
 
     fn run_a_logger_can_need_the_roots_that_it_hears_of() {
-        use straumr_tls::telemetry::Event::TlsInstalledRootsSkipped;
+        use straumr_pki::telemetry::Event::PkiInstalledRootsSkipped;
         type Logger = Box<dyn FnOnce() + Send>;
         static LOGGER: Lock<Option<Logger>> = Lock::new(None);
         // The only observer of the unit tests.
         straumr_diagnostics::set_observer(|event| {
             if event
-                == (TlsInstalledRootsSkipped {
+                == (PkiInstalledRootsSkipped {
                     count: 4711,
                     load: Default::default(),
                 })
@@ -451,7 +451,7 @@ mod tests {
                 tell.send(got).unwrap();
             }));
             let load = move || {
-                straumr_diagnostics::report!(TlsInstalledRootsSkipped {
+                straumr_diagnostics::report!(PkiInstalledRootsSkipped {
                     count: 4711,
                     load: Default::default()
                 });

@@ -69,7 +69,7 @@ use straumr_crypto::keys::AnyPublicKey;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey as MlDsaPrivateKey};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
-use straumr_tls::x509::{
+use straumr_pki::x509::{
     CertSigner, Certificate, DistinguishedName, Extension, GeneralName, Issuer, KeyUsageBits,
     Profile, Time, Validity, extension, oid,
 };
@@ -287,14 +287,14 @@ fn ca_key_usage() -> Extension {
 
 fn ca_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+        extension::basic_constraints(straumr_pki::x509::DeclaredRole::Ca { path_len: None }),
         ca_key_usage(),
     ]
 }
 
 fn leaf_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+        extension::basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
         extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).expect("valid fixture extension"),
         extension::subject_alt_name(&[GeneralName::dns(HOST).unwrap()])
@@ -353,7 +353,7 @@ fn intermediate(
 
 fn client_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+        extension::basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
         extension::extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).expect("valid fixture extension"),
     ]
@@ -390,7 +390,7 @@ fn crl(issuer: &Ca, number: u64, serials: impl Iterator<Item = u64>) -> Result<V
         .map_err(failed("CRL"))?;
     for serial in serials {
         builder.revoke(
-            straumr_tls::x509::SerialNumber::from_magnitude(&magnitude(serial)),
+            straumr_pki::x509::SerialNumber::from_magnitude(&magnitude(serial)),
             time(2026, 1, 1),
             None,
         );
@@ -527,9 +527,9 @@ fn alternate_fixture(dir: &Path) -> Result<u64, Failure> {
     let (root_b, root_b_cert) = root("bench alternate root B", keys.draw()?, &pki_validity(), 2)?;
     let shared = keys.draw()?;
     let shared_name = "bench alternate intermediate";
-    let constrained = extension::name_constraints(straumr_tls::x509::ConstraintSet {
-        permitted: &[straumr_tls::x509::Subtree::Dns(
-            straumr_tls::x509::DnsBase::parse("example.com").map_err(failed("name"))?,
+    let constrained = extension::name_constraints(straumr_pki::x509::ConstraintSet {
+        permitted: &[straumr_pki::x509::Subtree::Dns(
+            straumr_pki::x509::DnsBase::parse("example.com").map_err(failed("name"))?,
         )],
         excluded: &[],
     })

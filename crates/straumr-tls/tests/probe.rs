@@ -15,6 +15,7 @@ use party::{HOST, Party, asking, client, connect, server, validity};
 #[cfg(straumr_probe)]
 use straumr_crypto::probe;
 use straumr_crypto::{hash::HashId, keys::AnyPublicKey, rsa::RsaPrivateKey};
+use straumr_pki::x509::{CertSigner, DistinguishedName};
 use straumr_tls::{
     signature_registry::SignatureScheme,
     tls::{
@@ -22,7 +23,6 @@ use straumr_tls::{
         PrivateAuthentication as Auth, PrivateExchange as Exchange, ProtocolVersion,
         RecordSizeLimit, ServerPolicy, SigningKey, SupportedCipherSuite as Suite,
     },
-    x509::{CertSigner, DistinguishedName},
 };
 
 fn rsa_key(pem: &str) -> RsaPrivateKey {
@@ -186,9 +186,9 @@ fn issue_with_pss(key: &RsaPrivateKey) -> Vec<u8> {
             &signer.public_key(),
             &validity(),
             1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts([HOST]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts([HOST]).unwrap())
         .unwrap(),
     )
     .unwrap();
@@ -227,7 +227,7 @@ fn no_certificate_is_shown(broken: &RsaPrivateKey) {
             &AnyPublicKey::Rsa(broken.public_key().clone()),
             &validity(),
             3,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         ))
         .unwrap();
     let own = Identity::new(
@@ -309,4 +309,4 @@ fn a_level_ends_with_what_ran_under_it() {
     assert_eq!(suites_offered(), before);
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

@@ -4,7 +4,6 @@ use super::codec::SignatureScheme;
 use super::config::ConfigError;
 use super::crypto::SigKind;
 use super::pki::StapledCrl;
-use super::shown::{ShownChain, read_chain};
 use super::signer::HandshakeSigner;
 use super::{CertChain, ProtocolVersion};
 use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls12};
@@ -12,8 +11,8 @@ use crate::signature_registry::{SignaturePolicy, Use, find_by_tls_scheme, in_tls
 use crate::x509::Certificate;
 #[cfg(test)]
 use crate::x509::Fault;
-use crate::x509::cert::{CertificateRef, certifies};
-use crate::x509::{KeyUsageBit, OcspResponse};
+use straumr_pki::local::{IdentityIndex, LocalChain, LocalError, ShownChain};
+
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::ec::EcdsaPrivateKey;
@@ -246,20 +245,6 @@ pub struct Identity {
     insists: Option<SignatureScheme>,
 }
 
-// Check the algorithm identifiers even for links that ShownChain cannot
-// verify. An omitted issuer does not hide the algorithm of its signature.
-fn chain_member_in_tls12(
-    cert: &crate::x509::CertificateInspection,
-) -> Result<bool, crate::x509::Error> {
-    let signature = cert.signature_algorithm_oid()?;
-    cert.issuer()?;
-    cert.validity()?;
-    cert.subject()?;
-    let spki = straumr_crypto::keys::SubjectPublicKeyInfo::from_der(cert.spki_der()?.as_bytes())?;
-    let subject = spki.algorithm().oid();
-    Ok(in_tls12(signature) && in_tls12(subject))
-}
-
 /// Why none of the requested versions can use this identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentityRefusal {
@@ -414,60 +399,19 @@ impl Identity {
         }
         let chain = CertChain::new(chain).ok_or(IdentityError::ChainEmpty)?;
 
-        let mut tls12_exclusion = None;
-        // Inspect only failed reads. An unsupported issuer above the leaf
-        // can still be sent if it passes the independent identity checks.
-        let mut read = read_chain(chain.as_slice());
-        let shown = ShownChain::of(&read)?;
-        for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
-            let index = IdentityIndex(index);
-            let (eligible, broken) = match strict {
-                Ok(cert) => {
-                    let allowed = in_tls12(cert.fields.signed.algorithm().oid())
-                        && match &cert.key {
-                            AnyPublicKey::MlDsa(key) => in_tls12(key.parameter_set().oid()),
-                            AnyPublicKey::Rsa(_)
-                            | AnyPublicKey::RsaPss(..)
-                            | AnyPublicKey::Ecdsa(_)
-                            | AnyPublicKey::X25519(_) => true,
-                        };
-                    (Ok(allowed), cert.fields.broken_hash)
-                }
-                Err(error) => {
-                    let certificate = crate::x509::CertificateInspection::from_der(der.clone())
-                        .map_err(unreadable(index))?;
-                    error
-                        .check_identity(&certificate)
-                        .map_err(unreadable(index))?;
-                    (
-                        chain_member_in_tls12(&certificate),
-                        certificate.signed_with_broken_hash(),
-                    )
-                }
-            };
-            if tls12_exclusion.is_none() {
-                tls12_exclusion = match eligible {
-                    Ok(true) => None,
-                    Ok(false) => Some(IdentityExclusion::Chain { index }),
-                    Err(_) => Some(IdentityExclusion::Unreadable { index }),
-                };
+        let LocalChain {
+            shown,
+            leaf,
+            validity,
+            exclusion,
+        } = LocalChain::check(&chain, public, in_tls12)?;
+        let tls12_exclusion = exclusion.map(|(index, unreadable)| {
+            if unreadable {
+                IdentityExclusion::Unreadable { index }
+            } else {
+                IdentityExclusion::Chain { index }
             }
-            if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
-                return Err(IdentityError::WeakSignature { index });
-            }
-        }
-        // There is a leaf. The others have been judged before it, whatever is wrong with it.
-        let CertificateRef {
-            key: leaf, fields, ..
-        } = read
-            .swap_remove(0)
-            .map_err(|error| unreadable(IdentityIndex(0))(error.x509()))?;
-        if !fields.usage.permits(KeyUsageBit::DigitalSignature) {
-            return Err(IdentityError::KeyUsage);
-        }
-        if public.is_some_and(|public| !certifies(&leaf, public)) {
-            return Err(IdentityError::KeyMismatch);
-        }
+        });
         // Retain only usable codes, once each, in the device's preference order.
         // Rebuild the vector so a long caller list does not set its capacity.
         let mut key = key;
@@ -476,7 +420,7 @@ impl Identity {
                 let mut usable = Vec::new();
                 for &scheme in schemes.iter() {
                     if !usable.contains(&scheme)
-                        && find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Handshake, scheme)
+                        && find_by_tls_scheme(ProtocolVersion::TLSv1_3, Use::Proof, scheme)
                             .and_then(|id| id.with_key(&leaf))
                             .is_some()
                     {
@@ -488,7 +432,7 @@ impl Identity {
             SigningKey::Rsa(_) | SigningKey::Ecdsa(_) | SigningKey::MlDsa(_) => {}
         };
         Ok(Self {
-            validity: fields.validity,
+            validity,
             chain,
             key: Arc::new(key),
             leaf,
@@ -602,7 +546,7 @@ impl Identity {
         Self {
             // Test fixtures may deliberately present an unreadable leaf.
             validity: Self::test_validity(&chain),
-            shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
+            shown: Arc::new(ShownChain::fixture(&chain)),
             tls12_exclusion: None,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
@@ -623,7 +567,7 @@ impl Identity {
         Self {
             // Test fixtures may deliberately present an unreadable leaf.
             validity: Self::test_validity(&chain),
-            shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
+            shown: Arc::new(ShownChain::fixture(&chain)),
             tls12_exclusion: None,
             chain: CertChain::new(chain).unwrap(),
             key: Arc::new(SigningKey::Device {
@@ -683,18 +627,15 @@ impl ServerIdentity {
     ///
     /// One that is too large for any version of TLS is [`ConfigError::StatusTooLarge`],
     /// whatever it says. A responder error or any other failure of
-    /// [`OcspResponse::from_der`] or [`OcspResponse::check_extensions`] gives
+    /// [`straumr_pki::x509::OcspResponse::from_der`] or [`straumr_pki::x509::OcspResponse::check_extensions`] gives
     /// [`ConfigError::StapledOcsp`]. The client still checks
     /// the signature, dates and status for the leaf. TLS 1.3 has less room, which is for the
     /// `build` of the server to say.
     pub fn stapled_ocsp_response(mut self, der: Vec<u8>) -> Result<Self, ConfigError> {
         // Size first: it bounds what is parsed.
         super::codec::extension::check_status(&der)?;
-        let response = OcspResponse::from_der(der).map_err(ConfigError::StapledOcsp)?;
-        response
-            .check_extensions()
-            .map_err(ConfigError::StapledOcsp)?;
-        self.ocsp_response = Some(response.into_der().into());
+        let der = straumr_pki::local::ocsp_staple(der).map_err(ConfigError::StapledOcsp)?;
+        self.ocsp_response = Some(der.into());
         Ok(self)
     }
 
@@ -711,7 +652,7 @@ impl ServerIdentity {
     /// clients that [ask for one](super::ClientConfigBuilder::request_stapled_crl). A server
     /// for TLS 1.2 alone does not send it.
     ///
-    /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](super::CrlStore::add_der) refuses
+    /// This refuses a CRL that does not fit the message, that [`CrlStore::add_der`](straumr_pki::CrlStore::add_der) refuses
     /// or that has no `nextUpdate`. Whether it fits together with an OCSP response is for the
     /// `build` of the server to say. Whether clients can use it (its
     /// issuer, its dates, its signature) is not checked. A client that
@@ -761,15 +702,17 @@ impl ServerIdentity {
     }
 }
 
-/// Zero-based position in the configured local identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdentityIndex(pub usize);
-impl core::fmt::Display for IdentityIndex {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
+impl From<LocalError> for IdentityError {
+    fn from(error: LocalError) -> Self {
+        match error {
+            LocalError::Links { maximum } => Self::Links { maximum },
+            LocalError::Certificate { index, cause } => Self::Certificate { index, cause },
+            LocalError::WeakSignature { index } => Self::WeakSignature { index },
+            LocalError::KeyUsage => Self::KeyUsage,
+            LocalError::KeyMismatch => Self::KeyMismatch,
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,7 +1035,7 @@ mod tests {
     /// The size of an RSA key is for a policy to judge, on the leaf and above it.
     #[test]
     fn an_identity_can_have_a_small_key() {
-        let small = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
+        let small = include_str!("../../../straumr-pki/testdata/rsa512_selfsigned_cert.pem");
         let small = Certificate::from_pem(small).unwrap();
         let spki = small.spki_der().as_bytes().to_vec();
         let small = small.to_der().to_vec();

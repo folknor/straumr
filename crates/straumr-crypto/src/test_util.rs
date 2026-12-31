@@ -1,6 +1,6 @@
 //! Keys and a random generator that are the same in every run.
 //!
-//! The unit tests of straumr-tls compile this file too, so it names the crate from outside and
+//! The unit tests of straumr-pki and straumr-tls compile this file too, so it names the crate from outside and
 //! takes its public API alone.
 
 use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};

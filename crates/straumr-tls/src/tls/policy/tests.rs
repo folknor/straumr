@@ -427,7 +427,7 @@ fn narrowings_intersect_in_any_order() {
                         continue;
                     };
                     let name = id.as_str();
-                    for usage in [Use::Handshake, Use::Chain] {
+                    for usage in [Use::Proof, Use::Chain] {
                         let expected = start.0.signatures.has(usage, operation)
                             && !(banned && name.contains("secp256r1"))
                             && !(bits > 8192 && name.starts_with("rsa"));
@@ -690,7 +690,11 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
                 .0
                 .chain_rules()
                 .map(|rules| rules.issuers().clone())
-                .err();
+                .err()
+                .map(|error| {
+                    assert_eq!(error, beyond(PolicySetting::Issuers));
+                    straumr_pki::ConfigError::IssuerConflict
+                });
             assert_eq!(
                 offline
                     .clone()

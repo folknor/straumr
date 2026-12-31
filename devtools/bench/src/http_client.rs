@@ -52,7 +52,11 @@ use straumr_http::{
     BlockingClient, BlockingResponse, Client, Config, Connect, Connector, Direct, Duplex, Protocol,
     ProtocolPolicy, Request, Response, StatusCode, Target, TlsPolicy,
 };
-use straumr_tls::tls::{self, RootCertStore, SigningKey, Trust};
+use straumr_pki::RootCertStore;
+use straumr_tls::{
+    tls,
+    tls::{SigningKey, Trust},
+};
 use tokio::sync::{Semaphore, watch};
 
 #[path = "generated/http_client.rs"]

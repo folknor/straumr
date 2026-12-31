@@ -108,7 +108,8 @@ impl TlsConnector {
     ///
     /// ```
     /// # #[cfg(feature = "webpki-roots")] {
-    /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
+    /// use straumr_pki::RootCertStore;
+    /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, Trust}};
     /// let trust = Trust::roots(RootCertStore::mozilla())?;
     /// let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
     /// let settings = ureq::Agent::config_builder()

@@ -219,7 +219,8 @@ pub fn trusting(
     policy: straumr_tls::tls::ClientPolicy,
     identity: &straumr_server::tls::Identity,
 ) -> straumr_tls::tls::ClientTargetBuilder {
-    use straumr_tls::tls::{ClientConfig, RootCertStore, Trust};
+    use straumr_pki::RootCertStore;
+    use straumr_tls::tls::{ClientConfig, Trust};
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     ClientConfig::builder(policy, Trust::roots(roots).unwrap()).server_name("localhost")

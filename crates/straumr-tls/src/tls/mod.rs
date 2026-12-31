@@ -15,6 +15,7 @@ mod error;
 mod fault;
 mod groups;
 mod identity;
+use straumr_pki::local::IdentityIndex;
 pub(crate) mod keylog;
 pub(crate) mod limits;
 pub(crate) mod opts;
@@ -22,8 +23,10 @@ pub(crate) mod opts;
 #[path = "tests/pair.rs"]
 pub(crate) mod pair;
 pub(crate) mod peek;
-pub(crate) mod pki;
-pub use pki::ocsp::{OcspCheckError, OcspCheckOptions, OcspSigner, VerifiedStaple};
+pub(crate) use straumr_pki as pki;
+mod judgement;
+#[cfg(test)]
+pub(crate) use pki::{OcspCheckError, VerifiedStaple};
 pub(crate) mod plan;
 mod policy;
 pub(crate) mod refusal;
@@ -33,10 +36,9 @@ mod signer;
 pub(crate) mod trust;
 mod version;
 
-pub use crate::ident::{DnsName, ReferenceName, ReferenceNameError};
 pub use crate::model::TlsFailureClass;
 pub(crate) use crate::model::TlsRole as Role;
-pub use crate::model::{ChainIndex, OcspIndex};
+pub(crate) use crate::model::{ChainIndex, OcspIndex};
 pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
@@ -62,18 +64,20 @@ pub use fault::{
 };
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{
-    Identity, IdentityError, IdentityExclusion, IdentityIndex, IdentityRefusal, ManualSigner,
-    NotSigningKey, ServerIdentity, SigningKey,
+    Identity, IdentityError, IdentityExclusion, IdentityRefusal, ManualSigner, NotSigningKey,
+    ServerIdentity, SigningKey,
 };
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
 pub use limits::{InvalidCertificateMessageLimit, InvalidRecordSizeLimit};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, OfferedName, RejectedHello, peek_client_hello};
-pub use pki::{
-    Admission, CertChain, CertificatePolicy, CertificateReason, CertificateRejection,
-    CrlInputIndex, CrlLimits, CrlRefreshError, CrlSkips, CrlStore, IssuerPolicy, NameForm,
-    OcspRefusal, PathLimit, PemBlockIndex, PemCrls, PemCrlsError, RootCertStore, StoreError,
-    VerifiedPath, registry_suffix,
+pub(crate) use pki::{
+    CertChain, CertificatePolicy, CertificateReason, CertificateRejection, CrlSkips, RootCertStore,
+    VerifiedPath,
+};
+#[cfg(test)]
+pub(crate) use pki::{
+    CrlInputIndex, CrlLimits, CrlRefreshError, CrlStore, IssuerPolicy, PathLimit,
 };
 pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, ServerPolicy};
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
@@ -81,6 +85,10 @@ pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure
 pub use signer::{LocalKeyRequired, LocalSigner};
 pub use straumr_base::time::WallClock;
 pub use straumr_host::SystemClock;
+pub(crate) use straumr_pki::{DnsName, ReferenceName, ReferenceNameError};
 pub use trust::{ClientAuth, ClientAuthMode, EmptyRoots, Trust};
 pub(crate) use version::ContentType;
 pub use version::{ProtocolVersion, UnknownCode};
+
+#[cfg(all(test, feature = "system-trust"))]
+mod system_tests;

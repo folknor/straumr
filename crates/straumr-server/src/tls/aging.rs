@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use straumr_base::panics::contain;
 use straumr_base::time::WallClock;
 use straumr_diagnostics::report;
-use straumr_tls::x509::Validity;
+use straumr_pki::x509::Validity;
 
 /// Local warning history is independent of the diagnostics vocabulary.
 enum Warning {
@@ -75,7 +75,7 @@ impl Aging {
 
 /// Both ends belong to it, as for whoever verifies it.
 fn stage(validity: &Validity, now: u64) -> Option<(Warning, i128, i128)> {
-    use straumr_tls::x509::{Time, ValidityError};
+    use straumr_pki::x509::{Time, ValidityError};
     let not_before = validity.not_before().unix_seconds();
     let not_after = validity.not_after().unix_seconds();
     let stage = match validity.check(&Time::from_unix(now)) {
@@ -97,7 +97,7 @@ fn stage(validity: &Validity, now: u64) -> Option<(Warning, i128, i128)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_tls::x509::Time;
+    use straumr_pki::x509::Time;
 
     #[test]
     fn settings_certificate_dates() {

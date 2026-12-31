@@ -8,8 +8,8 @@ use alloc::sync::Arc;
 use super::config::CertificateMessageLimit;
 use super::pki::RootCertStore;
 use super::{
-    AlertDescription, CertificateError, CertificateReason, CertificateVerification,
-    CertificateVerifier, Error, InternalFault, VerifierError,
+    AlertDescription, CertificateReason, CertificateVerification, CertificateVerifier, Error,
+    InternalFault, VerifierError,
 };
 
 /// A trust store must have at least one anchor.
@@ -30,20 +30,15 @@ impl core::error::Error for EmptyRoots where Self: Send + Sync + 'static {}
 /// cheap to clone.
 ///
 /// ```
-/// use straumr_tls::tls::{EmptyRoots, RootCertStore, Trust};
+/// use straumr_pki::RootCertStore;
+/// use straumr_tls::tls::{EmptyRoots, Trust};
 /// // A root file with nothing in it is found here, and not by the first server.
 /// assert_eq!(Trust::roots(RootCertStore::new()).err(), Some(EmptyRoots));
 /// ```
 #[derive(Clone)]
 pub struct Trust(Arc<ServerAuth>);
 
-/// Whether a server certificate must be for the name the client asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NameCheck {
-    Required,
-    /// Set by [`Trust::dangerously_accept_invalid_hostnames`] alone.
-    Exempt,
-}
+pub(crate) use straumr_pki::NameCheck;
 
 #[derive(Clone)]
 pub(crate) enum ServerAuth {
@@ -66,7 +61,7 @@ pub(crate) enum PlatformVerifier {
     Opaque(Arc<dyn CertificateVerifier>),
     /// The verifier of this machine, which also says what path it chose.
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    System(Arc<crate::system::Machine>),
+    System(Arc<straumr_pki::system::Machine>),
 }
 
 impl PlatformVerifier {
@@ -104,13 +99,14 @@ impl PlatformVerifier {
     /// certificate then, but only for an answer that is about the chain as a whole or about
     /// its leaf, and that says no more than that the issuer is unknown.
     fn explained(
-        leaf: &super::pki::JudgedLeaf<'_>,
+        leaf: &straumr_pki::DelegateLeaf<'_>,
         rules: &super::pki::ChainRules,
         answer: VerifierError,
     ) -> VerifierError {
         match answer {
             VerifierError::Refused(refusal)
-                if issuer_unknown(&refusal) && leaf.self_signed(rules.signatures()) =>
+                if refusal.alert() == AlertDescription::UnknownCa
+                    && leaf.explains_unknown_issuer(refusal.detail(), rules.signatures()) =>
             {
                 VerifierError::Refused(
                     refusal
@@ -138,17 +134,12 @@ impl PlatformVerifier {
             .server()
             .ok_or_else(|| Error::from(InternalFault::VerifierRole))?;
         let name = server.name.ok_or(Error::MissingServerName)?;
-        let der = peer.chain.leaf();
-        let supplied = match self {
-            Self::Opaque(_) => super::pki::LeafSource::Peer,
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            Self::System(machine) => machine.leaf_source(der),
-        };
-        let leaf = super::pki::platform_leaf(der, name, server.check, supplied, rules.signatures())
-            .map_err(Error::Certificate)?;
-        admit(leaf.key())?;
         match self {
             Self::Opaque(verifier) => {
+                let leaf = peer
+                    .chain
+                    .for_delegate(name, server.check, rules.signatures())?;
+                admit(leaf.key())?;
                 verifier
                     .verify(peer)
                     .map_err(|error| Self::explained(&leaf, rules, error).verdict())?;
@@ -156,27 +147,29 @@ impl PlatformVerifier {
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::System(machine) => {
-                let key = leaf.key().clone();
-                machine
-                    .verify(peer, rules, leaf, |leaf, error| {
-                        Self::explained(leaf, rules, error)
-                    })
-                    .map_err(VerifierError::verdict)?;
-                Ok(key)
+                let prepared = machine.prepare(
+                    straumr_pki::system::ServerInput {
+                        chain: peer.chain,
+                        name,
+                        check: server.check,
+                        time: server.time,
+                        judgement: peer.judgement,
+                    },
+                    rules,
+                )?;
+                admit(prepared.key())?;
+                if server.time.is_none() {
+                    return Err(VerifierError::unavailable(Error::NoVerificationTime).verdict());
+                }
+                prepared.verify().map_err(|error| match error {
+                    straumr_pki::VerifierError::Refused(error) => Error::from(error),
+                    straumr_pki::VerifierError::Unavailable(error) => {
+                        VerifierError::unavailable(error).verdict()
+                    }
+                })
             }
         }
     }
-}
-
-fn issuer_unknown(refusal: &CertificateError) -> bool {
-    refusal.alert() == AlertDescription::UnknownCa
-        && match refusal.reason() {
-            CertificateReason::UnknownIssuer => {
-                matches!(refusal.position(), None | Some(crate::tls::ChainIndex(0)))
-            }
-            CertificateReason::Verifier { code: None } => refusal.position().is_none(),
-            _ => false,
-        }
 }
 
 type Check = Arc<dyn CertificateVerifier>;
@@ -265,6 +258,24 @@ fn anchored(roots: RootCertStore) -> Result<RootCertStore, EmptyRoots> {
 }
 
 impl Trust {
+    #[cfg(feature = "system-trust")]
+    /// Use the machine's trust settings for server authentication.
+    pub fn system(trust: &straumr_pki::SystemTrust) -> Self {
+        match trust.verifier() {
+            #[cfg(any(windows, target_os = "macos"))]
+            straumr_pki::SystemVerifier::Platform(machine) => {
+                Self::delegate(PlatformVerifier::System(machine))
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            straumr_pki::SystemVerifier::Installed(roots) => Self::installed(roots),
+        }
+    }
+    /// Authenticate servers with the roots selected by the enabled features.
+    /// Loading fails when there is no usable root.
+    pub fn configured() -> Result<Self, straumr_pki::RootsError> {
+        Self::roots(RootCertStore::configured()?).map_err(|_| straumr_pki::RootsError::NoSource)
+    }
+
     /// The verification of this crate, with these roots and pins, and with what the store
     /// distrusts.
     ///
@@ -276,7 +287,7 @@ impl Trust {
         }))
     }
 
-    /// The same for what a [`SystemTrust`](crate::SystemTrust) has loaded. It holds a root,
+    /// The same for what a [`SystemTrust`](straumr_pki::SystemTrust) has loaded. It holds a root,
     /// or there would be none.
     #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
     pub(crate) fn installed(roots: RootCertStore) -> Self {

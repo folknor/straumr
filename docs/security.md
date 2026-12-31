@@ -17,14 +17,14 @@ build, and no crate wraps a C library (`deny.toml` and `scripts/check_deps.py`
 enforce this against every lockfile, permitting only pure-Rust OS bindings such
 as `windows-sys` and `linux-raw-sys`).
 
-### `straumr-crypto` and `straumr-tls`
+### `straumr-crypto`, `straumr-pki` and `straumr-tls`
 
 `straumr-crypto` has the primitives and the formats of keys, and says what a key
 can do. It decides nothing about what is allowed: it computes SHA-1, for one, and
 takes smaller RSA keys than TLS does. `straumr-tls` stands on it and holds the policy.
 
-`straumr-tls` implements TLS 1.2 and TLS 1.3 for both clients and servers, X.509 path
-validation, and a sans-IO core with blocking, `tokio`, and `futures-io`
+`straumr-tls` implements TLS 1.2 and TLS 1.3 for both clients and servers. It delegates X.509 path
+validation to `straumr-pki` and provides a sans-IO core with blocking, `tokio`, and `futures-io`
 drivers.
 
 - **Included:** AEAD cipher suites only (`AES-128-GCM`, `AES-256-GCM`,
@@ -351,7 +351,7 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   ML-DSA. `straumr-tls` has the RFC 8448 TLS 1.3 handshake vectors.
 - **Certificate verification comparisons:** comparison tests against OpenSSL
   and against the pinned `x509-limbo` corpus, with every intentional divergence
-  recorded in `crates/straumr-tls/tests/limbo-policy.txt` (see
+  recorded in `crates/straumr-pki/tests/limbo-policy.txt` (see
   [test-environment.md](test-environment.md)).
 - **Interop suites:** automated tests against external peers -- OpenSSL 3.6+
   (including hybrid key exchange, EMS, client certificates, and whole-chain
@@ -435,8 +435,9 @@ Every published crate sets either `#![forbid(unsafe_code)]` or
   (`src/ct/barrier.rs`), and, in tests, Valgrind Memcheck requests
   (`src/memcheck.rs`).
   See [CPU.md](../crates/straumr-crypto/CPU.md).
-- **`straumr-tls` (`#![deny(unsafe_code)]`):** Windows CryptoAPI and
-  macOS Security.framework bindings (`src/system/`), and the owner and permissions of a key log
+- **`straumr-pki`** uses Windows CryptoAPI and
+  macOS Security.framework bindings (`src/system/`).
+- **`straumr-tls`** checks the owner and permissions of a key log
   file on Windows (`src/tls/keylog/windows.rs`). In tests, a waker whose clone panics
   (`src/stream/tests/sides.rs`).
 - **`straumr-proxy` (`#![deny(unsafe_code)]`):** Windows WinHTTP

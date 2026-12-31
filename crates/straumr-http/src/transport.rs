@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(refusal.alert(), AlertDescription::BadCertificate);
         assert_eq!(
             refusal.reason(),
-            &straumr_tls::tls::CertificateReason::NameMismatch
+            &straumr_pki::CertificateReason::NameMismatch
         );
         peer.join().unwrap();
     }
@@ -846,7 +846,8 @@ mod tests {
     /// a connection of its own.
     #[test]
     fn a_policy_that_cannot_be_used_reaches_nobody() {
-        use straumr_tls::tls::{CertificateReason, Error as TlsError};
+        use straumr_pki::CertificateReason;
+        use straumr_tls::tls::Error as TlsError;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let elsewhere = TlsPolicy::custom(|_, _| {

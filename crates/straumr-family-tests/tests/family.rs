@@ -5,16 +5,14 @@ use std::{
     time::Instant,
 };
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
+use straumr_pki::RootCertStore;
 use straumr_server::{
     BodyLimit, Response,
     tls::Acceptor,
     web::{self, App, Reply},
 };
 use straumr_test_support::{Peer, patience, woken_within};
-use straumr_tls::{
-    TlsConnector, TlsStream,
-    tls::{self, Connection, RootCertStore},
-};
+use straumr_tls::{TlsConnector, TlsStream, tls, tls::Connection};
 use straumr_ws as ws;
 
 #[path = "family/dialling.rs"]

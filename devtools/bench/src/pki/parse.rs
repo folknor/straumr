@@ -5,7 +5,7 @@ use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixtur
 use std::fmt::Debug;
 use std::hint::black_box;
 use straumr_bench::figure::field;
-use straumr_tls::x509::{Certificate, CertificateRevocationList, OcspResponse};
+use straumr_pki::x509::{Certificate, CertificateRevocationList, OcspResponse};
 
 /// Reads one object and says how many things of the kind that the case is about
 /// it had in it.

@@ -18,6 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_pki::RootCertStore;
 #[cfg(feature = "h2")]
 use straumr_server::EventSink;
 use straumr_server::{
@@ -30,10 +31,10 @@ use straumr_server::{
 use straumr_test_support::{HandClock, Peer, eventually, patience};
 use straumr_tls::{
     TlsStream,
+    tls::ProtocolVersion::{TLSv1_2, TLSv1_3},
     tls::{
-        ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection,
-        ProtocolVersion::{TLSv1_2, TLSv1_3},
-        RootCertStore, ServerConfig, ServerPolicy, SigningKey, Trust,
+        ClientAuth, ClientConfig, ClientPolicy, ClientTargetBuilder, Connection, ServerConfig,
+        ServerPolicy, SigningKey, Trust,
     },
 };
 use straumr_ws::ServerHandshake;
@@ -974,7 +975,7 @@ fn truncated_upload_and_disconnects() {
 fn client_certificates_reach_the_handler() {
     use straumr_base::entropy::OsRng;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
-    use straumr_tls::x509::{CertSigner, DistinguishedName};
+    use straumr_pki::x509::{CertSigner, DistinguishedName};
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Issuer::self_signed(
         CertSigner::Ecdsa(&key),
@@ -983,9 +984,9 @@ fn client_certificates_reach_the_handler() {
             &CertSigner::Ecdsa(&key).public_key(),
             &straumr_test_tls::validity(),
             1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts(["client"]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts(["client"]).unwrap())
         .unwrap(),
     )
     .unwrap();
@@ -1161,4 +1162,4 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
     task.await.unwrap().unwrap();
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

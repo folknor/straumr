@@ -111,6 +111,11 @@ class Checks(unittest.TestCase):
                 ([("straumr-base", "normal"), ("straumr-base", "straumr-host", "normal")], True),
                 ([("straumr-test-support", "dev"), ("straumr-test-support", "straumr-host", "normal")], False),
             ]),
+            ("pki-without-tls", "straumr-pki", [
+                ([("straumr-tls", "normal")], True), ([("straumr-tls", "dev")], True),
+                ([("straumr-test-tls", "dev"), ("straumr-test-tls", "straumr-tls", "normal")], True),
+                ([(crypto, "normal")], False),
+            ]),
             ("sftp-without-crypto", "straumr-sftp", [
                 ([(crypto, "normal")], True), ([(crypto, "dev")], True), ([(crypto, "build")], True),
                 ([("straumr-host", "normal"), ("straumr-host", crypto, "normal")], True),
@@ -723,7 +728,7 @@ class Checks(unittest.TestCase):
 
     def test_fuzz_sources(self):
         for directory, inside, outside in [
-            ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-base", "crates/straumr-http-core", "devtools/fuzz-engine",
+            ("devtools/fuzz", {"crates/straumr-tls", "crates/straumr-pki", "crates/straumr-base", "crates/straumr-http-core", "devtools/fuzz-engine",
                                "crates/straumr-test-http1", "crates/straumr-sftp"},
              {"crates/straumr-ws", "devtools/fuzz-ws", "crates/straumr-test-ws"}),
             ("devtools/fuzz-ws", {"crates/straumr-ws", "crates/straumr-http", "devtools/fuzz-engine",

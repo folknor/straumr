@@ -424,7 +424,7 @@ impl Measured {
     }
 }
 
-fn size_of_chain(chain: Option<&straumr_tls::tls::CertChain>) -> usize {
+fn size_of_chain(chain: Option<&straumr_pki::CertChain>) -> usize {
     chain.map_or(0, |chain| chain.as_slice().iter().map(Vec::len).sum())
 }
 

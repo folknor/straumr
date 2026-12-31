@@ -148,7 +148,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
 - **TLS roots and policy**: Enabled root features combine across the dependency
   graph. Without any root source, the default `TlsPolicy` fails every TLS
   connection with `ErrorKind::TlsSetup` before dialing. For a fixed trust store,
-  build a `straumr_tls::tls::RootCertStore` and set `Config::connector` to
+  build a `straumr_pki::RootCertStore` and set `Config::connector` to
   `Arc::new(Direct(TlsPolicy::with_trust(Trust::roots(roots)?)))`. Use
   `TlsPolicy::with_client_policy` (for example `ClientPolicy::private()`),
   another `straumr_tls::tls::Trust`, or `TlsPolicy::custom` for further control.

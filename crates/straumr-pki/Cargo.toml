@@ -1,0 +1,60 @@
+[package]
+name = "straumr-pki"
+description = "Pure-Rust X.509 certificates, path validation, revocation and system trust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The code is MIT OR Apache-2.0. The Public Suffix List data
+# (src/pki/public_suffix_list.rs) is MPL-2.0. It is compiled in only with
+# the `public-suffix` feature, but ships in the published package either way,
+# so the licence names both.
+license = "(MIT OR Apache-2.0) AND MPL-2.0"
+repository.workspace = true
+keywords = ["tls", "ssl", "x509", "https", "sans-io"]
+categories = ["network-programming", "cryptography"]
+exclude = ["/tests", "/testdata"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Construction of fixtures for the workspace tests.
+test-support = []
+default = ["webpki-roots", "public-suffix"]
+# Compile in the Public Suffix List (MPL-2.0 data) so wildcards over a
+# multi-label public suffix (`*.co.uk`) match nothing. Without it, only
+# single-label suffixes (`*.com`) are refused.
+public-suffix = []
+webpki-roots = ["dep:webpki-root-certs"]
+# Add the system's root bundle to RootCertStore::configured. Outside Unix only
+# what SSL_CERT_FILE or SSL_CERT_DIR names is added.
+native-roots = []
+# SystemTrust: CryptoAPI on Windows, Security.framework on macOS, the installed
+# root bundle elsewhere.
+system-trust = ["windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_Security_Cryptography"]
+
+[dependencies]
+straumr-base = { workspace = true, features = ["entropy"] }
+straumr-crypto.workspace = true
+straumr-diagnostics.workspace = true
+icu_normalizer.workspace = true
+icu_properties.workspace = true
+idna.workspace = true
+webpki-root-certs = { workspace = true, optional = true}
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation"]}
+
+[dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
+straumr-test-support.workspace = true
+# For the format of the x509-limbo corpus, whose objects are read without leeway.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

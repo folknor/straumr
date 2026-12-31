@@ -342,7 +342,7 @@ fn the_private_profile_has_no_exceptions() {
 /// The verifier of a machine, which nobody asks here.
 #[cfg(feature = "system-trust")]
 fn native() -> crate::tls::trust::PlatformVerifier {
-    crate::tls::trust::PlatformVerifier::System(Arc::new(crate::system::Machine::unasked()))
+    crate::tls::trust::PlatformVerifier::System(Arc::new(straumr_pki::system::Machine::unasked()))
 }
 
 /// What a verifier in place of the built-in one can stand beside. It decides about the
@@ -441,7 +441,7 @@ fn unchecked_certificates_are_held_to_the_policy_all_the_same() {
         let out = run(&mut client, &mut Connection::server(&server));
         assert_eq!(
             why(out.client),
-            Fault::at(Reason::DisallowedKey, crate::tls::ChainIndex(0))
+            Fault::positioned(Reason::DisallowedKey, crate::tls::ChainIndex(0))
         );
         assert_eq!(
             out.server.unwrap_err().peer_alert(),

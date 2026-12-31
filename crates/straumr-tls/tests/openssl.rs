@@ -856,11 +856,12 @@ fn openssl_staples_for_the_whole_chain() {
     use straumr_base::entropy::OsRng;
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     use straumr_crypto::keys::AnyPublicKey;
-    use straumr_tls::tls::{Error, RootCertStore};
-    use straumr_tls::x509::{
+    use straumr_pki::RootCertStore;
+    use straumr_pki::x509::{
         CertSigner, Certificate, DistinguishedName, Extension, GeneralName, OcspCertStatus, Time,
         extension,
     };
+    use straumr_tls::tls::Error;
     let key = || EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let (root_key, middle_key, leaf_key) = (key(), key(), key());
     let [root_signer, middle_signer, leaf_signer] =
@@ -877,7 +878,7 @@ fn openssl_staples_for_the_whole_chain() {
             &root_signer.public_key(),
             &validity,
             1,
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
         ),
     )
     .unwrap();
@@ -901,7 +902,7 @@ fn openssl_staples_for_the_whole_chain() {
         &middle_signer.public_key(),
         2,
         &[extension::basic_constraints(
-            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            straumr_pki::x509::DeclaredRole::Ca { path_len: None },
         )],
     );
     let leaf = issue(
@@ -911,7 +912,7 @@ fn openssl_staples_for_the_whole_chain() {
         &leaf_signer.public_key(),
         3,
         &[
-            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
+            extension::basic_constraints(straumr_pki::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::dns("localhost").unwrap()]).unwrap(),
         ],
     );
@@ -973,10 +974,7 @@ fn openssl_staples_for_the_whole_chain() {
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
             let refusal = cause.and_then(Error::certificate);
             let refusal = refusal.unwrap_or_else(|| panic!("{error:?}"));
-            assert_eq!(
-                refusal.reason(),
-                &straumr_tls::tls::CertificateReason::Revoked
-            );
+            assert_eq!(refusal.reason(), &straumr_pki::CertificateReason::Revoked);
             let at = Some(usize::from(middle_revoked));
             assert_eq!(
                 (
@@ -990,7 +988,7 @@ fn openssl_staples_for_the_whole_chain() {
             for (index, staple) in staples.iter().enumerate() {
                 assert_eq!(
                     tls.connection()
-                        .peer_ocsp_response(straumr_tls::tls::OcspIndex(index)),
+                        .peer_ocsp_response(straumr_pki::OcspIndex(index)),
                     Some(&staple[..])
                 );
             }
@@ -1249,4 +1247,4 @@ fn openssl_ed25519_identities_find_no_scheme() {
     }
 }
 
-use straumr_tls::x509::{Issuer, Profile};
+use straumr_pki::x509::{Issuer, Profile};

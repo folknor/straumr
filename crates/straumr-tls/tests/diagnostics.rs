@@ -6,6 +6,7 @@ use std::sync::{
 };
 use straumr_base::entropy::{EntropySource, OsRng};
 use straumr_crypto::{rng::RngError, rsa::RsaPrivateKey};
+use straumr_pki::x509::{CertSigner, DistinguishedName, Issuer, Profile};
 use straumr_test_support::observed;
 use straumr_tls::model::TlsRole;
 use straumr_tls::telemetry::Event;
@@ -15,7 +16,6 @@ use straumr_tls::{
         ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
         LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey, Trust,
     },
-    x509::{CertSigner, DistinguishedName, Issuer, Profile},
 };
 
 /// Gives random bytes until it is dry.
@@ -90,9 +90,9 @@ fn chain() -> Vec<Vec<u8>> {
             &signer.public_key(),
             &valid,
             1,
-            straumr_tls::x509::DeclaredRole::EndEntity,
+            straumr_pki::x509::DeclaredRole::EndEntity,
         )
-        .with_names(&straumr_tls::x509::GeneralName::hosts(["localhost"]).unwrap())
+        .with_names(&straumr_pki::x509::GeneralName::hosts(["localhost"]).unwrap())
         .unwrap(),
     );
     vec![cert.unwrap().to_der().to_vec()]
@@ -213,73 +213,4 @@ fn a_configuration_with_a_key_log_is_told_as_it_is_built() {
     });
     let role = TlsRole::Server;
     assert_eq!(told, [Event::TlsKeyLogEnabled { role }]);
-}
-
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[test]
-fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
-    let scratch = straumr_test_support::Scratch::new("skipped-roots");
-    let bundle = scratch.path().join("bundle.pem");
-    let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    std::fs::write(&bundle, bad.repeat(2)).unwrap();
-    let (count, told) = observed(|| {
-        let mut roots = straumr_tls::tls::RootCertStore::new();
-        let report = roots.add_native_roots_from(Some(&bundle), Some(&[]));
-        report.skipped().len()
-    });
-    assert_eq!(count, 2);
-    assert_eq!(
-        told,
-        [Event::TlsInstalledRootsSkipped {
-            count,
-            load: straumr_tls::model::TlsRootLoad {
-                refused: 2,
-                ..Default::default()
-            }
-        }]
-    );
-}
-
-#[cfg(any(feature = "native-roots", feature = "system-trust"))]
-#[test]
-fn installed_roots_report_duplicates_and_rollback() {
-    let scratch = straumr_test_support::Scratch::new("installed-roots");
-    let bundle = scratch.path().join("bundle.pem");
-    let pem = straumr_tls::x509::Certificate::loopback_server(&straumr_test_tls::validity(), &[])
-        .unwrap()
-        .0
-        .to_pem();
-    let mut store = straumr_tls::tls::RootCertStore::new();
-    store.add_pem(&pem).unwrap();
-    std::fs::write(&bundle, "").unwrap();
-    assert!(
-        store
-            .add_native_roots_from(Some(&bundle), Some(&[]))
-            .outcome()
-            .is_err()
-    );
-    std::fs::write(&bundle, &pem).unwrap();
-    let duplicate = store.add_native_roots_from(Some(&bundle), Some(&[]));
-    assert_eq!((duplicate.accepted(), duplicate.outcome().unwrap()), (1, 0));
-    std::fs::write(
-        &bundle,
-        format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
-    )
-    .unwrap();
-    let mixed = store.add_native_roots_from(Some(&bundle), Some(&[]));
-    assert_eq!(
-        (
-            mixed.accepted(),
-            mixed.skipped().len(),
-            mixed.outcome().unwrap()
-        ),
-        (1, 1, 0)
-    );
-    let failed =
-        store.add_native_roots_from(Some(&bundle), Some(&[scratch.path().join("missing")]));
-    assert!(failed.outcome().is_err());
-    assert_eq!(
-        (failed.loaded(), failed.accepted(), failed.rolled_back()),
-        (0, 0, 1)
-    );
 }

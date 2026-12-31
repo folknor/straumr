@@ -84,10 +84,8 @@ fn a_refused_handshake_is_a_failure_of_tls() {
 #[cfg(feature = "tls")]
 #[test]
 fn an_identity_says_which_part_is_wrong() {
-    use straumr_server::tls::{
-        Identity, IdentityError, IdentityField,
-        straumr_tls::x509::{Certificate, Time, Validity},
-    };
+    use straumr_pki::x509::{Certificate, Time, Validity};
+    use straumr_server::tls::{Identity, IdentityError, IdentityField};
     let (one, other) = (
         Identity::self_signed(&["localhost"]).unwrap(),
         Identity::self_signed(&["localhost"]).unwrap(),
@@ -99,12 +97,12 @@ fn an_identity_says_which_part_is_wrong() {
     for (chain, field) in [
         (
             good.clone() + &cut,
-            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(1)),
+            IdentityField::Certificate(straumr_pki::local::IdentityIndex(1)),
         ),
         (good, IdentityField::PrivateKey),
         (
             cut,
-            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(0)),
+            IdentityField::Certificate(straumr_pki::local::IdentityIndex(0)),
         ),
     ] {
         let error = Identity::from_pem(&chain, "secret").err().unwrap();
@@ -124,7 +122,7 @@ fn an_identity_says_which_part_is_wrong() {
             Validity::new(Time::from_unix(now - 60), Time::from_unix(now + 3600)).unwrap();
         let (cert, key) = Certificate::loopback_server(
             &validity,
-            &[straumr_tls::tls::ReferenceName::parse("localhost").unwrap()],
+            &[straumr_pki::ReferenceName::parse("localhost").unwrap()],
         )
         .unwrap();
         (cert.to_der().to_vec(), key.to_pkcs8_der())
@@ -135,15 +133,15 @@ fn an_identity_says_which_part_is_wrong() {
         (Vec::new(), IdentityField::MissingChain),
         (
             vec![leaf.clone(), leaf.clone(), Vec::new()],
-            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(2)),
+            IdentityField::Certificate(straumr_pki::local::IdentityIndex(2)),
         ),
         (
             vec![leaf.clone(), b"secret".to_vec()],
-            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(1)),
+            IdentityField::Certificate(straumr_pki::local::IdentityIndex(1)),
         ),
         (
             vec![b"secret".to_vec()],
-            IdentityField::Certificate(straumr_tls::tls::IdentityIndex(0)),
+            IdentityField::Certificate(straumr_pki::local::IdentityIndex(0)),
         ),
         (vec![another], IdentityField::LeafAndKey),
     ] {

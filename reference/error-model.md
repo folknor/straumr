@@ -75,6 +75,7 @@ on.
 | What became of a change over SFTP | one entry in the client, from before the request goes out until the call that asked has returned |
 | Whose failure ended a connection of the server | the operation that failed (`FailureCause`) |
 | Whether an error is a signer's | `Connection::drive` in straumr-tls, around its two calls of the signer, and `TlsStream` where it cannot wait for one |
+| The reason, position and classification of a certificate refusal | `straumr_pki::CertificateError`. TLS maps the classification to an alert in `tls::CertificateError::from` |
 | What a certificate verifier's answer means | `run_certificate_verifier` in straumr-tls |
 
 ## Streams
@@ -706,11 +707,11 @@ for it there as a payload. What the socket said is found through that, and throu
 know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
 
-Certificates, requests for one, CRLs and OCSP responses of straumr-tls show the length of
+Certificates, requests for one, CRLs and OCSP responses of straumr-pki show the length of
 their DER and none of it, and a name shows which attributes it has and not their values.
 The identifier of an unsupported extension is not printed either:
 `UnsupportedExtension` gives it to whoever asks. Any event can end up in a log line, so
-`tls::CertificateRejection` of straumr-tls leaves it out as well.
+`straumr_pki::CertificateRejection` leaves it out as well.
 
 ## Decided against
 
