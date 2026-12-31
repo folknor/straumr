@@ -78,7 +78,7 @@ pub enum OnDisconnect {
     /// Drop the source of a streamed reply while it has nothing to send. An
     /// asynchronous source is dropped soon after. A synchronous one on a worker
     /// is told so once it flushes or has filled a block. On HTTP/1.1 with
-    /// [`blocking::Server`](super::blocking::Server) it has the thread of the
+    /// [`blocking::Server`](crate::web::blocking::Server) it has the thread of the
     /// connection, and finds out by writing.
     /// On HTTP/2 a half-close leaves handlers and ready replies alone. Each
     /// source that waits, even later, loses only its own stream and reports
@@ -125,7 +125,7 @@ pub struct Config {
     /// For the whole body of a request, however it comes.
     pub upload_total: Timeout,
     /// Parser events between cooperative yields on the async upload path. On
-    /// [`blocking::Server`](super::blocking::Server) it is reads that find something.
+    /// [`blocking::Server`](crate::web::blocking::Server) it is reads that find something.
     pub upload_yield_every: NonZeroUsize,
     /// Per-read silence budget for Tokio response sources and asynchronous
     /// sources on the blocking drivers. It covers the filters too: what counts is

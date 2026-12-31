@@ -68,7 +68,7 @@ impl Sessions {
 
     fn start_with(
         tls: bool,
-        set: impl FnOnce(&mut Server<App>),
+        set: impl FnOnce(&mut Server),
         session: impl Fn(WebSocket<Stream>, Connection) + Send + Sync + 'static,
     ) -> Self {
         let session = Arc::new(session);
@@ -134,11 +134,7 @@ fn trusting(identity: &straumr_server::tls::Identity) -> Client {
     config.build().unwrap()
 }
 #[cfg(feature = "tls")]
-fn with_security(
-    server: Server<App>,
-    listener: TcpListener,
-    tls: bool,
-) -> (Server<App>, Option<Client>) {
+fn with_security(server: Server, listener: TcpListener, tls: bool) -> (Server, Option<Client>) {
     use straumr_server::tls::{Acceptor, Identity};
     if !tls {
         return (server.tcp(listener), None);
@@ -149,11 +145,7 @@ fn with_security(
     (server.tls(listener, acceptor), Some(client))
 }
 #[cfg(not(feature = "tls"))]
-fn with_security(
-    server: Server<App>,
-    listener: TcpListener,
-    _: bool,
-) -> (Server<App>, Option<Client>) {
+fn with_security(server: Server, listener: TcpListener, _: bool) -> (Server, Option<Client>) {
     (server.tcp(listener), None)
 }
 
@@ -341,7 +333,7 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
         let clock = HandClock::new();
         let (stuck, late) = mpsc::channel();
         let (ended, end) = mpsc::channel();
-        let limit = |server: &mut Server<App>| {
+        let limit = |server: &mut Server| {
             server.config.transport.connection_timeout = straumr_base::time::Timeout::After(BEYOND);
             server.config.transport.clocks.monotonic = Some(clock.handle());
         };

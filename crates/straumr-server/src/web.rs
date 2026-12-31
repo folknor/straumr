@@ -62,22 +62,23 @@ mod cors;
 pub mod extract;
 pub mod forwarded;
 mod params;
+mod reply;
 mod routes;
 mod service;
 mod sync;
 #[cfg(feature = "h2")]
 pub use crate::streaming::Http2;
 pub use crate::streaming::{
-    BlockingBody, Body, BodyFilter, BodyWatch, CollectionLimits, Concurrency, Config, ContextInfo,
-    Handoff, ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, Peer, Place,
-    Refusal, Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values, Workers,
-    field, sse,
+    BlockingBody, Body, BodyFilter, BodyWatch, Concurrency, Config, ContextInfo, Handoff,
+    ManualQueueClock, MetadataOnly, NoPlace, NoValue, NoWorker, OnDisconnect, Peer, Place, Refusal,
+    Reply, Resources, SettledErrorTooLarge, Threads, Trailers, Upgraded, Values, Workers, field,
+    sse,
 };
 use crate::streaming::{Task, body};
 pub use app::{App, Next, RewriteError};
 pub use build::RequestBuilder;
 pub use params::{Params, RawPath};
-pub use routes::{Route, Routes};
+pub use routes::{CollectionLimits, Route, Routes};
 pub use sync::SyncNext;
 pub mod blocking;
 #[cfg(any(feature = "compression", feature = "files"))]

@@ -1,6 +1,6 @@
 use super::{App, BodyFilter, Reply, coding::Preferences};
 use crate::RequestMessage;
-use crate::tuning::streaming::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
+use crate::tuning::application::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
 mod deflate;
 #[cfg(test)]

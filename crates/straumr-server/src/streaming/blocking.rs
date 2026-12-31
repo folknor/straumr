@@ -15,10 +15,9 @@ use crate::time::Attempt as Probe;
 use crate::time::{Budget, Halt, Transfer, Wait};
 use crate::tuning::streaming::VAIN_WAITS;
 use crate::{
-    BodyError, InvalidSetting, ListenerEvent, Phase, ServerConn,
+    BodyError, Phase, ServerConn,
     blocking::{
-        ShutdownHandle, Stream as _,
-        endpoint::{self, Security},
+        Stream as _, endpoint,
         link::Link,
         listener::{Events, Listen, Slot, Startup},
         taken::{Attempt, ReadNow, Taken},
@@ -33,17 +32,13 @@ use crate::{
 };
 use futures_lite::Stream as _;
 use rustix::event::PollFlags;
-#[cfg(unix)]
-use std::os::unix::net::UnixListener;
 use std::{
     future::Future,
     io::{self, ErrorKind, Read, Write},
-    net::TcpListener,
     pin::Pin,
     sync::{
         Arc, MutexGuard, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::SyncSender,
     },
     task::{Context, Poll, Wake, Waker, ready},
     thread,
@@ -57,152 +52,43 @@ use asks::{Ask, ParkCell};
 #[cfg(feature = "h2")]
 mod line;
 
-/// Serves an [`App`](crate::web::App) on any number of listeners, which share its limits and
-/// its shutdown.
-pub struct Server<A> {
-    startup: Startup,
-    pub app: Arc<A>,
-    pub config: Config,
-    pub admission: crate::Admission,
-    /// First listener number, as in [`ContextInfo::connection`]. Listeners are numbered in the order they were
-    /// added.
-    pub listener: crate::ListenerId,
-    /// How long an idle thread of this server remains available for reuse.
-    /// One setting for every thread the server runs work on: connections the
-    /// poller hands over and offloaded synchronous work alike.
-    pub worker_idle_timeout: straumr_base::time::Timeout,
-    /// Delay before retrying poll failures or deferred worker dispatch, and
-    /// between two looks at a connection the poller cannot watch. A deferred
-    /// dispatch is tried sooner if a time of the connection's own comes first.
-    /// A day at most.
-    pub poll_retry: crate::NonZeroDuration,
-    /// How much a parked session can leave to the server to send, in bytes on
-    /// the wire. A peer that takes nothing costs a buffer for that and no
-    /// thread. A session that sends more in one call waits on its thread for
-    /// room, as a handler does. One write over TLS can go past it, and less
-    /// than [`crate::BLOCK`] bytes counts as that. The default is 32 MiB, as much as a
-    /// WebSocket queues for its peer by default.
-    pub session_output: usize,
-    places: Vec<endpoint::Source>,
-    #[cfg(unix)]
-    files: Vec<super::local::SocketFile>,
-    events: Events,
+/// The paths of the Unix sockets that a server has bound. Each is cleaned up as this is dropped.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct Paths(Vec<super::local::SocketFile>);
+#[cfg(unix)]
+impl Paths {
+    pub fn bind(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> io::Result<std::os::unix::net::UnixListener> {
+        let (listener, file) = super::local::bind(path)?;
+        self.0.push(file);
+        Ok(listener)
+    }
+    pub fn bindings(&self) -> impl Iterator<Item = straumr_base::ids::BindingId> + '_ {
+        self.0.iter().map(|file| file.binding)
+    }
 }
 
-impl<A: Service> Server<A> {
-    pub fn new(app: A) -> Self {
-        let events = Events::default();
-        Self {
-            startup: events.startup(),
-            app: Arc::new(app),
-            config: Config::default(),
-            admission: crate::Admission::default(),
-            listener: crate::ListenerId::default(),
-            worker_idle_timeout: straumr_base::time::Timeout::After(
-                crate::tuning::streaming::DEFAULT_WORKER_IDLE_TIMEOUT,
-            ),
-            poll_retry: const {
-                crate::NonZeroDuration::new(crate::tuning::streaming::DEFAULT_POLL_RETRY).unwrap()
-            },
-            session_output: crate::tuning::streaming::DEFAULT_SESSION_OUTPUT,
-            places: Vec::new(),
-            #[cfg(unix)]
-            files: Vec::new(),
-            events,
-        }
-    }
-
-    /// Also serve HTTP on this listener.
-    #[must_use]
-    pub fn tcp(mut self, listener: TcpListener) -> Self {
-        self.places
-            .push(endpoint::Source::Tcp(listener, Security::Plain));
-        self
-    }
-
-    /// Also serve HTTPS on this listener. Handshakes take an admission slot
-    /// and run on the connection's thread within `handshake_timeout`. Keep a
-    /// clone of the acceptor to swap its certificate later.
-    #[cfg(feature = "tls")]
-    #[must_use]
-    pub fn tls(mut self, listener: TcpListener, acceptor: crate::tls::Acceptor) -> Self {
-        self.places
-            .push(endpoint::Source::Tcp(listener, Security::Tls(acceptor)));
-        self
-    }
-
-    /// Also serve HTTP on this Unix socket. Its path is left alone.
+/// Runs a service on listeners, with settings that were validated.
+pub(crate) struct Engine {
+    pub startup: Startup,
+    pub app: Arc<dyn Service>,
+    pub config: Config,
+    pub admission: crate::Admission,
+    pub listener: crate::ListenerId,
+    pub worker_idle_timeout: straumr_base::time::Timeout,
+    pub poll_retry: crate::NonZeroDuration,
+    pub session_output: usize,
+    // The listeners go before their paths.
+    pub places: Vec<endpoint::Source>,
     #[cfg(unix)]
-    #[must_use]
-    pub fn unix(mut self, listener: UnixListener) -> Self {
-        self.places.push(endpoint::Source::Unix(listener));
-        self
-    }
-
-    /// Diagnostic numbers in the order of successful calls to `bind_unix`.
-    #[cfg(unix)]
-    pub fn unix_bindings(&self) -> impl Iterator<Item = straumr_base::ids::BindingId> + '_ {
-        self.files.iter().map(|file| file.binding)
-    }
-
-    /// Bind a Unix socket. Relative paths resolve once at bind time. Keep
-    /// all ancestors stable and operator-controlled through shutdown. The
-    /// parent must be owned by the server user or root and writable only by
-    /// its owner. It need not be readable.
-    ///
-    /// Reserve the persistent empty file `.NAME.straumr-lock` beside the
-    /// socket for all binders. Never replace or remove it while in use.
-    /// Under this lock, binding replaces a stale socket and shutdown removes
-    /// our socket, leaving a replacement alone. A live socket gives
-    /// `AddrInUse`, other files `AlreadyExists`. Inconclusive probes return
-    /// the system error. If locking fails or takes over a second, only a
-    /// free name can be bound. Cleanup without the lock leaves the socket
-    /// for the operator and emits a diagnostic.
-    #[cfg(unix)]
-    pub fn bind_unix(mut self, path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
-        let (listener, file) = super::local::bind(path.into())?;
-        self.files.push(file);
-        Ok(self.unix(listener))
-    }
-
-    /// Attach a bounded channel for diagnostics. A slow consumer loses events
-    /// and blocks nothing. Give each server a channel of its own: an event that is not about a
-    /// connection does not say whose it is.
-    #[must_use]
-    pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
-        self.events = self.events.with_channel(tx);
-        self
-    }
-
-    /// Take this before serving, to stop the server from another thread.
-    pub fn shutdown_handle(&self) -> ShutdownHandle {
-        self.events.stop.clone()
-    }
-
-    /// Check this application, listener set and admission policy before serving.
-    /// Zero workers can deliberately exclude synchronous work. Zero timeouts
-    /// expire immediately, even when only one kind of reply needs the budget.
-    pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.config.transport.clocks.check_blocking()?;
-        self.app.check_blocking()?;
-        self.admission
-            .validate_listeners(self.listener, self.places.len())
-    }
-
-    /// Bytes a parked session can leave to the server, including the minimum
-    /// needed to accept one block.
-    pub fn effective_session_output(&self) -> usize {
-        Outbox::capacity(self.session_output)
-    }
-
-    /// Serve until stopped, then drain. Returns the number of connections that
-    /// were still registered when the server stopped waiting for them: none
-    /// are left, the drain time has ended, or it was aborted. One counts from
-    /// its handshake on until it is closed, with a request in progress or as
-    /// an upgraded session. After startup, an error carries a [`ServeFailure`]
-    /// with the drain report.
+    pub paths: Paths,
+    pub events: Events,
+}
+impl Engine {
     pub fn serve(self) -> io::Result<crate::DrainReport> {
-        self.validate()?;
         self.events.stop.configure(
             Arc::clone(self.config.transport.clocks.clock()),
             self.admission,
@@ -210,7 +96,7 @@ impl<A: Service> Server<A> {
         // On error the listeners must close before their paths are tested for cleanup, so
         // whoever has the ones has the others.
         #[cfg(unix)]
-        let behind = Box::new(self.files);
+        let behind = Box::new(self.paths);
         #[cfg(not(unix))]
         let behind = Box::new(());
         let events = self.events.sink.weak();
@@ -532,7 +418,7 @@ pub enum Next {
 /// runs on a thread of the server and may block, as a handler may.
 ///
 /// Sending does not wait for the peer, up to
-/// [`session_output`](Server::session_output) in one call. What there is no
+/// [`session_output`](crate::web::blocking::Server::session_output) in one call. What there is no
 /// room for is sent by the server, also while the call goes on, and the next
 /// call comes once the system has taken all of it. A session that has more to
 /// send rings its own [`Notify`] and returns [`Next::Wait`] to go on with it

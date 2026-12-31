@@ -30,20 +30,20 @@ pub(super) trait Decoder: Sized + Send {
     async fn read<T: DeserializeOwned>(
         self,
         req: &mut Request,
-        cap: super::body::Cap,
+        cap: crate::BodyLimit,
         declaration: Declaration,
     ) -> Result<T, BodyError> {
         let body = Self::take(req, declaration)?;
-        Ok(Self::parse(&body.collect_with(cap).await?)?)
+        Ok(Self::parse(&body.collect(cap).await?)?)
     }
     fn blocking<T: DeserializeOwned>(
         self,
         req: &mut Request,
-        cap: super::body::Cap,
+        cap: crate::BodyLimit,
         declaration: Declaration,
     ) -> Result<T, BodyError> {
         let body = Self::take(req, declaration)?.blocking();
-        Ok(Self::parse(&body.collect_with(cap)?)?)
+        Ok(Self::parse(&body.collect(cap)?)?)
     }
 }
 #[cfg(feature = "json")]

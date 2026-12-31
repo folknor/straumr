@@ -1573,6 +1573,21 @@ operation, and make "a cut write breaks me" a visible, documented associated con
   `conn.progress()`. Split `HeadFailure::Timeout` into `Idle` and `Late`, and carry that to the event,
   or do not report the first as a failure at all.
 
+## STR-190 - The callback server and the streaming one know each other
+
+*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
+
+The application is above both now. Below it `blocking/` and `streaming/` still depend on each other, as do the shared modules:
+
+- `Transport::Queued` in `blocking/transport.rs`, `Wire::outbox` in `tls/stream.rs` and two lines of `failure.rs` name
+  `streaming::outbox`. The seam is where the bytes of the output go: a small trait for it, with the bare socket and the
+  outbox as its implementations, would take a variant from `Transport` and the branches from `Wire`.
+- `blocking/link.rs` is the stream of a streaming connection, with fields of `quiet`, `ahead` and `OnDisconnect`. It is
+  there because it reaches into `Conn` and `Transport`.
+- `events.rs` has `streaming::Refusal` in an event and `streaming::Reports` in `Whose`, and `life.rs` has `runtime::Tokio`.
+- `park.rs` and `outbox.rs` have nothing of HTTP in them. They are the poller and the output queue of blocking connections, and
+  could go down into `blocking/`.
+
 ## STR-192 - `lib.rs` of the server is its configuration module
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -1763,7 +1778,7 @@ and `stream`. Much of its import list then becomes local.
 **`drive.rs`** (1,827 lines): public settings (`Config`, `OnDisconnect`, `Resources`), the driver of
 a caller's blocking stream (`serve_connection` and the `impl`s for `&mut Socket<S>`), the traits,
 the upload, the producer's sink, the buffers, and the HTTP/1.1 loop. The settings belong in
-`web/config.rs`, the blocking stream beside the other drivers, and what is left is `web/h1/`, the
+`streaming/config.rs`, the blocking stream beside the other drivers, and what is left is `streaming/h1/`, the
 counterpart of `h2/`. `drive/memory.rs` is a third driver and public API (`App::exchange`), not a
 part of the second.
 

@@ -81,7 +81,7 @@ impl Pending {
         }
     }
 }
-pub struct Delivery {
+pub(crate) struct Delivery {
     pub(crate) pending: Pending,
     pub(crate) body: Body,
 }

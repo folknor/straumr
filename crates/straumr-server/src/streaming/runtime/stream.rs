@@ -107,9 +107,9 @@ pub(super) fn hides<S: 'static>() -> bool {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
 
-/// The connection that a [`Server`](super::Server) gives to
+/// The connection that a [`Server`](crate::web::runtime::Server) gives to
 /// [`Reply::takeover_tokio`](crate::web::Reply::takeover_tokio): over TCP, TLS or a Unix
-/// socket, or what the hook of [`tcp_with`](super::Server::tcp_with) has made of it.
+/// socket, or what the hook of [`tcp_with`](crate::web::runtime::Server::tcp_with) has made of it.
 ///
 /// End it with `AsyncWriteExt::shutdown`, or through its WebSocket. On one of the TLS
 /// listeners that also answers a client that has said goodbye.

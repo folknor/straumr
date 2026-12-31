@@ -85,9 +85,13 @@ tools and test peers that ask for both protocols. Dial's `h2` feature allows off
 of the engines. HTTP turns it on with its own `h2`. Each caller states what it can accept,
 including when other crates enable more features on dial. The `http1` sweep includes dial.
 
-**server** keeps the application in `web/` and the streaming connections in `streaming/`. A driver
-dispatches through a private service contract. The application hands back its reply and the
-server settles the upload. The callback and streaming drivers still share one HTTP/1 loop.
+**server** keeps the application in `web/` and `router.rs`, and the streaming connections in `streaming/`. A driver
+dispatches through `streaming::Service`, a private trait with three methods. The application hands back its reply and the
+server settles the upload. The callback and streaming drivers still share one HTTP/1 loop. `web::blocking::Server` and
+`web::runtime::Server` belong to the application, and hand themselves to an engine below that knows the trait alone.
+Below both halves are the errors that an application puts into an `io::Error` (`issues.rs`, `content.rs`), the settings and
+the events. The driver shows such an error without quoting anybody and copies it for a worker, and a `dyn Error` can be
+asked for a type that is known only. The lint `server-application-boundary` keeps the names of the application out of all else.
 
 **Test kit**: `codings` (1.9k lines, with `mbrotli`, `twox-hash`, `crc32fast`) leaves `straumr-test-support` for an unpublished `straumr-test-codings`. The other
 kits stay, `straumr-test-ws` with its 16 lines too: each stands on the finished crate that it is for, and costs nothing.
@@ -105,8 +109,8 @@ The commits are the last 400 that touched `crates/`, without sweeps. Half to two
 of rework, and partly the missing contracts. It says that the cuts inside have to come first, and that moving files is the easy part.
 
 What it costs: every release is of the whole family under one version, so a crate more is a manifest, README and licences, one more
-in the order and one more name. Four names would be new at once. crates.io lets an account add five in one go. `cargo search` showed
-none of the four under this family's prefix on that day. That is no promise that they are free.
+in the order and one more name. Three names are new at once. crates.io lets an account add five in one go. `cargo search` showed
+none of them under this family's prefix on that day. That is no promise that they are free.
 
 ## Considered and rejected
 
@@ -129,7 +133,7 @@ none of the four under this family's prefix on that day. That is no promise that
 - **A crate for Core Foundation** (STR-322): 68 lines, with two users, pki and proxy. It stays in base, on macOS only.
 - **A fetcher for PAC scripts given from outside**: it would hand direct connection, cutoff, bounds and the meaning of errors to every user.
 - **Dividing crypto**: large, but what it is made of shares dispatch, wiping and vectors, and after the move of entropy nobody
-  is left who takes it for something trivial, but ws without `tls` (SHA-1) and web (SHA-256 for
+  is left who takes it for something trivial, but ws without `tls` (SHA-1) and server with `web` alone (SHA-256 for
   tags of files, and a comparison in constant time).
 
 A guard on a module is weaker than a crate: a pattern can miss `super::`, an alias, a grouped import or a re-export. So where a module has to do,

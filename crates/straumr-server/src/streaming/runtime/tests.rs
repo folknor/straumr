@@ -1,29 +1,9 @@
 use super::*;
-use crate::Cancelled;
 use crate::StopSource;
+use crate::{Cancelled, InvalidSetting};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use {crate::clock::hand, straumr_test_support::AskedClock};
-
-/// Every field is named, so that a new one does not compile until somebody has decided whether
-/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
-#[test]
-fn every_setting_of_the_server_is_known() {
-    let Server {
-        app: _,
-        config: _,
-        admission: _,
-        listener,
-        worker_idle_timeout,
-        counts: _,
-        events: _,
-    } = Server::new(App::default());
-    assert_eq!(listener, crate::ListenerId(0));
-    assert_eq!(
-        worker_idle_timeout,
-        straumr_base::time::Timeout::After(Duration::from_secs(10))
-    );
-}
 
 #[tokio::test]
 async fn an_interruption_retries_inside_the_original_wait() {
@@ -1409,4 +1389,4 @@ async fn local_listener_retirement_leaves_the_runtime_free() {
 }
 
 #[cfg(test)]
-use crate::web::App;
+use crate::web::{App, runtime::Server};

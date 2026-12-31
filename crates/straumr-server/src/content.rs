@@ -154,7 +154,6 @@ impl ContentError {
     #[cfg(feature = "json")]
     pub fn position(&self) -> Option<JsonPosition> {
         match self {
-            #[cfg(feature = "json")]
             Self::Json { position, .. } => Some(*position),
             #[cfg(any(feature = "multipart", feature = "form", feature = "extract"))]
             _ => None,

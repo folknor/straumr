@@ -40,6 +40,9 @@ impl Miss {
     }
 }
 mod dispatch;
+mod exchange;
+#[cfg(feature = "tokio")]
+mod timeout;
 use dispatch::Matched;
 pub use dispatch::Next;
 

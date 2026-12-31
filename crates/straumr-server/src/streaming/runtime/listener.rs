@@ -26,7 +26,7 @@ impl<L, const N: usize> From<[L; N]> for Listeners<L> {
     }
 }
 
-pub(super) trait Listen {
+pub(crate) trait Listen {
     #[cfg(unix)]
     fn retirement(&self) -> Option<async_channel::Receiver<()>> {
         None
@@ -68,7 +68,7 @@ impl Listen for tokio::net::UnixListener {
     }
 }
 
-/// A member of a mixed listener group served by [`super::Server::serve`].
+/// A member of a mixed listener group served by [`Server::serve`](crate::web::runtime::Server::serve).
 #[non_exhaustive]
 pub enum Listener {
     Tcp(TcpListener),
@@ -80,7 +80,7 @@ pub enum Listener {
     Local(Local),
 }
 
-pub(super) enum Accepted {
+pub(crate) enum Accepted {
     Tcp(TcpStream),
     #[cfg(feature = "tls")]
     Tls(TcpStream, crate::tls::Acceptor),
@@ -143,7 +143,7 @@ impl Setup for Accepted {
 }
 
 impl Accepted {
-    pub(super) async fn open(self, _handshake: Handshake) -> Result<Ready<Stream>, Failed> {
+    pub async fn open(self, _handshake: Handshake) -> Result<Ready<Stream>, Failed> {
         let stream = match self {
             Self::Tcp(stream) => Stream::new(stream),
             #[cfg(feature = "tls")]
@@ -202,7 +202,7 @@ impl crate::admission::AcceptedSocket for UnixStream {
     }
 }
 
-pub(super) trait Setup: crate::admission::AcceptedSocket {
+pub(crate) trait Setup: crate::admission::AcceptedSocket {
     /// Set the options of the socket. If it is about to be `hidden` in a stream that nobody here
     /// can look into, a second descriptor of it comes back for the options that change later,
     /// where there are any.

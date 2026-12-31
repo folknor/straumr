@@ -8,7 +8,7 @@
 //!
 //! `Server` bounds connection count, queue length and admission wait. Its
 //! `config` controls the HTTP read and write budgets. Add an application
-//! deadline with [`App::request_timeout`](crate::web::App::request_timeout) where handlers need one. The
+//! deadline with [`App::request_timeout`] where handlers need one. The
 //! deadline ends when a handler returns a reply, so event streams can
 //! stay open. The server sends a heartbeat in a quiet one every
 //! [`Config::heartbeat`](super::Config::heartbeat). Producers should watch [`ContextInfo::stop`](super::ContextInfo::stop) to
@@ -33,13 +33,201 @@
 //!     server.tcp(listener, stop).await
 //! }
 //! ```
-pub use crate::streaming::runtime::Server;
 pub use crate::streaming::runtime::{Listener, Listeners, ServeFailure, Stream, sse};
 #[cfg(unix)]
 pub use crate::streaming::runtime::{Local, UnixStream};
 
 use super::{App, Config, ContextInfo, Handoff, Resources};
-use tokio::io::{AsyncRead, AsyncWrite};
+use crate::{
+    EventSink, InvalidSetting, ListenerEvent, Security, ServerStats,
+    events::Counts,
+    streaming::runtime::{Accepted, Engine, Handshake, Ready},
+};
+use std::{
+    io,
+    sync::{Arc, mpsc::SyncSender},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+};
+
+/// Serves an [`App`] on listeners. A reply made with
+/// [`Reply::takeover_tokio`](super::Reply::takeover_tokio) can take the connection over on
+/// every one of them.
+pub struct Server {
+    pub app: Arc<App>,
+    pub config: Config,
+    pub admission: crate::Admission,
+    /// First listener number, as in [`ContextInfo::connection`]. Listeners are numbered in order.
+    pub listener: crate::ListenerId,
+    /// How long an idle thread of this server remains available for reuse.
+    /// It runs offloaded synchronous handlers, layers and body sources; how
+    /// many may run at once is the [`App`]'s
+    /// [`max_workers`](App::max_workers), shared with every server of the app.
+    pub worker_idle_timeout: straumr_base::time::Timeout,
+    counts: Arc<Counts>,
+    events: EventSink,
+}
+impl Server {
+    pub fn new(app: App) -> Self {
+        let counts = Arc::new(Counts::of_server());
+        Self {
+            app: Arc::new(app),
+            config: Config::default(),
+            admission: crate::Admission::default(),
+            listener: crate::ListenerId::default(),
+            worker_idle_timeout: straumr_base::time::Timeout::After(
+                crate::tuning::streaming::DEFAULT_WORKER_IDLE_TIMEOUT,
+            ),
+            events: EventSink::counting(Arc::clone(&counts)),
+            counts,
+        }
+    }
+    /// Check admission and the range of listener numbers for this many
+    /// listeners. Zero workers can deliberately exclude synchronous work.
+    /// A zero timeout expires immediately.
+    pub fn validate(&self, count: usize) -> Result<(), InvalidSetting> {
+        self.admission.validate_listeners(self.listener, count)
+    }
+
+    /// Attach a bounded channel for what goes wrong and for the end of the server, as on
+    /// the blocking servers. A receiver that is slow or gone loses events, which
+    /// [`ServerStats::dropped_events`] counts, and holds up nothing. The
+    /// channel closes once the server is done, whatever the application still
+    /// has of its requests. Only work on another thread that may still have a
+    /// panic to report holds it open for longer, see
+    /// [`EventSink`]. Give each server a channel of its own: an event that is not about a
+    /// connection does not say whose it is.
+    #[must_use]
+    pub fn with_events(mut self, tx: SyncSender<ListenerEvent>) -> Self {
+        self.events = self.events.with_channel(tx);
+        self
+    }
+    /// How many connections the server has, and what it has turned away or could not tell. Take
+    /// this before serving.
+    pub fn stats(&self) -> ServerStats {
+        ServerStats::new(Arc::clone(&self.counts))
+    }
+
+    /// Serve any combination of HTTP and HTTPS listeners. Each TLS listener
+    /// has its own acceptor.
+    pub async fn serve(
+        self,
+        listeners: impl IntoIterator<Item = Listener>,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<crate::DrainReport> {
+        self.engine()
+            .run(
+                Listeners::<Listener>::from(Vec::from_iter(listeners)),
+                Security::Plain,
+                shutdown,
+                Accepted::open,
+            )
+            .await
+    }
+
+    /// Serve HTTP on one or more TCP sockets with a shared admission queue.
+    pub async fn tcp(
+        self,
+        listeners: impl Into<Listeners<TcpListener>>,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<crate::DrainReport> {
+        self.engine()
+            .run(
+                listeners.into(),
+                Security::Plain,
+                shutdown,
+                |s: TcpStream, _| async { Ok(Ready::from(s)) },
+            )
+            .await
+    }
+    /// Serve HTTP over what `accept` makes of each TCP connection.
+    ///
+    /// The accept hook runs inside admission and may perform a TLS handshake.
+    /// It must finish within `handshake_timeout`, and once `head_grace` is over
+    /// its future can be dropped to make room for another peer. An error it returns is
+    /// reported as [`Application`](crate::FailureCause::Application), unless it
+    /// comes directly from a TLS stream of
+    /// straumr-tls. That is taken for the stream it makes of this socket, so
+    /// wrap the error of any other. Return a Unix socket as a `runtime::UnixStream`.
+    ///
+    /// On Linux and Android a reply can change `TCP_USER_TIMEOUT`, see
+    /// [`TcpOptions::user_timeout_floor`](crate::TcpOptions::user_timeout_floor). In a
+    /// `TcpStream` or a `tls::AsyncStream` the server finds the socket. For a stream of any other
+    /// type it keeps a second descriptor of each connection, so half as many fit under the limit
+    /// of the process.
+    pub async fn tcp_with<S, H, F>(
+        self,
+        listeners: impl Into<Listeners<TcpListener>>,
+        shutdown: impl Future<Output = ()>,
+        accept: H,
+    ) -> io::Result<crate::DrainReport>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        H: Fn(TcpStream) -> F + Send + Sync + 'static,
+        F: Future<Output = io::Result<S>> + Send,
+    {
+        let accept = Arc::new(accept);
+        self.engine()
+            .run(
+                listeners.into(),
+                Security::Hook,
+                shutdown,
+                move |s, handshake: Handshake| {
+                    let accept = Arc::clone(&accept);
+                    // What the hook does before its future counts as well.
+                    async move { handshake.hook(async { accept(s).await }).await }
+                },
+            )
+            .await
+    }
+    /// Serve HTTPS. Handshakes take an admission slot, never hold up the
+    /// accept loop and must finish within `handshake_timeout`. Keep a clone
+    /// of the acceptor to swap its certificate later.
+    #[cfg(feature = "tls")]
+    pub async fn tls(
+        self,
+        listeners: impl Into<Listeners<TcpListener>>,
+        acceptor: crate::tls::Acceptor,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<crate::DrainReport> {
+        self.engine()
+            .run(
+                listeners.into(),
+                Security::Tls,
+                shutdown,
+                move |s, handshake: Handshake| handshake.open_tls(s, acceptor.clone()),
+            )
+            .await
+    }
+    #[cfg(unix)]
+    pub async fn unix(
+        self,
+        listeners: impl Into<Listeners<tokio::net::UnixListener>>,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<crate::DrainReport> {
+        self.engine()
+            .run(
+                listeners.into(),
+                Security::Plain,
+                shutdown,
+                |s: UnixStream, _| async { Ok(Ready::from(s)) },
+            )
+            .await
+    }
+    fn engine(self) -> Engine {
+        Engine {
+            app: self.app,
+            config: self.config,
+            admission: self.admission,
+            listener: self.listener,
+            worker_idle_timeout: self.worker_idle_timeout,
+            counts: self.counts,
+            events: self.events,
+        }
+    }
+}
 
 /// Drive one stream of your own. Give it a Unix socket as a `runtime::UnixStream`, which finds
 /// out if the client takes no more output and never will.
@@ -72,10 +260,30 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 impl Local {
     pub async fn serve(
         self,
-        server: Server<App>,
+        server: Server,
         stop: impl Future<Output = ()>,
     ) -> std::io::Result<crate::DrainReport> {
         // Dropping the listener releases the path owner as the drain begins.
         server.serve([Listener::Local(self)], stop).await
     }
+}
+
+/// Every field is named, so that a new one does not compile until somebody has decided whether
+/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
+#[test]
+fn every_setting_of_the_server_is_known() {
+    let Server {
+        app: _,
+        config: _,
+        admission: _,
+        listener,
+        worker_idle_timeout,
+        counts: _,
+        events: _,
+    } = Server::new(App::default());
+    assert_eq!(listener, crate::ListenerId(0));
+    assert_eq!(
+        worker_idle_timeout,
+        straumr_base::time::Timeout::After(std::time::Duration::from_secs(10))
+    );
 }

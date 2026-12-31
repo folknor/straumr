@@ -163,7 +163,6 @@ pub struct Body {
     source: Source,
     /// It goes wherever the body goes, and so do the limits it has met.
     budget: BodyBudget,
-    collection: Option<Arc<CollectionLimits>>,
     /// The original length, including bytes a layer already read.
     length: Option<u64>,
     pub(super) state: Arc<UploadState>,
@@ -247,7 +246,6 @@ impl Body {
         Self {
             source: Source::Empty,
             budget: BodyBudget::unlimited(),
-            collection: None,
             declaration: None,
             length: Some(0),
             state,
@@ -262,7 +260,6 @@ impl Body {
         Self {
             source: Source::Feed(source),
             budget: BodyBudget::unlimited(),
-            collection: None,
             declaration: None,
             length: state.left(),
             state,
@@ -414,7 +411,6 @@ impl Body {
         let spent = Self {
             source: Source::Taken,
             budget: BodyBudget::unlimited(),
-            collection: None,
             declaration: self.declaration.clone(),
             length: self.length,
             state: Arc::default(),
@@ -441,23 +437,6 @@ impl Body {
             self.state.stop_waiting(Waiting::Reader);
         }
     }
-    pub(super) fn set_collection(&mut self, limits: &Arc<CollectionLimits>) {
-        match &mut self.collection {
-            None => self.collection = Some(Arc::clone(limits)),
-            Some(previous) if Arc::ptr_eq(previous, limits) => {}
-            Some(previous) => Arc::make_mut(previous).tighten(limits),
-        }
-    }
-
-    #[cfg(feature = "multipart")]
-    pub(crate) fn multipart_limits(&self) -> multipart::Limits {
-        self.collection().multipart
-    }
-
-    fn collection(&self) -> CollectionLimits {
-        self.collection.as_deref().copied().unwrap_or_default()
-    }
-
     /// Hold the body to the limit of a route, along with those it has met
     /// before. This is about all of it, with what was read elsewhere, so a
     /// chunked upload gets no further than one with a declared length.
@@ -489,26 +468,18 @@ impl Body {
     /// Collect only up to the route limit and the caller's independent cap. The
     /// cap is on what this call reads, the route limit on the whole body. A body
     /// passed on to another app has the limits of all its routes.
-    pub async fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        self.collect_with(Cap::Bytes(cap)).await
-    }
-
-    fn restrict(&mut self, cap: Cap) {
-        let limit = match cap {
-            Cap::Route => self.collection().bytes,
-            Cap::Bytes(limit) => limit,
-        };
-        self.budget.restrict_collection(limit);
-    }
-
-    pub(crate) async fn collect_with(mut self, cap: Cap) -> Result<Vec<u8>, BodyError> {
-        self.restrict(cap);
+    pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
+        self.budget.restrict_collection(cap);
         self.rest().await
     }
-    /// Receive all that is still to come, and keep the body, which has ended
-    /// then. In blocking mode it is waited for on the calling thread.
-    pub(crate) async fn receive(&mut self, mode: ReadMode) -> Result<Vec<u8>, BodyError> {
-        self.restrict(Cap::Route);
+    /// Receive all that is still to come, up to this cap, and keep the body, which has
+    /// ended then. In blocking mode it is waited for on the calling thread.
+    pub(crate) async fn receive(
+        &mut self,
+        mode: ReadMode,
+        cap: BodyLimit,
+    ) -> Result<Vec<u8>, BodyError> {
+        self.budget.restrict_collection(cap);
         struct Restore<'a>(&'a mut Body, ReadMode);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -544,109 +515,10 @@ impl Read for BlockingBody {
         Ok(block_on(self.0.read(buf))?)
     }
 }
-#[derive(Clone, Copy)]
-pub(crate) enum Cap {
-    Route,
-    Bytes(BodyLimit),
-}
-
 impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
     pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         block_on(self.0.collect(cap))
-    }
-
-    #[cfg(any(feature = "json", feature = "form"))]
-    pub(crate) fn collect_with(self, cap: Cap) -> Result<Vec<u8>, BodyError> {
-        block_on(self.0.collect_with(cap))
-    }
-}
-
-/// Limits on automatic buffering, independent of the streaming body limit.
-/// The tighter limit wins when handing a body to another app. Manual readers
-/// specify their own collection cap.
-#[derive(Clone, Copy)]
-pub struct CollectionLimits {
-    /// Remaining bytes for a collected route or the JSON and form extractors.
-    /// Defaults to the callback server's collection limit (1 MiB).
-    pub bytes: crate::BodyLimit,
-    /// The streaming multipart extractor has its own per-part and total bounds.
-    #[cfg(feature = "multipart")]
-    pub multipart: multipart::Limits,
-}
-impl Default for CollectionLimits {
-    fn default() -> Self {
-        Self {
-            bytes: crate::tuning::DEFAULT_COLLECTION,
-            #[cfg(feature = "multipart")]
-            multipart: Default::default(),
-        }
-    }
-}
-impl CollectionLimits {
-    pub(crate) fn tighten(&mut self, other: &Self) {
-        self.bytes.0 = self.bytes.0.min(other.bytes.0);
-        #[cfg(feature = "multipart")]
-        self.multipart.tighten(&other.multipart);
-    }
-}
-
-#[cfg(feature = "multipart")]
-pub(crate) mod multipart {
-    use crate::BodyLimit;
-    use crate::tuning::streaming::{
-        DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS,
-    };
-    /// Maximum number of parts.
-    #[derive(Clone, Copy)]
-    pub struct PartCount(pub usize);
-
-    /// Maximum header bytes per part.
-    #[derive(Clone, Copy)]
-    pub struct HeaderBytes(pub usize);
-
-    impl Limits {
-        pub(crate) fn tighten(&mut self, other: &Self) {
-            let Self {
-                parts,
-                header,
-                part,
-                total,
-            } = self;
-            let Self {
-                parts: count,
-                header: head,
-                part: each,
-                total: form,
-            } = other;
-            parts.0 = parts.0.min(count.0);
-            header.0 = header.0.min(head.0);
-            part.0 = part.0.min(each.0);
-            total.0 = total.0.min(form.0);
-        }
-    }
-
-    /// The route body limit applies independently. The first limit reached
-    /// wins. To allow the default 50 MiB part plus framing, give the route
-    /// room for the full 52 MiB form.
-    #[derive(Clone, Copy)]
-    pub struct Limits {
-        pub parts: PartCount,
-        pub header: HeaderBytes,
-        pub part: BodyLimit,
-        /// Entire encoded form, including headers and boundaries. What is within it is read as if it
-        /// were all, so parts come out and mistakes are found before this limit is told.
-        pub total: BodyLimit,
-    }
-    impl Default for Limits {
-        fn default() -> Self {
-            Self {
-                parts: PartCount(DEFAULT_PARTS),
-                header: HeaderBytes(DEFAULT_PART_HEADER),
-                part: BodyLimit(DEFAULT_PART),
-                total: BodyLimit(DEFAULT_FORM),
-            }
-        }
     }
 }
 
@@ -679,7 +551,7 @@ mod tests {
         let mut body = Body::new(Box::new(WaitingFeed), state);
         assert!(
             block_on(futures_lite::future::poll_once(
-                body.receive(ReadMode::Blocking)
+                body.receive(ReadMode::Blocking, BodyLimit(1))
             ))
             .is_none()
         );

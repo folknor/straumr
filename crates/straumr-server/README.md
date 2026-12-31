@@ -43,7 +43,7 @@ All features are off by default. `json`, `form`, `multipart`, `extract`,
 | Feature | Adds |
 |---|---|
 | `h2` | Enables `web` and adds HTTP/2 over TLS or by prior knowledge |
-| `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` on plain threads |
+| `web` | `web::App` and `router::Router`, with blocking and async handlers, and `web::blocking::Server` on plain threads |
 | `tokio` | Tokio driver support; enable `web` as well for `web::runtime::Server` |
 | `tls` | HTTPS over `straumr-tls` on any listener given a `tls::Acceptor` |
 | `json` | Read JSON requests and send JSON replies |
@@ -54,13 +54,10 @@ All features are off by default. `json`, `form`, `multipart`, `extract`,
 | `compression` | gzip and zstd responses |
 | `stub` | Loopback test server with expectations and transport faults (delays, cut-offs, resets) |
 
-The two web servers infer the application type from `Server::new(app)`. In a function
-signature use `web::blocking::Server<web::App>` or `web::runtime::Server<web::App>`.
-
-The error types follow the readers. `FieldError` requires `web`, `JsonPosition` requires
-`json`, and `MultipartLimit` and `MultipartProblem` require `multipart`.
-`BodyFormat` and `DeclarationError` are available with any body decoder.
-`ContentError` and `Format` are also available with `extract` for path captures.
+The error types follow the readers. `FieldError` comes with `web`, `BodyFormat` and
+`DeclarationError` with `json`, `form` or `multipart`, and `ContentError` and `Format` with any
+of these or `extract`. `JsonPosition` needs `json`, and `MultipartLimit` and
+`MultipartProblem` need `multipart`. So do the variants of `BodyError` that hold them.
 
 ## A small blocking server
 
@@ -501,7 +498,7 @@ accepting, with a `ListenerError` as its payload. An error from before the serve
 ```rust,no_run
 use straumr_server::{WithCauses, web::blocking::{ServeFailure, Server}};
 
-# fn run(server: Server<straumr_server::web::App>) {
+# fn run(server: Server) {
 match server.serve() {
     Ok(drain) => println!("{:?}, {} left", drain.reason, drain.survivors),
     Err(error) => match ServeFailure::of(&error) {

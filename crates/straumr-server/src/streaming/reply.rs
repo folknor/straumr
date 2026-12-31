@@ -453,18 +453,6 @@ impl From<BodyError> for Reply {
         Self::from(io::Error::from(error))
     }
 }
-/// As a [`BodyError::Content`], also for a query or a path.
-#[cfg(any(
-    feature = "json",
-    feature = "form",
-    feature = "multipart",
-    feature = "extract"
-))]
-impl From<crate::ContentError> for Reply {
-    fn from(error: crate::ContentError) -> Self {
-        BodyError::from(error).into()
-    }
-}
 impl From<std::convert::Infallible> for Reply {
     fn from(never: std::convert::Infallible) -> Self {
         match never {}
@@ -633,7 +621,7 @@ impl Reply {
     /// other body.
     ///
     /// It does not say that there has to be a worker: [`write_to`](Self::write_to) and
-    /// HTTP/1.1 on [`blocking::Server`] run such a body in place.
+    /// HTTP/1.1 on [`blocking::Server`](crate::web::blocking::Server) run such a body in place.
     ///
     /// ```
     /// use std::{io::{Read, Write}, time::Duration};
@@ -1006,7 +994,7 @@ impl Reply {
     {
         Self::stream(head, len, Chunks::new(stream))
     }
-    /// Stream from a synchronous reader. [`blocking::Server`] reads it on the
+    /// Stream from a synchronous reader. [`blocking::Server`](crate::web::blocking::Server) reads it on the
     /// connection's thread for HTTP/1. Both HTTP/2 servers and the Tokio
     /// HTTP/1 driver use a worker from the thread pool.
     /// What a read gives goes out while the next one waits, but for the last
@@ -1031,7 +1019,7 @@ impl Reply {
     /// HEAD requests never run it, unless a layer has asked for it with
     /// [`into_reader`](Self::into_reader), which always takes a thread.
     ///
-    /// On [`blocking::Server`] with HTTP/1 it runs on the connection's thread,
+    /// On [`blocking::Server`](crate::web::blocking::Server) with HTTP/1 it runs on the connection's thread,
     /// compressed or not. On HTTP/2 and on the Tokio HTTP/1 driver it gets a
     /// worker of its own. Either way it
     /// learns from a failing write or flush that nobody takes the rest, so write a
@@ -1085,7 +1073,7 @@ impl Reply {
     /// module, return the connection once the handshake response is sent, with this state
     /// for whoever drives it to downcast. The servers have nobody to return it to and
     /// answer 500. For them the reply says what is to be done with the connection:
-    /// [`takeover`](Self::takeover) or [`session`](Self::session) on [`blocking::Server`],
+    /// [`takeover`](Self::takeover) or [`session`](Self::session) on [`blocking::Server`](crate::web::blocking::Server),
     /// and `takeover_tokio` on Tokio.
     ///
     /// The caller validates the protocol handshake and constructs the 101
@@ -1097,7 +1085,7 @@ impl Reply {
     pub fn upgrade(response: Response<Handoff>, state: impl Any + Send) -> Self {
         Self::handoff(response, Upgrade::State(Box::new(state)))
     }
-    /// Let a closure take the connection over on [`blocking::Server`]. It runs
+    /// Let a closure take the connection over on [`blocking::Server`](crate::web::blocking::Server). It runs
     /// on the connection's thread once the handshake response is sent. The
     /// caller validates the request and constructs the 101 with
     /// Response::switching_protocols. Other drivers answer 500.
@@ -1140,7 +1128,7 @@ impl Reply {
     ) -> Self {
         Self::handoff(response, Upgrade::Takeover(Box::new(session)))
     }
-    /// Let a closure take the connection over on [`runtime::Server`](super::runtime::Server),
+    /// Let a closure take the connection over on [`runtime::Server`](crate::web::runtime::Server),
     /// whichever listener it came from. Its future is awaited in the task of the connection
     /// once the handshake response is sent, and keeps the place of the connection until it is
     /// done. It is dropped when `connection_timeout` or the time to drain is over: watch
@@ -1192,7 +1180,7 @@ impl Reply {
         let session: TokioTakeover = Box::new(move |up| Box::pin(session(up)));
         Self::handoff(response, Upgrade::Tokio(session))
     }
-    /// Keep the connection on [`blocking::Server`] without a thread of its
+    /// Keep the connection on [`blocking::Server`](crate::web::blocking::Server) without a thread of its
     /// own. `open` runs once the handshake response is sent, and returns the
     /// [`Session`](blocking::Session) that is then called whenever the peer
     /// sends something, the [`Notify`](blocking::Notify) is rung, or the
@@ -1200,7 +1188,7 @@ impl Reply {
     /// its stream never wait for the peer to send something: they say
     /// [`WouldBlock`](io::ErrorKind::WouldBlock) when nothing has arrived.
     /// Writes do not wait for the peer to take it either, up to
-    /// [`session_output`](blocking::Server::session_output) in one call. The
+    /// [`session_output`](crate::web::blocking::Server::session_output) in one call. The
     /// server keeps what there is no room for, sends it when there is, and
     /// calls the session again once the system has all of it. A peer that
     /// fails to take a block or the rest of the queue in time has lost the connection. Other
@@ -1408,7 +1396,7 @@ impl Reply {
     /// event.
     ///
     /// A synchronous body needs a worker for that, also on
-    /// [`blocking::Server`]. It counts against
+    /// [`blocking::Server`](crate::web::blocking::Server). It counts against
     /// [`App::max_workers`](crate::web::App::max_workers) of the app the reply came
     /// through, unless it was made [`with_workers`](Self::with_workers), and a synchronous layer that calls this may hold one of those
     /// already. A reply that has not been through an app yet and was given none has the
@@ -1567,12 +1555,7 @@ impl super::Body {
 
     /// Only a failed admission can supply the identity that lets an outer
     /// layer recognize a replacement for this particular body.
-    pub(crate) fn admit(
-        &mut self,
-        limit: crate::BodyLimit,
-        collection: &Arc<super::CollectionLimits>,
-    ) -> Result<(), Rejected> {
-        self.set_collection(collection);
+    pub(crate) fn admit(&mut self, limit: crate::BodyLimit) -> Result<(), Rejected> {
         self.enter(limit).map_err(|_| {
             self.refuse();
             Rejected(Arc::downgrade(&self.state))

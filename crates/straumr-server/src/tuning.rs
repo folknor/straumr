@@ -163,28 +163,6 @@ pub(crate) mod streaming {
     /// As much as a WebSocket queues for its peer by default.
     pub(crate) const DEFAULT_SESSION_OUTPUT: usize = 32 << 20;
 
-    // Those of `Compression`.
-
-    #[cfg(feature = "compression")]
-    pub(crate) const DEFAULT_MIN_LENGTH: u64 = 256;
-    /// For replies made on the fly.
-    #[cfg(feature = "compression")]
-    pub(crate) const DEFAULT_ZSTD_LEVEL: i32 = 1;
-
-    // Those of `multipart::Limits`. The whole form has a little more than its largest part, for
-    // headers, boundaries and small fields.
-
-    #[cfg(feature = "multipart")]
-    pub(crate) const DEFAULT_PARTS: usize = 64;
-    #[cfg(feature = "multipart")]
-    pub(crate) const DEFAULT_PART_HEADER: usize = 8 * 1024;
-    #[cfg(feature = "multipart")]
-    pub(crate) const DEFAULT_PART: u64 = 50 << 20;
-    #[cfg(feature = "multipart")]
-    pub(crate) const DEFAULT_FORM: u64 = 52 << 20;
-    #[cfg(feature = "multipart")]
-    const _: () = assert!(DEFAULT_PART + DEFAULT_PART_HEADER as u64 <= DEFAULT_FORM);
-
     // HTTP/2, without a setting.
 
     /// Bytes to have ready for the socket at once: four blocks, each with the header of its
@@ -242,6 +220,37 @@ pub(crate) mod streaming {
     /// Between two tries for that lock.
     #[cfg(unix)]
     pub(crate) const PATH_LOCK_PAUSE: Duration = Duration::from_millis(2);
+    /// Bytes of an upload that the driver gathers for a handler on another thread, if they are
+    /// there, before it hands them over. Each time costs the two threads a wake each.
+    pub(crate) const HANDED_OVER: usize = 64 * 1024;
+}
+
+#[cfg(any(feature = "compression", feature = "multipart"))]
+pub(crate) mod application {
+    // Those of `Compression`.
+
+    #[cfg(feature = "compression")]
+    pub(crate) const DEFAULT_MIN_LENGTH: u64 = 256;
+    /// For replies made on the fly.
+    #[cfg(feature = "compression")]
+    pub(crate) const DEFAULT_ZSTD_LEVEL: i32 = 1;
+
+    // Those of `multipart::Limits`. The whole form has a little more than its largest part, for
+    // headers, boundaries and small fields.
+
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PARTS: usize = 64;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PART_HEADER: usize = 8 * 1024;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_PART: u64 = 50 << 20;
+    #[cfg(feature = "multipart")]
+    pub(crate) const DEFAULT_FORM: u64 = 52 << 20;
+    #[cfg(feature = "multipart")]
+    const _: () = assert!(DEFAULT_PART + DEFAULT_PART_HEADER as u64 <= DEFAULT_FORM);
+
+    // Without a setting.
+
     /// Bytes of idle encoders that are kept by the default pool, of all kinds together. That is
     /// room for one of each at the default level, as a test sees to. One for zstd at a high level
     /// can be larger than all of it, and is not kept: its work costs far more than making it.
@@ -257,9 +266,6 @@ pub(crate) mod streaming {
     /// Bytes of a form that are searched for a boundary at a time.
     #[cfg(feature = "multipart")]
     pub(crate) const SEARCHED: usize = 64;
-    /// Bytes of an upload that the driver gathers for a handler on another thread, if they are
-    /// there, before it hands them over. Each time costs the two threads a wake each.
-    pub(crate) const HANDED_OVER: usize = 64 * 1024;
 }
 
 /// Copy a small reply into the head in one operation, independently of Pace.

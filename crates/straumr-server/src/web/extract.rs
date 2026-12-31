@@ -482,22 +482,16 @@ use super::decode::Decoder as _;
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Json<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
+        let cap = req.collection().bytes;
         super::decode::Json
-            .read(
-                &mut req,
-                super::body::Cap::Route,
-                super::decode::Declaration::Declared,
-            )
+            .read(&mut req, cap, super::decode::Declaration::Declared)
             .await
             .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
+        let cap = req.collection().bytes;
         super::decode::Json
-            .blocking(
-                &mut req,
-                super::body::Cap::Route,
-                super::decode::Declaration::Declared,
-            )
+            .blocking(&mut req, cap, super::decode::Declaration::Declared)
             .map(Self)
     }
 }
@@ -514,22 +508,16 @@ impl<T: serde::Serialize> From<Json<T>> for Reply {
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Form<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
+        let cap = req.collection().bytes;
         super::decode::Form
-            .read(
-                &mut req,
-                super::body::Cap::Route,
-                super::decode::Declaration::Declared,
-            )
+            .read(&mut req, cap, super::decode::Declaration::Declared)
             .await
             .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
+        let cap = req.collection().bytes;
         super::decode::Form
-            .blocking(
-                &mut req,
-                super::body::Cap::Route,
-                super::decode::Declaration::Declared,
-            )
+            .blocking(&mut req, cap, super::decode::Declaration::Declared)
             .map(Self)
     }
 }

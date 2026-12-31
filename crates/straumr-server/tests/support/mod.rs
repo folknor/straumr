@@ -110,16 +110,13 @@ impl<S: Stop + Send + Sync + 'static> Running<S> {
 #[cfg(feature = "web")]
 impl Running {
     /// With a listener of its own, behind those that it has.
-    pub fn start(server: straumr_server::web::blocking::Server<straumr_server::web::App>) -> Self {
+    pub fn start(server: straumr_server::web::blocking::Server) -> Self {
         let (listener, addr) = loopback();
         Self::serving(addr, server.tcp(listener))
     }
 
     /// It has all its listeners. The clients here use the one at `addr`.
-    pub fn serving(
-        addr: SocketAddr,
-        server: straumr_server::web::blocking::Server<straumr_server::web::App>,
-    ) -> Self {
+    pub fn serving(addr: SocketAddr, server: straumr_server::web::blocking::Server) -> Self {
         let stop = server.shutdown_handle();
         Self::on_thread(addr, stop, move || server.serve().unwrap().survivors)
     }

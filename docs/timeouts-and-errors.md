@@ -175,8 +175,8 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
 | `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Timeout::Off` disables heartbeats). |
 | `blocking::Config::worker_idle_timeout` | 10 s | How long an idle connection worker remains available for reuse. |
-| `web::blocking::Server<web::App>::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
-| `web::runtime::Server<web::App>::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
+| `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
+| `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
 
 A Tokio takeover inherits the same per-block write budget. An outstanding
@@ -196,7 +196,7 @@ These intervals control how often the server checks or retries something.
 | `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
 | `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
 | `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
-| `web::blocking::Server<web::App>::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
+| `web::blocking::Server::poll_retry` | 25 ms | Delay before retrying a failed poll or deferred dispatch, or checking a connection the poller cannot watch. |
 
 A stop of a blocking server ends the reads of its connections that wait for a request at once, or on Windows within a tenth of a second,
 and an abort or the end of the drain time does the same with a handler in `blocking::Context::wait`. A read that has to look for a stop hears of it only at the next
@@ -215,7 +215,7 @@ These are the sizes and counts.
 | `web::Config::idle_buffer_bytes` | 1 KiB | What each buffer of a connection may keep between two requests. A larger one is released as soon as the connection has to wait for the next. |
 | `web::Config::upload_yield_every` | 128 | Parser events of an upload, or on `blocking::Server` reads that find something, before other tasks get a turn. |
 | `web::Config::http2` | on | HTTP/2, with the limits of `web::Http2`. The setting exists with the feature `h2` alone. |
-| `web::blocking::Server<web::App>::session_output` | 32 MiB | Output that a parked session can leave to the server. |
+| `web::blocking::Server::session_output` | 32 MiB | Output that a parked session can leave to the server. |
 | `web::App::max_workers` | 256 | Synchronous handlers, layers and body sources that run on other threads at once, for one app on all its servers. |
 | `web::Workers::new` | 256 (what a reply gets that no app has yet) | The same for the bodies of replies that share it. |
 | `web::multipart::Limits::parts` | 64 | Parts of one form. |

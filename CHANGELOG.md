@@ -50,8 +50,10 @@ compiler comes first. After that each crate has what replaces what, and what els
   IPv4-mapped IPv6 network is refused in certificates and roots. CRLs beside `Trust::dangerously_accept_invalid_certificates` are a `ConfigError`.
 - **straumr-crypto**: An RSA private key of which two factors have a common divisor, or whose CRT values do not belong together, is refused. So is
   any private key beside a public key that is not its own.
-- **straumr-sftp**: Known hosts follow the rules of `ssh` on every port. A key recorded for the bare host is accepted on a port that has none of
-  its own, and host certificates for the ordinary name verify there. To keep ports apart set the option `HostKeyAlias` to `[host]:port`.
+- **straumr-sftp**: **A key recorded for the bare host is accepted on a port other than 22 that has no key of its own, as `ssh` does it.** Without a
+  configuration file, 0.0.2 refused it and wanted an entry for `[host]:port`. A plain key that differs from the one recorded for the port is still refused.
+  Host certificates for the ordinary name verify on every port now, and from OpenSSH 10.7 on a key revoked for the bare host is refused on every
+  port. To go on insisting on an entry for each port, set `.option("HostKeyAlias", "[host]:port")?`, which 0.0.2 did by itself.
 - **straumr-sftp**: A password is refused before anything runs where the question of `ssh` cannot be foreseen, as with `CanonicalizeHostname`
   (`RequiredBy::UnforeseenPrompt`). `AnswerSource::Helper` is for these.
 - **straumr-http**: For an `https` origin a connector has to give a stream that is authenticated for the origin, or say `Hop::Opaque`. A plain one
@@ -385,11 +387,11 @@ These have changed as well:
 
 ### straumr-server
 
-- In type annotations use `web::blocking::Server<App>` and `web::runtime::Server<App>`.
-  Both constructors infer the application type from `Server::new(app)`.
-- Enable `web` for `router` and `FieldError`. The content variants of `BodyError` and the types they carry
-  follow the enabled readers. `JsonPosition` needs `json`, and `MultipartProblem` and `MultipartLimit` need
-  `multipart`. `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`.
+- A build without `web` no longer has `router`. If you use a `Router` with the callback server, turn `web` on.
+- `ContentError` and `Format` need one of `json`, `form`, `multipart` or `extract`, and each of their variants the feature that it is for.
+  `line()` and `column()` need `json`. `BodyError` and `InvalidSetting` have only those variants that the features of your build can produce: `BodyError::Unavailable`,
+  `NoThread` and `UnsupportedCoding` need `web`, `UnsupportedType` one of `json`, `form` or `multipart`, and
+  `InvalidSetting::RequestTimeoutWithoutTokio` needs `web` and `tokio`. With the callback server alone, remove their arms from a `match`.
 
 | Before | Now |
 |---|---|

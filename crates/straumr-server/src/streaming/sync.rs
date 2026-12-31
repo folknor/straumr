@@ -101,7 +101,7 @@ thread_local! {
 /// drives a runtime of its own right there, and has the rest of the chain
 /// spawned on that, holds up this runtime as any blocking call would.
 #[derive(Clone, Copy, Default)]
-pub struct Leave(Option<straumr_base::ids::ScopeId>);
+pub(crate) struct Leave(Option<straumr_base::ids::ScopeId>);
 /// Only the executor owns the authority to enter this scope. It lends
 /// the proof to one poll, ending before a continuation can be scheduled.
 pub(crate) struct Scope(Leave);

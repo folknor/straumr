@@ -136,7 +136,7 @@ pub(crate) enum Rest {
 }
 
 impl Outbox {
-    pub(super) fn capacity(limit: usize) -> usize {
+    pub(crate) fn capacity(limit: usize) -> usize {
         limit.max(BLOCK)
     }
 

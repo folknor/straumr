@@ -93,7 +93,11 @@ bare host counts too, with every version of OpenSSH. A key marked `@revoked` for
 bare host is refused on every port only from OpenSSH 10.7 on: for older versions
 revoke it for each port as well. A host certificate for the ordinary name verifies on
 any port.
-`SshConfig::known_hosts` has the details, and how to keep the ports of one host apart.
+
+To insist on an entry for each port, as where different people run the services of one
+host, set `.option("HostKeyAlias", "[host]:port")?`. Then `ssh` looks up that name alone:
+a key or a revocation of the bare host no longer counts there, and a host certificate has
+to name `[host]:port`. `SshConfig::known_hosts` has the details.
 
 `ssh` can learn new host keys from a server by itself (`UpdateHostKeys`), and does so
 by default with the user's own known hosts. straumr-sftp always turns that off: permission

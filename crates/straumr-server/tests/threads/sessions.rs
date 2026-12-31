@@ -213,7 +213,7 @@ const FLOOD: usize = 16 << 20;
 /// Bound the send buffer inherited by accepted sockets as well as the
 /// receive window of each client. A small window alone still lets the
 /// server hand the entire reply to its own system.
-fn small_buffers(server: Server<App>) -> Running {
+fn small_buffers(server: Server) -> Running {
     let (listener, addr) = support::loopback();
     #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
     socket2::SockRef::from(&listener)
@@ -224,7 +224,7 @@ fn small_buffers(server: Server<App>) -> Running {
 
 /// A server of parked sessions, and connections that have switched to one.
 fn demo<S: straumr_server::web::blocking::Session>(
-    configure: impl FnOnce(&mut Server<App>),
+    configure: impl FnOnce(&mut Server),
     open: impl Fn(Upgraded<Stream>, Notify) -> io::Result<S> + Clone + Send + Sync + 'static,
 ) -> (Running, impl Fn(&Running) -> Client) {
     let mut app = App::default();

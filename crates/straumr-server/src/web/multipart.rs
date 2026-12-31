@@ -52,7 +52,9 @@
 //! limit [`BodyError::MultipartLimit`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
 use super::{Body, Request, media};
-use crate::tuning::streaming::{FORM_READ, SEARCHED};
+use crate::tuning::application::{
+    DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ, SEARCHED,
+};
 use crate::{
     BodyError, BodyFormat, BodyLimit, ContentError, MultipartLimit as Limit,
     MultipartProblem as Problem,
@@ -61,7 +63,58 @@ use futures_lite::future::block_on;
 use std::ops::Range;
 use straumr_http_core::grammar::is_token;
 
-pub use crate::streaming::body::multipart::{HeaderBytes, Limits, PartCount};
+/// Maximum number of parts.
+#[derive(Clone, Copy)]
+pub struct PartCount(pub usize);
+
+/// Maximum header bytes per part.
+#[derive(Clone, Copy)]
+pub struct HeaderBytes(pub usize);
+
+impl Limits {
+    pub(super) fn tighten(&mut self, other: &Self) {
+        let Self {
+            parts,
+            header,
+            part,
+            total,
+        } = self;
+        let Self {
+            parts: count,
+            header: head,
+            part: each,
+            total: form,
+        } = other;
+        parts.0 = parts.0.min(count.0);
+        header.0 = header.0.min(head.0);
+        part.0 = part.0.min(each.0);
+        total.0 = total.0.min(form.0);
+    }
+}
+
+/// The route body limit applies independently. The first limit reached
+/// wins. To allow the default 50 MiB part plus framing, give the route
+/// room for the full 52 MiB form.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub parts: PartCount,
+    pub header: HeaderBytes,
+    pub part: BodyLimit,
+    /// Entire encoded form, including headers and boundaries. What is within it is read as if it
+    /// were all, so parts come out and mistakes are found before this limit is told.
+    pub total: BodyLimit,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            parts: PartCount(DEFAULT_PARTS),
+            header: HeaderBytes(DEFAULT_PART_HEADER),
+            part: BodyLimit(DEFAULT_PART),
+            total: BodyLimit(DEFAULT_FORM),
+        }
+    }
+}
+
 /// One part of a form, from [`Multipart::next`]. What it has can come in any number of
 /// pieces, and an empty one has none: [`collect`](Self::collect) and
 /// [`text`](Self::text) put them together.
@@ -308,7 +361,7 @@ impl Request {
         &mut self,
         limits: Option<Limits>,
     ) -> Result<Multipart, BodyError> {
-        let limits = limits.unwrap_or_else(|| self.content().multipart_limits());
+        let limits = limits.unwrap_or_else(|| self.collection().multipart);
         let marker = {
             let params = media::declared(self.content(), BodyFormat::Multipart)?;
             let mut boundaries = params

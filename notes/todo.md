@@ -107,7 +107,7 @@ straumr-proxy:
 
 straumr-server:
 
-- [ ] `src/web/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
+- [ ] `src/streaming/park/kqueue.rs`: two calls of `kevent` on macOS and the BSDs. `rustix` marks it
   unsafe because of the lifetime of descriptors. `poll` is the safe alternative, and
   costs more with many idle connections.
   Bench: NONE - needs macOS or a BSD, and server-idle runs on Linux alone.
@@ -192,8 +192,8 @@ poll gets its message, since dropping the listener takes that lock. A waker that
 also leaves the count of notified listeners wrong, but not one that is wrapped by `quietly` or `QuietWaker` of
 `straumr_base::panics`. A payload of such a panic that owns a listener of the same event locks up all the same as
 it is dropped. Tasks of a caller wait on such an event in: straumr-server, for a synchronous handler under `App::call` and for
-`Reply::into_reader` (`web/sync.rs`), and for the `Body` of a request that was moved to another
-executor (`web/body.rs`, `web/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
+`Reply::into_reader` (`streaming/sync.rs`), and for the `Body` of a request that was moved to another
+executor (`streaming/body.rs`, `streaming/blocking.rs`); straumr-proxy, for logins and shared lookups (`logins.rs`,
 `work.rs`). Tokio's scheduler and `block_on` never poll inside `wake`, so it takes another
 executor, such as one inside an entered Tokio runtime. Locks and channels of our own are not
 worth it for that. It is reported there (smol-rs/event-listener issue 168), with a fix in pull

@@ -365,7 +365,8 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
   `straumr-sftp`.
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
   X.509, CSRs, CRLs, OCSP, SCT lists, public and private keys, encrypted keys,
-  PEM, TLS ClientHello, the handshakes of both roles and versions, TLS streams, one TLS within another
+  PEM, TLS ClientHello, the handshakes of both roles and versions, those of our client with a
+  scripted server that has X25519 or P-256 alone among them, TLS streams, one TLS within another
   and waits for a signer, ML-DSA, P-384+ML-KEM-1024
   shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, the forms, queries, JSON, cookies,
   conditions, ranges and forwarding fields it reads, SFTP, proxy

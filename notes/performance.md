@@ -125,7 +125,7 @@ Bench: PARTLY - the runs named above; for Keccak `brokkr bench mlkem --op keygen
 
 A session of `Reply::takeover` has a thread, and a blocking WebSocket spends most of its life there in a read. That read
 waits for the socket for no longer than `TransportConfig::read_slice` at a time, 100 ms by default (`Stream::call` in
-`web/blocking.rs`, `Taken::complete` in `blocking/taken.rs`). The look is how it hears of a stop of the server while it
+`streaming/blocking.rs`, `Taken::complete` in `blocking/taken.rs`). The look is how it hears of a stop of the server while it
 can still say goodbye, since a stop leaves the socket of a session open. So each quiet session wakes 10 times a second.
 On the callback server about that rate cost 139 clock ticks in 10 s for 1000 connections (run 735a32e3), some 14% of one core.
 Sessions of `Reply::session` are parked and do not pay this, nor do connections between requests.
@@ -139,7 +139,7 @@ Bench: NONE - `server-idle` has parked sessions (`--state session`) and none wit
 
 ## PERF-187 - Each streamed reply over HTTP/2 allocates a block of 16 KiB, and each request a second upload state
 
-*Paths relative to `crates/straumr-server/src/web/`. From reading, not measured.*
+*Paths relative to `crates/straumr-server/src/streaming/`. From reading, not measured.*
 
 `answer` in `h2/job.rs` asks `Mail::buffer` for a block and makes it 16 KiB long. The block is used again within
 the stream, but the first one of each stream is new and zeroed, however short the reply is. HTTP/1.1 takes its block from

@@ -1,7 +1,8 @@
 use super::*;
-use crate::streaming::body::ReadMode;
 #[cfg(feature = "tls")]
 use crate::{Cancelled, clock::system};
+use crate::{InvalidSetting, blocking::endpoint::Security, streaming::body::ReadMode};
+use std::net::TcpListener;
 use straumr_test_support::HandClock;
 
 #[cfg(feature = "tls")]
@@ -20,33 +21,6 @@ impl std::task::Wake for Flag {
     fn wake(self: Arc<Self>) {
         self.0.store(true, Ordering::Release);
     }
-}
-
-/// Every field is named, so that a new one does not compile until somebody has decided whether
-/// `docs/timeouts-and-errors.md` lists it. A test of the family compares the numbers there.
-#[test]
-fn every_setting_of_the_server_is_known() {
-    let Server {
-        startup: _,
-        app: _,
-        config: _,
-        admission: _,
-        listener,
-        worker_idle_timeout,
-        poll_retry,
-        session_output,
-        places: _,
-        #[cfg(unix)]
-            files: _,
-        events: _,
-    } = Server::new(App::default());
-    assert_eq!(listener, crate::ListenerId(0));
-    assert_eq!(
-        worker_idle_timeout,
-        straumr_base::time::Timeout::After(Duration::from_secs(10))
-    );
-    assert_eq!(poll_retry.get(), Duration::from_millis(25));
-    assert_eq!(session_output, 32 << 20);
 }
 
 #[test]
@@ -500,7 +474,7 @@ fn a_wait_for_an_upload_begins_with_the_read_that_found_nothing() {
 
 #[cfg(feature = "tls")]
 struct Heard {
-    events: std::sync::mpsc::Receiver<ListenerEvent>,
+    events: std::sync::mpsc::Receiver<crate::ListenerEvent>,
     _sink: crate::EventSink,
 }
 #[cfg(feature = "tls")]
@@ -529,7 +503,7 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
 #[cfg(feature = "tls")]
 fn failures(heard: &Heard) -> Vec<(Phase, crate::FailureCause)> {
     let told = |event| match event {
-        ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
+        crate::ListenerEvent::Failure { phase, cause, .. } => (phase, cause),
         other => panic!("{other:?}"),
     };
     heard.events.try_iter().map(told).collect()
@@ -977,4 +951,4 @@ fn a_parked_connection_reports_only_unfinished_work() {
 }
 
 #[cfg(test)]
-use crate::web::App;
+use crate::web::{App, blocking::Server};

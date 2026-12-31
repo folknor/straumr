@@ -1,8 +1,9 @@
 //! Requests made by the driver or constructed by the application.
-use super::ContextInfo;
 #[cfg(any(feature = "json", feature = "form"))]
 use super::decode::{self, Declaration, Decoder};
-use super::{Body, NoValue, Params, RawPath, Threads, Values, Whose};
+use super::{
+    Body, CollectionLimits, ContextInfo, NoValue, Params, RawPath, Threads, Values, Whose,
+};
 use crate::OwnedRequestHead;
 use crate::streaming::request::{Delivery, Driver};
 use std::sync::Arc;
@@ -11,6 +12,7 @@ impl Request {
     pub(crate) fn delivered(Delivery { pending, body }: Delivery) -> Self {
         Self {
             body,
+            collection: None,
             head: pending.head,
             info: pending.info,
             threads: Some(pending.threads),
@@ -25,6 +27,8 @@ impl Request {
 pub struct Request {
     head: OwnedRequestHead,
     body: Body,
+    /// The tightest that the content has met on its way through nested apps.
+    collection: Option<Arc<CollectionLimits>>,
     info: ContextInfo,
     pub params: Params,
     /// What the layers so far have attached for those after them and for the handler,
@@ -90,9 +94,17 @@ impl Request {
     pub(super) fn admit(
         &mut self,
         limit: crate::BodyLimit,
-        limits: &Arc<super::CollectionLimits>,
+        limits: &Arc<CollectionLimits>,
     ) -> Result<(), crate::streaming::reply::Rejected> {
-        self.body.admit(limit, limits)
+        match &mut self.collection {
+            None => self.collection = Some(Arc::clone(limits)),
+            Some(previous) if Arc::ptr_eq(previous, limits) => {}
+            Some(previous) => Arc::make_mut(previous).tighten(limits),
+        }
+        self.body.admit(limit)
+    }
+    pub(super) fn collection(&self) -> CollectionLimits {
+        self.collection.as_deref().copied().unwrap_or_default()
     }
     pub(super) fn refuse_upload(&mut self) {
         self.body.refuse();
@@ -104,7 +116,8 @@ impl Request {
         &mut self,
         mode: super::body::ReadMode,
     ) -> Result<Vec<u8>, crate::BodyError> {
-        self.body.receive(mode).await
+        let cap = self.collection().bytes;
+        self.body.receive(mode, cap).await
     }
     /// Install decoded bytes and any remaining Content-Encoding list atomically.
     /// The media type stays the same. A rejected header leaves the old content intact.
@@ -119,6 +132,7 @@ impl Request {
             ("content-length", Some(data.len().to_string().as_bytes())),
         ])?;
         self.body = Body::from(data).described(&self.head.view());
+        self.collection = None;
         Ok(())
     }
     /// Route the same upload under a different head. The body keeps its
@@ -175,6 +189,7 @@ impl Request {
         }
         Ok(Self {
             body: Body::from(data).described(&head.view()),
+            collection: None,
             head,
             info,
             params: Params::default(),
@@ -256,9 +271,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json
-            .read(self, super::body::Cap::Bytes(cap), Declaration::Declared)
-            .await
+        decode::Json.read(self, cap, Declaration::Declared).await
     }
     /// [`json`](Self::json) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -266,7 +279,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.blocking(self, super::body::Cap::Bytes(cap), Declaration::Declared)
+        decode::Json.blocking(self, cap, Declaration::Declared)
     }
     /// [`json`](Self::json) whatever the request says of its type, for senders that are known
     /// to leave it out or to call it `text/plain`. A page can have a browser send such
@@ -276,9 +289,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json
-            .read(self, super::body::Cap::Bytes(cap), Declaration::Any)
-            .await
+        decode::Json.read(self, cap, Declaration::Any).await
     }
     /// [`json_any_type`](Self::json_any_type) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -286,7 +297,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.blocking(self, super::body::Cap::Bytes(cap), Declaration::Any)
+        decode::Json.blocking(self, cap, Declaration::Any)
     }
     /// Read the body as a form in the encoding of a query, up to the limit of the route
     /// and this cap.
@@ -310,9 +321,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form
-            .read(self, super::body::Cap::Bytes(cap), Declaration::Declared)
-            .await
+        decode::Form.read(self, cap, Declaration::Declared).await
     }
     /// [`form`](Self::form) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -320,7 +329,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.blocking(self, super::body::Cap::Bytes(cap), Declaration::Declared)
+        decode::Form.blocking(self, cap, Declaration::Declared)
     }
     /// [`form`](Self::form) whatever the request says of its type.
     #[cfg(feature = "form")]
@@ -328,9 +337,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form
-            .read(self, super::body::Cap::Bytes(cap), Declaration::Any)
-            .await
+        decode::Form.read(self, cap, Declaration::Any).await
     }
     /// [`form_any_type`](Self::form_any_type) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -338,7 +345,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.blocking(self, super::body::Cap::Bytes(cap), Declaration::Any)
+        decode::Form.blocking(self, cap, Declaration::Any)
     }
 }
 

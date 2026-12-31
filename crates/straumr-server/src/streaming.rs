@@ -33,7 +33,7 @@ mod upload;
 pub(crate) use reports::Reports;
 pub(crate) mod request;
 pub use crate::{Peer, threads::Threads};
-pub use body::{BlockingBody, Body, BodyWatch, CollectionLimits};
+pub use body::{BlockingBody, Body, BodyWatch};
 use body::{Demand, Incoming, Packet, Piece};
 pub use concurrency::{Concurrency, ManualQueueClock, NoPlace, Place};
 pub use filter::BodyFilter;
@@ -62,14 +62,17 @@ pub mod runtime;
 pub mod sse;
 pub(crate) type Task<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// The only calls a driver can make into an application. The trait and
-/// delivery type are internal to the crate.
-pub trait Service: Send + Sync + 'static {
+/// All that connections ask of an application.
+pub(crate) trait Service: Send + Sync + 'static {
+    /// Whether its work can run on a driver without Tokio.
     fn check_blocking(&self) -> Result<(), crate::InvalidSetting>;
+    /// Answer a request. What is synchronous may block the thread that polls this if `leave`
+    /// holds there. Dropping it gives the request up.
     fn dispatch(
         &self,
         request: request::Delivery,
         leave: sync::Leave,
     ) -> std::pin::Pin<Box<dyn Future<Output = Reply> + Send + '_>>;
+    /// What every answer of the application has, for one that the driver makes in its place.
     fn decorate(&self, reply: Reply) -> Reply;
 }
