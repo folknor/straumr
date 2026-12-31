@@ -436,14 +436,16 @@ impl std::error::Error for KeyLogRefusal where Self: Send + Sync + 'static {}
 /// `key_log` of a configuration. Whoever reads the file can read the traffic, so its
 /// permissions have to be for the effective user alone, and it is refused where that cannot be had.
 ///
-/// `path` itself may not be a symbolic link, and has to be a regular file. A new file is
-/// private from its first moment, whatever its directory says. A file that is there already must
+/// `path` itself may not be a symbolic link, and has to be a regular file. A new file has its
+/// permissions from its first moment. A file that is there already must
 /// belong to the user too, since its owner can always let others in, and have no other hard
 /// link. Then the systems differ:
 ///
 /// - On Unix a new file has the mode `0o600`, and one that was there gets it. The owner is
 ///   compared with the effective user ID, so one that was there is refused if the file system
 ///   reports another owner for the files of this user. One that refuses the mode makes this fail.
+///   A mode does not take back what others have open already, nor does it overrule an access control
+///   list of macOS, which a new file can take over from its directory. Neither is looked for.
 /// - On Windows a new file has a list of permissions that gives something to the user alone and
 ///   takes nothing over from the directory. One that was there has to have such a list, as a file
 ///   has that this function made. Any other is refused and left as it was: delete it, or name a

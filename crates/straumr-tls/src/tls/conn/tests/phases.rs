@@ -344,7 +344,7 @@ fn a_goodbye_keeps_the_limit_of_the_certificate_that_was_due() {
         if expected.is_none() {
             client.read_tls(&record(&alloc::vec![0; usize::from(length)]));
             let whole = client.process_new_packets();
-            assert_eq!(whole, Err(Error::InappropriateState));
+            assert_eq!(whole, Err(Error::HandshakeCancelled));
         }
         assert!(client.write_tls().is_empty(), "nothing follows a goodbye");
     }

@@ -570,6 +570,12 @@ impl<S: Side> Engine<S> {
 
     /// Attempts the fatal alert for `error` and ends the connection.
     fn fail(&mut self, error: Error) -> Error {
+        // Whoever gets it goes by its disposition, and this is the end of the connection.
+        debug_assert_ne!(
+            error.disposition(),
+            crate::tls::Disposition::Unchanged,
+            "{error:?} ends the connection"
+        );
         if let Some(alert) = error.reply(S::Records::VERSION) {
             self.records.send_alert(alert);
         }
@@ -598,7 +604,7 @@ impl<S: Side> Engine<S> {
         let state = match core::mem::replace(&mut self.phase, Phase::Ended) {
             Phase::Handshaking(state) => state,
             // A caller can close mid-handshake while a peer flight is still in transit.
-            Phase::Cancelled(_) => return Err(Error::InappropriateState),
+            Phase::Cancelled(_) => return Err(Error::HandshakeCancelled),
             _ => return Err(Error::Internal(InternalFault::HandshakeState)),
         };
         let mut cx = Cx {

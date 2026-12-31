@@ -412,6 +412,9 @@ For a local `Failed` outcome, `Connection::fatal_alert_outcome()` reports
 whether TLS queued an alert, suppressed it after closure, failed to write it,
 or requested none. Queueing does not imply delivery.
 
+A handshake message that comes behind our own goodbye ends the connection with
+`Error::HandshakeCancelled`. The alert for it is always suppressed.
+
 `Error::WriteRefused` identifies a record or key update budget exhausted
 before sealing. A smaller write may still fit. `Error::Limit` ends the
 connection. Excess certificates in a readable list give `Error::Certificate`. A record of the peer that is longer than TLS

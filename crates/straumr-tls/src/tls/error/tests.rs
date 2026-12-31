@@ -56,6 +56,7 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::OutputQueued,
         Error::AlertReceived(A::UnknownCa),
         Error::InappropriateState,
+        Error::HandshakeCancelled,
         Error::InappropriateFallback,
         Error::NoApplicationProtocol,
         Error::FinishedInvalid,
@@ -110,8 +111,9 @@ fn a_failure_of_this_side_is_told_to_the_peer_as_an_internal_error() {
         Error::OutputBufferFull => 32,
         Error::NotTls => 33,
         Error::WriteRefused(_) => 34,
+        Error::HandshakeCancelled => 35,
     };
-    let mut seen = [false; 35];
+    let mut seen = [false; 36];
     for error in all {
         seen[place(&error)] = true;
         assert_eq!(error.diagnostic().class(), error.class());

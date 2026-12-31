@@ -445,7 +445,7 @@ fn tls12_no_flight_follows_an_early_close_notify() {
     server.process_new_packets().unwrap();
     client.send_close_notify().unwrap();
     client.read_tls(&server.write_tls());
-    assert_eq!(client.process_new_packets(), Err(Error::InappropriateState));
+    assert_eq!(client.process_new_packets(), Err(Error::HandshakeCancelled));
     assert_eq!(client.write_tls(), goodbye);
     assert!(!client.is_handshaking() && !client.is_handshake_complete());
 
@@ -456,7 +456,7 @@ fn tls12_no_flight_follows_an_early_close_notify() {
     client.process_new_packets().unwrap();
     server.send_close_notify().unwrap();
     server.read_tls(&client.write_tls());
-    assert_eq!(server.process_new_packets(), Err(Error::InappropriateState));
+    assert_eq!(server.process_new_packets(), Err(Error::HandshakeCancelled));
     assert_eq!(server.write_tls(), goodbye);
     assert!(!server.is_handshaking() && !server.is_handshake_complete());
 }

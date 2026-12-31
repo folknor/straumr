@@ -63,7 +63,8 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.0)
+        // Its text is that of the error in here, so that is no link of its own.
+        self.0.source()
     }
 }
 

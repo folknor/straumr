@@ -592,8 +592,13 @@ pub enum Error {
     /// refusal of the certificate among them, and with one that a client gets before the
     /// server's hello.
     AlertReceived(AlertDescription),
-    /// Misuse of the API (e.g. writing before the handshake completes).
+    /// Misuse of the API (e.g. writing before the handshake completes). It changes nothing, and
+    /// is also what a connection says that is over already.
     InappropriateState,
+    /// This side had said goodbye in the middle of the handshake, and then a message came that
+    /// would go on with it. The connection is over. The peer hears no more than the goodbye, so
+    /// the `internal_error` of this is always suppressed.
+    HandshakeCancelled,
     /// The client offered `TLS_FALLBACK_SCSV` (0x5600) in a ClientHello that
     /// asks for a lower version than this server can actually negotiate -
     /// the signature of a downgrade attack driven by an in-path attacker
@@ -691,6 +696,9 @@ impl core::fmt::Display for Error {
                 write!(f, "the TLS peer ended the connection with an alert: {a}")
             }
             Error::InappropriateState => f.write_str("operation not valid in this state"),
+            Error::HandshakeCancelled => {
+                f.write_str("this side had closed the connection before its handshake was complete")
+            }
             Error::NoApplicationProtocol => f.write_str("no ALPN overlap with peer"),
             Error::FinishedInvalid => f.write_str("the peer's Finished is wrong"),
             Error::PeerSignatureInvalid(_) => {
@@ -846,6 +854,7 @@ impl Error {
             | Self::MissingServerName
             | Self::UnsupportedKeyType
             | Self::UnsupportedSignatureScheme(_)
+            | Self::HandshakeCancelled
             | Self::Internal(_) => (Local, Failed),
             Self::Exporter(_)
             | Self::OutputQueued
@@ -973,6 +982,7 @@ impl Error {
             | Self::InappropriateState
             | Self::ManualSignatureRequired
             | Self::OutputBufferFull => internal_error(F::Misuse),
+            Self::HandshakeCancelled => internal_error(F::Cancelled),
             Self::Internal(_) => internal_error(F::Internal),
         }
     }

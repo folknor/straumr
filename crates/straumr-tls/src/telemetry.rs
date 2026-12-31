@@ -63,6 +63,7 @@ impl TlsFailure {
             | Self::PeerSignature
             | Self::PeerSignatureDisallowed
             | Self::Finished
+            | Self::Cancelled
             | Self::Truncated => Level::Debug,
         }
     }

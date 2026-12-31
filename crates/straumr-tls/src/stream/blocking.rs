@@ -258,10 +258,15 @@ impl<S: Read + Write> TlsStream<S> {
                 buf: &mut storage[..room],
                 filled: &mut filled,
             });
+            let mut looked = true;
             let awaited = match wait(&mut self.io, &signer, slot) {
                 Ok(awaited) => awaited,
-                // It has not looked yet whether the handshake may go on.
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // It has not looked yet whether the handshake may go on. What it has read
+                // before that is taken in all the same.
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    looked = false;
+                    Awaited::Waiting
+                }
                 Err(error) if transport_error(&error).is_some() => return Err(error),
                 Err(error) => return Err(failure::wait(error)),
             };
@@ -279,7 +284,7 @@ impl<S: Read + Write> TlsStream<S> {
                     drive::News::Signer(result) => return Ok(result),
                 }
             }
-            if matches!(schedule.remaining()?, SignerWait::Pause(d) if d.is_zero()) {
+            if looked && matches!(schedule.remaining()?, SignerWait::Pause(d) if d.is_zero()) {
                 return Ok(Ok(()));
             }
         }

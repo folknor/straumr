@@ -169,7 +169,13 @@ fn a_tls12_client_that_leaves_early_can_read_the_answer() {
     assert!(server.is_handshake_complete() && server.received_close_notify());
     // Its Finished opens, or this would be `BadRecordMac` or a `Protocol` fault.
     let error = client.feed(&server.pop());
-    assert_eq!(error, Err(Error::InappropriateState));
+    assert_eq!(error, Err(Error::HandshakeCancelled));
+    assert_eq!(
+        Error::HandshakeCancelled.disposition(),
+        crate::tls::Disposition::Failed
+    );
+    assert_eq!(client.fatal_alert_outcome(), AlertOutcome::Suppressed(FAULT));
+    assert!(client.pop().is_empty(), "nothing follows a goodbye");
     assert!(!client.is_handshake_complete());
     is_over(&mut client);
 }

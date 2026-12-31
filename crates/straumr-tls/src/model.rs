@@ -117,6 +117,8 @@ pub enum TlsFailure {
     Configuration,
     /// The application drove TLS against its contract.
     Misuse,
+    /// This side closed the connection in the middle of the handshake, and the peer went on with it.
+    Cancelled,
     /// The TLS engine broke an invariant of its own. This is a bug in straumr.
     Internal,
 }
@@ -151,6 +153,7 @@ impl TlsFailure {
             | Self::OwnSignature
             | Self::Configuration
             | Self::Misuse
+            | Self::Cancelled
             | Self::Internal => TlsFailureClass::Local,
         }
     }

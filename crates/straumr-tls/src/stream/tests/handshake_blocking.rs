@@ -43,6 +43,11 @@ fn a_blocking_wait_for_a_signer_can_be_given_up() {
         panic!("caller stopped the wait")
     };
     assert_eq!(reason.to_string(), "enough");
+    // Each cause is told once.
+    assert_eq!(
+        crate::WithCauses(&error).to_string(),
+        "the wait for a TLS signature ended: enough"
+    );
     assert_eq!(watch.dropped.load(Ordering::Relaxed), 1);
 
     let (conn, pipe) = unsigned(Fault::Waits, false, false);
@@ -187,6 +192,26 @@ fn a_read_beside_the_signer_reports_the_transport() {
     assert!(
         matches!(error.origin(), StreamFailure::Transport(e) if e.kind() == ErrorKind::ConnectionReset)
     );
+}
+
+/// An interruption behind a read takes nothing from it.
+#[test]
+fn what_was_read_before_an_interruption_is_kept() {
+    let watch: Arc<Watch> = Arc::default();
+    let (conn, pipe) = watched(Fault::Waits, false, false, &watch);
+    let pipe = Lent(Rc::new(RefCell::new(pipe)));
+    let mut stream = TlsStream::new_awaiting(pipe, conn, |pipe, _, buf| {
+        if watch.go.swap(true, Ordering::Relaxed) {
+            return Ok(Awaited::Ready);
+        }
+        pipe.0.borrow_mut().go_on();
+        buf.unwrap().read_with(|buf| pipe.read(buf))?;
+        Err(ErrorKind::Interrupted.into())
+    })
+    .unwrap();
+    let mut data = vec![0; EARLY];
+    stream.read_exact(&mut data).unwrap();
+    assert!(data.iter().all(|byte| *byte == 7));
 }
 
 /// Whoever waits for a signer is not shown what the peer sent before.

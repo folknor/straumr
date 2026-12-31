@@ -191,11 +191,15 @@ impl<S> TlsStream<S> {
             .await;
             for news in Shaking::news(read, signed.take()) {
                 let result = match news {
-                    drive::News::Peer(result) => result,
+                    drive::News::Peer(result) => result.and_then(|n| {
+                        straumr_base::Transfer::SignerInput
+                            .check(room, n)
+                            .map_err(io::Error::from)
+                    }),
                     drive::News::Signer(result) => return Ok((self, result)),
                 };
                 match result {
-                    Ok(n) => storage.truncate(straumr_base::Transfer::SignerInput.check(room, n)?),
+                    Ok(n) => storage.truncate(n),
                     Err(error) => {
                         let error = self.not_heard(error);
                         return Err(self.never_opened(error));
