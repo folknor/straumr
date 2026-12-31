@@ -3,7 +3,8 @@
 **Security review** - We have made no attempt at formal verification
 (machine-checked proofs in Lean, for example). The code has never been
 independently audited and never will be. We do rudimentary fuzzing with
-fuzzers in this repository. Coverage varies by crate.
+fuzzers in this repository. They do not cover every crate. Where one has no
+fuzzer, its README says so.
 
 Straumr is a pure-Rust networking stack with sans-IO protocol cores and
 blocking and Tokio drivers. It has no C/C++ dependencies and no `-sys` crates
@@ -22,25 +23,26 @@ version of every affected crate.
 
 ## Moving away from elliptic curves
 
-On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged rapid migration off prime-field
-curves other than P-384 and P-521. NIST deprecates P-256 and Ed25519 now and
-disallows new protection with them after 2027-12-31. We read its rules as
-already excluding plain X25519 while allowing it alongside ML-KEM. P-384 is
-an interim choice. NIST deprecates it after 2028-12-31 and plans a general
-ban on quantum-vulnerable public-key algorithms after 2032-12-31.
+**What is on its way out.** On 2026-12-30 ODNI, ONCD, NSA, CISA and NIST urged a move to
+post-quantum cryptography on an accelerated timeline for prime-field curves other than P-384
+and P-521. NIST deprecates P-256 and Ed25519 now and disallows new protection with
+them after 2027-12-31. X25519 is not named. We read NIST's rules as already excluding it
+where it stands alone, and as allowing it beside ML-KEM. P-384 is an interim choice:
+NIST deprecates it after 2028-12-31 and plans a general ban on quantum-vulnerable
+public-key algorithms after 2032-12-31.
 
-Straumr's public TLS client and server prefer X25519MLKEM768, then
-SecP384r1MLKEM1024, then P-384. The client sends the larger hybrid share
-only on retry by default. Only the client also offers plain X25519 and P-256.
-Calling `ClientPolicy::public().no_256_bit_key_exchange()` removes both and
-costs access to github.com, ghcr.io and directory.peppol.eu in our
-2026-12-31 tests. All three refused both hybrids and P-384 together.
+**What we do by default.** The public TLS profiles prefer X25519MLKEM768, then
+SecP384r1MLKEM1024, then P-384. A server accepts no other key exchange. A client also offers
+X25519 and P-256 alone, last, because some public servers still have nothing better.
+`ClientPolicy::public().no_256_bit_key_exchange()` turns those two off. In our tests
+of 2026-12-31 that cost access to github.com, ghcr.io and directory.peppol.eu.
 
-Without a hybrid, a later break of the curve could expose recorded traffic.
-Use `hybrid_only()` to require ML-KEM. This leaves signatures unchanged.
-Both public profiles still allow P-256 signatures. Private authentication
-defaults to P-384. Choose ML-DSA for new private trust anchors needed beyond
-2028. See [transition dates and primary sources](docs/crypto-transition.md).
+**What is not protected.** Traffic recorded today can be read later if it went over a
+curve without ML-KEM and that curve falls. No update repairs that. `hybrid_only()` requires
+ML-KEM. It costs the same three hosts, TLS 1.2, and every other peer without a hybrid.
+Neither setting changes signatures: both public profiles still accept
+P-256 there. Private authentication defaults to P-384. Choose ML-DSA for new private trust
+anchors needed beyond 2028. See [transition dates and primary sources](docs/crypto-transition.md).
 
 ## Getting started
 
@@ -159,6 +161,7 @@ defaults, explicitly keep `public-suffix` to block wildcards such as `*.co.uk`. 
 ## Guides
 
 - [Security](docs/security.md) - security model, protocol defaults, and boundaries.
+- [Moving away from elliptic curves](docs/crypto-transition.md) - dates, sources, and which TLS policy to choose.
 - [TLS trust](docs/tls-trust.md) - trusted roots, system trust, and certificate verification.
 - [Proxy discovery](docs/proxy-discovery.md) - environment, OS, and PAC proxy discovery and tunneling.
 - [Timeouts and errors](docs/timeouts-and-errors.md) - timeout and deadline rules, and inspecting layered errors.

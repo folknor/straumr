@@ -512,10 +512,10 @@ fn versions_names_alpn_and_clean_close() {
 }
 
 /// The server asks for its better group and tells the handler that it did. It has
-/// nothing for a client that only knows P-256.
+/// nothing for a client that only knows curves of 256 bits.
 #[test]
-fn a_retry_is_reported_and_p256_alone_is_refused() {
-    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1};
+fn a_retry_is_reported_and_curves_of_256_bits_alone_are_refused() {
+    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1, X25519};
     for kind in ALL {
         let id = identity();
         let server = start(kind, Acceptor::new(id.clone()).unwrap(), BEYOND, 8);
@@ -524,16 +524,17 @@ fn a_retry_is_reported_and_p256_alone_is_refused() {
         let classic = support::trusting(policy, &id);
         let mut s = connect(server.addr, classic).unwrap();
         assert!(ask(&mut s).contains("group=X25519MLKEM768(retried) "));
-        let old = support::trusting(
-            ClientPolicy::public().key_exchange_groups(&[Secp256r1]),
-            &id,
-        );
-        let error = connect(server.addr, old).err().unwrap();
-        assert_eq!(
-            straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
-            Some(straumr_tls::tls::AlertDescription::HandshakeFailure),
-            "{kind:?}: {error:?}"
-        );
+        for groups in [&[Secp256r1][..], &[X25519], &[X25519, Secp256r1]] {
+            let old = ClientPolicy::public().key_exchange_groups(groups);
+            let error = connect(server.addr, support::trusting(old, &id))
+                .err()
+                .unwrap();
+            assert_eq!(
+                straumr_tls::tls::Error::of(&error).and_then(straumr_tls::tls::Error::peer_alert),
+                Some(straumr_tls::tls::AlertDescription::HandshakeFailure),
+                "{kind:?} {groups:?}: {error:?}"
+            );
+        }
         drop(s);
         server.finish();
     }

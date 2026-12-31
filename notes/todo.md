@@ -148,13 +148,9 @@ code of their own, which is not listed here.
 
 ### Where we differ from OpenSSH
 
-Looked at on 2026-12-28, with the release of OpenSSH 10.7. All three are deliberate and stay for now. The READMEs of
-straumr-tls and straumr-sftp give the reasons. We might want to reconsider each at some point:
+Looked at on 2026-12-28, with the release of OpenSSH 10.7. Both are deliberate and stay for now.
+`docs/crypto-transition.md` and the README of straumr-sftp give the reasons. We might want to reconsider each at some point:
 
-- **X25519 on public TLS servers.** The next OpenSSH server drops ECDH below 384 bits by default, and
-  `ServerPolicy::public()` keeps X25519 as its last choice. The occasion: an attack or other evidence against curves of
-  256 bits, or knowing which groups the clients of our servers offer, if none of them needs X25519.
-  Bench: N/A
 - **Composite signatures**, ML-DSA with a classical one. OpenSSH has them, and TLS has no code points for them, so
   `PrivateAuthentication::MlDsa` rests on ML-DSA alone. The occasion: a specification for TLS with code points, and
   another implementation to test with.
@@ -337,8 +333,8 @@ Bench: NONE - needs Windows; http-callers with TCP there would show it.
   changes ("Private authentication").
   Bench: PARTLY - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p256,mldsa65` (kv.us_per_handshake, kv.server_bytes_per_handshake) for the cost. When to require it is not a matter of time.
 - **The groups of the profiles.** The private one has SecP384r1MLKEM1024 unless told otherwise, the public client
-  keeps X25519 and P-256 without a date, and the public server refuses clients that have only P-256.
-  `HANDSHAKE.md` of straumr-tls has the reasons and what would change each ("Key exchange").
+  keeps X25519 and P-256 without a date, and the public server refuses clients that have only these.
+  `docs/crypto-transition.md` has the reasons.
   Bench: COVERED - `brokkr bench tls-negotiation --versions tls13 --identity ecdsa-p384 --group x25519mlkem768,secp384r1mlkem1024` for the cost of the two hybrids.
 - **The HTTP client neither retries nor looks up proxies unless it is told to.** Only the
   application knows whether a request can be repeated.

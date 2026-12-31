@@ -7,7 +7,7 @@ private trust anchors that must last beyond 2028, choose ML-DSA.
 ## What changes when
 
 The [joint statement of ODNI, ONCD, NSA, CISA and NIST](https://www.nist.gov/news-events/news/2026/12/usg-follow-joint-statement-post-quantum-cryptography)
-of 2026-12-30 reports mathematical findings that put traditional public-key
+of 2026-12-30 reports mathematical findings that put some traditional public-key
 cryptography at risk. It calls for a rapid transition away from prime-field
 elliptic curves except P-384 and P-521. It names P-256 and Ed25519.
 Curve25519, used by X25519, falls in that class by our reading. The statement
@@ -35,7 +35,8 @@ Chrome excludes locally trusted private PKIs from this change.
 [Mozilla](https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/Hz2eddjL68c)
 announced that Firefox would reject public paths with P-256 signatures or
 P-256 CA keys on that date. Neither announcement excludes a leaf solely for
-having a P-256 key. Straumr still defaults to `IssuerPolicy::accept_p256()`.
+having a P-256 key. Chrome says that it may move its date forward at short
+notice. Straumr still defaults to `IssuerPolicy::accept_p256()`.
 See [issuer controls](tls-trust.md#restricting-p-256-certificate-authorities).
 
 ## Why X25519 stays in a hybrid
@@ -60,12 +61,14 @@ The larger hybrid would add a 1665-byte share to every first hello. A server
 that prefers it requests a retry. A public server never selects standalone
 X25519 or P-256. With TLS 1.2 it accepts only P-384 for exchange.
 
-Only the public client also offers X25519 and P-256, last. On 2026-12-31
+Only the public client also offers X25519 and P-256, last, because some public
+servers have nothing better. On 2026-12-31
 github.com, ghcr.io and directory.peppol.eu completed verified OpenSSL 4.0.3
 handshakes with the five public groups. All three sent a handshake failure
 alert when offered just the two hybrids and P-384, the groups left by
 `ClientPolicy::public().no_256_bit_key_exchange()`. Both offers included
 initial shares for X25519MLKEM768 and P-384, with HTTP/2 and HTTP/1.1 in ALPN.
+They refused the two hybrids alone as well, which is what `hybrid_only()` offers.
 In TLS 1.2
 the same list also limits the server certificate curve.
 

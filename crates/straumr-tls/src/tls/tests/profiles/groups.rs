@@ -213,3 +213,80 @@ fn a_server_asks_for_the_best_group_of_its_profile() {
         }
     }
 }
+
+/// Where the first hybrid is missing at either end, the second one goes before P-384, although
+/// a client has a share for that one alone. Both ends have both versions, as by default.
+#[test]
+fn public_ends_take_the_second_hybrid_before_a_curve_alone() {
+    let ca = Party::new("ca", P384);
+    let roots = roots_of(&ca.ca(&ca));
+    let own = Party::new("server", P384).under(&ca);
+    let (ours, theirs) = (ClientPolicy::public, ServerPolicy::public);
+    let without_first =
+        || ours().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1, X25519, Secp256r1]);
+    let newer = || theirs().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]);
+    for (policy, permitted, expected) in [
+        (ours(), theirs(), (X25519MlKem768, false)),
+        (ours(), newer(), (Secp384r1MlKem1024, true)),
+        (ours().hybrid_only(), newer(), (Secp384r1MlKem1024, true)),
+        // Without the first one it has a share for the second.
+        (without_first(), theirs(), (Secp384r1MlKem1024, false)),
+        (
+            without_first().first_shares(&[Secp384r1]),
+            theirs(),
+            (Secp384r1MlKem1024, true),
+        ),
+        (
+            ClientPolicy::private(),
+            theirs(),
+            (Secp384r1MlKem1024, false),
+        ),
+        (
+            ours(),
+            theirs().key_exchange_groups(&[Secp384r1]),
+            (Secp384r1, false),
+        ),
+    ] {
+        let what = format!("{policy:?} {permitted:?}");
+        let mut client = Connection::client(&client(policy, &roots).build().unwrap()).unwrap();
+        let server = server(permitted, own.clone()).build().unwrap();
+        let mut server = Connection::server(&server);
+        let out = run(&mut client, &mut server);
+        assert_eq!((out.client, out.server), (Ok(()), Ok(())), "{what}");
+        for end in [&client, &server] {
+            let info = end.handshake_info().unwrap();
+            assert_eq!(info.version(), TLSv1_3, "{what}");
+            assert_eq!((info.group(), info.retried()), expected, "{what}");
+        }
+    }
+}
+
+/// A client that has nothing but curves of 256 bits gets the same answer from a server with the
+/// defaults in each version, and no way around it in the older one.
+#[test]
+fn a_public_server_has_nothing_for_curves_of_256_bits_alone() {
+    let ca = Party::new("ca", P384);
+    let roots = roots_of(&ca.ca(&ca));
+    for kind in [Rsa, P256] {
+        let own = Party::new("server", kind).under(&ca);
+        let ours = server(ServerPolicy::public(), own).build().unwrap();
+        for groups in [&[X25519][..], &[Secp256r1], &[X25519, Secp256r1]] {
+            for versions in [&[TLSv1_3][..], &[TLSv1_2], &[TLSv1_3, TLSv1_2]] {
+                let what = format!("{kind:?} {groups:?} {versions:?}");
+                let policy = ClientPolicy::public()
+                    .versions(versions)
+                    .key_exchange_groups(groups);
+                let theirs = client(policy, &roots).build().unwrap();
+                let mut client = Connection::client(&theirs).unwrap();
+                let out = run(&mut client, &mut Connection::server(&ours));
+                let expected = Err(Error::NothingInCommon(Mismatch::Group));
+                assert_eq!(out.server, expected, "{what}");
+                let Err(Error::OfferRefused(refusal)) = out.client else {
+                    panic!("{what}: {:?}", out.client);
+                };
+                assert_eq!(refusal.after_retry(), None, "{what}");
+                assert!(!client.is_handshake_complete(), "{what}");
+            }
+        }
+    }
+}

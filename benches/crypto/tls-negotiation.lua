@@ -13,14 +13,13 @@
 -- --versions both that leaves an ECDSA identity no TLS 1.2 suite if the group has no
 -- curve for it, but both versions stay on offer (client_versions=). Where TLS 1.2 is
 -- agreed on, the client also names the curve of an ECDSA certificate, as it must
--- there. With --versions server-tls12 --group x25519 and the P-384 identity it then
--- makes a key on that curve too: client_shares= says what it made. What the default
--- shares cost and what a retry does is for tls-key-exchange. The crate has no server
--- that takes P-256, so key-agreement has that curve.
+-- there: client_groups= says what it offered and client_shares= what it made a key
+-- for. What the default shares cost and what a retry does is for tls-key-exchange.
+-- No public server takes X25519 or P-256 alone, so key-agreement has those curves.
 --
 -- A hybrid group by itself leaves no TLS 1.2, so that needs --versions tls13. The
--- default has the hybrid too. mldsa65 and secp384r1mlkem1024 exist in the private profile alone, on both ends
--- and in TLS 1.3 (profile=).
+-- default has both hybrids too. mldsa65 exists in the private profile alone, and
+-- secp384r1mlkem1024 is measured in it, on both ends and in TLS 1.3 (profile=).
 --
 -- --outcome is a handshake that fails, with the alert and what the other end makes
 -- of it: no-group before the server made any key, unknown-issuer after it signed,
@@ -76,7 +75,6 @@ local SERVER_VERSIONS = {
 local GROUP_NAMES = {
     x25519mlkem768 = "X25519MLKEM768",
     p384 = "secp384r1",
-    x25519 = "x25519",
     secp384r1mlkem1024 = "SecP384r1MLKEM1024",
 }
 

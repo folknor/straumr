@@ -253,10 +253,11 @@ identifies the signature actually verified, or is `None` for a client without a
 certificate. In transition mode this says nothing about the family of each issuer, so it is
 for a migration and promises less than either family alone.
 
-P-384 stays the default for as long as it can be trusted beyond the time that it takes to
-replace the keys and anchors that are deployed. Someone who can forge a signature one day cannot
+P-384 stays the default for now. Someone who can forge a signature one day cannot
 read with that what was recorded before, so authentication can move to ML-DSA later than the key
 exchange moved to ML-KEM. It has to move before a forgery is possible.
+[When that is](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md#private-authentication)
+is written down. For new trust anchors needed beyond 2028 choose ML-DSA already.
 
 The [IANA TLS SignatureScheme registry](https://www.iana.org/assignments/tls-parameters/#tls-signaturescheme)
 assigns `0x0904`, `0x0905` and `0x0906` to ML-DSA-44, -65 and -87 respectively.
@@ -291,8 +292,7 @@ ML-KEM-768 alone, and that is why it is not the default. It is for peers that do
 other one, and takes less work and 994 bytes less for the two shares. Both hybrids are in
 the public profile. A private client sends its single share immediately. A
 public client can reach a private server after a retry for SecP384r1MLKEM1024
-if authentication also agrees. For new trust anchors needed beyond 2028 use
-ML-DSA. See [when to change private authentication](https://github.com/folknor/straumr/blob/main/docs/crypto-transition.md#private-authentication).
+if authentication also agrees.
 
 `key_exchange_groups`, `hybrid_only` and `no_256_bit_key_exchange` can only remove groups
 from the starting choice. The order stays.
@@ -318,13 +318,14 @@ share that cannot be read, or is empty, is `decode_error`.
   P-384. Deferring SecP384r1MLKEM1024 saves 1665 bytes of key material.
   A server can request any offered group without a share, including X25519 or
   P-256. `ClientPolicy::first_shares` can omit more shares.
-* A public server refuses standalone X25519 and P-256 in both versions. Omitting
+* A public server refuses standalone X25519 and P-256 in both versions, and no setting
+  changes that. Omitting
   P-256 in TLS 1.3 departs from
   [RFC 9846 section 9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1).
 * In TLS 1.2 the signature of the server does not cover the client's list. So its order of
   preference is no protection by itself if a group that both ends have can be broken during the
   handshake, and each group counts that the handshake can otherwise use.
-* The client keeps X25519 and P-256 for sites that refused an offer without
+* The client keeps X25519 and P-256 for public servers that refuse an offer without
   them. Use `no_256_bit_key_exchange` where possible. P-384 alone still leaves
   recorded traffic exposed if that curve falls. Use `hybrid_only` to require ML-KEM.
 * There is no profile below the public one, for mail between servers either. Whether a
@@ -455,7 +456,7 @@ examples and the code responsible for each rule.
 | Requirement | Implementation | Regression examples |
 | --- | --- | --- |
 | [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `rejects_hrr_nonempty_session_id_echo` |
-| [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
+| [The group and its key share](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.2.8): what each role prefers, what a client shares and when a server asks | `groups.rs`, `conn/client.rs`, `conn/server.rs` | `default_hellos_have_exactly_these_groups_and_shares`, `the_best_common_group_wins_shared_or_not`, `default_server_refuses_clients_without_a_common_group`, `public_ends_take_the_second_hybrid_before_a_curve_alone`, `a_public_server_has_nothing_for_curves_of_256_bits_alone`, `openssl_clients_meet_the_groups_of_a_public_server`, `openssl_servers_meet_the_groups_of_a_public_client`, `cookie_only_hrr_keeps_ch1_key_shares`, `a_retry_never_repeats_an_x25519_key`, `rejects_server_hello_key_share_for_a_group_without_a_client_share` |
 | [Hybrid key shares](https://www.rfc-editor.org/rfc/rfc10024.html#section-4), order, validation and retry | `crypto/kex/tls13.rs`, `crypto/kex/ecdhe.rs` | `a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role`, `openssl_secp384r1_mlkem1024`, `openssl_secp384r1_mlkem1024_malformed_shares`, `hybrid_share_lengths_are_illegal_parameters`, `a_retry_never_repeats_a_p384_key` |
 | What a profile forbids is refused as a leaf, an issuer, a responder, a signature and a group, for each role and version, from peers that ignore the offer | `policy.rs`, `conn/peer.rs`, `pki/`, `crypto/sign.rs`, all engines | `a_client_takes_only_the_leaves_of_its_profile`, `a_server_takes_only_the_leaves_of_its_profile`, `the_issuers_of_a_server_have_keys_of_the_profile`, `the_issuers_of_a_client_have_keys_of_the_profile`, `an_ocsp_responder_has_a_key_of_the_profile`, `a_crl_is_signed_with_what_the_policy_permits`, `a_handshake_signature_is_one_that_was_offered`, `a_client_that_has_only_rsa_left_is_as_strict_with_it`, `every_engine_holds_the_signature_to_its_own_policy`, `a_client_that_checks_no_chain_still_checks_the_signature`, `a_key_exchange_has_a_group_of_the_profile`, `a_server_cannot_choose_another_group` |
 | The exact offer of a client and the exact terms of a server, by profile | `policy.rs`, `plan.rs` | `the_exact_offer_of_each_profile`, `the_exact_terms_of_each_server_profile`, `a_profile_takes_more_certificates_than_it_can_name`, `an_impossible_narrowing_builds_nothing` |

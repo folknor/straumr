@@ -28,7 +28,7 @@ reject(neg, '(identity == "mldsa65" or group == "secp384r1mlkem1024" or group ==
        'private profiles and hybrid groups need --versions tls13')
 reject(neg, 'group == "secp384r1mlkem1024" and identity != "mldsa65" and identity != "ecdsa-p384"',
        '--group secp384r1mlkem1024 needs --identity ecdsa-p384 or mldsa65')
-reject(neg, 'identity == "mldsa65" and (group == "p384" or group == "x25519")', 'mldsa65 needs a hybrid group')
+reject(neg, 'identity == "mldsa65" and group == "p384"', 'mldsa65 needs a hybrid group')
 reject(neg, 'outcome != "completed" and (client_auth == "yes" or group != "default")',
        'a refusal needs --client-auth no and --group default')
 reject(neg, 'outcome == "no-group" and identity != "ecdsa-p256"', '--outcome no-group needs --identity ecdsa-p256')

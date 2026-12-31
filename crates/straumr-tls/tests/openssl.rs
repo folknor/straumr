@@ -164,6 +164,152 @@ fn openssl_secp384r1_mlkem1024() {
     }
 }
 
+/// OpenSSL clients with the groups that such programs have, and a server of ours that has only
+/// the defaults: the hybrids first, whatever there is a share for, and no curve of 256 bits
+/// by itself.
+#[test]
+fn openssl_clients_meet_the_groups_of_a_public_server() {
+    use straumr_tls::tls::NamedGroup::{Secp384r1, Secp384r1MlKem1024, X25519MlKem768};
+    use straumr_tls::tls::{Error, Mismatch};
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
+        return;
+    };
+    let (key, cert, _, _) = straumr_test_tls::identity("rsa");
+    let scratch = straumr_test_support::Scratch::new("public-server");
+    let dir = scratch.path();
+    fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
+    let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
+    let ours = ServerConfig::builder(ServerPolicy::public(), identity)
+        .build()
+        .unwrap();
+    // It has a key for each group with an asterisk.
+    for (flag, groups, expected) in [
+        (
+            "-tls1_3",
+            "*X25519MLKEM768:*X25519:secp256r1",
+            Some((X25519MlKem768, false)),
+        ),
+        (
+            "-tls1_3",
+            "*X25519:*secp384r1:SecP384r1MLKEM1024",
+            Some((Secp384r1MlKem1024, true)),
+        ),
+        (
+            "-tls1_3",
+            "*X25519:secp256r1:secp384r1",
+            Some((Secp384r1, true)),
+        ),
+        ("-tls1_3", "*X25519:*secp256r1", None),
+        (
+            "-tls1_2",
+            "X25519:secp256r1:secp384r1",
+            Some((Secp384r1, false)),
+        ),
+        ("-tls1_2", "X25519:secp256r1", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cmd = openssl.command();
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_client", "-quiet", flag, "-groups", groups])
+            .args(["-connect", &listener.local_addr().unwrap().to_string()])
+            .args(["-servername", "localhost", "-verify_hostname", "localhost"])
+            .args(["-CAfile", "cert.pem", "-verify_return_error"]);
+        let mut peer = Peer(cmd.spawn().unwrap());
+        peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+        let socket = bound(listener.accept().unwrap().0);
+        let handshake = TlsStream::new(socket, Connection::server(&ours));
+        let Some(expected) = expected else {
+            let error = handshake.expect_err(groups);
+            assert_eq!(
+                Error::of(&error),
+                Some(&Error::NothingInCommon(Mismatch::Group)),
+                "{flag} {groups}"
+            );
+            continue;
+        };
+        let mut tls = handshake.unwrap();
+        let info = tls.connection().handshake_info().unwrap();
+        assert_eq!((info.group(), info.retried()), expected, "{flag} {groups}");
+        let mut buf = [0; 5];
+        tls.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"gnip\n");
+        tls.close().unwrap();
+    }
+}
+
+/// A public client with HTTP/2 and both versions, and OpenSSL servers with one group each. It
+/// still reaches those that have only a curve of 256 bits, unless it is told not to, and
+/// then P-384 does for HTTP/2 in TLS 1.2.
+#[test]
+fn openssl_servers_meet_the_groups_of_a_public_client() {
+    use straumr_tls::tls::Error;
+    use straumr_tls::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519};
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
+        return;
+    };
+    let (_, cert, pem, roots) = straumr_test_tls::identity("rsa");
+    let scratch = straumr_test_support::Scratch::new("public-client");
+    let dir = scratch.path();
+    fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
+    fs::write(dir.join("key.pem"), pem).unwrap();
+    for (flag, group, retried, narrow_too) in [
+        ("-tls1_3", Secp384r1MlKem1024, true, true),
+        ("-tls1_3", Secp384r1, false, true),
+        ("-tls1_3", X25519, true, false),
+        ("-tls1_3", Secp256r1, true, false),
+        ("-tls1_2", Secp384r1, false, true),
+        ("-tls1_2", X25519, false, false),
+        ("-tls1_2", Secp256r1, false, false),
+    ] {
+        let mut cmd = openssl.command();
+        cmd.current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .args(["s_server", "-accept", "127.0.0.1:0", "-rev", flag])
+            .args(["-groups", group.name(), "-alpn", "h2"])
+            .args(["-cert", "cert.pem", "-key", "key.pem"]);
+        let mut peer = Peer(cmd.spawn().unwrap());
+        let addr = accept_addr(&mut peer);
+        for (policy, reaches) in [
+            (ClientPolicy::public(), true),
+            (
+                ClientPolicy::public().no_256_bit_key_exchange(),
+                narrow_too,
+            ),
+        ] {
+            let what = format!("{flag} {group} {policy:?}");
+            let config = ClientConfig::builder(policy, Trust::roots(roots.clone()).unwrap())
+                .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+                .server_name("localhost")
+                .build()
+                .unwrap();
+            let socket = bound(TcpStream::connect(addr).unwrap());
+            let handshake = TlsStream::new(socket, Connection::client(&config).unwrap());
+            if !reaches {
+                let error = handshake.expect_err(&what);
+                assert!(
+                    matches!(Error::of(&error), Some(Error::OfferRefused(_))),
+                    "{what}: {error:?}"
+                );
+                continue;
+            }
+            let mut tls = handshake.unwrap();
+            let info = tls.connection().handshake_info().unwrap();
+            assert_eq!((info.group(), info.retried()), (group, retried), "{what}");
+            assert_eq!(tls.connection().alpn_selected(), Some(&b"h2"[..]), "{what}");
+            tls.write_all(b"ping\n").unwrap();
+            let mut buf = [0; 5];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"gnip\n", "{what}");
+            tls.close().unwrap();
+        }
+    }
+}
+
 #[test]
 fn openssl_secp384r1_mlkem1024_malformed_shares() {
     for damage in [

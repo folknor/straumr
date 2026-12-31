@@ -7,14 +7,15 @@
 --
 -- The offered groups are the same throughout, so only the shares differ:
 -- hybrid-p384 is what a client sends by default, and hybrid and p384 have one of
--- the two. A client cannot be told to share X25519 or P-256 beside them.
+-- the two. A client cannot be told to share X25519, P-256 or SecP384r1MLKEM1024
+-- beside them, so --server secp384r1mlkem1024 always costs a retry.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_NAME= lines name what was
 -- selected. A masked run on newer silicon measures that dispatch on that
 -- silicon, not Sandy Bridge timing.
 --
---   brokkr bench --dry-run tls-key-exchange --work handshake --server x25519
+--   brokkr bench --dry-run tls-key-exchange --work handshake --server secp384r1mlkem1024
 
 local result = require("result")
 local contract = require("catalog")("tls-key-exchange")

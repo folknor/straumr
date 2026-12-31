@@ -191,15 +191,15 @@ end
 test("tls-key-exchange passes work, shares, server, count and identity", function()
     local r = run {
         bench = "tls-key-exchange",
-        params = { "--work", "handshake", "--shares", "hybrid", "--server", "x25519", "--count", "100" },
+        params = { "--work", "handshake", "--shares", "hybrid", "--server", "secp384r1mlkem1024", "--count", "100" },
         files = identity_files("ecdsa-p256"),
-        calls = { { stderr = key_exchange_stderr("handshake", "hybrid", "x25519", 100, 100) } },
+        calls = { { stderr = key_exchange_stderr("handshake", "hybrid", "secp384r1mlkem1024", 100, 100) } },
     }
     assert(r.outcome == "completed", r.reason)
     local call = r.calls[1]
     assert(call.argv[1] == "tls-key-exchange", call.argv[1])
     local f = flags(call.argv)
-    assert(f.work == "handshake" and f.shares == "hybrid" and f.server == "x25519", "wrong argv")
+    assert(f.work == "handshake" and f.shares == "hybrid" and f.server == "secp384r1mlkem1024", "wrong argv")
     assert(f.count == "100", tostring(f.count))
     assert(f.key == FIXTURES .. "ecdsa-p256/leaf-key.p8", tostring(f.key))
     assert(call.env.STRAUMR_TEST_CPU == "sandybridge", tostring(call.env.STRAUMR_TEST_CPU))
@@ -223,7 +223,7 @@ end)
 
 test("tls-key-exchange fails a missing retry and a child without ClientHellos", function()
     for _, case in ipairs({
-        { "handshake", "x25519" },
+        { "handshake", "secp384r1mlkem1024" },
         { "client-hello", "hybrid" },
     }) do
         local work, server = case[1], case[2]
@@ -273,19 +273,19 @@ end
 test("tls-negotiation passes its settings and both identities", function()
     local r = run {
         bench = "tls-negotiation",
-        params = { "--versions", "server-tls12", "--group", "x25519", "--identity", "rsa3072",
+        params = { "--versions", "server-tls12", "--group", "p384", "--identity", "rsa3072",
             "--client-auth", "yes", "--count", "100" },
         files = both_identities("rsa3072"),
         calls = { { stderr = negotiation_stderr({
-            versions = "server-tls12", group = "x25519", identity = "rsa3072", client_auth = "yes",
-            agreed_version = "TLSv1_2", agreed_group = "x25519", server_versions = "TLSv1_2",
+            versions = "server-tls12", group = "p384", identity = "rsa3072", client_auth = "yes",
+            agreed_version = "TLSv1_2", agreed_group = "secp384r1", server_versions = "TLSv1_2",
         }) } },
     }
     assert(r.outcome == "completed", r.reason)
     local call = r.calls[1]
     assert(call.argv[1] == "tls-negotiation", call.argv[1])
     local f = flags(call.argv)
-    assert(f.versions == "server-tls12" and f.group == "x25519", "wrong argv")
+    assert(f.versions == "server-tls12" and f.group == "p384", "wrong argv")
     assert(f.outcome == "completed" and f["client-auth"] == "yes" and f.count == "100", "wrong argv")
     assert(f.root == FIXTURES .. "rsa3072/root.der", tostring(f.root))
     assert(f.leaf == FIXTURES .. "rsa3072/leaf.der", tostring(f.leaf))
@@ -325,7 +325,7 @@ end)
 test("tls-negotiation refuses settings that cannot go together", function()
     for _, case in ipairs({
         { "mldsa65" },
-        { "mldsa65", "--versions", "tls13", "--group", "x25519" },
+        { "mldsa65", "--versions", "tls13", "--group", "p384" },
         { "ecdsa-p256", "--versions", "tls13", "--group", "secp384r1mlkem1024" },
         { "ecdsa-p384", "--group", "secp384r1mlkem1024" },
         { "ecdsa-p256", "--versions", "client-tls12", "--group", "x25519mlkem768" },

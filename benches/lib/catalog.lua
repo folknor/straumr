@@ -1426,7 +1426,7 @@ plans["tls-negotiation"] = {
     check = function(p, given)
         if ((p["identity"] == "mldsa65") or (p["group"] == "secp384r1mlkem1024") or (p["group"] == "x25519mlkem768")) and (p["versions"] ~= "tls13") then fail("private profiles and hybrid groups need --versions tls13") end
         if (p["group"] == "secp384r1mlkem1024") and (p["identity"] ~= "mldsa65") and (p["identity"] ~= "ecdsa-p384") then fail("--group secp384r1mlkem1024 needs --identity ecdsa-p384 or mldsa65") end
-        if (p["identity"] == "mldsa65") and ((p["group"] == "p384") or (p["group"] == "x25519")) then fail("mldsa65 needs a hybrid group") end
+        if (p["identity"] == "mldsa65") and (p["group"] == "p384") then fail("mldsa65 needs a hybrid group") end
         if (p["outcome"] ~= "completed") and ((p["client-auth"] == "yes") or (p["group"] ~= "default")) then fail("a refusal needs --client-auth no and --group default") end
         if (p["outcome"] == "no-group") and (p["identity"] ~= "ecdsa-p256") then fail("--outcome no-group needs --identity ecdsa-p256") end
     end,

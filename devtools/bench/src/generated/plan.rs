@@ -2318,7 +2318,7 @@ pub(super) fn read(
             )?;
             plan.read(
                 "server",
-                Domain::Choice(&["hybrid", "p384", "x25519"]),
+                Domain::Choice(&["hybrid", "p384", "secp384r1mlkem1024"]),
                 false,
             )?;
             plan.read(
@@ -2357,13 +2357,7 @@ pub(super) fn read(
             )?;
             plan.read(
                 "group",
-                Domain::Choice(&[
-                    "default",
-                    "x25519mlkem768",
-                    "p384",
-                    "x25519",
-                    "secp384r1mlkem1024",
-                ]),
+                Domain::Choice(&["default", "x25519mlkem768", "p384", "secp384r1mlkem1024"]),
                 false,
             )?;
             plan.read("client-auth", Domain::Choice(&["no", "yes"]), false)?;
@@ -2412,9 +2406,7 @@ pub(super) fn read(
                     "--group secp384r1mlkem1024 needs --identity ecdsa-p384 or mldsa65".into(),
                 );
             }
-            if (plan.word("identity") == "mldsa65")
-                && ((plan.word("group") == "p384") || (plan.word("group") == "x25519"))
-            {
+            if (plan.word("identity") == "mldsa65") && (plan.word("group") == "p384") {
                 return Err("mldsa65 needs a hybrid group".into());
             }
             if (plan.word("outcome") == "no-group") && (plan.word("identity") != "ecdsa-p256") {

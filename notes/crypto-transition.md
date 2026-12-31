@@ -1,6 +1,7 @@
 # The warnings about elliptic curves, and what straumr should do
 
-State of 2026-12-31. Assessment only: no code was changed, nothing was built or tested. Sparred in three
+State of 2026-12-31. The assessment, written before any code was changed. Items 1 and 3 to 6 of section 3 are done since then, and
+sections 1 to 3 describe the code as it was before. Sparred in three
 rounds with Codex (write-l4, session 01a2cb1f-b2be-7a50-8064-203ae4357dc7).
 
 **Answer.** Yes, act, but no emergency: 256-bit curves are officially on the way out, for key agreement and for signatures,

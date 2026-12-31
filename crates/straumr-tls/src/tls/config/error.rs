@@ -43,10 +43,9 @@ pub enum ConfigError {
     /// The policy leaves no cipher suite for the versions it permits, or for a server none
     /// of the kind that its key needs.
     NoUsableCipherSuites,
-    /// `h2` is among the ALPN protocols of a client that offers TLS 1.2 without both
-    /// a supported baseline curve and
-    /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
-    /// We accept P-384 in place of P-256, departing from RFC 9113 section 9.2.2.
+    /// `h2` is among the ALPN protocols of a client that offers TLS 1.2 without
+    /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, or with neither P-256 nor P-384.
+    /// RFC 9113 section 9.2.2 demands P-256, and we depart from it by accepting P-384 instead.
     /// Choose a policy that offers both in TLS 1.2, use a TLS 1.3-only
     /// policy, or omit `h2`.
     Http2Baseline(Http2Baseline),

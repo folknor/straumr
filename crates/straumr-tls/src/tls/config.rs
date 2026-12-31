@@ -119,7 +119,7 @@ impl AlpnName {
             .contains(&name.len())
             .then(|| Self(name.to_vec()))
     }
-    /// RFC 9113 §9.2.2 requires support for the baseline, even when
+    /// RFC 9113 §9.2.2 requires support for a baseline, even when
     /// another suite or group wins. Server configurations do not guarantee
     /// that support, so selection skips names that require it.
     pub(crate) fn requires_http2_baseline(name: &[u8], version: ProtocolVersion) -> bool {
@@ -127,6 +127,7 @@ impl AlpnName {
     }
 
     /// Check either the compiled offer or the ClientHello that was sent, once TLS 1.2 is chosen.
+    /// The RFC has P-256 alone, and we take P-384 in its place. X25519 is no substitute.
     pub(crate) fn check_http2_baseline(
         mut groups: impl Iterator<Item = NamedGroup>,
         mut suites: impl Iterator<Item = SupportedCipherSuite>,

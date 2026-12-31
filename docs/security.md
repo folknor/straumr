@@ -3,7 +3,8 @@
 This document is for people deciding whether to adopt the `straumr` crates or
 reviewing their security. Version `0.0.1` is the first release.
 
-**There has been no outside security audit** of any crate in this workspace.
+**There has been no outside security audit** of any crate in this workspace, and
+there will be none.
 
 Certificate validation rules, trust roots, pinning, revocation, and verifier
 opt-outs are covered in [TLS trust and certificates](tls-trust.md) and are not
@@ -82,8 +83,8 @@ limits.
   `ServerPolicy::public()` for general peers or `private()` / `private_with()`
   when you control both ends (`private()` requires TLS 1.3, key exchange with
   `SecP384r1MLKEM1024`, and P-384 authentication). Both public policies
-  allow both hybrids. See [the transition guide](crypto-transition.md). To use that hybrid or ML-DSA in a private profile,
-  choose `private_with()`. Settings must stay within the chosen profile.
+  allow both hybrids (see [the transition guide](crypto-transition.md)). To use
+  `X25519MLKEM768` or ML-DSA in a private profile, choose `private_with()`. Settings must stay within the chosen profile.
   Repeated calls to `issuers` use the last rule. TLS 1.2 requires Extended
   Master Secret (EMS) by default. Failed connections erase their secrets,
   and transport EOF without
@@ -543,9 +544,9 @@ These stay as they are:
   the CPU has hardware AES-GCM instructions, which an observer can distinguish.
   Both public roles prefer X25519MLKEM768, SecP384r1MLKEM1024 and P-384 in
   that order. Only the client also permits standalone X25519 and P-256.
-  Use `no_256_bit_key_exchange()` to exclude them or `hybrid_only()` to
-  prevent recorded traffic from relying on a curve alone. Neither setting
-  changes signature policy.
+  Use `no_256_bit_key_exchange()` to exclude them. Traffic recorded today that
+  went over any curve alone, P-384 included, can be read if that curve falls.
+  Only `hybrid_only()` rules that out. Neither setting changes signature policy.
 - **Faults while signing (`straumr-crypto`, `straumr-tls`):** of the built-in
   signing primitives, only RSA checks its result with the public key before it
   returns it. A faulty RSA private operation can expose the private key. TLS

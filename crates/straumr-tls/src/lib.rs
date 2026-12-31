@@ -54,8 +54,8 @@ struct Readme;
 /// ALPN protocol identifier for HTTP/1.1.
 pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 /// HTTP/2 over TLS. Clients may negotiate it in TLS 1.3 and in TLS 1.2
-/// when they offer P-256 and TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-/// (RFC 9113 §9.2.2). Servers select it only in TLS 1.3 because their
+/// when they offer TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 and P-256 or P-384.
+/// RFC 9113 §9.2.2 has P-256 alone. Servers select it only in TLS 1.3 because their
 /// configured identity and suites need not support that TLS 1.2 baseline.
 pub const ALPN_H2: &[u8] = b"h2";
 pub mod x509;
