@@ -516,3 +516,17 @@ fn automatic_driving_refuses_manual_signing_before_reading() {
         assert!(matches!(conn.drive(), Ok(Step::WantRead)));
     }
 }
+
+/// Nobody has to be asked any more, so a stream can go on with the handshake.
+#[test]
+fn a_stream_can_finish_a_handshake_that_was_signed_by_hand() {
+    let (mut server, mut client) = suspended(manual(), true);
+    let request = server.signature_request().unwrap();
+    let signature = key().sign::<Sha384>(&request.message).unwrap();
+    server.provide_signature(signature.to_der()).unwrap();
+    assert!(matches!(server.drive_stream(), Ok(Step::WantWrite)));
+    client.feed(&server.pop()).unwrap();
+    assert!(matches!(server.drive_stream(), Ok(Step::WantRead)));
+    server.feed(&client.pop()).unwrap();
+    assert!(matches!(server.drive_stream(), Ok(Step::Complete)));
+}

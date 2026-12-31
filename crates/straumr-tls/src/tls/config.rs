@@ -161,6 +161,7 @@ impl AlpnList {
     }
 }
 
+/// The ALPN protocols that a client offers, best first, checked and encoded once.
 #[derive(Clone, Default)]
 pub struct AlpnOffer {
     names: Arc<[Vec<u8>]>,

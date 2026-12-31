@@ -216,6 +216,8 @@ pub struct Connection {
     received: usize,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
+    /// The caller has signed by hand. No handshake needs a second signature.
+    signed: bool,
 }
 
 impl Connection {
@@ -232,6 +234,7 @@ impl Connection {
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received: 0,
             blocks: engines.common.verification.blocks(),
+            signed: false,
         })
     }
 
@@ -264,6 +267,7 @@ impl Connection {
             signer_entropy: ConfigRng::new(&engines.common.rng),
             received,
             blocks: verifier.is_some_and(|v| v.blocks()),
+            signed: false,
         }
     }
 
@@ -353,6 +357,7 @@ impl Connection {
         if self.session.is_live()
             && !self.session.seen().wants_write()
             && !self.is_handshake_complete()
+            && !self.signed
             && self.broker.automatic().is_err()
         {
             return Err(StreamStop::abandon(Error::ManualSignatureRequired));
@@ -490,7 +495,9 @@ impl Connection {
         // A brokered signing operation for this flight has nothing left to
         // deliver.
         self.session
-            .signing(|engine, _| engine.provide_signature(&signature))
+            .signing(|engine, _| engine.provide_signature(&signature))?;
+        self.signed = true;
+        Ok(())
     }
 
     /// Wire bytes from the peer into the engine. Returns the number of

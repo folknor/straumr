@@ -80,8 +80,12 @@ fn no_error_repeats_itself_as_its_cause() {
     use crate::tls::{ConfigError, PeerCheckError, ReferenceNameError};
     let config = ConfigError::InvalidServerName(ReferenceNameError::InvalidDns);
     let check = PeerCheckError::Certificate(Reason::Expired.into());
+    let hello = crate::tls::RejectedHello {
+        error: Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
+        outgoing: vec![],
+    };
     let mut errors: alloc::vec::Vec<alloc::boxed::Box<dyn core::error::Error>> =
-        vec![config.into(), check.into()];
+        vec![config.into(), check.into(), hello.into()];
     errors.extend(every_error().into_iter().map(Into::into));
     for error in errors {
         let mut link = &*error;
