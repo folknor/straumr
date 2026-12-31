@@ -70,6 +70,139 @@ fn tls12_no_change_of_keys_comes_before_the_proof() {
     }
 }
 
+/// The same in TLS 1.3.
+fn mutual13(seed: &[u8]) -> (ClientConnection, ServerConnection<FixtureDrbg<Sha256>>) {
+    let (server_config, server_cert) = p384_server();
+    let (client_cert, client_key) = p384_client_cert(seed);
+    let (mut roots, mut server_roots) = (RootCertStore::new(), RootCertStore::new());
+    roots.add_der(server_cert).unwrap();
+    server_roots.add_der(client_cert.clone()).unwrap();
+    let server_config = server_config.configure(|opts| {
+        opts.verification_time = Some(fixture_time());
+        opts.client_auth =
+            Some(ClientAuth::new(server_roots, crate::tls::ClientAuthMode::Required).unwrap());
+    });
+    let identity = EngineIdentity::with_ecdsa(alloc::vec![client_cert], client_key);
+    let config = client_config(roots).configure(|opts| opts.identity = Some(Arc::new(identity)));
+    let client = ClientConnection::new_with_offer(
+        config,
+        loopback(),
+        &mut crate::test_util::drbg(seed, b"c"),
+        &[CipherSuite::AES_128_GCM_SHA256],
+        &[GroupCode::X25519],
+    );
+    let server = ServerConnection::new(server_config, crate::test_util::drbg(seed, b"s"));
+    (client, server)
+}
+
+/// Every type of message in every state of the four handshakes, with client authentication, so
+/// that no state is left out. `due` has what may come once the peer has sent that many records
+/// of its flight, and whatever else comes ends the handshake.
+#[test]
+fn each_state_takes_only_the_message_that_is_due() {
+    fn hold<E: Side>(due: &[&[Message]], reach: impl Fn(usize) -> Engine<E>, passed_over: bool) {
+        let known = [
+            0u8, 1, 2, 4, 5, 8, 11, 12, 13, 14, 15, 16, 20, 22, 24, 25, 255,
+        ];
+        for (at, due) in due.iter().enumerate() {
+            for kind in known {
+                let message = Message::of(kind);
+                let mut engine = reach(at);
+                assert!(engine.is_handshaking());
+                let result = engine.handle_handshake_for_test(&[kind, 0, 0, 0]);
+                assert!(!engine.is_handshake_complete(), "{at} {message:?}");
+                let told = result.as_ref().map_err(Error::alert);
+                if due.contains(&message) {
+                    let empty = message == Message::ServerHelloDone;
+                    assert_eq!(result.is_ok(), empty, "{at} {message:?}");
+                    assert_ne!(told, Err(AlertDescription::UnexpectedMessage), "{at}");
+                } else if passed_over && message == Message::HelloRequest {
+                    assert_eq!(result, Ok(()));
+                    assert!(engine.is_handshaking());
+                } else {
+                    let turn = Err(AlertDescription::UnexpectedMessage);
+                    assert_eq!(told, turn, "{at} {message:?}: {result:?}");
+                    assert!(!engine.is_handshaking());
+                }
+            }
+        }
+    }
+    fn hello<C: Side, S: Side>(
+        (mut client, mut server): (Engine<C>, Engine<S>),
+    ) -> (Engine<C>, Engine<S>) {
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        (client, server)
+    }
+    /// The client behind so many records of the server.
+    fn client<C: Side, S: Side>(pair: (Engine<C>, Engine<S>), read: usize) -> Engine<C> {
+        let (mut client, mut server) = hello(pair);
+        client.read_tls(&records(&server.write_tls())[..read].concat());
+        client.process_new_packets().unwrap();
+        client
+    }
+    /// The server behind its flight and so many records of the client's answer.
+    fn server<C: Side, S: Side>(pair: (Engine<C>, Engine<S>), read: usize) -> Engine<S> {
+        let (mut client, mut server) = hello(pair);
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        server.read_tls(&records(&client.write_tls())[..read].concat());
+        server.process_new_packets().unwrap();
+        server
+    }
+    use Message as M;
+    let (pair12, pair13) = (|| mutual12(b"turns"), || mutual13(b"turns"));
+    hold(
+        &[
+            &[M::ServerHello],
+            // Its ChangeCipherSpec changes nothing.
+            &[M::EncryptedExtensions],
+            &[M::EncryptedExtensions],
+            &[M::CertificateRequest, M::Certificate],
+            &[M::Certificate],
+            &[M::CertificateVerify],
+            &[M::Finished],
+        ],
+        |read| client(pair13(), read),
+        false,
+    );
+    hold(&[&[M::ClientHello]], |_| pair13().1, false);
+    hold(
+        &[
+            &[M::Certificate],
+            &[M::Certificate],
+            &[M::CertificateVerify],
+            &[M::Finished],
+        ],
+        |read| server(pair13(), read),
+        false,
+    );
+    hold(
+        &[
+            &[M::ServerHello],
+            &[M::Certificate],
+            &[M::ServerKeyExchange],
+            &[M::CertificateRequest, M::ServerHelloDone],
+            &[M::ServerHelloDone],
+            &[M::Finished],
+        ],
+        |read| client(pair12(), read),
+        true,
+    );
+    hold(&[&[M::ClientHello]], |_| pair12().1, false);
+    hold(
+        &[
+            &[M::Certificate],
+            &[M::ClientKeyExchange],
+            &[M::CertificateVerify],
+            &[M::Finished],
+            &[M::Finished],
+        ],
+        |read| server(pair12(), read),
+        false,
+    );
+}
+
 /// Whoever is asked for a certificate and goes on without a `Certificate` gets nowhere.
 #[test]
 fn a_required_certificate_cannot_be_passed_over() {

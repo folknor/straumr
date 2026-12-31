@@ -405,7 +405,6 @@ fn skip_early_data_discards_records_without_burning_read_sequence_numbers() {
     // The skip window is armed in plaintext (on the ClientHello) and
     // carries into the handshake epoch.
     let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-    core.hello_received();
     core.skip_rejected_early_data(64 * 1024);
     core.install_handshake_read(HELLO, crypter(&real_secret), None)
         .unwrap();
@@ -468,7 +467,6 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
         .unwrap();
     let server = |skip: Option<usize>| {
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-        core.hello_received();
         if let Some(budget) = skip {
             core.skip_rejected_early_data(budget);
         }
@@ -548,7 +546,6 @@ fn a_server_takes_a_plaintext_alert_until_a_record_opens() {
 #[test]
 fn skip_early_data_budget_is_bounded() {
     let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-    core.hello_received();
     core.skip_rejected_early_data(64);
     core.install_handshake_read(HELLO, crypter(&TrafficSecret::aes128([0x11u8; 32])), None)
         .unwrap();
@@ -573,7 +570,6 @@ fn skip_early_data_budget_is_bounded() {
         let mut record = alloc::vec![23, 3, 3, 0, len];
         record.resize(RECORD_HEADER_LEN + usize::from(len), 0);
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-        core.hello_received();
         core.skip_rejected_early_data(3 * record.len());
         if keyed {
             core.install_handshake_read(HELLO, crypter(&TrafficSecret::aes128([0x11u8; 32])), None)
@@ -604,7 +600,6 @@ fn the_second_hello_ends_the_early_data() {
     let early = [23, 3, 3, 0, 4, 1, 2, 3, 4];
     for whole in [false, true] {
         let mut core = ConnectionCore::new(Role::Server, RecordBuffers::default());
-        core.hello_received();
         core.skip_rejected_early_data(1024);
         core.read_tls(&early);
         assert!(matches!(core.next_message(AT), Ok(None)));

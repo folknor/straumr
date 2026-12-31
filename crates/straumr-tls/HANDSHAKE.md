@@ -152,11 +152,7 @@ TLS 1.3 with P-256. In TLS 1.2 the curve of a server's key is one of the client'
 groups. So a client offers the ECDSA suites of TLS 1.2 only if every scheme it lists is
 acceptable with every curve among its groups, and in TLS 1.3 as well if it offers that. It
 keeps its groups and TLS 1.3 before it keeps those suites. A list of groups without
-P-256 and P-384 leaves the RSA suites of TLS 1.2. The effective versions decide whether an option can be used. Allowing a
-legacy master secret requires TLS 1.2. Choosing first key shares or requesting or
-stapling a CRL requires TLS 1.3. These checks apply after narrowing by algorithms and identity.
-
-A version for which nothing is left is
+P-256 and P-384 leaves the RSA suites of TLS 1.2. A version for which nothing is left is
 off. Without any left the configuration cannot be built:
 `ConfigError::NoUsableSignatureSchemes`.
 
@@ -489,7 +485,7 @@ examples and the code responsible for each rule.
 | Offered PSKs, early data and session tickets lead to a full handshake or a refusal | `codec/extension.rs`, `codec/handshake.rs`, `conn/server.rs`, `conn/record13.rs`, both client engines | `an_offered_psk_is_checked_and_passed_over`, `openssl_clients_with_a_psk_get_a_full_handshake`, `the_second_hello_ends_the_early_data`, `skip_early_data_budget_is_bounded`, `unasked_session_tickets_are_dropped`, `client12_refuses_a_session_ticket`, `client_hellos_ask_for_no_tickets` |
 | A client sends its certificate only with its signature, and one that cannot sign says no more than `internal_error` | both client engines, `connection/mod.rs`, `../stream.rs`, `../stream/drive.rs` | `a_client_shows_its_certificate_only_with_a_signature`, `a_client_whose_own_key_fails_shows_no_certificate`, `a_wrong_signature_stays_here`, `a_blocking_handshake_that_is_not_signed_says_so` |
 | Each direction has its own time: a server is read under its application key from its Finished on, also while a client waits for a signature, and what it sent is given out after completion | `conn/client.rs`, `conn/record13.rs`, `conn/engine.rs` | `a_server_goes_on_while_the_client_waits_for_a_signature`, `a_server_that_gives_up_withdraws_the_request`, `provide_signature_after_failure_does_not_resurrect_connection` |
-| A message is taken only in the state that waits for it, and a handshake is complete only with a verified Finished and the evidence of who the peer is | `conn/engine.rs`, `conn/completion.rs`, `conn/peer.rs`, all four handshakes | `a_required_certificate_cannot_be_passed_over`, `tls12_no_change_of_keys_comes_before_the_proof`, `nothing_begins_while_a_server_waits_for_its_signature`, `a_failure_behind_the_handshake_leaves_what_came_before_it` |
+| A message is taken only in the state that waits for it, and a handshake is complete only with a verified Finished and the evidence of who the peer is | `conn/engine.rs`, `conn/completion.rs`, `conn/peer.rs`, all four handshakes | `each_state_takes_only_the_message_that_is_due`, `a_required_certificate_cannot_be_passed_over`, `tls12_no_change_of_keys_comes_before_the_proof`, `nothing_begins_while_a_server_waits_for_its_signature`, `a_failure_behind_the_handshake_leaves_what_came_before_it` |
 | A broken rule is told by its name and place, and has one alert | `fault.rs`, `codec/`, `conn/` | `a_rule_is_a_sentence_with_its_place_and_an_alert`, `the_first_fault_of_a_server_hello_is_told`, `retry_precedence`, `version_precedence`, `identities_and_binders` |
 | Nobody who has said goodbye during the handshake sends more of it | `conn/engine.rs`, `conn/record12.rs` | `tls12_no_flight_follows_an_early_close_notify`, `a_goodbye_withdraws_the_request`, `a_goodbye_keeps_the_limit_of_the_certificate_that_was_due` |
 | [Secrets are forgotten](https://www.rfc-editor.org/rfc/rfc8446.html#section-6) with a connection that failed, whoever noticed | `connection/session.rs`, `../stream/failure.rs` | `a_failed_handshake_leaves_no_engine`, `a_connection_that_fails_later_keeps_what_was_settled`, `a_stream_that_failed_and_is_over_has_no_secrets_left`, `a_blocking_transport_that_panics_ends_both_directions`, `a_goodbye_after_a_failed_read_needs_no_secrets_once_it_is_said` |

@@ -92,7 +92,7 @@ pub(crate) struct Client12 {
 /// The client handshake progress, by what is due.
 pub(crate) enum ClientState12 {
     ServerHello(Box<Offered12>),
-    /// The flag says whether the server echoed `status_request`.
+    /// The staple is promised if the server echoed `status_request`.
     Certificate(Box<Running12>, Staple),
     /// RFC 6066 §8: after `Certificate`, a server that echoed
     /// `status_request` in SH may send a `CertificateStatus` (type 22).
@@ -445,12 +445,10 @@ fn on_server_hello(
     };
     // RFC 6066 §8: only a server that echoes an empty `status_request`
     // here may send a `CertificateStatus` right after `Certificate`.
-
     if let Some(body) = status {
         ext::check_empty(body, THIS, ExtensionType::STATUS_REQUEST)?;
     }
-    // Both ClientHello builders offer EMS. Validate the empty echo (RFC 7627 §5.1).
-
+    // Both forms of the ClientHello offer EMS. Validate the empty echo (RFC 7627 §5.1).
     match extended {
         Some(body) => ext::check_empty(body, THIS, ExtensionType::EXTENDED_MASTER_SECRET)?,
         // RFC 7627 §5.3: when the server doesn't echo our offer,

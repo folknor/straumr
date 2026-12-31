@@ -485,10 +485,6 @@ fn on_client_hello<R: CryptoRng>(
     let fields = OfferedHello::parse(ch);
     let missing = |ty| Fault::Extension(Message::ClientHello, ty, ExtensionRule::Missing);
     let early_data = fields.early_data()?;
-    // RFC 8446 §5: from the first ClientHello on, a peer in middlebox-
-    // compatibility mode may send a dummy change_cipher_spec (it does so
-    // right after CH2 following an HRR); drop those until its Finished.
-    cx.records.hello_received();
 
     // RFC 8446 §4.1.4: CH2 after HRR must echo CH1 unmodified except for
     // the narrow list of permitted edits (key_share narrowed to the

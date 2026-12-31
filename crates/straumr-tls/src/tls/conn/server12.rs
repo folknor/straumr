@@ -329,8 +329,8 @@ fn on_client_hello<R: CryptoRng>(
     let config = Arc::clone(cx.side.config.active()?);
     let common = &config.common;
 
-    // A version-spanning server can also negotiate TLS 1.3. Its
-    // dispatcher chose this engine because the client did not offer it.
+    // A version-spanning server can also negotiate TLS 1.3. The
+    // opening chose this engine because the client did not offer it.
     if ch.signals_fallback() && config.supports_tls13 {
         return Err(Error::InappropriateFallback);
     }

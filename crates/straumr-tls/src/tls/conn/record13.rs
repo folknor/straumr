@@ -37,8 +37,10 @@ use crate::tls::Role;
 /// the RFC 8449 limit we enforce on inbound records. The engines move it forward with the
 /// `ConnectionCore` transitions as the handshake selects keys and limits.
 enum ReadEpoch {
-    /// Plaintext after a hello was sent or received. `skip` is armed by a
-    /// server whose client offered early data, which is always declined: its
+    /// Plaintext after a hello was sent or received. What a server hears before
+    /// that, a `change_cipher_spec` among it, is refused by the opening
+    /// (`Opening`), so the middlebox window is open from the start here.
+    /// `skip` is armed by a server whose client offered early data, which is always declined: its
     /// records are discarded within the budget (RFC 8446 §4.2.10). After a
     /// HelloRetryRequest the window ends with the first byte of the second
     /// ClientHello, which the client sends when its early data is out.
@@ -344,20 +346,12 @@ impl ConnectionCore {
         self.traffic.as_ref()
     }
 
-    /// The server received a ClientHello: from now on the RFC 8446 §5
-    /// middlebox window is open. A second hello (after HelloRetryRequest) also
-    /// ends the skipping of early data that the first one armed.
-    pub(crate) fn hello_received(&mut self) {
-        if matches!(self.read, ReadEpoch::Plaintext { .. }) {
-            self.read = ReadEpoch::Plaintext { skip: None };
-        }
-    }
-
     /// Arms the RFC 8446 §4.2.10 "skip rejected early data" mode with a
     /// byte budget: records that cannot be opened are discarded instead of
     /// killing the connection until either the client's real flight arrives or
     /// the budget runs out. Without this every client that offers early data
-    /// would fail hard instead of falling back to 1-RTT.
+    /// would fail hard instead of falling back to 1-RTT. After a
+    /// HelloRetryRequest the first byte of the second ClientHello ends it.
     pub(crate) fn skip_rejected_early_data(&mut self, budget: usize) {
         if let Some(skip) = self.read.skip_mut() {
             *skip = Some(budget);
